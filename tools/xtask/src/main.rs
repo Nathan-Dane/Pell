@@ -80,7 +80,7 @@ fn architecture() -> Result<()> {
     let root = fs::read_to_string("Cargo.toml")?.parse::<toml::Table>()?;
     let pins = &root["workspace"]["dependencies"];
     let version = pins["gpui"].as_str().ok_or("missing GPUI pin")?;
-    if !version.starts_with('=') || pins["gpui_platform"]["version"] != version {
+    if !version.starts_with('=') || pins["gpui_platform"]["version"].as_str() != Some(version) {
         return Err("GPUI and gpui_platform must have matching exact versions".into());
     }
     let packages = metadata["packages"].as_array().ok_or("missing packages")?;

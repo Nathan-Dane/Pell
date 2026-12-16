@@ -77,19 +77,33 @@ fn architecture() -> Result<()> {
         return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
     }
     let metadata: Value = serde_json::from_slice(&output.stdout)?;
+    let pins = &metadata["metadata"]["desktop"];
+    let version = pins["gpui"].as_str().ok_or("missing GPUI pin")?;
+    if !version.starts_with('=') || pins["gpui_platform"]["version"] != version {
+        return Err("GPUI and gpui_platform must have matching exact versions".into());
+    }
     let packages = metadata["packages"].as_array().ok_or("missing packages")?;
     for package in packages {
         let name = package["name"].as_str().ok_or("missing name")?;
-        let owner = name.strip_prefix("pell-").unwrap_or(name);
+        let owner = match name {
+            "xtask" => name,
+            _ => name
+                .strip_prefix("pell-")
+                .ok_or("expected pell- package prefix")?,
+        };
         allowed(owner).ok_or_else(|| format!("unclassified package {owner}"))?;
         for dep in package["dependencies"]
             .as_array()
             .ok_or("missing dependencies")?
         {
-            check_edge(
-                owner,
-                dep["name"].as_str().ok_or("missing dependency name")?,
-            )?;
+            let target = dep["name"].as_str().ok_or("missing dependency name")?;
+            check_edge(owner, target)?;
+            if matches!(target, "gpui" | "gpui_platform")
+                && (dep["req"] != version
+                    || dep["source"] != "registry+https://github.com/rust-lang/crates.io-index")
+            {
+                return Err(format!("use the stock {target} {version} release").into());
+            }
         }
     }
     for entry in fs::read_dir("formats/adapters")? {

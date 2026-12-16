@@ -11,3 +11,4 @@ workspace = true
 [dependencies]
 pell-platform = { path = "../../crates/platform" }
 pell-ui = { path = "../../crates/ui" }
+gpui.workspace = true

@@ -92,7 +92,7 @@ impl Render for Note {
                     "monospace"
                 })
                 .line_height(px(28.))
-                .child(self.document.text().to_owned());
+                .child(gpui::text!(self.document.text().to_owned()));
         } else {
             // Only marker bytes can change in this sample. Labels and offsets are stable.
             let mut offset = 0;
@@ -129,7 +129,12 @@ impl Render for Note {
                         }),
                     )));
                 } else if !text.is_empty() {
-                    page = page.child(div().mb_2().text_color(rgb(p.quiet)).child(text));
+                    page = page.child(
+                        div()
+                            .mb_2()
+                            .text_color(rgb(p.quiet))
+                            .child(gpui::text!(id = ("paragraph", i), text)),
+                    );
                 }
                 offset += line.len();
             }
@@ -139,11 +144,11 @@ impl Render for Note {
                 .mt_auto()
                 .text_sm()
                 .text_color(rgb(p.quiet))
-                .child(if self.conflict {
+                .child(gpui::text!(if self.conflict {
                     en::CONFLICT
                 } else {
                     en::SAMPLE
-                }),
+                })),
         )
     }
 }

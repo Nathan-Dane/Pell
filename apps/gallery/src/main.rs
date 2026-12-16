@@ -25,7 +25,12 @@ impl Gallery {
 impl Render for Gallery {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = if self.dark { DARK } else { LIGHT };
-        let section = |label: &'static str| div().text_sm().text_color(rgb(p.quiet)).child(label);
+        let section = |label: &'static str| {
+            div()
+                .text_sm()
+                .text_color(rgb(p.quiet))
+                .child(gpui::text!(id = label, label))
+        };
         surface(p, &self.focus)
             .child(
                 div()

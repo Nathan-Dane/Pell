@@ -1,0 +1,4 @@
+id = "csv"
+family = "tabular"
+extensions = ["csv"]
+capabilities = ["hint"]

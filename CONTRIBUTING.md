@@ -1,0 +1,45 @@
+# Contributing to Pell
+
+Start with a small example of something you want to do in a file. We welcome
+reproductions, documentation, accessibility feedback and code. Use synthetic
+examples that you have permission to share. See [security](SECURITY.md) for private reports.
+
+## First ten minutes
+
+Install [rustup](https://rustup.rs/) and a native linker. Use Xcode Command
+Line Tools on macOS, MSVC Build Tools with Windows SDK on Windows or
+build-essential on Ubuntu. From the repository root run
+
+```sh
+cargo xtask doctor
+cargo test --locked -p pell-format-csv --test contract
+```
+
+Rustup installs the pinned compiler, rustfmt and Clippy. Doctor checks Cargo
+and package ownership. Desktop and gallery are library boundaries for now.
+There is no executable editor yet.
+
+Try reading [the CSV fixture](formats/adapters/csv/fixtures/sample.csv).
+The leading zero and quoted comma should survive future cell edits. CSV and
+TSV currently provide hints only. See [architecture](docs/architecture.md)
+before extending a format.
+
+## Submit a change
+
+1. Small fixes and documentation can go straight to a PR. For larger work,
+   discuss the outcome first and claim a Ready issue. Open a draft early.
+2. Fork and branch from main with a name like fix/csv-quoted-field.
+3. Keep changes focused. Include a regression case or explain how to
+   reproduce a native behavior. Update the relevant guide.
+4. Format with `cargo fmt --all`. Review your diff, commit and push.
+   Run the relevant package test alongside CI. Use `cargo xtask architecture`
+   for ownership changes and `cargo xtask check` for workspace linting.
+5. Explain what changed, how to verify it and what remains uncertain.
+   Include keyboard and accessibility evidence for controls and before/after
+   measurements for input, rendering or startup changes.
+
+You are responsible for understanding submitted changes, including generated
+code. Keep commit text about the work. Preserve authorship and legal credits.
+Submit only material you can license under the applicable [project terms](LICENSE).
+
+Read [governance](GOVERNANCE.md) and the [code of conduct](CODE_OF_CONDUCT.md).

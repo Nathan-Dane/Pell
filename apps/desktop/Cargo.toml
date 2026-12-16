@@ -1,0 +1,15 @@
+[package]
+name = "pell-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+pell-platform = { path = "../../crates/platform" }
+pell-views = { path = "../../crates/views" }
+pell-storage = { path = "../../crates/storage" }
+pell-mcp = { path = "../../crates/mcp" }

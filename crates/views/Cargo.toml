@@ -1,0 +1,15 @@
+[package]
+name = "pell-views"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+pell-ui = { path = "../../crates/ui" }
+pell-layout = { path = "../../crates/layout" }
+pell-navigation = { path = "../../crates/navigation" }
+pell-actions = { path = "../../crates/actions" }

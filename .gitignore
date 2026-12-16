@@ -1,0 +1,12 @@
+/target/
+.DS_Store
+.idea/
+.vscode/
+.env
+.env.*
+*.profraw
+*.trace/
+*.dSYM/
+*.p12
+*.key
+/local/

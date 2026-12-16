@@ -3608,7 +3608,6 @@ name = "pell-actions"
 version = "0.0.0"
 dependencies = [
  "pell-document",
- "pell-format-core",
 ]
 
 [[package]]
@@ -3619,9 +3618,7 @@ version = "0.0.0"
 name = "pell-desktop"
 version = "0.0.0"
 dependencies = [
- "pell-mcp",
  "pell-platform",
- "pell-storage",
  "pell-views",
 ]
 
@@ -3722,8 +3719,6 @@ version = "0.0.0"
 dependencies = [
  "gpui",
  "pell-actions",
- "pell-layout",
- "pell-navigation",
  "pell-ui",
 ]
 

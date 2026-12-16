@@ -10,4 +10,3 @@ workspace = true
 
 [dependencies]
 pell-document = { path = "../../crates/document" }
-pell-format-core = { path = "../../formats/core" }

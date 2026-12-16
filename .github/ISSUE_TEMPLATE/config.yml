@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Ideas and questions
+    url: https://github.com/Nathan-Dane/Pell/discussions
+    about: Discuss a workflow or ask for help.
+  - name: Sensitive reports
+    url: https://github.com/Nathan-Dane/Pell/security/advisories/new
+    about: Report vulnerabilities privately.

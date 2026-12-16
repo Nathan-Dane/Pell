@@ -1,0 +1,74 @@
+name: Verify
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '17 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  scope:
+    runs-on: ubuntu-latest
+    outputs:
+      rust: ${{ steps.paths.outputs.rust }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: python3 tools/docs.py
+      - id: paths
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          rust=true
+          if [[ -n "$BASE" ]]; then
+            git diff --check "$BASE" HEAD
+            git diff --no-renames --name-only -z "$BASE" HEAD > "$RUNNER_TEMP/paths"
+            rust=false
+            while IFS= read -r -d '' path; do
+              case "$path" in
+                docs/*.md|assets/*.svg|README.md|AGENTS.md|CONTRIBUTING.md|GOVERNANCE.md|SECURITY.md|CODE_OF_CONDUCT.md) ;;
+                *) rust=true ;;
+              esac
+            done < "$RUNNER_TEMP/paths"
+          fi
+          echo "rust=$rust" >> "$GITHUB_OUTPUT"
+
+  rust:
+    needs: scope
+    if: needs.scope.outputs.rust == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - if: runner.os == 'Linux'
+        run: cargo xtask check
+      - run: cargo test --workspace --locked --all-targets
+
+  gate:
+    name: Pell checks
+    if: always()
+    needs: [scope, rust]
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          SCOPE: ${{ needs.scope.result }}
+          REQUIRED: ${{ needs.scope.outputs.rust }}
+          RUST: ${{ needs.rust.result }}
+        run: |
+          test "$SCOPE" = success
+          case "$REQUIRED/$RUST" in
+            true/success|false/skipped) exit 0 ;;
+            *) exit 1 ;;
+          esac

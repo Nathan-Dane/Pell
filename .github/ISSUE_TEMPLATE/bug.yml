@@ -1,0 +1,20 @@
+name: Bug report
+description: What happened and what did you expect?
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: Use synthetic data only. Report sensitive problems privately.
+  - type: input
+    id: environment
+    attributes:
+      label: Pell revision and operating system
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Reproduction and expected behavior
+      description: What happened and what did you expect?
+    validations:
+      required: true

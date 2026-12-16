@@ -1,0 +1,20 @@
+name: Performance regression
+description: Include baseline, sample count, hardware and measured delay.
+labels: ["performance"]
+body:
+  - type: markdown
+    attributes:
+      value: Use synthetic data only. Report sensitive problems privately.
+  - type: input
+    id: environment
+    attributes:
+      label: Pell revision and operating system
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Reproduction and expected behavior
+      description: Include baseline, sample count, hardware and measured delay.
+    validations:
+      required: true

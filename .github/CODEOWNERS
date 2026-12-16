@@ -1,0 +1,9 @@
+/.github/ @Nathan-Dane
+/tools/ @Nathan-Dane
+/Cargo.toml @Nathan-Dane
+/Cargo.lock @Nathan-Dane
+/crates/document/ @Nathan-Dane
+/crates/storage/ @Nathan-Dane
+/crates/mcp/ @Nathan-Dane
+/packaging/ @Nathan-Dane
+/LICENSE* @Nathan-Dane

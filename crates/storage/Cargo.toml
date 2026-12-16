@@ -1,0 +1,12 @@
+[package]
+name = "pell-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+pell-document = { path = "../../crates/document" }

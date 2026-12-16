@@ -1,0 +1,4 @@
+id = "tsv"
+family = "tabular"
+extensions = ["tsv"]
+capabilities = ["hint"]

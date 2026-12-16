@@ -18,4 +18,4 @@ Pell is a desktop notepad for Windows, macOS and Linux. It’s designed for the 
 
 ## Status
 
-Pell is in the design stage. We’re evaluating desktop frameworks for launch speed, text input and file fidelity. There’s no build to install yet.
+Pell is in the design stage. We’re building the foundation in Rust and GPUI. [Contributions are welcome](CONTRIBUTING.md). There’s no build to install yet.

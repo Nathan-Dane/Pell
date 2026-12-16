@@ -1,0 +1,20 @@
+name: File compatibility
+description: Include synthetic input and the exact expected byte change.
+labels: ["area: formats"]
+body:
+  - type: markdown
+    attributes:
+      value: Use synthetic data only. Report sensitive problems privately.
+  - type: input
+    id: environment
+    attributes:
+      label: Pell revision and operating system
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Reproduction and expected behavior
+      description: Include synthetic input and the exact expected byte change.
+    validations:
+      required: true

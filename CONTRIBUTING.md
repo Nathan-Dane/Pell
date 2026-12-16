@@ -16,8 +16,20 @@ cargo test --locked -p pell-format-csv --test contract
 ```
 
 Rustup installs the pinned compiler, rustfmt and Clippy. Doctor checks Cargo
-and package ownership. Desktop and gallery are library boundaries for now.
-There is no executable editor yet.
+and package ownership. For the native examples use Xcode with the Metal
+toolchain, MSVC with the Windows SDK shader compiler, or the Linux packages
+listed in [CI](.github/workflows/verify.yml).
+
+```sh
+cargo run --locked -p pell-desktop
+cargo run --locked -p pell-gallery
+```
+
+In the desktop sample, toggle a task, switch to Source and undo. Only the
+marker should change. Redo and switch back to Note. This is an in-memory
+sample with fixed labels. It does not open files, save or accept free text.
+In the gallery, compare both themes, tab between controls and activate them
+with Space or Enter. Undo is intentionally disabled in the gallery.
 
 Try reading [the CSV fixture](formats/adapters/csv/fixtures/sample.csv).
 The leading zero and quoted comma should survive future cell edits. CSV and

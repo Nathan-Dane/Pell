@@ -2,7 +2,7 @@
 
 Accepted. Windows, macOS and Linux are first-release targets. Use a single
 Rust workspace with the stock GPUI and gpui_platform versions pinned in
-Cargo.toml. The pins enter Cargo.lock when the native host consumes them.
+Cargo.toml. Both native hosts use the same locked platform dependencies.
 
 An editor embedded in a widget could own its text and history. That would
 complicate source preservation, multiple views and MCP parity. Keep those

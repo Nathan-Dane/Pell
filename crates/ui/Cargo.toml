@@ -10,3 +10,4 @@ workspace = true
 
 [dependencies]
 pell-design = { path = "../../crates/design" }
+gpui.workspace = true

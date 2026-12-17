@@ -95,6 +95,7 @@ impl Host {
         let Some(mut dialog) = self.dialog.take() else {
             return;
         };
+        let replacement = dialog.decision.is_replacement();
         match dialog.decision.answer(presenter, *request, answer) {
             Transition::Proceed(next) => self.proceed(next, window, cx),
             Transition::Confirm(decision) => {
@@ -102,7 +103,7 @@ impl Host {
                 self.dialog = Some(dialog);
             }
             Transition::Stay => {
-                if request.is_new() && presenter.source_input().is_some() {
+                if replacement && presenter.source_input().is_some() {
                     self.focus_editor(window, cx);
                 } else {
                     self.focus_control(&dialog.previous, window, cx);

@@ -1,7 +1,7 @@
 //! A leave decision owns its destination until the presenter permits leaving.
 use crate::presentation::{
     CloseAnswer, CloseRequest, Presenter,
-    files::{Draft, Opened, labels},
+    files::{Draft, Opened},
 };
 use std::path::PathBuf;
 
@@ -25,8 +25,14 @@ pub enum Transition {
 
 impl Decision {
     /// A presenter supplied at launch can already be awaiting Close or New.
-    pub fn pending(presenter: &Presenter) -> Option<Self> {
+    pub fn at_launch(presenter: &mut Presenter) -> Option<Self> {
         let request = presenter.pending_close()?;
+        // Only the original decision owns the staged document. A presenter
+        // launched without it must keep its current document.
+        if request.is_open() {
+            let _ = presenter.answer_open(&request, CloseAnswer::Cancel);
+            return None;
+        }
         let next = if request.is_new() {
             Continuation::New
         } else {
@@ -42,7 +48,8 @@ impl Decision {
         }
         let request = match next {
             Continuation::Close => presenter.request_close(),
-            Continuation::New | Continuation::Open(_) => presenter.request_new(),
+            Continuation::New => presenter.request_new(),
+            Continuation::Open(_) => presenter.request_open(),
         };
         match request {
             Some(request) => Transition::Confirm(Self { request, next }),
@@ -54,11 +61,12 @@ impl Decision {
         self.request
     }
 
+    pub fn is_replacement(&self) -> bool {
+        !matches!(self.next, Continuation::Close)
+    }
+
     pub fn warning(&self) -> &'static str {
-        match self.next {
-            Continuation::Open(_) => labels::REPLACE,
-            _ => self.request.warning(),
-        }
+        self.request.warning()
     }
 
     pub fn answer(
@@ -72,7 +80,8 @@ impl Decision {
         }
         let leave = match self.next {
             Continuation::Close => presenter.answer_close(&request, answer),
-            Continuation::New | Continuation::Open(_) => presenter.answer_new(&request, answer),
+            Continuation::New => presenter.answer_new(&request, answer),
+            Continuation::Open(_) => presenter.answer_open(&request, answer),
         };
         if leave {
             Transition::Proceed(self.next)

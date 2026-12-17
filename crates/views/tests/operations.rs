@@ -51,7 +51,14 @@ fn canceled_open_cannot_supply_a_later_new_at_the_same_revision() {
 fn repeated_close_and_foreign_reply_preserve_open_until_save_succeeds() {
     let mut p = note("original");
     let mut other = note("other");
-    let decision = open(&mut p);
+    let replacement = note("replacement");
+    let expected = replacement.draft().expect("expected session");
+    let other_copy = note("replacement").draft().expect("different session");
+    let Transition::Confirm(decision) =
+        Decision::start(&mut p, Continuation::Open(Opened::Editable(replacement)))
+    else {
+        panic!("dirty document must prompt");
+    };
     let request = decision.request();
     assert!(matches!(
         Decision::start(&mut p, Continuation::Close),
@@ -73,6 +80,8 @@ fn repeated_close_and_foreign_reply_preserve_open_until_save_succeeds() {
     else {
         panic!("save must resume Open");
     };
+    assert!(next.accepts_draft(&expected));
+    assert!(!next.accepts_draft(&other_copy));
     assert_eq!(next.source_input().expect("input").text, "replacement");
     assert!(p.pending_close().is_none());
 }
@@ -92,6 +101,23 @@ fn changed_source_refuses_discard() {
 }
 
 #[test]
+fn an_open_cannot_be_rebuilt_as_new_or_close() {
+    let mut p = note("original");
+    let decision = open(&mut p);
+    let request = decision.request();
+    assert!(!p.answer_new(&request, Discard));
+    assert!(!p.answer_close(&request, Discard));
+    assert!(Decision::at_launch(&mut p).is_none());
+    assert!(p.pending_close().is_none());
+    assert_eq!(p.source_input().expect("current").text, "original");
+    assert!(matches!(
+        decision.answer(&mut p, request, Discard),
+        Transition::Confirm(_)
+    ));
+    assert!(p.request_close().is_some());
+}
+
+#[test]
 fn launch_preserves_the_presenters_pending_destination() {
     for new in [false, true] {
         let mut p = note("original");
@@ -101,7 +127,7 @@ fn launch_preserves_the_presenters_pending_destination() {
             p.request_close()
         }
         .expect("dirty");
-        let decision = Decision::pending(&p).expect("launch prompt");
+        let decision = Decision::at_launch(&mut p).expect("launch prompt");
         assert!(matches!(
             (new, decision.answer(&mut p, request, Discard)),
             (true, Transition::Proceed(Continuation::New))

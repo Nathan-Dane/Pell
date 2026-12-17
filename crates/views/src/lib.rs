@@ -6,6 +6,16 @@ use pell_actions::{Edit, EditOutcome, Rejection, Session, Snapshot};
 
 pub const SAMPLE: &str = include_str!("weekend.md");
 
+// Only the bundled presenter flattens text. Allow small fixture edits while
+// refusing a larger document before allocating or resolving task labels.
+fn sample_text(session: &Session) -> Result<String, Rejection> {
+    let content = session.document().content();
+    if content.len_bytes() > SAMPLE.len() * 2 {
+        return Err(Rejection::InvalidRange);
+    }
+    Ok(content.chunks(0..content.len_bytes())?.collect())
+}
+
 #[derive(Clone, Copy)]
 enum EditIntent {
     Undo,
@@ -46,7 +56,7 @@ fn dispatch(
                 return Err(Rejection::Stale);
             }
             let (marker, checked) =
-                task_marker(session.document().text(), label).ok_or(Rejection::InvalidRange)?;
+                task_marker(&sample_text(session)?, label).ok_or(Rejection::InvalidRange)?;
             Edit::Replace {
                 range: marker..marker + 1,
                 value: if checked { " " } else { "x" },
@@ -82,18 +92,29 @@ mod tests {
             dispatch(&mut session, original, EditIntent::Toggle(FIRST)),
             Err(Rejection::Stale)
         );
-        assert_eq!(session.document().text(), text);
+        assert_eq!(sample_text(&session).expect("sample"), text);
         let toggled =
             dispatch(&mut session, shifted.snapshot, EditIntent::Toggle(FIRST)).expect("toggle");
         assert_eq!(
-            session.document().text(),
+            sample_text(&session).expect("sample"),
             text.replacen("- [ ]", "- [x]", 1)
         );
         let restored =
             dispatch(&mut session, toggled.snapshot, EditIntent::Undo).expect("undo toggle");
-        assert_eq!(session.document().text(), text);
+        assert_eq!(sample_text(&session).expect("sample"), text);
         dispatch(&mut session, restored.snapshot, EditIntent::Undo).expect("undo prefix");
-        assert_eq!(session.document().text(), SAMPLE);
+        assert_eq!(sample_text(&session).expect("sample"), SAMPLE);
+    }
+
+    #[test]
+    fn oversized_sample_cannot_resolve_a_marker() {
+        let mut session = Session::new(format!("{SAMPLE}{}", " ".repeat(SAMPLE.len() + 1)));
+        let snapshot = session.snapshot();
+        assert_eq!(
+            dispatch(&mut session, snapshot, EditIntent::Toggle(FIRST)),
+            Err(Rejection::InvalidRange)
+        );
+        assert_eq!(session.snapshot(), snapshot);
     }
 
     #[test]
@@ -106,7 +127,7 @@ mod tests {
                 Err(Rejection::InvalidRange)
             );
             assert_eq!(session.snapshot(), snapshot);
-            assert_eq!(session.document().text(), text);
+            assert_eq!(sample_text(&session).expect("sample"), text);
             assert!(!session.document().can_undo());
         }
     }

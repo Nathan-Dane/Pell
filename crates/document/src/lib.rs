@@ -1,5 +1,8 @@
 //! One UTF-8 session. Ranges refer to bytes at the supplied revision.
+mod text;
+use std::io::{self, Read};
 use std::ops::Range;
+pub use text::TextSnapshot;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Revision(pub u64);
@@ -33,15 +36,15 @@ struct Change {
 }
 
 impl Change {
-    fn apply(&self, text: &mut String) -> Delta {
+    fn apply(&self, text: &mut TextSnapshot) -> Delta {
         self.splice(text, &self.before, &self.after)
     }
 
-    fn undo(&self, text: &mut String) -> Delta {
+    fn undo(&self, text: &mut TextSnapshot) -> Delta {
         self.splice(text, &self.after, &self.before)
     }
 
-    fn splice(&self, text: &mut String, before: &str, after: &str) -> Delta {
+    fn splice(&self, text: &mut TextSnapshot, before: &str, after: &str) -> Delta {
         let old = self.start..self.start + before.len();
         text.replace_range(old.clone(), after);
         Delta {
@@ -53,27 +56,34 @@ impl Change {
 
 #[derive(Debug)]
 pub struct Document {
-    text: String,
-    revision: Revision,
+    text: TextSnapshot,
     history: Vec<Change>,
     cursor: usize,
 }
 
 impl Document {
-    pub fn new(text: String) -> Self {
+    pub fn new(text: &str) -> Self {
+        Self::from_text(TextSnapshot::new(text))
+    }
+
+    /// Read strict UTF-8 through EOF, consuming at most one byte beyond the limit.
+    pub fn from_reader(reader: impl Read, max_bytes: u64) -> io::Result<Self> {
+        TextSnapshot::read(reader, max_bytes).map(Self::from_text)
+    }
+
+    fn from_text(text: TextSnapshot) -> Self {
         Self {
             text,
-            revision: Revision::default(),
             history: Vec::new(),
             cursor: 0,
         }
     }
 
-    pub fn text(&self) -> &str {
+    pub fn content(&self) -> &TextSnapshot {
         &self.text
     }
     pub fn revision(&self) -> Revision {
-        self.revision
+        self.text.revision
     }
     pub fn can_undo(&self) -> bool {
         self.cursor > 0
@@ -83,14 +93,15 @@ impl Document {
     }
 
     fn check_revision(&self, expected: Revision) -> Result<(), Rejection> {
-        if self.revision != expected {
+        if self.text.revision != expected {
             return Err(Rejection::Stale);
         }
         Ok(())
     }
 
     fn next_revision(&self) -> Result<Revision, Rejection> {
-        self.revision
+        self.text
+            .revision
             .0
             .checked_add(1)
             .map(Revision)
@@ -98,7 +109,7 @@ impl Document {
     }
 
     fn finish(&mut self, revision: Revision, delta: Delta) -> EditOutcome {
-        self.revision = revision;
+        self.text.revision = revision;
         EditOutcome {
             revision,
             delta: Some(delta),
@@ -112,11 +123,7 @@ impl Document {
         value: &str,
     ) -> Result<EditOutcome, Rejection> {
         self.check_revision(expected)?;
-        let before = self
-            .text
-            .get(range.clone())
-            .ok_or(Rejection::InvalidRange)?;
-        if before == value {
+        if self.text.matches(range.clone(), value)? {
             return Ok(EditOutcome {
                 revision: expected,
                 delta: None,
@@ -125,7 +132,7 @@ impl Document {
         let next = self.next_revision()?;
         let change = Change {
             start: range.start,
-            before: before.into(),
+            before: self.text.chunks(range)?.collect(),
             after: value.into(),
         };
         self.history.truncate(self.cursor);
@@ -160,15 +167,16 @@ impl Document {
 
 #[test]
 fn exhausted_revision_allows_only_identical_replacements() {
-    let mut doc = Document::new(String::new());
-    doc.revision = Revision(u64::MAX - 3);
+    let mut doc = Document::new("");
+    doc.text.revision = Revision(u64::MAX - 3);
     let first = doc.replace(doc.revision(), 0..0, "ø").expect("insert");
     let second = doc.replace(first.revision, 2..2, "!").expect("append");
     doc.undo(second.revision).expect("leave redo available");
 
     let max = Revision(u64::MAX);
     let assert_unchanged = |doc: &Document| {
-        assert_eq!(doc.text(), "ø");
+        assert_eq!(doc.content().len_bytes(), 2);
+        assert!(doc.content().matches(0..2, "ø").expect("range"));
         assert_eq!(doc.revision(), max);
         assert!(doc.can_undo() && doc.can_redo());
     };

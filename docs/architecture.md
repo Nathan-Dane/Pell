@@ -29,6 +29,18 @@ deletions an empty new range. Undo swaps the ranges and Redo restores their
 direction. An identical replacement succeeds without a delta and preserves
 the revision and redo history. Refusals leave text and history unchanged.
 
+Document keeps Ropey private. The Git pin includes fixes for backing
+storage layout and ordering. Revisit it when a reviewed stable release
+includes both fixes. Only SIMD is enabled. Byte ranges preserve the BOM
+and original line endings, and reject endpoints inside a UTF-8 scalar.
+Streamed construction requires an explicit byte limit and rejects malformed
+or excess input. It does not change read-only file inspection.
+
+Borrow chunks from `Document::content()` for a checked range. Clone the
+`TextSnapshot` to retain that revision across edits. It shares unchanged
+storage and carries no session authority. Keep the actions snapshot for
+dispatch. History still owns the removed and inserted text of each edit.
+
 A control accepts state and emits intent. Keyboard, menus and authorized
 MCP clients use shared actions. Consent stays human-controlled. Keep
 shortcuts customizable and detect context conflicts. The gallery should

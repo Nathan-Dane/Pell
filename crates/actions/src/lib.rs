@@ -31,7 +31,7 @@ impl Session {
             .expect("session identifiers exhausted");
         Self {
             id,
-            document: Document::new(text),
+            document: Document::new(&text),
         }
     }
 

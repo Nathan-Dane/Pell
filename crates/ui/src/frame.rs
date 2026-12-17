@@ -12,6 +12,7 @@ const GAP: f32 = 10.;
 pub(super) const CLEAR: f32 = 16.;
 const NOTE_MEASURE: f32 = 596.;
 const GROUP: f32 = CONTROL_HEIGHT + 2. * ISLAND_INSET;
+const TASK_FOCUS_GAP: f32 = 4.;
 const MESSAGE_PAD: f32 = 10.;
 const MESSAGE_LINE: f32 = 16.;
 const MESSAGE_SIZE: f32 = 12.;
@@ -71,13 +72,13 @@ fn arrange(
     }
 }
 
-fn label_width(window: &Window, text: &'static str) -> Pixels {
+fn label_width(window: &Window, text: &'static str, run: &gpui::TextRun) -> Pixels {
     window
         .text_system()
         .shape_line(
             text.into(),
             px(MESSAGE_SIZE),
-            &[window.text_style().to_run(text.len())],
+            std::slice::from_ref(run),
             None,
         )
         .width
@@ -88,12 +89,19 @@ fn fits_inline(width: Pixels, message: Pixels) -> bool {
     message + px(EDGE + GAP) <= (width - px(HISTORY_WIDTH)) / 2.
 }
 
-fn measure_message(window: &Window, labels: [&'static str; 2]) -> (Size<Pixels>, bool) {
+fn measure_message(
+    window: &Window,
+    labels: [&'static str; 2],
+    status_weight: FontWeight,
+) -> (Size<Pixels>, bool) {
+    let style = window.text_style();
+    let mut runs = labels.map(|text| style.to_run(text.len()));
+    runs[0].font.weight = status_weight;
     let pad = px(2. * MESSAGE_PAD);
     let available = (window.viewport_size().width - px(2. * EDGE) - pad).max(px(1.));
-    let inline = label_width(window, labels[0])
-        + label_width(window, "·")
-        + label_width(window, labels[1])
+    let inline = label_width(window, labels[0], &runs[0])
+        + label_width(window, "·", &style.to_run("·".len()))
+        + label_width(window, labels[1], &runs[1])
         + px(12.)
         + pad;
     if fits_inline(window.viewport_size().width, inline) {
@@ -101,13 +109,13 @@ fn measure_message(window: &Window, labels: [&'static str; 2]) -> (Size<Pixels>,
     }
     let mut width = px(0.);
     let mut height = px(2. * MESSAGE_INSET);
-    for text in labels {
+    for (text, run) in labels.into_iter().zip(&runs) {
         let lines = window
             .text_system()
             .shape_text(
                 text.into(),
                 px(MESSAGE_SIZE),
-                &[window.text_style().to_run(text.len())],
+                std::slice::from_ref(run),
                 Some(available),
                 None,
             )
@@ -326,7 +334,12 @@ impl Host {
         } else {
             Icon::Source
         };
-        let (message, inline) = measure_message(window, [status, notice]);
+        let (status_color, status_weight) = if view.status_is_refusal {
+            (p.ink, FontWeight::MEDIUM)
+        } else {
+            (p.quiet, FontWeight::NORMAL)
+        };
+        let (message, inline) = measure_message(window, [status, notice], status_weight);
         let frame = arrange(
             window.viewport_size(),
             px(if lines.is_some() { NOTE_MEASURE } else { 730. }),
@@ -389,7 +402,8 @@ impl Host {
                     .line_height(px(MESSAGE_LINE))
                     .child(
                         div()
-                            .text_color(rgb(p.quiet))
+                            .text_color(rgb(status_color))
+                            .font_weight(status_weight)
                             .child(gpui::text!(id = "status", status)),
                     )
                     .when(inline, |el| {
@@ -440,7 +454,9 @@ impl Host {
                     }
                     page.child(
                         self.tracked_button(p, item, None, cx)
-                            .ml(px(-2.))
+                            // Keep the checkbox flush with prose in every focus state.
+                            .pl(px(TASK_FOCUS_GAP))
+                            .ml(px(-2. - TASK_FOCUS_GAP))
                             .flex_none(),
                     )
                 }

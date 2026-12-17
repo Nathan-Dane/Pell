@@ -626,9 +626,13 @@ fn gallery_reset_targets_the_enabled_task_only_while_discard_is_available() {
 #[test]
 fn only_forward_and_reverse_tab_enable_focus_cues() {
     for key in ["tab", "shift-tab"] {
-        assert!(is_traversal(&gpui::Keystroke::parse(key).unwrap()));
+        assert!(is_traversal(
+            &gpui::Keystroke::parse(key).expect("valid test key")
+        ));
     }
     for key in ["enter", "space", "a", "ctrl-tab", "alt-tab"] {
-        assert!(!is_traversal(&gpui::Keystroke::parse(key).unwrap()));
+        assert!(!is_traversal(
+            &gpui::Keystroke::parse(key).expect("valid test key")
+        ));
     }
 }

@@ -87,6 +87,8 @@ pub struct Presentation {
     pub modes: Vec<Control>,
     /// Persistent disclosure, independent of status messages and command availability.
     pub notice: Option<&'static str>,
+    /// Whether the current status explains a refused action.
+    pub status_is_refusal: bool,
     pub undo: Control,
     pub content: Content,
 }
@@ -219,6 +221,7 @@ impl Presenter {
         };
         match &self.0 {
             Model::Gallery(state) => Presentation {
+                status_is_refusal: false,
                 notice: None,
                 dark: state.dark,
                 modes: modes(state.source, None),
@@ -282,6 +285,7 @@ impl Presenter {
                 let status = editor.status(available);
                 Presentation {
                     dark: false,
+                    status_is_refusal: editor.message.is_some(),
                     notice: Some(if editor.is_copy() {
                         en::COPY_NOTICE
                     } else {

@@ -160,6 +160,7 @@ fn only_fixture_checkbox_changes_allow_note() {
 #[test]
 fn size_refusal_preserves_selection_and_redo() {
     let mut p = source();
+    assert!(!p.present().status_is_refusal);
     let notice = p.present().notice;
     assert_eq!(notice, Some("Changes stay in memory"));
     let limit = SAMPLE.len() * 2;
@@ -181,8 +182,10 @@ fn size_refusal_preserves_selection_and_redo() {
         panic!("expected source");
     };
     assert!(status.contains("size limit"));
+    assert!(p.present().status_is_refusal);
     assert_eq!(p.present().notice, notice);
     redo(&mut p);
+    assert!(!p.present().status_is_refusal);
     assert!(input(&p).text.ends_with('b'));
     undo(&mut p);
     undo(&mut p);

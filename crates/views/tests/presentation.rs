@@ -42,6 +42,62 @@ fn redo(presenter: &mut Presenter) {
 }
 
 #[test]
+fn source_fixture_switches_the_real_sample_and_protects_edits() {
+    let mut p = Presenter::source_fixture();
+    assert_eq!(input(&p).text, SAMPLE);
+    let note = p.present().view_destination().expect("view note");
+    assert_eq!(note.id, p.present().modes[0].id);
+    p.activate(note.activation.expect("note"));
+    let source = p.present().view_destination().expect("view source");
+    assert_eq!(source.id, p.present().modes[1].id);
+    p.activate(source.activation.expect("source"));
+    assert!(p.request_close().is_none());
+    p.replace_source(&input(&p), "!").expect("edit");
+    assert!(
+        p.present()
+            .view_destination()
+            .expect("note")
+            .activation
+            .is_none()
+    );
+    assert!(p.request_close().is_some());
+}
+
+#[test]
+fn held_document_controls_require_the_displayed_session_revision_and_view() {
+    let mut p = Presenter::sample(Session::new(SAMPLE.into()));
+    let task = first_toggle(&p);
+    let source = p
+        .present()
+        .view_destination()
+        .expect("source")
+        .activation
+        .expect("switch");
+    assert!(p.accepts_document_intent(task));
+    assert!(p.accepts_document_intent(source));
+    let other = Presenter::sample(Session::new(SAMPLE.into()));
+    assert!(!other.accepts_document_intent(task));
+    assert!(!other.accepts_document_intent(source));
+    p.activate(source);
+    assert!(!p.accepts_document_intent(task));
+    assert!(!p.accepts_document_intent(source));
+    mode(&mut p, 0);
+    p.activate(first_toggle(&p));
+    // Both controls remain enabled, but a release must not adopt a fresh revision.
+    assert!(
+        p.present()
+            .view_destination()
+            .expect("source")
+            .activation
+            .is_some()
+    );
+    assert!(!p.accepts_document_intent(source));
+    assert!(!p.accepts_document_intent(task));
+    p.activate(source);
+    assert!(p.source_input().is_none());
+}
+
+#[test]
 fn queued_input_expires_on_exit_selection_and_edit() {
     let mut p = source();
     let old = input(&p);
@@ -104,6 +160,8 @@ fn only_fixture_checkbox_changes_allow_note() {
 #[test]
 fn size_refusal_preserves_selection_and_redo() {
     let mut p = source();
+    let notice = p.present().notice;
+    assert_eq!(notice, Some("Changes stay in memory"));
     let limit = SAMPLE.len() * 2;
     let full = "a".repeat(limit);
     p.select_source(&input(&p), selection(SAMPLE.len(), 0))
@@ -123,6 +181,7 @@ fn size_refusal_preserves_selection_and_redo() {
         panic!("expected source");
     };
     assert!(status.contains("size limit"));
+    assert_eq!(p.present().notice, notice);
     redo(&mut p);
     assert!(input(&p).text.ends_with('b'));
     undo(&mut p);

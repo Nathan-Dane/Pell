@@ -1,4 +1,6 @@
-use super::{Editor, Palette, SourceInput};
+use super::{Editor, Insets, SourceInput};
+use crate::Palette;
+use crate::frame::CLEAR;
 use gpui::{
     App, Bounds, Pixels, Point, ShapedLine, TextAlign, TextRun, Window, fill, font, point, px, rgb,
     size,
@@ -28,11 +30,62 @@ struct Row {
     line: ShapedLine,
 }
 
+pub(super) fn clamp_offset(offset: Point<Pixels>, maximum: Point<Pixels>) -> Point<Pixels> {
+    point(
+        offset.x.clamp(px(0.), maximum.x),
+        offset.y.clamp(px(0.), maximum.y),
+    )
+}
+
+fn scroll_limit(
+    bounds: Bounds<Pixels>,
+    insets: Insets,
+    width: Pixels,
+    rows: usize,
+) -> Point<Pixels> {
+    point(
+        (insets.side + width + px(2. + CLEAR) - bounds.size.width).max(px(0.)),
+        (insets.start + px(rows as f32 * HEIGHT) + insets.end - bounds.size.height).max(px(0.)),
+    )
+}
+
+fn scroll_position(
+    offset: Point<Pixels>,
+    maximum: Point<Pixels>,
+    bounds: Bounds<Pixels>,
+    insets: Insets,
+    caret: Option<Point<Pixels>>,
+) -> Point<Pixels> {
+    let Some(caret) = caret else {
+        return clamp_offset(offset, maximum);
+    };
+    let reveal = |at: Pixels, low: Pixels, high: Pixels| at - at.clamp(low, high.max(low));
+    let adjustment = point(
+        reveal(
+            caret.x,
+            bounds.left() + px(CLEAR),
+            bounds.right() - px(CLEAR + 2.),
+        ),
+        reveal(
+            caret.y,
+            bounds.top() + insets.above,
+            bounds.bottom() - insets.below - px(HEIGHT),
+        ),
+    );
+    clamp_offset(offset + adjustment, maximum)
+}
+
+fn tracked_caret(tracking: bool, input: &SourceInput) -> Option<usize> {
+    (tracking || input.marked.is_some()).then_some(input.selection.head.byte)
+}
+
 pub(super) struct Layout {
     palette: Palette,
     rows: Vec<Row>,
     bounds: Bounds<Pixels>,
+    insets: Insets,
     pub offset: Point<Pixels>,
+    pub maximum: Point<Pixels>,
 }
 
 impl Layout {
@@ -63,27 +116,30 @@ impl Layout {
                     underline: None,
                     strikethrough: None,
                 };
-                let line = window.text_system().shape_line(
-                    text.to_owned().into(),
-                    px(pell_design::BODY_SIZE),
-                    &[run],
-                    None,
-                );
+                let line =
+                    window
+                        .text_system()
+                        .shape_line(text.to_owned().into(), px(14.), &[run], None);
                 Row { source, line }
             })
-            .collect();
+            .collect::<Vec<_>>();
+        let insets = editor.insets;
+        let width = rows
+            .iter()
+            .map(|row| row.line.width)
+            .max()
+            .unwrap_or_default();
+        let maximum = scroll_limit(bounds, insets, width, rows.len());
         let mut layout = Self {
             palette,
             rows,
             bounds,
+            insets,
+            maximum,
             offset: editor.offset,
         };
-        let caret = layout.position(input.selection.head.byte);
-        let reveal = |at: Pixels, low: Pixels, high: Pixels| {
-            (at - high).max(px(0.)) + (at - low).min(px(0.))
-        };
-        layout.offset.x += reveal(caret.x, bounds.left(), bounds.right() - px(2.));
-        layout.offset.y += reveal(caret.y, bounds.top(), bounds.bottom() - px(HEIGHT));
+        let caret = tracked_caret(editor.track_caret, input).map(|byte| layout.position(byte));
+        layout.offset = scroll_position(editor.offset, maximum, bounds, insets, caret);
         layout
     }
 
@@ -96,7 +152,11 @@ impl Layout {
     }
 
     fn origin(&self, row: usize) -> Point<Pixels> {
-        self.bounds.origin - self.offset + point(px(0.), px(row as f32 * HEIGHT))
+        self.bounds.origin - self.offset
+            + point(
+                self.insets.side,
+                self.insets.start + px(row as f32 * HEIGHT),
+            )
     }
 
     fn position(&self, byte: usize) -> Point<Pixels> {
@@ -121,8 +181,8 @@ impl Layout {
     }
 
     pub fn hit(&self, pos: Point<Pixels>) -> Option<usize> {
-        let local = self.bounds.localize(&pos)?;
-        let index = ((local.y + self.offset.y) / px(HEIGHT)) as usize;
+        self.bounds.localize(&pos)?;
+        let index = ((pos.y - self.origin(0).y) / px(HEIGHT)) as usize;
         Some(self.closest(index.min(self.rows.len() - 1), pos.x))
     }
 
@@ -202,6 +262,76 @@ impl Layout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resize_and_stacked_status_protect_tracked_and_marked_carets() {
+        let mut presenter = pell_views::presentation::Presenter::source_fixture();
+        let input = presenter.source_input().expect("source");
+        assert_eq!(tracked_caret(false, &input), None);
+        assert_eq!(tracked_caret(true, &input), Some(input.selection.head.byte));
+        presenter
+            .mark_source(&input, None, "文", None)
+            .expect("preedit");
+        let marked = presenter.source_input().expect("marked input");
+        assert_eq!(
+            tracked_caret(false, &marked),
+            Some(marked.selection.head.byte)
+        );
+
+        let small = Bounds::new(point(px(0.), px(0.)), size(px(430.), px(390.)));
+        let mut insets = Insets {
+            side: px(16.),
+            start: px(67.),
+            end: px(74.),
+            above: px(67.),
+            below: px(74.),
+        };
+        let rows = source_rows(&"x\n".repeat(12)).count();
+        let caret = point(px(516.), insets.start + px((rows - 1) as f32 * HEIGHT));
+        let maximum = scroll_limit(small, insets, px(500.), rows);
+        let offset = scroll_position(Point::default(), maximum, small, insets, Some(caret));
+        assert_eq!(caret.x - offset.x, small.right() - px(CLEAR + 2.));
+        assert_eq!(
+            caret.y - offset.y,
+            small.bottom() - insets.below - px(HEIGHT)
+        );
+
+        // A refusal changes only the space occupied by the disclosure and history.
+        insets.below = px(124.);
+        insets.end = insets.below;
+        let maximum = scroll_limit(small, insets, px(500.), rows);
+        let adjusted = scroll_position(offset, maximum, small, insets, Some(caret - offset));
+        assert_eq!(adjusted, offset + point(px(0.), px(50.)));
+        assert_eq!(
+            scroll_position(offset, maximum, small, insets, None),
+            offset
+        );
+    }
+
+    #[test]
+    fn idle_scroll_keeps_terminal_empty_row_until_caret_moves() {
+        let bounds = Bounds::new(point(px(30.), px(50.)), size(px(430.), px(390.)));
+        let insets = Insets {
+            side: px(16.),
+            start: px(89.),
+            end: px(132.),
+            above: px(67.),
+            below: px(74.),
+        };
+        let rows = source_rows(&"x\r\n".repeat(30)).count();
+        let maximum = scroll_limit(bounds, insets, px(800.), rows);
+        let bottom = scroll_position(point(px(0.), px(10000.)), maximum, bounds, insets, None);
+        let first = bounds.origin + point(insets.side, insets.start) - bottom;
+        assert_eq!(first.y + px(31. * HEIGHT), bounds.bottom() - insets.end);
+        assert_eq!(
+            scroll_position(bottom, maximum, bounds, insets, None),
+            bottom
+        );
+        let revealed = scroll_position(bottom, maximum, bounds, insets, Some(first));
+        assert_eq!(first.y + bottom.y - revealed.y, bounds.top() + insets.above);
+        assert_eq!(maximum.x, px(404.));
+        assert_eq!(scroll_limit(bounds, insets, px(0.), 1), Point::default());
+    }
 
     #[test]
     fn both_halves_of_the_last_glyph_are_reachable() {

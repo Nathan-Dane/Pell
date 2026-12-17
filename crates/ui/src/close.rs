@@ -10,6 +10,7 @@ pub(super) struct Dialog {
 
 impl Host {
     pub(super) fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.press = None;
         self.end_input(window, cx);
         let Screen::Example(presenter) = &mut self.screen else {
             return;

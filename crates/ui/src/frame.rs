@@ -1,0 +1,653 @@
+use super::{ControlId, Host, Palette, Screen, application, heading, island};
+use gpui::{
+    Bounds, ClickEvent, Context, Div, FocusHandle, FontWeight, MouseButton, Pixels, Size, Stateful,
+    Window, div, prelude::*, px, rgb, size,
+};
+use pell_design::{CONTROL_HEIGHT, ISLAND_INSET, LABEL_SIZE, SOURCE_LINE_HEIGHT};
+use pell_views::presentation::{Content, Intent, Line, Presentation, Presenter, SourceInput};
+
+const EDGE: f32 = 14.;
+const TOP: f32 = 11.;
+const GAP: f32 = 10.;
+pub(super) const CLEAR: f32 = 16.;
+const NOTE_MEASURE: f32 = 596.;
+const GROUP: f32 = CONTROL_HEIGHT + 2. * ISLAND_INSET;
+const MESSAGE_PAD: f32 = 10.;
+const MESSAGE_LINE: f32 = 18.;
+
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) struct Insets {
+    pub side: Pixels,
+    pub start: Pixels,
+    pub end: Pixels,
+    pub above: Pixels,
+    pub below: Pixels,
+}
+
+struct Frame {
+    insets: Insets,
+    history_left: Pixels,
+    history_bottom: Pixels,
+}
+
+fn arrange(
+    client: Size<Pixels>,
+    measure: Pixels,
+    has_view: bool,
+    history: Pixels,
+    message: Size<Pixels>,
+) -> Frame {
+    let edge = px(EDGE);
+    let center = (client.width - history) / 2.;
+    let limit = client.width - edge - message.width - px(GAP) - history;
+    let (history_left, history_bottom) = if limit < edge {
+        (center, edge + message.height + px(GAP))
+    } else {
+        (center.min(limit), edge)
+    };
+    let above = px(CLEAR) + if has_view { px(TOP + GROUP) } else { px(0.) };
+    let below = (history_bottom + px(GROUP)).max(edge + message.height) + px(CLEAR);
+    let start = (client.width * 0.085).clamp(px(89.), px(116.));
+    let end = px(132.);
+    let compact = client.height < start + end + px(8. * SOURCE_LINE_HEIGHT);
+    let margin = if client.width < px(NOTE_MEASURE + 48.) {
+        px(16.)
+    } else {
+        px(24.)
+    };
+    Frame {
+        insets: Insets {
+            side: ((client.width - measure) / 2.).max(margin),
+            start: if compact { above } else { start.max(above) },
+            end: if compact { below } else { end.max(below) },
+            above,
+            below,
+        },
+        history_left,
+        history_bottom,
+    }
+}
+
+fn label_width(window: &Window, text: &'static str) -> Pixels {
+    window
+        .text_system()
+        .shape_line(
+            text.into(),
+            px(LABEL_SIZE),
+            &[window.text_style().to_run(text.len())],
+            None,
+        )
+        .width
+        .ceil()
+}
+
+fn message_size(window: &Window, labels: [&'static str; 2]) -> Size<Pixels> {
+    let pad = px(2. * MESSAGE_PAD);
+    let available = (window.viewport_size().width - px(2. * EDGE) - pad).max(px(1.));
+    let mut width = px(0.);
+    let mut height = px(2. * ISLAND_INSET);
+    for text in labels {
+        let lines = window
+            .text_system()
+            .shape_text(
+                text.into(),
+                px(LABEL_SIZE),
+                &[window.text_style().to_run(text.len())],
+                Some(available),
+                None,
+            )
+            .expect("shape document disclosure");
+        for line in lines {
+            let measured = line.size(px(MESSAGE_LINE));
+            width = width.max(measured.width.ceil().min(available));
+            height += measured.height;
+        }
+    }
+    size(width + pad, height)
+}
+
+// GPUI retains mouse-down across frames but dispatches to the latest listener.
+// Keep the original intent until release, independently of the rendered button.
+pub(super) struct Press {
+    id: ControlId,
+    intent: Intent,
+}
+
+impl Press {
+    fn release(self, presenter: &Presenter, id: ControlId, focused: bool) -> Option<Intent> {
+        (focused && self.id == id && presenter.accepts_document_intent(self.intent))
+            .then_some(self.intent)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum AccessibleFocus {
+    Application,
+    Source,
+    Button(Intent),
+}
+
+impl AccessibleFocus {
+    fn begin(
+        self,
+        presenter: &Presenter,
+        already_focused: bool,
+        press: &mut Option<Press>,
+    ) -> bool {
+        let available = match self {
+            Self::Application => presenter.is_editable(),
+            Self::Source => presenter.source_input().is_some(),
+            Self::Button(intent) => presenter.accepts_document_intent(intent),
+        };
+        if already_focused || !available {
+            return false;
+        }
+        // GPUI can coalesce a departure and return before blur observers run.
+        *press = None;
+        true
+    }
+
+    pub(super) fn track(
+        self,
+        element: Stateful<Div>,
+        focus: &FocusHandle,
+        cx: &Context<Host>,
+    ) -> Stateful<Div> {
+        let host = cx.weak_entity();
+        let focus = focus.clone();
+        element.track_focus(&focus).on_a11y_action(
+            gpui::accesskit::Action::Focus,
+            move |_, window, cx| {
+                let _ = host.update(cx, |host, cx| {
+                    if host.dialog.is_none()
+                        && let Screen::Example(presenter) = &host.screen
+                        && self.begin(presenter, focus.is_focused(window), &mut host.press)
+                    {
+                        // Even a return to Source can precede the previous blur.
+                        host.end_input(window, cx);
+                        // A matching action listener replaces GPUI's default Focus.
+                        host.focus_control(&focus, window, cx);
+                    }
+                });
+            },
+        )
+    }
+}
+
+#[derive(PartialEq)]
+pub(super) struct NoteFocus {
+    id: ControlId,
+    size: Size<Pixels>,
+    insets: Insets,
+}
+
+fn reveal_task(task: Bounds<Pixels>, client: Bounds<Pixels>, insets: Insets) -> Pixels {
+    let top = client.top() + insets.above;
+    let last_top = client.bottom() - insets.below - task.size.height;
+    task.top().clamp(top, last_top.max(top)) - task.top()
+}
+
+// Keep a surviving invoker. Otherwise choose a visible enabled neighbor.
+// None denotes the Source editor.
+fn focus_target(view: &Presentation, invoker: Option<ControlId>) -> Option<ControlId> {
+    let redo = match &view.content {
+        Content::Note { lines, redo, .. } => {
+            if lines.iter().any(|line| {
+                matches!(line, Line::Task(item) if Some(item.id) == invoker && item.activation.is_some())
+            }) {
+                return invoker;
+            }
+            redo
+        }
+        Content::Source { redo, .. } => redo,
+        Content::Gallery { .. } => return None,
+    };
+    for (item, counterpart) in [(&view.undo, redo), (redo, &view.undo)] {
+        if Some(item.id) == invoker {
+            if item.activation.is_some() {
+                return invoker;
+            }
+            if counterpart.activation.is_some() {
+                return Some(counterpart.id);
+            }
+        }
+    }
+    if matches!(view.content, Content::Note { .. }) {
+        return view
+            .view_destination()
+            .filter(|item| item.activation.is_some())
+            .map(|item| item.id);
+    }
+    None
+}
+
+impl Host {
+    pub(super) fn focus_document(
+        &mut self,
+        view: &Presentation,
+        invoker: Option<ControlId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(id) = focus_target(view, invoker) {
+            window.focus(self.button_focus(id, cx), cx);
+        } else {
+            self.focus_editor(window, cx);
+        }
+    }
+
+    pub(super) fn begin_press(
+        &mut self,
+        id: ControlId,
+        intent: Intent,
+        button: MouseButton,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.press = None;
+        if self.dialog.is_none()
+            && let Screen::Example(presenter) = &self.screen
+            && presenter.accepts_document_intent(intent)
+        {
+            // Overlay presses are inside the full-client editor. Retire its
+            // handler before GPUI transfers focus in the bubble phase.
+            self.end_input(window, cx);
+            if button == MouseButton::Left {
+                self.press = Some(Press { id, intent });
+            }
+        } else {
+            window.prevent_default();
+            cx.stop_propagation();
+        }
+    }
+
+    pub(super) fn document_click(
+        &mut self,
+        id: ControlId,
+        intent: Intent,
+        event: &ClickEvent,
+        window: &Window,
+    ) -> Option<Intent> {
+        let Screen::Example(presenter) = &self.screen else {
+            return None;
+        };
+        let press = self.press.take();
+        match event {
+            ClickEvent::Mouse(click) => {
+                let focused = self.buttons.get(&id)?.is_focused(window);
+                if click.up.button != MouseButton::Left {
+                    return None;
+                }
+                press?.release(presenter, id, focused)
+            }
+            ClickEvent::Keyboard(_) | ClickEvent::Touch(_) => {
+                presenter.accepts_document_intent(intent).then_some(intent)
+            }
+        }
+    }
+
+    pub(super) fn document_frame(
+        &mut self,
+        p: Palette,
+        view: Presentation,
+        input: Option<SourceInput>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let destination = view.view_destination();
+        let notice = view.notice.expect("editable document disclosure");
+        let (lines, redo, status) = match view.content {
+            Content::Note {
+                lines,
+                redo,
+                status,
+            } => (Some(lines), redo, status),
+            Content::Source { redo, status, .. } => (None, redo, status),
+            Content::Gallery { .. } => unreachable!("catalog has its own surface"),
+        };
+        let history = [view.undo, redo];
+        let widths = history.each_ref().map(|item| {
+            (label_width(window, item.label) + px(2. * (super::BUTTON_PADDING + 2.)))
+                .max(px(CONTROL_HEIGHT))
+        });
+        let history_width = widths[0] + widths[1] + px(2. * ISLAND_INSET + super::BUTTON_GAP);
+        let message = message_size(window, [status, notice]);
+        let frame = arrange(
+            window.viewport_size(),
+            px(if lines.is_some() { NOTE_MEASURE } else { 730. }),
+            destination.is_some(),
+            history_width,
+            message,
+        );
+        let body = if let Some(lines) = lines {
+            self.note(p, lines, frame.insets, window, cx)
+        } else {
+            self.note_focus = None;
+            self.editor
+                .render(input.expect("active source"), frame.insets, window, cx)
+        };
+        AccessibleFocus::Application
+            .track(application("document", p), &self.focus, cx)
+            .capture_key_down(cx.listener(|host, event: &gpui::KeyDownEvent, _, _| {
+                if event.keystroke.key == "tab" {
+                    host.press = None;
+                }
+            }))
+            .overflow_hidden()
+            .child(body)
+            .when_some(destination, |root, item| {
+                root.child(
+                    island(p)
+                        .absolute()
+                        .top(px(TOP))
+                        .right(px(EDGE))
+                        .child(self.tracked_button(p, item, cx)),
+                )
+            })
+            .child(
+                island(p)
+                    .absolute()
+                    .left(frame.history_left)
+                    .bottom(frame.history_bottom)
+                    .flex_nowrap()
+                    .children(
+                        history
+                            .into_iter()
+                            .zip(widths)
+                            .map(|(item, width)| self.tracked_button(p, item, cx).w(width)),
+                    ),
+            )
+            .child(
+                island(p)
+                    .absolute()
+                    .right(px(EDGE))
+                    .bottom(px(EDGE))
+                    .w(message.width)
+                    .px(px(MESSAGE_PAD))
+                    .flex_col()
+                    .flex_nowrap()
+                    .items_end()
+                    .gap(px(0.))
+                    .text_size(px(LABEL_SIZE))
+                    .line_height(px(MESSAGE_LINE))
+                    .child(
+                        div()
+                            .text_color(rgb(p.quiet))
+                            .child(gpui::text!(id = "status", status)),
+                    )
+                    .child(gpui::text!(id = "notice", notice)),
+            )
+    }
+
+    fn note(
+        &mut self,
+        p: Palette,
+        lines: Vec<Line>,
+        insets: Insets,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let mut page = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .px(insets.side)
+            .pt(insets.start)
+            .pb(insets.end);
+        let mut focused = None;
+        for (index, line) in lines.into_iter().enumerate() {
+            page = match line {
+                Line::Heading(title) => page.child(
+                    heading(title)
+                        .text_size(px(32.))
+                        .font_weight(FontWeight::SEMIBOLD),
+                ),
+                Line::Task(item) => {
+                    if item.activation.is_some()
+                        && self.button_focus(item.id, cx).is_focused(window)
+                    {
+                        focused = Some((
+                            index,
+                            NoteFocus {
+                                id: item.id,
+                                size: window.viewport_size(),
+                                insets,
+                            },
+                        ));
+                    }
+                    page.child(div().flex().child(self.tracked_button(p, item, cx)))
+                }
+                Line::Paragraph(i, text) => page.child(
+                    div()
+                        .mb_2()
+                        .text_color(rgb(p.quiet))
+                        .child(gpui::text!(id = ("paragraph", i), text)),
+                ),
+            };
+        }
+        // Reveal only on focus or geometry changes, leaving wheel reading alone.
+        let previous = self.note_focus.take();
+        if let Some((index, focus)) = focused {
+            if previous.as_ref() != Some(&focus) {
+                let scroll = self.note_scroll.clone();
+                page = page.on_children_prepainted(move |children, window, _| {
+                    let delta = reveal_task(children[index], scroll.bounds(), insets);
+                    if delta != px(0.) {
+                        let mut offset = scroll.offset();
+                        offset.y += delta;
+                        scroll.set_offset(offset);
+                        window.request_animation_frame();
+                    }
+                });
+            }
+            self.note_focus = Some(focus);
+        }
+        div()
+            .id("note-viewport")
+            .track_scroll(&self.note_scroll)
+            .size_full()
+            .overflow_y_scroll()
+            .child(page)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accessible_root_round_trip_retires_composition_before_repaint() {
+        let mut presenter = Presenter::source_fixture();
+        let input = presenter.source_input().expect("source");
+        presenter
+            .mark_source(&input, None, "文", None)
+            .expect("preedit");
+        let marked = presenter.source_input().expect("marked input");
+        let mut press = None;
+        assert!(!AccessibleFocus::Source.begin(&presenter, true, &mut press));
+        assert!(presenter.source_input().expect("source").marked.is_some());
+
+        // The root takes focus and Source returns without an intervening blur.
+        assert!(AccessibleFocus::Application.begin(&presenter, false, &mut press));
+        presenter
+            .cancel_source(&marked)
+            .expect("retire original input");
+        assert!(AccessibleFocus::Source.begin(&presenter, false, &mut press));
+        let fresh = presenter.source_input().expect("refocused source");
+        assert!(fresh.marked.is_none());
+        assert_eq!(
+            presenter.replace_source(&marked, "late"),
+            Err(pell_views::presentation::Rejection::Stale)
+        );
+        presenter.replace_source(&fresh, "!").expect("fresh input");
+    }
+
+    #[test]
+    fn accessible_focus_away_and_back_interrupts_only_the_held_press() {
+        let mut presenter = Presenter::source_fixture();
+        let input = presenter.source_input().expect("source");
+        presenter.replace_source(&input, "!").expect("edit");
+        let undo = presenter.present().undo;
+        let intent = undo.activation.expect("undo");
+        let button = AccessibleFocus::Button(intent);
+        let down = || {
+            Some(Press {
+                id: undo.id,
+                intent,
+            })
+        };
+        let mut press = down();
+        assert!(!button.begin(&presenter, true, &mut press));
+        assert!(press.is_some());
+        // No key, document change, or paint between the two Focus requests.
+        assert!(AccessibleFocus::Source.begin(&presenter, false, &mut press));
+        assert!(press.is_none());
+        assert!(button.begin(&presenter, false, &mut press));
+        let release = |press: Press| press.release(&presenter, undo.id, true);
+        assert!(press.take().and_then(release).is_none());
+        let fresh = down().and_then(release).expect("fresh click");
+        presenter.activate(fresh);
+        assert!(presenter.present().undo.activation.is_none());
+        assert!(!button.begin(&presenter, false, &mut press));
+    }
+
+    #[test]
+    fn stale_overlay_presses_do_not_retarget_the_latest_undo() {
+        let mut presenter = Presenter::source_fixture();
+        let note = presenter.present().view_destination().expect("note");
+        let view_press = Press {
+            id: note.id,
+            intent: note.activation.expect("note"),
+        };
+        let input = presenter.source_input().expect("source");
+        presenter.replace_source(&input, "!").expect("edit");
+        let undo = presenter.present().undo;
+        let press = Press {
+            id: undo.id,
+            intent: undo.activation.expect("undo"),
+        };
+        let input = presenter.source_input().expect("source");
+        presenter.replace_source(&input, "?").expect("second edit");
+        let current = presenter.present().undo;
+        assert!(current.activation.is_some());
+        assert!(press.release(&presenter, current.id, true).is_none());
+        assert!(view_press.release(&presenter, note.id, true).is_none());
+        let held = Press {
+            id: current.id,
+            intent: current.activation.expect("current undo"),
+        };
+        let input = presenter.source_input().expect("source");
+        presenter
+            .mark_source(&input, None, "文", None)
+            .expect("preedit");
+        assert!(held.release(&presenter, current.id, false).is_none());
+        assert!(presenter.source_input().expect("source").marked.is_some());
+    }
+
+    #[test]
+    fn focus_follows_the_view_and_exhausted_history() {
+        let mut p = Presenter::source_fixture();
+        let note = p.present().view_destination().expect("note");
+        p.activate(note.activation.expect("note"));
+        let view = p.present();
+        let source = view.view_destination().expect("source");
+        assert_eq!(focus_target(&view, Some(note.id)), Some(source.id));
+        let Content::Note { lines, .. } = view.content else {
+            unreachable!()
+        };
+        let task = lines
+            .into_iter()
+            .find_map(|line| match line {
+                Line::Task(item) => Some(item),
+                _ => None,
+            })
+            .expect("task");
+        p.activate(task.activation.expect("toggle"));
+        assert_eq!(focus_target(&p.present(), Some(task.id)), Some(task.id));
+        let undo = p.present().undo;
+        p.activate(undo.activation.expect("undo"));
+        let view = p.present();
+        let Content::Note { redo, .. } = &view.content else {
+            unreachable!()
+        };
+        assert_eq!(focus_target(&view, Some(undo.id)), Some(redo.id));
+        p.activate(redo.activation.expect("redo"));
+        assert_eq!(focus_target(&p.present(), Some(redo.id)), Some(undo.id));
+        p.activate(
+            p.present()
+                .view_destination()
+                .expect("source")
+                .activation
+                .expect("switch"),
+        );
+        assert_eq!(focus_target(&p.present(), Some(source.id)), None);
+    }
+
+    #[test]
+    fn note_task_reveal_clears_both_islands() {
+        let client = Bounds::new(gpui::point(px(0.), px(0.)), size(px(430.), px(390.)));
+        let insets = arrange(
+            client.size,
+            px(NOTE_MEASURE),
+            true,
+            px(130.),
+            size(px(220.), px(44.)),
+        )
+        .insets;
+        let delta = |y| {
+            reveal_task(
+                Bounds::new(gpui::point(px(16.), px(y)), size(px(180.), px(32.))),
+                client,
+                insets,
+            )
+        };
+        assert_eq!(delta(20.), px(47.));
+        assert_eq!(delta(200.), px(0.));
+        assert_eq!(delta(320.), px(-36.));
+    }
+
+    #[test]
+    fn history_shifts_before_stacking_and_keeps_the_last_line_clear() {
+        let frame = |width, message| {
+            arrange(
+                size(px(width), px(510.)),
+                px(730.),
+                true,
+                px(130.),
+                size(px(message), px(44.)),
+            )
+        };
+        let wide = frame(1440., 200.);
+        assert_eq!(wide.history_left, px(655.));
+        assert_eq!(wide.insets.side, px(355.));
+        assert_eq!(wide.insets.start, px(116.));
+        assert_eq!(wide.insets.end, px(132.));
+        assert_eq!(frame(740., 200.).insets.side, px(24.));
+        let shifted = frame(430., 200.);
+        assert_eq!(shifted.history_left, px(76.));
+        assert_eq!(shifted.history_bottom, px(14.));
+        assert_eq!(shifted.insets.start, px(89.));
+        let stacked = frame(430., 310.);
+        assert_eq!(stacked.history_left, px(150.));
+        assert_eq!(stacked.history_bottom, px(68.));
+        assert!(stacked.insets.end >= stacked.history_bottom + px(GROUP + CLEAR));
+    }
+
+    #[test]
+    fn compact_clearance_tracks_only_present_groups() {
+        let compact = |has_view| {
+            arrange(
+                size(px(430.), px(390.)),
+                px(596.),
+                has_view,
+                px(130.),
+                size(px(220.), px(44.)),
+            )
+            .insets
+        };
+        assert_eq!(compact(true).start, px(67.));
+        assert_eq!(compact(false).start, px(16.));
+        assert_eq!(compact(true).side, px(16.));
+        assert_eq!(compact(true).end, px(74.));
+    }
+}

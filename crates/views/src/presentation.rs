@@ -37,6 +37,10 @@ enum Model {
 pub struct Intent(Action);
 
 impl Intent {
+    pub fn is_document(self) -> bool {
+        matches!(self.0, Action::Edit(..) | Action::Source(Some(_), _))
+    }
+
     /// Late inspection clicks must not interrupt the editor's live composition.
     pub fn is_inspection(self) -> bool {
         matches!(self.0, Action::EditCopy(_) | Action::Page { .. })
@@ -45,7 +49,7 @@ impl Intent {
 
 #[derive(Clone, Copy)]
 enum Action {
-    Source(bool),
+    Source(Option<Snapshot>, bool),
     Edit(Snapshot, EditIntent),
     Dark(bool),
     ExampleTask,
@@ -81,6 +85,7 @@ impl Control {
 pub struct Presentation {
     pub dark: bool,
     pub modes: Vec<Control>,
+    /// Persistent disclosure, independent of status messages and command availability.
     pub notice: Option<&'static str>,
     pub undo: Control,
     pub content: Content,
@@ -108,6 +113,27 @@ pub enum Content {
     },
 }
 
+impl Presentation {
+    /// The other representation, retaining its original identity and availability.
+    pub fn view_destination(&self) -> Option<Control> {
+        let label = match self.content {
+            Content::Note { .. } => en::VIEW_SOURCE,
+            Content::Source { .. } => en::VIEW_NOTE,
+            Content::Gallery { .. } => return None,
+        };
+        let mode = self
+            .modes
+            .iter()
+            .find(|mode| matches!(mode.state, State::Selected(false)))?;
+        Some(Control {
+            id: mode.id,
+            label,
+            activation: mode.activation,
+            state: State::Normal,
+        })
+    }
+}
+
 pub enum Line {
     Heading(&'static str),
     Paragraph(usize, &'static str),
@@ -115,6 +141,30 @@ pub enum Line {
 }
 
 impl Presenter {
+    pub fn source_fixture() -> Self {
+        let mut presenter = Self::sample(pell_actions::Session::new(SAMPLE.into()));
+        let view = presenter
+            .present()
+            .view_destination()
+            .expect("sample source");
+        presenter.activate(view.activation.expect("available source"));
+        presenter
+    }
+
+    /// Validate a displayed action before transferring native input or focus.
+    pub fn accepts_document_intent(&self, Intent(action): Intent) -> bool {
+        let Model::Editor(editor) = &self.0 else {
+            return false;
+        };
+        let snapshot = match action {
+            Action::Source(Some(snapshot), source) if source != editor.in_source() => snapshot,
+            Action::Edit(_, EditIntent::Toggle(_)) if editor.in_source() => return false,
+            Action::Edit(snapshot, _) => snapshot,
+            _ => return false,
+        };
+        editor.close.is_none() && snapshot == editor.session.snapshot()
+    }
+
     pub fn gallery(state: Gallery) -> Self {
         Self(Model::Gallery(state))
     }
@@ -129,13 +179,17 @@ impl Presenter {
 
     pub fn activate(&mut self, Intent(action): Intent) {
         match (&mut self.0, action) {
-            (Model::Editor(editor), Action::Source(value)) => editor.switch(value),
+            (Model::Editor(editor), Action::Source(Some(snapshot), value))
+                if snapshot == editor.session.snapshot() =>
+            {
+                editor.switch(value)
+            }
             (Model::Editor(editor), Action::Edit(snapshot, edit)) => {
                 if editor.edit(snapshot, edit).is_err() {
                     editor.message = Some(en::CONFLICT);
                 }
             }
-            (Model::Gallery(state), Action::Source(value)) => state.source = value,
+            (Model::Gallery(state), Action::Source(None, value)) => state.source = value,
             (Model::Gallery(state), Action::Dark(value)) => state.dark = value,
             (Model::Gallery(state), Action::ExampleTask) => state.done = !state.done,
             (Model::Gallery(state), Action::DiscardExample) => {
@@ -147,19 +201,19 @@ impl Presenter {
     }
 
     pub fn present(&self) -> Presentation {
-        let modes = |source: bool| {
+        let modes = |source: bool, snapshot| {
             vec![
                 Control::new(
                     "note",
                     en::NOTE,
                     State::Selected(!source),
-                    Some(Action::Source(false)),
+                    Some(Action::Source(snapshot, false)),
                 ),
                 Control::new(
                     "source",
                     en::SOURCE,
                     State::Selected(source),
-                    Some(Action::Source(true)),
+                    Some(Action::Source(snapshot, true)),
                 ),
             ]
         };
@@ -167,7 +221,7 @@ impl Presenter {
             Model::Gallery(state) => Presentation {
                 notice: None,
                 dark: state.dark,
-                modes: modes(state.source),
+                modes: modes(state.source, None),
                 undo: Control::new("undo", en::UNDO, State::Normal, None),
                 content: Content::Gallery {
                     title: gallery::CONTROLS,
@@ -210,7 +264,7 @@ impl Presenter {
                 let modes = if editor.is_copy() {
                     Vec::new()
                 } else {
-                    let mut controls = modes(editor.in_source());
+                    let mut controls = modes(editor.in_source(), Some(snapshot));
                     if !available {
                         controls[0].activation = None;
                     }
@@ -228,7 +282,11 @@ impl Presenter {
                 let status = editor.status(available);
                 Presentation {
                     dark: false,
-                    notice: editor.is_copy().then_some(en::COPY_NOTICE),
+                    notice: Some(if editor.is_copy() {
+                        en::COPY_NOTICE
+                    } else {
+                        en::SAMPLE_NOTICE
+                    }),
                     modes,
                     undo: history("undo", en::UNDO, doc.can_undo(), EditIntent::Undo),
                     content: if editor.in_source() {

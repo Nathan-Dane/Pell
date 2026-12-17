@@ -1,9 +1,12 @@
 pub const NOTE: &str = "Note";
 pub const SOURCE: &str = "Source";
+pub const VIEW_SOURCE: &str = "View Source";
+pub const VIEW_NOTE: &str = "View Note";
 pub const EDITOR: &str = "Sample source editor";
 pub const UNDO: &str = "Undo";
 pub const REDO: &str = "Redo";
-pub const SAMPLE: &str = "Sample note   ·   Changes stay in memory";
+pub const SAMPLE: &str = "Sample note";
+pub const SAMPLE_NOTICE: &str = "Changes stay in memory";
 pub const CONFLICT: &str = "The document changed. Please try again.";
 pub const TOO_LONG: &str = "This edit would exceed the sample size limit.";
 pub const COPY_FAILED: &str = "Could not confirm the copy. The text is unchanged.";

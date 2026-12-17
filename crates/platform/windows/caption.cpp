@@ -75,7 +75,7 @@ extern "C" Metrics pell_caption(INT_PTR handle, int width, int height, int clear
             bar.ResetToDefault();
             return {};
         }
-        const int left = std::min((client.right-width)/2, room-clearance-width);
+        const int left = std::min<int>((client.right - width) / 2, room - clearance - width);
         Windows::Graphics::RectInt32 drag{left,0,width,std::min(height,bounds.height)};
         bar.SetDragRectangles({drag});
         return bounds;

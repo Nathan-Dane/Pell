@@ -1,22 +1,61 @@
 //! The shared mutation path. Callers must authorize access before dispatch.
-pub use pell_document::{Document, Rejection, Revision};
+pub use pell_document::Rejection;
+use pell_document::{Document, Revision};
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// An input target captured at presentation time, valid only in this process.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Snapshot {
+    session: u64,
+    revision: Revision,
+}
+
+pub struct Session {
+    id: u64,
+    document: Document,
+}
+
+impl Session {
+    pub fn new(text: String) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .expect("session identifiers exhausted");
+        Self {
+            id,
+            document: Document::new(text),
+        }
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            session: self.id,
+            revision: self.document.revision(),
+        }
+    }
+
+    pub fn document(&self) -> &Document {
+        &self.document
+    }
+
+    pub fn apply(&mut self, expected: Snapshot, edit: Edit<'_>) -> Result<Snapshot, Rejection> {
+        if expected.session != self.id {
+            return Err(Rejection::Stale);
+        }
+        let revision = expected.revision;
+        match edit {
+            Edit::Replace { range, value } => self.document.replace(revision, range, value),
+            Edit::Undo => self.document.undo(revision),
+            Edit::Redo => self.document.redo(revision),
+        }?;
+        Ok(self.snapshot())
+    }
+}
 
 #[derive(Debug)]
 pub enum Edit<'a> {
     Replace { range: Range<usize>, value: &'a str },
     Undo,
     Redo,
-}
-
-pub fn apply(
-    document: &mut Document,
-    expected: Revision,
-    edit: Edit<'_>,
-) -> Result<Revision, Rejection> {
-    match edit {
-        Edit::Replace { range, value } => document.replace(expected, range, value),
-        Edit::Undo => document.undo(expected),
-        Edit::Redo => document.redo(expected),
-    }
 }

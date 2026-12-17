@@ -81,6 +81,56 @@ fn tracked_caret(tracking: bool, input: &SourceInput) -> Option<usize> {
     (tracking || input.marked.is_some()).then_some(input.selection.head.byte)
 }
 
+fn page_rows(visible: Pixels, height: Pixels) -> usize {
+    ((visible / height) as usize).saturating_sub(1).max(1)
+}
+
+fn page_offset(offset: Pixels, maximum: Pixels, from: usize, to: usize, height: Pixels) -> Pixels {
+    (offset + height * (to as f32 - from as f32)).clamp(px(0.), maximum)
+}
+
+// Walk glyphs once, matching ShapedLine::x_for_index without a scan per
+// character. AccessKit consumes physical bounds and run-relative advances.
+fn describe(
+    node: &mut gpui::accesskit::Node,
+    origin: Point<Pixels>,
+    height: Pixels,
+    width: Pixels,
+    end: Pixels,
+    scale: f32,
+    glyphs: impl Iterator<Item = (usize, Pixels)>,
+) {
+    let physical = |p: Pixels| f32::from(p) * scale;
+    let mut glyphs = glyphs.peekable();
+    let mut positions = Vec::with_capacity(node.character_lengths().len());
+    let mut byte = 0;
+    for len in node.character_lengths() {
+        while glyphs.peek().is_some_and(|(index, _)| *index < byte) {
+            glyphs.next();
+        }
+        let x = glyphs.peek().map_or(width, |(_, x)| *x);
+        positions.push(physical(x));
+        byte += usize::from(*len);
+    }
+    let widths = positions
+        .iter()
+        .skip(1)
+        .copied()
+        .chain([physical(end)])
+        .zip(&positions)
+        .map(|(next, x)| (next - x).max(0.))
+        .collect::<Vec<_>>();
+    node.set_bounds(gpui::accesskit::Rect {
+        x0: physical(origin.x).into(),
+        y0: physical(origin.y).into(),
+        x1: physical(origin.x + end.max(px(2.))).into(),
+        y1: physical(origin.y + height).into(),
+    });
+    node.set_text_direction(gpui::accesskit::TextDirection::LeftToRight);
+    node.set_character_positions(positions);
+    node.set_character_widths(widths);
+}
+
 pub(super) struct Layout {
     palette: Palette,
     rows: Vec<Row>,
@@ -197,18 +247,60 @@ impl Layout {
         self.closest(index.min(self.rows.len() - 1), pos.x)
     }
 
-    pub fn vertical(&self, byte: usize, up: bool) -> usize {
+    pub fn vertical(
+        &self,
+        byte: usize,
+        up: bool,
+        page: bool,
+        goal: Option<Pixels>,
+    ) -> (usize, Pixels, Option<Pixels>) {
         let i = self.row(byte);
-        let next = if up {
-            i.saturating_sub(1)
+        let x = goal.unwrap_or_else(|| self.position(byte).x - self.origin(i).x);
+        let count = if page {
+            page_rows(
+                self.bounds.size.height - self.insets.above - self.insets.below,
+                self.height,
+            )
         } else {
-            (i + 1).min(self.rows.len() - 1)
+            1
         };
-        if i == next {
+        let next = if up {
+            i.saturating_sub(count)
+        } else {
+            (i + count).min(self.rows.len() - 1)
+        };
+        let target = if i == next {
             byte
         } else {
-            self.closest(next, self.position(byte).x)
-        }
+            self.closest(next, self.origin(next).x + x)
+        };
+        let scroll = page.then(|| page_offset(self.offset.y, self.maximum.y, i, next, self.height));
+        (target, x, scroll)
+    }
+
+    pub(super) fn describe_row(&self, index: usize, node: &mut gpui::accesskit::Node, scale: f32) {
+        let row = &self.rows[index];
+        let glyphs = row
+            .line
+            .runs
+            .iter()
+            .flat_map(|run| run.glyphs.iter())
+            .map(|glyph| (glyph.index, glyph.position.x));
+        let end = row.line.width
+            + if row.source.next > row.source.end {
+                px(6.)
+            } else {
+                px(0.)
+            };
+        describe(
+            node,
+            self.origin(index),
+            self.height,
+            row.line.width,
+            end,
+            scale,
+            glyphs,
+        );
     }
 
     pub fn rects(&self, range: Range<usize>) -> Vec<Bounds<Pixels>> {
@@ -274,6 +366,41 @@ impl Layout {
 mod tests {
     use super::*;
     use pell_design::SOURCE_LINE_HEIGHT as HEIGHT;
+
+    #[test]
+    fn paging_keeps_the_caret_row_at_its_original_height_until_clamped() {
+        let line = px(26.4);
+        let rows = page_rows(px(250.), line);
+        assert_eq!(rows, 8);
+        let maximum = px(900.);
+        let y = page_offset(px(0.), maximum, 0, rows, line);
+        assert_eq!(y, line * 8.);
+        assert_eq!(page_offset(y, maximum, rows, 0, line), px(0.));
+        assert_eq!(page_offset(px(890.), maximum, 40, 42, line), maximum);
+        assert_eq!(page_offset(px(1.), maximum, 2, 0, line), px(0.));
+    }
+
+    #[test]
+    fn text_run_geometry_tracks_zoom_scale_scroll_and_crlf() {
+        use gpui::accesskit::{Node, Role};
+        let mut node = Node::new(Role::TextRun);
+        node.set_character_lengths(vec![4, 1, 2]);
+        describe(
+            &mut node,
+            point(px(-8.), px(10.)),
+            px(48.),
+            px(38.),
+            px(44.),
+            1.5,
+            [(0, px(0.)), (4, px(24.))].into_iter(),
+        );
+        assert_eq!(node.character_positions(), Some([0., 36., 57.].as_slice()));
+        assert_eq!(node.character_widths(), Some([36., 21., 9.].as_slice()));
+        let b = node.bounds().expect("physical bounds");
+        assert_eq!((b.x0, b.y0, b.x1, b.y1), (-12., 15., 54., 87.));
+        assert_eq!(page_rows(px(249.), px(48.)), 4);
+        assert_eq!(page_rows(px(1.), px(48.)), 1);
+    }
 
     #[test]
     fn zoom_limits_and_final_line_use_the_same_metrics() {

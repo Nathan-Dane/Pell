@@ -473,6 +473,15 @@ impl Host {
                     .line_height(px(MESSAGE_LINE))
                     .child(
                         div()
+                            .id("editor-feedback")
+                            .when(view.status_is_refusal && self.panel.is_none(), |el| {
+                                el.role(gpui::Role::Status)
+                                    .a11y_synthetic_children(|builder| {
+                                        builder
+                                            .parent_node()
+                                            .set_live(gpui::accesskit::Live::Polite);
+                                    })
+                            })
                             .text_color(rgb(status_color))
                             .font_weight(status_weight)
                             .child(gpui::text!(id = "status", status)),

@@ -5,7 +5,7 @@ use gpui::{
     App, Bounds, Pixels, Point, ShapedLine, TextAlign, TextRun, Window, fill, font, point, px, rgb,
     size,
 };
-use pell_design::SOURCE_LINE_HEIGHT as HEIGHT;
+
 use pell_views::presentation::{SourceRow, source_rows};
 use std::ops::Range;
 
@@ -42,10 +42,11 @@ fn scroll_limit(
     insets: Insets,
     width: Pixels,
     rows: usize,
+    height: Pixels,
 ) -> Point<Pixels> {
     point(
         (insets.side + width + px(2. + CLEAR) - bounds.size.width).max(px(0.)),
-        (insets.start + px(rows as f32 * HEIGHT) + insets.end - bounds.size.height).max(px(0.)),
+        (insets.start + height * rows as f32 + insets.end - bounds.size.height).max(px(0.)),
     )
 }
 
@@ -55,6 +56,7 @@ fn scroll_position(
     bounds: Bounds<Pixels>,
     insets: Insets,
     caret: Option<Point<Pixels>>,
+    height: Pixels,
 ) -> Point<Pixels> {
     let Some(caret) = caret else {
         return clamp_offset(offset, maximum);
@@ -69,7 +71,7 @@ fn scroll_position(
         reveal(
             caret.y,
             bounds.top() + insets.above,
-            bounds.bottom() - insets.below - px(HEIGHT),
+            bounds.bottom() - insets.below - height,
         ),
     );
     clamp_offset(offset + adjustment, maximum)
@@ -85,6 +87,7 @@ pub(super) struct Layout {
     bounds: Bounds<Pixels>,
     insets: Insets,
     pub offset: Point<Pixels>,
+    height: Pixels,
     pub maximum: Point<Pixels>,
 }
 
@@ -116,10 +119,12 @@ impl Layout {
                     underline: None,
                     strikethrough: None,
                 };
-                let line =
-                    window
-                        .text_system()
-                        .shape_line(text.to_owned().into(), px(14.), &[run], None);
+                let line = window.text_system().shape_line(
+                    text.to_owned().into(),
+                    px(14. * editor.zoom.factor()),
+                    &[run],
+                    None,
+                );
                 Row { source, line }
             })
             .collect::<Vec<_>>();
@@ -129,17 +134,19 @@ impl Layout {
             .map(|row| row.line.width)
             .max()
             .unwrap_or_default();
-        let maximum = scroll_limit(bounds, insets, width, rows.len());
+        let height = editor.zoom.line();
+        let maximum = scroll_limit(bounds, insets, width, rows.len(), height);
         let mut layout = Self {
             palette,
             rows,
             bounds,
             insets,
             maximum,
+            height,
             offset: editor.offset,
         };
         let caret = tracked_caret(editor.track_caret, input).map(|byte| layout.position(byte));
-        layout.offset = scroll_position(editor.offset, maximum, bounds, insets, caret);
+        layout.offset = scroll_position(editor.offset, maximum, bounds, insets, caret, height);
         layout
     }
 
@@ -155,7 +162,7 @@ impl Layout {
         self.bounds.origin - self.offset
             + point(
                 self.insets.side,
-                self.insets.start + px(row as f32 * HEIGHT),
+                self.insets.start + self.height * row as f32,
             )
     }
 
@@ -177,13 +184,17 @@ impl Layout {
     }
 
     pub fn caret(&self, byte: usize) -> Bounds<Pixels> {
-        Bounds::new(self.position(byte), size(px(2.), px(HEIGHT)))
+        Bounds::new(self.position(byte), size(px(2.), self.height))
     }
 
     pub fn hit(&self, pos: Point<Pixels>) -> Option<usize> {
         self.bounds.localize(&pos)?;
-        let index = ((pos.y - self.origin(0).y) / px(HEIGHT)) as usize;
-        Some(self.closest(index.min(self.rows.len() - 1), pos.x))
+        Some(self.drag_hit(pos))
+    }
+
+    pub(super) fn drag_hit(&self, pos: Point<Pixels>) -> usize {
+        let index = ((pos.y - self.origin(0).y) / self.height) as usize;
+        self.closest(index.min(self.rows.len() - 1), pos.x)
     }
 
     pub fn vertical(&self, byte: usize, up: bool) -> usize {
@@ -218,7 +229,7 @@ impl Layout {
                 };
                 Some(Bounds::new(
                     self.origin(i) + point(x.min(end), px(0.)),
-                    size((end - x).abs().max(px(2.)), px(HEIGHT)),
+                    size((end - x).abs().max(px(2.)), self.height),
                 ))
             })
             .collect()
@@ -233,9 +244,9 @@ impl Layout {
         }
         for (i, row) in self.rows.iter().enumerate() {
             let pos = self.origin(i);
-            if pos.y + px(HEIGHT) > self.bounds.top() && pos.y < self.bounds.bottom() {
+            if pos.y + self.height > self.bounds.top() && pos.y < self.bounds.bottom() {
                 row.line
-                    .paint(pos, px(HEIGHT), TextAlign::Left, None, window, cx)
+                    .paint(pos, self.height, TextAlign::Left, None, window, cx)
                     .expect("paint shaped sample line");
             }
         }
@@ -262,6 +273,26 @@ impl Layout {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pell_design::SOURCE_LINE_HEIGHT as HEIGHT;
+
+    #[test]
+    fn zoom_limits_and_final_line_use_the_same_metrics() {
+        let mut zoom = super::super::Zoom::default();
+        for key in ["-", "+", "0"] {
+            for _ in 0..15 {
+                zoom = zoom.change(key).expect("zoom key");
+            }
+            let scale = match key {
+                "-" => 0.7,
+                "+" => 2.,
+                _ => 1.,
+            };
+            assert_eq!(zoom.line(), px(HEIGHT * scale));
+            let bounds = Bounds::new(Point::default(), size(px(430.), px(390.)));
+            let max = scroll_limit(bounds, Insets::default(), px(0.), 50, zoom.line());
+            assert_eq!(max.y, zoom.line() * 50. - bounds.size.height);
+        }
+    }
 
     #[test]
     fn resize_and_stacked_status_protect_tracked_and_marked_carets() {
@@ -288,8 +319,15 @@ mod tests {
         };
         let rows = source_rows(&"x\n".repeat(12)).count();
         let caret = point(px(516.), insets.start + px((rows - 1) as f32 * HEIGHT));
-        let maximum = scroll_limit(small, insets, px(500.), rows);
-        let offset = scroll_position(Point::default(), maximum, small, insets, Some(caret));
+        let maximum = scroll_limit(small, insets, px(500.), rows, px(HEIGHT));
+        let offset = scroll_position(
+            Point::default(),
+            maximum,
+            small,
+            insets,
+            Some(caret),
+            px(HEIGHT),
+        );
         assert_eq!(caret.x - offset.x, small.right() - px(CLEAR + 2.));
         assert_eq!(
             caret.y - offset.y,
@@ -299,11 +337,18 @@ mod tests {
         // A refusal changes only the space occupied by the disclosure and history.
         insets.below = px(124.);
         insets.end = insets.below;
-        let maximum = scroll_limit(small, insets, px(500.), rows);
-        let adjusted = scroll_position(offset, maximum, small, insets, Some(caret - offset));
+        let maximum = scroll_limit(small, insets, px(500.), rows, px(HEIGHT));
+        let adjusted = scroll_position(
+            offset,
+            maximum,
+            small,
+            insets,
+            Some(caret - offset),
+            px(HEIGHT),
+        );
         assert_eq!(adjusted, offset + point(px(0.), px(50.)));
         assert_eq!(
-            scroll_position(offset, maximum, small, insets, None),
+            scroll_position(offset, maximum, small, insets, None, px(HEIGHT)),
             offset
         );
     }
@@ -319,18 +364,28 @@ mod tests {
             below: px(74.),
         };
         let rows = source_rows(&"x\r\n".repeat(30)).count();
-        let maximum = scroll_limit(bounds, insets, px(800.), rows);
-        let bottom = scroll_position(point(px(0.), px(10000.)), maximum, bounds, insets, None);
+        let maximum = scroll_limit(bounds, insets, px(800.), rows, px(HEIGHT));
+        let bottom = scroll_position(
+            point(px(0.), px(10000.)),
+            maximum,
+            bounds,
+            insets,
+            None,
+            px(HEIGHT),
+        );
         let first = bounds.origin + point(insets.side, insets.start) - bottom;
         assert_eq!(first.y + px(31. * HEIGHT), bounds.bottom() - insets.end);
         assert_eq!(
-            scroll_position(bottom, maximum, bounds, insets, None),
+            scroll_position(bottom, maximum, bounds, insets, None, px(HEIGHT)),
             bottom
         );
-        let revealed = scroll_position(bottom, maximum, bounds, insets, Some(first));
+        let revealed = scroll_position(bottom, maximum, bounds, insets, Some(first), px(HEIGHT));
         assert_eq!(first.y + bottom.y - revealed.y, bounds.top() + insets.above);
         assert_eq!(maximum.x, px(404.));
-        assert_eq!(scroll_limit(bounds, insets, px(0.), 1), Point::default());
+        assert_eq!(
+            scroll_limit(bounds, insets, px(0.), 1, px(HEIGHT)),
+            Point::default()
+        );
     }
 
     #[test]

@@ -19,6 +19,8 @@ pub struct SourceInput {
 
 pub enum SourceCommand {
     SelectAll,
+    LineEdge(Direction, bool),
+    DocumentEdge(Direction, bool),
     Move(Direction, bool),
     Delete(Direction),
     Newline,
@@ -210,6 +212,27 @@ impl Presenter {
                     head: anchor(editor.session.document().content().len_bytes()),
                 };
                 editor.pane.select(&editor.session, selection)?;
+            }
+            SourceCommand::LineEdge(direction, extend)
+            | SourceCommand::DocumentEdge(direction, extend) => {
+                let current = editor.pane.selection();
+                let text = editor.text();
+                let bounds = if matches!(command, SourceCommand::LineEdge(..)) {
+                    let row = super::source_rows(&text)
+                        .find(|row| !row.precedes(current.head.byte))
+                        .expect("final source row");
+                    row.start..row.end
+                } else {
+                    0..text.len()
+                };
+                let head = anchor(match direction {
+                    Direction::Previous => bounds.start,
+                    Direction::Next => bounds.end,
+                });
+                let anchor = if extend { current.anchor } else { head };
+                editor
+                    .pane
+                    .select(&editor.session, Selection { anchor, head })?;
             }
             SourceCommand::Move(direction, extend) => editor.pane.move_grapheme(
                 &editor.session,

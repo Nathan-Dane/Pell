@@ -309,3 +309,35 @@ fn unmark_accepts_authoritative_preedit_once() {
         assert!(p.present().undo.activation.is_none());
     }
 }
+
+#[test]
+fn line_and_document_edges_preserve_direction_breaks_and_history() {
+    use pell_views::presentation::SourceCommand::{DocumentEdge, LineEdge};
+    let mut p = Presenter::untitled();
+    let text = "ø\r\n🌱e\u{301}\r\n";
+    p.insert_source(&input(&p), None, text).expect("type");
+    let last = input(&p);
+    p.source_command(&last, LineEdge(Previous, false))
+        .expect("empty last line");
+    assert_eq!(input(&p).selected(), 13..13);
+    p.source_command(&input(&p), Move(Previous, false))
+        .expect("before CRLF");
+    p.source_command(&input(&p), LineEdge(Previous, true))
+        .expect("shift home");
+    let reversed = input(&p);
+    assert_eq!(
+        (reversed.selection.anchor.byte, reversed.selection.head.byte),
+        (11, 4)
+    );
+    p.source_command(&reversed, LineEdge(Next, true))
+        .expect("shift end");
+    assert_eq!(input(&p).selected(), 11..11);
+    p.source_command(&input(&p), DocumentEdge(Previous, false))
+        .expect("top");
+    assert!(p.source_command(&reversed, LineEdge(Next, false)).is_err());
+    p.source_command(&input(&p), DocumentEdge(Next, true))
+        .expect("select to end");
+    assert_eq!(input(&p).selected(), 0..13);
+    p.source_command(&input(&p), Undo).expect("one undo");
+    assert!(input(&p).text.is_empty());
+}

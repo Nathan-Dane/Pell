@@ -84,6 +84,10 @@ pub fn backdrop(surface: Surface) -> Backdrop {
 pub enum Caption {
     System,
     TrafficLights,
+    Overlay {
+        right: gpui::Pixels,
+        height: gpui::Pixels,
+    },
 }
 
 pub fn caption(window: &Window) -> Caption {
@@ -93,5 +97,36 @@ pub fn caption(window: &Window) -> Caption {
         Caption::TrafficLights
     } else {
         Caption::System
+    }
+}
+
+/// The OS reports physical caption bounds. Only the platform translates DPI.
+#[cfg(windows)]
+pub fn extend_caption(
+    window: &Window,
+    drag: gpui::Size<gpui::Pixels>,
+    clearance: gpui::Pixels,
+) -> Caption {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return Caption::System;
+    };
+    let RawWindowHandle::Win32(native) = handle.as_raw() else {
+        return Caption::System;
+    };
+    let scale = window.scale_factor();
+    let physical = |value: gpui::Pixels| (f32::from(value) * scale).ceil() as i32;
+    let bounds = pell_windows_caption::extend(
+        native.hwnd.get(),
+        physical(drag.width),
+        physical(drag.height),
+        physical(clearance),
+    );
+    if bounds.right <= 0 || bounds.height <= 0 {
+        return Caption::System;
+    }
+    Caption::Overlay {
+        right: px(bounds.right as f32 / scale),
+        height: px(bounds.height as f32 / scale),
     }
 }

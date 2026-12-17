@@ -326,7 +326,7 @@ impl Host {
             (p.quiet, FontWeight::NORMAL)
         };
         let (message, inline) = measure_message(window, [status, notice], status_weight);
-        let chrome = super::chrome::Chrome::new(window);
+        let chrome = self.chrome(window);
         let mut frame = arrange(
             window.viewport_size(),
             view.new_note.is_some() || destination.is_some(),
@@ -359,7 +359,7 @@ impl Host {
                         div()
                             .absolute()
                             .top(px(TOP))
-                            .right(chrome.edge)
+                            .right(chrome.trailing)
                             .id("file-state")
                             .role(gpui::Role::Label)
                             .aria_label(file.title)
@@ -384,11 +384,15 @@ impl Host {
             )
             .when_some(destination, |root, item| {
                 root.child(
-                    island(p).absolute().top(px(TOP)).right(chrome.edge).child(
-                        self.tracked_button(p, item, Some(current), cx)
-                            .min_w(chrome.button)
-                            .w(chrome.button),
-                    ),
+                    island(p)
+                        .absolute()
+                        .top(px(TOP))
+                        .right(chrome.trailing)
+                        .child(
+                            self.tracked_button(p, item, Some(current), cx)
+                                .min_w(chrome.button)
+                                .w(chrome.button),
+                        ),
                 )
             })
             .child(

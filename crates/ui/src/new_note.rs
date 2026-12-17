@@ -1,4 +1,4 @@
-use super::{Host, Icon, Palette, Screen, chrome::Chrome, island};
+use super::{Host, Icon, Palette, Screen, island};
 use gpui::{Context, Div, KeyDownEvent, Window, prelude::*, px};
 use pell_views::presentation::{Control, Intent, Presenter};
 
@@ -10,7 +10,7 @@ impl Host {
         window: &Window,
         cx: &Context<Self>,
     ) -> Div {
-        let chrome = Chrome::new(window);
+        let chrome = self.chrome(window);
         island(p)
             .absolute()
             .top(px(11.))

@@ -11,3 +11,7 @@ workspace = true
 [dependencies]
 gpui.workspace = true
 gpui_platform.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+pell-windows-caption = { path = "windows" }
+raw-window-handle = "=0.6.2"

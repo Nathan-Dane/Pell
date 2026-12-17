@@ -1,12 +1,14 @@
 //! One modal operation per window. Keep the old screen until a replacement is ready.
 use super::{ButtonKind, Host, Palette, Screen, button};
 use gpui::{Context, Div, FocusHandle, Role, Window, div, prelude::*, px, rgb};
-use pell_views::operations::{Continuation, Transition};
+use pell_views::operations::{
+    Continuation, FileDelivery, FileOutcome, FileSource, Picker, Transition,
+};
 use pell_views::presentation::{
     Intent,
-    files::{Draft, Opened, labels as text},
+    files::{Opened, labels as text},
 };
-use std::{io::ErrorKind, path::PathBuf};
+use std::path::PathBuf;
 
 pub(super) struct Panel {
     id: u64,
@@ -19,10 +21,13 @@ pub(super) struct Panel {
     path: Option<PathBuf>,
 }
 
-enum Outcome {
-    Read(Opened),
-    Written(Draft, PathBuf),
-    Failed(&'static str),
+impl Screen {
+    fn file_source(&self) -> FileSource<'_> {
+        match self {
+            Self::Example(p) => FileSource::Document(p),
+            Self::Inspection(i) => FileSource::Inspection(i),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -101,22 +106,12 @@ impl Host {
         if self.panel.is_none() {
             self.begin_panel(window, cx);
         }
-        let draft = match &self.screen {
-            Screen::Example(p) => {
-                let Some(draft) = p.draft() else {
-                    self.cancel_panel(window, cx);
-                    return;
-                };
-                Some(draft)
-            }
-            Screen::Inspection(_) => None,
+        let id = self.file_serial + 1;
+        let Some(request) = Picker::start(id, self.screen.file_source(), save) else {
+            self.cancel_panel(window, cx);
+            return;
         };
-        let page = match &self.screen {
-            Screen::Inspection(i) => Some(i.page_id()),
-            Screen::Example(_) => None,
-        };
-        self.file_serial += 1;
-        let id = self.file_serial;
+        self.file_serial = id;
         let mut panel = self.panel.take().expect("active picker");
         // The native dialog owns modality. Restore the underlying tree before
         // presenting it. Its completion may arrive after the next key event.
@@ -127,17 +122,11 @@ impl Host {
         cx.spawn_in(window, async move |host, cx| {
             let selected = picker.await;
             let _ = host.update_in(cx, |host, window, cx| {
-                if matches!(selected, Ok(None)) || host.file_serial != id {
+                let Some(picked) =
+                    request.picked(host.file_serial, host.screen.file_source(), selected)
+                else {
                     return;
-                }
-                let current = match (&host.screen, &draft) {
-                    (Screen::Example(p), Some(d)) => p.accepts_draft(d),
-                    (Screen::Inspection(i), None) => Some(i.page_id()) == page,
-                    _ => false,
                 };
-                if !current {
-                    return;
-                }
                 host.press = None;
                 host.end_input(window, cx);
                 panel.id = id;
@@ -146,45 +135,23 @@ impl Host {
                 host.panel = Some(panel);
                 window.focus(&host.focus, cx);
                 cx.notify();
-                let path = match selected {
-                    Ok(Some(path)) => path,
-                    Ok(None) => return,
-                    Err(_) => {
-                        host.file_result(
-                            id,
-                            Outcome::Failed(if save { text::WRITE } else { text::ERROR }),
-                            window,
-                            cx,
-                        );
+                let panel = host.panel.as_mut().expect("file operation");
+                let job = match picked {
+                    Ok(job) => job,
+                    Err(error) => {
+                        panel.busy = false;
+                        panel.message = error.message();
+                        window.focus(&panel.focus, cx);
                         return;
                     }
                 };
-                let draft = draft.filter(|_| save);
-                let panel = host.panel.as_mut().expect("file operation");
                 panel.message = if save { text::SAVING } else { text::OPENING };
-                panel.path = Some(path.clone());
-                cx.notify();
-                let job = cx.background_spawn(async move {
-                    if let Some(draft) = draft {
-                        match (files.save_new)(&path, draft.text()) {
-                            Ok(()) => Outcome::Written(draft, path),
-                            Err(e) => Outcome::Failed(match e.kind() {
-                                ErrorKind::AlreadyExists => text::EXISTS,
-                                ErrorKind::InvalidData => text::INVALID,
-                                _ => text::WRITE,
-                            }),
-                        }
-                    } else {
-                        files
-                            .open(path)
-                            .map_or(Outcome::Failed(text::ERROR), Outcome::Read)
-                    }
-                });
+                panel.path = Some(job.path().to_owned());
+                let job = cx.background_spawn(async move { job.execute(files) });
                 cx.spawn_in(window, async move |host, cx| {
                     let result = job.await;
-                    let _ = host.update_in(cx, |host, window, cx| {
-                        host.file_result(id, result, window, cx)
-                    });
+                    let _ =
+                        host.update_in(cx, |host, window, cx| host.file_result(result, window, cx));
                 })
                 .detach();
             });
@@ -192,29 +159,28 @@ impl Host {
         .detach();
     }
 
-    fn file_result(
-        &mut self,
-        id: u64,
-        result: Outcome,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(panel) = self.panel.as_mut().filter(|p| p.id == id && p.busy) else {
+    fn file_result(&mut self, delivery: FileDelivery, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel) = self.panel.as_mut().filter(|p| p.busy) else {
+            return;
+        };
+        let Some(result) =
+            delivery.finish(panel.id, panel.path.as_deref(), self.screen.file_source())
+        else {
             return;
         };
         panel.busy = false;
         cx.notify();
         match result {
-            Outcome::Failed(message) => {
-                panel.message = message;
+            Err(error) => {
+                panel.message = error.message();
                 window.focus(&panel.focus, cx);
             }
-            Outcome::Read(next) => {
+            Ok(FileOutcome::Read(next)) => {
                 let previous = panel.previous.clone();
                 self.panel = None;
                 self.request_leave(Continuation::Open(next), Some(previous), window, cx);
             }
-            Outcome::Written(draft, path) => {
+            Ok(FileOutcome::Written(draft, path)) => {
                 if let Screen::Example(p) = &mut self.screen {
                     if let Some(mut dialog) = self.dialog.take() {
                         match dialog.decision.saved(p, draft, path) {

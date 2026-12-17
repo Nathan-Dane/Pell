@@ -25,7 +25,7 @@ impl SourcePage {
             [SourceSpan::Text(text)] => text,
             _ => return false,
         };
-        text.len() <= 4096
+        text.len() <= super::editor::LIMIT
             && match text.strip_prefix('\u{feff}') {
                 Some(rest) => prefix == "\u{feff}".as_bytes() && rest == body,
                 None => prefix.is_empty() && text == body,
@@ -168,6 +168,10 @@ impl Inspection {
         self.ticket = ticket();
         self.read = None;
         Some(Presenter::temporary(prefix, body))
+    }
+
+    pub fn loaded(&self) -> bool {
+        matches!(self.result, Some(Ok(_)))
     }
 
     pub fn present(&self) -> InspectionView<'_> {

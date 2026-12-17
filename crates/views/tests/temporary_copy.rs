@@ -44,7 +44,7 @@ fn input(editor: &Presenter) -> SourceInput {
 
 fn status(editor: &Presenter) -> &'static str {
     let view = editor.present();
-    assert_eq!(view.notice, Some("Memory only · No save or recovery"));
+    assert_eq!(view.notice, Some("Save As to keep a copy · No recovery"));
     let Content::Source { status, .. } = view.content else {
         panic!("source only")
     };
@@ -155,4 +155,11 @@ fn clipboard_refusal_precedes_every_exchange_and_keeps_selection() {
         assert_eq!(input(&editor).text, selected.text);
         assert!(editor.present().undo.activation.is_none());
     }
+}
+
+#[test]
+fn saving_a_copy_includes_the_immutable_prefix_once() {
+    let (mut i, action) = offer(BOM, "\u{feff}a\r\nb\rc\n🌱");
+    let p = i.promote(action).unwrap();
+    assert_eq!(p.draft().unwrap().text(), "\u{feff}\u{feff}a\r\nb\rc\n🌱");
 }

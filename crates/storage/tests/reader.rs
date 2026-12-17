@@ -6,9 +6,9 @@ use std::io::{self, Write};
 fn only_a_complete_stamped_first_page_can_be_copied() -> io::Result<()> {
     let path = std::env::temp_dir().join(format!("pell-admission-{}", std::process::id()));
     let mut writer = File::create_new(&path)?;
-    let input = "a".repeat(4096);
+    let input = "a".repeat(8192);
     writer.write_all(input.as_bytes())?;
-    let raw = read_page(&mut File::open(&path)?, 0, 4096)?;
+    let raw = read_page(&mut File::open(&path)?, 0, 8192)?;
     assert!(raw.editable_copy().is_none());
 
     let mut reader = Reader::open(&path).expect("regular file");
@@ -21,7 +21,7 @@ fn only_a_complete_stamped_first_page_can_be_copied() -> io::Result<()> {
     drop(reader);
     drop(writer);
 
-    let mut reader = Reader::open(&path).expect("4097 bytes");
+    let mut reader = Reader::open(&path).expect("8193 bytes");
     assert!(reader.page(0).expect("partial").editable_copy().is_none());
     let last = reader.page(1).expect("later page");
     assert_eq!(last.next_offset(), None);
@@ -72,7 +72,7 @@ fn overlapping_windows_match_in_both_directions_and_stop_on_change() -> io::Resu
     let path = std::env::temp_dir().join(format!("pell-window-{}", std::process::id()));
     let mut writer = File::create_new(&path)?;
     // Cuts fall both inside and between four-byte scalars.
-    let input = format!("a{}", "🌱".repeat(3100));
+    let input = format!("a{}", "🌱".repeat(6200));
     writer.write_all(input.as_bytes())?;
     let mut reader = Reader::open(&path).expect("regular file");
     let mut offsets = vec![0];
@@ -84,7 +84,7 @@ fn overlapping_windows_match_in_both_directions_and_stop_on_change() -> io::Resu
         offsets.push(next);
     }
     offsets.push(input.len() as u64);
-    assert_eq!(offsets, [0, 4093, 8189, 12281, 12401]);
+    assert_eq!(offsets, [0, 8189, 16377, 24565, 24801]);
     for (index, pair) in offsets.windows(2).enumerate().rev() {
         let page = reader.page(index as u64).expect("back");
         let text = &input[pair[0] as usize..pair[1] as usize];

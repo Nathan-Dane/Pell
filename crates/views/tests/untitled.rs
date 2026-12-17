@@ -99,3 +99,39 @@ fn held_inspection_new_expires_on_page_change() {
     assert!(!i.accepts_new(held));
     assert!(i.accepts_new(i.new_note().activation.expect("fresh")));
 }
+
+#[test]
+fn save_baseline_follows_bytes_without_resetting_history() {
+    let mut p = Presenter::untitled();
+    type_text(&mut p, "a🌱\r\nb");
+    let draft = p.draft().unwrap();
+    assert_eq!(draft.text(), "a🌱\r\nb");
+    assert!(p.saved(draft, "saved.txt".into()));
+    assert!(p.request_close().is_none());
+    assert_eq!(p.file_identity().unwrap().name, "saved.txt");
+    p.source_command(&input(&p), Undo).unwrap();
+    assert!(p.file_identity().unwrap().modified);
+    p.source_command(&input(&p), Redo).unwrap();
+    assert!(!p.file_identity().unwrap().modified);
+}
+
+#[test]
+fn delayed_save_cannot_authorize_another_decision_revision_or_session() {
+    let mut p = Presenter::untitled();
+    let mut other = Presenter::untitled();
+    assert!(!other.saved(p.draft().unwrap(), "late".into()));
+    type_text(&mut p, "abc");
+    let old = p.draft().unwrap();
+    type_text(&mut p, "d");
+    assert!(!p.saved(old, "late".into()));
+    let first = p.request_new().unwrap();
+    let stale = p.draft().unwrap();
+    assert!(!p.answer_new(&first, Cancel));
+    let second = p.request_close().unwrap();
+    assert!(!p.saved(stale, "late".into()));
+    assert_eq!(p.pending_close().unwrap().id(), second.id());
+    let current = p.draft().unwrap();
+    assert!(p.saved(current, "ok.txt".into()));
+    assert!(p.pending_close().is_none());
+    assert!(!p.answer_close(&second, Discard));
+}

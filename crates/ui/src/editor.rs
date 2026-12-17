@@ -215,7 +215,7 @@ impl Host {
         let Screen::Example(presenter) = &self.screen else {
             return None;
         };
-        if self.dialog.is_some() || !self.editor.active(window) {
+        if self.panel.is_some() || self.dialog.is_some() || !self.editor.active(window) {
             return None;
         }
         presenter.source_input()
@@ -273,7 +273,7 @@ impl Host {
     }
 
     fn scroll_source(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dialog.is_some() {
+        if self.panel.is_some() || self.dialog.is_some() {
             return;
         }
         let mut delta = event.delta.pixel_delta(px(pell_design::SOURCE_LINE_HEIGHT));
@@ -294,7 +294,7 @@ impl Host {
     }
 
     fn place_caret(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dialog.is_some() {
+        if self.panel.is_some() || self.dialog.is_some() {
             return;
         }
         self.press = None;

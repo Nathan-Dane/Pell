@@ -25,6 +25,7 @@
 mod chrome;
 mod close;
 mod editor;
+mod files;
 mod frame;
 mod icon;
 mod inspection;
@@ -40,11 +41,11 @@ use pell_platform::{Backdrop, Surface};
 use pell_views::presentation::{Content, Control, Inspection, Intent, Presenter, State};
 
 pub fn run(presenter: Presenter) {
-    launch(presenter.title(), Screen::Example(presenter));
+    launch(presenter.title(), Screen::Example(presenter), None);
 }
 
 pub fn inspect(session: Inspection) {
-    launch(session.present().title, Screen::Inspection(session));
+    launch(session.present().title, Screen::Inspection(session), None);
 }
 
 enum Screen {
@@ -52,9 +53,25 @@ enum Screen {
     Inspection(Inspection),
 }
 
-fn launch(title: &'static str, screen: Screen) {
+use pell_views::presentation::files::Files;
+
+pub fn desktop(files: Files, initial: Option<Inspection>) {
+    let screen = initial.map_or_else(
+        || Screen::Example(Presenter::untitled()),
+        Screen::Inspection,
+    );
+    let title = match &screen {
+        Screen::Example(p) => p.title(),
+        Screen::Inspection(i) => i.present().title,
+    };
+    launch(title, screen, Some(files));
+}
+
+fn launch(title: &'static str, screen: Screen, files: Option<Files>) {
     pell_platform::run(title, move |window, cx: &mut Context<Host>| {
-        if matches!(&screen, Screen::Example(presenter) if presenter.is_editable()) {
+        if files.is_some()
+            || matches!(&screen, Screen::Example(presenter) if presenter.is_editable())
+        {
             pell_platform::guard_close(window, cx, Host::request_close);
         }
         let focus = cx.focus_handle();
@@ -71,7 +88,11 @@ fn launch(title: &'static str, screen: Screen) {
             caption: pell_platform::caption(window),
             #[cfg(windows)]
             caption_key: None,
-            last_title: title,
+            last_title: title.into(),
+            files,
+            panel: None,
+            staged: None,
+            file_serial: 0,
             tab_navigation: false,
             dialog: None,
             buttons: Default::default(),
@@ -103,7 +124,11 @@ struct Host {
     caption: pell_platform::Caption,
     #[cfg(windows)]
     caption_key: Option<chrome::CaptionKey>,
-    last_title: &'static str,
+    last_title: String,
+    files: Option<Files>,
+    panel: Option<files::Panel>,
+    staged: Option<(Inspection, std::path::PathBuf)>,
+    file_serial: u64,
     #[cfg(target_os = "macos")]
     lights: Option<gpui::Pixels>,
     tab_navigation: bool,
@@ -130,7 +155,16 @@ impl Host {
             .focused(cx)
             .is_none_or(|handle| !handle.is_rendered(window))
         {
-            if let Some(dialog) = &self.dialog {
+            if let Some(panel) = &self.panel {
+                window.focus(
+                    if panel.busy {
+                        &self.focus
+                    } else {
+                        &panel.focus
+                    },
+                    cx,
+                );
+            } else if let Some(dialog) = &self.dialog {
                 window.focus(&dialog.cancel, cx);
             } else if let Screen::Example(presenter) = &self.screen
                 && presenter.is_editable()
@@ -510,6 +544,9 @@ fn is_traversal(key: &gpui::Keystroke) -> bool {
 impl Host {
     fn content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let p = window_palette(window);
+        if let Some(panel) = &self.panel {
+            return self.file_panel(p, panel, cx);
+        }
         let presenter = match &self.screen {
             Screen::Example(presenter) => presenter,
             Screen::Inspection(session) => {
@@ -523,9 +560,11 @@ impl Host {
                 );
             }
         };
-        let title = presenter.title();
+        let title = presenter
+            .file_identity()
+            .map_or_else(|| presenter.title().to_owned(), |i| i.title);
         if self.last_title != title {
-            window.set_window_title(title);
+            window.set_window_title(&title);
             self.last_title = title;
         }
         if let Some(dialog) = &self.dialog {
@@ -588,11 +627,15 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.dialog.is_some() {
+        if self.dialog.is_some() || self.panel.is_some() {
             return;
         }
         if intent.is_new() {
-            self.request_new(intent, window, cx);
+            if self.files.is_some() {
+                self.open_menu(intent, window, cx);
+            } else {
+                self.request_new(intent, window, cx);
+            }
             return;
         }
         if intent.is_inspection() {
@@ -600,9 +643,11 @@ impl Host {
                 return;
             };
             if let Some(presenter) = session.promote(intent) {
-                pell_platform::guard_close(window, cx, Host::request_close);
-                self.last_title = presenter.title();
-                window.set_window_title(self.last_title);
+                if self.files.is_none() {
+                    pell_platform::guard_close(window, cx, Host::request_close);
+                }
+                self.last_title = presenter.title().into();
+                window.set_window_title(&self.last_title);
                 self.screen = Screen::Example(presenter);
                 self.focus_editor(window, cx);
             } else {

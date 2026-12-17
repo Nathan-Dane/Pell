@@ -26,12 +26,13 @@ cargo run --locked -p pell-desktop -- formats/adapters/csv/fixtures/sample.csv
 cargo run --locked -p pell-gallery
 ```
 
-With no argument, toggle a task, switch to Source and undo. Only the
-marker should change. Redo and switch back to Note. This is an in-memory
-sample with fixed labels.
+With no argument, type into an untitled note. Use the + menu for New, Open
+and Save As. Save to a fresh name and reopen it. Existing files must remain
+untouched even if the native picker offers replacement. Check cancellation
+with a dirty note and use the gallery for the Note and Source sample.
 
 Pass one path to inspect a regular file read-only. Tab to the source and use
-arrow keys to scroll, including across long lines. On a file larger than 4 KiB,
+arrow keys to scroll, including across long lines. On a file larger than 8 KiB,
 try Next and Previous with Space or Enter. Check the byte offsets. Pages
 containing raw bytes show quoted text and separate hexadecimal rows. Try an
 empty file and a missing path to compare their messages. Reopen after changes.

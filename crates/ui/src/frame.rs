@@ -170,6 +170,7 @@ impl AccessibleFocus {
             move |_, window, cx| {
                 let _ = host.update(cx, |host, cx| {
                     if host.dialog.is_none()
+                        && host.panel.is_none()
                         && let Screen::Example(presenter) = &host.screen
                         && self.begin(presenter, focus.is_focused(window), &mut host.press)
                     {
@@ -256,6 +257,7 @@ impl Host {
     ) {
         self.press = None;
         if self.dialog.is_none()
+            && self.panel.is_none()
             && let Screen::Example(presenter) = &self.screen
             && presenter.accepts_document_intent(intent)
         {
@@ -354,6 +356,7 @@ impl Host {
                     host.press = None;
                 }
             }));
+        let menu = view.new_note.as_ref().and_then(|item| item.activation);
         mount(root, body)
             .when_some(view.new_note, |root, new| {
                 root.child(self.new_button(p, new, window, cx))
@@ -362,29 +365,44 @@ impl Host {
                 view.identity.filter(|_| chrome.show_identity),
                 |root, file| {
                     root.child(
-                        div()
-                            .absolute()
-                            .top(px(TOP))
-                            .right(chrome.trailing)
-                            .id("file-state")
-                            .role(gpui::Role::Label)
-                            .aria_label(file.title)
-                            .h(px(GROUP))
-                            .w(px(IDENTITY))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .gap(px(6.))
-                            .bg(rgb(p.card))
-                            .rounded(px(pell_design::ISLAND_RADIUS))
-                            .text_size(px(pell_design::LABEL_SIZE))
-                            .child(
-                                div()
-                                    .size(px(6.))
-                                    .rounded_full()
-                                    .when(file.modified, |dot| dot.bg(rgb(p.accent))),
-                            )
-                            .child(file.name),
+                        super::button(
+                            self.tab_navigation,
+                            cx,
+                            p,
+                            "file-state",
+                            pell_views::presentation::files::labels::TITLE,
+                            super::ButtonKind::Normal,
+                        )
+                        .absolute()
+                        .top(px(TOP))
+                        .right(chrome.trailing)
+                        .aria_description(file.title)
+                        .when_some(menu, |button, intent| {
+                            button.on_click(cx.listener(move |host, _, window, cx| {
+                                if host.panel.is_none()
+                                    && host.dialog.is_none()
+                                    && host.files.is_some()
+                                {
+                                    host.open_menu(intent, window, cx);
+                                }
+                            }))
+                        })
+                        .h(px(GROUP))
+                        .w(px(IDENTITY))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(6.))
+                        .bg(rgb(p.card))
+                        .rounded(px(pell_design::ISLAND_RADIUS))
+                        .text_size(px(pell_design::LABEL_SIZE))
+                        .child(
+                            div()
+                                .size(px(6.))
+                                .rounded_full()
+                                .when(file.modified, |dot| dot.bg(rgb(p.accent))),
+                        )
+                        .child(div().min_w_0().truncate().child(file.name)),
                     )
                 },
             )

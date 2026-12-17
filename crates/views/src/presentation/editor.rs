@@ -4,6 +4,8 @@ use crate::{EditIntent, SAMPLE, dispatch, en, sample_text};
 use pell_actions::{Rejection, Session, Snapshot};
 use std::sync::Arc;
 
+pub(super) const LIMIT: usize = 8192;
+
 pub(super) struct Mark {
     pub handle: Composition,
     // The IME may temporarily target a range unrelated to the user's selection.
@@ -12,6 +14,7 @@ pub(super) struct Mark {
 
 pub(super) struct Editor {
     origin: Origin,
+    pub(super) saved: Option<super::files::Saved>,
     pub session: Session,
     pub(super) close: Option<super::CloseRequest>,
     pub(super) pane: Pane,
@@ -72,6 +75,7 @@ impl Presenter {
     fn editor(session: Session, origin: Origin) -> Self {
         let mut editor = Editor {
             origin,
+            saved: None,
             pane: Pane::new(&session),
             session,
             close: None,
@@ -94,7 +98,17 @@ impl Editor {
         !matches!(self.origin, Origin::Sample)
     }
 
+    pub fn prefix(&self) -> &str {
+        match &self.origin {
+            Origin::Copy(o) if !o.prefix.is_empty() => "\u{feff}",
+            _ => "",
+        }
+    }
+
     pub fn baseline(&self) -> &str {
+        if let Some(saved) = &self.saved {
+            return &saved.body;
+        }
         match &self.origin {
             Origin::Sample => SAMPLE,
             Origin::Untitled => "",
@@ -105,8 +119,8 @@ impl Editor {
     pub fn limit(&self) -> usize {
         match &self.origin {
             Origin::Sample => crate::SAMPLE_LIMIT,
-            Origin::Untitled => 8192,
-            Origin::Copy(o) => 8192 - o.prefix.len(),
+            Origin::Untitled => LIMIT,
+            Origin::Copy(o) => LIMIT - o.prefix.len(),
         }
     }
 
@@ -169,15 +183,16 @@ impl Editor {
     }
 
     pub fn status(&self, available: bool) -> &'static str {
-        self.message.unwrap_or(if self.is_untitled() {
-            en::DRAFT_STATUS
-        } else if self.source_only() {
-            en::COPY_TITLE
-        } else if available {
-            en::SAMPLE
-        } else {
-            en::SOURCE_ONLY
-        })
+        self.message
+            .unwrap_or(if self.saved.is_some() || self.is_untitled() {
+                en::DRAFT_STATUS
+            } else if self.source_only() {
+                en::COPY_TITLE
+            } else if available {
+                en::SAMPLE
+            } else {
+                en::SOURCE_ONLY
+            })
     }
 }
 

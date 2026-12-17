@@ -3,16 +3,21 @@ use gpui::{Context, Div, FocusHandle, Role, Stateful, Window, div, prelude::*, p
 use pell_views::presentation::{CloseAnswer, CloseRequest};
 
 pub(super) struct Dialog {
-    request: CloseRequest,
+    pub request: CloseRequest,
     pub cancel: FocusHandle,
     previous: FocusHandle,
 }
 
 impl Host {
     pub(super) fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.panel.is_some() {
+            self.cancel_panel(window, cx);
+            return;
+        }
         self.press = None;
         self.end_input(window, cx);
         let Screen::Example(presenter) = &mut self.screen else {
+            pell_platform::close(window);
             return;
         };
         if let Some(request) = presenter.request_close() {
@@ -50,13 +55,17 @@ impl Host {
         let Screen::Example(presenter) = &mut self.screen else {
             return;
         };
+        if self.panel.is_some() || self.dialog.as_ref().is_none_or(|d| d.request != *request) {
+            return;
+        }
         if request.is_new() && presenter.answer_new(request, answer) {
-            self.start_untitled(window, cx);
+            self.finish_new(window, cx);
         } else if presenter.answer_close(request, answer) {
             pell_platform::close(window);
         } else if presenter.pending_close().is_none()
             && let Some(dialog) = self.dialog.take()
         {
+            self.staged = None;
             if request.is_new() && presenter.source_input().is_some() {
                 self.focus_editor(window, cx);
             } else {
@@ -74,6 +83,11 @@ impl Host {
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let request = dialog.request;
+        let warning = if self.staged.is_some() {
+            pell_views::presentation::files::labels::REPLACE
+        } else {
+            request.warning()
+        };
         let answer_button = |id: &'static str, label: &'static str, answer| {
             let kind = match answer {
                 CloseAnswer::Cancel => ButtonKind::Normal,
@@ -90,7 +104,7 @@ impl Host {
         named_surface(("close-dialog", request.id()), p, &self.focus)
             .role(Role::AlertDialog)
             .aria_label(CloseRequest::TITLE)
-            .aria_description(request.warning())
+            .aria_description(warning)
             .a11y_synthetic_children(|builder| builder.parent_node().set_modal())
             .on_key_down(
                 cx.listener(move |host, event: &gpui::KeyDownEvent, window, cx| {
@@ -102,7 +116,7 @@ impl Host {
                 }),
             )
             .child(heading(CloseRequest::TITLE).text_size(px(24.)))
-            .child(gpui::text!(request.warning()))
+            .child(gpui::text!(warning))
             .child(
                 div().flex().child(
                     island(p)
@@ -110,6 +124,31 @@ impl Host {
                             answer_button("cancel", CloseRequest::CANCEL, CloseAnswer::Cancel)
                                 .track_focus(&dialog.cancel),
                         )
+                        .when(self.files.is_some(), |row| {
+                            row.child(
+                                button(
+                                    self.tab_navigation,
+                                    cx,
+                                    p,
+                                    "save-before-close",
+                                    pell_views::presentation::files::labels::SAVE,
+                                    ButtonKind::Normal,
+                                )
+                                .child(pell_views::presentation::files::labels::SAVE)
+                                .on_click(cx.listener(
+                                    move |host, _, window, cx| {
+                                        if host.panel.is_none()
+                                            && host
+                                                .dialog
+                                                .as_ref()
+                                                .is_some_and(|d| d.request == request)
+                                        {
+                                            host.pick_file(true, window, cx);
+                                        }
+                                    },
+                                )),
+                            )
+                        })
                         .child(answer_button(
                             "discard",
                             CloseRequest::DISCARD,

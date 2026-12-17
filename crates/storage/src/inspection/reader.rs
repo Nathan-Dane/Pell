@@ -3,7 +3,7 @@ use std::fs::{self, File};
 use std::path::Path;
 use std::time::SystemTime;
 
-const WINDOW: usize = 4096;
+const WINDOW: usize = super::EDITABLE_LIMIT;
 const OVERLAP: usize = 3;
 
 #[derive(Debug)]

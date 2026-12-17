@@ -35,7 +35,18 @@ impl Host {
         } else {
             m.control && !m.platform
         };
-        if !primary || m.shift || m.alt || key.key != "n" || self.dialog.is_some() {
+        if !primary || m.alt || self.dialog.is_some() || self.panel.is_some() {
+            return false;
+        }
+        if self.files.is_some() && (key.key == "s" || key.key == "o" && !m.shift) {
+            if !event.is_held {
+                self.pick_file(key.key == "s", window, cx);
+            }
+            window.prevent_default();
+            cx.stop_propagation();
+            return true;
+        }
+        if m.shift || key.key != "n" {
             return false;
         }
         let item = match &self.screen {
@@ -59,7 +70,7 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.dialog.is_some() || !intent.is_new() {
+        if self.panel.is_some() || self.dialog.is_some() || !intent.is_new() {
             return;
         }
         match &self.screen {
@@ -80,7 +91,7 @@ impl Host {
     }
 
     pub(super) fn start_untitled(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.screen, Screen::Inspection(_)) {
+        if self.files.is_none() && matches!(self.screen, Screen::Inspection(_)) {
             pell_platform::guard_close(window, cx, Host::request_close);
         }
         self.dialog = None;

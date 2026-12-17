@@ -1,5 +1,6 @@
 pub const NOTE: &str = "Note";
 pub const SOURCE: &str = "Source";
+pub const EDITOR: &str = "Sample source editor";
 pub const UNDO: &str = "Undo";
 pub const REDO: &str = "Redo";
 pub const SAMPLE: &str = "Sample note   ·   Changes stay in memory";

@@ -22,6 +22,7 @@
 //! ```compile_fail
 //! use pell_ui::Palette;
 //! ```
+mod editor;
 mod inspection;
 use gpui::{
     Context, Div, FocusHandle, FontWeight, Render, Role, Stateful, Toggled, Window, div,
@@ -56,6 +57,7 @@ fn launch(title: &'static str, screen: Screen) {
         let mut host = Host {
             focus,
             screen,
+            editor: editor::Editor::new(window, cx),
             scroll: gpui::ScrollHandle::new(),
         };
         host.schedule_read(cx);
@@ -66,6 +68,7 @@ fn launch(title: &'static str, screen: Screen) {
 struct Host {
     focus: FocusHandle,
     screen: Screen,
+    editor: editor::Editor,
     scroll: gpui::ScrollHandle,
 }
 
@@ -167,7 +170,8 @@ fn control(p: Palette, item: Control, cx: &Context<Host>) -> Stateful<Div> {
                 .tab_stop(true)
                 .cursor_pointer()
                 .focus_visible(|el| el.border_color(rgb(p.ink)))
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.end_input(window, cx);
                     match &mut this.screen {
                         Screen::Example(presenter) => presenter.activate(intent),
                         Screen::Inspection(session) => {
@@ -222,7 +226,7 @@ fn heading(title: &'static str) -> Stateful<Div> {
 }
 
 impl Render for Host {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let presenter = match &self.screen {
             Screen::Example(presenter) => presenter,
             Screen::Inspection(session) => return self.inspection(session.present(), cx),
@@ -268,22 +272,12 @@ impl Render for Host {
                     .child(section("example", example))
                     .child(div().flex().child(control(p, task, cx)));
             }
-            Content::Source { text, redo, status } => {
-                let font = if cfg!(target_os = "macos") {
-                    "Menlo"
-                } else if cfg!(windows) {
-                    "Consolas"
-                } else {
-                    "monospace"
-                };
-                (
-                    page.font_family(font)
-                        .line_height(px(28.))
-                        .child(gpui::text!(text)),
-                    redo,
-                    status,
-                )
-            }
+            Content::Source { redo, status, .. } => (
+                self.editor
+                    .render(presenter.source_input().expect("active sample"), window, cx),
+                redo,
+                status,
+            ),
             Content::Note {
                 lines,
                 redo,

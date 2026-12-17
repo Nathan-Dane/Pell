@@ -38,10 +38,18 @@ impl Host {
     pub(super) fn inspection(
         &self,
         p: Palette,
-        view: InspectionView<'_>,
+        mut view: InspectionView<'_>,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let root = application("inspection-window", p)
+        if self.panel.is_some() {
+            if let Some((edit, _)) = &mut view.edit_copy {
+                edit.activation = None;
+            }
+            for action in &mut view.navigation {
+                action.activation = None;
+            }
+        }
+        let root = application(("inspection-window", self.file_serial), p)
             .track_focus(&self.focus)
             .aria_label(view.title);
         let mut tools = div()
@@ -89,8 +97,7 @@ impl Host {
             .id("inspection")
             .role(Role::Group)
             .aria_label(label)
-            .focusable()
-            .tab_stop(true)
+            .when(self.panel.is_none(), |el| el.focusable().tab_stop(true))
             .border_2()
             .border_color(gpui::transparent_black())
             .when(self.tab_navigation, |el| {
@@ -102,6 +109,9 @@ impl Host {
             .overflow_scroll()
             .track_scroll(&self.scroll)
             .on_key_down(cx.listener(|host, event: &gpui::KeyDownEvent, _, cx| {
+                if host.panel.is_some() {
+                    return;
+                }
                 let key = &event.keystroke;
                 let mods = key.modifiers;
                 if mods.alt || mods.control || mods.platform || mods.shift {

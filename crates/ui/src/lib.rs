@@ -701,10 +701,17 @@ impl Host {
     fn tracked_button(
         &mut self,
         p: Palette,
-        item: Control,
+        mut item: Control,
         icon: Option<Icon>,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
+        if self.panel.is_some() {
+            let enabled = item.activation.take().is_some();
+            if let Some(icon) = icon {
+                let face = button(false, cx, p, item.id, item.label, ButtonKind::Disabled);
+                return icon.decorate(face, p, item.label, enabled);
+            }
+        }
         let id = item.id;
         let activation = item.activation;
         control_face(self.tab_navigation, p, item, icon, cx).when_some(

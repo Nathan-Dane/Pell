@@ -346,8 +346,13 @@ impl Host {
             self.note(p, lines, frame.insets, window, cx)
         } else {
             self.note_focus = None;
-            self.editor
-                .render(input.expect("active source"), frame.insets, window, cx)
+            self.editor.render(
+                input.expect("active source"),
+                frame.insets,
+                self.panel.is_some(),
+                window,
+                cx,
+            )
         };
         let root = AccessibleFocus::Application
             .track(application("document", p), &self.focus, cx)
@@ -356,7 +361,12 @@ impl Host {
                     host.press = None;
                 }
             }));
-        let menu = view.new_note.as_ref().and_then(|item| item.activation);
+        let menu = view
+            .new_note
+            .as_ref()
+            .and_then(|item| item.activation)
+            .filter(|_| self.files.is_some() && self.panel.is_none());
+        let file_id = ("file-state", 0);
         mount(root, body)
             .when_some(view.new_note, |root, new| {
                 root.child(self.new_button(p, new, window, cx))
@@ -369,24 +379,37 @@ impl Host {
                             self.tab_navigation,
                             cx,
                             p,
-                            "file-state",
+                            ("file-state", self.file_serial),
                             pell_views::presentation::files::labels::TITLE,
-                            super::ButtonKind::Normal,
+                            if menu.is_some() {
+                                super::ButtonKind::Normal
+                            } else {
+                                super::ButtonKind::Disabled
+                            },
                         )
                         .absolute()
                         .top(px(TOP))
                         .right(chrome.trailing)
-                        .track_focus(self.button_focus(("file-state", 0), cx))
+                        .text_color(rgb(p.ink))
                         .aria_description(file.title)
                         .when_some(menu, |button, intent| {
-                            button.on_click(cx.listener(move |host, _, window, cx| {
-                                if host.panel.is_none()
-                                    && host.dialog.is_none()
-                                    && host.files.is_some()
-                                {
-                                    host.open_menu(intent, window, cx);
-                                }
-                            }))
+                            let focus = self.button_focus(file_id, cx);
+                            AccessibleFocus::Button(intent)
+                                .track(button, focus, cx)
+                                .capture_any_mouse_down(cx.listener(
+                                    move |host, event: &gpui::MouseDownEvent, window, cx| {
+                                        host.begin_press(file_id, intent, event.button, window, cx);
+                                    },
+                                ))
+                                .on_click(cx.listener(
+                                    move |host, event: &ClickEvent, window, cx| {
+                                        if let Some(original) =
+                                            host.document_click(file_id, intent, event, window)
+                                        {
+                                            host.activate(file_id, original, window, cx);
+                                        }
+                                    },
+                                ))
                         })
                         .h(px(GROUP))
                         .w(px(IDENTITY))
@@ -542,6 +565,23 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_release_must_belong_to_the_original_focused_control() {
+        let p = Presenter::untitled();
+        let intent = p
+            .present()
+            .new_note
+            .expect("new")
+            .activation
+            .expect("available");
+        let id = ("file-state", 0);
+        let down = || Press { id, intent };
+        assert!(down().release(&p, ("new-note", 0), true).is_none());
+        assert!(down().release(&p, id, false).is_none());
+        assert!(down().release(&p, id, true).is_some());
+        assert!(down().release(&Presenter::untitled(), id, true).is_none());
+    }
 
     #[test]
     fn accessible_root_round_trip_retires_composition_before_repaint() {

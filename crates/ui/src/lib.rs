@@ -483,7 +483,7 @@ impl Render for Host {
                 cx.notify();
                 cx.stop_propagation();
             }));
-        chrome::window(content, window, cx)
+        chrome::window(content, window)
     }
 }
 

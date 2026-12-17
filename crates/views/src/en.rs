@@ -48,14 +48,10 @@ pub fn range(start: u64, end: u64, hint: Option<&str>) -> String {
     }
 }
 
-pub const MINIMIZE: &str = "Minimize window";
-pub const MAXIMIZE: &str = "Maximize window";
-pub const RESTORE: &str = "Restore window";
-pub const CLOSE_WINDOW: &str = "Close window";
-
 pub const NEW: &str = "New note";
-pub const UNTITLED: &str = "Untitled";
-pub const MODIFIED: &str = "Untitled · Modified";
+pub const UNTITLED_NAME: &str = "Untitled";
+pub const UNTITLED: &str = "Untitled — Pell";
+pub const MODIFIED: &str = "Untitled · Modified — Pell";
 pub const DRAFT_EDITOR: &str = "Untitled note editor";
 pub const DRAFT_STATUS: &str = "8,192 byte limit";
 pub const DRAFT_CLIPBOARD: &str = "Clipboard unavailable for untitled notes.";

@@ -1,4 +1,5 @@
 mod clipboard;
+mod drag;
 mod layout;
 mod native;
 
@@ -24,6 +25,30 @@ pub(super) struct Editor {
     insets: Insets,
     // Only an intentional scroll detaches the viewport from the caret.
     track_caret: bool,
+    zoom: Zoom,
+    drag: Option<drag::Drag>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Zoom(i8);
+
+impl Zoom {
+    fn change(self, key: &str) -> Option<Self> {
+        Some(Self(match key {
+            "=" | "+" => (self.0 + 1).min(10),
+            "-" => (self.0 - 1).max(-3),
+            "0" => 0,
+            _ => return None,
+        }))
+    }
+
+    fn factor(self) -> f32 {
+        1. + f32::from(self.0) / 10.
+    }
+
+    fn line(self) -> Pixels {
+        px(pell_design::SOURCE_LINE_HEIGHT * self.factor())
+    }
 }
 
 impl Editor {
@@ -46,10 +71,13 @@ impl Editor {
             maximum: Default::default(),
             insets: Default::default(),
             track_caret: true,
+            zoom: Zoom::default(),
+            drag: None,
         }
     }
 
     pub(super) fn reset_viewport(&mut self) {
+        self.drag = None;
         self.handler = None;
         self.bounds = None;
         self.maximum = Default::default();
@@ -92,6 +120,9 @@ impl Editor {
             move |bounds, (), window, cx| {
                 if let Some(handler) = handler {
                     window.handle_input(&focus, ElementInputHandler::new(bounds, handler), cx);
+                }
+                if !inert {
+                    drag::listen(&entity, window);
                 }
                 let editor = &entity.read(cx).editor;
                 let layout = Layout::new(&input, bounds, editor, window);
@@ -204,6 +235,7 @@ impl Host {
     }
 
     pub(super) fn end_input(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.editor.drag = None;
         native::retire(&mut self.editor.handler, || {
             if let Screen::Example(presenter) = &mut self.screen
                 && let Some(input) = presenter.source_input()
@@ -282,7 +314,7 @@ impl Host {
         if self.panel.is_some() || self.dialog.is_some() {
             return;
         }
-        let mut delta = event.delta.pixel_delta(px(pell_design::SOURCE_LINE_HEIGHT));
+        let mut delta = event.delta.pixel_delta(self.editor.zoom.line());
         if event.modifiers.shift && delta.x == px(0.) {
             delta = gpui::point(delta.y, px(0.));
         }
@@ -294,6 +326,9 @@ impl Host {
             if editor.active(window) {
                 window.invalidate_character_coordinates();
             }
+            if editor.drag.is_some() {
+                self.drag_to(event.position, false, window, cx);
+            }
             cx.notify();
         }
         cx.stop_propagation();
@@ -304,6 +339,7 @@ impl Host {
             return;
         }
         self.press = None;
+        self.editor.drag = None;
         self.focus_control(&self.editor.focus, window, cx);
         let Some(input) = self.input(window) else {
             return;
@@ -316,6 +352,15 @@ impl Host {
             return;
         };
         self.move_to(byte, event.modifiers.shift, window, cx);
+        self.editor.drag = self
+            .input(window)
+            .filter(|i| i.marked.is_none())
+            .map(drag::Drag::new);
+        // Keep the pressed row under the pointer until this becomes
+        // either a completed click or an intentional drag.
+        if self.editor.drag.is_some() {
+            self.editor.track_caret = false;
+        }
     }
 
     fn move_to(&mut self, byte: usize, extend: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -329,6 +374,7 @@ impl Host {
     fn editor_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         use Direction::{Next, Previous};
         use SourceCommand::*;
+        self.editor.drag = None;
         let key = &event.keystroke;
         let mods = key.modifiers;
         if super::is_traversal(key) && self.editor.active(window) {
@@ -361,8 +407,23 @@ impl Host {
         if input.marked.is_some() {
             return;
         }
+        if shortcut && let Some(zoom) = self.editor.zoom.change(&key.key) {
+            self.editor.zoom = zoom;
+            self.editor.track_caret = true;
+            window.invalidate_character_coordinates();
+            window.prevent_default();
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         let command = if shortcut {
             match key.key.as_str() {
+                "home" => DocumentEdge(Previous, mods.shift),
+                "end" => DocumentEdge(Next, mods.shift),
+                "left" if cfg!(target_os = "macos") => LineEdge(Previous, mods.shift),
+                "right" if cfg!(target_os = "macos") => LineEdge(Next, mods.shift),
+                "up" if cfg!(target_os = "macos") => DocumentEdge(Previous, mods.shift),
+                "down" if cfg!(target_os = "macos") => DocumentEdge(Next, mods.shift),
                 "a" if !mods.shift => SelectAll,
                 "z" if mods.shift => Redo,
                 "z" => Undo,
@@ -371,6 +432,8 @@ impl Host {
             }
         } else if !mods.platform && !mods.control {
             match key.key.as_str() {
+                "home" => LineEdge(Previous, mods.shift),
+                "end" => LineEdge(Next, mods.shift),
                 "left" => Move(Previous, mods.shift),
                 "right" => Move(Next, mods.shift),
                 "backspace" => Delete(Previous),
@@ -383,6 +446,7 @@ impl Host {
                     let layout = Layout::new(&input, bounds, &self.editor, window);
                     let byte = layout.vertical(input.selection.head.byte, key.key == "up");
                     self.move_to(byte, mods.shift, window, cx);
+                    self.editor.track_caret = true;
                     window.prevent_default();
                     cx.stop_propagation();
                     return;
@@ -392,9 +456,13 @@ impl Host {
         } else {
             return;
         };
+        let reveal = matches!(command, LineEdge(..) | DocumentEdge(..) | Move(..));
+        let mut accepted = false;
         self.update_input(window, cx, |p, input| {
-            let _ = p.source_command(input, command);
+            accepted = p.source_command(input, command).is_ok();
         });
+        // Even a stationary Home or End must recover a scrolled-away caret.
+        self.editor.track_caret |= accepted && reveal;
         window.prevent_default();
         cx.stop_propagation();
     }

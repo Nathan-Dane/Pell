@@ -26,6 +26,7 @@ pub(super) struct Editor {
     // Only an intentional scroll detaches the viewport from the caret.
     track_caret: bool,
     zoom: Zoom,
+    preferred_x: Option<Pixels>,
     drag: Option<drag::Drag>,
     clipboard: Option<clipboard::Pending>,
 }
@@ -73,6 +74,7 @@ impl Editor {
             insets: Default::default(),
             track_caret: true,
             zoom: Zoom::default(),
+            preferred_x: None,
             drag: None,
             clipboard: None,
         }
@@ -81,6 +83,7 @@ impl Editor {
     pub(super) fn reset_viewport(&mut self) {
         self.drag = None;
         self.clipboard = None;
+        self.preferred_x = None;
         self.handler = None;
         self.bounds = None;
         self.maximum = Default::default();
@@ -122,9 +125,18 @@ impl Editor {
         let label = input.label;
         let selection = input.selection;
         let value = gpui::SharedString::from(accessible_text(&input.text));
+        // The parent publishes synthetic children after canvas prepaint.
+        // Share this frame's shaped rows with paint, including scroll offsets.
+        let measured = std::rc::Rc::new(std::cell::OnceCell::new());
+        let access = measured.clone();
+        let scale = window.scale_factor();
         let surface = canvas(
-            |_, _, _| (),
-            move |bounds, (), window, cx| {
+            move |bounds, window, cx| {
+                let layout = Layout::new(&input, bounds, &entity.read(cx).editor, window);
+                measured.get_or_init(|| layout);
+                (measured, entity, input)
+            },
+            move |bounds, (measured, entity, input), window, cx| {
                 if let Some(handler) = handler {
                     window.handle_input(&focus, ElementInputHandler::new(bounds, handler), cx);
                 }
@@ -132,7 +144,7 @@ impl Editor {
                     drag::listen(&entity, window);
                 }
                 let editor = &entity.read(cx).editor;
-                let layout = Layout::new(&input, bounds, editor, window);
+                let layout = measured.get().expect("canvas prepaint");
                 // Invalidation schedules a frame. Only request one when the
                 // registered editor's viewport actually moved or resized.
                 if editor.active(window)
@@ -157,7 +169,9 @@ impl Editor {
             .role(Role::MultilineTextInput)
             .aria_label(label)
             .aria_value(value.clone())
-            .a11y_synthetic_children(move |builder| report_selection(builder, &value, selection))
+            .a11y_synthetic_children(move |builder| {
+                report_selection(builder, &value, selection, access.get(), scale)
+            })
             .size_full()
             .cursor(CursorStyle::IBeam)
             .overflow_hidden()
@@ -185,8 +199,17 @@ fn accessible_text(text: &str) -> String {
 
 // AccessKit positions refer to characters in text runs, not UTF-16 offsets.
 // This supplies readback only, without advertising SetTextSelection support.
-fn report_selection(builder: &mut gpui::A11ySubtreeBuilder, text: &str, selection: Selection) {
-    let reported = text_runs(text, selection, |index, node| {
+fn report_selection(
+    builder: &mut gpui::A11ySubtreeBuilder,
+    text: &str,
+    selection: Selection,
+    layout: Option<&Layout>,
+    scale: f32,
+) {
+    let reported = text_runs(text, selection, |index, mut node| {
+        if let Some(layout) = layout {
+            layout.describe_row(index, &mut node, scale);
+        }
         let id = builder.synthetic_node_id(index);
         builder.push_child(id, node).then_some(id)
     });
@@ -243,6 +266,7 @@ impl Host {
 
     pub(super) fn end_input(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         self.editor.drag = None;
+        self.editor.preferred_x = None;
         self.editor.clipboard = None;
         native::retire(&mut self.editor.handler, || {
             if let Screen::Example(presenter) = &mut self.screen
@@ -284,6 +308,7 @@ impl Host {
     }
 
     fn notify_input(&mut self, input: &SourceInput, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor.preferred_x = None;
         self.press = None;
         if let Some(after) = self.input(window) {
             self.editor.reveal_change(input, &after);
@@ -416,6 +441,7 @@ impl Host {
             return;
         }
         if shortcut && let Some(zoom) = self.editor.zoom.change(&key.key) {
+            self.editor.preferred_x = None;
             self.editor.zoom = zoom;
             self.editor.track_caret = true;
             window.invalidate_character_coordinates();
@@ -447,13 +473,19 @@ impl Host {
                 "backspace" => Delete(Previous),
                 "delete" => Delete(Next),
                 "enter" => Newline,
-                "up" | "down" => {
+                "up" | "down" | "pageup" | "pagedown" => {
                     let Some(bounds) = self.editor.bounds else {
                         return;
                     };
                     let layout = Layout::new(&input, bounds, &self.editor, window);
-                    let byte = layout.vertical(input.selection.head.byte, key.key == "up");
+                    let (byte, column) = layout.vertical(
+                        input.selection.head.byte,
+                        matches!(key.key.as_str(), "up" | "pageup"),
+                        matches!(key.key.as_str(), "pageup" | "pagedown"),
+                        self.editor.preferred_x,
+                    );
                     self.move_to(byte, mods.shift, window, cx);
+                    self.editor.preferred_x = Some(column);
                     self.editor.track_caret = true;
                     window.prevent_default();
                     cx.stop_propagation();

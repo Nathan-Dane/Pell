@@ -260,8 +260,7 @@ impl Presenter {
                 } else {
                     HistoryCommand::Redo
                 };
-                let snapshot = editor.session.actions.snapshot();
-                editor.edit(snapshot, EditIntent::History(history))?;
+                editor.edit(editor.edit_target(), EditIntent::History(history))?;
                 return Ok(());
             }
         }

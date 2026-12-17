@@ -1,0 +1,249 @@
+//! Bounded, read-only inspection without decoding or editing a whole document.
+
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
+
+/// Read from an already authorized, dedicated regular file. The caller must
+/// schedule this blocking operation off the input thread and discard stale pages.
+/// Seeking changes the shared cursor, including that of any cloned handles.
+///
+/// Request 4 through 65536 bytes (4096 for a small first page). Up to three
+/// extra bytes are read to resolve UTF-8 boundaries and detect continuation.
+/// A request starting inside a scalar exposes its trailing bytes as raw.
+/// A seekable offset at or beyond EOF yields an empty final page. A seek
+/// that lands at a different offset fails before any bytes are read.
+///
+/// Each page reflects the reads made on this handle. Concurrent writes or
+/// truncation can mix versions even within a page. Continuation guarantees
+/// lossless traversal only while the underlying content remains unchanged.
+pub fn read_page(file: &mut File, offset: u64, limit: usize) -> io::Result<Page> {
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("inspection requires a regular file"));
+    }
+    read_from(file, offset, limit)
+}
+
+/// A contiguous slice of the file, possibly shortened to avoid splitting a scalar.
+#[derive(Debug)]
+pub struct Page {
+    offset: u64,
+    bytes: Vec<u8>,
+    more: bool,
+}
+
+/// Original content. Present raw bytes distinctly from literal text.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Span<'a> {
+    Text(&'a str),
+    Raw(&'a [u8]),
+}
+
+impl Page {
+    /// Absolute start of the next page, or None at observed EOF.
+    pub fn next_offset(&self) -> Option<u64> {
+        self.more.then_some(self.offset + self.bytes.len() as u64)
+    }
+
+    /// Absolute byte offsets and nonempty spans in file order. Invalid UTF-8
+    /// and Unicode controls except tab, CR and LF are raw. BOMs remain in text.
+    pub fn spans(&self) -> impl Iterator<Item = (u64, Span<'_>)> {
+        let mut offset = self.offset;
+        self.bytes
+            .utf8_chunks()
+            .flat_map(|chunk| {
+                let mut text = chunk.valid();
+                let valid = std::iter::from_fn(move || {
+                    let first = text.chars().next()?;
+                    if is_raw_control(first) {
+                        let (control, rest) = text.split_at(first.len_utf8());
+                        text = rest;
+                        Some(Span::Raw(control.as_bytes()))
+                    } else {
+                        let end = text.find(is_raw_control).unwrap_or(text.len());
+                        let (prefix, rest) = text.split_at(end);
+                        text = rest;
+                        Some(Span::Text(prefix))
+                    }
+                });
+                let raw = chunk.invalid();
+                valid.chain((!raw.is_empty()).then_some(Span::Raw(raw)))
+            })
+            .map(move |span| {
+                let start = offset;
+                offset += match span {
+                    Span::Text(text) => text.len(),
+                    Span::Raw(bytes) => bytes.len(),
+                } as u64;
+                (start, span)
+            })
+    }
+}
+
+fn is_raw_control(c: char) -> bool {
+    c.is_control() && !matches!(c, '\t' | '\r' | '\n')
+}
+
+fn read_from(source: &mut (impl Read + Seek), offset: u64, limit: usize) -> io::Result<Page> {
+    if !(4..=65536).contains(&limit) || offset.checked_add(limit as u64 + 3).is_none() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    if source.seek(SeekFrom::Start(offset))? != offset {
+        return Err(io::Error::other("seek returned an unexpected file offset"));
+    }
+    let mut bytes = vec![0; limit + 3];
+    let mut filled = 0;
+    while filled < bytes.len() {
+        match source.read(&mut bytes[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    bytes.truncate(filled);
+    let more = filled > limit;
+    if more {
+        // Only a scalar starting in the last three bytes can cross the cut.
+        // Lookahead distinguishes it from malformed or incomplete input.
+        let mut end = limit;
+        for start in limit - 3..limit {
+            if let Some(chunk) = bytes[start..].utf8_chunks().next()
+                && let Some(first) = chunk.valid().chars().next()
+                && start + first.len_utf8() > limit
+            {
+                end = start;
+                break;
+            }
+        }
+        bytes.truncate(end);
+    }
+    Ok(Page {
+        offset,
+        bytes,
+        more,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn rejects_invalid_requests_before_seeking() {
+        let mut source = Cursor::new(b"");
+        for (offset, limit) in [(1, 3), (1, 65537), (1, usize::MAX), (u64::MAX - 4, 4)] {
+            assert_eq!(
+                read_from(&mut source, offset, limit)
+                    .expect_err("invalid request")
+                    .kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        assert_eq!(source.position(), 0);
+    }
+
+    struct Stream {
+        position: u64,
+        fail_at: u64,
+        interrupt_once: bool,
+    }
+
+    impl Seek for Stream {
+        fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+            let SeekFrom::Start(offset) = from else {
+                panic!("expected absolute seek")
+            };
+            self.position = offset.min(self.fail_at);
+            Ok(self.position)
+        }
+    }
+
+    impl Read for Stream {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if std::mem::take(&mut self.interrupt_once) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            if self.position >= self.fail_at {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            let n = buf
+                .len()
+                .min(7)
+                .min((self.fail_at - self.position) as usize);
+            buf[..n].fill(b'a');
+            self.position += n as u64;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn rejects_a_clamped_seek_before_reading() {
+        let mut source = Stream {
+            position: 0,
+            fail_at: 5,
+            interrupt_once: true,
+        };
+        assert!(read_from(&mut source, 6, 4).is_err());
+        assert!(source.interrupt_once);
+    }
+
+    #[test]
+    fn short_reads_stop_within_budget_or_propagate_failure() -> io::Result<()> {
+        let offset = 1_u64 << 40;
+        for limit in [4096, 65536] {
+            let mut source = Stream {
+                position: 0,
+                fail_at: offset + limit as u64 + 3,
+                interrupt_once: true,
+            };
+            let page = read_from(&mut source, offset, limit)?;
+            assert!(!source.interrupt_once);
+            assert_eq!(source.position, source.fail_at);
+            assert_eq!(page.next_offset(), Some(offset + limit as u64));
+            assert_eq!(page.bytes, vec![b'a'; limit]);
+
+            source.fail_at = offset + 13;
+            let error = read_from(&mut source, offset, limit).expect_err("read failure");
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_sequences_across_pages_reassemble_losslessly() -> io::Result<()> {
+        let input = b"abc\xf0\x9f!x\xe2\x82";
+        let mut source = Cursor::new(input);
+        let mut recovered = Vec::new();
+        let mut next = Some(0);
+        for offset in [0, 4, 8] {
+            assert_eq!(next, Some(offset));
+            let page = read_from(&mut source, offset, 4)?;
+            for (at, span) in page.spans() {
+                assert_eq!(at, recovered.len() as u64);
+                recovered.extend_from_slice(match span {
+                    Span::Text(text) => text.as_bytes(),
+                    Span::Raw(bytes) => bytes,
+                });
+            }
+            next = page.next_offset();
+        }
+        assert_eq!(next, None);
+        assert_eq!(recovered, input);
+        Ok(())
+    }
+
+    #[test]
+    fn every_split_of_a_four_byte_scalar_resumes_at_its_lead() -> io::Result<()> {
+        let mut source = Cursor::new("abcd🦀");
+        for limit in 4..8 {
+            let page = read_from(&mut source, 0, limit)?;
+            assert_eq!(page.spans().collect::<Vec<_>>(), [(0, Span::Text("abcd"))]);
+            assert_eq!(page.next_offset(), Some(4));
+            let last = read_from(&mut source, 4, limit)?;
+            assert_eq!(last.spans().collect::<Vec<_>>(), [(4, Span::Text("🦀"))]);
+            assert_eq!(last.next_offset(), None);
+        }
+        Ok(())
+    }
+}

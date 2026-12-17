@@ -1,5 +1,5 @@
 use super::{Host, Screen, SourceInput};
-use gpui::{Context, Window};
+use gpui::{AppContext, Context, Window};
 use pell_platform::{Clipboard, ClipboardError};
 use pell_views::presentation::{ClipboardCommand, ClipboardReply, ClipboardRequest};
 use std::sync::Arc;

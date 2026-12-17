@@ -7,8 +7,8 @@ use pell_views::{
         Presenter,
         Rejection::{InvalidRange, Stale},
         Selection,
-        SourceCommand::{Delete, Move, Newline, Redo, Undo},
-        SourceInput,
+        SourceCommand::{Delete, Move, Newline, Redo, SelectAll, Undo},
+        SourceInput, source_rows,
     },
 };
 
@@ -20,6 +20,48 @@ fn source() -> Presenter {
 
 fn input(p: &Presenter) -> SourceInput {
     p.source_input().expect("active source")
+}
+
+#[test]
+fn logical_rows_keep_empty_lines_and_skip_break_interiors() {
+    let rows = |text: &str| {
+        source_rows(text)
+            .map(|row| (row.start, row.end, row.next))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(rows(""), [(0, 0, 0)]);
+    assert_eq!(rows("\r"), [(0, 0, 1), (1, 1, 1)]);
+    assert_eq!(rows("\r\n"), [(0, 0, 2), (2, 2, 2)]);
+    let text = "🌱\r\nx\r\n\n";
+    assert_eq!(rows(text), [(0, 4, 6), (6, 7, 9), (9, 9, 10), (10, 10, 10)]);
+    let rows = source_rows(text).collect::<Vec<_>>();
+    for (byte, index, column) in [(4, 0, 4), (5, 0, 4), (6, 1, 0), (10, 3, 0)] {
+        assert_eq!(rows.partition_point(|row| row.precedes(byte)), index);
+        assert_eq!(rows[index].column(byte), column);
+    }
+}
+
+#[test]
+fn mixed_endings_in_preedit_keep_native_offsets_and_commit_exactly() {
+    let mut p = source();
+    let text = "🌱\r\nx\ry\n";
+    p.source_command(&input(&p), SelectAll)
+        .expect("select sample");
+    p.mark_source(&input(&p), None, text, Some(3..3))
+        .expect("preedit");
+    let mark = input(&p);
+    assert_eq!(mark.marked, Some(0..10));
+    assert_eq!(mark.selected(), 5..5);
+    assert_eq!(mark.utf16_range(mark.selected()), Some(3..3));
+    assert_eq!(mark.byte_range(2..4), Some(4..6));
+    let lines = source_rows(&mark.text)
+        .map(|row| &mark.text[row.start..row.end])
+        .collect::<Vec<_>>();
+    assert_eq!(lines, ["🌱", "x", "y", ""]);
+    p.unmark_source(&mark).expect("commit");
+    assert_eq!(input(&p).text.as_bytes(), text.as_bytes());
+    p.source_command(&input(&p), Undo).expect("undo");
+    assert_eq!(input(&p).text, SAMPLE);
 }
 
 #[test]

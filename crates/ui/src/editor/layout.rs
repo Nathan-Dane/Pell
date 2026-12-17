@@ -3,20 +3,29 @@ use gpui::{
     App, Bounds, Pixels, Point, ShapedLine, TextAlign, TextRun, Window, fill, font, point, px, rgb,
     size,
 };
+use pell_views::presentation::{SourceRow, source_rows};
 use std::ops::Range;
 
 const HEIGHT: f32 = 24.;
 
 // Include the trailing boundary in the same nearest-position comparison as
 // glyph origins. A click just inside the last glyph still belongs before it.
-fn nearest(x: Pixels, stops: impl Iterator<Item = (usize, Pixels)>) -> usize {
-    stops
+fn nearest(
+    source: SourceRow,
+    x: Pixels,
+    width: Pixels,
+    glyphs: impl Iterator<Item = (usize, Pixels)>,
+) -> usize {
+    glyphs
+        .map(|(index, position)| (source.start + index, position))
+        .chain([(source.end, width)])
         .min_by_key(|(_, position)| (*position - x).abs())
-        .map_or(0, |(byte, _)| byte)
+        .expect("row always has a trailing stop")
+        .0
 }
 
 struct Row {
-    start: usize,
+    source: SourceRow,
     line: ShapedLine,
 }
 
@@ -42,11 +51,9 @@ impl Layout {
         } else {
             "monospace"
         };
-        let mut start = 0;
-        let rows = input
-            .text
-            .split('\n')
-            .map(|text| {
+        let rows = source_rows(&input.text)
+            .map(|source| {
+                let text = &input.text[source.start..source.end];
                 let run = TextRun {
                     len: text.len(),
                     font: font(family),
@@ -59,9 +66,7 @@ impl Layout {
                     window
                         .text_system()
                         .shape_line(text.to_owned().into(), px(15.), &[run], None);
-                let row = Row { start, line };
-                start += text.len() + 1;
-                row
+                Row { source, line }
             })
             .collect();
         let mut layout = Self {
@@ -79,7 +84,11 @@ impl Layout {
     }
 
     fn row(&self, byte: usize) -> usize {
-        self.rows.partition_point(|row| row.start <= byte) - 1
+        self.rows.partition_point(|row| row.source.precedes(byte))
+    }
+
+    pub fn is_row_start(&self, byte: usize) -> bool {
+        self.rows[self.row(byte)].source.start == byte
     }
 
     fn origin(&self, row: usize) -> Point<Pixels> {
@@ -89,7 +98,7 @@ impl Layout {
     fn position(&self, byte: usize) -> Point<Pixels> {
         let index = self.row(byte);
         let row = &self.rows[index];
-        self.origin(index) + point(row.line.x_for_index(byte - row.start), px(0.))
+        self.origin(index) + point(row.line.x_for_index(row.source.column(byte)), px(0.))
     }
 
     fn closest(&self, index: usize, x: Pixels) -> usize {
@@ -99,9 +108,8 @@ impl Layout {
             .runs
             .iter()
             .flat_map(|run| run.glyphs.iter())
-            .map(|glyph| (glyph.index, glyph.position.x))
-            .chain([(row.line.text.len(), row.line.width)]);
-        row.start + nearest(x - self.origin(index).x, stops)
+            .map(|glyph| (glyph.index, glyph.position.x));
+        nearest(row.source, x - self.origin(index).x, row.line.width, stops)
     }
 
     pub fn caret(&self, byte: usize) -> Bounds<Pixels> {
@@ -134,15 +142,15 @@ impl Layout {
         (first..=last)
             .filter_map(|i| {
                 let row = &self.rows[i];
-                if !range.is_empty() && range.end == row.start {
+                if !range.is_empty() && range.end == row.source.start {
                     return None;
                 }
-                let start = range.start.saturating_sub(row.start);
+                let start = row.source.column(range.start);
                 let x = row.line.x_for_index(start);
                 let end = if i < last {
                     row.line.width + px(6.)
                 } else {
-                    row.line.x_for_index(range.end - row.start)
+                    row.line.x_for_index(row.source.column(range.end))
                 };
                 Some(Bounds::new(
                     self.origin(i) + point(x.min(end), px(0.)),
@@ -191,8 +199,12 @@ mod tests {
     #[test]
     fn both_halves_of_the_last_glyph_are_reachable() {
         // "a🌱" has two glyphs and five bytes.
-        let stops = [(0, px(0.)), (1, px(8.)), (5, px(24.))];
-        assert_eq!(nearest(px(9.), stops.into_iter()), 1);
-        assert_eq!(nearest(px(17.), stops.into_iter()), 5);
+        let rows = source_rows("a🌱\r\n").collect::<Vec<_>>();
+        let glyphs = [(0, px(0.)), (1, px(8.))];
+        let hit = |x| nearest(rows[0], px(x), px(24.), glyphs.into_iter());
+        assert_eq!(hit(9.), 1);
+        assert_eq!(hit(17.), 5);
+        assert_eq!(hit(100.), 5);
+        assert_eq!(nearest(rows[1], px(0.), px(0.), std::iter::empty()), 7);
     }
 }

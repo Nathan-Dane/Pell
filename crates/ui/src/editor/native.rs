@@ -176,7 +176,7 @@ impl EntityInputHandler for Native {
             && (bytes == *mark
                 || (bytes.is_empty()
                     && mark.contains(&bytes.start)
-                    && (bytes.start == mark.start || input.text[..bytes.start].ends_with('\n'))))
+                    && (bytes.start == mark.start || layout.is_row_start(bytes.start))))
             && !bounds.contains(&layout.caret(bytes.start).origin)
         {
             return Some(layout.caret(input.selection.head.byte));

@@ -2,6 +2,7 @@
 mod clipboard;
 mod input;
 mod inspection;
+mod lines;
 mod sample;
 pub use super::en::UNAVAILABLE;
 pub use super::source::{Affinity, Anchor, CommandError, Direction, Selection};
@@ -11,6 +12,7 @@ pub use input::{SourceCommand, SourceInput};
 pub use inspection::{
     Delivery, Inspection, InspectionView, ReadEffect, ReadError, SourcePage, SourceSpan,
 };
+pub use lines::{SourceRow, source_rows};
 pub use pell_actions::Rejection;
 use pell_actions::Snapshot;
 use sample::Sample;

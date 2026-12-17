@@ -8,6 +8,10 @@ pub struct Metrics {
 }
 
 #[cfg(app_window)]
+#[expect(
+    unsafe_code,
+    reason = "The single C++ ABI declaration is audited here. No unsafe call sites."
+)]
 unsafe extern "C" {
     // The bridge accepts arbitrary integers, checks the HWND against the
     // current UI thread, validates lengths and contains every exception.

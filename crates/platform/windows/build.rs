@@ -32,10 +32,9 @@ fn build() {
         .define("UNICODE", None);
     let compiler = build.get_compiler();
     let includes = compiler
-        .env()
-        .iter()
+        .get_envs()
         .find(|(k, _)| k.eq_ignore_ascii_case("INCLUDE"))
-        .map(|(_, v)| v.clone())
+        .map(|(_, v)| v.to_owned())
         .or_else(|| env::var_os("INCLUDE"))
         .expect("MSVC include paths");
     let kit = env::split_paths(&includes)

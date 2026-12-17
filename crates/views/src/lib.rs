@@ -1,6 +1,7 @@
 //! Portable source panes and presentations of controlled samples. No general Markdown parsing.
 mod en;
 mod gallery_en;
+pub mod operations;
 pub mod presentation;
 pub mod source;
 use pell_actions::{Edit, EditOutcome, Rejection, Session, Snapshot};

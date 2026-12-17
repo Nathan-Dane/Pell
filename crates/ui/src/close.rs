@@ -1,9 +1,10 @@
 use super::{ButtonKind, Host, Palette, Screen, application, button, heading};
 use gpui::{Context, Div, FocusHandle, Role, Stateful, Window, div, prelude::*, px};
+use pell_views::operations::{Continuation, Decision, Transition};
 use pell_views::presentation::{CloseAnswer, CloseRequest};
 
 pub(super) struct Dialog {
-    pub request: CloseRequest,
+    pub decision: Decision,
     pub cancel: FocusHandle,
     previous: FocusHandle,
 }
@@ -16,33 +17,66 @@ impl Host {
         }
         self.press = None;
         self.end_input(window, cx);
-        let Screen::Example(presenter) = &mut self.screen else {
-            pell_platform::close(window);
-            return;
+        self.request_leave(Continuation::Close, None, window, cx);
+    }
+
+    pub(super) fn request_leave(
+        &mut self,
+        next: Continuation,
+        previous: Option<FocusHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let transition = match &mut self.screen {
+            Screen::Example(p) => Decision::start(p, next),
+            Screen::Inspection(_) => Transition::Proceed(next),
         };
-        if let Some(request) = presenter.request_close() {
-            self.show_confirmation(request, window, cx);
-            cx.notify();
-        } else {
-            pell_platform::close(window);
+        match transition {
+            Transition::Proceed(next) => self.proceed(next, window, cx),
+            Transition::Confirm(decision) => {
+                if let Some(previous) = previous {
+                    window.focus(&previous, cx);
+                }
+                self.show_confirmation(decision, window, cx);
+            }
+            Transition::Stay => {
+                if let Some(dialog) = &self.dialog {
+                    self.tab_navigation = false;
+                    window.focus(&dialog.cancel, cx);
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    pub(super) fn proceed(
+        &mut self,
+        next: Continuation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match next {
+            Continuation::Close => pell_platform::close(window),
+            Continuation::New => self.start_untitled(window, cx),
+            Continuation::Open(opened) => self.install_opened(opened, window, cx),
         }
     }
 
     pub(super) fn show_confirmation(
         &mut self,
-        request: CloseRequest,
+        decision: Decision,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         // Default focus is not Tab traversal, even when the OS omits mouse events.
         self.tab_navigation = false;
-        let dialog = self.dialog.get_or_insert_with(|| Dialog {
-            request,
+        let dialog = self.dialog.insert(Dialog {
+            decision,
             cancel: cx.focus_handle().tab_stop(true),
             previous: window.focused(cx).unwrap_or_else(|| self.focus.clone()),
         });
-        dialog.request = request;
         window.focus(&dialog.cancel, cx);
+        cx.notify();
     }
 
     fn answer_close(
@@ -55,23 +89,27 @@ impl Host {
         let Screen::Example(presenter) = &mut self.screen else {
             return;
         };
-        if self.panel.is_some() || self.dialog.as_ref().is_none_or(|d| d.request != *request) {
+        if self.panel.is_some() {
             return;
         }
-        if request.is_new() && presenter.answer_new(request, answer) {
-            self.finish_new(window, cx);
-        } else if presenter.answer_close(request, answer) {
-            pell_platform::close(window);
-        } else if presenter.pending_close().is_none()
-            && let Some(dialog) = self.dialog.take()
-        {
-            self.staged = None;
-            if request.is_new() && presenter.source_input().is_some() {
-                self.focus_editor(window, cx);
-            } else {
-                self.focus_control(&dialog.previous, window, cx);
+        let Some(mut dialog) = self.dialog.take() else {
+            return;
+        };
+        let replacement = dialog.decision.is_replacement();
+        match dialog.decision.answer(presenter, *request, answer) {
+            Transition::Proceed(next) => self.proceed(next, window, cx),
+            Transition::Confirm(decision) => {
+                dialog.decision = decision;
+                self.dialog = Some(dialog);
             }
-            cx.notify();
+            Transition::Stay => {
+                if replacement && presenter.source_input().is_some() {
+                    self.focus_editor(window, cx);
+                } else {
+                    self.focus_control(&dialog.previous, window, cx);
+                }
+                cx.notify();
+            }
         }
     }
 
@@ -82,12 +120,8 @@ impl Host {
         dialog: &Dialog,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let request = dialog.request;
-        let warning = if self.staged.is_some() {
-            pell_views::presentation::files::labels::REPLACE
-        } else {
-            request.warning()
-        };
+        let request = dialog.decision.request();
+        let warning = dialog.decision.warning();
         let answer_button = |id: &'static str, label: &'static str, answer| {
             let kind = match answer {
                 CloseAnswer::Cancel => ButtonKind::Normal,
@@ -165,10 +199,9 @@ impl Host {
                                         .on_click(
                                             cx.listener(move |host, _, window, cx| {
                                                 if host.panel.is_none()
-                                                    && host
-                                                        .dialog
-                                                        .as_ref()
-                                                        .is_some_and(|d| d.request == request)
+                                                    && host.dialog.as_ref().is_some_and(|d| {
+                                                        d.decision.request() == request
+                                                    })
                                                 {
                                                     host.pick_file(true, window, cx);
                                                 }

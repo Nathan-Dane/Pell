@@ -91,7 +91,6 @@ fn launch(title: &'static str, screen: Screen, files: Option<Files>) {
             last_title: title.into(),
             files,
             panel: None,
-            staged: None,
             file_serial: 0,
             tab_navigation: false,
             dialog: None,
@@ -104,10 +103,10 @@ fn launch(title: &'static str, screen: Screen, files: Option<Files>) {
             editor: editor::Editor::new(window, cx),
             scroll: gpui::ScrollHandle::new(),
         };
-        if let Screen::Example(presenter) = &host.screen
-            && let Some(request) = presenter.pending_close()
+        if let Screen::Example(presenter) = &mut host.screen
+            && let Some(decision) = pell_views::operations::Decision::at_launch(presenter)
         {
-            host.show_confirmation(request, window, cx);
+            host.show_confirmation(decision, window, cx);
         } else if matches!(&host.screen, Screen::Example(presenter) if presenter.source_input().is_some())
         {
             host.focus_editor(window, cx);
@@ -127,7 +126,6 @@ struct Host {
     last_title: String,
     files: Option<Files>,
     panel: Option<files::Panel>,
-    staged: Option<pell_views::presentation::files::Opened>,
     file_serial: u64,
     #[cfg(target_os = "macos")]
     lights: Option<gpui::Pixels>,

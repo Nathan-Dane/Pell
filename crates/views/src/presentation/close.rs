@@ -1,13 +1,20 @@
 use super::{Model, Presenter, Snapshot, en};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Destination {
+    Close,
+    New,
+    Open,
+}
+
 /// Keep the request from the displayed confirmation, including across redraws.
 /// A new request at the same snapshot has a different identity.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct CloseRequest {
     pub(super) snapshot: Snapshot,
     id: u64,
-    new_note: bool,
+    destination: Destination,
 }
 
 #[derive(Clone, Copy)]
@@ -17,7 +24,7 @@ pub enum CloseAnswer {
 }
 
 impl CloseRequest {
-    fn new(snapshot: Snapshot, new_note: bool) -> Self {
+    fn new(snapshot: Snapshot, destination: Destination) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = NEXT
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
@@ -25,7 +32,7 @@ impl CloseRequest {
         Self {
             snapshot,
             id,
-            new_note,
+            destination,
         }
     }
 
@@ -36,13 +43,17 @@ impl CloseRequest {
     }
 
     pub fn is_new(&self) -> bool {
-        self.new_note
+        self.destination == Destination::New
+    }
+
+    pub(crate) fn is_open(&self) -> bool {
+        self.destination == Destination::Open
     }
     pub fn warning(&self) -> &'static str {
-        if self.new_note {
-            en::NEW_WARNING
-        } else {
-            Self::WARNING
+        match self.destination {
+            Destination::New => en::NEW_WARNING,
+            Destination::Open => en::file::REPLACE,
+            Destination::Close => Self::WARNING,
         }
     }
     pub const TITLE: &str = en::DISCARD_CHANGES;
@@ -67,16 +78,20 @@ impl Presenter {
     /// here, outside the input path, independently of undo depth or preedit.
     #[must_use = "a pending confirmation must keep the window open"]
     pub fn request_close(&mut self) -> Option<CloseRequest> {
-        self.request_exit(false)
+        self.request_exit(Destination::Close)
     }
 
     /// A pending choice keeps its original destination, even across repeated commands.
     #[must_use]
     pub fn request_new(&mut self) -> Option<CloseRequest> {
-        self.request_exit(true)
+        self.request_exit(Destination::New)
     }
 
-    fn request_exit(&mut self, new_note: bool) -> Option<CloseRequest> {
+    pub(crate) fn request_open(&mut self) -> Option<CloseRequest> {
+        self.request_exit(Destination::Open)
+    }
+
+    fn request_exit(&mut self, destination: Destination) -> Option<CloseRequest> {
         let Model::Editor(editor) = &mut self.0 else {
             return None;
         };
@@ -89,7 +104,7 @@ impl Presenter {
         editor.close = editor
             .session
             .modified()
-            .then(|| CloseRequest::new(snapshot, new_note));
+            .then(|| CloseRequest::new(snapshot, destination));
         if editor.close.is_some() && editor.pane.in_source() {
             editor.cancel_mark();
             editor.pane.refresh_target();
@@ -100,12 +115,16 @@ impl Presenter {
     /// Consume only this request. A late reply cannot dismiss a newer prompt.
     #[must_use]
     pub fn answer_close(&mut self, request: &CloseRequest, answer: CloseAnswer) -> bool {
-        !request.is_new() && self.confirm(request, answer)
+        request.destination == Destination::Close && self.confirm(request, answer)
     }
 
     #[must_use]
     pub fn answer_new(&mut self, request: &CloseRequest, answer: CloseAnswer) -> bool {
         request.is_new() && self.confirm(request, answer)
+    }
+
+    pub(crate) fn answer_open(&mut self, request: &CloseRequest, answer: CloseAnswer) -> bool {
+        request.is_open() && self.confirm(request, answer)
     }
 
     fn confirm(&mut self, request: &CloseRequest, answer: CloseAnswer) -> bool {

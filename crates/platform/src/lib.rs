@@ -200,7 +200,18 @@ impl Clipboard {
             };
             Some(Self(native.hwnd.get()))
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            let handle = HasWindowHandle::window_handle(window).ok()?;
+            // Never route a Wayland client's clipboard to an unrelated DISPLAY.
+            match handle.as_raw() {
+                RawWindowHandle::Xcb(h) => Some(Self(h.window.get() as isize)),
+                RawWindowHandle::Xlib(h) => Some(Self(h.window as isize)),
+                _ => None,
+            }
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             let _ = window;
             Some(Self(0))

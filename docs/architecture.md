@@ -164,3 +164,9 @@ Windows keeps the clipboard open through Unicode text publication and
 readback. macOS checks the pasteboard generation. Cut requires a successful
 write, exact readback and the same live selection. Unsupported backends refuse
 the exchange. No failure authorizes a deletion.
+
+On Linux, X11 windows use CLIPBOARD only. A dedicated connection serves
+the current selection until another application takes ownership or Pell
+exits. A second connection requests bounded text and checks the owner before
+and after conversion. Reject incremental transfers, file offers, invalid
+UTF-8 and timeouts. Wayland windows never use an ambient X display.

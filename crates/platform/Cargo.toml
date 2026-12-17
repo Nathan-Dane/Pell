@@ -15,4 +15,6 @@ gpui_platform.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 pell-windows-caption = { path = "windows" }
+
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
 raw-window-handle = "=0.6.2"

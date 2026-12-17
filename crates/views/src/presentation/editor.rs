@@ -222,6 +222,11 @@ impl PaneState {
 }
 
 impl Editor {
+    // Retiring native input may restore a selection during a valid switch.
+    pub(super) fn view_target(&self) -> (Snapshot, u64) {
+        (self.session.actions.snapshot(), self.binding)
+    }
+
     pub(super) fn edit_target(&self) -> EditTarget {
         let (snapshot, selection) = self.pane.source.selection_target();
         EditTarget {

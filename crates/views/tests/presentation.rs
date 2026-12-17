@@ -71,6 +71,23 @@ fn selection_round_trip_retires_history_but_preserves_the_draft() {
 }
 
 #[test]
+fn old_view_switch_cannot_cancel_a_new_mark() {
+    let mut p = source();
+    let old = p.present().modes[0].activation.expect("note");
+    p.activate(old);
+    mode(&mut p, 1);
+    p.mark_source(&input(&p), None, "draft", None)
+        .expect("mark");
+    let marked = input(&p);
+    assert!(!p.accepts_document_intent(old));
+    p.activate(old);
+    assert_eq!(input(&p).text, marked.text);
+    p.cancel_source(&marked).expect("mark still current");
+    mode(&mut p, 0);
+    assert!(p.source_input().is_none());
+}
+
+#[test]
 fn displayed_redo_expires_after_a_view_round_trip() {
     let mut p = Presenter::sample(Session::new(SAMPLE.into()));
     p.activate(first_toggle(&p));

@@ -20,7 +20,7 @@ impl Session {
     pub fn new(text: String) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = NEXT
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .expect("session identifiers exhausted");
         Self {
             id,

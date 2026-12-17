@@ -56,8 +56,8 @@ mod tests {
 
     #[test]
     fn path_inspection_separates_bytes_and_navigates_split_text() -> io::Result<()> {
-        let name = format!("pell-source-{}", std::process::id());
-        #[cfg(unix)]
+        let name = format!("pell source 🌱 {}", std::process::id());
+        #[cfg(target_os = "linux")]
         let name = {
             use std::os::unix::ffi::OsStrExt;
             let mut name = std::ffi::OsString::from(name);

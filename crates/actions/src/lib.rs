@@ -85,3 +85,36 @@ pub enum Edit<'a> {
     Undo,
     Redo,
 }
+
+/// A history intent to pair with the snapshot captured by the caller.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HistoryCommand {
+    Undo,
+    Redo,
+}
+
+impl HistoryCommand {
+    /// Reports whether the captured revision has history in this direction.
+    pub fn is_available(self, session: &Session, expected: Snapshot) -> Result<bool, Rejection> {
+        if expected != session.snapshot() {
+            return Err(Rejection::Stale);
+        }
+        Ok(match self {
+            Self::Undo => session.document().can_undo(),
+            Self::Redo => session.document().can_redo(),
+        })
+    }
+
+    /// Rechecks the original target even if availability was queried earlier.
+    pub fn execute(
+        self,
+        session: &mut Session,
+        expected: Snapshot,
+    ) -> Result<EditOutcome, Rejection> {
+        let edit = match self {
+            Self::Undo => Edit::Undo,
+            Self::Redo => Edit::Redo,
+        };
+        session.apply(expected, edit)
+    }
+}

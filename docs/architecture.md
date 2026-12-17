@@ -168,5 +168,5 @@ the exchange. No failure authorizes a deletion.
 On Linux, X11 windows use CLIPBOARD only. A dedicated connection serves
 the current selection until another application takes ownership or Pell
 exits. A second connection requests bounded text and checks the owner before
-and after conversion. Reject incremental transfers, file offers, invalid
-UTF-8 and timeouts. Wayland windows never use an ambient X display.
+and after conversion. Accept only plain text targets and selection metadata.
+Reject incremental transfers, invalid UTF-8 and timeouts. Wayland windows never use an ambient X display.

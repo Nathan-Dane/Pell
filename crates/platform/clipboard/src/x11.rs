@@ -18,15 +18,39 @@ x11rb::atom_manager! {
         CLIPBOARD, TARGETS, UTF8_STRING, PELL_TRANSFER,
         PLAIN: b"text/plain",
         UTF8: b"text/plain;charset=utf-8",
-        URIS: b"text/uri-list",
-        FILES: b"x-special/gnome-copied-files",
-        PNG: b"image/png", JPEG: b"image/jpeg", BMP: b"image/bmp",
-        TIFF: b"image/tiff", WEBP: b"image/webp",
+        UTF8_UPPER: b"text/plain;charset=UTF-8",
+        TIMESTAMP, MULTIPLE, SAVE_TARGETS, TEXT, COMPOUND_TEXT,
     }
 }
 
 fn failed<E>(_: E) -> Error {
     Error::Failed
+}
+
+impl Atoms {
+    fn text_target(&self, offered: &[Atom]) -> Result<Atom, Error> {
+        // Permit selection metadata and alternate plain text encodings only.
+        // Never interpret a rich object or file's fallback label as text.
+        let text = [self.UTF8_STRING, self.UTF8, self.UTF8_UPPER, self.PLAIN];
+        let aliases = [
+            self.TARGETS,
+            self.TIMESTAMP,
+            self.MULTIPLE,
+            self.SAVE_TARGETS,
+            self.TEXT,
+            self.COMPOUND_TEXT,
+            AtomEnum::STRING.into(),
+        ];
+        if offered
+            .iter()
+            .any(|t| !text.contains(t) && !aliases.contains(t))
+        {
+            return Err(Error::Failed);
+        }
+        text.into_iter()
+            .find(|t| offered.contains(t))
+            .ok_or(Error::Failed)
+    }
 }
 
 struct Client {
@@ -80,7 +104,13 @@ impl Client {
         let targets = [a.TARGETS, a.UTF8_STRING, a.UTF8, a.PLAIN];
         loop {
             let request = match self.conn.wait_for_event().map_err(failed)? {
-                Event::SelectionClear(_) => return Ok(()),
+                Event::SelectionClear(r)
+                    if r.response_type == SELECTION_CLEAR_EVENT
+                        && r.owner == self.window
+                        && r.selection == a.CLIPBOARD =>
+                {
+                    return Ok(());
+                }
                 Event::SelectionRequest(r)
                     if r.response_type == SELECTION_REQUEST_EVENT
                         && r.owner == self.window
@@ -211,26 +241,7 @@ impl Client {
             return Err(Error::Failed);
         }
         let offered: Vec<_> = formats.value32().ok_or(Error::Failed)?.collect();
-        if [
-            a.URIS,
-            a.FILES,
-            a.PNG,
-            a.JPEG,
-            a.BMP,
-            a.TIFF,
-            a.WEBP,
-            AtomEnum::PIXMAP.into(),
-            AtomEnum::BITMAP.into(),
-        ]
-        .iter()
-        .any(|t| offered.contains(t))
-        {
-            return Err(Error::Failed);
-        }
-        let target = [a.UTF8_STRING, a.UTF8, a.PLAIN]
-            .into_iter()
-            .find(|t| offered.contains(t))
-            .ok_or(Error::Failed)?;
+        let target = a.text_target(&offered)?;
         if self.owner()? != owner {
             return Err(Error::Failed);
         }
@@ -285,6 +296,35 @@ mod tests {
         let window = client.window as isize;
         let text = "a🌱e\u{301}\r\nø";
         assert_eq!(exchange(window, Some(text), MAX).as_deref(), Ok(text));
+        let a = &client.atoms;
+        for mime in ["image/gif", "image/svg+xml", "text/uri-list"] {
+            let other = client
+                .conn
+                .intern_atom(false, mime.as_bytes())
+                .expect("intern")
+                .reply()
+                .expect("atom")
+                .atom;
+            assert_eq!(
+                a.text_target(&[a.TARGETS, a.UTF8_STRING, other]),
+                Err(Error::Failed)
+            );
+        }
+        let owner = client.owner().expect("owner");
+        let fake = SelectionClearEvent {
+            response_type: SELECTION_CLEAR_EVENT,
+            sequence: 0,
+            time: CURRENT_TIME,
+            owner,
+            selection: a.CLIPBOARD,
+        };
+        client
+            .conn
+            .send_event(false, owner, EventMask::NO_EVENT, fake)
+            .expect("send")
+            .check()
+            .expect("delivery");
+        assert_eq!(exchange(window, None, MAX).as_deref(), Ok(text));
         let out = Command::new("xclip")
             .args(["-selection", "clipboard", "-out", "-target", "UTF8_STRING"])
             .output()

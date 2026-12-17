@@ -1,4 +1,4 @@
-//! Directed selections attached to one shared editing session.
+//! Directed selections and transient composition in a shared editing session.
 use pell_actions::{Delta, Edit, EditOutcome, Rejection, Session, Snapshot};
 pub use pell_navigation::{Affinity, Anchor};
 use std::sync::Arc;
@@ -42,14 +42,37 @@ pub struct Target {
     snapshot: Snapshot,
 }
 
+/// Keep the original target alive with a distinct identity for each start.
+#[derive(Clone)]
+pub struct Composition(Arc<Target>);
+
+pub struct Preedit {
+    composition: Composition,
+    text: String,
+    selection: Selection,
+}
+
+impl Preedit {
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Directed UTF-8 byte offsets relative to the marked text.
+    pub fn selection(&self) -> Selection {
+        self.selection
+    }
+}
+
 pub struct Pane {
     target: Target,
     selection: Selection,
+    preedit: Option<Preedit>,
 }
 
 impl Pane {
     pub fn new(session: &Session) -> Self {
         Self {
+            preedit: None,
             target: Target {
                 pane: Arc::new(()),
                 generation: 0,
@@ -85,8 +108,101 @@ impl Pane {
                 .checked_add(1)
                 .ok_or(Rejection::RevisionExhausted)?;
             self.selection = selection;
+            self.preedit = None;
         }
         Ok(())
+    }
+
+    fn check_target(&self, session: &Session, target: &Target) -> Result<(), Rejection> {
+        if !Arc::ptr_eq(&target.pane, &self.target.pane)
+            || target.generation != self.target.generation
+            || target.snapshot != self.target.snapshot
+            || target.snapshot != session.snapshot()
+        {
+            return Err(Rejection::Stale);
+        }
+        Ok(())
+    }
+
+    /// The mark overlays the pane selection only while its snapshot is current.
+    pub fn preedit(&self, session: &Session) -> Option<&Preedit> {
+        self.preedit
+            .as_ref()
+            .filter(|_| self.target.snapshot == session.snapshot())
+    }
+
+    pub fn begin_composition(
+        &mut self,
+        session: &Session,
+        target: &Target,
+    ) -> Result<Composition, Rejection> {
+        self.check_target(session, target)?;
+        if self.preedit.is_some() {
+            return Err(Rejection::Stale);
+        }
+        let composition = Composition(Arc::new(target.clone()));
+        self.preedit = Some(Preedit {
+            composition: composition.clone(),
+            text: String::new(),
+            selection: Selection::caret(Anchor {
+                byte: 0,
+                affinity: Affinity::After,
+            }),
+        });
+        Ok(composition)
+    }
+
+    fn active(
+        &mut self,
+        session: &Session,
+        composition: &Composition,
+    ) -> Result<&mut Preedit, Rejection> {
+        self.check_target(session, &composition.0)?;
+        self.preedit
+            .as_mut()
+            .filter(|mark| Arc::ptr_eq(&mark.composition.0, &composition.0))
+            .ok_or(Rejection::Stale)
+    }
+
+    pub fn update_composition(
+        &mut self,
+        session: &Session,
+        composition: &Composition,
+        text: &str,
+        selection: Selection,
+    ) -> Result<(), Rejection> {
+        let mark = self.active(session, composition)?;
+        if !text.is_char_boundary(selection.anchor.byte)
+            || !text.is_char_boundary(selection.head.byte)
+        {
+            return Err(Rejection::InvalidRange);
+        }
+        text.clone_into(&mut mark.text);
+        mark.selection = selection.normalized();
+        Ok(())
+    }
+
+    pub fn cancel_composition(
+        &mut self,
+        session: &Session,
+        composition: &Composition,
+    ) -> Result<(), Rejection> {
+        self.active(session, composition)?;
+        self.preedit = None;
+        Ok(())
+    }
+
+    pub fn commit_composition(
+        &mut self,
+        session: &mut Session,
+        composition: &Composition,
+        value: &str,
+    ) -> Result<EditOutcome, Rejection> {
+        self.active(session, composition)?;
+        let outcome = self.replace(session, &composition.0, value)?;
+        // Even an identical commit ends this composition.
+        self.preedit = None;
+        Ok(outcome)
     }
 
     /// Apply once and place the initiating caret after the inserted text.
@@ -96,12 +212,7 @@ impl Pane {
         target: &Target,
         value: &str,
     ) -> Result<EditOutcome, Rejection> {
-        if !Arc::ptr_eq(&target.pane, &self.target.pane)
-            || target.generation != self.target.generation
-            || target.snapshot != self.target.snapshot
-        {
-            return Err(Rejection::Stale);
-        }
+        self.check_target(session, target)?;
         let a = self.selection.anchor.byte;
         let b = self.selection.head.byte;
         let outcome = session.apply(
@@ -117,6 +228,7 @@ impl Pane {
                 affinity: Affinity::After,
             });
             self.target.snapshot = outcome.snapshot();
+            self.preedit = None;
         }
         Ok(outcome)
     }
@@ -129,6 +241,7 @@ impl Pane {
         if let Some(delta) = outcome.delta() {
             self.selection = self.selection.remap(delta)?;
             self.target.snapshot = outcome.snapshot();
+            self.preedit = None;
         }
         Ok(())
     }

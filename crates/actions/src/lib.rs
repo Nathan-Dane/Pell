@@ -11,6 +11,13 @@ pub struct Snapshot {
     revision: Revision,
 }
 
+impl Snapshot {
+    /// Compare ownership across revisions. Edits still require exact equality.
+    pub fn same_session(self, other: Self) -> bool {
+        self.session == other.session
+    }
+}
+
 /// The resulting session target and the change from the supplied snapshot.
 #[derive(Debug, Eq, PartialEq)]
 pub struct EditOutcome {

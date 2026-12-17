@@ -180,10 +180,10 @@ impl Host {
                 self.panel = None;
                 self.request_leave(Continuation::Open(next), Some(previous), window, cx);
             }
-            Ok(FileOutcome::Written(draft, path)) => {
+            Ok(FileOutcome::Written(receipt)) => {
                 if let Screen::Example(p) = &mut self.screen {
                     if let Some(mut dialog) = self.dialog.take() {
-                        match dialog.decision.saved(p, draft, path) {
+                        match dialog.decision.written(p, receipt) {
                             Transition::Proceed(next) => {
                                 self.panel = None;
                                 self.proceed(next, window, cx);
@@ -195,7 +195,7 @@ impl Host {
                             }
                             Transition::Stay => unreachable!("a save cannot cancel a decision"),
                         }
-                    } else if p.saved(draft, path) {
+                    } else if receipt.record(p) {
                         self.panel = None;
                         self.focus_editor(window, cx);
                         return;

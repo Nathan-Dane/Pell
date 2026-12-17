@@ -2,6 +2,7 @@
 use super::{CloseRequest, Inspection, Model, NoteIdentity, Presenter, Snapshot, en};
 pub use crate::en::file as labels;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone, Copy)]
 pub struct Files {
@@ -12,6 +13,21 @@ pub struct Files {
 pub(super) struct Saved {
     pub path: PathBuf,
     pub body: String,
+    sequence: CreateSequence,
+}
+
+/// Window-local picker IDs restart when a presenter moves to a new host.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct CreateSequence(u64);
+
+impl CreateSequence {
+    pub(crate) fn next() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self(
+            NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+                .expect("create sequence exhausted"),
+        )
+    }
 }
 
 pub struct Draft {
@@ -45,7 +61,12 @@ impl Presenter {
         })
     }
 
-    /// Recheck both before starting I/O and before acknowledging a write.
+    pub(crate) fn owns_draft(&self, draft: &Draft) -> bool {
+        matches!(&self.0, Model::Editor(e)
+            if draft.snapshot.same_session(e.session.actions.snapshot()))
+    }
+
+    /// Recheck before starting I/O and before resuming a continuation.
     pub fn accepts_draft(&self, draft: &Draft) -> bool {
         let Model::Editor(e) = &self.0 else {
             return false;
@@ -64,15 +85,44 @@ impl Presenter {
         if !self.accepts_draft(&draft) {
             return false;
         }
+        // A synchronous baseline also supersedes any outstanding writes.
+        self.record_create(draft, path, CreateSequence::next(), true)
+    }
+
+    pub(crate) fn record_create(
+        &mut self,
+        draft: Draft,
+        path: PathBuf,
+        sequence: CreateSequence,
+        complete_decision: bool,
+    ) -> bool {
+        if !self.owns_draft(&draft) {
+            return false;
+        }
+        let exact = self.accepts_draft(&draft);
         let Model::Editor(e) = &mut self.0 else {
             return false;
         };
+        if e.session
+            .saved
+            .as_ref()
+            .is_some_and(|s| s.sequence >= sequence)
+        {
+            return false;
+        }
+        let mut body = draft.bytes;
+        body.drain(..e.session.prefix().len());
         e.session.saved = Some(Saved {
             path,
-            body: e.session.text(),
+            body,
+            sequence,
         });
-        e.pane.message = None;
-        e.close = None;
+        if exact {
+            e.pane.message = None;
+            if complete_decision {
+                e.close = None;
+            }
+        }
         true
     }
 

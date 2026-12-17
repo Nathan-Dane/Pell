@@ -67,6 +67,7 @@ fn launch(title: &'static str, screen: Screen) {
         let mut host = Host {
             #[cfg(target_os = "macos")]
             lights: None,
+            islands: Default::default(),
             caption: pell_platform::caption(window),
             #[cfg(windows)]
             caption_key: None,
@@ -98,9 +99,10 @@ fn launch(title: &'static str, screen: Screen) {
 type ControlId = (&'static str, usize);
 
 struct Host {
+    islands: chrome::Islands,
     caption: pell_platform::Caption,
     #[cfg(windows)]
-    caption_key: Option<(gpui::Size<gpui::Pixels>, f32, bool, bool)>,
+    caption_key: Option<chrome::CaptionKey>,
     last_title: &'static str,
     #[cfg(target_os = "macos")]
     lights: Option<gpui::Pixels>,
@@ -456,8 +458,7 @@ fn heading(title: &'static str) -> Stateful<Div> {
 
 impl Render for Host {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        #[cfg(windows)]
-        self.sync_caption(window, cx);
+        self.islands = Default::default();
         #[cfg(not(windows))]
         {
             self.caption = pell_platform::caption(window);
@@ -495,7 +496,9 @@ impl Render for Host {
                 cx.notify();
                 cx.stop_propagation();
             }));
-        chrome::window(content, window, self.caption)
+        #[cfg(windows)]
+        self.sync_caption(window, cx);
+        chrome::window(content, window, self.caption, self.islands)
     }
 }
 
@@ -510,6 +513,7 @@ impl Host {
         let presenter = match &self.screen {
             Screen::Example(presenter) => presenter,
             Screen::Inspection(session) => {
+                self.islands.new_note = true;
                 let root = self.inspection(p, session.present(), cx);
                 let new = session.new_note();
                 let page = session.page_id();

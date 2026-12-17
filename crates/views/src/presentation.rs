@@ -1,15 +1,16 @@
 //! The kit can project content and return an activation, without access to the session.
 mod clipboard;
 mod close;
+mod editor;
 mod input;
 mod inspection;
 mod lines;
-mod sample;
 pub use super::en::UNAVAILABLE;
 pub use super::source::{Affinity, Anchor, CommandError, Direction, Selection};
 use super::{EditIntent, SAMPLE, en, gallery_en as gallery, task_marker};
 pub use clipboard::{ClipboardCommand, ClipboardEffect};
 pub use close::{CloseAnswer, CloseRequest};
+use editor::Editor;
 pub use input::{SourceCommand, SourceInput};
 pub use inspection::{
     Delivery, Inspection, InspectionView, ReadEffect, ReadError, SourcePage, SourceSpan,
@@ -17,7 +18,6 @@ pub use inspection::{
 pub use lines::{SourceRow, source_rows};
 pub use pell_actions::Rejection;
 use pell_actions::Snapshot;
-use sample::Sample;
 
 #[derive(Default)]
 pub struct Gallery {
@@ -29,12 +29,19 @@ pub struct Gallery {
 pub struct Presenter(Model);
 
 enum Model {
-    Sample(Box<Sample>),
+    Editor(Box<Editor>),
     Gallery(Gallery),
 }
 
 #[derive(Clone, Copy)]
 pub struct Intent(Action);
+
+impl Intent {
+    /// Late inspection clicks must not interrupt the editor's live composition.
+    pub fn is_inspection(self) -> bool {
+        matches!(self.0, Action::EditCopy(_) | Action::Page { .. })
+    }
+}
 
 #[derive(Clone, Copy)]
 enum Action {
@@ -42,6 +49,7 @@ enum Action {
     Edit(Snapshot, EditIntent),
     Dark(bool),
     ExampleTask,
+    EditCopy(u64),
     Page { ticket: u64, index: u64 },
 }
 
@@ -71,7 +79,8 @@ impl Control {
 
 pub struct Presentation {
     pub dark: bool,
-    pub modes: [Control; 2],
+    pub modes: Vec<Control>,
+    pub notice: Option<&'static str>,
     pub undo: Control,
     pub content: Content,
 }
@@ -109,18 +118,19 @@ impl Presenter {
     }
 
     pub fn title(&self) -> &'static str {
-        match self.0 {
-            Model::Sample(_) => en::TITLE,
+        match &self.0 {
+            Model::Editor(editor) if editor.is_copy() => en::COPY_TITLE,
+            Model::Editor(_) => en::TITLE,
             Model::Gallery(_) => gallery::TITLE,
         }
     }
 
     pub fn activate(&mut self, Intent(action): Intent) {
         match (&mut self.0, action) {
-            (Model::Sample(sample), Action::Source(value)) => sample.switch(value),
-            (Model::Sample(sample), Action::Edit(snapshot, edit)) => {
-                if sample.edit(snapshot, edit).is_err() {
-                    sample.message = Some(en::CONFLICT);
+            (Model::Editor(editor), Action::Source(value)) => editor.switch(value),
+            (Model::Editor(editor), Action::Edit(snapshot, edit)) => {
+                if editor.edit(snapshot, edit).is_err() {
+                    editor.message = Some(en::CONFLICT);
                 }
             }
             (Model::Gallery(state), Action::Source(value)) => state.source = value,
@@ -132,7 +142,7 @@ impl Presenter {
 
     pub fn present(&self) -> Presentation {
         let modes = |source: bool| {
-            [
+            vec![
                 Control::new(
                     "note",
                     en::NOTE,
@@ -149,6 +159,7 @@ impl Presenter {
         };
         match &self.0 {
             Model::Gallery(state) => Presentation {
+                notice: None,
                 dark: state.dark,
                 modes: modes(state.source),
                 undo: Control::new("undo", en::UNDO, State::Normal, None),
@@ -179,15 +190,20 @@ impl Presenter {
                     ),
                 },
             },
-            Model::Sample(sample) => {
-                let snapshot = sample.session.snapshot();
-                let doc = sample.session.document();
-                let text = sample.text();
-                let available = sample::note_available(&text);
-                let mut modes = modes(sample.in_source());
-                if !available {
-                    modes[0].activation = None;
-                }
+            Model::Editor(editor) => {
+                let snapshot = editor.session.snapshot();
+                let doc = editor.session.document();
+                let text = editor.text();
+                let available = !editor.is_copy() && editor::note_available(&text);
+                let modes = if editor.is_copy() {
+                    Vec::new()
+                } else {
+                    let mut controls = modes(editor.in_source());
+                    if !available {
+                        controls[0].activation = None;
+                    }
+                    controls
+                };
                 let history = |id, label, available: bool, edit| {
                     Control::new(
                         id,
@@ -197,12 +213,13 @@ impl Presenter {
                     )
                 };
                 let redo = history("redo", en::REDO, doc.can_redo(), EditIntent::Redo);
-                let status = sample.status(available);
+                let status = editor.status(available);
                 Presentation {
                     dark: false,
+                    notice: editor.is_copy().then_some(en::COPY_NOTICE),
                     modes,
                     undo: history("undo", en::UNDO, doc.can_undo(), EditIntent::Undo),
-                    content: if sample.in_source() {
+                    content: if editor.in_source() {
                         Content::Source { text, redo, status }
                     } else {
                         Content::Note {

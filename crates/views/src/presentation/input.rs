@@ -1,8 +1,8 @@
 use super::{
-    Affinity, Anchor, CommandError, Direction, EditIntent, Model, Presenter, Rejection, Sample,
-    Selection, en, sample::Mark,
+    Affinity, Anchor, CommandError, Direction, EditIntent, Editor, Model, Presenter, Rejection,
+    Selection, editor::Mark, en,
 };
-use crate::{SAMPLE_LIMIT, source::Target};
+use crate::source::Target;
 use std::{ops::Range, sync::Arc};
 
 /// Capture when queuing input. Read again for every event, even before repaint.
@@ -10,6 +10,7 @@ use std::{ops::Range, sync::Arc};
 #[derive(Clone)]
 pub struct SourceInput {
     pub label: &'static str,
+    pub clipboard_available: bool,
     pub text: String,
     pub selection: Selection,
     pub marked: Option<Range<usize>>,
@@ -66,7 +67,7 @@ impl SourceInput {
     }
 }
 
-impl Sample {
+impl Editor {
     pub(super) fn input(&self) -> Option<SourceInput> {
         let target = self.active.clone()?;
         let mut text = self.text();
@@ -82,7 +83,12 @@ impl Sample {
             start..start + mark.text().len()
         });
         Some(SourceInput {
-            label: en::EDITOR,
+            clipboard_available: !self.is_copy(),
+            label: if self.is_copy() {
+                en::COPY_EDITOR
+            } else {
+                en::EDITOR
+            },
             target,
             text,
             selection,
@@ -119,8 +125,12 @@ impl Sample {
         }
         let removed = selection.anchor.byte.abs_diff(selection.head.byte);
         let retained = self.session.document().content().len_bytes() - removed;
-        if value.len() > SAMPLE_LIMIT - retained {
-            self.message = Some(en::TOO_LONG);
+        if value.len() > self.limit() - retained {
+            self.message = Some(if self.is_copy() {
+                en::COPY_LIMIT
+            } else {
+                en::TOO_LONG
+            });
             return Err(Rejection::InvalidRange);
         }
         Ok(selection)
@@ -129,21 +139,21 @@ impl Sample {
 
 impl Presenter {
     pub fn source_input(&self) -> Option<SourceInput> {
-        let Model::Sample(sample) = &self.0 else {
+        let Model::Editor(editor) = &self.0 else {
             return None;
         };
-        sample.input()
+        editor.input()
     }
 
-    pub(super) fn checked_sample(&mut self, input: &SourceInput) -> Result<&mut Sample, Rejection> {
-        let Model::Sample(sample) = &mut self.0 else {
+    pub(super) fn checked_editor(&mut self, input: &SourceInput) -> Result<&mut Editor, Rejection> {
+        let Model::Editor(editor) = &mut self.0 else {
             return Err(Rejection::Stale);
         };
-        let active = sample.active.as_ref().ok_or(Rejection::Stale)?;
+        let active = editor.active.as_ref().ok_or(Rejection::Stale)?;
         if !Arc::ptr_eq(active, &input.target) {
             return Err(Rejection::Stale);
         }
-        Ok(sample)
+        Ok(editor)
     }
 
     pub fn select_source(
@@ -151,9 +161,9 @@ impl Presenter {
         input: &SourceInput,
         selection: Selection,
     ) -> Result<(), Rejection> {
-        let sample = self.checked_sample(input)?;
-        if let Some(composition) = &sample.composition {
-            let current = sample.input().ok_or(Rejection::Stale)?;
+        let editor = self.checked_editor(input)?;
+        if let Some(composition) = &editor.composition {
+            let current = editor.input().ok_or(Rejection::Stale)?;
             let mark = current.marked.ok_or(Rejection::Stale)?;
             let relative = |mut a: Anchor| {
                 a.byte = a
@@ -166,16 +176,16 @@ impl Presenter {
                 anchor: relative(selection.anchor)?,
                 head: relative(selection.head)?,
             };
-            sample.pane.update_composition(
-                &sample.session,
+            editor.pane.update_composition(
+                &editor.session,
                 &composition.handle,
                 &current.text[mark],
                 relative,
             )?;
         } else {
-            sample.pane.select(&sample.session, selection)?;
+            editor.pane.select(&editor.session, selection)?;
         }
-        sample.finish_input();
+        editor.finish_input();
         Ok(())
     }
 
@@ -184,54 +194,58 @@ impl Presenter {
         input: &SourceInput,
         command: SourceCommand,
     ) -> Result<(), CommandError> {
-        let sample = self.checked_sample(input)?;
-        if sample.composition.is_some() {
+        let editor = self.checked_editor(input)?;
+        if editor.composition.is_some() {
             return Err(CommandError::Composing);
         }
+        let limit = editor.limit();
         match command {
             SourceCommand::SelectAll => {
                 let selection = Selection {
                     anchor: anchor(0),
-                    head: anchor(sample.session.document().content().len_bytes()),
+                    head: anchor(editor.session.document().content().len_bytes()),
                 };
-                sample.pane.select(&sample.session, selection)?;
+                editor.pane.select(&editor.session, selection)?;
             }
-            SourceCommand::Move(direction, extend) => sample.pane.move_grapheme(
-                &sample.session,
+            SourceCommand::Move(direction, extend) => editor.pane.move_grapheme(
+                &editor.session,
                 &input.target,
                 direction,
                 extend,
-                SAMPLE_LIMIT,
+                limit,
             )?,
             SourceCommand::Delete(direction) => {
-                sample.pane.delete_grapheme(
-                    &mut sample.session,
+                editor.pane.delete_grapheme(
+                    &mut editor.session,
                     &input.target,
                     direction,
-                    SAMPLE_LIMIT,
+                    limit,
                 )?;
             }
-            SourceCommand::Newline => return self.replace_source(input, "\n").map_err(Into::into),
+            SourceCommand::Newline => {
+                let newline = editor.newline();
+                return self.replace_source(input, newline).map_err(Into::into);
+            }
             SourceCommand::Undo => {
-                return sample
-                    .edit(sample.session.snapshot(), EditIntent::Undo)
+                return editor
+                    .edit(editor.session.snapshot(), EditIntent::Undo)
                     .map_err(Into::into);
             }
             SourceCommand::Redo => {
-                return sample
-                    .edit(sample.session.snapshot(), EditIntent::Redo)
+                return editor
+                    .edit(editor.session.snapshot(), EditIntent::Redo)
                     .map_err(Into::into);
             }
         }
-        sample.finish_input();
+        editor.finish_input();
         Ok(())
     }
 
     /// Retire callbacks even if focus changed without a mark or a document edit.
     pub fn cancel_source(&mut self, input: &SourceInput) -> Result<(), Rejection> {
-        let sample = self.checked_sample(input)?;
-        sample.cancel_mark();
-        sample.refresh_target();
+        let editor = self.checked_editor(input)?;
+        editor.cancel_mark();
+        editor.refresh_target();
         Ok(())
     }
 
@@ -244,8 +258,8 @@ impl Presenter {
         value: &str,
         selected: Option<Range<usize>>,
     ) -> Result<(), Rejection> {
-        let sample = self.checked_sample(input)?;
-        let selection = sample.replacement(range, value)?;
+        let editor = self.checked_editor(input)?;
+        let selection = editor.replacement(range, value)?;
         let local = match selected {
             Some(range) => bytes(value, range)?,
             None => value.len()..value.len(),
@@ -253,32 +267,32 @@ impl Presenter {
         if value.is_empty() {
             return self.cancel_source(input);
         }
-        if sample.composition.is_none() {
-            let original = sample.pane.selection();
-            sample.pane.select(&sample.session, selection)?;
-            let handle = sample
+        if editor.composition.is_none() {
+            let original = editor.pane.selection();
+            editor.pane.select(&editor.session, selection)?;
+            let handle = editor
                 .pane
-                .begin_composition(&sample.session, &sample.pane.target())?;
-            sample.composition = Some(Mark { handle, original });
+                .begin_composition(&editor.session, &editor.pane.target())?;
+            editor.composition = Some(Mark { handle, original });
         }
-        sample.pane.update_composition(
-            &sample.session,
-            &sample.composition.as_ref().ok_or(Rejection::Stale)?.handle,
+        editor.pane.update_composition(
+            &editor.session,
+            &editor.composition.as_ref().ok_or(Rejection::Stale)?.handle,
             value,
             Selection {
                 anchor: anchor(local.start),
                 head: anchor(local.end),
             },
         )?;
-        sample.finish_input();
+        editor.finish_input();
         Ok(())
     }
 
     /// Unmark accepts the live preedit. A previous explicit result has already
     /// retired it, so a following unmark cannot submit the text twice.
     pub fn unmark_source(&mut self, input: &SourceInput) -> Result<(), Rejection> {
-        let sample = self.checked_sample(input)?;
-        let Some(mark) = sample.pane.preedit(&sample.session) else {
+        let editor = self.checked_editor(input)?;
+        let Some(mark) = editor.pane.preedit(&editor.session) else {
             return Ok(());
         };
         let value = mark.text().to_owned();
@@ -294,10 +308,10 @@ impl Presenter {
         value: &str,
     ) -> Result<(), Rejection> {
         if value.is_empty() {
-            let sample = self.checked_sample(input)?;
-            let result = sample.replacement(range, value);
-            sample.cancel_mark();
-            sample.refresh_target();
+            let editor = self.checked_editor(input)?;
+            let result = editor.replacement(range, value);
+            editor.cancel_mark();
+            editor.refresh_target();
             return result.map(|_| ());
         }
         self.commit_source(input, range, value)
@@ -313,45 +327,45 @@ impl Presenter {
         range: Option<Range<usize>>,
         value: &str,
     ) -> Result<(), Rejection> {
-        let sample = self.checked_sample(input)?;
+        let editor = self.checked_editor(input)?;
         // Unlike a malformed preedit update, a refused terminal result ends
         // the composition. Never leave rejected text available to unmark.
-        let selection = match sample.replacement(range, value) {
+        let selection = match editor.replacement(range, value) {
             Ok(selection) => selection,
             Err(error) => {
-                if sample.composition.is_some() {
-                    sample.cancel_mark();
-                    sample.refresh_target();
+                if editor.composition.is_some() {
+                    editor.cancel_mark();
+                    editor.refresh_target();
                 }
                 return Err(error);
             }
         };
-        let original = sample
+        let original = editor
             .composition
             .as_ref()
-            .map_or(sample.pane.selection(), |mark| mark.original);
-        let result = if let Some(mark) = &sample.composition {
-            sample
+            .map_or(editor.pane.selection(), |mark| mark.original);
+        let result = if let Some(mark) = &editor.composition {
+            editor
                 .pane
-                .commit_composition(&mut sample.session, &mark.handle, value)
+                .commit_composition(&mut editor.session, &mark.handle, value)
         } else {
-            sample.pane.select(&sample.session, selection)?;
-            sample
+            editor.pane.select(&editor.session, selection)?;
+            editor
                 .pane
-                .replace(&mut sample.session, &sample.pane.target(), value)
+                .replace(&mut editor.session, &editor.pane.target(), value)
         };
         if result.is_err() {
-            sample.cancel_mark();
+            editor.cancel_mark();
         } else {
-            sample.composition = None;
+            editor.composition = None;
         }
         if !result
             .as_ref()
             .is_ok_and(|outcome| outcome.delta().is_some())
         {
-            sample.pane.select(&sample.session, original)?;
+            editor.pane.select(&editor.session, original)?;
         }
-        sample.finish_input();
+        editor.finish_input();
         result.map(|_| ())
     }
 }

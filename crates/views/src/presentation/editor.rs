@@ -10,7 +10,8 @@ pub(super) struct Mark {
     pub original: Selection,
 }
 
-pub(super) struct Sample {
+pub(super) struct Editor {
+    copy: Option<Opening>,
     pub session: Session,
     pub(super) close: Option<super::CloseRequest>,
     pub(super) pane: Pane,
@@ -19,6 +20,14 @@ pub(super) struct Sample {
     // Leaving Source retires the handle even if nothing else changed.
     pub(super) active: Option<Arc<Target>>,
     pub(super) message: Option<&'static str>,
+}
+
+// The prefix is shared by the baseline and every revision. It never enters
+// pane coordinates, so equality of bodies implies equality of all bytes.
+struct Opening {
+    prefix: &'static [u8],
+    body: String,
+    newline: &'static str,
 }
 
 impl Presenter {
@@ -30,20 +39,64 @@ impl Presenter {
                 && !session.document().can_redo(),
             "expected a fresh sample session"
         );
-        Self(Model::Sample(Box::new(Sample {
+        Self::editor(session, None)
+    }
+
+    pub(super) fn temporary(prefix: &'static [u8], body: String) -> Self {
+        let first = super::source_rows(&body).next().expect("at least one row");
+        let newline = match &body[first.end..first.next] {
+            "\r\n" => "\r\n",
+            "\r" => "\r",
+            _ => "\n",
+        };
+        Self::editor(
+            Session::new(body.clone()),
+            Some(Opening {
+                prefix,
+                body,
+                newline,
+            }),
+        )
+    }
+
+    fn editor(session: Session, copy: Option<Opening>) -> Self {
+        let mut editor = Editor {
+            copy,
             pane: Pane::new(&session),
             session,
             close: None,
             active: None,
             composition: None,
             message: None,
-        })))
+        };
+        if editor.is_copy() {
+            editor.refresh_target();
+        }
+        Self(Model::Editor(Box::new(editor)))
     }
 }
 
-impl Sample {
+impl Editor {
+    pub fn is_copy(&self) -> bool {
+        self.copy.is_some()
+    }
+
+    pub fn baseline(&self) -> &str {
+        self.copy.as_ref().map_or(SAMPLE, |opening| &opening.body)
+    }
+
+    pub fn limit(&self) -> usize {
+        self.copy
+            .as_ref()
+            .map_or(crate::SAMPLE_LIMIT, |opening| 8192 - opening.prefix.len())
+    }
+
+    pub fn newline(&self) -> &'static str {
+        self.copy.as_ref().map_or("\n", |opening| opening.newline)
+    }
+
     pub fn text(&self) -> String {
-        sample_text(&self.session).expect("sample edits respect the size limit")
+        crate::bounded_text(&self.session, self.limit()).expect("edits respect the size limit")
     }
 
     pub fn in_source(&self) -> bool {
@@ -55,7 +108,7 @@ impl Sample {
     }
 
     pub fn switch(&mut self, source: bool) {
-        if source == self.in_source() {
+        if self.is_copy() || source == self.in_source() {
             return;
         }
         if source {
@@ -71,7 +124,7 @@ impl Sample {
         if let Some(mark) = self.composition.take() {
             self.pane
                 .cancel_composition(&self.session, &mark.handle)
-                .expect("sample owns the active mark");
+                .expect("editor owns the active mark");
             self.pane
                 .select(&self.session, mark.original)
                 .expect("the mark belongs to the unchanged snapshot");
@@ -83,7 +136,7 @@ impl Sample {
         self.composition = None;
         self.pane
             .observe(&outcome)
-            .expect("sample delivers each external edit in order");
+            .expect("editor delivers each external edit in order");
         if self.in_source() {
             self.refresh_target();
         } else if !note_available(&self.text()) {
@@ -94,7 +147,9 @@ impl Sample {
     }
 
     pub fn status(&self, available: bool) -> &'static str {
-        self.message.unwrap_or(if available {
+        self.message.unwrap_or(if self.is_copy() {
+            en::COPY_TITLE
+        } else if available {
             en::SAMPLE
         } else {
             en::SOURCE_ONLY

@@ -194,13 +194,25 @@ fn control(p: Palette, item: Control, cx: &Context<Host>) -> Stateful<Div> {
                     if this.dialog.is_some() {
                         return;
                     }
-                    this.end_input(window, cx);
-                    match &mut this.screen {
-                        Screen::Example(presenter) => presenter.activate(intent),
-                        Screen::Inspection(session) => {
+                    if intent.is_inspection() {
+                        let Screen::Inspection(session) = &mut this.screen else {
+                            return;
+                        };
+                        if let Some(presenter) = session.promote(intent) {
+                            pell_platform::guard_close(window, cx, Host::request_close);
+                            window.set_window_title(presenter.title());
+                            this.screen = Screen::Example(presenter);
+                            this.focus_editor(window, cx);
+                        } else {
                             session.activate(intent);
                             this.schedule_read(cx);
                         }
+                        cx.notify();
+                        return;
+                    }
+                    this.end_input(window, cx);
+                    if let Screen::Example(presenter) = &mut this.screen {
+                        presenter.activate(intent);
                     }
                     cx.notify();
                 }))
@@ -259,6 +271,7 @@ impl Render for Host {
         }
         let Presentation {
             dark,
+            notice,
             modes,
             undo,
             content,
@@ -311,7 +324,7 @@ impl Render for Host {
             }
             Content::Source { redo, status, .. } => (
                 self.editor
-                    .render(presenter.source_input().expect("active sample"), window, cx),
+                    .render(presenter.source_input().expect("active source"), window, cx),
                 redo,
                 status,
             ),
@@ -342,7 +355,10 @@ impl Render for Host {
         };
         let mut button = |item| sample_button(item, cx);
         root.child(
-            row.child(island(p).children(modes.map(&mut button)))
+            row.when_some(notice, |row, text| row.child(gpui::text!(text)))
+                .when(!modes.is_empty(), |row| {
+                    row.child(island(p).children(modes.into_iter().map(&mut button)))
+                })
                 .child(island(p).children([undo, redo].map(button))),
         )
         .child(page)

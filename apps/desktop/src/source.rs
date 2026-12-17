@@ -33,6 +33,7 @@ pub fn inspect(path: PathBuf) -> Inspection {
             }
         }
         Ok(SourcePage {
+            editable: page.editable_copy(),
             offset,
             spans,
             more: page.next_offset().is_some(),
@@ -82,6 +83,7 @@ mod tests {
         load(&mut session);
         let first = [SourceSpan::Text("a".repeat(4095))];
         assert_eq!(session.present().spans, first);
+        assert!(session.present().edit_copy.is_none());
         assert_eq!(
             session.present().status,
             "Byte offsets 0–4094 · CSV by extension only"
@@ -96,6 +98,7 @@ mod tests {
             ]
         );
         assert_eq!(session.present().status, "Byte offsets 4095–4104");
+        assert!(session.present().edit_copy.is_none());
         session.activate(
             session.present().navigation[0]
                 .activation
@@ -130,10 +133,72 @@ mod tests {
     }
 
     #[test]
+    fn offer_uses_the_inspected_bytes_and_never_writes_back() -> io::Result<()> {
+        use pell_views::presentation::{CloseAnswer, SourceCommand};
+        let path = std::env::temp_dir().join(format!("pell-copy-{}", std::process::id()));
+        let original = "\u{feff}Orø\r\n🌱\re\u{301}\n日本";
+        fs::File::create_new(&path)?.write_all(original.as_bytes())?;
+        let mut inspection = inspect(path.clone());
+        assert!(inspection.present().edit_copy.is_none());
+        load(&mut inspection);
+        let (control, notice) = inspection.present().edit_copy.expect("complete UTF-8");
+        assert_eq!(control.label, "Edit a temporary copy");
+        assert_eq!(notice, "Memory only · No save or recovery");
+        let intent = control.activation.expect("offer");
+        // A later disk change must neither supply nor receive editor content.
+        fs::write(&path, "other version")?;
+        let mut editor = inspection.promote(intent).expect("current ticket");
+        assert!(inspection.promote(intent).is_none());
+        assert!(inspection.take_read().is_none());
+        assert_eq!(editor.present().notice, Some(notice));
+        let input = editor.source_input().expect("body");
+        assert_eq!(input.text, &original[3..]);
+        editor
+            .source_command(&input, SourceCommand::Newline)
+            .expect("enter");
+        assert_eq!(
+            editor.source_input().expect("edited").text,
+            format!("\r\n{}", &original[3..])
+        );
+        let request = editor.request_close().expect("dirty");
+        assert!(!editor.answer_close(&request, CloseAnswer::Cancel));
+        editor.activate(editor.present().undo.activation.expect("undo"));
+        assert!(editor.request_close().is_none());
+        assert_eq!(
+            editor.source_input().expect("restored").text,
+            &original[3..]
+        );
+        assert_eq!(fs::read(&path)?, b"other version");
+        fs::remove_file(path)
+    }
+
+    #[test]
+    fn only_complete_safe_first_pages_offer_editing() -> io::Result<()> {
+        let path = std::env::temp_dir().join(format!("pell-offer-{}", std::process::id()));
+        for (bytes, eligible) in [
+            (vec![], true),
+            ("\u{feff}".as_bytes().to_vec(), true),
+            (vec![b'a'; 4096], true),
+            (vec![b'a'; 4097], false),
+            (vec![0xff], false),
+            (vec![0], false),
+        ] {
+            fs::File::create_new(&path)?.write_all(&bytes)?;
+            let mut inspection = inspect(path.clone());
+            load(&mut inspection);
+            assert_eq!(inspection.present().edit_copy.is_some(), eligible);
+            drop(inspection);
+            fs::remove_file(&path)?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn missing_path_is_a_read_failure() {
         let mut session = inspect(PathBuf::new());
         load(&mut session);
         assert_eq!(session.present().status, "Could not read the file.");
+        assert!(session.present().edit_copy.is_none());
         assert!(
             session
                 .present()

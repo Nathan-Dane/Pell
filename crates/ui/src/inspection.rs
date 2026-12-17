@@ -1,4 +1,4 @@
-use super::{Host, LIGHT, Screen, group, heading, surface};
+use super::{Host, LIGHT, Screen, control, group, heading, island, surface};
 use gpui::{Context, Div, Role, Stateful, div, prelude::*, px, rgb};
 use pell_views::presentation::{InspectionView, SourceSpan};
 use std::fmt::Write;
@@ -28,7 +28,7 @@ impl Host {
     }
 
     pub(super) fn inspection(&self, view: InspectionView<'_>, cx: &Context<Self>) -> Stateful<Div> {
-        let root = surface(LIGHT, &self.focus)
+        let mut root = surface(LIGHT, &self.focus)
             .child(
                 div()
                     .flex_none()
@@ -38,9 +38,23 @@ impl Host {
                     .justify_between()
                     .gap_2()
                     .child(heading(view.title))
-                    .child(group(LIGHT, view.navigation, cx)),
+                    .when(view.edit_copy.is_none(), |row| {
+                        row.child(group(LIGHT, view.navigation, cx))
+                    }),
             )
             .child(div().flex_none().child(gpui::text!(view.status)));
+        if let Some((edit, notice)) = view.edit_copy {
+            root = root.child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(gpui::text!(notice))
+                    .child(island(LIGHT).child(control(LIGHT, edit, cx).aria_description(notice))),
+            );
+        }
         if view.spans.is_empty() {
             return root;
         }

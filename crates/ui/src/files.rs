@@ -1,6 +1,6 @@
 //! One modal operation per window. Keep the old screen until a replacement is ready.
 use super::{ButtonKind, Host, Palette, Screen, button};
-use gpui::{Context, Div, FocusHandle, Role, Stateful, Window, div, prelude::*, px, rgb};
+use gpui::{Context, Div, FocusHandle, Role, Window, div, prelude::*, px, rgb};
 use pell_views::presentation::{
     Intent,
     files::{Draft, Opened, labels as text},

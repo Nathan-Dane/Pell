@@ -71,7 +71,7 @@ impl Host {
                 CloseAnswer::Cancel => ButtonKind::Normal,
                 CloseAnswer::Discard => ButtonKind::Destructive,
             };
-            button(p, id, label, kind)
+            button(self.tab_navigation, cx, p, id, label, kind)
                 .on_click(cx.listener(move |host, _, window, cx| {
                     host.answer_close(&request, answer, window, cx);
                 }))

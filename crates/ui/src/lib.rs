@@ -62,6 +62,7 @@ fn launch(title: &'static str, screen: Screen) {
         cx.observe_window_activation(window, Host::restore_focus)
             .detach();
         let mut host = Host {
+            tab_navigation: false,
             dialog: None,
             buttons: Default::default(),
             press: None,
@@ -88,6 +89,7 @@ fn launch(title: &'static str, screen: Screen) {
 type ControlId = (&'static str, usize);
 
 struct Host {
+    tab_navigation: bool,
     dialog: Option<close::Dialog>,
     // Sample controls leave the tree during confirmation. Keep their focus
     // handles so cancellation can return to the exact invoking control.
@@ -160,17 +162,6 @@ fn application(id: impl Into<gpui::ElementId>, p: Palette) -> Stateful<Div> {
     div()
         .id(id)
         .role(Role::Application)
-        .on_key_down(|event, window, cx| {
-            let mods = event.keystroke.modifiers;
-            if event.keystroke.key == "tab" && !mods.control && !mods.platform && !mods.alt {
-                if mods.shift {
-                    window.focus_prev(cx);
-                } else {
-                    window.focus_next(cx);
-                }
-                cx.stop_propagation();
-            }
-        })
         .size_full()
         .bg(backdrop(p, Surface::Window))
         .text_color(rgb(p.ink))
@@ -199,7 +190,18 @@ enum ButtonKind {
     Disabled,
 }
 
+// Buttons block pointer hits on the surface, so both share this capture hook.
+fn pointer_focus(element: Stateful<Div>, cx: &Context<Host>) -> Stateful<Div> {
+    element.capture_any_mouse_down(cx.listener(|host, _, _, cx| {
+        if std::mem::take(&mut host.tab_navigation) {
+            cx.notify();
+        }
+    }))
+}
+
 fn button(
+    tab_navigation: bool,
+    cx: &Context<Host>,
     p: Palette,
     id: impl Into<gpui::ElementId>,
     label: &'static str,
@@ -221,6 +223,7 @@ fn button(
         .border_color(gpui::transparent_black())
         .px(px(BUTTON_PADDING))
         .text_size(px(pell_design::LABEL_SIZE));
+    let base = pointer_focus(base, cx);
     let enabled = match kind {
         ButtonKind::Disabled => {
             return base
@@ -241,7 +244,9 @@ fn button(
         .focusable()
         .tab_stop(true)
         .cursor_pointer()
-        .focus(|style| style.border_color(rgb(p.focus)))
+        .when(tab_navigation, |el| {
+            el.focus(|style| style.border_color(rgb(p.focus)))
+        })
         .hover(|style| style.bg(rgb(p.hover)))
         .active(|style| style.bg(rgb(p.pressed)))
 }
@@ -265,40 +270,61 @@ fn reset_gallery(presenter: &mut Presenter, intent: Intent) -> Option<(&'static 
     Some(target)
 }
 
-fn gallery_discard(p: Palette, item: Control, cx: &Context<Host>) -> Stateful<Div> {
+fn gallery_discard(
+    tab_navigation: bool,
+    p: Palette,
+    item: Control,
+    cx: &Context<Host>,
+) -> Stateful<Div> {
     // GPUI focuses the button (or its focusable parent) on mouse down, before
     // click. The old enabled hitbox can still receive a press before redraw.
     let Some(intent) = item.activation else {
-        return button(p, item.id, item.label, ButtonKind::Disabled).child(item.label);
+        return button(
+            tab_navigation,
+            cx,
+            p,
+            item.id,
+            item.label,
+            ButtonKind::Disabled,
+        )
+        .child(item.label);
     };
-    button(p, item.id, item.label, ButtonKind::Destructive)
-        .capture_any_mouse_down(cx.listener(|host, _, window, _| {
-            if let Screen::Example(presenter) = &host.screen
-                && gallery_reset_target(presenter).is_none()
-            {
-                window.prevent_default();
+    button(
+        tab_navigation,
+        cx,
+        p,
+        item.id,
+        item.label,
+        ButtonKind::Destructive,
+    )
+    .capture_any_mouse_down(cx.listener(|host, _, window, _| {
+        if let Screen::Example(presenter) = &host.screen
+            && gallery_reset_target(presenter).is_none()
+        {
+            window.prevent_default();
+        }
+    }))
+    .on_click(cx.listener(move |host, _, window, cx| {
+        if host.dialog.is_none()
+            && let Screen::Example(presenter) = &mut host.screen
+            && let Some(id) = reset_gallery(presenter, intent)
+        {
+            // Discard leaves the tab order on this redraw.
+            if let Some(task) = host.buttons.get(&id) {
+                window.focus(task, cx);
             }
-        }))
-        .on_click(cx.listener(move |host, _, window, cx| {
-            if host.dialog.is_none()
-                && let Screen::Example(presenter) = &mut host.screen
-                && let Some(id) = reset_gallery(presenter, intent)
-            {
-                // Discard leaves the tab order on this redraw.
-                if let Some(task) = host.buttons.get(&id) {
-                    window.focus(task, cx);
-                }
-                cx.notify();
-            }
-        }))
-        .child(item.label)
+            cx.notify();
+        }
+    }))
+    .child(item.label)
 }
 
-fn control(p: Palette, item: Control, cx: &Context<Host>) -> Stateful<Div> {
-    control_face(p, item, None, cx)
+fn control(tab_navigation: bool, p: Palette, item: Control, cx: &Context<Host>) -> Stateful<Div> {
+    control_face(tab_navigation, p, item, None, cx)
 }
 
 fn control_face(
+    tab_navigation: bool,
     p: Palette,
     item: Control,
     icon: Option<Icon>,
@@ -317,26 +343,27 @@ fn control_face(
     } else {
         ButtonKind::Normal
     };
-    let button = button(p, id, label, kind).when_some(activation, |el, intent| {
-        el.when(intent.is_document(), |el| {
-            el.capture_any_mouse_down(cx.listener(
-                move |host, event: &gpui::MouseDownEvent, window, cx| {
-                    host.begin_press(id, intent, event.button, window, cx);
-                },
-            ))
-        })
-        .on_click(cx.listener(move |host, event: &ClickEvent, window, cx| {
-            let intent = if intent.is_document() {
-                let Some(current) = host.document_click(id, intent, event, window) else {
-                    return;
+    let button =
+        button(tab_navigation, cx, p, id, label, kind).when_some(activation, |el, intent| {
+            el.when(intent.is_document(), |el| {
+                el.capture_any_mouse_down(cx.listener(
+                    move |host, event: &gpui::MouseDownEvent, window, cx| {
+                        host.begin_press(id, intent, event.button, window, cx);
+                    },
+                ))
+            })
+            .on_click(cx.listener(move |host, event: &ClickEvent, window, cx| {
+                let intent = if intent.is_document() {
+                    let Some(current) = host.document_click(id, intent, event, window) else {
+                        return;
+                    };
+                    current
+                } else {
+                    intent
                 };
-                current
-            } else {
-                intent
-            };
-            host.activate(id, intent, window, cx)
-        }))
-    });
+                host.activate(id, intent, window, cx)
+            }))
+        });
     if let Some(icon) = icon {
         return icon.decorate(button, p, label, activation.is_some());
     }
@@ -382,8 +409,17 @@ fn control_face(
     .child(label)
 }
 
-fn group(p: Palette, controls: impl IntoIterator<Item = Control>, cx: &Context<Host>) -> Div {
-    island(p).children(controls.into_iter().map(|item| control(p, item, cx)))
+fn group(
+    tab_navigation: bool,
+    p: Palette,
+    controls: impl IntoIterator<Item = Control>,
+    cx: &Context<Host>,
+) -> Div {
+    island(p).children(
+        controls
+            .into_iter()
+            .map(|item| control(tab_navigation, p, item, cx)),
+    )
 }
 
 fn heading(title: &'static str) -> Stateful<Div> {
@@ -397,6 +433,32 @@ fn heading(title: &'static str) -> Stateful<Div> {
 
 impl Render for Host {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        pointer_focus(self.content(window, cx), cx).on_key_down(cx.listener(
+            |host, event: &gpui::KeyDownEvent, window, cx| {
+                let key = &event.keystroke;
+                if !is_traversal(key) {
+                    return;
+                }
+                host.tab_navigation = true;
+                if key.modifiers.shift {
+                    window.focus_prev(cx);
+                } else {
+                    window.focus_next(cx);
+                }
+                cx.notify();
+                cx.stop_propagation();
+            },
+        ))
+    }
+}
+
+fn is_traversal(key: &gpui::Keystroke) -> bool {
+    let mods = key.modifiers;
+    key.key == "tab" && !mods.control && !mods.platform && !mods.alt
+}
+
+impl Host {
+    fn content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let p = window_palette(window);
         let presenter = match &self.screen {
             Screen::Example(presenter) => presenter,
@@ -431,15 +493,16 @@ impl Render for Host {
         root.child(
             row.items_center()
                 .child(heading(title).text_size(px(28.)))
-                .child(group(p, *themes, cx)),
+                .child(group(self.tab_navigation, p, *themes, cx)),
         )
         .child(section("help", help))
         .child(section("commands", commands))
-        .child(
-            div()
-                .flex()
-                .child(group(p, view.modes.into_iter().chain([view.undo]), cx)),
-        )
+        .child(div().flex().child(group(
+            self.tab_navigation,
+            p,
+            view.modes.into_iter().chain([view.undo]),
+            cx,
+        )))
         .child(section("example", example))
         .child(
             div()
@@ -448,7 +511,7 @@ impl Render for Host {
                 .items_center()
                 .gap_2()
                 .child(self.tracked_button(p, task, None, cx))
-                .child(island(p).child(gallery_discard(p, discard, cx))),
+                .child(island(p).child(gallery_discard(self.tab_navigation, p, discard, cx))),
         )
     }
 }
@@ -513,14 +576,17 @@ impl Host {
     ) -> Stateful<Div> {
         let id = item.id;
         let activation = item.activation;
-        control_face(p, item, icon, cx).when_some(activation, |button, intent| {
-            let focus = self.button_focus(id, cx);
-            if intent.is_document() {
-                frame::AccessibleFocus::Button(intent).track(button, focus, cx)
-            } else {
-                button.track_focus(focus)
-            }
-        })
+        control_face(self.tab_navigation, p, item, icon, cx).when_some(
+            activation,
+            |button, intent| {
+                let focus = self.button_focus(id, cx);
+                if intent.is_document() {
+                    frame::AccessibleFocus::Button(intent).track(button, focus, cx)
+                } else {
+                    button.track_focus(focus)
+                }
+            },
+        )
     }
 }
 
@@ -547,4 +613,14 @@ fn gallery_reset_targets_the_enabled_task_only_while_discard_is_available() {
     };
     assert_eq!(reset.id, task.id);
     assert!(reset.activation.is_some());
+}
+
+#[test]
+fn only_forward_and_reverse_tab_enable_focus_cues() {
+    for key in ["tab", "shift-tab"] {
+        assert!(is_traversal(&gpui::Keystroke::parse(key).unwrap()));
+    }
+    for key in ["enter", "space", "a", "ctrl-tab", "alt-tab"] {
+        assert!(!is_traversal(&gpui::Keystroke::parse(key).unwrap()));
+    }
 }

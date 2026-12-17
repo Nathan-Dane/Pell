@@ -317,12 +317,7 @@ impl Host {
         use SourceCommand::*;
         let key = &event.keystroke;
         let mods = key.modifiers;
-        if key.key == "tab"
-            && !mods.alt
-            && !mods.platform
-            && !mods.control
-            && self.editor.active(window)
-        {
+        if super::is_traversal(key) && self.editor.active(window) {
             // Tab traversal belongs to the surface. Retire before it moves
             // focus, even if Shift-Tab returns here before the next paint.
             self.end_input(window, cx);

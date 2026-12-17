@@ -176,6 +176,11 @@ impl super::Host {
                 gpui::size(px(DRAG), px(28.)),
                 px(106.) + gap,
             );
+            // The OS can resize synchronously while GPUI is updating this
+            // window. Reconcile any missed bounds notification before paint.
+            if window.bounds().size != window.viewport_size() {
+                window.bounds_changed(cx);
+            }
             let _ = host.update(cx, |host, cx| {
                 if host.caption_key == Some(key) && host.caption != caption {
                     host.caption = caption;

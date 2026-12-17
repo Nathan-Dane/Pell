@@ -7,7 +7,6 @@
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Graphics.h>
 #include <winrt/Windows.UI.h>
-#include <winrt/Microsoft.UI.Dispatching.h>
 #include <winrt/Microsoft.UI.Windowing.h>
 #include <winrt/Microsoft.UI.Interop.h>
 
@@ -48,10 +47,8 @@ extern "C" Metrics pell_caption(INT_PTR handle, int width, int height, int clear
     if (!available) return {};
     AppWindowTitleBar bar{nullptr};
     try {
-        using namespace Microsoft::UI::Dispatching;
-        DispatcherQueueController queue{nullptr};
-        if (!DispatcherQueue::GetForCurrentThread())
-            queue = DispatcherQueueController::CreateOnCurrentThread();
+        // AppWindow wraps the HWND on GPUI's existing UI thread. We do
+        // not create a second dispatcher or own a separate message loop.
         if (!AppWindowTitleBar::IsCustomizationSupported()) return {};
         auto app = AppWindow::GetFromWindowId(Microsoft::UI::GetWindowIdFromWindow(hwnd));
         if (!app) return {};

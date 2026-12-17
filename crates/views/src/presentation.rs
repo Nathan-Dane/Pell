@@ -49,6 +49,7 @@ enum Action {
     Edit(Snapshot, EditIntent),
     Dark(bool),
     ExampleTask,
+    DiscardExample,
     EditCopy(u64),
     Page { ticket: u64, index: u64 },
 }
@@ -98,11 +99,12 @@ pub enum Content {
     },
     Gallery {
         title: &'static str,
-        themes: [Control; 2],
+        themes: Box<[Control; 2]>,
         help: &'static str,
         commands: &'static str,
         example: &'static str,
         task: Control,
+        discard: Control,
     },
 }
 
@@ -136,6 +138,10 @@ impl Presenter {
             (Model::Gallery(state), Action::Source(value)) => state.source = value,
             (Model::Gallery(state), Action::Dark(value)) => state.dark = value,
             (Model::Gallery(state), Action::ExampleTask) => state.done = !state.done,
+            (Model::Gallery(state), Action::DiscardExample) => {
+                state.source = false;
+                state.done = false;
+            }
             _ => {}
         }
     }
@@ -165,7 +171,7 @@ impl Presenter {
                 undo: Control::new("undo", en::UNDO, State::Normal, None),
                 content: Content::Gallery {
                     title: gallery::CONTROLS,
-                    themes: [
+                    themes: Box::new([
                         Control::new(
                             "light",
                             gallery::LIGHT,
@@ -178,10 +184,16 @@ impl Presenter {
                             State::Selected(state.dark),
                             Some(Action::Dark(true)),
                         ),
-                    ],
+                    ]),
                     help: gallery::HELP,
                     commands: gallery::ISLAND,
                     example: gallery::CHECKBOX,
+                    discard: Control::new(
+                        "discard-example",
+                        gallery::DISCARD,
+                        State::Normal,
+                        (state.source || state.done).then_some(Action::DiscardExample),
+                    ),
                     task: Control::new(
                         "task",
                         gallery::TASK,
@@ -318,21 +330,41 @@ mod tests {
         let view = presenter.present();
         assert!(view.undo.activation.is_none());
         let Content::Gallery {
-            mut themes, task, ..
+            mut themes,
+            task,
+            discard,
+            ..
         } = view.content
         else {
             unreachable!()
         };
+        assert!(discard.activation.is_none());
+        presenter.activate(view.modes[1].activation.expect("source"));
         themes[1].label = themes[0].label;
         assert_ne!(themes[0].id, themes[1].id);
         presenter.activate(themes[1].activation.expect("dark"));
         presenter.activate(task.activation.expect("example"));
         let updated = presenter.present();
-        let Content::Gallery { themes, task, .. } = updated.content else {
+        let Content::Gallery {
+            themes,
+            task,
+            discard,
+            ..
+        } = updated.content
+        else {
             unreachable!()
         };
         assert!(updated.dark);
         assert!(matches!(themes[1].state, State::Selected(true)));
         assert!(matches!(task.state, State::Checked(true)));
+        presenter.activate(discard.activation.expect("discard example"));
+        let reset = presenter.present();
+        assert!(reset.dark);
+        assert!(matches!(reset.modes[0].state, State::Selected(true)));
+        let Content::Gallery { task, discard, .. } = reset.content else {
+            unreachable!()
+        };
+        assert!(matches!(task.state, State::Checked(false)));
+        assert!(discard.activation.is_none());
     }
 }

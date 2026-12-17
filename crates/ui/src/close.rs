@@ -1,5 +1,5 @@
-use super::{Host, LIGHT, Screen, heading, island, named_surface};
-use gpui::{Context, Div, FocusHandle, Role, Stateful, Window, div, prelude::*, px, rgb};
+use super::{ButtonKind, Host, Palette, Screen, button, heading, island, named_surface};
+use gpui::{Context, Div, FocusHandle, Role, Stateful, Window, div, prelude::*, px};
 use pell_views::presentation::{CloseAnswer, CloseRequest};
 
 pub(super) struct Dialog {
@@ -58,23 +58,19 @@ impl Host {
     }
 
     // Replace the entire interactive and accessibility tree while deciding.
-    pub(super) fn confirm_close(&self, dialog: &Dialog, cx: &Context<Self>) -> Stateful<Div> {
+    pub(super) fn confirm_close(
+        &self,
+        p: Palette,
+        dialog: &Dialog,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
         let request = dialog.request;
-        let button = |id: &'static str, label: &'static str, answer| {
-            div()
-                .id(id)
-                .role(Role::Button)
-                .aria_label(label)
-                .focusable()
-                .tab_stop(true)
-                .cursor_pointer()
-                .rounded_lg()
-                .border_2()
-                .border_color(gpui::transparent_black())
-                .focus(|style| style.border_color(rgb(LIGHT.accent)))
-                .hover(|style| style.bg(rgb(LIGHT.hover)))
-                .px_3()
-                .py_2()
+        let answer_button = |id: &'static str, label: &'static str, answer| {
+            let kind = match answer {
+                CloseAnswer::Cancel => ButtonKind::Normal,
+                CloseAnswer::Discard => ButtonKind::Destructive,
+            };
+            button(p, id, label, kind)
                 .on_click(cx.listener(move |host, _, window, cx| {
                     host.answer_close(&request, answer, window, cx);
                 }))
@@ -82,7 +78,7 @@ impl Host {
         };
         // GPUI derives AccessKit node IDs from the full element path. A delayed
         // click on a retired Discard must never resolve to the next listener.
-        named_surface(("close-dialog", request.id()), LIGHT, &self.focus)
+        named_surface(("close-dialog", request.id()), p, &self.focus)
             .role(Role::AlertDialog)
             .aria_label(CloseRequest::TITLE)
             .aria_description(CloseRequest::WARNING)
@@ -100,12 +96,12 @@ impl Host {
             .child(gpui::text!(CloseRequest::WARNING))
             .child(
                 div().flex().child(
-                    island(LIGHT)
+                    island(p)
                         .child(
-                            button("cancel", CloseRequest::CANCEL, CloseAnswer::Cancel)
+                            answer_button("cancel", CloseRequest::CANCEL, CloseAnswer::Cancel)
                                 .track_focus(&dialog.cancel),
                         )
-                        .child(button(
+                        .child(answer_button(
                             "discard",
                             CloseRequest::DISCARD,
                             CloseAnswer::Discard,

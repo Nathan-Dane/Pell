@@ -2,7 +2,7 @@ mod clipboard;
 mod layout;
 mod native;
 
-use super::{Host, LIGHT, Screen};
+use super::{Host, Palette, Screen};
 use gpui::accesskit::{Node, NodeId, TextPosition, TextSelection};
 use gpui::{
     Bounds, Context, CursorStyle, Div, ElementInputHandler, FocusHandle, KeyDownEvent, MouseButton,
@@ -43,7 +43,13 @@ impl Editor {
         window.is_window_active() && self.focus.is_focused(window)
     }
 
-    pub fn render(&mut self, input: SourceInput, window: &Window, cx: &mut Context<Host>) -> Div {
+    pub fn render(
+        &mut self,
+        p: Palette,
+        input: SourceInput,
+        window: &Window,
+        cx: &mut Context<Host>,
+    ) -> Div {
         let entity = cx.entity();
         let handler = self.active(window).then(|| {
             self.handler
@@ -90,9 +96,9 @@ impl Editor {
                 .size_full()
                 .cursor(CursorStyle::IBeam)
                 .border_2()
-                .rounded_lg()
-                .border_color(rgb(LIGHT.line))
-                .focus(|style| style.border_color(rgb(LIGHT.accent)))
+                .rounded(px(pell_design::CONTROL_RADIUS))
+                .border_color(rgb(p.line))
+                .focus(|style| style.border_color(rgb(p.focus)))
                 .p_2()
                 .overflow_hidden()
                 // Capture before the focusable surface handles mouse down.

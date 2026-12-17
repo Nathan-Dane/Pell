@@ -1,4 +1,4 @@
-use super::{Host, LIGHT, Screen, control, group, heading, island, surface};
+use super::{Host, Palette, Screen, control, group, heading, island, surface};
 use gpui::{Context, Div, Role, Stateful, div, prelude::*, px, rgb};
 use pell_views::presentation::{InspectionView, SourceSpan};
 use std::fmt::Write;
@@ -27,8 +27,13 @@ impl Host {
         .detach();
     }
 
-    pub(super) fn inspection(&self, view: InspectionView<'_>, cx: &Context<Self>) -> Stateful<Div> {
-        let mut root = surface(LIGHT, &self.focus)
+    pub(super) fn inspection(
+        &self,
+        p: Palette,
+        view: InspectionView<'_>,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let mut root = surface(p, &self.focus)
             .child(
                 div()
                     .flex_none()
@@ -39,7 +44,7 @@ impl Host {
                     .gap_2()
                     .child(heading(view.title))
                     .when(view.edit_copy.is_none(), |row| {
-                        row.child(group(LIGHT, view.navigation, cx))
+                        row.child(group(p, view.navigation, cx))
                     }),
             )
             .child(div().flex_none().child(gpui::text!(view.status)));
@@ -52,7 +57,7 @@ impl Host {
                     .items_center()
                     .gap_2()
                     .child(gpui::text!(notice))
-                    .child(island(LIGHT).child(control(LIGHT, edit, cx).aria_description(notice))),
+                    .child(island(p).child(control(p, edit, cx).aria_description(notice))),
             );
         }
         if view.spans.is_empty() {
@@ -72,8 +77,8 @@ impl Host {
                 .focusable()
                 .tab_stop(true)
                 .border_2()
-                .border_color(rgb(LIGHT.line))
-                .focus_visible(|el| el.border_color(rgb(LIGHT.ink)))
+                .border_color(rgb(p.line))
+                .focus_visible(|el| el.border_color(rgb(p.focus)))
                 .flex_1()
                 .min_h(px(0.))
                 .min_w(px(0.))
@@ -88,8 +93,8 @@ impl Host {
                     let mut pos = host.scroll.offset();
                     let height = host.scroll.bounds().size.height;
                     match key.key.as_str() {
-                        "up" => pos.y += px(24.),
-                        "down" => pos.y -= px(24.),
+                        "up" => pos.y += px(pell_design::SOURCE_LINE_HEIGHT),
+                        "down" => pos.y -= px(pell_design::SOURCE_LINE_HEIGHT),
                         "left" => pos.x += px(48.),
                         "right" => pos.x -= px(48.),
                         "pageup" => pos.y += height,
@@ -105,12 +110,19 @@ impl Host {
                 .flex()
                 .flex_col()
                 .items_start()
-                .child(div().flex_none().p_2().text_sm().child(gpui::text!(label)))
+                .child(
+                    div()
+                        .flex_none()
+                        .p_2()
+                        .text_size(px(pell_design::LABEL_SIZE))
+                        .text_color(rgb(p.quiet))
+                        .child(gpui::text!(label)),
+                )
                 .child(
                     div()
                         .flex_none()
                         .whitespace_nowrap()
-                        .line_height(px(24.))
+                        .line_height(px(pell_design::SOURCE_LINE_HEIGHT))
                         .child(gpui::text!(text)),
                 ),
         )

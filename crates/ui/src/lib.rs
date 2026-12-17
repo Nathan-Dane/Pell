@@ -217,8 +217,7 @@ fn button(
         .active(|style| style.bg(rgb(p.pressed)))
 }
 
-// A queued click after reset must not steal focus from another control.
-fn reset_gallery(presenter: &mut Presenter, intent: Intent) -> Option<(&'static str, usize)> {
+fn gallery_reset_target(presenter: &Presenter) -> Option<(&'static str, usize)> {
     if presenter.is_editable() {
         return None;
     }
@@ -227,15 +226,32 @@ fn reset_gallery(presenter: &mut Presenter, intent: Intent) -> Option<(&'static 
     };
     discard.activation?;
     task.activation?;
-    presenter.activate(intent);
     Some(task.id)
 }
 
+// A queued click after reset must not steal focus from another control.
+fn reset_gallery(presenter: &mut Presenter, intent: Intent) -> Option<(&'static str, usize)> {
+    let target = gallery_reset_target(presenter)?;
+    presenter.activate(intent);
+    Some(target)
+}
+
 fn gallery_discard(p: Palette, item: Control, cx: &Context<Host>) -> Stateful<Div> {
+    // GPUI focuses the button (or its focusable parent) on mouse down, before
+    // click. The old enabled hitbox can still receive a press before redraw.
     let Some(intent) = item.activation else {
-        return button(p, item.id, item.label, ButtonKind::Disabled).child(item.label);
+        return button(p, item.id, item.label, ButtonKind::Disabled)
+            .capture_any_mouse_down(|_, window, _| window.prevent_default())
+            .child(item.label);
     };
     button(p, item.id, item.label, ButtonKind::Destructive)
+        .capture_any_mouse_down(cx.listener(|host, _, window, _| {
+            if let Screen::Example(presenter) = &host.screen
+                && gallery_reset_target(presenter).is_none()
+            {
+                window.prevent_default();
+            }
+        }))
         .on_click(cx.listener(move |host, _, window, cx| {
             if host.dialog.is_none()
                 && let Screen::Example(presenter) = &mut host.screen
@@ -475,7 +491,10 @@ fn gallery_reset_targets_the_enabled_task_only_while_discard_is_available() {
         unreachable!()
     };
     let intent = discard.activation.expect("discard changes");
+    assert_eq!(gallery_reset_target(&presenter), Some(task.id));
     assert_eq!(reset_gallery(&mut presenter, intent), Some(task.id));
+    // A second mouse down can precede the disabled button's first frame.
+    assert_eq!(gallery_reset_target(&presenter), None);
     assert_eq!(reset_gallery(&mut presenter, intent), None);
     let Content::Gallery { task: reset, .. } = presenter.present().content else {
         unreachable!()

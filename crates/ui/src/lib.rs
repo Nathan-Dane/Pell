@@ -544,9 +544,26 @@ fn is_traversal(key: &gpui::Keystroke) -> bool {
 impl Host {
     fn content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let p = window_palette(window);
+        let body = if self.panel.is_some() && self.dialog.is_some() {
+            application("waiting", p).track_focus(&self.focus)
+        } else {
+            self.screen_content(p, window, cx)
+        };
         if let Some(panel) = &self.panel {
-            return self.file_panel(p, panel, cx);
+            let overlay = self.file_panel(p, panel, window, cx);
+            body.child(overlay)
+                .capture_key_down(cx.listener(Host::panel_key))
+        } else {
+            body
         }
+    }
+
+    fn screen_content(
+        &mut self,
+        p: Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let presenter = match &self.screen {
             Screen::Example(presenter) => presenter,
             Screen::Inspection(session) => {

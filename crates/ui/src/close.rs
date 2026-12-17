@@ -1,4 +1,4 @@
-use super::{ButtonKind, Host, Palette, Screen, button, heading, island, named_surface};
+use super::{ButtonKind, Host, Palette, Screen, application, button, heading};
 use gpui::{Context, Div, FocusHandle, Role, Stateful, Window, div, prelude::*, px};
 use pell_views::presentation::{CloseAnswer, CloseRequest};
 
@@ -101,7 +101,14 @@ impl Host {
         };
         // GPUI derives AccessKit node IDs from the full element path. A delayed
         // click on a retired Discard must never resolve to the next listener.
-        named_surface(("close-dialog", request.id()), p, &self.focus)
+        application(("close-dialog", request.id()), p)
+            .track_focus(&self.focus)
+            .flex()
+            .items_center()
+            .justify_center()
+            .px_4()
+            .pt(px(52.))
+            .pb_4()
             .role(Role::AlertDialog)
             .aria_label(CloseRequest::TITLE)
             .aria_description(warning)
@@ -115,46 +122,67 @@ impl Host {
                     }
                 }),
             )
-            .child(heading(CloseRequest::TITLE).text_size(px(24.)))
-            .child(gpui::text!(warning))
             .child(
-                div().flex().child(
-                    island(p)
-                        .child(
-                            answer_button("cancel", CloseRequest::CANCEL, CloseAnswer::Cancel)
-                                .track_focus(&dialog.cancel),
-                        )
-                        .when(self.files.is_some(), |row| {
-                            row.child(
-                                button(
-                                    self.tab_navigation,
-                                    cx,
-                                    p,
-                                    "save-before-close",
-                                    pell_views::presentation::files::labels::SAVE,
-                                    ButtonKind::Normal,
+                div()
+                    .id("decision")
+                    .max_w(px(400.))
+                    .max_h_full()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .p_4()
+                    .bg(gpui::rgb(p.card))
+                    .rounded(px(pell_design::ISLAND_RADIUS))
+                    .shadow_md()
+                    .child(heading(CloseRequest::TITLE).text_size(px(20.)))
+                    .child(gpui::text!(warning))
+                    .child(
+                        div().flex().child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(2.))
+                                .child(
+                                    answer_button(
+                                        "cancel",
+                                        CloseRequest::CANCEL,
+                                        CloseAnswer::Cancel,
+                                    )
+                                    .track_focus(&dialog.cancel),
                                 )
-                                .child(pell_views::presentation::files::labels::SAVE)
-                                .on_click(cx.listener(
-                                    move |host, _, window, cx| {
-                                        if host.panel.is_none()
-                                            && host
-                                                .dialog
-                                                .as_ref()
-                                                .is_some_and(|d| d.request == request)
-                                        {
-                                            host.pick_file(true, window, cx);
-                                        }
-                                    },
+                                .when(self.files.is_some(), |row| {
+                                    row.child(
+                                        button(
+                                            self.tab_navigation,
+                                            cx,
+                                            p,
+                                            "save-before-close",
+                                            pell_views::presentation::files::labels::SAVE,
+                                            ButtonKind::Normal,
+                                        )
+                                        .child(pell_views::presentation::files::labels::SAVE)
+                                        .on_click(
+                                            cx.listener(move |host, _, window, cx| {
+                                                if host.panel.is_none()
+                                                    && host
+                                                        .dialog
+                                                        .as_ref()
+                                                        .is_some_and(|d| d.request == request)
+                                                {
+                                                    host.pick_file(true, window, cx);
+                                                }
+                                            }),
+                                        ),
+                                    )
+                                })
+                                .child(answer_button(
+                                    "discard",
+                                    CloseRequest::DISCARD,
+                                    CloseAnswer::Discard,
                                 )),
-                            )
-                        })
-                        .child(answer_button(
-                            "discard",
-                            CloseRequest::DISCARD,
-                            CloseAnswer::Discard,
-                        )),
-                ),
+                        ),
+                    ),
             )
     }
 }

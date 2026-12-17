@@ -83,9 +83,9 @@ pub mod file {
     pub const STALE: &str = "The document changed. Check the destination before trying again.";
     pub const REPLACE: &str = "Opening the selected file will discard your changes.";
     pub const HINT: &str = "Save As creates a new file. Existing files are never replaced.";
-    pub const KEYS: &str = if cfg!(target_os = "macos") {
-        "⌘N   ·   ⌘O   ·   ⇧⌘S"
+    pub const KEYS: [&str; 3] = if cfg!(target_os = "macos") {
+        ["⌘N", "⌘O", "⇧⌘S"]
     } else {
-        "Ctrl+N   ·   Ctrl+O   ·   Ctrl+Shift+S"
+        ["Ctrl+N", "Ctrl+O", "Ctrl+Shift+S"]
     };
 }

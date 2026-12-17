@@ -115,3 +115,17 @@ examples. Review semantic ownership, layout, indirect third-party dependencies,
 build scripts and licensing separately.
 CI checks local guide links and artwork, then runs Rust checks on code changes.
 Scheduled verification exercises all hosts. See [performance](performance.md).
+
+### Window composition
+
+The platform selects native decorations and owns the window lifetime. The kit
+mounts a single full-size clipped renderer with `viewport::mount`. Each
+renderer owns its scroll state and content coordinates. Mount fixed controls
+as later siblings, outside the scroll transform. The outer window places
+native caption targets above every screen, including confirmation dialogs.
+
+A log, table or code view can supply a different renderer in that same slot.
+Use pane-local bounds for paint, hit testing, accessible positions and input
+coordinates. Include overlay clearance in the scroll extent so the first and
+last items can be revealed without shrinking the viewport. Keep document
+bytes, history and command validation in the existing session layers.

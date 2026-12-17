@@ -21,8 +21,10 @@ pub fn run<V: Render + 'static>(
             window_min_size: Some(size(px(430.), px(390.))),
             titlebar: Some(TitlebarOptions {
                 title: Some(title.into()),
-                ..Default::default()
+                appears_transparent: cfg!(any(target_os = "macos", target_os = "windows")),
+                traffic_light_position: None,
             }),
+            app_owns_titlebar_drag: cfg!(target_os = "macos"),
             ..Default::default()
         };
         let opening = cx.open_window(options, move |window, cx| cx.new(|cx| build(window, cx)));
@@ -74,5 +76,25 @@ pub fn backdrop(surface: Surface) -> Backdrop {
     match surface {
         Surface::Window => Backdrop::Opaque,
         Surface::Local => Backdrop::Opaque,
+    }
+}
+
+/// Native decorations remain in charge outside supported full-client backends.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Caption {
+    System,
+    TrafficLights,
+    Windows,
+}
+
+pub fn caption(window: &Window) -> Caption {
+    if window.is_fullscreen() {
+        Caption::System
+    } else if cfg!(target_os = "windows") {
+        Caption::Windows
+    } else if cfg!(target_os = "macos") {
+        Caption::TrafficLights
+    } else {
+        Caption::System
     }
 }

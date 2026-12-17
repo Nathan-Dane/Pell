@@ -22,11 +22,13 @@
 //! ```compile_fail
 //! use pell_ui::Palette;
 //! ```
+mod chrome;
 mod close;
 mod editor;
 mod frame;
 mod icon;
 mod inspection;
+mod viewport;
 use gpui::{
     ClickEvent, Context, Div, FocusHandle, FontWeight, Render, Role, Stateful, Toggled, Window,
     div, prelude::*, px, rgb,
@@ -153,6 +155,7 @@ fn named_surface(id: impl Into<gpui::ElementId>, p: Palette, focus: &FocusHandle
         .track_focus(focus)
         .overflow_y_scroll()
         .p_6()
+        .pt(px(60.))
         .flex()
         .flex_col()
         .gap_5()
@@ -440,7 +443,7 @@ fn heading(title: &'static str) -> Stateful<Div> {
 
 impl Render for Host {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        pointer_focus(self.content(window, cx), cx)
+        let content = pointer_focus(self.content(window, cx), cx)
             // Native caption presses fall outside the client hitbox.
             .on_mouse_down_out(cx.listener(clear_focus_cues))
             .on_key_down(cx.listener(|host, event: &gpui::KeyDownEvent, window, cx| {
@@ -456,7 +459,8 @@ impl Render for Host {
                 }
                 cx.notify();
                 cx.stop_propagation();
-            }))
+            }));
+        chrome::window(content, window, cx)
     }
 }
 

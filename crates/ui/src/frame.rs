@@ -9,7 +9,7 @@ use pell_views::presentation::{Content, Intent, Line, Presentation, Presenter, S
 const EDGE: f32 = 14.;
 const TOP: f32 = 11.;
 const GAP: f32 = 10.;
-pub(super) const CLEAR: f32 = 16.;
+pub(super) use super::viewport::CLEAR;
 const NOTE_MEASURE: f32 = 596.;
 const GROUP: f32 = CONTROL_HEIGHT + 2. * ISLAND_INSET;
 const TASK_FOCUS_GAP: f32 = 4.;
@@ -19,14 +19,8 @@ const MESSAGE_SIZE: f32 = 12.;
 const MESSAGE_INSET: f32 = 8.;
 const HISTORY_WIDTH: f32 = 2. * CONTROL_HEIGHT + super::BUTTON_GAP + 2. * ISLAND_INSET;
 
-#[derive(Clone, Copy, Default, PartialEq)]
-pub(super) struct Insets {
-    pub side: Pixels,
-    pub start: Pixels,
-    pub end: Pixels,
-    pub above: Pixels,
-    pub below: Pixels,
-}
+pub(super) use super::viewport::Insets;
+use super::viewport::mount;
 
 struct Frame {
     insets: Insets,
@@ -340,13 +334,15 @@ impl Host {
             (p.quiet, FontWeight::NORMAL)
         };
         let (message, inline) = measure_message(window, [status, notice], status_weight);
-        let frame = arrange(
+        let chrome = super::chrome::Chrome::new(window);
+        let mut frame = arrange(
             window.viewport_size(),
             px(if lines.is_some() { NOTE_MEASURE } else { 730. }),
             destination.is_some(),
             px(HISTORY_WIDTH),
             message,
         );
+        frame.insets.clear_top(chrome.depth);
         let body = if let Some(lines) = lines {
             self.note(p, lines, frame.insets, window, cx)
         } else {
@@ -354,21 +350,20 @@ impl Host {
             self.editor
                 .render(input.expect("active source"), frame.insets, window, cx)
         };
-        AccessibleFocus::Application
+        let root = AccessibleFocus::Application
             .track(application("document", p), &self.focus, cx)
             .capture_key_down(cx.listener(|host, event: &gpui::KeyDownEvent, _, _| {
                 if event.keystroke.key == "tab" {
                     host.press = None;
                 }
-            }))
-            .overflow_hidden()
-            .child(body)
+            }));
+        mount(root, body)
             .when_some(destination, |root, item| {
                 root.child(
                     island(p)
                         .absolute()
                         .top(px(TOP))
-                        .right(px(EDGE))
+                        .right((chrome.trailing + px(GAP)).max(px(EDGE)))
                         .child(self.tracked_button(p, item, Some(current), cx)),
                 )
             })

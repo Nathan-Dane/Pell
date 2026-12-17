@@ -192,11 +192,18 @@ enum ButtonKind {
 
 // Buttons block pointer hits on the surface, so both share this capture hook.
 fn pointer_focus(element: Stateful<Div>, cx: &Context<Host>) -> Stateful<Div> {
-    element.capture_any_mouse_down(cx.listener(|host, _, _, cx| {
-        if std::mem::take(&mut host.tab_navigation) {
-            cx.notify();
-        }
-    }))
+    element.capture_any_mouse_down(cx.listener(clear_focus_cues))
+}
+
+fn clear_focus_cues(
+    host: &mut Host,
+    _: &gpui::MouseDownEvent,
+    _: &mut Window,
+    cx: &mut Context<Host>,
+) {
+    if std::mem::take(&mut host.tab_navigation) {
+        cx.notify();
+    }
 }
 
 fn button(
@@ -433,8 +440,10 @@ fn heading(title: &'static str) -> Stateful<Div> {
 
 impl Render for Host {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        pointer_focus(self.content(window, cx), cx).on_key_down(cx.listener(
-            |host, event: &gpui::KeyDownEvent, window, cx| {
+        pointer_focus(self.content(window, cx), cx)
+            // Native caption presses fall outside the client hitbox.
+            .on_mouse_down_out(cx.listener(clear_focus_cues))
+            .on_key_down(cx.listener(|host, event: &gpui::KeyDownEvent, window, cx| {
                 let key = &event.keystroke;
                 if !is_traversal(key) {
                     return;
@@ -447,8 +456,7 @@ impl Render for Host {
                 }
                 cx.notify();
                 cx.stop_propagation();
-            },
-        ))
+            }))
     }
 }
 

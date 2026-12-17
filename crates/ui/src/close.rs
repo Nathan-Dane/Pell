@@ -29,6 +29,8 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Default focus is not Tab traversal, even when the OS omits mouse events.
+        self.tab_navigation = false;
         let dialog = self.dialog.get_or_insert_with(|| Dialog {
             request,
             cancel: cx.focus_handle().tab_stop(true),

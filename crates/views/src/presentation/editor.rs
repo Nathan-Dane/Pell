@@ -1,8 +1,11 @@
 use super::{Model, Presenter};
 use crate::source::{Composition, Pane, Selection, Target};
 use crate::{EditIntent, SAMPLE, dispatch, en, sample_text};
-use pell_actions::{Rejection, Session, Snapshot};
+use pell_actions::{EditOutcome, Rejection, Session, Snapshot};
 use std::sync::Arc;
+
+#[cfg(test)]
+mod delivery;
 
 pub(super) const LIMIT: usize = 8192;
 
@@ -86,15 +89,7 @@ impl Presenter {
             origin,
             saved: None,
         };
-        let mut pane = PaneState {
-            source: Pane::new(&session.actions),
-            active: None,
-            composition: None,
-            message: None,
-        };
-        if session.source_only() {
-            pane.refresh_target();
-        }
+        let pane = PaneState::new(&session);
         Self(Model::Editor(Box::new(Editor {
             session,
             pane,
@@ -169,6 +164,39 @@ impl EditorSession {
 }
 
 impl PaneState {
+    fn new(session: &EditorSession) -> Self {
+        let mut pane = Self {
+            source: Pane::new(&session.actions),
+            active: None,
+            composition: None,
+            message: None,
+        };
+        if session.source_only() {
+            pane.refresh_target();
+        }
+        pane
+    }
+
+    pub(super) fn original_selection(&self) -> Selection {
+        self.composition
+            .as_ref()
+            .map_or(self.source.selection(), |mark| mark.original)
+    }
+
+    /// History and toggles reach every pane. Direct edits already advanced their writer.
+    fn observe(&mut self, outcome: &EditOutcome) -> Result<(), Rejection> {
+        self.source
+            .observe_from(outcome, self.original_selection())?;
+        if outcome.delta().is_some() {
+            self.composition = None;
+            if self.in_source() {
+                self.refresh_target();
+            }
+            self.message = None;
+        }
+        Ok(())
+    }
+
     pub fn in_source(&self) -> bool {
         self.active.is_some()
     }
@@ -210,20 +238,15 @@ impl Editor {
         }
     }
 
-    pub fn edit(&mut self, snapshot: Snapshot, edit: EditIntent) -> Result<(), Rejection> {
+    pub fn edit(&mut self, snapshot: Snapshot, edit: EditIntent) -> Result<EditOutcome, Rejection> {
         let outcome = dispatch(&mut self.session.actions, snapshot, edit)?;
-        self.pane.composition = None;
         self.pane
-            .source
             .observe(&outcome)
             .expect("editor delivers each external edit in order");
-        if self.pane.in_source() {
-            self.pane.refresh_target();
-        } else if !note_available(&self.session.text()) {
+        if !self.pane.in_source() && !note_available(&self.session.text()) {
             self.switch(true);
         }
-        self.pane.message = None;
-        Ok(())
+        Ok(outcome)
     }
 
     pub fn status(&self, available: bool) -> &'static str {

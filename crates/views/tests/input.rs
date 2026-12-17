@@ -212,21 +212,44 @@ fn identical_commit_and_blur_retire_handles_without_history() {
     assert!(p.present().undo.activation.is_none());
 }
 
-fn directed_source() -> (Presenter, Selection) {
-    let mut p = source();
-    let original = Selection {
+fn directed_selection(offset: usize) -> Selection {
+    Selection {
         anchor: Anchor {
-            byte: 6,
+            byte: offset + 6,
             affinity: Affinity::Before,
         },
         head: Anchor {
-            byte: 4,
+            byte: offset + 4,
             affinity: Affinity::After,
         },
-    };
+    }
+}
+
+fn directed_source() -> (Presenter, Selection) {
+    let mut p = source();
+    let original = directed_selection(0);
     p.select_source(&input(&p), original)
         .expect("backwards selection");
     (p, original)
+}
+
+#[test]
+fn undo_remaps_the_directed_selection_displaced_by_preedit() {
+    let mut p = source();
+    p.replace_source(&input(&p), "🌱").expect("prefix");
+    let selection = directed_selection("🌱".len());
+    p.select_source(&input(&p), selection).expect("backwards");
+    p.mark_source(&input(&p), Some(2..3), "日", None)
+        .expect("mark the heading marker");
+    let pending = input(&p);
+    p.activate(p.present().undo.activation.expect("undo prefix"));
+    let restored = input(&p);
+    assert_eq!(restored.text, SAMPLE);
+    assert!(restored.marked.is_none());
+    assert_eq!(restored.selection, directed_selection(0));
+    assert_eq!(p.unmark_source(&pending), Err(Stale));
+    p.source_command(&restored, Redo).expect("redo prefix");
+    assert_eq!(input(&p).selection, selection);
 }
 
 #[test]

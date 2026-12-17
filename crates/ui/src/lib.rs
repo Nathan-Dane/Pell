@@ -32,7 +32,7 @@ use gpui::{
 use pell_design::{DARK, LIGHT, Palette};
 use pell_platform::{Backdrop, Surface};
 use pell_views::presentation::{
-    Content, Control, Inspection, Line, Presentation, Presenter, State,
+    Content, Control, Inspection, Intent, Line, Presentation, Presenter, State,
 };
 
 pub fn run(presenter: Presenter) {
@@ -217,26 +217,53 @@ fn button(
         .active(|style| style.bg(rgb(p.pressed)))
 }
 
-fn control(p: Palette, item: Control, cx: &Context<Host>) -> Stateful<Div> {
-    let kind = if matches!(item.state, State::Selected(true)) {
-        ButtonKind::Selected
-    } else {
-        ButtonKind::Normal
+// A queued click after reset must not steal focus from another control.
+fn reset_gallery(presenter: &mut Presenter, intent: Intent) -> Option<(&'static str, usize)> {
+    if presenter.is_editable() {
+        return None;
+    }
+    let Content::Gallery { task, discard, .. } = presenter.present().content else {
+        return None;
     };
-    action_button(p, item, kind, cx)
+    discard.activation?;
+    task.activation?;
+    presenter.activate(intent);
+    Some(task.id)
 }
 
-fn action_button(p: Palette, item: Control, kind: ButtonKind, cx: &Context<Host>) -> Stateful<Div> {
+fn gallery_discard(p: Palette, item: Control, cx: &Context<Host>) -> Stateful<Div> {
+    let Some(intent) = item.activation else {
+        return button(p, item.id, item.label, ButtonKind::Disabled).child(item.label);
+    };
+    button(p, item.id, item.label, ButtonKind::Destructive)
+        .on_click(cx.listener(move |host, _, window, cx| {
+            if host.dialog.is_none()
+                && let Screen::Example(presenter) = &mut host.screen
+                && let Some(id) = reset_gallery(presenter, intent)
+            {
+                // Discard leaves the tab order on this redraw.
+                if let Some(task) = host.buttons.get(&id) {
+                    window.focus(task, cx);
+                }
+                cx.notify();
+            }
+        }))
+        .child(item.label)
+}
+
+fn control(p: Palette, item: Control, cx: &Context<Host>) -> Stateful<Div> {
     let Control {
         id,
         label,
         state,
         activation,
     } = item;
-    let kind = if activation.is_some() {
-        kind
-    } else {
+    let kind = if activation.is_none() {
         ButtonKind::Disabled
+    } else if matches!(state, State::Selected(true)) {
+        ButtonKind::Selected
+    } else {
+        ButtonKind::Normal
     };
     let button = button(p, id, label, kind).when_some(activation, |el, intent| {
         el.on_click(cx.listener(move |this, _, window, cx| {
@@ -377,13 +404,8 @@ impl Render for Host {
                             .flex_wrap()
                             .items_center()
                             .gap_2()
-                            .child(control(p, task, cx))
-                            .child(island(p).child(action_button(
-                                p,
-                                discard,
-                                ButtonKind::Destructive,
-                                cx,
-                            ))),
+                            .child(sample_button(task, cx))
+                            .child(island(p).child(gallery_discard(p, discard, cx))),
                     );
             }
             Content::Source { redo, status, .. } => (
@@ -438,4 +460,26 @@ impl Render for Host {
                 .child(gpui::text!(status)),
         )
     }
+}
+
+#[test]
+fn gallery_reset_targets_the_enabled_task_only_while_discard_is_available() {
+    use pell_views::presentation::Gallery;
+
+    let mut presenter = Presenter::gallery(Gallery::default());
+    let Content::Gallery { task, .. } = presenter.present().content else {
+        unreachable!()
+    };
+    presenter.activate(task.activation.expect("toggle task"));
+    let Content::Gallery { discard, .. } = presenter.present().content else {
+        unreachable!()
+    };
+    let intent = discard.activation.expect("discard changes");
+    assert_eq!(reset_gallery(&mut presenter, intent), Some(task.id));
+    assert_eq!(reset_gallery(&mut presenter, intent), None);
+    let Content::Gallery { task: reset, .. } = presenter.present().content else {
+        unreachable!()
+    };
+    assert_eq!(reset.id, task.id);
+    assert!(reset.activation.is_some());
 }

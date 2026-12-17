@@ -1,14 +1,24 @@
 use super::{Rejection, Revision};
 use ropey::Rope;
+use std::fmt;
 use std::io::{self, Read};
 use std::ops::Range;
 
 /// Immutable content at one revision. Clone to retain it across edits.
 /// A revision alone does not identify a session or authorize an edit.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct TextSnapshot {
     rope: Rope,
     pub(super) revision: Revision,
+}
+
+impl fmt::Debug for TextSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TextSnapshot")
+            .field("revision", &self.revision)
+            .field("len_bytes", &self.len_bytes())
+            .finish_non_exhaustive()
+    }
 }
 
 impl TextSnapshot {

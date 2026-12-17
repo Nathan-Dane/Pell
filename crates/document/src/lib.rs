@@ -1,5 +1,6 @@
 //! One UTF-8 session. Ranges refer to bytes at the supplied revision.
 mod text;
+use std::fmt;
 use std::io::{self, Read};
 use std::ops::Range;
 pub use text::TextSnapshot;
@@ -28,7 +29,6 @@ pub struct EditOutcome {
     pub delta: Option<Delta>,
 }
 
-#[derive(Debug)]
 struct Change {
     start: usize,
     before: String,
@@ -54,11 +54,20 @@ impl Change {
     }
 }
 
-#[derive(Debug)]
 pub struct Document {
     text: TextSnapshot,
     history: Vec<Change>,
     cursor: usize,
+}
+
+impl fmt::Debug for Document {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Document")
+            .field("text", &self.text)
+            .field("can_undo", &self.can_undo())
+            .field("can_redo", &self.can_redo())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Document {

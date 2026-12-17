@@ -12,6 +12,24 @@ fn assert_text(doc: &Document, expected: &str) {
 }
 
 #[test]
+fn debug_omits_current_and_deleted_text() {
+    let deleted = "deleted-secret";
+    let current = "current-secret";
+    let mut doc = Document::new(deleted);
+    let retained = doc.content().clone();
+    doc.replace(doc.revision(), 0..deleted.len(), current)
+        .expect("replace");
+
+    let values: [&dyn std::fmt::Debug; 3] = [&doc, doc.content(), &retained];
+    for value in values {
+        for output in [format!("{value:?}"), format!("{value:#?}")] {
+            assert!(!output.contains(current));
+            assert!(!output.contains(deleted));
+        }
+    }
+}
+
+#[test]
 fn round_trip_preserves_unrelated_bytes() {
     let source = "\u{feff}Orø\r\n- [ ] 0042\nend  ";
     let mut doc = Document::new(source);

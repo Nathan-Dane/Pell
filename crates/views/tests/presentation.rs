@@ -43,6 +43,53 @@ fn redo(presenter: &mut Presenter) {
 }
 
 #[test]
+fn selection_round_trip_retires_history_but_preserves_the_draft() {
+    let mut p = Presenter::untitled();
+    p.replace_source(&input(&p), "a🌱").expect("edit");
+    let draft = p.draft().expect("save");
+    let original = input(&p).selection;
+    let stale = p.present().undo.activation.expect("undo");
+    p.select_source(&input(&p), selection(5, 0))
+        .expect("select");
+    assert!(p.accepts_draft(&draft));
+    p.select_source(&input(&p), original).expect("return");
+    assert!(p.accepts_draft(&draft));
+    assert!(!p.accepts_document_intent(stale));
+    p.activate(stale);
+    assert_eq!(input(&p).selection, original);
+    assert_eq!(input(&p).text, draft.text());
+
+    let fresh = p.present().undo.activation.expect("fresh undo");
+    p.select_source(&input(&p), original)
+        .expect("same selection");
+    p.cancel_source(&input(&p)).expect("retire native handler");
+    assert!(p.present().undo.activation.is_some());
+    assert!(p.accepts_document_intent(fresh));
+    p.activate(fresh);
+    assert!(input(&p).text.is_empty());
+    assert!(!p.accepts_draft(&draft));
+}
+
+#[test]
+fn displayed_redo_expires_after_a_view_round_trip() {
+    let mut p = Presenter::sample(Session::new(SAMPLE.into()));
+    p.activate(first_toggle(&p));
+    undo(&mut p);
+    let Content::Note { redo: control, .. } = p.present().content else {
+        panic!("note");
+    };
+    let stale = control.activation.expect("redo");
+    mode(&mut p, 1);
+    assert!(!p.accepts_document_intent(stale));
+    mode(&mut p, 0);
+    assert!(!p.accepts_document_intent(stale));
+    p.activate(stale);
+    assert!(p.present().undo.activation.is_none());
+    redo(&mut p);
+    assert!(p.present().undo.activation.is_some());
+}
+
+#[test]
 fn history_keeps_the_displayed_session_and_revision() {
     let mut p = Presenter::untitled();
     let mut other = Presenter::untitled();
@@ -134,6 +181,9 @@ fn held_document_controls_require_the_displayed_session_revision_and_view() {
     assert!(!p.accepts_document_intent(task));
     assert!(!p.accepts_document_intent(source));
     mode(&mut p, 0);
+    assert!(!p.accepts_document_intent(task));
+    p.activate(task);
+    assert!(p.present().undo.activation.is_none());
     p.activate(first_toggle(&p));
     // Both controls remain enabled, but a release must not adopt a fresh revision.
     assert!(

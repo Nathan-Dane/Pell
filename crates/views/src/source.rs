@@ -99,6 +99,10 @@ impl Pane {
         self.target.clone()
     }
 
+    pub(crate) fn selection_target(&self) -> (Snapshot, u64) {
+        (self.target.snapshot, self.target.generation)
+    }
+
     pub fn selection(&self) -> Selection {
         self.selection
     }

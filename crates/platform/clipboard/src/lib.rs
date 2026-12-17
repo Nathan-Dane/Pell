@@ -77,7 +77,13 @@ fn native(owner: isize, limit: usize, input: Text) -> Result<Text, Error> {
     Ok(pell_text(owner, limit as i32, input))
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(target_os = "linux")]
+mod x11;
+
+#[cfg(target_os = "linux")]
+use x11::native;
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 fn native(_: isize, _: usize, _: Text) -> Result<Text, Error> {
     Err(Error::Unavailable)
 }

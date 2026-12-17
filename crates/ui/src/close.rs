@@ -10,6 +10,7 @@ pub(super) struct Dialog {
 
 impl Host {
     pub(super) fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.press = None;
         self.end_input(window, cx);
         let Screen::Example(presenter) = &mut self.screen else {
             return;
@@ -28,6 +29,8 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Default focus is not Tab traversal, even when the OS omits mouse events.
+        self.tab_navigation = false;
         let dialog = self.dialog.get_or_insert_with(|| Dialog {
             request,
             cancel: cx.focus_handle().tab_stop(true),
@@ -70,7 +73,7 @@ impl Host {
                 CloseAnswer::Cancel => ButtonKind::Normal,
                 CloseAnswer::Discard => ButtonKind::Destructive,
             };
-            button(p, id, label, kind)
+            button(self.tab_navigation, cx, p, id, label, kind)
                 .on_click(cx.listener(move |host, _, window, cx| {
                     host.answer_close(&request, answer, window, cx);
                 }))

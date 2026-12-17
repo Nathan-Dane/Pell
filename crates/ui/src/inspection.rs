@@ -44,21 +44,24 @@ impl Host {
                     .gap_2()
                     .child(heading(view.title))
                     .when(view.edit_copy.is_none(), |row| {
-                        row.child(group(p, view.navigation, cx))
+                        row.child(group(self.tab_navigation, p, view.navigation, cx))
                     }),
             )
             .child(div().flex_none().child(gpui::text!(view.status)));
         if let Some((edit, notice)) = view.edit_copy {
-            root = root.child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(gpui::text!(notice))
-                    .child(island(p).child(control(p, edit, cx).aria_description(notice))),
-            );
+            root =
+                root.child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(gpui::text!(notice))
+                        .child(island(p).child(
+                            control(self.tab_navigation, p, edit, cx).aria_description(notice),
+                        )),
+                );
         }
         if view.spans.is_empty() {
             return root;
@@ -78,7 +81,9 @@ impl Host {
                 .tab_stop(true)
                 .border_2()
                 .border_color(rgb(p.line))
-                .focus_visible(|el| el.border_color(rgb(p.focus)))
+                .when(self.tab_navigation, |el| {
+                    el.focus(|el| el.border_color(rgb(p.focus)))
+                })
                 .flex_1()
                 .min_h(px(0.))
                 .min_w(px(0.))

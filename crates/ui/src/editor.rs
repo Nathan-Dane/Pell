@@ -2,11 +2,12 @@ mod clipboard;
 mod layout;
 mod native;
 
-use super::{Host, Palette, Screen};
+use super::{Host, Screen, frame::Insets};
 use gpui::accesskit::{Node, NodeId, TextPosition, TextSelection};
 use gpui::{
     Bounds, Context, CursorStyle, Div, ElementInputHandler, FocusHandle, KeyDownEvent, MouseButton,
-    MouseDownEvent, Pixels, Point, Role, Window, canvas, div, prelude::*, px, rgb,
+    MouseDownEvent, Pixels, Point, Role, ScrollEvent, Stateful, Window, canvas, div, prelude::*,
+    px,
 };
 use layout::Layout;
 use native::Native;
@@ -19,6 +20,10 @@ pub(super) struct Editor {
     handler: Option<gpui::Entity<Native>>,
     bounds: Option<Bounds<Pixels>>,
     offset: Point<Pixels>,
+    maximum: Point<Pixels>,
+    insets: Insets,
+    // Only an intentional scroll detaches the viewport from the caret.
+    track_caret: bool,
 }
 
 impl Editor {
@@ -36,6 +41,9 @@ impl Editor {
             handler: None,
             bounds: None,
             offset: Default::default(),
+            maximum: Default::default(),
+            insets: Default::default(),
+            track_caret: true,
         }
     }
 
@@ -43,13 +51,21 @@ impl Editor {
         window.is_window_active() && self.focus.is_focused(window)
     }
 
+    pub(super) fn reveal_change(&mut self, before: &SourceInput, after: &SourceInput) {
+        self.track_caret |= before.text != after.text
+            || before.selection != after.selection
+            || before.marked != after.marked;
+    }
+
     pub fn render(
         &mut self,
-        p: Palette,
         input: SourceInput,
+        insets: Insets,
         window: &Window,
         cx: &mut Context<Host>,
-    ) -> Div {
+    ) -> Stateful<Div> {
+        let moved = self.insets != insets;
+        self.insets = insets;
         let entity = cx.entity();
         let handler = self.active(window).then(|| {
             self.handler
@@ -71,7 +87,7 @@ impl Editor {
                 // Invalidation schedules a frame. Only request one when the
                 // registered editor's viewport actually moved or resized.
                 if editor.active(window)
-                    && (editor.bounds != Some(bounds) || editor.offset != layout.offset)
+                    && (moved || editor.bounds != Some(bounds) || editor.offset != layout.offset)
                 {
                     window.invalidate_character_coordinates();
                 }
@@ -79,35 +95,24 @@ impl Editor {
                 entity.update(cx, |host, _| {
                     host.editor.bounds = Some(bounds);
                     host.editor.offset = layout.offset;
+                    host.editor.maximum = layout.maximum;
                 });
             },
         )
         .size_full();
-        div().flex_1().min_h(px(0.)).min_w(px(0.)).child(
-            div()
-                .id("sample-editor")
-                .track_focus(&self.focus)
-                .role(Role::MultilineTextInput)
-                .aria_label(label)
-                .aria_value(value.clone())
-                .a11y_synthetic_children(move |builder| {
-                    report_selection(builder, &value, selection)
-                })
-                .size_full()
-                .cursor(CursorStyle::IBeam)
-                .border_2()
-                .rounded(px(pell_design::CONTROL_RADIUS))
-                .border_color(rgb(p.line))
-                .focus(|style| style.border_color(rgb(p.focus)))
-                .p_2()
-                .overflow_hidden()
-                // Capture before the focusable surface handles mouse down.
-                // Returning here in the same frame can coalesce the blur.
-                .on_mouse_down_out(cx.listener(|host, _, window, cx| host.end_input(window, cx)))
-                .on_mouse_down(MouseButton::Left, cx.listener(Host::place_caret))
-                .on_key_down(cx.listener(Host::editor_key))
-                .child(surface),
-        )
+        super::frame::AccessibleFocus::Source
+            .track(div().id("sample-editor"), &self.focus, cx)
+            .role(Role::MultilineTextInput)
+            .aria_label(label)
+            .aria_value(value.clone())
+            .a11y_synthetic_children(move |builder| report_selection(builder, &value, selection))
+            .size_full()
+            .cursor(CursorStyle::IBeam)
+            .overflow_hidden()
+            .on_scroll(cx.listener(Host::scroll_source))
+            .on_mouse_down(MouseButton::Left, cx.listener(Host::place_caret))
+            .on_key_down(cx.listener(Host::editor_key))
+            .child(surface)
     }
 }
 
@@ -192,6 +197,7 @@ impl Host {
                 presenter
                     .cancel_source(&input)
                     .expect("current source input");
+                self.editor.track_caret |= input.marked.is_some();
                 cx.notify();
             }
         });
@@ -223,8 +229,10 @@ impl Host {
         self.notify_input(&input, window, cx);
     }
 
-    fn notify_input(&self, input: &SourceInput, window: &mut Window, cx: &mut Context<Self>) {
+    fn notify_input(&mut self, input: &SourceInput, window: &mut Window, cx: &mut Context<Self>) {
+        self.press = None;
         if let Some(after) = self.input(window) {
+            self.editor.reveal_change(input, &after);
             if after.text != input.text || after.marked != input.marked {
                 window.notify_text_input_changed(&self.editor.focus);
             } else if after.selection != input.selection {
@@ -256,10 +264,32 @@ impl Host {
         }
     }
 
+    fn scroll_source(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog.is_some() {
+            return;
+        }
+        let mut delta = event.delta.pixel_delta(px(pell_design::SOURCE_LINE_HEIGHT));
+        if event.modifiers.shift && delta.x == px(0.) {
+            delta = gpui::point(delta.y, px(0.));
+        }
+        let editor = &mut self.editor;
+        let next = layout::clamp_offset(editor.offset - delta, editor.maximum);
+        if next != editor.offset {
+            editor.offset = next;
+            editor.track_caret = false;
+            if editor.active(window) {
+                window.invalidate_character_coordinates();
+            }
+            cx.notify();
+        }
+        cx.stop_propagation();
+    }
+
     fn place_caret(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.dialog.is_some() {
             return;
         }
+        self.press = None;
         self.focus_control(&self.editor.focus, window, cx);
         let Some(input) = self.input(window) else {
             return;
@@ -287,12 +317,7 @@ impl Host {
         use SourceCommand::*;
         let key = &event.keystroke;
         let mods = key.modifiers;
-        if key.key == "tab"
-            && !mods.alt
-            && !mods.platform
-            && !mods.control
-            && self.editor.active(window)
-        {
+        if super::is_traversal(key) && self.editor.active(window) {
             // Tab traversal belongs to the surface. Retire before it moves
             // focus, even if Shift-Tab returns here before the next paint.
             self.end_input(window, cx);

@@ -24,16 +24,17 @@
 //! ```
 mod close;
 mod editor;
+mod frame;
+mod icon;
 mod inspection;
 use gpui::{
-    Context, Div, FocusHandle, FontWeight, Render, Role, Stateful, Toggled, Window, div,
-    prelude::*, px, rgb,
+    ClickEvent, Context, Div, FocusHandle, FontWeight, Render, Role, Stateful, Toggled, Window,
+    div, prelude::*, px, rgb,
 };
+use icon::Icon;
 use pell_design::{DARK, LIGHT, Palette};
 use pell_platform::{Backdrop, Surface};
-use pell_views::presentation::{
-    Content, Control, Inspection, Intent, Line, Presentation, Presenter, State,
-};
+use pell_views::presentation::{Content, Control, Inspection, Intent, Presenter, State};
 
 pub fn run(presenter: Presenter) {
     launch(presenter.title(), Screen::Example(presenter));
@@ -61,8 +62,12 @@ fn launch(title: &'static str, screen: Screen) {
         cx.observe_window_activation(window, Host::restore_focus)
             .detach();
         let mut host = Host {
+            tab_navigation: false,
             dialog: None,
             buttons: Default::default(),
+            press: None,
+            note_focus: None,
+            note_scroll: gpui::ScrollHandle::new(),
             focus,
             screen,
             editor: editor::Editor::new(window, cx),
@@ -72,17 +77,26 @@ fn launch(title: &'static str, screen: Screen) {
             && let Some(request) = presenter.pending_close()
         {
             host.show_confirmation(request, window, cx);
+        } else if matches!(&host.screen, Screen::Example(presenter) if presenter.source_input().is_some())
+        {
+            host.focus_editor(window, cx);
         }
         host.schedule_read(cx);
         host
     });
 }
 
+type ControlId = (&'static str, usize);
+
 struct Host {
+    tab_navigation: bool,
     dialog: Option<close::Dialog>,
     // Sample controls leave the tree during confirmation. Keep their focus
     // handles so cancellation can return to the exact invoking control.
-    buttons: std::collections::HashMap<(&'static str, usize), FocusHandle>,
+    buttons: std::collections::HashMap<ControlId, FocusHandle>,
+    press: Option<frame::Press>,
+    note_focus: Option<frame::NoteFocus>,
+    note_scroll: gpui::ScrollHandle,
     focus: FocusHandle,
     screen: Screen,
     editor: editor::Editor,
@@ -91,15 +105,23 @@ struct Host {
 
 impl Host {
     fn restore_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // A disabled history button can retain its handle outside the focus tree.
-        // Return Tab and Shift-Tab to the surface, even after an inactive redraw.
-        if window.is_window_active()
-            && window
-                .focused(cx)
-                .is_none_or(|handle| !handle.is_rendered(window))
+        if !window.is_window_active() {
+            self.press = None;
+            return;
+        }
+        if window
+            .focused(cx)
+            .is_none_or(|handle| !handle.is_rendered(window))
         {
-            let target = self.dialog.as_ref().map_or(&self.focus, |d| &d.cancel);
-            window.focus(target, cx);
+            if let Some(dialog) = &self.dialog {
+                window.focus(&dialog.cancel, cx);
+            } else if let Screen::Example(presenter) = &self.screen
+                && presenter.is_editable()
+            {
+                self.focus_document(&presenter.present(), None, window, cx);
+            } else {
+                window.focus(&self.focus, cx);
+            }
         }
     }
 }
@@ -127,38 +149,34 @@ fn surface(p: Palette, focus: &FocusHandle) -> Stateful<Div> {
 }
 
 fn named_surface(id: impl Into<gpui::ElementId>, p: Palette, focus: &FocusHandle) -> Stateful<Div> {
-    div()
-        .id(id)
+    application(id, p)
         .track_focus(focus)
-        .role(Role::Application)
-        .on_key_down(|event, window, cx| {
-            let mods = event.keystroke.modifiers;
-            if event.keystroke.key == "tab" && !mods.control && !mods.platform && !mods.alt {
-                if mods.shift {
-                    window.focus_prev(cx);
-                } else {
-                    window.focus_next(cx);
-                }
-                cx.stop_propagation();
-            }
-        })
-        .size_full()
         .overflow_y_scroll()
-        .bg(backdrop(p, Surface::Window))
-        .text_color(rgb(p.ink))
-        .text_size(px(pell_design::BODY_SIZE))
         .p_6()
         .flex()
         .flex_col()
         .gap_5()
 }
 
+fn application(id: impl Into<gpui::ElementId>, p: Palette) -> Stateful<Div> {
+    div()
+        .id(id)
+        .role(Role::Application)
+        .size_full()
+        .bg(backdrop(p, Surface::Window))
+        .text_color(rgb(p.ink))
+        .text_size(px(pell_design::BODY_SIZE))
+}
+
+const BUTTON_PADDING: f32 = 9.;
+const BUTTON_GAP: f32 = 2.;
+
 fn island(p: Palette) -> Div {
     div()
         .flex()
         .flex_wrap()
         .items_center()
-        .gap(px(2.))
+        .gap(px(BUTTON_GAP))
         .p(px(pell_design::ISLAND_INSET))
         .rounded(px(pell_design::ISLAND_RADIUS))
         .bg(backdrop(p, Surface::Local))
@@ -172,7 +190,25 @@ enum ButtonKind {
     Disabled,
 }
 
+// Buttons block pointer hits on the surface, so both share this capture hook.
+fn pointer_focus(element: Stateful<Div>, cx: &Context<Host>) -> Stateful<Div> {
+    element.capture_any_mouse_down(cx.listener(clear_focus_cues))
+}
+
+fn clear_focus_cues(
+    host: &mut Host,
+    _: &gpui::MouseDownEvent,
+    _: &mut Window,
+    cx: &mut Context<Host>,
+) {
+    if std::mem::take(&mut host.tab_navigation) {
+        cx.notify();
+    }
+}
+
 fn button(
+    tab_navigation: bool,
+    cx: &Context<Host>,
     p: Palette,
     id: impl Into<gpui::ElementId>,
     label: &'static str,
@@ -180,6 +216,7 @@ fn button(
 ) -> Stateful<Div> {
     let base = div()
         .id(id)
+        .block_mouse_except_scroll()
         .role(Role::Button)
         .aria_label(label)
         .flex()
@@ -191,11 +228,13 @@ fn button(
         .rounded(px(pell_design::CONTROL_RADIUS))
         .border_2()
         .border_color(gpui::transparent_black())
-        .px(px(9.))
+        .px(px(BUTTON_PADDING))
         .text_size(px(pell_design::LABEL_SIZE));
+    let base = pointer_focus(base, cx);
     let enabled = match kind {
         ButtonKind::Disabled => {
             return base
+                .capture_any_mouse_down(|_, window, _| window.prevent_default())
                 .text_color(rgb(p.disabled))
                 .aria_description(pell_views::presentation::UNAVAILABLE)
                 .a11y_synthetic_children(|builder| builder.parent_node().set_disabled());
@@ -212,7 +251,9 @@ fn button(
         .focusable()
         .tab_stop(true)
         .cursor_pointer()
-        .focus(|style| style.border_color(rgb(p.focus)))
+        .when(tab_navigation, |el| {
+            el.focus(|style| style.border_color(rgb(p.focus)))
+        })
         .hover(|style| style.bg(rgb(p.hover)))
         .active(|style| style.bg(rgb(p.pressed)))
 }
@@ -236,38 +277,66 @@ fn reset_gallery(presenter: &mut Presenter, intent: Intent) -> Option<(&'static 
     Some(target)
 }
 
-fn gallery_discard(p: Palette, item: Control, cx: &Context<Host>) -> Stateful<Div> {
+fn gallery_discard(
+    tab_navigation: bool,
+    p: Palette,
+    item: Control,
+    cx: &Context<Host>,
+) -> Stateful<Div> {
     // GPUI focuses the button (or its focusable parent) on mouse down, before
     // click. The old enabled hitbox can still receive a press before redraw.
     let Some(intent) = item.activation else {
-        return button(p, item.id, item.label, ButtonKind::Disabled)
-            .capture_any_mouse_down(|_, window, _| window.prevent_default())
-            .child(item.label);
+        return button(
+            tab_navigation,
+            cx,
+            p,
+            item.id,
+            item.label,
+            ButtonKind::Disabled,
+        )
+        .child(item.label);
     };
-    button(p, item.id, item.label, ButtonKind::Destructive)
-        .capture_any_mouse_down(cx.listener(|host, _, window, _| {
-            if let Screen::Example(presenter) = &host.screen
-                && gallery_reset_target(presenter).is_none()
-            {
-                window.prevent_default();
+    button(
+        tab_navigation,
+        cx,
+        p,
+        item.id,
+        item.label,
+        ButtonKind::Destructive,
+    )
+    .capture_any_mouse_down(cx.listener(|host, _, window, _| {
+        if let Screen::Example(presenter) = &host.screen
+            && gallery_reset_target(presenter).is_none()
+        {
+            window.prevent_default();
+        }
+    }))
+    .on_click(cx.listener(move |host, _, window, cx| {
+        if host.dialog.is_none()
+            && let Screen::Example(presenter) = &mut host.screen
+            && let Some(id) = reset_gallery(presenter, intent)
+        {
+            // Discard leaves the tab order on this redraw.
+            if let Some(task) = host.buttons.get(&id) {
+                window.focus(task, cx);
             }
-        }))
-        .on_click(cx.listener(move |host, _, window, cx| {
-            if host.dialog.is_none()
-                && let Screen::Example(presenter) = &mut host.screen
-                && let Some(id) = reset_gallery(presenter, intent)
-            {
-                // Discard leaves the tab order on this redraw.
-                if let Some(task) = host.buttons.get(&id) {
-                    window.focus(task, cx);
-                }
-                cx.notify();
-            }
-        }))
-        .child(item.label)
+            cx.notify();
+        }
+    }))
+    .child(item.label)
 }
 
-fn control(p: Palette, item: Control, cx: &Context<Host>) -> Stateful<Div> {
+fn control(tab_navigation: bool, p: Palette, item: Control, cx: &Context<Host>) -> Stateful<Div> {
+    control_face(tab_navigation, p, item, None, cx)
+}
+
+fn control_face(
+    tab_navigation: bool,
+    p: Palette,
+    item: Control,
+    icon: Option<Icon>,
+    cx: &Context<Host>,
+) -> Stateful<Div> {
     let Control {
         id,
         label,
@@ -281,62 +350,83 @@ fn control(p: Palette, item: Control, cx: &Context<Host>) -> Stateful<Div> {
     } else {
         ButtonKind::Normal
     };
-    let button = button(p, id, label, kind).when_some(activation, |el, intent| {
-        el.on_click(cx.listener(move |this, _, window, cx| {
-            if this.dialog.is_some() {
-                return;
-            }
-            if intent.is_inspection() {
-                let Screen::Inspection(session) = &mut this.screen else {
-                    return;
-                };
-                if let Some(presenter) = session.promote(intent) {
-                    pell_platform::guard_close(window, cx, Host::request_close);
-                    window.set_window_title(presenter.title());
-                    this.screen = Screen::Example(presenter);
-                    this.focus_editor(window, cx);
+    let button =
+        button(tab_navigation, cx, p, id, label, kind).when_some(activation, |el, intent| {
+            el.when(intent.is_document(), |el| {
+                el.capture_any_mouse_down(cx.listener(
+                    move |host, event: &gpui::MouseDownEvent, window, cx| {
+                        host.begin_press(id, intent, event.button, window, cx);
+                    },
+                ))
+            })
+            .on_click(cx.listener(move |host, event: &ClickEvent, window, cx| {
+                let intent = if intent.is_document() {
+                    let Some(current) = host.document_click(id, intent, event, window) else {
+                        return;
+                    };
+                    current
                 } else {
-                    session.activate(intent);
-                    this.schedule_read(cx);
-                }
-                cx.notify();
-                return;
-            }
-            this.end_input(window, cx);
-            if let Screen::Example(presenter) = &mut this.screen {
-                presenter.activate(intent);
-            }
-            cx.notify();
-        }))
-    });
+                    intent
+                };
+                host.activate(id, intent, window, cx)
+            }))
+        });
+    if let Some(icon) = icon {
+        return icon.decorate(button, p, label, activation.is_some());
+    }
     let toggled = |value| if value { Toggled::True } else { Toggled::False };
     match state {
-        State::Checked(done) => button
-            .role(Role::CheckBox)
-            .aria_toggled(toggled(done))
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(20.))
-                    .h(px(20.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(rgb(p.accent))
-                    .when(done, |el| {
-                        el.bg(rgb(p.accent)).text_color(rgb(p.on_accent)).child("✓")
-                    }),
-            ),
+        State::Checked(done) => {
+            return button
+                .px_0()
+                .gap(px(10.))
+                .items_start()
+                .justify_start()
+                .text_size(px(pell_design::NOTE_SIZE))
+                .line_height(px(pell_design::NOTE_LINE_HEIGHT))
+                .role(Role::CheckBox)
+                .aria_toggled(toggled(done))
+                .child(
+                    div()
+                        .flex_none()
+                        .size(px(16.))
+                        .mt(px((pell_design::NOTE_LINE_HEIGHT - 16.) / 2.))
+                        .text_size(px(12.))
+                        .line_height(px(14.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(5.))
+                        .border_1()
+                        .border_color(rgb(p.accent))
+                        .when(done, |el| {
+                            el.bg(rgb(p.accent)).text_color(rgb(p.on_accent)).child("✓")
+                        }),
+                )
+                .child(
+                    div()
+                        .min_w(px(0.))
+                        .when(done, |el| el.text_color(rgb(p.quiet)).line_through())
+                        .child(label),
+                );
+        }
         State::Selected(active) => button.aria_toggled(toggled(active)),
         _ => button,
     }
     .child(label)
 }
 
-fn group(p: Palette, controls: impl IntoIterator<Item = Control>, cx: &Context<Host>) -> Div {
-    island(p).children(controls.into_iter().map(|item| control(p, item, cx)))
+fn group(
+    tab_navigation: bool,
+    p: Palette,
+    controls: impl IntoIterator<Item = Control>,
+    cx: &Context<Host>,
+) -> Div {
+    island(p).children(
+        controls
+            .into_iter()
+            .map(|item| control(tab_navigation, p, item, cx)),
+    )
 }
 
 fn heading(title: &'static str) -> Stateful<Div> {
@@ -350,6 +440,33 @@ fn heading(title: &'static str) -> Stateful<Div> {
 
 impl Render for Host {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        pointer_focus(self.content(window, cx), cx)
+            // Native caption presses fall outside the client hitbox.
+            .on_mouse_down_out(cx.listener(clear_focus_cues))
+            .on_key_down(cx.listener(|host, event: &gpui::KeyDownEvent, window, cx| {
+                let key = &event.keystroke;
+                if !is_traversal(key) {
+                    return;
+                }
+                host.tab_navigation = true;
+                if key.modifiers.shift {
+                    window.focus_prev(cx);
+                } else {
+                    window.focus_next(cx);
+                }
+                cx.notify();
+                cx.stop_propagation();
+            }))
+    }
+}
+
+fn is_traversal(key: &gpui::Keystroke) -> bool {
+    let mods = key.modifiers;
+    key.key == "tab" && !mods.control && !mods.platform && !mods.alt
+}
+
+impl Host {
+    fn content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let p = window_palette(window);
         let presenter = match &self.screen {
             Screen::Example(presenter) => presenter,
@@ -358,122 +475,125 @@ impl Render for Host {
         if let Some(dialog) = &self.dialog {
             return self.confirm_close(p, dialog, cx);
         }
-        let Presentation {
-            dark,
-            notice,
-            modes,
-            undo,
-            content,
-        } = presenter.present();
-        let p = match &content {
-            Content::Gallery { .. } if dark => DARK,
-            Content::Gallery { .. } => LIGHT,
-            _ => p,
+        let view = presenter.present();
+        let Content::Gallery {
+            title,
+            themes,
+            help,
+            commands,
+            example,
+            task,
+            discard,
+        } = view.content
+        else {
+            let input = presenter.source_input();
+            return self.document_frame(p, view, input, window, cx);
         };
+        let p = if view.dark { DARK } else { LIGHT };
         let root = surface(p, &self.focus);
-        let page = div().flex().flex_col().gap_3().px_5().py_4();
         let row = div().flex().flex_wrap().justify_between().gap_2();
-        let mut sample_button = |item: Control, cx: &Context<Host>| {
-            let id = item.id;
-            let enabled = item.activation.is_some();
-            control(p, item, cx).when(enabled, |button| {
-                let focus = self
-                    .buttons
-                    .entry(id)
-                    .or_insert_with(|| cx.focus_handle().tab_stop(true));
-                button.track_focus(focus)
-            })
-        };
-        let (page, redo, status) = match content {
-            Content::Gallery {
-                title,
-                themes,
-                help,
-                commands,
-                example,
-                task,
-                discard,
-            } => {
-                let section = |id: &'static str, label: &'static str| {
-                    div()
-                        .text_size(px(pell_design::LABEL_SIZE))
-                        .text_color(rgb(p.quiet))
-                        .child(gpui::text!(id = id, label))
-                };
-                return root
-                    .child(
-                        row.items_center()
-                            .child(heading(title).text_size(px(28.)))
-                            .child(group(p, *themes, cx)),
-                    )
-                    .child(section("help", help))
-                    .child(section("commands", commands))
-                    .child(
-                        div()
-                            .flex()
-                            .child(group(p, modes.into_iter().chain([undo]), cx)),
-                    )
-                    .child(section("example", example))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_2()
-                            .child(sample_button(task, cx))
-                            .child(island(p).child(gallery_discard(p, discard, cx))),
-                    );
-            }
-            Content::Source { redo, status, .. } => (
-                self.editor.render(
-                    p,
-                    presenter.source_input().expect("active source"),
-                    window,
-                    cx,
-                ),
-                redo,
-                status,
-            ),
-            Content::Note {
-                lines,
-                redo,
-                status,
-            } => {
-                let mut page = page;
-                for line in lines {
-                    page = match line {
-                        Line::Heading(title) => page.child(
-                            heading(title)
-                                .text_size(px(32.))
-                                .font_weight(FontWeight::SEMIBOLD),
-                        ),
-                        Line::Task(item) => page.child(div().flex().child(sample_button(item, cx))),
-                        Line::Paragraph(i, text) => page.child(
-                            div()
-                                .mb_2()
-                                .text_color(rgb(p.quiet))
-                                .child(gpui::text!(id = ("paragraph", i), text)),
-                        ),
-                    };
-                }
-                (page, redo, status)
-            }
-        };
-        let mut button = |item| sample_button(item, cx);
-        root.child(
-            row.when_some(notice, |row, text| row.child(gpui::text!(text)))
-                .when(!modes.is_empty(), |row| {
-                    row.child(island(p).children(modes.into_iter().map(&mut button)))
-                })
-                .child(island(p).children([undo, redo].map(button))),
-        )
-        .child(page)
-        .child(
+        let section = |id: &'static str, label: &'static str| {
             div()
-                .mt_auto()
                 .text_size(px(pell_design::LABEL_SIZE))
                 .text_color(rgb(p.quiet))
-                .child(gpui::text!(status)),
+                .child(gpui::text!(id = id, label))
+        };
+        root.child(
+            row.items_center()
+                .child(heading(title).text_size(px(28.)))
+                .child(group(self.tab_navigation, p, *themes, cx)),
+        )
+        .child(section("help", help))
+        .child(section("commands", commands))
+        .child(div().flex().child(group(
+            self.tab_navigation,
+            p,
+            view.modes.into_iter().chain([view.undo]),
+            cx,
+        )))
+        .child(section("example", example))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(self.tracked_button(p, task, None, cx))
+                .child(island(p).child(gallery_discard(self.tab_navigation, p, discard, cx))),
+        )
+    }
+}
+
+impl Host {
+    fn activate(
+        &mut self,
+        id: ControlId,
+        intent: Intent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.dialog.is_some() {
+            return;
+        }
+        if intent.is_inspection() {
+            let Screen::Inspection(session) = &mut self.screen else {
+                return;
+            };
+            if let Some(presenter) = session.promote(intent) {
+                pell_platform::guard_close(window, cx, Host::request_close);
+                window.set_window_title(presenter.title());
+                self.screen = Screen::Example(presenter);
+                self.focus_editor(window, cx);
+            } else {
+                session.activate(intent);
+                self.schedule_read(cx);
+            }
+            cx.notify();
+            return;
+        }
+        self.end_input(window, cx);
+        if let Screen::Example(presenter) = &mut self.screen {
+            let before = presenter.source_input();
+            presenter.activate(intent);
+            if !presenter.is_editable() {
+                cx.notify();
+                return;
+            }
+            let after = presenter.source_input();
+            if let (Some(before), Some(after)) = (&before, &after) {
+                self.editor.reveal_change(before, after);
+            }
+            let view = presenter.present();
+            self.focus_document(&view, Some(id), window, cx);
+        }
+        cx.notify();
+    }
+
+    fn button_focus(&mut self, id: ControlId, cx: &Context<Self>) -> &FocusHandle {
+        self.buttons
+            .entry(id)
+            .or_insert_with(|| cx.focus_handle().tab_stop(true))
+    }
+
+    fn tracked_button(
+        &mut self,
+        p: Palette,
+        item: Control,
+        icon: Option<Icon>,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let id = item.id;
+        let activation = item.activation;
+        control_face(self.tab_navigation, p, item, icon, cx).when_some(
+            activation,
+            |button, intent| {
+                let focus = self.button_focus(id, cx);
+                if intent.is_document() {
+                    frame::AccessibleFocus::Button(intent).track(button, focus, cx)
+                } else {
+                    button.track_focus(focus)
+                }
+            },
         )
     }
 }
@@ -501,4 +621,18 @@ fn gallery_reset_targets_the_enabled_task_only_while_discard_is_available() {
     };
     assert_eq!(reset.id, task.id);
     assert!(reset.activation.is_some());
+}
+
+#[test]
+fn only_forward_and_reverse_tab_enable_focus_cues() {
+    for key in ["tab", "shift-tab"] {
+        assert!(is_traversal(
+            &gpui::Keystroke::parse(key).expect("valid test key")
+        ));
+    }
+    for key in ["enter", "space", "a", "ctrl-tab", "alt-tab"] {
+        assert!(!is_traversal(
+            &gpui::Keystroke::parse(key).expect("valid test key")
+        ));
+    }
 }

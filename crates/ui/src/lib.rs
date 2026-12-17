@@ -22,6 +22,7 @@
 //! ```compile_fail
 //! use pell_ui::Palette;
 //! ```
+mod close;
 mod editor;
 mod inspection;
 use gpui::{
@@ -49,23 +50,37 @@ enum Screen {
 
 fn launch(title: &'static str, screen: Screen) {
     pell_platform::run(title, move |window, cx: &mut Context<Host>| {
+        if matches!(&screen, Screen::Example(presenter) if presenter.is_editable()) {
+            pell_platform::guard_close(window, cx, Host::request_close);
+        }
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         cx.on_focus_lost(window, Host::restore_focus).detach();
         cx.observe_window_activation(window, Host::restore_focus)
             .detach();
         let mut host = Host {
+            dialog: None,
+            buttons: Default::default(),
             focus,
             screen,
             editor: editor::Editor::new(window, cx),
             scroll: gpui::ScrollHandle::new(),
         };
+        if let Screen::Example(presenter) = &host.screen
+            && let Some(request) = presenter.pending_close()
+        {
+            host.show_confirmation(request, window, cx);
+        }
         host.schedule_read(cx);
         host
     });
 }
 
 struct Host {
+    dialog: Option<close::Dialog>,
+    // Sample controls leave the tree during confirmation. Keep their focus
+    // handles so cancellation can return to the exact invoking control.
+    buttons: std::collections::HashMap<(&'static str, usize), FocusHandle>,
     focus: FocusHandle,
     screen: Screen,
     editor: editor::Editor,
@@ -81,7 +96,8 @@ impl Host {
                 .focused(cx)
                 .is_none_or(|handle| !handle.is_rendered(window))
         {
-            window.focus(&self.focus, cx);
+            let target = self.dialog.as_ref().map_or(&self.focus, |d| &d.cancel);
+            window.focus(target, cx);
         }
     }
 }
@@ -97,8 +113,12 @@ fn backdrop(p: Palette, surface: Surface) -> gpui::Rgba {
 }
 
 fn surface(p: Palette, focus: &FocusHandle) -> Stateful<Div> {
+    named_surface("surface", p, focus)
+}
+
+fn named_surface(id: impl Into<gpui::ElementId>, p: Palette, focus: &FocusHandle) -> Stateful<Div> {
     div()
-        .id("surface")
+        .id(id)
         .track_focus(focus)
         .role(Role::Application)
         .on_key_down(|event, window, cx| {
@@ -171,6 +191,9 @@ fn control(p: Palette, item: Control, cx: &Context<Host>) -> Stateful<Div> {
                 .cursor_pointer()
                 .focus_visible(|el| el.border_color(rgb(p.ink)))
                 .on_click(cx.listener(move |this, _, window, cx| {
+                    if this.dialog.is_some() {
+                        return;
+                    }
                     this.end_input(window, cx);
                     match &mut this.screen {
                         Screen::Example(presenter) => presenter.activate(intent),
@@ -231,6 +254,9 @@ impl Render for Host {
             Screen::Example(presenter) => presenter,
             Screen::Inspection(session) => return self.inspection(session.present(), cx),
         };
+        if let Some(dialog) = &self.dialog {
+            return self.confirm_close(dialog, cx);
+        }
         let Presentation {
             dark,
             modes,
@@ -241,6 +267,17 @@ impl Render for Host {
         let root = surface(p, &self.focus);
         let page = div().flex().flex_col().gap_3().px_5().py_4();
         let row = div().flex().flex_wrap().justify_between().gap_2();
+        let mut sample_button = |item: Control, cx: &Context<Host>| {
+            let id = item.id;
+            let enabled = item.activation.is_some();
+            control(p, item, cx).when(enabled, |button| {
+                let focus = self
+                    .buttons
+                    .entry(id)
+                    .or_insert_with(|| cx.focus_handle().tab_stop(true));
+                button.track_focus(focus)
+            })
+        };
         let (page, redo, status) = match content {
             Content::Gallery {
                 title,
@@ -291,7 +328,7 @@ impl Render for Host {
                                 .text_size(px(32.))
                                 .font_weight(FontWeight::SEMIBOLD),
                         ),
-                        Line::Task(item) => page.child(div().flex().child(control(p, item, cx))),
+                        Line::Task(item) => page.child(div().flex().child(sample_button(item, cx))),
                         Line::Paragraph(i, text) => page.child(
                             div()
                                 .mb_2()
@@ -303,9 +340,10 @@ impl Render for Host {
                 (page, redo, status)
             }
         };
+        let mut button = |item| sample_button(item, cx);
         root.child(
-            row.child(group(p, modes, cx))
-                .child(group(p, [undo, redo], cx)),
+            row.child(island(p).children(modes.map(&mut button)))
+                .child(island(p).children([undo, redo].map(button))),
         )
         .child(page)
         .child(

@@ -12,6 +12,10 @@ pub const PARTIAL_CHARACTER: &str = "Move the cursor or selection to a whole cha
 pub const SOURCE_ONLY: &str = "Note is unavailable until the sample text is restored.";
 pub const TITLE: &str = "Pell";
 pub const UNAVAILABLE: &str = "Unavailable";
+pub const DISCARD_CHANGES: &str = "Discard unsaved changes?";
+pub const CLOSE_WARNING: &str = "Closing this window will permanently discard your changes.";
+pub const CANCEL: &str = "Cancel";
+pub const DISCARD: &str = "Discard";
 
 pub const READ_ONLY: &str = "Source · Read only";
 pub const LOADING: &str = "Loading…";

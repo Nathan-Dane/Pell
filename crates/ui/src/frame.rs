@@ -1,9 +1,9 @@
-use super::{ControlId, Host, Palette, Screen, application, heading, island};
+use super::{ControlId, Host, Icon, Palette, Screen, application, heading, island};
 use gpui::{
     Bounds, ClickEvent, Context, Div, FocusHandle, FontWeight, MouseButton, Pixels, Size, Stateful,
     Window, div, prelude::*, px, rgb, size,
 };
-use pell_design::{CONTROL_HEIGHT, ISLAND_INSET, LABEL_SIZE, SOURCE_LINE_HEIGHT};
+use pell_design::{CONTROL_HEIGHT, ISLAND_INSET, NOTE_LINE_HEIGHT, NOTE_SIZE, SOURCE_LINE_HEIGHT};
 use pell_views::presentation::{Content, Intent, Line, Presentation, Presenter, SourceInput};
 
 const EDGE: f32 = 14.;
@@ -13,7 +13,10 @@ pub(super) const CLEAR: f32 = 16.;
 const NOTE_MEASURE: f32 = 596.;
 const GROUP: f32 = CONTROL_HEIGHT + 2. * ISLAND_INSET;
 const MESSAGE_PAD: f32 = 10.;
-const MESSAGE_LINE: f32 = 18.;
+const MESSAGE_LINE: f32 = 16.;
+const MESSAGE_SIZE: f32 = 12.;
+const MESSAGE_INSET: f32 = 8.;
+const HISTORY_WIDTH: f32 = 2. * CONTROL_HEIGHT + super::BUTTON_GAP + 2. * ISLAND_INSET;
 
 #[derive(Clone, Copy, Default, PartialEq)]
 pub(super) struct Insets {
@@ -73,7 +76,7 @@ fn label_width(window: &Window, text: &'static str) -> Pixels {
         .text_system()
         .shape_line(
             text.into(),
-            px(LABEL_SIZE),
+            px(MESSAGE_SIZE),
             &[window.text_style().to_run(text.len())],
             None,
         )
@@ -81,17 +84,29 @@ fn label_width(window: &Window, text: &'static str) -> Pixels {
         .ceil()
 }
 
-fn message_size(window: &Window, labels: [&'static str; 2]) -> Size<Pixels> {
+fn fits_inline(width: Pixels, message: Pixels) -> bool {
+    message + px(EDGE + GAP) <= (width - px(HISTORY_WIDTH)) / 2.
+}
+
+fn measure_message(window: &Window, labels: [&'static str; 2]) -> (Size<Pixels>, bool) {
     let pad = px(2. * MESSAGE_PAD);
     let available = (window.viewport_size().width - px(2. * EDGE) - pad).max(px(1.));
+    let inline = label_width(window, labels[0])
+        + label_width(window, "·")
+        + label_width(window, labels[1])
+        + px(12.)
+        + pad;
+    if fits_inline(window.viewport_size().width, inline) {
+        return (size(inline, px(MESSAGE_LINE + 2. * MESSAGE_INSET)), true);
+    }
     let mut width = px(0.);
-    let mut height = px(2. * ISLAND_INSET);
+    let mut height = px(2. * MESSAGE_INSET);
     for text in labels {
         let lines = window
             .text_system()
             .shape_text(
                 text.into(),
-                px(LABEL_SIZE),
+                px(MESSAGE_SIZE),
                 &[window.text_style().to_run(text.len())],
                 Some(available),
                 None,
@@ -103,7 +118,7 @@ fn message_size(window: &Window, labels: [&'static str; 2]) -> Size<Pixels> {
             height += measured.height;
         }
     }
-    size(width + pad, height)
+    (size(width + pad, height), false)
 }
 
 // GPUI retains mouse-down across frames but dispatches to the latest listener.
@@ -306,17 +321,17 @@ impl Host {
             Content::Gallery { .. } => unreachable!("catalog has its own surface"),
         };
         let history = [view.undo, redo];
-        let widths = history.each_ref().map(|item| {
-            (label_width(window, item.label) + px(2. * (super::BUTTON_PADDING + 2.)))
-                .max(px(CONTROL_HEIGHT))
-        });
-        let history_width = widths[0] + widths[1] + px(2. * ISLAND_INSET + super::BUTTON_GAP);
-        let message = message_size(window, [status, notice]);
+        let current = if lines.is_some() {
+            Icon::Note
+        } else {
+            Icon::Source
+        };
+        let (message, inline) = measure_message(window, [status, notice]);
         let frame = arrange(
             window.viewport_size(),
             px(if lines.is_some() { NOTE_MEASURE } else { 730. }),
             destination.is_some(),
-            history_width,
+            px(HISTORY_WIDTH),
             message,
         );
         let body = if let Some(lines) = lines {
@@ -341,7 +356,7 @@ impl Host {
                         .absolute()
                         .top(px(TOP))
                         .right(px(EDGE))
-                        .child(self.tracked_button(p, item, cx)),
+                        .child(self.tracked_button(p, item, Some(current), cx)),
                 )
             })
             .child(
@@ -353,28 +368,33 @@ impl Host {
                     .children(
                         history
                             .into_iter()
-                            .zip(widths)
-                            .map(|(item, width)| self.tracked_button(p, item, cx).w(width)),
+                            .zip([Icon::Undo, Icon::Redo])
+                            .map(|(item, icon)| self.tracked_button(p, item, Some(icon), cx)),
                     ),
             )
             .child(
-                island(p)
+                div()
                     .absolute()
                     .right(px(EDGE))
                     .bottom(px(EDGE))
+                    .bg(rgb(p.card))
+                    .rounded(px(pell_design::ISLAND_RADIUS))
                     .w(message.width)
+                    .flex()
+                    .py(px(MESSAGE_INSET))
                     .px(px(MESSAGE_PAD))
-                    .flex_col()
-                    .flex_nowrap()
-                    .items_end()
-                    .gap(px(0.))
-                    .text_size(px(LABEL_SIZE))
+                    .when(inline, |el| el.items_center().gap(px(6.)))
+                    .when(!inline, |el| el.flex_col().items_end())
+                    .text_size(px(MESSAGE_SIZE))
                     .line_height(px(MESSAGE_LINE))
                     .child(
                         div()
                             .text_color(rgb(p.quiet))
                             .child(gpui::text!(id = "status", status)),
                     )
+                    .when(inline, |el| {
+                        el.child(div().text_color(rgb(p.quiet)).child("·"))
+                    })
                     .child(gpui::text!(id = "notice", notice)),
             )
     }
@@ -390,7 +410,8 @@ impl Host {
         let mut page = div()
             .flex()
             .flex_col()
-            .gap_3()
+            .text_size(px(NOTE_SIZE))
+            .line_height(px(NOTE_LINE_HEIGHT))
             .px(insets.side)
             .pt(insets.start)
             .pb(insets.end);
@@ -399,6 +420,8 @@ impl Host {
             page = match line {
                 Line::Heading(title) => page.child(
                     heading(title)
+                        .mb_3()
+                        .line_height(px(40.))
                         .text_size(px(32.))
                         .font_weight(FontWeight::SEMIBOLD),
                 ),
@@ -415,14 +438,15 @@ impl Host {
                             },
                         ));
                     }
-                    page.child(div().flex().child(self.tracked_button(p, item, cx)))
+                    page.child(
+                        self.tracked_button(p, item, None, cx)
+                            .ml(px(-2.))
+                            .flex_none(),
+                    )
                 }
-                Line::Paragraph(i, text) => page.child(
-                    div()
-                        .mb_2()
-                        .text_color(rgb(p.quiet))
-                        .child(gpui::text!(id = ("paragraph", i), text)),
-                ),
+                Line::Paragraph(i, text) => {
+                    page.child(div().mb_3().child(gpui::text!(id = ("paragraph", i), text)))
+                }
             };
         }
         // Reveal only on focus or geometry changes, leaving wheel reading alone.
@@ -604,6 +628,22 @@ mod tests {
         assert_eq!(delta(20.), px(47.));
         assert_eq!(delta(200.), px(0.));
         assert_eq!(delta(320.), px(-36.));
+    }
+
+    #[test]
+    fn notice_breaks_before_moving_centered_icon_history() {
+        assert_eq!(HISTORY_WIDTH, 74.);
+        assert!(fits_inline(px(740.), px(250.)));
+        assert!(!fits_inline(px(430.), px(250.)));
+        let compact = arrange(
+            size(px(430.), px(390.)),
+            px(730.),
+            true,
+            px(HISTORY_WIDTH),
+            size(px(148.), px(48.)),
+        );
+        assert_eq!(compact.history_left, px(178.));
+        assert_eq!(compact.insets.below, px(78.));
     }
 
     #[test]

@@ -25,11 +25,13 @@
 mod close;
 mod editor;
 mod frame;
+mod icon;
 mod inspection;
 use gpui::{
     ClickEvent, Context, Div, FocusHandle, FontWeight, Render, Role, Stateful, Toggled, Window,
     div, prelude::*, px, rgb,
 };
+use icon::Icon;
 use pell_design::{DARK, LIGHT, Palette};
 use pell_platform::{Backdrop, Surface};
 use pell_views::presentation::{Content, Control, Inspection, Intent, Presenter, State};
@@ -293,6 +295,15 @@ fn gallery_discard(p: Palette, item: Control, cx: &Context<Host>) -> Stateful<Di
 }
 
 fn control(p: Palette, item: Control, cx: &Context<Host>) -> Stateful<Div> {
+    control_face(p, item, None, cx)
+}
+
+fn control_face(
+    p: Palette,
+    item: Control,
+    icon: Option<Icon>,
+    cx: &Context<Host>,
+) -> Stateful<Div> {
     let Control {
         id,
         label,
@@ -326,26 +337,45 @@ fn control(p: Palette, item: Control, cx: &Context<Host>) -> Stateful<Div> {
             host.activate(id, intent, window, cx)
         }))
     });
+    if let Some(icon) = icon {
+        return icon.decorate(button, p, label, activation.is_some());
+    }
     let toggled = |value| if value { Toggled::True } else { Toggled::False };
     match state {
-        State::Checked(done) => button
-            .role(Role::CheckBox)
-            .aria_toggled(toggled(done))
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(20.))
-                    .h(px(20.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(rgb(p.accent))
-                    .when(done, |el| {
-                        el.bg(rgb(p.accent)).text_color(rgb(p.on_accent)).child("✓")
-                    }),
-            ),
+        State::Checked(done) => {
+            return button
+                .px_0()
+                .gap(px(10.))
+                .items_start()
+                .justify_start()
+                .text_size(px(pell_design::NOTE_SIZE))
+                .line_height(px(pell_design::NOTE_LINE_HEIGHT))
+                .role(Role::CheckBox)
+                .aria_toggled(toggled(done))
+                .child(
+                    div()
+                        .flex_none()
+                        .size(px(16.))
+                        .mt(px((pell_design::NOTE_LINE_HEIGHT - 16.) / 2.))
+                        .text_size(px(12.))
+                        .line_height(px(14.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(5.))
+                        .border_1()
+                        .border_color(rgb(p.accent))
+                        .when(done, |el| {
+                            el.bg(rgb(p.accent)).text_color(rgb(p.on_accent)).child("✓")
+                        }),
+                )
+                .child(
+                    div()
+                        .min_w(px(0.))
+                        .when(done, |el| el.text_color(rgb(p.quiet)).line_through())
+                        .child(label),
+                );
+        }
         State::Selected(active) => button.aria_toggled(toggled(active)),
         _ => button,
     }
@@ -417,7 +447,7 @@ impl Render for Host {
                 .flex_wrap()
                 .items_center()
                 .gap_2()
-                .child(self.tracked_button(p, task, cx))
+                .child(self.tracked_button(p, task, None, cx))
                 .child(island(p).child(gallery_discard(p, discard, cx))),
         )
     }
@@ -474,10 +504,16 @@ impl Host {
             .or_insert_with(|| cx.focus_handle().tab_stop(true))
     }
 
-    fn tracked_button(&mut self, p: Palette, item: Control, cx: &Context<Self>) -> Stateful<Div> {
+    fn tracked_button(
+        &mut self,
+        p: Palette,
+        item: Control,
+        icon: Option<Icon>,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
         let id = item.id;
         let activation = item.activation;
-        control(p, item, cx).when_some(activation, |button, intent| {
+        control_face(p, item, icon, cx).when_some(activation, |button, intent| {
             let focus = self.button_focus(id, cx);
             if intent.is_document() {
                 frame::AccessibleFocus::Button(intent).track(button, focus, cx)

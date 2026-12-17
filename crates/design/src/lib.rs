@@ -4,6 +4,8 @@ pub const CONTROL_RADIUS: f32 = 8.;
 pub const ISLAND_INSET: f32 = 4.;
 pub const ISLAND_RADIUS: f32 = 12.;
 pub const LABEL_SIZE: f32 = 13.;
+pub const NOTE_SIZE: f32 = 17.;
+pub const NOTE_LINE_HEIGHT: f32 = 27.;
 pub const BODY_SIZE: f32 = 15.;
 pub const SOURCE_LINE_HEIGHT: f32 = 24.;
 

@@ -104,34 +104,64 @@ fn held_inspection_new_expires_on_page_change() {
 fn save_baseline_follows_bytes_without_resetting_history() {
     let mut p = Presenter::untitled();
     type_text(&mut p, "a🌱\r\nb");
-    let draft = p.draft().unwrap();
+    let draft = p.draft().expect("valid test fixture");
     assert_eq!(draft.text(), "a🌱\r\nb");
     assert!(p.saved(draft, "saved.txt".into()));
     assert!(p.request_close().is_none());
-    assert_eq!(p.file_identity().unwrap().name, "saved.txt");
-    p.source_command(&input(&p), Undo).unwrap();
-    assert!(p.file_identity().unwrap().modified);
-    p.source_command(&input(&p), Redo).unwrap();
-    assert!(!p.file_identity().unwrap().modified);
+    assert_eq!(
+        p.file_identity().expect("valid test fixture").name,
+        "saved.txt"
+    );
+    p.source_command(&input(&p), Undo)
+        .expect("valid test fixture");
+    assert!(p.file_identity().expect("valid test fixture").modified);
+    p.source_command(&input(&p), Redo)
+        .expect("valid test fixture");
+    assert!(!p.file_identity().expect("valid test fixture").modified);
 }
 
 #[test]
 fn delayed_save_cannot_authorize_another_decision_revision_or_session() {
     let mut p = Presenter::untitled();
     let mut other = Presenter::untitled();
-    assert!(!other.saved(p.draft().unwrap(), "late".into()));
+    assert!(!other.saved(p.draft().expect("valid test fixture"), "late".into()));
     type_text(&mut p, "abc");
-    let old = p.draft().unwrap();
+    let old = p.draft().expect("valid test fixture");
     type_text(&mut p, "d");
     assert!(!p.saved(old, "late".into()));
-    let first = p.request_new().unwrap();
-    let stale = p.draft().unwrap();
+    let first = p.request_new().expect("valid test fixture");
+    let stale = p.draft().expect("valid test fixture");
     assert!(!p.answer_new(&first, Cancel));
-    let second = p.request_close().unwrap();
+    let second = p.request_close().expect("valid test fixture");
     assert!(!p.saved(stale, "late".into()));
-    assert_eq!(p.pending_close().unwrap().id(), second.id());
-    let current = p.draft().unwrap();
+    assert_eq!(
+        p.pending_close().expect("valid test fixture").id(),
+        second.id()
+    );
+    let current = p.draft().expect("valid test fixture");
     assert!(p.saved(current, "ok.txt".into()));
     assert!(p.pending_close().is_none());
     assert!(!p.answer_close(&second, Discard));
+}
+
+#[test]
+fn canceling_a_picker_preserves_the_decision_and_undo_invalidates_it() {
+    let mut p = Presenter::untitled();
+    type_text(&mut p, "a");
+    type_text(&mut p, "b");
+    let request = p.request_close().expect("dirty");
+    drop(p.draft().expect("start picker"));
+    assert_eq!(
+        p.pending_close().expect("still deciding").id(),
+        request.id()
+    );
+    assert_eq!(input(&p).text, "ab");
+    assert!(p.destination().is_none());
+    let pending = p.draft().expect("retry");
+    p.source_command(&input(&p), Undo)
+        .expect("intervening undo");
+    assert!(p.draft().is_none());
+    assert!(!p.saved(pending, "late".into()));
+    assert!(!p.answer_close(&request, Discard));
+    assert_eq!(input(&p).text, "a");
 }

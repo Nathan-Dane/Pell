@@ -145,11 +145,14 @@ pub fn extend_caption(window: &Window, band: DragBand) -> Caption {
     }
 }
 
+#[derive(Debug)]
+pub struct PickerFailed;
+
 /// Start on the UI thread, then await the native dialog outside its callback.
 pub fn pick_file(
     cx: &App,
     save: bool,
-) -> impl Future<Output = Result<Option<std::path::PathBuf>, ()>> + use<> {
+) -> impl Future<Output = Result<Option<std::path::PathBuf>, PickerFailed>> + use<> {
     let save_rx =
         save.then(|| cx.prompt_for_new_path(&std::env::home_dir().unwrap_or_default(), None));
     let open_rx = (!save).then(|| {
@@ -162,12 +165,20 @@ pub fn pick_file(
     });
     async move {
         if let Some(rx) = save_rx {
-            return rx.await.map_err(|_| ())?.map_err(|_| ());
+            return rx
+                .await
+                .map_err(|_| PickerFailed)?
+                .map_err(|_| PickerFailed);
         }
-        match open_rx.ok_or(())?.await.map_err(|_| ())?.map_err(|_| ())? {
+        match open_rx
+            .ok_or(PickerFailed)?
+            .await
+            .map_err(|_| PickerFailed)?
+            .map_err(|_| PickerFailed)?
+        {
             None => Ok(None),
             Some(mut paths) if paths.len() == 1 => Ok(paths.pop()),
-            _ => Err(()),
+            _ => Err(PickerFailed),
         }
     }
 }

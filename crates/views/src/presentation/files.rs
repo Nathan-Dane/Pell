@@ -31,7 +31,11 @@ impl Presenter {
         let Model::Editor(e) = &self.0 else {
             return None;
         };
-        if !e.source_only() || e.composition.is_some() {
+        if !e.source_only()
+            || e.composition.is_some()
+            || e.close
+                .is_some_and(|request| request.snapshot != e.session.snapshot())
+        {
             return None;
         }
         Some(Draft {
@@ -49,6 +53,9 @@ impl Presenter {
         };
         if draft.snapshot != e.session.snapshot()
             || draft.decision != e.close
+            || draft
+                .decision
+                .is_some_and(|request| request.snapshot != draft.snapshot)
             || e.composition.is_some()
         {
             return false;
@@ -95,5 +102,29 @@ impl Presenter {
             title,
             modified,
         })
+    }
+}
+
+/// Stage a replacement completely before requesting permission to leave the
+/// current document. Large or undecodable input stays in read-only inspection.
+pub enum Opened {
+    Editable(Presenter),
+    ReadOnly(Inspection),
+}
+
+impl Files {
+    /// Run off the input thread. A failed read has no replacement to offer.
+    pub fn open(self, path: PathBuf) -> Option<Opened> {
+        let mut i = (self.inspect)(path.clone());
+        let read = i.take_read()?;
+        if !i.deliver(read.execute()) || !i.loaded() {
+            return None;
+        }
+        let Some((control, _)) = i.present().edit_copy else {
+            return Some(Opened::ReadOnly(i));
+        };
+        let mut p = i.promote(control.activation?)?;
+        let draft = p.draft()?;
+        p.saved(draft, path).then_some(Opened::Editable(p))
     }
 }

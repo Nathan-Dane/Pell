@@ -160,6 +160,9 @@ fn clipboard_refusal_precedes_every_exchange_and_keeps_selection() {
 #[test]
 fn saving_a_copy_includes_the_immutable_prefix_once() {
     let (mut i, action) = offer(BOM, "\u{feff}a\r\nb\rc\n🌱");
-    let p = i.promote(action).unwrap();
-    assert_eq!(p.draft().unwrap().text(), "\u{feff}\u{feff}a\r\nb\rc\n🌱");
+    let p = i.promote(action).expect("valid test fixture");
+    assert_eq!(
+        p.draft().expect("valid test fixture").text(),
+        "\u{feff}\u{feff}a\r\nb\rc\n🌱"
+    );
 }

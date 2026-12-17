@@ -127,7 +127,7 @@ struct Host {
     last_title: String,
     files: Option<Files>,
     panel: Option<files::Panel>,
-    staged: Option<(Inspection, std::path::PathBuf)>,
+    staged: Option<pell_views::presentation::files::Opened>,
     file_serial: u64,
     #[cfg(target_os = "macos")]
     lights: Option<gpui::Pixels>,

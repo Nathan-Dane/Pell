@@ -58,6 +58,39 @@ mod tests {
         io::{self, Write},
     };
 
+    #[test]
+    fn picker_round_trip_and_failed_replacement() -> io::Result<()> {
+        use pell_views::presentation::files::{Files, Opened};
+        let files = Files {
+            inspect,
+            save_new: pell_storage::save::save_new,
+        };
+        let path = std::env::temp_dir().join(format!("pell-new-{}", std::process::id()));
+        assert!(files.open(path.clone()).is_none());
+        let limit = "🌱".repeat(2048);
+        for text in ["", "\u{feff}日本\r\næ\rc\nz", &limit] {
+            (files.save_new)(&path, text)?;
+            let Some(Opened::Editable(mut editor)) = files.open(path.clone()) else {
+                panic!("expected editable file")
+            };
+            assert_eq!(editor.destination(), Some(path.as_path()));
+            assert!(editor.request_close().is_none());
+            assert_eq!(editor.draft().expect("reopened").text(), text);
+            assert!((files.save_new)(&path, "other").is_err());
+            assert_eq!(fs::read(&path)?, text.as_bytes());
+            fs::remove_file(&path)?;
+        }
+        for bytes in [vec![0xff], vec![b'a'; 8193]] {
+            fs::File::create_new(&path)?.write_all(&bytes)?;
+            assert!(matches!(
+                files.open(path.clone()),
+                Some(Opened::ReadOnly(_))
+            ));
+            fs::remove_file(&path)?;
+        }
+        Ok(())
+    }
+
     fn load(session: &mut Inspection) {
         let response = session.take_read().expect("request").execute();
         assert!(session.deliver(response));

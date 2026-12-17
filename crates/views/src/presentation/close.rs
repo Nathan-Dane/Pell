@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// A new request at the same snapshot has a different identity.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct CloseRequest {
-    snapshot: Snapshot,
+    pub(super) snapshot: Snapshot,
     id: u64,
     new_note: bool,
 }

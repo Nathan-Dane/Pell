@@ -170,7 +170,7 @@ impl Inspection {
         Some(Presenter::temporary(prefix, body))
     }
 
-    pub fn loaded(&self) -> bool {
+    pub(super) fn loaded(&self) -> bool {
         matches!(self.result, Some(Ok(_)))
     }
 

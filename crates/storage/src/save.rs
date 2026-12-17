@@ -56,8 +56,11 @@ mod tests {
         {
             let path = dir.path().join(i.to_string());
             save_new(&path, text)?;
-            let page = Reader::open(&path).unwrap().page(0).unwrap();
-            let (prefix, body) = page.editable_copy().unwrap();
+            let page = Reader::open(&path)
+                .expect("valid test fixture")
+                .page(0)
+                .expect("valid test fixture");
+            let (prefix, body) = page.editable_copy().expect("valid test fixture");
             assert_eq!([prefix, body.as_bytes()].concat(), text.as_bytes());
         }
         Ok(())

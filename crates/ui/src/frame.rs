@@ -376,6 +376,7 @@ impl Host {
                         .absolute()
                         .top(px(TOP))
                         .right(chrome.trailing)
+                        .track_focus(self.button_focus(("file-state", 0), cx))
                         .aria_description(file.title)
                         .when_some(menu, |button, intent| {
                             button.on_click(cx.listener(move |host, _, window, cx| {

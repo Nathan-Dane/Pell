@@ -2,8 +2,8 @@
 use super::{ButtonKind, Host, Palette, Screen, button, heading, island, named_surface};
 use gpui::{Context, Div, FocusHandle, Role, Stateful, Window, div, prelude::*};
 use pell_views::presentation::{
-    Inspection, Intent,
-    files::{Draft, labels as text},
+    Intent,
+    files::{Draft, Opened, labels as text},
 };
 use std::{io::ErrorKind, path::PathBuf};
 
@@ -17,7 +17,7 @@ pub(super) struct Panel {
 }
 
 enum Outcome {
-    Read(Inspection),
+    Read(Opened),
     Written(Draft, PathBuf),
     Failed(&'static str),
 }
@@ -124,7 +124,7 @@ impl Host {
                         host.cancel_panel(window, cx);
                         return;
                     }
-                    Err(()) => {
+                    Err(_) => {
                         host.file_result(
                             id,
                             Outcome::Failed(if save { text::WRITE } else { text::ERROR }),
@@ -148,15 +148,9 @@ impl Host {
                             }),
                         }
                     } else {
-                        let mut i = (files.inspect)(path);
-                        if let Some(read) = i.take_read()
-                            && i.deliver(read.execute())
-                            && i.loaded()
-                        {
-                            Outcome::Read(i)
-                        } else {
-                            Outcome::Failed(text::ERROR)
-                        }
+                        files
+                            .open(path)
+                            .map_or(Outcome::Failed(text::ERROR), Outcome::Read)
                     }
                 });
                 cx.spawn_in(window, async move |host, cx| {
@@ -190,9 +184,9 @@ impl Host {
             }
             Outcome::Read(next) => {
                 let previous = panel.previous.clone();
-                let path = panel.path.take().expect("selected file");
+
                 self.panel = None;
-                self.staged = Some((next, path));
+                self.staged = Some(next);
                 if let Screen::Example(p) = &mut self.screen
                     && let Some(request) = p.request_new()
                 {
@@ -225,7 +219,7 @@ impl Host {
     }
 
     pub(super) fn finish_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((mut next, path)) = self.staged.take() else {
+        let Some(next) = self.staged.take() else {
             self.start_untitled(window, cx);
             return;
         };
@@ -234,19 +228,18 @@ impl Host {
         self.press = None;
         self.editor.reset_viewport();
         self.tab_navigation = false;
-        if let Some((control, _)) = next.present().edit_copy
-            && let Some(mut p) = control.activation.and_then(|intent| next.promote(intent))
-        {
-            let draft = p.draft().expect("newly admitted copy");
-            assert!(p.saved(draft, path));
-            self.screen = Screen::Example(p);
-            self.focus_editor(window, cx);
-        } else {
-            self.last_title = next.present().title.into();
-            window.set_window_title(&self.last_title);
-            self.screen = Screen::Inspection(next);
-            self.scroll.set_offset(Default::default());
-            window.focus(&self.focus, cx);
+        match next {
+            Opened::Editable(p) => {
+                self.screen = Screen::Example(p);
+                self.focus_editor(window, cx);
+            }
+            Opened::ReadOnly(i) => {
+                self.last_title = i.present().title.into();
+                window.set_window_title(&self.last_title);
+                self.screen = Screen::Inspection(i);
+                self.scroll.set_offset(Default::default());
+                window.focus(&self.focus, cx);
+            }
         }
         cx.notify();
     }

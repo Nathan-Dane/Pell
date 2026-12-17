@@ -6,3 +6,19 @@ pub const SAMPLE: &str = "Sample note   ·   Changes stay in memory";
 pub const CONFLICT: &str = "The note changed. Please try again.";
 pub const TITLE: &str = "Pell";
 pub const UNAVAILABLE: &str = "Unavailable";
+
+pub const READ_ONLY: &str = "Source · Read only";
+pub const LOADING: &str = "Loading…";
+pub const EMPTY: &str = "Empty file";
+pub const UNSUPPORTED: &str = "Only regular files can be inspected.";
+pub const READ_ERROR: &str = "Could not read the file.";
+pub const CHANGED: &str = "File changed. Reopen it to continue.";
+pub const PREVIOUS: &str = "Previous";
+pub const NEXT: &str = "Next";
+pub const RAW: &str = "Raw bytes (hex)";
+pub const TEXT: &str = "Text";
+pub const MIXED: &str = "Source with raw bytes";
+
+pub fn range(start: u64, end: u64) -> String {
+    format!("Byte offsets {start}–{end}")
+}

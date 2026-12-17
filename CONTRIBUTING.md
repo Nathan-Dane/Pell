@@ -22,12 +22,22 @@ listed in [CI](.github/workflows/verify.yml).
 
 ```sh
 cargo run --locked -p pell-desktop
+cargo run --locked -p pell-desktop -- formats/adapters/csv/fixtures/sample.csv
 cargo run --locked -p pell-gallery
 ```
 
-In the desktop sample, toggle a task, switch to Source and undo. Only the
+With no argument, toggle a task, switch to Source and undo. Only the
 marker should change. Redo and switch back to Note. This is an in-memory
-sample with fixed labels. It does not open files, save or accept free text.
+sample with fixed labels.
+
+Pass one path to inspect a regular file read-only. Tab to the source and use
+arrow keys to scroll, including across long lines. On a file larger than 4 KiB,
+try Next and Previous with Space or Enter. Check the byte offsets. Pages
+containing raw bytes show quoted text and separate hexadecimal rows. Try an
+empty file and a missing path to compare their messages. Reopen after changes.
+The reader keeps the original handle and checks length and modification time
+between reads. These checks cannot detect every concurrent edit.
+
 In the gallery, compare both themes, tab between controls and activate them
 with Space or Enter. Undo is intentionally disabled in the gallery.
 

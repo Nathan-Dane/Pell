@@ -10,3 +10,6 @@ workspace = true
 
 [dependencies]
 pell-document = { path = "../../crates/document" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

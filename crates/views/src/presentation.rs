@@ -1,6 +1,10 @@
 //! The kit can project content and return an activation, without access to the session.
+mod inspection;
 pub use super::en::UNAVAILABLE;
 use super::{EditIntent, SAMPLE, dispatch, en, gallery_en as gallery, task_marker};
+pub use inspection::{
+    Delivery, Inspection, InspectionView, ReadEffect, ReadError, SourcePage, SourceSpan,
+};
 use pell_actions::{Session, Snapshot};
 
 #[derive(Default)]
@@ -30,6 +34,7 @@ enum Action {
     Edit(Snapshot, EditIntent),
     Dark(bool),
     ExampleTask,
+    Page { ticket: u64, index: u64 },
 }
 
 pub enum State {

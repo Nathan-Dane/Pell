@@ -22,28 +22,51 @@
 //! ```compile_fail
 //! use pell_ui::Palette;
 //! ```
+mod inspection;
 use gpui::{
     Context, Div, FocusHandle, FontWeight, Render, Role, Stateful, Toggled, Window, div,
     prelude::*, px, rgb,
 };
 use pell_design::{DARK, LIGHT, Palette};
 use pell_platform::{Backdrop, Surface};
-use pell_views::presentation::{Content, Control, Line, Presentation, Presenter, State};
+use pell_views::presentation::{
+    Content, Control, Inspection, Line, Presentation, Presenter, State,
+};
 
 pub fn run(presenter: Presenter) {
-    pell_platform::run(presenter.title(), move |window, cx: &mut Context<Host>| {
+    launch(presenter.title(), Screen::Example(presenter));
+}
+
+pub fn inspect(session: Inspection) {
+    launch(session.present().title, Screen::Inspection(session));
+}
+
+enum Screen {
+    Example(Presenter),
+    Inspection(Inspection),
+}
+
+fn launch(title: &'static str, screen: Screen) {
+    pell_platform::run(title, move |window, cx: &mut Context<Host>| {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         cx.on_focus_lost(window, Host::restore_focus).detach();
         cx.observe_window_activation(window, Host::restore_focus)
             .detach();
-        Host { focus, presenter }
+        let mut host = Host {
+            focus,
+            screen,
+            scroll: gpui::ScrollHandle::new(),
+        };
+        host.schedule_read(cx);
+        host
     });
 }
 
 struct Host {
     focus: FocusHandle,
-    presenter: Presenter,
+    screen: Screen,
+    scroll: gpui::ScrollHandle,
 }
 
 impl Host {
@@ -145,12 +168,19 @@ fn control(p: Palette, item: Control, cx: &Context<Host>) -> Stateful<Div> {
                 .cursor_pointer()
                 .focus_visible(|el| el.border_color(rgb(p.ink)))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.presenter.activate(intent);
+                    match &mut this.screen {
+                        Screen::Example(presenter) => presenter.activate(intent),
+                        Screen::Inspection(session) => {
+                            session.activate(intent);
+                            this.schedule_read(cx);
+                        }
+                    }
                     cx.notify();
                 }))
         })
         .when(disabled, |el| {
             el.aria_description(pell_views::presentation::UNAVAILABLE)
+                .a11y_synthetic_children(|builder| builder.parent_node().set_disabled())
                 .opacity(0.45)
         });
     let toggled = |value| if value { Toggled::True } else { Toggled::False };
@@ -193,12 +223,16 @@ fn heading(title: &'static str) -> Stateful<Div> {
 
 impl Render for Host {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let presenter = match &self.screen {
+            Screen::Example(presenter) => presenter,
+            Screen::Inspection(session) => return self.inspection(session.present(), cx),
+        };
         let Presentation {
             dark,
             modes,
             undo,
             content,
-        } = self.presenter.present();
+        } = presenter.present();
         let p = if dark { DARK } else { LIGHT };
         let root = surface(p, &self.focus);
         let page = div().flex().flex_col().gap_3().px_5().py_4();

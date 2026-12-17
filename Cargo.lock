@@ -3619,6 +3619,7 @@ name = "pell-desktop"
 version = "0.0.0"
 dependencies = [
  "pell-actions",
+ "pell-storage",
  "pell-ui",
  "pell-views",
 ]
@@ -3702,6 +3703,7 @@ version = "0.0.0"
 name = "pell-storage"
 version = "0.0.0"
 dependencies = [
+ "libc",
  "pell-document",
 ]
 

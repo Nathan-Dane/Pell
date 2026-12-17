@@ -247,11 +247,20 @@ impl Pane {
 
     /// Deliver each accepted change in order, including undo and redo.
     pub fn observe(&mut self, outcome: &EditOutcome) -> Result<(), Rejection> {
+        self.observe_from(outcome, self.selection)
+    }
+
+    /// A native mark can temporarily cover a different range on the same snapshot.
+    pub(crate) fn observe_from(
+        &mut self,
+        outcome: &EditOutcome,
+        selection: Selection,
+    ) -> Result<(), Rejection> {
         if self.target.snapshot != outcome.before() {
             return Err(Rejection::Stale);
         }
         if let Some(delta) = outcome.delta() {
-            self.selection = self.selection.remap(delta)?;
+            self.selection = selection.remap(delta)?;
             self.target.snapshot = outcome.snapshot();
             self.preedit = None;
         }

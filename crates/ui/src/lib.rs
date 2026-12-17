@@ -64,6 +64,8 @@ fn launch(title: &'static str, screen: Screen) {
         cx.observe_window_activation(window, Host::restore_focus)
             .detach();
         let mut host = Host {
+            #[cfg(target_os = "macos")]
+            lights: None,
             tab_navigation: false,
             dialog: None,
             buttons: Default::default(),
@@ -91,6 +93,8 @@ fn launch(title: &'static str, screen: Screen) {
 type ControlId = (&'static str, usize);
 
 struct Host {
+    #[cfg(target_os = "macos")]
+    lights: Option<gpui::Pixels>,
     tab_navigation: bool,
     dialog: Option<close::Dialog>,
     // Sample controls leave the tree during confirmation. Keep their focus
@@ -443,6 +447,19 @@ fn heading(title: &'static str) -> Stateful<Div> {
 
 impl Render for Host {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(target_os = "macos")]
+        if !window.is_fullscreen() {
+            let left = chrome::Chrome::new(window).edge
+                + px(if window.viewport_size().width <= px(630.) {
+                    5.
+                } else {
+                    8.
+                });
+            if self.lights != Some(left) {
+                self.lights = Some(left);
+                window.set_traffic_light_position(gpui::point(left, px(24.)));
+            }
+        }
         let content = pointer_focus(self.content(window, cx), cx)
             // Native caption presses fall outside the client hitbox.
             .on_mouse_down_out(cx.listener(clear_focus_cues))

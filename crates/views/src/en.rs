@@ -73,7 +73,6 @@ pub mod file {
     pub const OPEN: &str = "Open…";
     pub const SAVE: &str = "Save As…";
     pub const CANCEL: &str = "Cancel";
-    pub const PICK: &str = "Choose a file in the system dialog…";
     pub const OPENING: &str = "Opening…";
     pub const SAVING: &str = "Saving…";
     pub const ERROR: &str = "Could not open this file. Check access and try again.";

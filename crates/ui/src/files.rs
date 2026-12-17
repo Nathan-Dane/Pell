@@ -100,37 +100,54 @@ impl Host {
         if self.panel.is_none() {
             self.begin_panel(window, cx);
         }
-        let draft = match (&self.screen, save) {
-            (Screen::Example(p), true) => p.draft(),
-            _ => None,
+        let draft = match &self.screen {
+            Screen::Example(p) => {
+                let Some(draft) = p.draft() else {
+                    self.cancel_panel(window, cx);
+                    return;
+                };
+                Some(draft)
+            }
+            Screen::Inspection(_) => None,
         };
-        if save && draft.is_none() {
-            self.cancel_panel(window, cx);
-            return;
-        }
+        let page = match &self.screen {
+            Screen::Inspection(i) => Some(i.page_id()),
+            Screen::Example(_) => None,
+        };
         self.file_serial += 1;
         let id = self.file_serial;
-        let panel = self.panel.as_mut().expect("active picker");
-        panel.id = id;
-        panel.busy = true;
-        panel.message = text::PICK;
-        panel.path = None;
-        window.focus(&self.focus, cx);
+        let mut panel = self.panel.take().expect("active picker");
+        // The native dialog owns modality. Restore the underlying tree before
+        // presenting it. Its completion may arrive after the next key event.
+        let focus = self.dialog.as_ref().map_or(&panel.previous, |d| &d.cancel);
+        self.focus_control(focus, window, cx);
         cx.notify();
         let picker = pell_platform::pick_file(cx, save);
         cx.spawn_in(window, async move |host, cx| {
             let selected = picker.await;
             let _ = host.update_in(cx, |host, window, cx| {
-                let Some(panel) = host.panel.as_mut().filter(|p| p.id == id && p.busy) else {
+                if matches!(selected, Ok(None)) || host.file_serial != id {
                     return;
+                }
+                let current = match (&host.screen, &draft) {
+                    (Screen::Example(p), Some(d)) => p.accepts_draft(d),
+                    (Screen::Inspection(i), None) => Some(i.page_id()) == page,
+                    _ => false,
                 };
+                if !current {
+                    return;
+                }
+                host.press = None;
+                host.end_input(window, cx);
+                panel.id = id;
+                panel.busy = true;
+                panel.path = None;
+                host.panel = Some(panel);
+                window.focus(&host.focus, cx);
+                cx.notify();
                 let path = match selected {
                     Ok(Some(path)) => path,
-                    Ok(None) => {
-                        panel.busy = false;
-                        host.cancel_panel(window, cx);
-                        return;
-                    }
+                    Ok(None) => return,
                     Err(_) => {
                         host.file_result(
                             id,
@@ -141,6 +158,8 @@ impl Host {
                         return;
                     }
                 };
+                let draft = draft.filter(|_| save);
+                let panel = host.panel.as_mut().expect("file operation");
                 panel.message = if save { text::SAVING } else { text::OPENING };
                 panel.path = Some(path.clone());
                 cx.notify();

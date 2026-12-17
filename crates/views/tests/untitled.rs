@@ -165,3 +165,17 @@ fn canceling_a_picker_preserves_the_decision_and_undo_invalidates_it() {
     assert!(!p.answer_close(&request, Discard));
     assert_eq!(input(&p).text, "a");
 }
+
+#[test]
+fn picker_return_cannot_retarget_input_received_before_completion() {
+    let mut p = Presenter::untitled();
+    let draft = p.draft().expect("before picker");
+    assert!(p.accepts_draft(&draft));
+    type_text(&mut p, "a");
+    assert!(!p.accepts_draft(&draft));
+    p.source_command(&input(&p), Undo).expect("undo");
+    assert!(!p.accepts_draft(&draft));
+    let before_mark = p.draft().expect("ready");
+    p.mark_source(&input(&p), None, "a", None).expect("preedit");
+    assert!(!p.accepts_draft(&before_mark));
+}

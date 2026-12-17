@@ -33,6 +33,8 @@ impl Editor {
         cx.observe_window_activation(window, |host, window, cx| {
             if !window.is_window_active() {
                 host.end_input(window, cx);
+            } else if host.editor.focus.is_focused(window) {
+                host.focus_editor(window, cx);
             }
         })
         .detach();

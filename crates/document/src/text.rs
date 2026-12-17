@@ -51,6 +51,32 @@ impl TextSnapshot {
         self.rope.len_bytes()
     }
 
+    /// Convert an absolute UTF-8 byte offset to UTF-16 code units in O(log N).
+    /// Accept EOF and reject offsets past it or inside a scalar.
+    pub fn byte_to_utf16(&self, byte: usize) -> Result<usize, Rejection> {
+        let scalar = self
+            .rope
+            .try_byte_to_char(byte)
+            .map_err(|_| Rejection::InvalidRange)?;
+        if self.rope.char_to_byte(scalar) != byte {
+            return Err(Rejection::InvalidRange);
+        }
+        Ok(self.rope.char_to_utf16_cu(scalar))
+    }
+
+    /// Convert an absolute UTF-16 code unit offset to UTF-8 bytes in O(log N).
+    /// Accept EOF and reject offsets past it or inside a surrogate pair.
+    pub fn utf16_to_byte(&self, units: usize) -> Result<usize, Rejection> {
+        let scalar = self
+            .rope
+            .try_utf16_cu_to_char(units)
+            .map_err(|_| Rejection::InvalidRange)?;
+        if self.rope.char_to_utf16_cu(scalar) != units {
+            return Err(Rejection::InvalidRange);
+        }
+        Ok(self.rope.char_to_byte(scalar))
+    }
+
     /// Borrow only the requested bytes. Both endpoints must be scalar boundaries.
     pub fn chunks(&self, range: Range<usize>) -> Result<impl Iterator<Item = &str>, Rejection> {
         Ok(self.slice(range)?.chunks())

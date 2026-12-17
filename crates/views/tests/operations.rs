@@ -1,11 +1,51 @@
 use pell_views::{
-    operations::{Continuation, Decision, Transition},
+    operations::{
+        Continuation, Decision, FileError, FileJob, FileOutcome,
+        FileSource::{self, Document},
+        Picker, Transition,
+    },
     presentation::{
         CloseAnswer::{Cancel, Discard},
-        Presenter, SourceCommand,
-        files::{Opened, labels},
+        Inspection, Presenter, ReadError, SourceCommand, SourcePage, SourceSpan,
+        files::{Files, Opened, labels},
     },
 };
+use std::{
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
+
+const FILES: Files = Files {
+    inspect: |path| {
+        Inspection::new(move |_| {
+            if path == Path::new("missing") {
+                return Err(ReadError::Failed);
+            }
+            Ok(SourcePage {
+                offset: 0,
+                more: true,
+                spans: vec![SourceSpan::Text(path.display().to_string())],
+                editable: None,
+            })
+        })
+    },
+    save_new: |path, text| {
+        assert_eq!(text, "original");
+        if path == Path::new("taken") {
+            return Err(ErrorKind::AlreadyExists.into());
+        }
+        assert_eq!(path, Path::new("fresh"));
+        Ok(())
+    },
+};
+
+fn job(id: u64, source: FileSource<'_>, save: bool, path: &str) -> FileJob {
+    Picker::start(id, source, save)
+        .expect("picker")
+        .picked(id, source, Ok::<_, ()>(Some(path.into())))
+        .expect("current")
+        .expect("selection")
+}
 
 fn note(text: &str) -> Presenter {
     let mut p = Presenter::untitled();
@@ -134,4 +174,154 @@ fn launch_preserves_the_presenters_pending_destination() {
                 | (false, Transition::Proceed(Continuation::Close))
         ));
     }
+}
+
+#[test]
+fn canceled_superseded_and_foreign_pickers_cannot_dispatch() {
+    let p = note("original");
+    let other = note("original");
+    let selected = Ok::<_, ()>(Some(PathBuf::from("fresh")));
+    for save in [false, true] {
+        let start = || Picker::start(1, Document(&p), save).expect("picker");
+        assert!(start().picked(1, Document(&p), Ok::<_, ()>(None)).is_none());
+        assert!(start().picked(2, Document(&p), selected.clone()).is_none());
+        assert!(
+            start()
+                .picked(1, Document(&other), selected.clone())
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn reverse_reads_keep_only_the_selected_destination_and_generation() {
+    let p = note("original");
+    let source = Document(&p);
+    let old = job(1, source, false, "old");
+    let new = job(2, source, false, "new");
+    let path = Some(Path::new("new"));
+    let Some(Ok(FileOutcome::Read(Opened::ReadOnly(i)))) =
+        new.execute(FILES).finish(2, path, source)
+    else {
+        panic!("current read")
+    };
+    assert_eq!(i.present().spans, &[SourceSpan::Text("new".into())]);
+    assert!(old.execute(FILES).finish(2, path, source).is_none());
+    assert!(matches!(
+        job(3, source, false, "old")
+            .execute(FILES)
+            .finish(3, path, source),
+        Some(Err(FileError::Stale))
+    ));
+    assert!(matches!(
+        job(4, source, false, "missing").execute(FILES).finish(
+            4,
+            Some(Path::new("missing")),
+            source
+        ),
+        Some(Err(FileError::Read))
+    ));
+    assert!(p.pending_close().is_none());
+}
+
+#[test]
+fn changed_or_foreign_document_rejects_both_kinds_of_delivery() {
+    for save in [false, true] {
+        let mut p = note("original");
+        let other = note("original");
+        let path = Some(Path::new("fresh"));
+        let foreign = job(1, Document(&p), save, "fresh").execute(FILES);
+        assert!(matches!(
+            foreign.finish(1, path, Document(&other)),
+            Some(Err(FileError::Stale))
+        ));
+        let late = job(2, Document(&p), save, "fresh").execute(FILES);
+        p.insert_source(&p.source_input().expect("input"), None, "!")
+            .expect("edit");
+        assert!(matches!(
+            late.finish(2, path, Document(&p)),
+            Some(Err(FileError::Stale))
+        ));
+        assert!(p.destination().is_none());
+        assert!(p.file_identity().expect("note").modified);
+    }
+}
+
+#[test]
+fn paging_retires_both_picker_and_in_flight_read() {
+    let mut i = (FILES.inspect)("first".into());
+    let read = i.take_read().expect("initial").execute();
+    assert!(i.deliver(read));
+    let page = FileSource::Inspection(&i);
+    assert!(Picker::start(1, page, true).is_none());
+    let picker = Picker::start(1, page, false).expect("open");
+    let read = job(2, page, false, "new").execute(FILES);
+    i.activate(i.present().navigation[1].activation.expect("next"));
+    let next = FileSource::Inspection(&i);
+    assert!(
+        picker
+            .picked(1, next, Ok::<_, ()>(Some("new".into())))
+            .is_none()
+    );
+    assert!(matches!(
+        read.finish(2, Some(Path::new("new")), next),
+        Some(Err(FileError::Stale))
+    ));
+}
+
+#[test]
+fn replaced_close_at_the_same_revision_rejects_the_original_save() {
+    let mut p = note("original");
+    let decision = open(&mut p);
+    let request = decision.request();
+    let picker = Picker::start(1, Document(&p), true).expect("save");
+    let written = job(2, Document(&p), true, "fresh").execute(FILES);
+    assert!(matches!(
+        decision.answer(&mut p, request, Cancel),
+        Transition::Stay
+    ));
+    let next = open(&mut p);
+    assert!(
+        picker
+            .picked(1, Document(&p), Ok::<_, ()>(Some("fresh".into())))
+            .is_none()
+    );
+    assert!(matches!(
+        written.finish(2, Some(Path::new("fresh")), Document(&p)),
+        Some(Err(FileError::Stale))
+    ));
+    assert!(p.pending_close() == Some(next.request()));
+    assert!(p.destination().is_none());
+}
+
+#[test]
+fn failed_create_keeps_staged_open_for_a_fresh_retry() {
+    let mut p = note("original");
+    let decision = open(&mut p);
+    let source = Document(&p);
+    assert!(Picker::start(1, source, false).is_none());
+    assert!(matches!(
+        Picker::start(0, source, true)
+            .expect("picker")
+            .picked(0, source, Err(())),
+        Some(Err(FileError::Write))
+    ));
+    let failed = job(1, source, true, "taken").execute(FILES);
+    assert!(matches!(
+        failed.finish(1, Some(Path::new("taken")), source),
+        Some(Err(FileError::Exists))
+    ));
+    assert!(p.destination().is_none());
+    assert!(p.pending_close() == Some(decision.request()));
+    let retry = job(2, source, true, "fresh").execute(FILES);
+    let Some(Ok(FileOutcome::Written(draft, path))) =
+        retry.finish(2, Some(Path::new("fresh")), source)
+    else {
+        panic!("retry")
+    };
+    assert!(matches!(
+        decision.saved(&mut p, draft, path),
+        Transition::Proceed(Continuation::Open(_))
+    ));
+    assert_eq!(p.destination(), Some(Path::new("fresh")));
 }

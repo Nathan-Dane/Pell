@@ -109,7 +109,7 @@ pub fn toggle_maximize(window: &Window) {
     #[cfg(target_os = "windows")]
     {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        use winsafe::{EnumThreadWindows, GetCurrentThreadId, co, prelude::*};
+        use winsafe::{EnumThreadWindows, GetCurrentThreadId, co};
 
         let Ok(handle) = HasWindowHandle::window_handle(window) else {
             return;

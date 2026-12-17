@@ -1,10 +1,76 @@
-//! Presentation and focus behavior shared by both hosts.
+//! Both hosts launch the same kit with portable state.
+//! ```no_run
+//! use pell_views::presentation::{Gallery, Presenter};
+//! pell_ui::run(Presenter::gallery(Gallery::default()));
+//! ```
+//! Native builders and styling stay private.
+//! ```compile_fail
+//! use pell_ui::island;
+//! ```
+//! ```compile_fail
+//! use pell_ui::surface;
+//! ```
+//! ```compile_fail
+//! use pell_ui::control;
+//! ```
+//! ```compile_fail
+//! use pell_ui::LIGHT;
+//! ```
+//! ```compile_fail
+//! use pell_ui::DARK;
+//! ```
+//! ```compile_fail
+//! use pell_ui::Palette;
+//! ```
 use gpui::{
-    App, ClickEvent, Div, FocusHandle, Role, Stateful, Toggled, Window, div, prelude::*, px, rgb,
+    Context, Div, FocusHandle, FontWeight, Render, Role, Stateful, Toggled, Window, div,
+    prelude::*, px, rgb,
 };
-pub use pell_design::{DARK, LIGHT, Palette};
+use pell_design::{DARK, LIGHT, Palette};
+use pell_platform::{Backdrop, Surface};
+use pell_views::presentation::{Content, Control, Line, Presentation, Presenter, State};
 
-pub fn surface(p: Palette, focus: &FocusHandle) -> Stateful<Div> {
+pub fn run(presenter: Presenter) {
+    pell_platform::run(presenter.title(), move |window, cx: &mut Context<Host>| {
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        cx.on_focus_lost(window, Host::restore_focus).detach();
+        cx.observe_window_activation(window, Host::restore_focus)
+            .detach();
+        Host { focus, presenter }
+    });
+}
+
+struct Host {
+    focus: FocusHandle,
+    presenter: Presenter,
+}
+
+impl Host {
+    fn restore_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A disabled history button can retain its handle outside the focus tree.
+        // Return Tab and Shift-Tab to the surface, even after an inactive redraw.
+        if window.is_window_active()
+            && window
+                .focused(cx)
+                .is_none_or(|handle| !handle.is_rendered(window))
+        {
+            window.focus(&self.focus, cx);
+        }
+    }
+}
+
+fn backdrop(p: Palette, surface: Surface) -> gpui::Rgba {
+    let color = match surface {
+        Surface::Window => p.paper,
+        Surface::Local => p.card,
+    };
+    match pell_platform::backdrop(surface) {
+        Backdrop::Opaque => rgb(color),
+    }
+}
+
+fn surface(p: Palette, focus: &FocusHandle) -> Stateful<Div> {
     div()
         .id("surface")
         .track_focus(focus)
@@ -22,7 +88,7 @@ pub fn surface(p: Palette, focus: &FocusHandle) -> Stateful<Div> {
         })
         .size_full()
         .overflow_y_scroll()
-        .bg(rgb(p.paper))
+        .bg(backdrop(p, Surface::Window))
         .text_color(rgb(p.ink))
         .text_size(px(15.))
         .p_6()
@@ -31,7 +97,7 @@ pub fn surface(p: Palette, focus: &FocusHandle) -> Stateful<Div> {
         .gap_5()
 }
 
-pub fn island(p: Palette) -> Div {
+fn island(p: Palette) -> Div {
     div()
         .flex()
         .flex_wrap()
@@ -39,29 +105,21 @@ pub fn island(p: Palette) -> Div {
         .gap_1()
         .p_1()
         .rounded_xl()
-        .bg(rgb(p.card))
+        .bg(backdrop(p, Surface::Local))
         .border_1()
         .border_color(rgb(p.line))
         .shadow_sm()
 }
 
-#[derive(Clone, Copy)]
-pub enum State {
-    Normal,
-    Disabled,
-    Selected(bool),
-    Checked(bool),
-}
-
-pub fn control(
-    p: Palette,
-    id: impl Into<gpui::ElementId>,
-    label: &'static str,
-    state: State,
-    click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> Stateful<Div> {
+fn control(p: Palette, item: Control, cx: &Context<Host>) -> Stateful<Div> {
+    let Control {
+        id,
+        label,
+        state,
+        activation,
+    } = item;
+    let disabled = activation.is_none();
     let selected = matches!(state, State::Selected(true));
-    let disabled = matches!(state, State::Disabled);
     let button = div()
         .id(id)
         .role(Role::Button)
@@ -81,14 +139,20 @@ pub fn control(
         .when(!selected && !disabled, |el| {
             el.hover(|el| el.bg(rgb(p.hover)))
         })
-        .when(!disabled, |el| {
+        .when_some(activation, |el, intent| {
             el.focusable()
                 .tab_stop(true)
                 .cursor_pointer()
                 .focus_visible(|el| el.border_color(rgb(p.ink)))
-                .on_click(click)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.presenter.activate(intent);
+                    cx.notify();
+                }))
         })
-        .when(disabled, |el| el.opacity(0.45));
+        .when(disabled, |el| {
+            el.aria_description(pell_views::presentation::UNAVAILABLE)
+                .opacity(0.45)
+        });
     let toggled = |value| if value { Toggled::True } else { Toggled::False };
     match state {
         State::Checked(done) => button
@@ -112,4 +176,116 @@ pub fn control(
         _ => button,
     }
     .child(label)
+}
+
+fn group(p: Palette, controls: impl IntoIterator<Item = Control>, cx: &Context<Host>) -> Div {
+    island(p).children(controls.into_iter().map(|item| control(p, item, cx)))
+}
+
+fn heading(title: &'static str) -> Stateful<Div> {
+    div()
+        .id("heading")
+        .role(Role::Heading)
+        .aria_level(1)
+        .aria_label(title)
+        .child(title)
+}
+
+impl Render for Host {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Presentation {
+            dark,
+            modes,
+            undo,
+            content,
+        } = self.presenter.present();
+        let p = if dark { DARK } else { LIGHT };
+        let root = surface(p, &self.focus);
+        let page = div().flex().flex_col().gap_3().px_5().py_4();
+        let row = div().flex().flex_wrap().justify_between().gap_2();
+        let (page, redo, status) = match content {
+            Content::Gallery {
+                title,
+                themes,
+                help,
+                commands,
+                example,
+                task,
+            } => {
+                let section = |id: &'static str, label: &'static str| {
+                    div()
+                        .text_sm()
+                        .text_color(rgb(p.quiet))
+                        .child(gpui::text!(id = id, label))
+                };
+                return root
+                    .child(
+                        row.items_center()
+                            .child(heading(title).text_size(px(28.)))
+                            .child(group(p, themes, cx)),
+                    )
+                    .child(section("help", help))
+                    .child(section("commands", commands))
+                    .child(
+                        div()
+                            .flex()
+                            .child(group(p, modes.into_iter().chain([undo]), cx)),
+                    )
+                    .child(section("example", example))
+                    .child(div().flex().child(control(p, task, cx)));
+            }
+            Content::Source { text, redo, status } => {
+                let font = if cfg!(target_os = "macos") {
+                    "Menlo"
+                } else if cfg!(windows) {
+                    "Consolas"
+                } else {
+                    "monospace"
+                };
+                (
+                    page.font_family(font)
+                        .line_height(px(28.))
+                        .child(gpui::text!(text)),
+                    redo,
+                    status,
+                )
+            }
+            Content::Note {
+                lines,
+                redo,
+                status,
+            } => {
+                let mut page = page;
+                for line in lines {
+                    page = match line {
+                        Line::Heading(title) => page.child(
+                            heading(title)
+                                .text_size(px(32.))
+                                .font_weight(FontWeight::SEMIBOLD),
+                        ),
+                        Line::Task(item) => page.child(div().flex().child(control(p, item, cx))),
+                        Line::Paragraph(i, text) => page.child(
+                            div()
+                                .mb_2()
+                                .text_color(rgb(p.quiet))
+                                .child(gpui::text!(id = ("paragraph", i), text)),
+                        ),
+                    };
+                }
+                (page, redo, status)
+            }
+        };
+        root.child(
+            row.child(group(p, modes, cx))
+                .child(group(p, [undo, redo], cx)),
+        )
+        .child(page)
+        .child(
+            div()
+                .mt_auto()
+                .text_sm()
+                .text_color(rgb(p.quiet))
+                .child(gpui::text!(status)),
+        )
+    }
 }

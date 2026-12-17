@@ -9,5 +9,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-pell-design = { path = "../../crates/design" }
+pell-design = { path = "../design" }
+pell-platform = { path = "../platform" }
+pell-views = { path = "../views" }
 gpui.workspace = true

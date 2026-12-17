@@ -1,1 +1,1 @@
-//! Desktop composition, window lifecycle and command routing.
+//! Desktop composition for the in-memory sample.

@@ -2,6 +2,15 @@ use super::*;
 use crate::source::{Affinity, Anchor};
 use pell_actions::HistoryCommand;
 
+impl Editor {
+    fn bind_source(&mut self, pane: PaneState) -> PaneState {
+        self.retire_binding();
+        let previous = std::mem::replace(&mut self.pane, pane);
+        self.pane.refresh_target();
+        previous
+    }
+}
+
 fn after(byte: usize) -> Anchor {
     Anchor {
         byte,
@@ -17,6 +26,42 @@ fn backwards(end: usize) -> Selection {
             affinity: Affinity::Before,
         },
     }
+}
+
+#[test]
+fn displayed_history_expires_when_the_same_pane_returns() -> Result<(), Rejection> {
+    let mut p = Presenter::untitled();
+    let input = |p: &Presenter| p.source_input().expect("source");
+    p.replace_source(&input(&p), "a🌱")?;
+    // Both panes move once to the same caret at the same revision.
+    p.select_source(&input(&p), Selection::caret(after(1)))?;
+    let original = input(&p);
+    let undo_a = p.present().undo.activation.expect("undo A");
+    let editor = p.checked_editor(&original)?;
+    let mut b = PaneState::new(&editor.session);
+    b.source
+        .select(&editor.session.actions, original.selection)?;
+    let a = editor.bind_source(b);
+    assert!(!p.accepts_document_intent(undo_a));
+    let undo_b = p.present().undo.activation.expect("undo B");
+    p.checked_editor(&input(&p))?.bind_source(a);
+    assert_eq!(input(&p).selection, original.selection);
+    assert_eq!(p.replace_source(&original, "late"), Err(Rejection::Stale));
+    for stale in [undo_a, undo_b] {
+        assert!(!p.accepts_document_intent(stale));
+        p.activate(stale);
+        assert_eq!(input(&p).text, "a🌱");
+    }
+    let current = input(&p);
+    p.mark_source(&current, None, "日", None)?;
+    let marked = input(&p);
+    p.activate(undo_a);
+    assert_eq!(input(&p).text, "a日🌱");
+    p.cancel_source(&marked)?;
+    p.activate(p.present().undo.activation.expect("fresh undo"));
+    assert!(input(&p).text.is_empty());
+    assert!(p.present().undo.activation.is_none());
+    Ok(())
 }
 
 #[test]
@@ -73,7 +118,10 @@ fn two_bindings_share_one_history_and_retire_only_displaced_marks() -> Result<()
     let reader = presenter.source_input().expect("restored");
     assert_eq!(reader.selection, backwards(6));
     let editor = presenter.checked_editor(&reader)?;
-    let undo = editor.edit(change.snapshot(), EditIntent::History(HistoryCommand::Undo))?;
+    let undo = editor.edit(
+        editor.edit_target(),
+        EditIntent::History(HistoryCommand::Undo),
+    )?;
     writer.observe(&undo)?;
     assert_eq!(editor.session.text(), "aøz");
     assert!(!editor.session.actions.document().can_undo());
@@ -81,8 +129,11 @@ fn two_bindings_share_one_history_and_retire_only_displaced_marks() -> Result<()
     assert_eq!(writer.source.selection(), Selection::caret(after(3)));
 
     // Redo from the other binding, keeping just one visible pane.
-    let mut reader = std::mem::replace(&mut editor.pane, writer);
-    let redo = editor.edit(undo.snapshot(), EditIntent::History(HistoryCommand::Redo))?;
+    let mut reader = editor.bind_source(writer);
+    let redo = editor.edit(
+        editor.edit_target(),
+        EditIntent::History(HistoryCommand::Redo),
+    )?;
     reader.observe(&redo)?;
     assert_eq!(editor.session.text(), "a🌱z");
     assert!(!editor.session.actions.document().can_redo());

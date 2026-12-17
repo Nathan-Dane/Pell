@@ -18,7 +18,16 @@ pub(super) struct Mark {
 pub(super) struct Editor {
     pub(super) session: EditorSession,
     pub(super) pane: PaneState,
+    // Counts bindings within this session, even when the previous pane returns.
+    binding: u64,
     pub(super) close: Option<super::CloseRequest>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct EditTarget {
+    snapshot: Snapshot,
+    binding: u64,
+    selection: u64,
 }
 
 pub(super) struct EditorSession {
@@ -93,6 +102,7 @@ impl Presenter {
         Self(Model::Editor(Box::new(Editor {
             session,
             pane,
+            binding: 0,
             close: None,
         })))
     }
@@ -212,15 +222,40 @@ impl PaneState {
 }
 
 impl Editor {
+    // Retiring native input may restore a selection during a valid switch.
+    pub(super) fn view_target(&self) -> (Snapshot, u64) {
+        (self.session.actions.snapshot(), self.binding)
+    }
+
+    pub(super) fn edit_target(&self) -> EditTarget {
+        let (snapshot, selection) = self.pane.source.selection_target();
+        EditTarget {
+            snapshot,
+            binding: self.binding,
+            selection,
+        }
+    }
+
+    // Native handler refreshes alone do not change the displayed binding.
+    fn retire_binding(&mut self) {
+        self.binding = self
+            .binding
+            .checked_add(1)
+            .expect("pane bindings exhausted");
+        self.cancel_mark();
+        self.pane.active = None;
+    }
+
     pub fn switch(&mut self, source: bool) {
         if self.session.source_only() || source == self.pane.in_source() {
             return;
         }
+        if !source && !note_available(&self.session.text()) {
+            return;
+        }
+        self.retire_binding();
         if source {
             self.pane.refresh_target();
-        } else if note_available(&self.session.text()) {
-            self.cancel_mark();
-            self.pane.active = None;
         }
         self.pane.message = None;
     }
@@ -238,28 +273,24 @@ impl Editor {
         }
     }
 
-    pub(super) fn check_edit(&self, snapshot: Snapshot, edit: EditIntent) -> Result<(), Rejection> {
-        if self.pane.composition.is_some() {
+    pub(super) fn check_edit(&self, target: EditTarget, edit: EditIntent) -> Result<(), Rejection> {
+        if self.pane.composition.is_some() || target != self.edit_target() {
             return Err(Rejection::Stale);
         }
         match edit {
             EditIntent::History(command)
-                if !command.is_available(&self.session.actions, snapshot)? =>
+                if !command.is_available(&self.session.actions, target.snapshot)? =>
             {
                 Err(Rejection::EmptyHistory)
             }
-            EditIntent::Toggle(_)
-                if self.pane.in_source() || snapshot != self.session.actions.snapshot() =>
-            {
-                Err(Rejection::Stale)
-            }
+            EditIntent::Toggle(_) if self.pane.in_source() => Err(Rejection::Stale),
             _ => Ok(()),
         }
     }
 
-    pub fn edit(&mut self, snapshot: Snapshot, edit: EditIntent) -> Result<EditOutcome, Rejection> {
-        self.check_edit(snapshot, edit)?;
-        let outcome = dispatch(&mut self.session.actions, snapshot, edit)?;
+    pub fn edit(&mut self, target: EditTarget, edit: EditIntent) -> Result<EditOutcome, Rejection> {
+        self.check_edit(target, edit)?;
+        let outcome = dispatch(&mut self.session.actions, target.snapshot, edit)?;
         self.pane
             .observe(&outcome)
             .expect("editor delivers each external edit in order");

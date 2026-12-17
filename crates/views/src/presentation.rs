@@ -58,8 +58,8 @@ impl Intent {
 enum Action {
     New(Snapshot),
     NewInspection(u64),
-    Source(Option<Snapshot>, bool),
-    Edit(Snapshot, EditIntent),
+    Source(Option<(Snapshot, u64)>, bool),
+    Edit(editor::EditTarget, EditIntent),
     Dark(bool),
     ExampleTask,
     DiscardExample,
@@ -178,13 +178,14 @@ impl Presenter {
         if editor.close.is_some() {
             return false;
         }
-        let snapshot = match action {
-            Action::Source(Some(snapshot), source) if source != editor.pane.in_source() => snapshot,
-            Action::Edit(snapshot, edit) => return editor.check_edit(snapshot, edit).is_ok(),
-            Action::New(snapshot) => snapshot,
-            _ => return false,
-        };
-        snapshot == editor.session.actions.snapshot()
+        match action {
+            Action::Source(Some(target), source) => {
+                source != editor.pane.in_source() && target == editor.view_target()
+            }
+            Action::Edit(target, edit) => editor.check_edit(target, edit).is_ok(),
+            Action::New(snapshot) => snapshot == editor.session.actions.snapshot(),
+            _ => false,
+        }
     }
 
     pub fn gallery(state: Gallery) -> Self {
@@ -208,13 +209,13 @@ impl Presenter {
 
     pub fn activate(&mut self, Intent(action): Intent) {
         match (&mut self.0, action) {
-            (Model::Editor(editor), Action::Source(Some(snapshot), value))
-                if snapshot == editor.session.actions.snapshot() =>
+            (Model::Editor(editor), Action::Source(Some(target), value))
+                if editor.close.is_none() && target == editor.view_target() =>
             {
                 editor.switch(value)
             }
-            (Model::Editor(editor), Action::Edit(snapshot, edit)) => {
-                if editor.close.is_some() || editor.edit(snapshot, edit).is_err() {
+            (Model::Editor(editor), Action::Edit(target, edit)) => {
+                if editor.close.is_some() || editor.edit(target, edit).is_err() {
                     editor.pane.message = Some(en::CONFLICT);
                 }
             }
@@ -230,19 +231,19 @@ impl Presenter {
     }
 
     pub fn present(&self) -> Presentation {
-        let modes = |source: bool, snapshot| {
+        let modes = |source: bool, target| {
             vec![
                 Control::new(
                     "note",
                     en::NOTE,
                     State::Selected(!source),
-                    Some(Action::Source(snapshot, false)),
+                    Some(Action::Source(target, false)),
                 ),
                 Control::new(
                     "source",
                     en::SOURCE,
                     State::Selected(source),
-                    Some(Action::Source(snapshot, true)),
+                    Some(Action::Source(target, true)),
                 ),
             ]
         };
@@ -295,14 +296,15 @@ impl Presenter {
                 let modes = if editor.session.source_only() {
                     Vec::new()
                 } else {
-                    let mut controls = modes(editor.pane.in_source(), Some(snapshot));
+                    let mut controls = modes(editor.pane.in_source(), Some(editor.view_target()));
                     if !available {
                         controls[0].activation = None;
                     }
                     controls
                 };
+                let target = editor.edit_target();
                 let history = |id, label, command| {
-                    let action = Action::Edit(snapshot, EditIntent::History(command));
+                    let action = Action::Edit(target, EditIntent::History(command));
                     Control::new(
                         id,
                         label,
@@ -336,7 +338,7 @@ impl Presenter {
                         Content::Source { text, redo, status }
                     } else {
                         Content::Note {
-                            lines: lines(&text, snapshot),
+                            lines: lines(&text, target),
                             redo,
                             status,
                         }
@@ -347,7 +349,7 @@ impl Presenter {
     }
 }
 
-fn lines(text: &str, snapshot: Snapshot) -> Vec<Line> {
+fn lines(text: &str, target: editor::EditTarget) -> Vec<Line> {
     SAMPLE
         .lines()
         .enumerate()
@@ -361,7 +363,7 @@ fn lines(text: &str, snapshot: Snapshot) -> Vec<Line> {
                     label,
                     state: State::Checked(marker.is_some_and(|(_, checked)| checked)),
                     activation: marker
-                        .map(|_| Intent(Action::Edit(snapshot, EditIntent::Toggle(label)))),
+                        .map(|_| Intent(Action::Edit(target, EditIntent::Toggle(label)))),
                 }))
             } else {
                 (!line.is_empty()).then_some(Line::Paragraph(i, line))

@@ -1,4 +1,42 @@
-use pell_document::{Delta, Document, Rejection, Revision};
+use pell_document::{Delta, Document, Rejection, Revision, TextSnapshot};
+
+fn assert_offsets(snapshot: &TextSnapshot, source: &str) {
+    let invalid = Err(Rejection::InvalidRange);
+    let mut units = 0;
+    for (byte, ch) in source.char_indices() {
+        assert_eq!(snapshot.byte_to_utf16(byte), Ok(units));
+        assert_eq!(snapshot.utf16_to_byte(units), Ok(byte));
+        for interior in byte + 1..byte + ch.len_utf8() {
+            assert_eq!(snapshot.byte_to_utf16(interior), invalid);
+        }
+        if ch.len_utf16() == 2 {
+            assert_eq!(snapshot.utf16_to_byte(units + 1), invalid);
+        }
+        units += ch.len_utf16();
+    }
+    assert_eq!(snapshot.byte_to_utf16(source.len()), Ok(units));
+    assert_eq!(snapshot.utf16_to_byte(units), Ok(source.len()));
+    assert_eq!(snapshot.byte_to_utf16(source.len() + 1), invalid);
+    assert_eq!(snapshot.utf16_to_byte(units + 1), invalid);
+    assert_eq!(snapshot.byte_to_utf16(usize::MAX), invalid);
+    assert_eq!(snapshot.utf16_to_byte(usize::MAX), invalid);
+}
+
+#[test]
+fn snapshot_offsets_match_rust_across_edits() {
+    assert_offsets(Document::new("").content(), "");
+
+    let body = "ø\r\n🌱e\u{301}\r日\n".repeat(256);
+    let source = format!("\u{feff}{body}");
+    let mut doc = Document::new(&source);
+    let retained = doc.content().clone();
+    let chunks = retained.chunks(0..source.len()).expect("full text");
+    assert!(chunks.count() > 1);
+    doc.replace(doc.revision(), 0..'\u{feff}'.len_utf8(), "🌊")
+        .expect("replace BOM");
+    assert_offsets(doc.content(), &format!("🌊{body}"));
+    assert_offsets(&retained, &source);
+}
 
 fn assert_text(doc: &Document, expected: &str) {
     let text = doc.content();

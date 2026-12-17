@@ -1,7 +1,7 @@
 //! File operations retain their source and destination across native callbacks.
 use crate::presentation::{
     CloseAnswer, CloseRequest, Inspection, Presenter,
-    files::{Draft, Files, Opened, labels},
+    files::{CreateSequence, Draft, Files, Opened, labels},
 };
 use std::{
     io::ErrorKind,
@@ -15,6 +15,10 @@ pub enum FileSource<'a> {
 }
 
 impl FileSource<'_> {
+    fn owns(self, draft: &Draft) -> bool {
+        matches!(self, Self::Document(p) if p.owns_draft(draft))
+    }
+
     fn accepts(self, draft: &Draft) -> bool {
         matches!(self, Self::Document(p) if p.accepts_draft(draft))
     }
@@ -34,20 +38,20 @@ impl ReadSource {
     }
 }
 
-enum Operation {
+enum Operation<T> {
     Read(ReadSource),
-    Create(Draft),
+    Create(T),
 }
 
 pub struct Picker {
     id: u64,
-    operation: Operation,
+    operation: Operation<Draft>,
 }
 
 pub struct FileJob {
     id: u64,
     path: PathBuf,
-    operation: Operation,
+    operation: Operation<(Draft, CreateSequence)>,
 }
 
 pub struct FileDelivery {
@@ -58,12 +62,27 @@ pub struct FileDelivery {
 
 enum Completed {
     Read(ReadSource, Result<Opened, FileError>),
-    Create(Draft, Result<(), FileError>),
+    Create(Draft, CreateSequence, Result<(), FileError>),
 }
 
 pub enum FileOutcome {
     Read(Opened),
-    Written(Draft, PathBuf),
+    Written(CreateReceipt),
+}
+
+/// Only a successful create can yield this single-use proof of the written bytes.
+pub struct CreateReceipt {
+    draft: Draft,
+    path: PathBuf,
+    sequence: CreateSequence,
+}
+
+impl CreateReceipt {
+    /// Record the baseline without consuming any pending decision.
+    #[must_use]
+    pub fn record(self, presenter: &mut Presenter) -> bool {
+        presenter.record_create(self.draft, self.path, self.sequence, false)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -122,7 +141,10 @@ impl Picker {
         Some(Ok(FileJob {
             id: self.id,
             path,
-            operation: self.operation,
+            operation: match self.operation {
+                Operation::Read(source) => Operation::Read(source),
+                Operation::Create(draft) => Operation::Create((draft, CreateSequence::next())),
+            },
         }))
     }
 }
@@ -137,7 +159,7 @@ impl FileJob {
             Operation::Read(source) => {
                 Completed::Read(source, files.open(self.path.clone()).ok_or(FileError::Read))
             }
-            Operation::Create(draft) => {
+            Operation::Create((draft, sequence)) => {
                 let result =
                     (files.save_new)(&self.path, draft.text()).map_err(|error| {
                         match error.kind() {
@@ -146,7 +168,7 @@ impl FileJob {
                             _ => FileError::Write,
                         }
                     });
-                Completed::Create(draft, result)
+                Completed::Create(draft, sequence, result)
             }
         };
         FileDelivery {
@@ -176,9 +198,14 @@ impl FileDelivery {
             Completed::Read(source, result) if source.matches(current) => {
                 result.map(FileOutcome::Read)
             }
-            Completed::Create(draft, result) if current.accepts(&draft) => {
-                result.map(|()| FileOutcome::Written(draft, self.path))
+            Completed::Create(draft, sequence, Ok(())) if current.owns(&draft) => {
+                Ok(FileOutcome::Written(CreateReceipt {
+                    draft,
+                    path: self.path,
+                    sequence,
+                }))
             }
+            Completed::Create(draft, _, Err(error)) if current.accepts(&draft) => Err(error),
             _ => Err(FileError::Stale),
         })
     }
@@ -276,5 +303,47 @@ impl Decision {
         } else {
             Transition::Confirm(self)
         }
+    }
+
+    /// A successful write can outlive both the displayed revision and its prompt.
+    pub fn written(self, presenter: &mut Presenter, receipt: CreateReceipt) -> Transition {
+        let exact = presenter.pending_close() == Some(self.request)
+            && presenter.accepts_draft(&receipt.draft);
+        let recorded =
+            presenter.record_create(receipt.draft, receipt.path, receipt.sequence, exact);
+        if recorded && exact {
+            Transition::Proceed(self.next)
+        } else {
+            Transition::Confirm(self)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_sequence_cannot_complete_a_decision() {
+        let mut p = Presenter::untitled();
+        p.insert_source(&p.source_input().expect("input"), None, "note")
+            .expect("type");
+        let Transition::Confirm(decision) = Decision::start(&mut p, Continuation::Close) else {
+            panic!("expected prompt")
+        };
+        let sequence = CreateSequence::next();
+        let create = || CreateReceipt {
+            draft: p.draft().expect("draft"),
+            path: "fresh".into(),
+            sequence,
+        };
+        let (first, duplicate) = (create(), create());
+        assert!(first.record(&mut p));
+        let request = decision.request();
+        assert!(matches!(
+            decision.written(&mut p, duplicate),
+            Transition::Confirm(_)
+        ));
+        assert!(p.pending_close() == Some(request));
     }
 }

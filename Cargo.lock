@@ -3728,6 +3728,7 @@ name = "pell-views"
 version = "0.0.0"
 dependencies = [
  "pell-actions",
+ "pell-navigation",
 ]
 
 [[package]]

@@ -40,28 +40,29 @@ fn cross_surface_undo_and_stale_refusal() {
     let written = EditGrant::for_session(&mut session)
         .invoke(original, edit)
         .expect("granted edit");
-    assert_eq!(written.snapshot, session.snapshot());
+    assert_eq!(written.before(), original);
+    assert_eq!(written.snapshot(), session.snapshot());
     assert_eq!(
-        written.delta,
-        Some(Delta {
+        written.delta(),
+        Some(&Delta {
             old: 3..4,
             new: 3..7
         })
     );
     assert_text(&session, "- [🌱] Orø");
     let restored = session
-        .apply(written.snapshot, Edit::Undo)
+        .apply(written.snapshot(), Edit::Undo)
         .expect("local undo");
     assert_eq!(
-        restored.delta,
-        Some(Delta {
+        restored.delta(),
+        Some(&Delta {
             old: 3..7,
             new: 3..4
         })
     );
     assert_text(&session, "- [ ] Orø");
     assert_eq!(
-        session.apply(written.snapshot, Edit::Undo),
+        session.apply(written.snapshot(), Edit::Undo),
         Err(Rejection::Stale)
     );
     let mut client = EditGrant::for_session(&mut session);
@@ -71,24 +72,26 @@ fn cross_surface_undo_and_stale_refusal() {
         value: " ",
     };
     assert_eq!(
-        client.invoke(written.snapshot, replacement()),
+        client.invoke(written.snapshot(), replacement()),
         Err(Rejection::Stale)
     );
     let unchanged = client
-        .invoke(restored.snapshot, replacement())
+        .invoke(restored.snapshot(), replacement())
         .expect("identical");
-    assert_eq!(unchanged.snapshot, restored.snapshot);
-    assert_eq!(unchanged.delta, None);
-    let redone = client.invoke(unchanged.snapshot, Edit::Redo).expect("redo");
-    assert_eq!(redone.delta, written.delta);
+    assert_eq!(unchanged.snapshot(), restored.snapshot());
+    assert_eq!(unchanged.delta(), None);
+    let redone = client
+        .invoke(unchanged.snapshot(), Edit::Redo)
+        .expect("redo");
+    assert_eq!(redone.delta(), written.delta());
     let undone = client
-        .invoke(redone.snapshot, Edit::Undo)
+        .invoke(redone.snapshot(), Edit::Undo)
         .expect("granted undo");
-    assert_eq!(undone.delta, restored.delta);
+    assert_eq!(undone.delta(), restored.delta());
     let local = session
-        .apply(undone.snapshot, Edit::Redo)
+        .apply(undone.snapshot(), Edit::Redo)
         .expect("local redo");
-    assert_eq!(local.delta, written.delta);
+    assert_eq!(local.delta(), written.delta());
     assert_text(&session, "- [🌱] Orø");
 }
 

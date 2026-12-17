@@ -29,6 +29,16 @@ deletions an empty new range. Undo swaps the ranges and Redo restores their
 direction. An identical replacement succeeds without a delta and preserves
 the revision and redo history. Refusals leave text and history unchanged.
 
+Source panes in views borrow one actions session. Capture a pane target when
+queuing a replacement. It binds the pane instance, selection generation and
+session snapshot. Movement invalidates queued input even after moving back.
+Deliver each accepted change in order to passive panes, including undo and
+redo. Each outcome must start at the pane's snapshot. Navigation checks
+scalar boundaries and maps anchors by byte offset. At an insertion or inside
+replaced text, affinity chooses the side. If endpoints meet or cross, keep
+one caret at the mapped head. A changed initiating edit ends at the new
+range's end. An identical replacement leaves both selections alone.
+
 Document keeps Ropey private. The Git pin includes fixes for backing
 storage layout and ordering. Revisit it when a reviewed stable release
 includes both fixes. Only SIMD is enabled. Byte ranges preserve the BOM

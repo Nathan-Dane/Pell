@@ -182,3 +182,32 @@ pub fn pick_file(
         }
     }
 }
+
+pub use pell_clipboard::Error as ClipboardError;
+
+/// Capture on the UI thread. Run the finite text exchange on a background
+/// executor because the system can request data from another application.
+pub struct Clipboard(isize);
+
+impl Clipboard {
+    pub fn for_window(window: &Window) -> Option<Self> {
+        #[cfg(windows)]
+        {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            let handle = HasWindowHandle::window_handle(window).ok()?;
+            let RawWindowHandle::Win32(native) = handle.as_raw() else {
+                return None;
+            };
+            Some(Self(native.hwnd.get()))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = window;
+            Some(Self(0))
+        }
+    }
+
+    pub fn exchange(self, write: Option<&str>, limit: usize) -> Result<String, ClipboardError> {
+        pell_clipboard::exchange(self.0, write, limit)
+    }
+}

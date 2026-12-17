@@ -10,7 +10,6 @@ use std::{ops::Range, sync::Arc};
 #[derive(Clone)]
 pub struct SourceInput {
     pub label: &'static str,
-    pub clipboard_available: bool,
     pub text: String,
     pub selection: Selection,
     pub marked: Option<Range<usize>>,
@@ -85,7 +84,6 @@ impl Editor {
             start..start + mark.text().len()
         });
         Some(SourceInput {
-            clipboard_available: !self.source_only(),
             label: if self.saved.is_some() {
                 en::SAVED_EDITOR
             } else if self.is_untitled() {

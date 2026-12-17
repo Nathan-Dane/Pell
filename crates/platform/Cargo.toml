@@ -9,6 +9,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+pell-clipboard = { path = "clipboard" }
 gpui.workspace = true
 gpui_platform.workspace = true
 

@@ -2,8 +2,9 @@ use pell_actions::Session;
 use pell_views::{
     SAMPLE,
     presentation::{
+        ClipboardCommand,
         ClipboardCommand::{Copy, Cut, Paste},
-        ClipboardEffect, CommandError, Content, Direction, Presenter, Rejection,
+        ClipboardReply, CommandError, Content, Direction, Presenter, Rejection,
         SourceCommand::{Move, SelectAll, Undo},
         SourceInput,
     },
@@ -26,6 +27,27 @@ fn status(p: &Presenter) -> &'static str {
     status
 }
 
+enum ClipboardEffect<'a> {
+    WriteAndRead(&'a str),
+    Read,
+}
+
+fn exchange(
+    input: &SourceInput,
+    p: &mut Presenter,
+    command: ClipboardCommand,
+    perform: impl FnOnce(ClipboardEffect<'_>) -> Option<String>,
+) -> Result<(), CommandError> {
+    let Some(request) = p.begin_clipboard(input, command)? else {
+        return Ok(());
+    };
+    let reply = match request.write() {
+        Some(text) => perform(ClipboardEffect::WriteAndRead(text)).map(ClipboardReply::Written),
+        None => perform(ClipboardEffect::Read).map(ClipboardReply::Read),
+    };
+    p.finish_clipboard(request, reply.unwrap_or(ClipboardReply::Failed))
+}
+
 fn confirm(effect: ClipboardEffect<'_>) -> Option<String> {
     let ClipboardEffect::WriteAndRead(text) = effect else {
         panic!("expected a write");
@@ -37,8 +59,7 @@ fn confirm(effect: ClipboardEffect<'_>) -> Option<String> {
 fn copy_and_cut_require_a_selection_and_exact_confirmation() {
     for command in [Copy, Cut] {
         let mut p = source();
-        p.source_clipboard(&input(&p), command, |_| panic!("empty selection"))
-            .expect("no effect");
+        exchange(&input(&p), &mut p, command, |_| panic!("empty selection")).expect("no effect");
         p.source_command(&input(&p), SelectAll).expect("select all");
         let all = input(&p);
         assert_eq!(all.selected(), 0..SAMPLE.len());
@@ -49,7 +70,7 @@ fn copy_and_cut_require_a_selection_and_exact_confirmation() {
             Some(SAMPLE.trim_end().to_owned() + "!"),
         ] {
             assert!(
-                p.source_clipboard(&all, command, |effect| {
+                exchange(&all, &mut p, command, |effect| {
                     assert_eq!(confirm(effect).as_deref(), Some(SAMPLE));
                     result
                 })
@@ -60,8 +81,7 @@ fn copy_and_cut_require_a_selection_and_exact_confirmation() {
             assert_eq!(input(&p).text, SAMPLE);
             assert!(p.present().undo.activation.is_none());
         }
-        p.source_clipboard(&all, Copy, confirm)
-            .expect("confirmed copy");
+        exchange(&all, &mut p, Copy, confirm).expect("confirmed copy");
         assert_eq!(status(&p), initial);
         assert_eq!(input(&p).selection, all.selection);
         assert!(p.present().undo.activation.is_none());
@@ -81,7 +101,7 @@ fn reversed_unicode_cut_uses_the_live_selection_and_shared_history() {
     assert_eq!(projected.selection.head.byte, 0);
     projected.text.clear();
     projected.selection.anchor.byte = 0;
-    p.source_clipboard(&projected, Cut, |effect| {
+    exchange(&projected, &mut p, Cut, |effect| {
         let copied = confirm(effect);
         assert_eq!(copied.as_deref(), Some(value));
         copied
@@ -108,7 +128,7 @@ fn paste_rejects_bad_data_and_replaces_once_within_the_byte_budget() {
         Some("🌱".repeat(SAMPLE.len())),
     ] {
         assert!(
-            p.source_clipboard(&before, Paste, |effect| {
+            exchange(&before, &mut p, Paste, |effect| {
                 assert!(matches!(effect, ClipboardEffect::Read));
                 text
             })
@@ -120,8 +140,7 @@ fn paste_rejects_bad_data_and_replaces_once_within_the_byte_budget() {
         assert!(p.present().undo.activation.is_none());
     }
     let value = " 🌱\r\n";
-    p.source_clipboard(&before, Paste, |_| Some(value.into()))
-        .expect("paste");
+    exchange(&before, &mut p, Paste, |_| Some(value.into())).expect("paste");
     assert_eq!(input(&p).text, format!("{value}{}", &SAMPLE[1..]));
     p.source_command(&input(&p), Undo).expect("keyboard undo");
     assert_eq!(input(&p).text, SAMPLE);
@@ -132,15 +151,14 @@ fn paste_rejects_bad_data_and_replaces_once_within_the_byte_budget() {
 fn clipboard_refuses_a_split_accent_before_any_exchange() {
     let mut p = source();
     p.source_command(&input(&p), SelectAll).expect("select all");
-    p.source_clipboard(&input(&p), Paste, |_| Some("\u{301}".into()))
-        .expect("paste combining mark");
+    exchange(&input(&p), &mut p, Paste, |_| Some("\u{301}".into())).expect("paste combining mark");
     p.source_command(&input(&p), Move(Direction::Previous, false))
         .expect("move before mark");
     p.replace_source(&input(&p), "e").expect("join accent");
     let caret = input(&p);
     assert_eq!(caret.selected(), 1..1);
     assert_eq!(
-        p.source_clipboard(&caret, Paste, |_| panic!("read at split caret")),
+        exchange(&caret, &mut p, Paste, |_| panic!("read at split caret")),
         Err(CommandError::PartialGrapheme)
     );
     p.source_command(&caret, Move(Direction::Previous, true))
@@ -149,7 +167,7 @@ fn clipboard_refuses_a_split_accent_before_any_exchange() {
     assert_eq!(partial.selected(), 0..1);
     for command in [Copy, Cut, Paste] {
         assert_eq!(
-            p.source_clipboard(&partial, command, |_| panic!("clipboard exchange")),
+            exchange(&partial, &mut p, command, |_| panic!("clipboard exchange")),
             Err(CommandError::PartialGrapheme)
         );
         assert_eq!(input(&p).selection, partial.selection);
@@ -167,8 +185,7 @@ fn pasting_indentation_and_line_breaks_preserves_every_byte() {
     let mut p = source();
     p.source_command(&input(&p), SelectAll).expect("select all");
     let whitespace = "  \t\n";
-    p.source_clipboard(&input(&p), Paste, |_| Some(whitespace.into()))
-        .expect("paste whitespace");
+    exchange(&input(&p), &mut p, Paste, |_| Some(whitespace.into())).expect("paste whitespace");
     assert_eq!(input(&p).text, whitespace);
     p.source_command(&input(&p), Undo).expect("one undo");
     assert_eq!(input(&p).text, SAMPLE);
@@ -183,7 +200,7 @@ fn retired_targets_and_compositions_never_reach_the_clipboard() {
     p.cancel_source(&retired).expect("blur");
     for command in [Copy, Cut, Paste] {
         assert_eq!(
-            p.source_clipboard(&retired, command, |_| panic!("stale")),
+            exchange(&retired, &mut p, command, |_| panic!("stale")),
             Err(CommandError::Rejected(Rejection::Stale))
         );
     }
@@ -192,7 +209,7 @@ fn retired_targets_and_compositions_never_reach_the_clipboard() {
     marked.marked = None;
     for command in [Copy, Cut, Paste] {
         assert_eq!(
-            p.source_clipboard(&marked, command, |_| panic!("composing")),
+            exchange(&marked, &mut p, command, |_| panic!("composing")),
             Err(CommandError::Composing)
         );
     }
@@ -202,4 +219,66 @@ fn retired_targets_and_compositions_never_reach_the_clipboard() {
     );
     assert_eq!(input(&p).text, "あ");
     assert!(p.present().undo.activation.is_none());
+}
+
+#[test]
+fn failed_write_with_identical_old_text_and_late_cut_never_delete() {
+    let mut p = Presenter::untitled();
+    let value = "é\r\n🌱";
+    p.insert_source(&input(&p), None, value).expect("insert");
+    p.source_command(&input(&p), SelectAll).expect("select");
+    let cut = |p: &mut Presenter| {
+        p.begin_clipboard(&input(p), Cut)
+            .expect("cut")
+            .expect("selection")
+    };
+    let old = cut(&mut p);
+    assert!(
+        p.finish_clipboard(old, ClipboardReply::Read(value.into()))
+            .is_err()
+    );
+    assert_eq!(input(&p).text, value);
+    let stale = cut(&mut p);
+    p.source_command(&input(&p), Move(Direction::Previous, false))
+        .expect("collapse");
+    p.source_command(&input(&p), SelectAll)
+        .expect("select again");
+    assert!(
+        p.finish_clipboard(stale, ClipboardReply::Written(value.into()))
+            .is_err()
+    );
+    assert_eq!(input(&p).text, value);
+    let current = cut(&mut p);
+    p.finish_clipboard(current, ClipboardReply::Written(value.into()))
+        .expect("confirmed");
+    assert!(input(&p).text.is_empty());
+    p.source_command(&input(&p), Undo).expect("one undo");
+    assert_eq!(input(&p).text, value);
+}
+
+#[test]
+fn unavailable_nontext_busy_or_oversized_paste_preserves_the_original_and_redo() {
+    let mut p = Presenter::untitled();
+    p.insert_source(&input(&p), None, "A🌱B").expect("seed");
+    p.insert_source(&input(&p), None, "!").expect("edit");
+    p.source_command(&input(&p), Undo).expect("undo");
+    p.source_command(&input(&p), SelectAll).expect("select");
+    let original = input(&p);
+    for failure in [
+        ClipboardReply::Failed,
+        ClipboardReply::Unavailable,
+        ClipboardReply::Busy,
+        ClipboardReply::TooLarge,
+    ] {
+        let request = p
+            .begin_clipboard(&original, Paste)
+            .expect("start")
+            .expect("read");
+        assert!(p.finish_clipboard(request, failure).is_err());
+        assert_eq!(input(&p).selection, original.selection);
+        assert_eq!(input(&p).text, original.text);
+    }
+    p.source_command(&original, pell_views::presentation::SourceCommand::Redo)
+        .expect("kept redo");
+    assert_eq!(input(&p).text, "A🌱B!");
 }

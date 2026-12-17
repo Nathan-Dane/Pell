@@ -149,3 +149,18 @@ Windows 11 uses the installed 1.8 runtime when available. Builds without the
 metadata, machines without the runtime and unsupported backends retain system
 decorations. Verify caption hit regions, drag, Snap, resize, DPI changes,
 dirty close and the system fallback on a live desktop.
+
+## Plain text clipboard
+
+Views captures a single-use pane target and computes the paste budget after
+subtracting retained text and the original BOM. The kit retires pending work on
+focus or document changes. Only platform calls the isolated clipboard bridge.
+It uses one by-value native declaration and the existing C/C++ build toolchain.
+The transfer holds at most 8,192 UTF-8 bytes. External providers and the OS can
+materialize larger data before returning a native handle or data object. Run
+that work off the UI thread and check its length before copying.
+
+Windows keeps the clipboard open through Unicode text publication and
+readback. macOS checks the pasteboard generation. Cut requires a successful
+write, exact readback and the same live selection. Unsupported backends refuse
+the exchange. No failure authorizes a deletion.

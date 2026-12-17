@@ -27,6 +27,7 @@ pub(super) struct Editor {
     track_caret: bool,
     zoom: Zoom,
     drag: Option<drag::Drag>,
+    clipboard: Option<clipboard::Pending>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -73,11 +74,13 @@ impl Editor {
             track_caret: true,
             zoom: Zoom::default(),
             drag: None,
+            clipboard: None,
         }
     }
 
     pub(super) fn reset_viewport(&mut self) {
         self.drag = None;
+        self.clipboard = None;
         self.handler = None;
         self.bounds = None;
         self.maximum = Default::default();
@@ -90,9 +93,13 @@ impl Editor {
     }
 
     pub(super) fn reveal_change(&mut self, before: &SourceInput, after: &SourceInput) {
-        self.track_caret |= before.text != after.text
+        if before.text != after.text
             || before.selection != after.selection
-            || before.marked != after.marked;
+            || before.marked != after.marked
+        {
+            self.clipboard = None;
+            self.track_caret = true;
+        }
     }
 
     pub fn render(
@@ -236,6 +243,7 @@ impl Host {
 
     pub(super) fn end_input(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         self.editor.drag = None;
+        self.editor.clipboard = None;
         native::retire(&mut self.editor.handler, || {
             if let Screen::Example(presenter) = &mut self.screen
                 && let Some(input) = presenter.source_input()
@@ -396,7 +404,7 @@ impl Host {
         };
         if shortcut
             && !mods.shift
-            && (input.marked.is_none() || !input.clipboard_available)
+            && input.marked.is_none()
             && let Some(command) = clipboard::shortcut(&key.key)
         {
             self.clipboard(&input, command, window, cx);

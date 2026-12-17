@@ -39,8 +39,9 @@ fn run(args: &[&str]) -> Result<()> {
 // Every new workspace edge needs a deliberate ownership decision.
 fn allowed(name: &str) -> Option<&'static str> {
     Some(match name {
-        "document" | "settings" | "design" | "format-core" | "windows-caption" | "xtask" => "",
-        "platform" => "windows-caption",
+        "document" | "settings" | "design" | "format-core" | "windows-caption" | "clipboard"
+        | "xtask" => "",
+        "platform" => "windows-caption clipboard",
         "storage" | "navigation" => "document",
         "actions" => "document format-core",
         "layout" => "actions settings",

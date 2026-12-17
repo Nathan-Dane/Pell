@@ -133,7 +133,7 @@ fn bom_and_preedit_count_towards_the_limit_before_effect() {
 }
 
 #[test]
-fn clipboard_refusal_precedes_every_exchange_and_keeps_selection() {
+fn unavailable_clipboard_keeps_selection() {
     let mut editor = copy("A🌱");
     editor
         .source_command(&input(&editor), SourceCommand::SelectAll)
@@ -146,9 +146,17 @@ fn clipboard_refusal_precedes_every_exchange_and_keeps_selection() {
         ClipboardCommand::Paste,
     ] {
         assert!(
-            editor
-                .source_clipboard(&selected, command, |_| panic!("clipboard accessed"))
-                .is_err()
+            {
+                let request = editor
+                    .begin_clipboard(&selected, command)
+                    .expect("start")
+                    .expect("exchange");
+                editor.finish_clipboard(
+                    request,
+                    pell_views::presentation::ClipboardReply::Unavailable,
+                )
+            }
+            .is_err()
         );
         assert!(status(&editor).contains("Clipboard unavailable"));
         assert_eq!(input(&editor).selected(), selected.selected());
@@ -165,4 +173,36 @@ fn saving_a_copy_includes_the_immutable_prefix_once() {
         p.draft().expect("valid test fixture").text(),
         "\u{feff}\u{feff}a\r\nb\rc\n🌱"
     );
+}
+
+#[test]
+fn paste_budget_counts_the_bom_and_credit_for_replaced_text() {
+    let (mut i, action) = offer(BOM, "🌱");
+    let mut p = i.promote(action).expect("copy");
+    let request = p
+        .begin_clipboard(&input(&p), ClipboardCommand::Paste)
+        .expect("start")
+        .expect("read");
+    assert_eq!(request.byte_limit(), 8192 - 3 - 4);
+    assert!(
+        p.finish_clipboard(
+            request,
+            pell_views::presentation::ClipboardReply::Read("x".repeat(8186))
+        )
+        .is_err()
+    );
+    assert_eq!(input(&p).text, "🌱");
+    p.source_command(&input(&p), SourceCommand::SelectAll)
+        .expect("select");
+    let request = p
+        .begin_clipboard(&input(&p), ClipboardCommand::Paste)
+        .expect("start")
+        .expect("read");
+    assert_eq!(request.byte_limit(), 8189);
+    p.finish_clipboard(
+        request,
+        pell_views::presentation::ClipboardReply::Read("x".repeat(8189)),
+    )
+    .expect("fits");
+    assert_eq!(p.draft().expect("draft").text().len(), 8192);
 }

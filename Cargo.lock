@@ -3611,6 +3611,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "pell-clipboard"
+version = "0.0.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "pell-design"
 version = "0.0.0"
 
@@ -3700,6 +3707,7 @@ version = "0.0.0"
 dependencies = [
  "gpui",
  "gpui_platform",
+ "pell-clipboard",
  "pell-windows-caption",
  "raw-window-handle",
 ]

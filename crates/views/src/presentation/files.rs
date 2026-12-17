@@ -31,6 +31,7 @@ impl CreateSequence {
 }
 
 pub struct Draft {
+    baseline: Option<CreateSequence>,
     snapshot: Snapshot,
     decision: Option<CloseRequest>,
     bytes: String,
@@ -55,6 +56,7 @@ impl Presenter {
             return None;
         }
         Some(Draft {
+            baseline: e.session.saved.as_ref().map(|saved| saved.sequence),
             snapshot: e.session.actions.snapshot(),
             decision: e.close,
             bytes: format!("{}{}", e.session.prefix(), e.session.text()),
@@ -79,10 +81,16 @@ impl Presenter {
             && e.pane.composition.is_none()
     }
 
-    /// A delayed write must never clear newer changes or authorize a different close.
+    /// Synchronous acknowledgment only. Background creates use a CreateReceipt
+    /// ordered at dispatch, even if the document has since changed.
     #[must_use]
     pub fn saved(&mut self, draft: Draft, path: PathBuf) -> bool {
-        if !self.accepts_draft(&draft) {
+        let Model::Editor(e) = &self.0 else {
+            return false;
+        };
+        if !self.accepts_draft(&draft)
+            || e.session.saved.as_ref().map(|s| s.sequence) != draft.baseline
+        {
             return false;
         }
         // A synchronous baseline also supersedes any outstanding writes.

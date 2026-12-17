@@ -396,10 +396,13 @@ fn dispatch_order_survives_reverse_execution_and_window_id_restart() {
         save_new: |_, _| Ok(()),
         ..FILES
     };
+    let stale = p.draft().expect("before first create");
     let old = job(90, Document(&p), true, "old");
     let first = job(91, Document(&p), true, "first");
     let first = receipt(first.execute(files), 91, "first", &p);
     assert!(first.record(&mut p));
+    assert!(!p.saved(stale, "stale".into()));
+    assert_eq!(p.destination(), Some(Path::new("first")));
     p.insert_source(&p.source_input().expect("input"), None, "!")
         .expect("edit");
     let fresh = job(1, Document(&p), true, "new").execute(files);

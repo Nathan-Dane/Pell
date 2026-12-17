@@ -37,7 +37,10 @@ fn editable_copy_separates_one_bom_and_refuses_raw_spans() -> io::Result<()> {
     for (input, expected) in [
         (b"".as_slice(), Some((b"".as_slice(), ""))),
         (bom, Some((bom, ""))),
-        ("\u{feff}\u{feff}\t日".as_bytes(), Some((bom, "\u{feff}\t日"))),
+        (
+            "\u{feff}\u{feff}\t日".as_bytes(),
+            Some((bom, "\u{feff}\t日")),
+        ),
         (b"text\xf0\x9f", None),
         (b"text\0", None),
         (b"text\xc2\x85", None),

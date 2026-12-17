@@ -238,7 +238,27 @@ impl Editor {
         }
     }
 
+    pub(super) fn check_edit(&self, snapshot: Snapshot, edit: EditIntent) -> Result<(), Rejection> {
+        if self.pane.composition.is_some() {
+            return Err(Rejection::Stale);
+        }
+        match edit {
+            EditIntent::History(command)
+                if !command.is_available(&self.session.actions, snapshot)? =>
+            {
+                Err(Rejection::EmptyHistory)
+            }
+            EditIntent::Toggle(_)
+                if self.pane.in_source() || snapshot != self.session.actions.snapshot() =>
+            {
+                Err(Rejection::Stale)
+            }
+            _ => Ok(()),
+        }
+    }
+
     pub fn edit(&mut self, snapshot: Snapshot, edit: EditIntent) -> Result<EditOutcome, Rejection> {
+        self.check_edit(snapshot, edit)?;
         let outcome = dispatch(&mut self.session.actions, snapshot, edit)?;
         self.pane
             .observe(&outcome)

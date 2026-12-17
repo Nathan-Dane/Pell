@@ -3,6 +3,7 @@ use super::{
     Selection, editor::Mark, en,
 };
 use crate::source::Target;
+use pell_actions::HistoryCommand;
 use std::{ops::Range, sync::Arc};
 
 /// Capture when queuing input. Read again for every event, even before repaint.
@@ -253,17 +254,15 @@ impl Presenter {
                 let newline = editor.session.newline();
                 return self.replace_source(input, newline).map_err(Into::into);
             }
-            SourceCommand::Undo => {
-                return editor
-                    .edit(editor.session.actions.snapshot(), EditIntent::Undo)
-                    .map(|_| ())
-                    .map_err(Into::into);
-            }
-            SourceCommand::Redo => {
-                return editor
-                    .edit(editor.session.actions.snapshot(), EditIntent::Redo)
-                    .map(|_| ())
-                    .map_err(Into::into);
+            SourceCommand::Undo | SourceCommand::Redo => {
+                let history = if matches!(command, SourceCommand::Undo) {
+                    HistoryCommand::Undo
+                } else {
+                    HistoryCommand::Redo
+                };
+                let snapshot = editor.session.actions.snapshot();
+                editor.edit(snapshot, EditIntent::History(history))?;
+                return Ok(());
             }
         }
         editor.pane.finish_input();

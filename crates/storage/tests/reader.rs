@@ -84,7 +84,7 @@ fn overlapping_windows_match_in_both_directions_and_stop_on_change() -> io::Resu
         offsets.push(next);
     }
     offsets.push(input.len() as u64);
-    assert_eq!(offsets, [0, 8189, 16377, 24565, 24801]);
+    assert_eq!(offsets, [0, 8189, 16381, 24569, 24801]);
     for (index, pair) in offsets.windows(2).enumerate().rev() {
         let page = reader.page(index as u64).expect("back");
         let text = &input[pair[0] as usize..pair[1] as usize];

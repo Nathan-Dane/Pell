@@ -80,21 +80,13 @@ impl Host {
         }
         self.press = None;
         self.end_input(window, cx);
-        if let Screen::Example(p) = &mut self.screen
-            && let Some(request) = p.request_new()
-        {
-            self.show_confirmation(request, window, cx);
-            cx.notify();
-            return;
-        }
-        self.start_untitled(window, cx);
+        self.request_leave(pell_views::operations::Continuation::New, None, window, cx);
     }
 
     pub(super) fn start_untitled(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.files.is_none() && matches!(self.screen, Screen::Inspection(_)) {
             pell_platform::guard_close(window, cx, Host::request_close);
         }
-        self.dialog = None;
         self.press = None;
         self.note_focus = None;
         self.tab_navigation = false;

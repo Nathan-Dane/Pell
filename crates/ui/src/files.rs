@@ -1,6 +1,7 @@
 //! One modal operation per window. Keep the old screen until a replacement is ready.
 use super::{ButtonKind, Host, Palette, Screen, button};
 use gpui::{Context, Div, FocusHandle, Role, Window, div, prelude::*, px, rgb};
+use pell_views::operations::{Continuation, Transition};
 use pell_views::presentation::{
     Intent,
     files::{Draft, Opened, labels as text},
@@ -210,46 +211,42 @@ impl Host {
             }
             Outcome::Read(next) => {
                 let previous = panel.previous.clone();
-
                 self.panel = None;
-                self.staged = Some(next);
-                if let Screen::Example(p) = &mut self.screen
-                    && let Some(request) = p.request_new()
-                {
-                    window.focus(&previous, cx);
-                    self.show_confirmation(request, window, cx);
-                } else {
-                    self.finish_new(window, cx);
-                }
+                self.request_leave(Continuation::Open(next), Some(previous), window, cx);
             }
             Outcome::Written(draft, path) => {
-                if let Screen::Example(p) = &mut self.screen
-                    && p.saved(draft, path)
-                {
-                    self.panel = None;
-                    if let Some(dialog) = self.dialog.take() {
-                        if dialog.request.is_new() {
-                            self.finish_new(window, cx)
-                        } else {
-                            pell_platform::close(window);
+                if let Screen::Example(p) = &mut self.screen {
+                    if let Some(mut dialog) = self.dialog.take() {
+                        match dialog.decision.saved(p, draft, path) {
+                            Transition::Proceed(next) => {
+                                self.panel = None;
+                                self.proceed(next, window, cx);
+                                return;
+                            }
+                            Transition::Confirm(decision) => {
+                                dialog.decision = decision;
+                                self.dialog = Some(dialog);
+                            }
+                            Transition::Stay => unreachable!("a save cannot cancel a decision"),
                         }
-                    } else {
+                    } else if p.saved(draft, path) {
+                        self.panel = None;
                         self.focus_editor(window, cx);
+                        return;
                     }
-                } else {
-                    panel.message = text::STALE;
-                    window.focus(&panel.focus, cx);
                 }
+                panel.message = text::STALE;
+                window.focus(&panel.focus, cx);
             }
         }
     }
 
-    pub(super) fn finish_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(next) = self.staged.take() else {
-            self.start_untitled(window, cx);
-            return;
-        };
-        self.dialog = None;
+    pub(super) fn install_opened(
+        &mut self,
+        next: Opened,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.note_focus = None;
         self.press = None;
         self.editor.reset_viewport();

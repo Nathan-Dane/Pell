@@ -46,21 +46,21 @@ impl Presenter {
         command: ClipboardCommand,
     ) -> Result<Option<ClipboardRequest>, CommandError> {
         let editor = self.checked_editor(input)?;
-        if editor.composition.is_some() {
+        if editor.pane.composition.is_some() {
             return Err(CommandError::Composing);
         }
-        let selection = editor.pane.selection();
+        let selection = editor.pane.source.selection();
         let start = selection.anchor.byte;
         let end = selection.head.byte;
         if start == end && command != ClipboardCommand::Paste {
             return Ok(None);
         }
-        let text = editor.session.document().content();
-        let limit = editor.limit();
+        let text = editor.session.actions.document().content();
+        let limit = editor.session.limit();
         if !grapheme::is_boundary(text, start, limit)?
             || (start != end && !grapheme::is_boundary(text, end, limit)?)
         {
-            editor.message = Some(en::PARTIAL_CHARACTER);
+            editor.pane.message = Some(en::PARTIAL_CHARACTER);
             return Err(CommandError::PartialGrapheme);
         }
         // Never trust the caller's public display fields as clipboard data.
@@ -72,7 +72,7 @@ impl Presenter {
             limit: limit - retained,
         };
         if request.write().is_some_and(ambiguous) {
-            editor.message = Some(en::COPY_FAILED);
+            editor.pane.message = Some(en::COPY_FAILED);
             return Err(Rejection::InvalidRange.into());
         }
         Ok(Some(request))
@@ -85,7 +85,7 @@ impl Presenter {
     ) -> Result<(), CommandError> {
         use ClipboardReply::*;
         let editor = self.checked_editor(&request.input)?;
-        if editor.composition.is_some() {
+        if editor.pane.composition.is_some() {
             return Err(CommandError::Composing);
         }
         let error = match (request.command, reply) {
@@ -100,7 +100,7 @@ impl Presenter {
                 en::PASTE_FAILED
             }
             (ClipboardCommand::Paste, Read(_) | TooLarge) => {
-                if editor.source_only() {
+                if editor.session.source_only() {
                     en::COPY_LIMIT
                 } else {
                     en::TOO_LONG
@@ -108,7 +108,7 @@ impl Presenter {
             }
             (ClipboardCommand::Paste, _) => en::PASTE_FAILED,
             (command, Written(value)) if request.write() == Some(value.as_str()) => {
-                editor.message = None;
+                editor.pane.message = None;
                 if command == ClipboardCommand::Cut {
                     self.replace_source(&request.input, "")?;
                 }
@@ -116,7 +116,7 @@ impl Presenter {
             }
             _ => en::COPY_FAILED,
         };
-        editor.message = Some(error);
+        editor.pane.message = Some(error);
         Err(Rejection::InvalidRange.into())
     }
 }

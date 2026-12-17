@@ -95,18 +95,19 @@ impl Presenter {
         let Model::Editor(editor) = &mut self.0 else {
             return None;
         };
-        let snapshot = editor.session.snapshot();
+        let snapshot = editor.session.actions.snapshot();
         if let Some(request) = editor.close
             && request.snapshot == snapshot
         {
             return Some(request);
         }
         editor.close = editor
+            .session
             .modified()
             .then(|| CloseRequest::new(snapshot, destination));
-        if editor.close.is_some() && editor.in_source() {
+        if editor.close.is_some() && editor.pane.in_source() {
             editor.cancel_mark();
-            editor.refresh_target();
+            editor.pane.refresh_target();
         }
         editor.close
     }
@@ -134,6 +135,7 @@ impl Presenter {
             return false;
         }
         editor.close = None;
-        matches!(answer, CloseAnswer::Discard) && request.snapshot == editor.session.snapshot()
+        matches!(answer, CloseAnswer::Discard)
+            && request.snapshot == editor.session.actions.snapshot()
     }
 }

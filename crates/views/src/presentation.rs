@@ -176,12 +176,12 @@ impl Presenter {
             return false;
         };
         let snapshot = match action {
-            Action::Source(Some(snapshot), source) if source != editor.in_source() => snapshot,
-            Action::Edit(_, EditIntent::Toggle(_)) if editor.in_source() => return false,
+            Action::Source(Some(snapshot), source) if source != editor.pane.in_source() => snapshot,
+            Action::Edit(_, EditIntent::Toggle(_)) if editor.pane.in_source() => return false,
             Action::New(snapshot) | Action::Edit(snapshot, _) => snapshot,
             _ => return false,
         };
-        editor.close.is_none() && snapshot == editor.session.snapshot()
+        editor.close.is_none() && snapshot == editor.session.actions.snapshot()
     }
 
     pub fn gallery(state: Gallery) -> Self {
@@ -190,14 +190,14 @@ impl Presenter {
 
     pub fn title(&self) -> &'static str {
         match &self.0 {
-            Model::Editor(editor) if editor.is_untitled() => {
-                if editor.modified() {
+            Model::Editor(editor) if editor.session.is_untitled() => {
+                if editor.session.modified() {
                     en::MODIFIED
                 } else {
                     en::UNTITLED
                 }
             }
-            Model::Editor(editor) if editor.source_only() => en::COPY_TITLE,
+            Model::Editor(editor) if editor.session.source_only() => en::COPY_TITLE,
             Model::Editor(_) => en::TITLE,
             Model::Gallery(_) => gallery::TITLE,
         }
@@ -206,13 +206,13 @@ impl Presenter {
     pub fn activate(&mut self, Intent(action): Intent) {
         match (&mut self.0, action) {
             (Model::Editor(editor), Action::Source(Some(snapshot), value))
-                if snapshot == editor.session.snapshot() =>
+                if snapshot == editor.session.actions.snapshot() =>
             {
                 editor.switch(value)
             }
             (Model::Editor(editor), Action::Edit(snapshot, edit)) => {
                 if editor.edit(snapshot, edit).is_err() {
-                    editor.message = Some(en::CONFLICT);
+                    editor.pane.message = Some(en::CONFLICT);
                 }
             }
             (Model::Gallery(state), Action::Source(None, value)) => state.source = value,
@@ -286,14 +286,14 @@ impl Presenter {
                 },
             },
             Model::Editor(editor) => {
-                let snapshot = editor.session.snapshot();
-                let doc = editor.session.document();
-                let text = editor.text();
-                let available = !editor.source_only() && editor::note_available(&text);
-                let modes = if editor.source_only() {
+                let snapshot = editor.session.actions.snapshot();
+                let doc = editor.session.actions.document();
+                let text = editor.session.text();
+                let available = !editor.session.source_only() && editor::note_available(&text);
+                let modes = if editor.session.source_only() {
                     Vec::new()
                 } else {
-                    let mut controls = modes(editor.in_source(), Some(snapshot));
+                    let mut controls = modes(editor.pane.in_source(), Some(snapshot));
                     if !available {
                         controls[0].activation = None;
                     }
@@ -318,17 +318,17 @@ impl Presenter {
                         Some(Action::New(snapshot)),
                     )),
                     identity: self.file_identity(),
-                    status_is_refusal: editor.message.is_some(),
-                    notice: Some(if editor.saved.is_some() {
+                    status_is_refusal: editor.pane.message.is_some(),
+                    notice: Some(if editor.session.saved.is_some() {
                         en::SAVED_NOTICE
-                    } else if editor.source_only() {
+                    } else if editor.session.source_only() {
                         en::COPY_NOTICE
                     } else {
                         en::SAMPLE_NOTICE
                     }),
                     modes,
                     undo: history("undo", en::UNDO, doc.can_undo(), EditIntent::Undo),
-                    content: if editor.in_source() {
+                    content: if editor.pane.in_source() {
                         Content::Source { text, redo, status }
                     } else {
                         Content::Note {

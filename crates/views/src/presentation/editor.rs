@@ -13,11 +13,19 @@ pub(super) struct Mark {
 }
 
 pub(super) struct Editor {
+    pub(super) session: EditorSession,
+    pub(super) pane: PaneState,
+    pub(super) close: Option<super::CloseRequest>,
+}
+
+pub(super) struct EditorSession {
+    pub(super) actions: Session,
     origin: Origin,
     pub(super) saved: Option<super::files::Saved>,
-    pub session: Session,
-    pub(super) close: Option<super::CloseRequest>,
-    pub(super) pane: Pane,
+}
+
+pub(super) struct PaneState {
+    pub(super) source: Pane,
     pub(super) composition: Option<Mark>,
     // A queued selection needs the same freshness check as a replacement.
     // Leaving Source retires the handle even if nothing else changed.
@@ -73,24 +81,29 @@ impl Presenter {
     }
 
     fn editor(session: Session, origin: Origin) -> Self {
-        let mut editor = Editor {
+        let session = EditorSession {
+            actions: session,
             origin,
             saved: None,
-            pane: Pane::new(&session),
-            session,
-            close: None,
+        };
+        let mut pane = PaneState {
+            source: Pane::new(&session.actions),
             active: None,
             composition: None,
             message: None,
         };
-        if editor.source_only() {
-            editor.refresh_target();
+        if session.source_only() {
+            pane.refresh_target();
         }
-        Self(Model::Editor(Box::new(editor)))
+        Self(Model::Editor(Box::new(Editor {
+            session,
+            pane,
+            close: None,
+        })))
     }
 }
 
-impl Editor {
+impl EditorSession {
     pub fn is_untitled(&self) -> bool {
         matches!(self.origin, Origin::Untitled)
     }
@@ -107,7 +120,7 @@ impl Editor {
 
     /// Only committed bytes count. Undo can restore the baseline at a new revision.
     pub(super) fn modified(&self) -> bool {
-        let content = self.session.document().content();
+        let content = self.actions.document().content();
         let mut remaining = self.baseline();
         if content.len_bytes() != remaining.len() {
             return true;
@@ -151,67 +164,80 @@ impl Editor {
     }
 
     pub fn text(&self) -> String {
-        crate::bounded_text(&self.session, self.limit()).expect("edits respect the size limit")
+        crate::bounded_text(&self.actions, self.limit()).expect("edits respect the size limit")
     }
+}
 
+impl PaneState {
     pub fn in_source(&self) -> bool {
         self.active.is_some()
     }
 
     pub(super) fn refresh_target(&mut self) {
-        self.active = Some(Arc::new(self.pane.target()));
+        self.active = Some(Arc::new(self.source.target()));
     }
 
+    pub(super) fn finish_input(&mut self) {
+        self.refresh_target();
+        self.message = None;
+    }
+}
+
+impl Editor {
     pub fn switch(&mut self, source: bool) {
-        if self.source_only() || source == self.in_source() {
+        if self.session.source_only() || source == self.pane.in_source() {
             return;
         }
         if source {
-            self.refresh_target();
-        } else if note_available(&self.text()) {
+            self.pane.refresh_target();
+        } else if note_available(&self.session.text()) {
             self.cancel_mark();
-            self.active = None;
+            self.pane.active = None;
         }
-        self.message = None;
+        self.pane.message = None;
     }
 
     pub(super) fn cancel_mark(&mut self) {
-        if let Some(mark) = self.composition.take() {
+        if let Some(mark) = self.pane.composition.take() {
             self.pane
-                .cancel_composition(&self.session, &mark.handle)
+                .source
+                .cancel_composition(&self.session.actions, &mark.handle)
                 .expect("editor owns the active mark");
             self.pane
-                .select(&self.session, mark.original)
+                .source
+                .select(&self.session.actions, mark.original)
                 .expect("the mark belongs to the unchanged snapshot");
         }
     }
 
     pub fn edit(&mut self, snapshot: Snapshot, edit: EditIntent) -> Result<(), Rejection> {
-        let outcome = dispatch(&mut self.session, snapshot, edit)?;
-        self.composition = None;
+        let outcome = dispatch(&mut self.session.actions, snapshot, edit)?;
+        self.pane.composition = None;
         self.pane
+            .source
             .observe(&outcome)
             .expect("editor delivers each external edit in order");
-        if self.in_source() {
-            self.refresh_target();
-        } else if !note_available(&self.text()) {
+        if self.pane.in_source() {
+            self.pane.refresh_target();
+        } else if !note_available(&self.session.text()) {
             self.switch(true);
         }
-        self.message = None;
+        self.pane.message = None;
         Ok(())
     }
 
     pub fn status(&self, available: bool) -> &'static str {
-        self.message
-            .unwrap_or(if self.saved.is_some() || self.is_untitled() {
+        self.pane.message.unwrap_or(
+            if self.session.saved.is_some() || self.session.is_untitled() {
                 en::DRAFT_STATUS
-            } else if self.source_only() {
+            } else if self.session.source_only() {
                 en::COPY_TITLE
             } else if available {
                 en::SAMPLE
             } else {
                 en::SOURCE_ONLY
-            })
+            },
+        )
     }
 }
 

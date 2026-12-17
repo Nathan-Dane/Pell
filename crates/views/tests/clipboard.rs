@@ -255,3 +255,30 @@ fn failed_write_with_identical_old_text_and_late_cut_never_delete() {
     p.source_command(&input(&p), Undo).expect("one undo");
     assert_eq!(input(&p).text, value);
 }
+
+#[test]
+fn unavailable_nontext_busy_or_oversized_paste_preserves_the_original_and_redo() {
+    let mut p = Presenter::untitled();
+    p.insert_source(&input(&p), None, "A🌱B").expect("seed");
+    p.insert_source(&input(&p), None, "!").expect("edit");
+    p.source_command(&input(&p), Undo).expect("undo");
+    p.source_command(&input(&p), SelectAll).expect("select");
+    let original = input(&p);
+    for failure in [
+        ClipboardReply::Failed,
+        ClipboardReply::Unavailable,
+        ClipboardReply::Busy,
+        ClipboardReply::TooLarge,
+    ] {
+        let request = p
+            .begin_clipboard(&original, Paste)
+            .expect("start")
+            .expect("read");
+        assert!(p.finish_clipboard(request, failure).is_err());
+        assert_eq!(input(&p).selection, original.selection);
+        assert_eq!(input(&p).text, original.text);
+    }
+    p.source_command(&original, pell_views::presentation::SourceCommand::Redo)
+        .expect("kept redo");
+    assert_eq!(input(&p).text, "A🌱B!");
+}

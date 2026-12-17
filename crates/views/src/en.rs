@@ -26,6 +26,7 @@ pub const COPY_NOTICE: &str = "Save As to keep a copy · No recovery";
 pub const COPY_TITLE: &str = "Source · Temporary copy";
 pub const COPY_EDITOR: &str = "Temporary copy source editor";
 pub const COPY_LIMIT: &str = "This edit would exceed 8,192 UTF-8 bytes.";
+pub const CLIPBOARD_BUSY: &str = "Clipboard busy. Try again.";
 pub const CLIPBOARD_UNAVAILABLE: &str = "Clipboard unavailable on this system.";
 pub const LOADING: &str = "Loading…";
 pub const EMPTY: &str = "Empty file";

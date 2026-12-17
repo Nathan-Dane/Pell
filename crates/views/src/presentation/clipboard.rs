@@ -32,6 +32,7 @@ pub enum ClipboardReply {
     TooLarge,
     Failed,
     Unavailable,
+    Busy,
 }
 
 fn ambiguous(text: &str) -> bool {
@@ -88,6 +89,7 @@ impl Presenter {
             return Err(CommandError::Composing);
         }
         let error = match (request.command, reply) {
+            (_, Busy) => en::CLIPBOARD_BUSY,
             (_, Unavailable) => en::CLIPBOARD_UNAVAILABLE,
             (ClipboardCommand::Paste, Read(value)) if value.len() <= request.limit => {
                 if !ambiguous(&value) {

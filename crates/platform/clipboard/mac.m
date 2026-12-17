@@ -16,6 +16,7 @@ Text pell_text(intptr_t owner, int32_t limit, Text input) {
                 generation = [board clearContents];
                 if (![board setString:text forType:NSPasteboardTypeString]) return result;
             }
+            if (board.changeCount != generation) return result;
             NSArray<NSPasteboardItem *> *items = board.pasteboardItems;
             if (items.count != 1) return result;
             NSPasteboardItem *item = items.firstObject;
@@ -23,6 +24,7 @@ Text pell_text(intptr_t owner, int32_t limit, Text input) {
                 [item.types containsObject:NSPasteboardTypeFileURL] ||
                 [item.types containsObject:NSPasteboardTypePNG] ||
                 [item.types containsObject:NSPasteboardTypeTIFF]) return result;
+            if (board.changeCount != generation) return result;
             NSData *data = [item dataForType:NSPasteboardTypeString];
             if (!data || board.changeCount != generation) return result;
             if (data.length > (NSUInteger)limit) {

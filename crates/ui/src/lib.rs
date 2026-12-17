@@ -67,6 +67,9 @@ fn launch(title: &'static str, screen: Screen) {
         let mut host = Host {
             #[cfg(target_os = "macos")]
             lights: None,
+            caption: pell_platform::caption(window),
+            #[cfg(windows)]
+            caption_key: None,
             last_title: title,
             tab_navigation: false,
             dialog: None,
@@ -95,6 +98,9 @@ fn launch(title: &'static str, screen: Screen) {
 type ControlId = (&'static str, usize);
 
 struct Host {
+    caption: pell_platform::Caption,
+    #[cfg(windows)]
+    caption_key: Option<(gpui::Size<gpui::Pixels>, f32, bool, bool)>,
     last_title: &'static str,
     #[cfg(target_os = "macos")]
     lights: Option<gpui::Pixels>,
@@ -450,9 +456,15 @@ fn heading(title: &'static str) -> Stateful<Div> {
 
 impl Render for Host {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(windows)]
+        self.sync_caption(window, cx);
+        #[cfg(not(windows))]
+        {
+            self.caption = pell_platform::caption(window);
+        }
         #[cfg(target_os = "macos")]
         if !window.is_fullscreen() {
-            let left = chrome::Chrome::new(window).edge
+            let left = self.chrome(window).edge
                 + px(if window.viewport_size().width <= px(630.) {
                     5.
                 } else {
@@ -483,7 +495,7 @@ impl Render for Host {
                 cx.notify();
                 cx.stop_propagation();
             }));
-        chrome::window(content, window)
+        chrome::window(content, window, self.caption)
     }
 }
 

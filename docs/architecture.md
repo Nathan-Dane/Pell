@@ -129,3 +129,21 @@ Use pane-local bounds for paint, hit testing, accessible positions and input
 coordinates. Include overlay clearance in the scroll extent so the first and
 last items can be revealed without shrinking the viewport. Keep document
 bytes, history and command validation in the existing session layers.
+
+## Native caption overlays
+
+The kit mounts every renderer across the client. Only stationary controls and
+caret clearance use native exclusions. macOS keeps its traffic lights. On
+Windows the platform asks AppWindow to extend the client and draws no buttons.
+The system manages their size, tracking and actions. The native window title
+remains available to assistive technology even with the title strip hidden.
+
+For Windows x64 MSVC builds, run `./crates/platform/windows/prepare.ps1`
+in PowerShell before building. It verifies a pinned Microsoft Windows App SDK
+InteractiveExperiences package and caches build metadata under LocalAppData.
+Cargo invokes C++/WinRT from the Windows 11 SDK offline. The platform alone
+calls the caption bridge. No runtime is installed by the build or the app.
+Windows 11 uses the installed 1.8 runtime when available. Builds without the
+metadata, machines without the runtime and unsupported backends retain system
+decorations. Verify caption hit regions, drag, Snap, resize, DPI changes,
+dirty close and the system fallback on a live desktop.

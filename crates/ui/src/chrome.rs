@@ -1,5 +1,4 @@
-//! The operating system draws all caption buttons. Only native Mac traffic
-//! lights occupy space inside the client, above the document viewport.
+//! Platform controls occupy overlay space only. The client always fills the window.
 use super::window_palette;
 use gpui::{Div, MouseButton, Pixels, Stateful, Window, div, prelude::*, px, rgb};
 use pell_platform::Caption;
@@ -10,6 +9,7 @@ const LIGHTS: f32 = 60.;
 
 #[derive(Clone, Copy)]
 pub(super) struct Chrome {
+    pub trailing: Pixels,
     pub leading: Pixels,
     pub show_identity: bool,
     pub depth: Pixels,
@@ -20,11 +20,7 @@ pub(super) struct Chrome {
 }
 
 impl Chrome {
-    pub fn new(window: &Window) -> Self {
-        Self::layout(pell_platform::caption(window), window.viewport_size().width)
-    }
-
-    fn layout(caption: Caption, width: Pixels) -> Self {
+    pub(super) fn layout(caption: Caption, width: Pixels) -> Self {
         let (edge, gap, button) = if width <= px(630.) {
             (4., 3., 26.)
         } else if width <= px(930.) {
@@ -40,33 +36,48 @@ impl Chrome {
         // Leave room for a leading action and a trailing view island at minimum width.
         let left = leading + px(64.);
         let right = (width - px(114. + DRAG)).max(left);
+        let (trailing, depth, show_identity) = match caption {
+            Caption::System => (px(edge), px(0.), !cfg!(windows)),
+            Caption::TrafficLights => (px(edge), px(HEIGHT), true),
+            Caption::Overlay { right, height } => (right + px(gap), height, true),
+        };
         Self {
+            trailing,
             edge: px(edge),
             gap: px(gap),
             button: px(button),
             leading,
-            show_identity: !cfg!(target_os = "windows"),
-            depth: px(if caption == Caption::System {
-                0.
-            } else {
-                HEIGHT
-            }),
+            show_identity,
+            depth,
             drag_left: ((width - px(DRAG)) / 2.).clamp(left, right),
         }
     }
 }
 
-pub(super) fn window(content: Stateful<Div>, window: &Window) -> Div {
+pub(super) fn window(content: Stateful<Div>, window: &Window, caption: Caption) -> Div {
     let root = div()
         .relative()
         .size_full()
         .overflow_hidden()
         .child(content);
-    let caption = pell_platform::caption(window);
+    if let Caption::Overlay { right, height } = caption {
+        // Keep scrolled content legible beside the system-owned glyphs.
+        return root.child(
+            div()
+                .absolute()
+                .top_0()
+                .right_0()
+                .w(right)
+                .h(height)
+                .bg(rgb(window_palette(window).paper))
+                .rounded_bl(px(10.))
+                .block_mouse_except_scroll(),
+        );
+    }
     if caption == Caption::System {
         return root;
     }
-    let layout = Chrome::new(window);
+    let layout = Chrome::layout(caption, window.viewport_size().width);
     let drag = div()
         .absolute()
         .top_0()
@@ -127,5 +138,68 @@ fn header_buttons_follow_window_width_without_affecting_the_document() {
             );
             assert!(frame.drag_left + px(DRAG + 100.) <= px(width));
         }
+    }
+}
+
+impl super::Host {
+    pub(super) fn chrome(&self, window: &Window) -> Chrome {
+        Chrome::layout(self.caption, window.viewport_size().width)
+    }
+
+    #[cfg(windows)]
+    pub(super) fn sync_caption(&mut self, window: &Window, cx: &mut gpui::Context<Self>) {
+        let key = (
+            window.viewport_size(),
+            window.scale_factor(),
+            window.is_maximized(),
+            window.is_fullscreen(),
+        );
+        if self.caption_key == Some(key) {
+            return;
+        }
+        self.caption_key = Some(key);
+        if window.is_fullscreen() {
+            self.caption = Caption::System;
+            return;
+        }
+        let host = cx.weak_entity();
+        // Changes to the nonclient area can synchronously resize this window.
+        // Leave the render pass and release the entity before calling the OS.
+        window.defer(cx, move |window, cx| {
+            if window.is_fullscreen() || host.upgrade().is_none() {
+                return;
+            }
+            let width = window.viewport_size().width;
+            let gap = Chrome::layout(Caption::System, width).gap;
+            let caption = pell_platform::extend_caption(
+                window,
+                gpui::size(px(DRAG), px(28.)),
+                px(106.) + gap,
+            );
+            let _ = host.update(cx, |host, cx| {
+                if host.caption_key == Some(key) && host.caption != caption {
+                    host.caption = caption;
+                    cx.notify();
+                }
+            });
+        });
+    }
+}
+
+#[test]
+fn native_overlay_excludes_only_its_measured_width() {
+    for (width, gap) in [(430., 3.), (740., 7.), (1024., 10.)] {
+        let native = Caption::Overlay {
+            right: px(120.5),
+            height: px(28.),
+        };
+        let frame = Chrome::layout(native, px(width));
+        let stock = Chrome::layout(Caption::System, px(width));
+        assert_eq!(frame.leading, px(0.));
+        assert_eq!(frame.trailing, px(120.5 + gap));
+        assert_eq!(frame.depth, px(28.));
+        assert!(frame.show_identity);
+        assert_eq!((frame.edge, frame.button), (stock.edge, stock.button));
+        assert!(px(width) - frame.trailing - px(96.) > frame.edge + frame.button + px(8. + DRAG));
     }
 }

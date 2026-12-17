@@ -3700,6 +3700,8 @@ version = "0.0.0"
 dependencies = [
  "gpui",
  "gpui_platform",
+ "pell-windows-caption",
+ "raw-window-handle",
 ]
 
 [[package]]
@@ -3730,6 +3732,13 @@ version = "0.0.0"
 dependencies = [
  "pell-actions",
  "pell-navigation",
+]
+
+[[package]]
+name = "pell-windows-caption"
+version = "0.0.0"
+dependencies = [
+ "cc",
 ]
 
 [[package]]

@@ -669,15 +669,24 @@ mod tests {
         assert!(current.activation.is_some());
         assert!(press.release(&presenter, current.id, true).is_none());
         assert!(view_press.release(&presenter, note.id, true).is_none());
-        let held = Press {
+        let held = || Press {
             id: current.id,
             intent: current.activation.expect("current undo"),
         };
+        assert!(held().release(&presenter, current.id, false).is_none());
         let input = presenter.source_input().expect("source");
         presenter
             .mark_source(&input, None, "文", None)
             .expect("preedit");
-        assert!(held.release(&presenter, current.id, false).is_none());
+        let mut press = Some(held());
+        let focus = AccessibleFocus::Button(current.activation.expect("previously available"));
+        assert!(!focus.begin(&presenter, false, &mut press));
+        assert!(
+            press
+                .expect("held")
+                .release(&presenter, current.id, true)
+                .is_none()
+        );
         assert!(presenter.source_input().expect("source").marked.is_some());
     }
 

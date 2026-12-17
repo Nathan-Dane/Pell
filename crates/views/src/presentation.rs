@@ -18,7 +18,7 @@ pub use inspection::{
 };
 pub use lines::{SourceRow, source_rows};
 pub use pell_actions::Rejection;
-use pell_actions::Snapshot;
+use pell_actions::{HistoryCommand, Snapshot};
 
 #[derive(Default)]
 pub struct Gallery {
@@ -175,13 +175,16 @@ impl Presenter {
         let Model::Editor(editor) = &self.0 else {
             return false;
         };
+        if editor.close.is_some() {
+            return false;
+        }
         let snapshot = match action {
             Action::Source(Some(snapshot), source) if source != editor.pane.in_source() => snapshot,
-            Action::Edit(_, EditIntent::Toggle(_)) if editor.pane.in_source() => return false,
-            Action::New(snapshot) | Action::Edit(snapshot, _) => snapshot,
+            Action::Edit(snapshot, edit) => return editor.check_edit(snapshot, edit).is_ok(),
+            Action::New(snapshot) => snapshot,
             _ => return false,
         };
-        editor.close.is_none() && snapshot == editor.session.actions.snapshot()
+        snapshot == editor.session.actions.snapshot()
     }
 
     pub fn gallery(state: Gallery) -> Self {
@@ -211,7 +214,7 @@ impl Presenter {
                 editor.switch(value)
             }
             (Model::Editor(editor), Action::Edit(snapshot, edit)) => {
-                if editor.edit(snapshot, edit).is_err() {
+                if editor.close.is_some() || editor.edit(snapshot, edit).is_err() {
                     editor.pane.message = Some(en::CONFLICT);
                 }
             }
@@ -287,7 +290,6 @@ impl Presenter {
             },
             Model::Editor(editor) => {
                 let snapshot = editor.session.actions.snapshot();
-                let doc = editor.session.actions.document();
                 let text = editor.session.text();
                 let available = !editor.session.source_only() && editor::note_available(&text);
                 let modes = if editor.session.source_only() {
@@ -299,15 +301,17 @@ impl Presenter {
                     }
                     controls
                 };
-                let history = |id, label, available: bool, edit| {
+                let history = |id, label, command| {
+                    let action = Action::Edit(snapshot, EditIntent::History(command));
                     Control::new(
                         id,
                         label,
                         State::Normal,
-                        available.then_some(Action::Edit(snapshot, edit)),
+                        self.accepts_document_intent(Intent(action))
+                            .then_some(action),
                     )
                 };
-                let redo = history("redo", en::REDO, doc.can_redo(), EditIntent::Redo);
+                let redo = history("redo", en::REDO, HistoryCommand::Redo);
                 let status = editor.status(available);
                 Presentation {
                     dark: false,
@@ -327,7 +331,7 @@ impl Presenter {
                         en::SAMPLE_NOTICE
                     }),
                     modes,
-                    undo: history("undo", en::UNDO, doc.can_undo(), EditIntent::Undo),
+                    undo: history("undo", en::UNDO, HistoryCommand::Undo),
                     content: if editor.pane.in_source() {
                         Content::Source { text, redo, status }
                     } else {

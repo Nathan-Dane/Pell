@@ -2,7 +2,7 @@ use pell_actions::Session;
 use pell_views::{
     SAMPLE,
     presentation::{
-        Affinity, Anchor, CommandError,
+        Affinity, Anchor, CommandError, Content,
         Direction::{Next, Previous},
         Presenter,
         Rejection::{InvalidRange, Stale},
@@ -234,22 +234,40 @@ fn directed_source() -> (Presenter, Selection) {
 }
 
 #[test]
-fn undo_remaps_the_directed_selection_displaced_by_preedit() {
-    let mut p = source();
-    p.replace_source(&input(&p), "🌱").expect("prefix");
-    let selection = directed_selection("🌱".len());
-    p.select_source(&input(&p), selection).expect("backwards");
-    p.mark_source(&input(&p), Some(2..3), "日", None)
-        .expect("mark the heading marker");
+fn preedit_blocks_both_history_routes_without_consuming_redo() {
+    let mut p = Presenter::untitled();
+    p.replace_source(&input(&p), "a🌱").expect("first edit");
+    p.replace_source(&input(&p), "!").expect("second edit");
+    p.source_command(&input(&p), Undo).expect("undo second");
+    let view = p.present();
+    let Content::Source { redo, .. } = view.content else {
+        panic!("source");
+    };
+    let undo = view.undo.activation.expect("undo first");
+    let redo = redo.activation.expect("redo second");
+    p.mark_source(&input(&p), Some(0..1), "日", None)
+        .expect("mark");
     let pending = input(&p);
-    p.activate(p.present().undo.activation.expect("undo prefix"));
-    let restored = input(&p);
-    assert_eq!(restored.text, SAMPLE);
-    assert!(restored.marked.is_none());
-    assert_eq!(restored.selection, directed_selection(0));
-    assert_eq!(p.unmark_source(&pending), Err(Stale));
-    p.source_command(&restored, Redo).expect("redo prefix");
-    assert_eq!(input(&p).selection, selection);
+    let view = p.present();
+    assert!(view.undo.activation.is_none());
+    assert!(matches!(view.content, Content::Source { redo, .. } if redo.activation.is_none()));
+    for (intent, command) in [(undo, Undo), (redo, Redo)] {
+        assert!(!p.accepts_document_intent(intent));
+        p.activate(intent);
+        assert_eq!(
+            p.source_command(&pending, command),
+            Err(CommandError::Composing)
+        );
+        let current = input(&p);
+        assert_eq!(current.text, "日🌱");
+        assert_eq!(current.marked, pending.marked);
+        assert_eq!(current.selection, pending.selection);
+    }
+    p.cancel_source(&pending).expect("same live mark");
+    assert_eq!(input(&p).text, "a🌱");
+    assert_eq!(input(&p).selected(), 5..5);
+    p.source_command(&input(&p), Redo).expect("preserved redo");
+    assert_eq!(input(&p).text, "a🌱!");
 }
 
 #[test]

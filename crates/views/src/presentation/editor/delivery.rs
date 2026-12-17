@@ -1,5 +1,6 @@
 use super::*;
 use crate::source::{Affinity, Anchor};
+use pell_actions::HistoryCommand;
 
 fn after(byte: usize) -> Anchor {
     Anchor {
@@ -72,7 +73,7 @@ fn two_bindings_share_one_history_and_retire_only_displaced_marks() -> Result<()
     let reader = presenter.source_input().expect("restored");
     assert_eq!(reader.selection, backwards(6));
     let editor = presenter.checked_editor(&reader)?;
-    let undo = editor.edit(change.snapshot(), EditIntent::Undo)?;
+    let undo = editor.edit(change.snapshot(), EditIntent::History(HistoryCommand::Undo))?;
     writer.observe(&undo)?;
     assert_eq!(editor.session.text(), "aøz");
     assert!(!editor.session.actions.document().can_undo());
@@ -81,11 +82,47 @@ fn two_bindings_share_one_history_and_retire_only_displaced_marks() -> Result<()
 
     // Redo from the other binding, keeping just one visible pane.
     let mut reader = std::mem::replace(&mut editor.pane, writer);
-    let redo = editor.edit(undo.snapshot(), EditIntent::Redo)?;
+    let redo = editor.edit(undo.snapshot(), EditIntent::History(HistoryCommand::Redo))?;
     reader.observe(&redo)?;
     assert_eq!(editor.session.text(), "a🌱z");
     assert!(!editor.session.actions.document().can_redo());
     assert_eq!(editor.pane.source.selection(), Selection::caret(after(5)));
     assert_eq!(reader.source.selection(), backwards(6));
+    Ok(())
+}
+
+#[test]
+fn undo_remaps_the_directed_selection_displaced_by_preedit() -> Result<(), Rejection> {
+    let mut presenter = Presenter::source_fixture();
+    let input = |p: &Presenter| p.source_input().expect("source");
+    presenter.replace_source(&input(&presenter), "🌱")?;
+    let directed = |offset| Selection {
+        anchor: Anchor {
+            byte: offset + 6,
+            affinity: Affinity::Before,
+        },
+        head: after(offset + 4),
+    };
+    let selection = directed("🌱".len());
+    presenter.select_source(&input(&presenter), selection)?;
+    presenter.mark_source(&input(&presenter), Some(2..3), "日", None)?;
+    let pending = input(&presenter);
+
+    // Another writer's accepted undo must reach even a composing pane.
+    let editor = presenter.checked_editor(&pending)?;
+    let actions = &mut editor.session.actions;
+    let snapshot = actions.snapshot();
+    let undo = HistoryCommand::Undo.execute(actions, snapshot)?;
+    editor.pane.observe(&undo)?;
+
+    let restored = input(&presenter);
+    assert_eq!(restored.text, SAMPLE);
+    assert!(restored.marked.is_none());
+    assert_eq!(restored.selection, directed(0));
+    assert_eq!(presenter.unmark_source(&pending), Err(Rejection::Stale));
+    presenter
+        .source_command(&restored, crate::presentation::SourceCommand::Redo)
+        .expect("redo prefix");
+    assert_eq!(input(&presenter).selection, selection);
     Ok(())
 }

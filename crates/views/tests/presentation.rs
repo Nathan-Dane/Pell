@@ -1,7 +1,8 @@
 use pell_actions::Session;
 use pell_views::SAMPLE;
 use pell_views::presentation::{
-    Affinity, Anchor, Content, Intent, Line, Presenter, Rejection, Selection, SourceInput, State,
+    Affinity, Anchor, CommandError, Content, Intent, Line, Presenter, Rejection, Selection,
+    SourceCommand, SourceInput, State,
 };
 
 fn source() -> Presenter {
@@ -39,6 +40,57 @@ fn redo(presenter: &mut Presenter) {
         _ => panic!("expected sample"),
     };
     presenter.activate(redo.activation.expect("redo"));
+}
+
+#[test]
+fn history_keeps_the_displayed_session_and_revision() {
+    let mut p = Presenter::untitled();
+    let mut other = Presenter::untitled();
+    for editor in [&mut p, &mut other] {
+        editor
+            .replace_source(&input(editor), "a🌱")
+            .expect("single edit");
+    }
+    let first = input(&p);
+    let undo_first = p.present().undo.activation.expect("undo");
+    assert!(p.accepts_document_intent(undo_first));
+    assert!(!other.accepts_document_intent(undo_first));
+    other.activate(undo_first);
+    assert!(other.present().status_is_refusal);
+    assert_eq!(input(&other).text, "a🌱");
+    assert_eq!(
+        other.source_command(&first, SourceCommand::Undo),
+        Err(CommandError::Rejected(Rejection::Stale))
+    );
+
+    p.activate(undo_first);
+    assert_eq!(input(&p).text, "");
+    assert!(p.present().undo.activation.is_none());
+    assert_eq!(
+        p.source_command(&input(&p), SourceCommand::Undo),
+        Err(CommandError::Rejected(Rejection::EmptyHistory))
+    );
+    p.source_command(&input(&p), SourceCommand::Redo)
+        .expect("one redo");
+    assert_eq!(input(&p).text, "a🌱");
+    assert!(!p.accepts_document_intent(undo_first));
+    p.activate(undo_first);
+    assert!(p.present().status_is_refusal);
+    assert_eq!(
+        p.source_command(&first, SourceCommand::Undo),
+        Err(CommandError::Rejected(Rejection::Stale))
+    );
+    assert_eq!(input(&p).text, "a🌱");
+    assert_eq!(input(&p).selection, first.selection);
+    p.source_command(&input(&p), SourceCommand::Undo)
+        .expect("fresh undo");
+    assert_eq!(input(&p).text, "");
+    redo(&mut p);
+    assert_eq!(input(&p).text, "a🌱");
+    assert_eq!(
+        p.source_command(&input(&p), SourceCommand::Redo),
+        Err(CommandError::Rejected(Rejection::EmptyHistory))
+    );
 }
 
 #[test]

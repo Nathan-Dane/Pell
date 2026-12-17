@@ -207,6 +207,18 @@ impl Host {
 
     fn place_caret(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.editor.focus, cx);
+        // WM_CHAR can arrive without a key event to flush the focus change.
+        // Install the new handler after mouse dispatch releases the host,
+        // before Windows delivers the next message. Never reuse the old one.
+        #[cfg(windows)]
+        if self.editor.handler.is_none() {
+            let focus = self.editor.focus.clone();
+            window.defer(cx, move |window, cx| {
+                if window.is_window_active() && focus.is_focused(window) {
+                    window.draw(cx).clear(cx);
+                }
+            });
+        }
         let Some(input) = self.input(window) else {
             return;
         };

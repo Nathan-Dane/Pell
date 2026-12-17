@@ -49,6 +49,9 @@ pub(super) fn listen(host: &Entity<Host>, window: &mut Window) {
                     .is_some_and(|d| d.pointer.is_some())
                 {
                     host.drag_to(event.position, false, window, cx);
+                } else {
+                    host.editor.track_caret = true;
+                    cx.notify();
                 }
                 host.editor.drag = None;
             });
@@ -69,7 +72,7 @@ fn step(bounds: Bounds<Pixels>, pos: Point<Pixels>) -> Point<Pixels> {
 }
 
 impl Host {
-    fn drag_to(
+    pub(super) fn drag_to(
         &mut self,
         pos: Point<Pixels>,
         tick: bool,

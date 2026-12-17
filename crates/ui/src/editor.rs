@@ -326,6 +326,9 @@ impl Host {
             if editor.active(window) {
                 window.invalidate_character_coordinates();
             }
+            if editor.drag.is_some() {
+                self.drag_to(event.position, false, window, cx);
+            }
             cx.notify();
         }
         cx.stop_propagation();
@@ -353,6 +356,11 @@ impl Host {
             .input(window)
             .filter(|i| i.marked.is_none())
             .map(drag::Drag::new);
+        // Keep the pressed row under the pointer until this becomes
+        // either a completed click or an intentional drag.
+        if self.editor.drag.is_some() {
+            self.editor.track_caret = false;
+        }
     }
 
     fn move_to(&mut self, byte: usize, extend: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -438,6 +446,7 @@ impl Host {
                     let layout = Layout::new(&input, bounds, &self.editor, window);
                     let byte = layout.vertical(input.selection.head.byte, key.key == "up");
                     self.move_to(byte, mods.shift, window, cx);
+                    self.editor.track_caret = true;
                     window.prevent_default();
                     cx.stop_propagation();
                     return;
@@ -447,9 +456,13 @@ impl Host {
         } else {
             return;
         };
+        let reveal = matches!(command, LineEdge(..) | DocumentEdge(..) | Move(..));
+        let mut accepted = false;
         self.update_input(window, cx, |p, input| {
-            let _ = p.source_command(input, command);
+            accepted = p.source_command(input, command).is_ok();
         });
+        // Even a stationary Home or End must recover a scrolled-away caret.
+        self.editor.track_caret |= accepted && reveal;
         window.prevent_default();
         cx.stop_propagation();
     }

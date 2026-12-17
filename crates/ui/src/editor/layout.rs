@@ -354,6 +354,25 @@ mod tests {
     }
 
     #[test]
+    fn pressing_beside_history_keeps_the_row_fixed_until_click_release() {
+        let bounds = Bounds::new(Point::default(), size(px(430.), px(390.)));
+        let insets = Insets {
+            above: px(67.),
+            below: px(74.),
+            ..Default::default()
+        };
+        let maximum = point(px(0.), px(800.));
+        let caret = point(px(64.), px(352.));
+        let offset = point(px(0.), px(100.));
+        let resolve =
+            |offset, caret| scroll_position(offset, maximum, bounds, insets, caret, px(HEIGHT));
+        assert_eq!(resolve(offset, None), offset);
+        let wheel = offset + point(px(0.), px(3. * HEIGHT));
+        assert_eq!(resolve(wheel, None), wheel);
+        assert_eq!(resolve(offset, Some(caret)).y, px(160.));
+    }
+
+    #[test]
     fn idle_scroll_keeps_terminal_empty_row_until_caret_moves() {
         let bounds = Bounds::new(point(px(30.), px(50.)), size(px(430.), px(390.)));
         let insets = Insets {

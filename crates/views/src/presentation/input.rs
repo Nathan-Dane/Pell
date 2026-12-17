@@ -256,11 +256,13 @@ impl Presenter {
             SourceCommand::Undo => {
                 return editor
                     .edit(editor.session.actions.snapshot(), EditIntent::Undo)
+                    .map(|_| ())
                     .map_err(Into::into);
             }
             SourceCommand::Redo => {
                 return editor
                     .edit(editor.session.actions.snapshot(), EditIntent::Redo)
+                    .map(|_| ())
                     .map_err(Into::into);
             }
         }
@@ -371,10 +373,7 @@ impl Presenter {
         };
         let pane = &mut editor.pane;
         let actions = &mut editor.session.actions;
-        let original = pane
-            .composition
-            .as_ref()
-            .map_or(pane.source.selection(), |mark| mark.original);
+        let original = pane.original_selection();
         let result = if let Some(mark) = &pane.composition {
             pane.source.commit_composition(actions, &mark.handle, value)
         } else {

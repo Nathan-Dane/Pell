@@ -3,6 +3,7 @@ mod layout;
 mod native;
 
 use super::{Host, LIGHT, Screen};
+use gpui::accesskit::{Node, NodeId, TextPosition, TextSelection};
 use gpui::{
     Bounds, Context, CursorStyle, Div, ElementInputHandler, FocusHandle, KeyDownEvent, MouseButton,
     MouseDownEvent, Pixels, Point, Role, Window, canvas, div, prelude::*, px, rgb,
@@ -10,7 +11,7 @@ use gpui::{
 use layout::Layout;
 use native::Native;
 use pell_views::presentation::{
-    Affinity, Anchor, Direction, Presenter, Selection, SourceCommand, SourceInput,
+    Affinity, Anchor, Direction, Presenter, Selection, SourceCommand, SourceInput, source_rows,
 };
 
 pub(super) struct Editor {
@@ -52,7 +53,7 @@ impl Editor {
         let focus = self.focus.clone();
         let label = input.label;
         let selection = input.selection;
-        let value = gpui::SharedString::from(input.text.clone());
+        let value = gpui::SharedString::from(accessible_text(&input.text));
         let surface = canvas(
             |_, _, _| (),
             move |bounds, (), window, cx| {
@@ -104,51 +105,65 @@ impl Editor {
     }
 }
 
+// AccessKit recognizes LF and CRLF as hard breaks. Project lone CR as LF
+// in both the parent and its runs, preserving byte and UTF-16 offsets.
+fn accessible_text(text: &str) -> String {
+    let mut value = String::with_capacity(text.len());
+    for row in source_rows(text) {
+        if &text[row.end..row.next] == "\r" {
+            value.push_str(&text[row.start..row.end]);
+            value.push('\n');
+        } else {
+            value.push_str(&text[row.start..row.next]);
+        }
+    }
+    value
+}
+
 // AccessKit positions refer to characters in text runs, not UTF-16 offsets.
-// Report the projected selection, including the empty row after a final LF.
 // This supplies readback only, without advertising SetTextSelection support.
 fn report_selection(builder: &mut gpui::A11ySubtreeBuilder, text: &str, selection: Selection) {
-    use gpui::accesskit::{Node, TextPosition, TextSelection};
-    let mut start = 0;
-    for (row, line) in text.split('\n').enumerate() {
-        let end = start + line.len();
-        let next = (end + 1).min(text.len());
+    let reported = text_runs(text, selection, |index, node| {
+        let id = builder.synthetic_node_id(index);
+        builder.push_child(id, node).then_some(id)
+    });
+    if let Some(selection) = reported {
+        builder.parent_node().set_text_selection(selection);
+    }
+}
+
+fn text_runs(
+    text: &str,
+    selection: Selection,
+    mut push: impl FnMut(usize, Node) -> Option<NodeId>,
+) -> Option<TextSelection> {
+    let mut anchor = None;
+    let mut focus = None;
+    for (index, row) in source_rows(text).enumerate() {
+        let line = &text[row.start..row.end];
         let mut lengths: Vec<_> = line.chars().map(|ch| ch.len_utf8() as u8).collect();
-        if next > end {
-            if line.ends_with('\r') {
-                lengths.pop();
-                lengths.push(2);
-            } else {
-                lengths.push(1);
-            }
+        if row.next > row.end {
+            lengths.push((row.next - row.end) as u8);
         }
         let mut node = Node::new(Role::TextRun);
-        node.set_value(&text[start..next]);
+        node.set_value(&text[row.start..row.next]);
         node.set_character_lengths(lengths);
-        let id = builder.synthetic_node_id(row);
-        if !builder.push_child(id, node) {
-            return;
-        }
-        start = next;
-    }
-    let position = |anchor: Anchor| {
-        let prefix = &text[..anchor.byte];
-        let line = prefix.rsplit('\n').next().unwrap_or_default();
-        let line = if text[anchor.byte..].starts_with('\n') {
-            line.strip_suffix('\r').unwrap_or(line)
-        } else {
-            line
+        let id = push(index, node)?;
+        let position = |byte: usize| TextPosition {
+            node: id,
+            character_index: line[..row.column(byte)].chars().count(),
         };
-        TextPosition {
-            node: builder.synthetic_node_id(prefix.matches('\n').count()),
-            character_index: line.chars().count(),
+        if anchor.is_none() && !row.precedes(selection.anchor.byte) {
+            anchor = Some(position(selection.anchor.byte));
         }
-    };
-    let selection = TextSelection {
-        anchor: position(selection.anchor),
-        focus: position(selection.head),
-    };
-    builder.parent_node().set_text_selection(selection);
+        if focus.is_none() && !row.precedes(selection.head.byte) {
+            focus = Some(position(selection.head.byte));
+        }
+    }
+    Some(TextSelection {
+        anchor: anchor?,
+        focus: focus?,
+    })
 }
 
 fn at(byte: usize) -> Anchor {
@@ -320,5 +335,37 @@ impl Host {
         });
         window.prevent_default();
         cx.stop_propagation();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accessible_runs_expose_hard_breaks_and_keep_directed_positions() {
+        let value = accessible_text("🌱\r\nx\ry\n");
+        assert_eq!(value, "🌱\r\nx\ny\n");
+        let selection = Selection {
+            anchor: at(8),
+            head: at(5),
+        };
+        let mut runs = Vec::new();
+        let reported = text_runs(&value, selection, |index, node| {
+            runs.push(node);
+            Some(NodeId(index as u64))
+        })
+        .expect("selection");
+        assert_eq!(runs.len(), 4);
+        assert_eq!(runs[0].value(), Some("🌱\r\n"));
+        assert_eq!(runs[0].character_lengths(), &[4, 2]);
+        assert_eq!(runs[1].value(), Some("x\n"));
+        assert_eq!(runs[1].character_lengths(), &[1, 1]);
+        assert_eq!(runs[2].value(), Some("y\n"));
+        assert_eq!(runs[3].value(), Some(""));
+        assert_eq!(reported.anchor.node, NodeId(2));
+        assert_eq!(reported.anchor.character_index, 0);
+        assert_eq!(reported.focus.node, NodeId(0));
+        assert_eq!(reported.focus.character_index, 1);
     }
 }

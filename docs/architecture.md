@@ -21,6 +21,14 @@ authority, apply a single undo group and notify typed subscribers. Drop
 stale results. Save through storage after rechecking disk identity. Never
 rewrite a file to change views. Keep recovery separate from saved state.
 
+Replace, Undo and Redo return the resulting revision, bound to the session
+as a snapshot in actions and in-process MCP. A delta describes the full
+replacement in half-open UTF-8 byte ranges. Read `old` against the supplied
+snapshot and `new` against the result. Insertions have an empty old range,
+deletions an empty new range. Undo swaps the ranges and Redo restores their
+direction. An identical replacement succeeds without a delta and preserves
+the revision and redo history. Refusals leave text and history unchanged.
+
 A control accepts state and emits intent. Keyboard, menus and authorized
 MCP clients use shared actions. Consent stays human-controlled. Keep
 shortcuts customizable and detect context conflicts. The gallery should

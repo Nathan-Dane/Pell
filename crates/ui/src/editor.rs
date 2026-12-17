@@ -478,13 +478,19 @@ impl Host {
                         return;
                     };
                     let layout = Layout::new(&input, bounds, &self.editor, window);
-                    let (byte, column) = layout.vertical(
+                    let (byte, column, page_y) = layout.vertical(
                         input.selection.head.byte,
                         matches!(key.key.as_str(), "up" | "pageup"),
                         matches!(key.key.as_str(), "pageup" | "pagedown"),
                         self.editor.preferred_x,
                     );
                     self.move_to(byte, mods.shift, window, cx);
+                    if let Some(y) = page_y
+                        && y != self.editor.offset.y
+                    {
+                        self.editor.offset.y = y;
+                        window.invalidate_character_coordinates();
+                    }
                     self.editor.preferred_x = Some(column);
                     self.editor.track_caret = true;
                     window.prevent_default();

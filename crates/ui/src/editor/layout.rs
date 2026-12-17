@@ -85,6 +85,10 @@ fn page_rows(visible: Pixels, height: Pixels) -> usize {
     ((visible / height) as usize).saturating_sub(1).max(1)
 }
 
+fn page_offset(offset: Pixels, maximum: Pixels, from: usize, to: usize, height: Pixels) -> Pixels {
+    (offset + height * (to as f32 - from as f32)).clamp(px(0.), maximum)
+}
+
 // Walk glyphs once, matching ShapedLine::x_for_index without a scan per
 // character. AccessKit consumes physical bounds and run-relative advances.
 fn describe(
@@ -249,7 +253,7 @@ impl Layout {
         up: bool,
         page: bool,
         goal: Option<Pixels>,
-    ) -> (usize, Pixels) {
+    ) -> (usize, Pixels, Option<Pixels>) {
         let i = self.row(byte);
         let x = goal.unwrap_or_else(|| self.position(byte).x - self.origin(i).x);
         let count = if page {
@@ -270,7 +274,8 @@ impl Layout {
         } else {
             self.closest(next, self.origin(next).x + x)
         };
-        (target, x)
+        let scroll = page.then(|| page_offset(self.offset.y, self.maximum.y, i, next, self.height));
+        (target, x, scroll)
     }
 
     pub(super) fn describe_row(&self, index: usize, node: &mut gpui::accesskit::Node, scale: f32) {
@@ -361,6 +366,19 @@ impl Layout {
 mod tests {
     use super::*;
     use pell_design::SOURCE_LINE_HEIGHT as HEIGHT;
+
+    #[test]
+    fn paging_keeps_the_caret_row_at_its_original_height_until_clamped() {
+        let line = px(26.4);
+        let rows = page_rows(px(250.), line);
+        assert_eq!(rows, 8);
+        let maximum = px(900.);
+        let y = page_offset(px(0.), maximum, 0, rows, line);
+        assert_eq!(y, line * 8.);
+        assert_eq!(page_offset(y, maximum, rows, 0, line), px(0.));
+        assert_eq!(page_offset(px(890.), maximum, 40, 42, line), maximum);
+        assert_eq!(page_offset(px(1.), maximum, 2, 0, line), px(0.));
+    }
 
     #[test]
     fn text_run_geometry_tracks_zoom_scale_scroll_and_crlf() {

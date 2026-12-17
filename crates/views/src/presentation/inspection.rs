@@ -1,4 +1,4 @@
-use super::{Action, Control, Intent, State, en};
+use super::{Action, Control, Intent, Presenter, State, en};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -8,9 +8,29 @@ pub enum SourceSpan {
 }
 
 pub struct SourcePage {
+    /// Detached prefix and body admitted by the reader for this exact page.
+    pub editable: Option<(&'static [u8], String)>,
     pub offset: u64,
     pub spans: Vec<SourceSpan>,
     pub more: bool,
+}
+
+impl SourcePage {
+    fn matches_copy(&self, prefix: &[u8], body: &str) -> bool {
+        if self.more || self.offset != 0 {
+            return false;
+        }
+        let text: &str = match self.spans.as_slice() {
+            [] => "",
+            [SourceSpan::Text(text)] => text,
+            _ => return false,
+        };
+        text.len() <= 4096
+            && match text.strip_prefix('\u{feff}') {
+                Some(rest) => prefix == "\u{feff}".as_bytes() && rest == body,
+                None => prefix.is_empty() && text == body,
+            }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -35,7 +55,13 @@ pub struct Delivery(ReadEffect, ResultPage);
 
 impl ReadEffect {
     pub fn execute(mut self) -> Delivery {
-        let result = (self.read)(self.index);
+        let mut result = (self.read)(self.index);
+        if let Ok(page) = &mut result
+            && let Some((prefix, body)) = &page.editable
+            && (self.index != 0 || !page.matches_copy(prefix, body))
+        {
+            page.editable = None;
+        }
         Delivery(self, result)
     }
 }
@@ -49,6 +75,7 @@ pub struct Inspection {
 }
 
 pub struct InspectionView<'a> {
+    pub edit_copy: Option<(Control, &'static str)>,
     pub title: &'static str,
     pub navigation: [Control; 2],
     pub status: String,
@@ -113,6 +140,20 @@ impl Inspection {
         }
     }
 
+    /// Consume the offer once and drop the reader, including its path and handle.
+    pub fn promote(&mut self, Intent(action): Intent) -> Option<Presenter> {
+        let Action::EditCopy(current) = action else {
+            return None;
+        };
+        if current != self.ticket {
+            return None;
+        }
+        let (prefix, body) = self.result.as_mut()?.as_mut().ok()?.editable.take()?;
+        self.ticket = ticket();
+        self.read = None;
+        Some(Presenter::temporary(prefix, body))
+    }
+
     pub fn present(&self) -> InspectionView<'_> {
         let mut spans: &[SourceSpan] = &[];
         let mut previous = None;
@@ -154,6 +195,18 @@ impl Inspection {
             )
         };
         InspectionView {
+            edit_copy: self.result.as_ref().and_then(|result| {
+                result.as_ref().ok()?.editable.as_ref()?;
+                Some((
+                    Control::new(
+                        "edit-copy",
+                        en::EDIT_COPY,
+                        State::Normal,
+                        Some(Action::EditCopy(self.ticket)),
+                    ),
+                    en::COPY_NOTICE,
+                ))
+            }),
             title: en::READ_ONLY,
             navigation: [
                 button("previous", en::PREVIOUS, previous),
@@ -178,6 +231,7 @@ mod tests {
         let stale = old.take_read().expect("initial").execute();
         let mut current = Inspection::new(|index| {
             Ok(SourcePage {
+                editable: Some((&[], "x".into())),
                 offset: index * 4096,
                 spans: vec![SourceSpan::Text("x".into())],
                 more: index == 0,
@@ -188,11 +242,13 @@ mod tests {
         assert_eq!(current.present().status, en::LOADING);
         assert!(current.take_read().is_none());
         assert!(current.deliver(first));
+        assert!(current.present().edit_copy.is_none());
         let next = current.present().navigation[1].activation.expect("next");
         current.activate(next);
         assert!(current.present().spans.is_empty());
         let second = current.take_read().expect("next").execute();
         assert!(current.deliver(second));
+        assert!(current.present().edit_copy.is_none());
         current.activate(next);
         assert!(current.take_read().is_none());
         assert!(current.present().navigation[0].activation.is_some());

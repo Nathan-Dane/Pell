@@ -1,4 +1,4 @@
-use super::{Model, Presenter, SAMPLE, Snapshot, en};
+use super::{Model, Presenter, Snapshot, en};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Keep the request from the displayed confirmation, including across redraws.
@@ -38,12 +38,12 @@ impl CloseRequest {
 
 impl Presenter {
     pub fn is_editable(&self) -> bool {
-        matches!(self.0, Model::Sample(_))
+        matches!(self.0, Model::Editor(_))
     }
 
     pub fn pending_close(&self) -> Option<CloseRequest> {
         match &self.0 {
-            Model::Sample(sample) => sample.close,
+            Model::Editor(editor) => editor.close,
             Model::Gallery(_) => None,
         }
     }
@@ -52,29 +52,33 @@ impl Presenter {
     /// here, outside the input path, independently of undo depth or preedit.
     #[must_use = "a pending confirmation must keep the window open"]
     pub fn request_close(&mut self) -> Option<CloseRequest> {
-        let Model::Sample(sample) = &mut self.0 else {
+        let Model::Editor(editor) = &mut self.0 else {
             return None;
         };
-        let snapshot = sample.session.snapshot();
-        if let Some(request) = sample.close
+        let snapshot = editor.session.snapshot();
+        if let Some(request) = editor.close
             && request.snapshot == snapshot
         {
             return Some(request);
         }
-        sample.close = (sample.text() != SAMPLE).then(|| CloseRequest::new(snapshot));
-        sample.close
+        editor.close = (editor.text() != editor.baseline()).then(|| CloseRequest::new(snapshot));
+        if editor.close.is_some() && editor.in_source() {
+            editor.cancel_mark();
+            editor.refresh_target();
+        }
+        editor.close
     }
 
     /// Consume only this request. A late reply cannot dismiss a newer prompt.
     #[must_use]
     pub fn answer_close(&mut self, request: &CloseRequest, answer: CloseAnswer) -> bool {
-        let Model::Sample(sample) = &mut self.0 else {
+        let Model::Editor(editor) = &mut self.0 else {
             return false;
         };
-        if sample.close != Some(*request) {
+        if editor.close != Some(*request) {
             return false;
         }
-        sample.close = None;
-        matches!(answer, CloseAnswer::Discard) && request.snapshot == sample.session.snapshot()
+        editor.close = None;
+        matches!(answer, CloseAnswer::Discard) && request.snapshot == editor.session.snapshot()
     }
 }

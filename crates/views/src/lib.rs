@@ -8,11 +8,13 @@ use pell_actions::{Edit, EditOutcome, Rejection, Session, Snapshot};
 pub const SAMPLE: &str = include_str!("weekend.md");
 const SAMPLE_LIMIT: usize = SAMPLE.len() * 2;
 
-// Only the bundled presenter flattens text. Allow small fixture edits while
-// refusing a larger document before allocating or resolving task labels.
 fn sample_text(session: &Session) -> Result<String, Rejection> {
+    bounded_text(session, SAMPLE_LIMIT)
+}
+
+fn bounded_text(session: &Session, limit: usize) -> Result<String, Rejection> {
     let content = session.document().content();
-    if content.len_bytes() > SAMPLE_LIMIT {
+    if content.len_bytes() > limit {
         return Err(Rejection::InvalidRange);
     }
     Ok(content.chunks(0..content.len_bytes())?.collect())

@@ -174,6 +174,10 @@ fn at(byte: usize) -> Anchor {
 }
 
 impl Host {
+    pub(super) fn focus_editor(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_control(&self.editor.focus, window, cx);
+    }
+
     pub(super) fn end_input(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         native::retire(&mut self.editor.handler, || {
             if let Screen::Example(presenter) = &mut self.screen
@@ -181,7 +185,7 @@ impl Host {
             {
                 presenter
                     .cancel_source(&input)
-                    .expect("current sample input");
+                    .expect("current source input");
                 cx.notify();
             }
         });
@@ -294,9 +298,6 @@ impl Host {
         let Some(input) = self.input(window) else {
             return;
         };
-        if input.marked.is_some() {
-            return;
-        }
         let shortcut = if cfg!(target_os = "macos") {
             mods.platform && !mods.control
         } else {
@@ -304,11 +305,15 @@ impl Host {
         };
         if shortcut
             && !mods.shift
+            && (input.marked.is_none() || !input.clipboard_available)
             && let Some(command) = clipboard::shortcut(&key.key)
         {
             self.clipboard(&input, command, window, cx);
             window.prevent_default();
             cx.stop_propagation();
+            return;
+        }
+        if input.marked.is_some() {
             return;
         }
         let command = if shortcut {

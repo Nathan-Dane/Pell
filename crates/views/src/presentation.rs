@@ -37,8 +37,14 @@ enum Model {
 pub struct Intent(Action);
 
 impl Intent {
+    pub fn is_new(self) -> bool {
+        matches!(self.0, Action::New(_) | Action::NewInspection(_))
+    }
     pub fn is_document(self) -> bool {
-        matches!(self.0, Action::Edit(..) | Action::Source(Some(_), _))
+        matches!(
+            self.0,
+            Action::New(_) | Action::Edit(..) | Action::Source(Some(_), _)
+        )
     }
 
     /// Late inspection clicks must not interrupt the editor's live composition.
@@ -49,6 +55,8 @@ impl Intent {
 
 #[derive(Clone, Copy)]
 enum Action {
+    New(Snapshot),
+    NewInspection(u64),
     Source(Option<Snapshot>, bool),
     Edit(Snapshot, EditIntent),
     Dark(bool),
@@ -82,9 +90,17 @@ impl Control {
     }
 }
 
+pub struct NoteIdentity {
+    pub name: &'static str,
+    pub title: &'static str,
+    pub modified: bool,
+}
+
 pub struct Presentation {
     pub dark: bool,
     pub modes: Vec<Control>,
+    pub new_note: Option<Control>,
+    pub identity: Option<NoteIdentity>,
     /// Persistent disclosure, independent of status messages and command availability.
     pub notice: Option<&'static str>,
     /// Whether the current status explains a refused action.
@@ -161,7 +177,7 @@ impl Presenter {
         let snapshot = match action {
             Action::Source(Some(snapshot), source) if source != editor.in_source() => snapshot,
             Action::Edit(_, EditIntent::Toggle(_)) if editor.in_source() => return false,
-            Action::Edit(snapshot, _) => snapshot,
+            Action::New(snapshot) | Action::Edit(snapshot, _) => snapshot,
             _ => return false,
         };
         editor.close.is_none() && snapshot == editor.session.snapshot()
@@ -173,7 +189,14 @@ impl Presenter {
 
     pub fn title(&self) -> &'static str {
         match &self.0 {
-            Model::Editor(editor) if editor.is_copy() => en::COPY_TITLE,
+            Model::Editor(editor) if editor.is_untitled() => {
+                if editor.session.document().content().len_bytes() == 0 {
+                    en::UNTITLED
+                } else {
+                    en::MODIFIED
+                }
+            }
+            Model::Editor(editor) if editor.source_only() => en::COPY_TITLE,
             Model::Editor(_) => en::TITLE,
             Model::Gallery(_) => gallery::TITLE,
         }
@@ -221,6 +244,8 @@ impl Presenter {
         };
         match &self.0 {
             Model::Gallery(state) => Presentation {
+                new_note: None,
+                identity: None,
                 status_is_refusal: false,
                 notice: None,
                 dark: state.dark,
@@ -263,8 +288,8 @@ impl Presenter {
                 let snapshot = editor.session.snapshot();
                 let doc = editor.session.document();
                 let text = editor.text();
-                let available = !editor.is_copy() && editor::note_available(&text);
-                let modes = if editor.is_copy() {
+                let available = !editor.source_only() && editor::note_available(&text);
+                let modes = if editor.source_only() {
                     Vec::new()
                 } else {
                     let mut controls = modes(editor.in_source(), Some(snapshot));
@@ -285,8 +310,19 @@ impl Presenter {
                 let status = editor.status(available);
                 Presentation {
                     dark: false,
+                    new_note: Some(Control::new(
+                        "new-note",
+                        en::NEW,
+                        State::Normal,
+                        Some(Action::New(snapshot)),
+                    )),
+                    identity: editor.is_untitled().then(|| NoteIdentity {
+                        name: en::UNTITLED,
+                        title: self.title(),
+                        modified: !text.is_empty(),
+                    }),
                     status_is_refusal: editor.message.is_some(),
-                    notice: Some(if editor.is_copy() {
+                    notice: Some(if editor.source_only() {
                         en::COPY_NOTICE
                     } else {
                         en::SAMPLE_NOTICE

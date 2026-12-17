@@ -47,6 +47,14 @@ impl Editor {
         }
     }
 
+    pub(super) fn reset_viewport(&mut self) {
+        self.handler = None;
+        self.bounds = None;
+        self.maximum = Default::default();
+        self.offset = Default::default();
+        self.track_caret = true;
+    }
+
     fn active(&self, window: &Window) -> bool {
         window.is_window_active() && self.focus.is_focused(window)
     }

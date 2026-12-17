@@ -11,7 +11,7 @@ pub(super) struct Mark {
 }
 
 pub(super) struct Editor {
-    copy: Option<Opening>,
+    origin: Origin,
     pub session: Session,
     pub(super) close: Option<super::CloseRequest>,
     pub(super) pane: Pane,
@@ -24,6 +24,12 @@ pub(super) struct Editor {
 
 // The prefix is shared by the baseline and every revision. It never enters
 // pane coordinates, so equality of bodies implies equality of all bytes.
+enum Origin {
+    Sample,
+    Untitled,
+    Copy(Opening),
+}
+
 struct Opening {
     prefix: &'static [u8],
     body: String,
@@ -39,7 +45,11 @@ impl Presenter {
                 && !session.document().can_redo(),
             "expected a fresh sample session"
         );
-        Self::editor(session, None)
+        Self::editor(session, Origin::Sample)
+    }
+
+    pub fn untitled() -> Self {
+        Self::editor(Session::new(String::new()), Origin::Untitled)
     }
 
     pub(super) fn temporary(prefix: &'static [u8], body: String) -> Self {
@@ -51,7 +61,7 @@ impl Presenter {
         };
         Self::editor(
             Session::new(body.clone()),
-            Some(Opening {
+            Origin::Copy(Opening {
                 prefix,
                 body,
                 newline,
@@ -59,9 +69,9 @@ impl Presenter {
         )
     }
 
-    fn editor(session: Session, copy: Option<Opening>) -> Self {
+    fn editor(session: Session, origin: Origin) -> Self {
         let mut editor = Editor {
-            copy,
+            origin,
             pane: Pane::new(&session),
             session,
             close: None,
@@ -69,7 +79,7 @@ impl Presenter {
             composition: None,
             message: None,
         };
-        if editor.is_copy() {
+        if editor.source_only() {
             editor.refresh_target();
         }
         Self(Model::Editor(Box::new(editor)))
@@ -77,22 +87,34 @@ impl Presenter {
 }
 
 impl Editor {
-    pub fn is_copy(&self) -> bool {
-        self.copy.is_some()
+    pub fn is_untitled(&self) -> bool {
+        matches!(self.origin, Origin::Untitled)
+    }
+    pub fn source_only(&self) -> bool {
+        !matches!(self.origin, Origin::Sample)
     }
 
     pub fn baseline(&self) -> &str {
-        self.copy.as_ref().map_or(SAMPLE, |opening| &opening.body)
+        match &self.origin {
+            Origin::Sample => SAMPLE,
+            Origin::Untitled => "",
+            Origin::Copy(o) => &o.body,
+        }
     }
 
     pub fn limit(&self) -> usize {
-        self.copy
-            .as_ref()
-            .map_or(crate::SAMPLE_LIMIT, |opening| 8192 - opening.prefix.len())
+        match &self.origin {
+            Origin::Sample => crate::SAMPLE_LIMIT,
+            Origin::Untitled => 8192,
+            Origin::Copy(o) => 8192 - o.prefix.len(),
+        }
     }
 
     pub fn newline(&self) -> &'static str {
-        self.copy.as_ref().map_or("\n", |opening| opening.newline)
+        match &self.origin {
+            Origin::Copy(o) => o.newline,
+            _ => "\n",
+        }
     }
 
     pub fn text(&self) -> String {
@@ -108,7 +130,7 @@ impl Editor {
     }
 
     pub fn switch(&mut self, source: bool) {
-        if self.is_copy() || source == self.in_source() {
+        if self.source_only() || source == self.in_source() {
             return;
         }
         if source {
@@ -147,7 +169,9 @@ impl Editor {
     }
 
     pub fn status(&self, available: bool) -> &'static str {
-        self.message.unwrap_or(if self.is_copy() {
+        self.message.unwrap_or(if self.is_untitled() {
+            en::DRAFT_STATUS
+        } else if self.source_only() {
             en::COPY_TITLE
         } else if available {
             en::SAMPLE

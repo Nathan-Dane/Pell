@@ -50,12 +50,18 @@ impl Host {
         let Screen::Example(presenter) = &mut self.screen else {
             return;
         };
-        if presenter.answer_close(request, answer) {
+        if request.is_new() && presenter.answer_new(request, answer) {
+            self.start_untitled(window, cx);
+        } else if presenter.answer_close(request, answer) {
             pell_platform::close(window);
         } else if presenter.pending_close().is_none()
             && let Some(dialog) = self.dialog.take()
         {
-            self.focus_control(&dialog.previous, window, cx);
+            if request.is_new() && presenter.source_input().is_some() {
+                self.focus_editor(window, cx);
+            } else {
+                self.focus_control(&dialog.previous, window, cx);
+            }
             cx.notify();
         }
     }
@@ -84,7 +90,7 @@ impl Host {
         named_surface(("close-dialog", request.id()), p, &self.focus)
             .role(Role::AlertDialog)
             .aria_label(CloseRequest::TITLE)
-            .aria_description(CloseRequest::WARNING)
+            .aria_description(request.warning())
             .a11y_synthetic_children(|builder| builder.parent_node().set_modal())
             .on_key_down(
                 cx.listener(move |host, event: &gpui::KeyDownEvent, window, cx| {
@@ -96,7 +102,7 @@ impl Host {
                 }),
             )
             .child(heading(CloseRequest::TITLE).text_size(px(24.)))
-            .child(gpui::text!(CloseRequest::WARNING))
+            .child(gpui::text!(request.warning()))
             .child(
                 div().flex().child(
                     island(p)

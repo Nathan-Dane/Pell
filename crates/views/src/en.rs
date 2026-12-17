@@ -52,3 +52,11 @@ pub const MINIMIZE: &str = "Minimize window";
 pub const MAXIMIZE: &str = "Maximize window";
 pub const RESTORE: &str = "Restore window";
 pub const CLOSE_WINDOW: &str = "Close window";
+
+pub const NEW: &str = "New note";
+pub const UNTITLED: &str = "Untitled";
+pub const MODIFIED: &str = "Untitled · Modified";
+pub const DRAFT_EDITOR: &str = "Untitled note editor";
+pub const DRAFT_STATUS: &str = "8,192 byte limit";
+pub const DRAFT_CLIPBOARD: &str = "Clipboard unavailable for untitled notes.";
+pub const NEW_WARNING: &str = "Creating a new note will permanently discard your changes.";

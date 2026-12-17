@@ -15,6 +15,18 @@ impl<'a> EditGrant<'a> {
     }
 }
 
+#[cfg(test)]
+fn assert_text(session: &Session, expected: &str) {
+    let text = session.document().content();
+    assert_eq!(text.len_bytes(), expected.len());
+    assert!(
+        text.chunks(0..expected.len())
+            .expect("valid range")
+            .flat_map(str::bytes)
+            .eq(expected.bytes())
+    );
+}
+
 #[test]
 fn cross_surface_undo_and_stale_refusal() {
     use pell_actions::Delta;
@@ -36,7 +48,7 @@ fn cross_surface_undo_and_stale_refusal() {
             new: 3..7
         })
     );
-    assert_eq!(session.document().text(), "- [🌱] Orø");
+    assert_text(&session, "- [🌱] Orø");
     let restored = session
         .apply(written.snapshot, Edit::Undo)
         .expect("local undo");
@@ -47,7 +59,7 @@ fn cross_surface_undo_and_stale_refusal() {
             new: 3..4
         })
     );
-    assert_eq!(session.document().text(), "- [ ] Orø");
+    assert_text(&session, "- [ ] Orø");
     assert_eq!(
         session.apply(written.snapshot, Edit::Undo),
         Err(Rejection::Stale)
@@ -77,7 +89,7 @@ fn cross_surface_undo_and_stale_refusal() {
         .apply(undone.snapshot, Edit::Redo)
         .expect("local redo");
     assert_eq!(local.delta, written.delta);
-    assert_eq!(session.document().text(), "- [🌱] Orø");
+    assert_text(&session, "- [🌱] Orø");
 }
 
 #[test]
@@ -96,6 +108,6 @@ fn equal_revisions_do_not_redirect_input() {
         assert_eq!(grant.invoke(target, edit), Err(Rejection::Stale));
     }
     assert_eq!(b.snapshot(), original);
-    assert_eq!(b.document().text(), "B");
+    assert_text(&b, "B");
     assert!(!b.document().can_undo());
 }

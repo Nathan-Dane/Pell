@@ -1,14 +1,25 @@
 use pell_document::{Delta, Document, Rejection, Revision};
 
+fn assert_text(doc: &Document, expected: &str) {
+    let text = doc.content();
+    assert_eq!(text.len_bytes(), expected.len());
+    assert!(
+        text.chunks(0..expected.len())
+            .expect("valid range")
+            .flat_map(str::bytes)
+            .eq(expected.bytes())
+    );
+}
+
 #[test]
 fn round_trip_preserves_unrelated_bytes() {
     let source = "\u{feff}Orø\r\n- [ ] 0042\nend  ";
-    let mut doc = Document::new(source.into());
+    let mut doc = Document::new(source);
     let start = source.find("0042").expect("fixture");
     let edit = doc
         .replace(Revision(0), start..start + 4, "日")
         .expect("edit");
-    assert_eq!(doc.text(), "\u{feff}Orø\r\n- [ ] 日\nend  ");
+    assert_text(&doc, "\u{feff}Orø\r\n- [ ] 日\nend  ");
     assert_eq!(edit.revision, Revision(1));
     assert_eq!(
         edit.delta,
@@ -26,17 +37,17 @@ fn round_trip_preserves_unrelated_bytes() {
             new: start..start + 4
         })
     );
-    assert_eq!(doc.text().as_bytes(), source.as_bytes());
+    assert_text(&doc, source);
     assert_eq!(doc.redo(edit.revision), Err(Rejection::Stale));
     let redo = doc.redo(undo.revision).expect("redo");
     assert_eq!(redo.revision, Revision(3));
     assert_eq!(redo.delta, edit.delta);
-    assert_eq!(doc.text(), source.replace("0042", "日"));
+    assert_text(&doc, &source.replace("0042", "日"));
 }
 
 #[test]
 fn refused_and_identical_edits_preserve_redo() {
-    let mut doc = Document::new("🌱".into());
+    let mut doc = Document::new("🌱");
     let insert = doc.replace(Revision(0), 4..4, "!").expect("insert");
     assert_eq!(
         insert.delta,
@@ -52,7 +63,7 @@ fn refused_and_identical_edits_preserve_redo() {
     let unchanged = doc.replace(r, 0..4, "🌱").expect("identical");
     assert_eq!(unchanged.revision, r);
     assert_eq!(unchanged.delta, None);
-    assert_eq!(doc.text(), "🌱");
+    assert_text(&doc, "🌱");
     assert!(doc.can_redo());
     let next = doc.replace(r, 0..4, "").expect("delete");
     assert_eq!(
@@ -63,7 +74,98 @@ fn refused_and_identical_edits_preserve_redo() {
         })
     );
     assert_eq!(doc.redo(next.revision), Err(Rejection::EmptyHistory));
-    assert_eq!(doc.text(), "");
+    assert_text(&doc, "");
     doc.undo(next.revision).expect("undo deletion");
-    assert_eq!(doc.text(), "🌱");
+    assert_text(&doc, "🌱");
+}
+
+#[test]
+fn cross_chunk_splice_keeps_old_content_and_exact_history() {
+    let middle = "🌱日ø\r\n".repeat(1024);
+    let source = format!("\u{feff}a\r{middle}\nb");
+    let mut doc = Document::new(&source);
+    let original = doc.content().clone();
+    let start = "\u{feff}a\r".len();
+    let range = start..start + middle.len();
+    let mut chunks = original.chunks(range.clone()).expect("valid range");
+    assert!(chunks.next().is_some() && chunks.next().is_some());
+    assert!(original.chunks(start + 1..start + 1).is_err());
+    assert!(original.chunks(range.end..start).is_err());
+    assert!(original.chunks(0..source.len() + 1).is_err());
+    assert_eq!(
+        doc.replace(original.revision(), range.clone(), &middle)
+            .expect("same")
+            .delta,
+        None
+    );
+    let edit = doc
+        .replace(original.revision(), range.clone(), "海")
+        .expect("splice");
+    assert_eq!(
+        edit.delta,
+        Some(Delta {
+            old: range.clone(),
+            new: start..start + 3
+        })
+    );
+    assert_text(&doc, "\u{feff}a\r海\nb");
+    assert_eq!(original.revision(), Revision(0));
+    assert!(
+        original
+            .chunks(range)
+            .expect("old range")
+            .flat_map(str::bytes)
+            .eq(middle.bytes())
+    );
+    let undo = doc.undo(edit.revision).expect("restore chunks");
+    assert_text(&doc, &source);
+    assert_eq!(doc.redo(undo.revision).expect("redo").delta, edit.delta);
+    assert_text(&doc, "\u{feff}a\r海\nb");
+}
+
+#[test]
+fn stream_preserves_split_scalars_and_rejects_partial_input() {
+    use std::io::{self, ErrorKind, Read};
+
+    let source = "\u{feff}Orø\r\n🌱\r日\n";
+    let bytes = source.as_bytes();
+    let limit = bytes.len() as u64;
+    for split in 0..=bytes.len() {
+        let input = bytes[..split].chain(&bytes[split..]);
+        assert_text(
+            &Document::from_reader(input, limit).expect("exact fit"),
+            source,
+        );
+    }
+    for invalid in [&b"ok\xff!"[..], &b"ok\xf0\x9f"[..]] {
+        assert_eq!(
+            Document::from_reader(invalid, limit)
+                .expect_err("invalid UTF-8")
+                .kind(),
+            ErrorKind::InvalidData
+        );
+    }
+    let mut long = &b"abcde"[..];
+    assert_eq!(
+        Document::from_reader(&mut long, 3)
+            .expect_err("excess")
+            .kind(),
+        ErrorKind::FileTooLarge
+    );
+    assert_eq!(long, b"e");
+
+    struct Interrupted;
+    impl Read for Interrupted {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(ErrorKind::Interrupted.into())
+        }
+    }
+    for max in [limit, limit + 1] {
+        assert_eq!(
+            Document::from_reader(bytes.chain(Interrupted), max)
+                .expect_err("interrupted")
+                .kind(),
+            ErrorKind::Interrupted
+        );
+    }
 }

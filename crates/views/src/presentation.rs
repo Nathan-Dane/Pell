@@ -1,7 +1,7 @@
 //! The kit can project content and return an activation, without access to the session.
 mod inspection;
 pub use super::en::UNAVAILABLE;
-use super::{EditIntent, SAMPLE, dispatch, en, gallery_en as gallery, task_marker};
+use super::{EditIntent, SAMPLE, dispatch, en, gallery_en as gallery, sample_text, task_marker};
 pub use inspection::{
     Delivery, Inspection, InspectionView, ReadEffect, ReadError, SourcePage, SourceSpan,
 };
@@ -99,7 +99,7 @@ impl Presenter {
     /// This projection is specific to the bundled fixture.
     pub fn sample(session: Session) -> Self {
         assert!(
-            session.document().text() == SAMPLE
+            sample_text(&session).as_deref() == Ok(SAMPLE)
                 && !session.document().can_undo()
                 && !session.document().can_redo(),
             "expected a fresh sample session"
@@ -196,6 +196,7 @@ impl Presenter {
             } => {
                 let snapshot = session.snapshot();
                 let doc = session.document();
+                let text = sample_text(session).expect("sample toggles preserve length");
                 let history = |id, label, available: bool, edit| {
                     Control::new(
                         id,
@@ -211,14 +212,10 @@ impl Presenter {
                     modes: modes(*source),
                     undo: history("undo", en::UNDO, doc.can_undo(), EditIntent::Undo),
                     content: if *source {
-                        Content::Source {
-                            text: doc.text().to_owned(),
-                            redo,
-                            status,
-                        }
+                        Content::Source { text, redo, status }
                     } else {
                         Content::Note {
-                            lines: lines(doc.text(), snapshot),
+                            lines: lines(&text, snapshot),
                             redo,
                             status,
                         }

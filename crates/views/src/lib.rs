@@ -4,7 +4,7 @@ mod gallery_en;
 pub mod operations;
 pub mod presentation;
 pub mod source;
-use pell_actions::{Edit, EditOutcome, Rejection, Session, Snapshot};
+use pell_actions::{Edit, EditOutcome, HistoryCommand, Rejection, Session, Snapshot};
 
 pub const SAMPLE: &str = include_str!("weekend.md");
 const SAMPLE_LIMIT: usize = SAMPLE.len() * 2;
@@ -23,8 +23,7 @@ fn bounded_text(session: &Session, limit: usize) -> Result<String, Rejection> {
 
 #[derive(Clone, Copy)]
 enum EditIntent {
-    Undo,
-    Redo,
+    History(HistoryCommand),
     Toggle(&'static str),
 }
 
@@ -54,8 +53,7 @@ fn dispatch(
     intent: EditIntent,
 ) -> Result<EditOutcome, Rejection> {
     let edit = match intent {
-        EditIntent::Undo => Edit::Undo,
-        EditIntent::Redo => Edit::Redo,
+        EditIntent::History(command) => return command.execute(session, snapshot),
         EditIntent::Toggle(label) => {
             if session.snapshot() != snapshot {
                 return Err(Rejection::Stale);
@@ -104,10 +102,10 @@ mod tests {
             sample_text(&session).expect("sample"),
             text.replacen("- [ ]", "- [x]", 1)
         );
-        let restored =
-            dispatch(&mut session, toggled.snapshot(), EditIntent::Undo).expect("undo toggle");
+        let undo = EditIntent::History(HistoryCommand::Undo);
+        let restored = dispatch(&mut session, toggled.snapshot(), undo).expect("undo toggle");
         assert_eq!(sample_text(&session).expect("sample"), text);
-        dispatch(&mut session, restored.snapshot(), EditIntent::Undo).expect("undo prefix");
+        dispatch(&mut session, restored.snapshot(), undo).expect("undo prefix");
         assert_eq!(sample_text(&session).expect("sample"), SAMPLE);
     }
 

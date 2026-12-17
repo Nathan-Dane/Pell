@@ -1,6 +1,10 @@
 //! Directed selections and transient composition in a shared editing session.
+mod commands;
+
+pub use commands::{CommandError, Direction};
 use pell_actions::{Delta, Edit, EditOutcome, Rejection, Session, Snapshot};
 pub use pell_navigation::{Affinity, Anchor};
+use std::ops::Range;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -12,6 +16,12 @@ pub struct Selection {
 impl Selection {
     pub fn caret(head: Anchor) -> Self {
         Self { anchor: head, head }
+    }
+
+    fn range(self) -> Range<usize> {
+        let a = self.anchor.byte;
+        let b = self.head.byte;
+        a.min(b)..a.max(b)
     }
 
     fn normalized(self) -> Self {
@@ -212,16 +222,18 @@ impl Pane {
         target: &Target,
         value: &str,
     ) -> Result<EditOutcome, Rejection> {
+        self.replace_range(session, target, self.selection.range(), value)
+    }
+
+    fn replace_range(
+        &mut self,
+        session: &mut Session,
+        target: &Target,
+        range: Range<usize>,
+        value: &str,
+    ) -> Result<EditOutcome, Rejection> {
         self.check_target(session, target)?;
-        let a = self.selection.anchor.byte;
-        let b = self.selection.head.byte;
-        let outcome = session.apply(
-            target.snapshot,
-            Edit::Replace {
-                range: a.min(b)..a.max(b),
-                value,
-            },
-        )?;
+        let outcome = session.apply(target.snapshot, Edit::Replace { range, value })?;
         if let Some(delta) = outcome.delta() {
             self.selection = Selection::caret(Anchor {
                 byte: delta.new.end,

@@ -256,6 +256,12 @@ fn clear_focus_cues(
     }
 }
 
+// GPUI otherwise treats a repeat after a focus transfer as a fresh press.
+// Keep this on buttons so held keys still produce normal editor input.
+fn repeated_activation(event: &gpui::KeyDownEvent) -> bool {
+    event.is_held && matches!(event.keystroke.key.as_str(), "space" | "enter")
+}
+
 fn button(
     tab_navigation: bool,
     cx: &Context<Host>,
@@ -298,6 +304,11 @@ fn button(
         ButtonKind::Destructive => base.text_color(rgb(p.danger)),
     };
     enabled
+        .capture_key_down(|event, window, _| {
+            if repeated_activation(event) {
+                window.prevent_default();
+            }
+        })
         .focusable()
         .tab_stop(true)
         .cursor_pointer()

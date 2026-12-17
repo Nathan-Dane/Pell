@@ -142,7 +142,7 @@ impl Press {
             "enter" => KeyboardButton::Enter,
             _ => return false,
         };
-        if event.is_held {
+        if super::repeated_activation(event) {
             return true;
         }
         *pending = available.then_some(Self {
@@ -648,6 +648,19 @@ mod tests {
             ..Default::default()
         });
         (down, click)
+    }
+
+    #[test]
+    fn repeat_cannot_arm_discard_after_leaving_cancel() {
+        for key in ["space", "enter"] {
+            let (mut event, _) = activation(key);
+            assert!(!crate::repeated_activation(&event));
+            // Focus has moved from Cancel to Discard before the repeat.
+            event.is_held = true;
+            assert!(crate::repeated_activation(&event));
+            event.is_held = false;
+            assert!(!crate::repeated_activation(&event));
+        }
     }
 
     #[test]

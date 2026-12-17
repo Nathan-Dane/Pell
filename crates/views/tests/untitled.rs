@@ -121,6 +121,31 @@ fn save_baseline_follows_bytes_without_resetting_history() {
 }
 
 #[test]
+fn same_length_change_and_undo_agree_across_title_identity_and_exit() {
+    let mut p = Presenter::untitled();
+    let prefix = "\u{1f331}\r\n".repeat(1000);
+    type_text(&mut p, &format!("{prefix}a"));
+    let saved = p.draft().expect("committed text");
+    assert!(p.saved(saved, "saved.txt".into()));
+    let title = p.title();
+    p.source_command(
+        &input(&p),
+        pell_views::presentation::SourceCommand::SelectAll,
+    )
+    .expect("select all");
+    type_text(&mut p, &format!("{prefix}b"));
+    assert_ne!(p.title(), title);
+    assert!(p.file_identity().expect("saved identity").modified);
+    let request = p.request_close().expect("last byte changed");
+    assert!(!p.answer_close(&request, Cancel));
+    p.source_command(&input(&p), Undo).expect("undo");
+    assert_eq!(p.title(), title);
+    assert!(!p.file_identity().expect("saved identity").modified);
+    assert!(p.request_new().is_none());
+    assert!(p.request_close().is_none());
+}
+
+#[test]
 fn delayed_save_cannot_authorize_another_decision_revision_or_session() {
     let mut p = Presenter::untitled();
     let mut other = Presenter::untitled();

@@ -1,3 +1,4 @@
+mod clipboard;
 mod layout;
 mod native;
 
@@ -194,7 +195,11 @@ impl Host {
             return;
         };
         change(presenter, &input);
-        if let Some(after) = presenter.source_input() {
+        self.notify_input(&input, window, cx);
+    }
+
+    fn notify_input(&self, input: &SourceInput, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(after) = self.input(window) {
             if after.text != input.text || after.marked != input.marked {
                 window.notify_text_input_changed(&self.editor.focus);
             } else if after.selection != input.selection {
@@ -270,8 +275,18 @@ impl Host {
         } else {
             mods.control && !mods.platform
         };
+        if shortcut
+            && !mods.shift
+            && let Some(command) = clipboard::shortcut(&key.key)
+        {
+            self.clipboard(&input, command, window, cx);
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         let command = if shortcut {
             match key.key.as_str() {
+                "a" if !mods.shift => SelectAll,
                 "z" if mods.shift => Redo,
                 "z" => Undo,
                 "y" if !mods.shift => Redo,

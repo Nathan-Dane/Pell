@@ -69,13 +69,14 @@ impl Editor {
         &mut self,
         input: SourceInput,
         insets: Insets,
+        inert: bool,
         window: &Window,
         cx: &mut Context<Host>,
     ) -> Stateful<Div> {
         let moved = self.insets != insets;
         self.insets = insets;
         let entity = cx.entity();
-        let handler = self.active(window).then(|| {
+        let handler = (!inert && self.active(window)).then(|| {
             self.handler
                 .get_or_insert_with(|| cx.new(|_| Native(entity.downgrade())))
                 .clone()
@@ -108,6 +109,9 @@ impl Editor {
             },
         )
         .size_full();
+        if inert {
+            return div().id("inactive-editor").size_full().child(surface);
+        }
         super::frame::AccessibleFocus::Source
             .track(div().id("sample-editor"), &self.focus, cx)
             .role(Role::MultilineTextInput)
@@ -215,7 +219,7 @@ impl Host {
         let Screen::Example(presenter) = &self.screen else {
             return None;
         };
-        if self.dialog.is_some() || !self.editor.active(window) {
+        if self.panel.is_some() || self.dialog.is_some() || !self.editor.active(window) {
             return None;
         }
         presenter.source_input()
@@ -273,7 +277,7 @@ impl Host {
     }
 
     fn scroll_source(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dialog.is_some() {
+        if self.panel.is_some() || self.dialog.is_some() {
             return;
         }
         let mut delta = event.delta.pixel_delta(px(pell_design::SOURCE_LINE_HEIGHT));
@@ -294,7 +298,7 @@ impl Host {
     }
 
     fn place_caret(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dialog.is_some() {
+        if self.panel.is_some() || self.dialog.is_some() {
             return;
         }
         self.press = None;

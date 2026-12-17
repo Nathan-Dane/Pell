@@ -58,6 +58,39 @@ mod tests {
         io::{self, Write},
     };
 
+    #[test]
+    fn picker_round_trip_and_failed_replacement() -> io::Result<()> {
+        use pell_views::presentation::files::{Files, Opened};
+        let files = Files {
+            inspect,
+            save_new: pell_storage::save::save_new,
+        };
+        let path = std::env::temp_dir().join(format!("pell-new-{}", std::process::id()));
+        assert!(files.open(path.clone()).is_none());
+        let limit = "🌱".repeat(2048);
+        for text in ["", "\u{feff}日本\r\næ\rc\nz", &limit] {
+            (files.save_new)(&path, text)?;
+            let Some(Opened::Editable(mut editor)) = files.open(path.clone()) else {
+                panic!("expected editable file")
+            };
+            assert_eq!(editor.destination(), Some(path.as_path()));
+            assert!(editor.request_close().is_none());
+            assert_eq!(editor.draft().expect("reopened").text(), text);
+            assert!((files.save_new)(&path, "other").is_err());
+            assert_eq!(fs::read(&path)?, text.as_bytes());
+            fs::remove_file(&path)?;
+        }
+        for bytes in [vec![0xff], vec![b'a'; 8193]] {
+            fs::File::create_new(&path)?.write_all(&bytes)?;
+            assert!(matches!(
+                files.open(path.clone()),
+                Some(Opened::ReadOnly(_))
+            ));
+            fs::remove_file(&path)?;
+        }
+        Ok(())
+    }
+
     fn load(session: &mut Inspection) {
         let response = session.take_read().expect("request").execute();
         assert!(session.deliver(response));
@@ -75,18 +108,18 @@ mod tests {
         };
         let path = std::env::temp_dir().join(name).with_extension("CSV");
         let mut writer = fs::File::create_new(&path)?;
-        writer.write_all(&[b'a'; 4095])?;
+        writer.write_all(&[b'a'; 8191])?;
         writer.write_all("🌱\\xFF".as_bytes())?;
         writer.write_all(b"\xff\0")?;
         drop(writer);
         let mut session = inspect(path.clone());
         load(&mut session);
-        let first = [SourceSpan::Text("a".repeat(4095))];
+        let first = [SourceSpan::Text("a".repeat(8191))];
         assert_eq!(session.present().spans, first);
         assert!(session.present().edit_copy.is_none());
         assert_eq!(
             session.present().status,
-            "Byte offsets 0–4094 · CSV by extension only"
+            "Byte offsets 0–8190 · CSV by extension only"
         );
         session.activate(session.present().navigation[1].activation.expect("next"));
         load(&mut session);
@@ -97,7 +130,7 @@ mod tests {
                 SourceSpan::Raw(vec![255, 0])
             ]
         );
-        assert_eq!(session.present().status, "Byte offsets 4095–4104");
+        assert_eq!(session.present().status, "Byte offsets 8191–8200");
         assert!(session.present().edit_copy.is_none());
         session.activate(
             session.present().navigation[0]
@@ -143,7 +176,7 @@ mod tests {
         load(&mut inspection);
         let (control, notice) = inspection.present().edit_copy.expect("complete UTF-8");
         assert_eq!(control.label, "Edit a temporary copy");
-        assert_eq!(notice, "Memory only · No save or recovery");
+        assert_eq!(notice, "Save As to keep a copy · No recovery");
         let intent = control.activation.expect("offer");
         // A later disk change must neither supply nor receive editor content.
         fs::write(&path, "other version")?;
@@ -178,8 +211,8 @@ mod tests {
         for (bytes, eligible) in [
             (vec![], true),
             ("\u{feff}".as_bytes().to_vec(), true),
-            (vec![b'a'; 4096], true),
-            (vec![b'a'; 4097], false),
+            (vec![b'a'; 8192], true),
+            (vec![b'a'; 8193], false),
             (vec![0xff], false),
             (vec![0], false),
         ] {

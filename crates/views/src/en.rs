@@ -22,7 +22,7 @@ pub const DISCARD: &str = "Discard";
 
 pub const READ_ONLY: &str = "Source · Read only";
 pub const EDIT_COPY: &str = "Edit a temporary copy";
-pub const COPY_NOTICE: &str = "Memory only · No save or recovery";
+pub const COPY_NOTICE: &str = "Save As to keep a copy · No recovery";
 pub const COPY_TITLE: &str = "Source · Temporary copy";
 pub const COPY_EDITOR: &str = "Temporary copy source editor";
 pub const COPY_LIMIT: &str = "This edit would exceed 8,192 UTF-8 bytes.";
@@ -48,7 +48,9 @@ pub fn range(start: u64, end: u64, hint: Option<&str>) -> String {
     }
 }
 
-pub const NEW: &str = "New note";
+pub const NEW: &str = "New or open a note";
+pub const SAVED_NOTICE: &str = "Save As creates a new file · No recovery";
+pub const SAVED_EDITOR: &str = "Note editor";
 pub const UNTITLED_NAME: &str = "Untitled";
 pub const UNTITLED: &str = "Untitled — Pell";
 pub const MODIFIED: &str = "Untitled · Modified — Pell";
@@ -56,3 +58,34 @@ pub const DRAFT_EDITOR: &str = "Untitled note editor";
 pub const DRAFT_STATUS: &str = "8,192 byte limit";
 pub const DRAFT_CLIPBOARD: &str = "Clipboard unavailable for untitled notes.";
 pub const NEW_WARNING: &str = "Creating a new note will permanently discard your changes.";
+
+pub const COPY_NAME: &str = "Copy";
+pub fn file_title(name: &str, modified: bool) -> String {
+    if modified {
+        format!("{name} · Modified — Pell")
+    } else {
+        format!("{name} — Pell")
+    }
+}
+pub mod file {
+    pub const TITLE: &str = "File";
+    pub const NEW: &str = "New note";
+    pub const OPEN: &str = "Open…";
+    pub const SAVE: &str = "Save As…";
+    pub const CANCEL: &str = "Cancel";
+    pub const PICK: &str = "Choose a file in the system dialog…";
+    pub const OPENING: &str = "Opening…";
+    pub const SAVING: &str = "Saving…";
+    pub const ERROR: &str = "Could not open this file. Check access and try again.";
+    pub const WRITE: &str = "Could not save. Choose a different location and try again.";
+    pub const EXISTS: &str = "This name is taken. Save As requires a new name.";
+    pub const INVALID: &str = "Remove unsupported control characters before saving.";
+    pub const STALE: &str = "The document changed. Check the destination before trying again.";
+    pub const REPLACE: &str = "Opening the selected file will discard your changes.";
+    pub const HINT: &str = "Save As creates a new file. Existing files are never replaced.";
+    pub const KEYS: [&str; 3] = if cfg!(target_os = "macos") {
+        ["⌘N", "⌘O", "⇧⌘S"]
+    } else {
+        ["Ctrl+N", "Ctrl+O", "Ctrl+Shift+S"]
+    };
+}

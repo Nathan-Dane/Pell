@@ -84,7 +84,9 @@ impl Editor {
         });
         Some(SourceInput {
             clipboard_available: !self.source_only(),
-            label: if self.is_untitled() {
+            label: if self.saved.is_some() {
+                en::SAVED_EDITOR
+            } else if self.is_untitled() {
                 en::DRAFT_EDITOR
             } else if self.source_only() {
                 en::COPY_EDITOR

@@ -25,6 +25,7 @@
 mod chrome;
 mod close;
 mod editor;
+mod files;
 mod frame;
 mod icon;
 mod inspection;
@@ -40,11 +41,11 @@ use pell_platform::{Backdrop, Surface};
 use pell_views::presentation::{Content, Control, Inspection, Intent, Presenter, State};
 
 pub fn run(presenter: Presenter) {
-    launch(presenter.title(), Screen::Example(presenter));
+    launch(presenter.title(), Screen::Example(presenter), None);
 }
 
 pub fn inspect(session: Inspection) {
-    launch(session.present().title, Screen::Inspection(session));
+    launch(session.present().title, Screen::Inspection(session), None);
 }
 
 enum Screen {
@@ -52,9 +53,25 @@ enum Screen {
     Inspection(Inspection),
 }
 
-fn launch(title: &'static str, screen: Screen) {
+use pell_views::presentation::files::Files;
+
+pub fn desktop(files: Files, initial: Option<Inspection>) {
+    let screen = initial.map_or_else(
+        || Screen::Example(Presenter::untitled()),
+        Screen::Inspection,
+    );
+    let title = match &screen {
+        Screen::Example(p) => p.title(),
+        Screen::Inspection(i) => i.present().title,
+    };
+    launch(title, screen, Some(files));
+}
+
+fn launch(title: &'static str, screen: Screen, files: Option<Files>) {
     pell_platform::run(title, move |window, cx: &mut Context<Host>| {
-        if matches!(&screen, Screen::Example(presenter) if presenter.is_editable()) {
+        if files.is_some()
+            || matches!(&screen, Screen::Example(presenter) if presenter.is_editable())
+        {
             pell_platform::guard_close(window, cx, Host::request_close);
         }
         let focus = cx.focus_handle();
@@ -71,7 +88,11 @@ fn launch(title: &'static str, screen: Screen) {
             caption: pell_platform::caption(window),
             #[cfg(windows)]
             caption_key: None,
-            last_title: title,
+            last_title: title.into(),
+            files,
+            panel: None,
+            staged: None,
+            file_serial: 0,
             tab_navigation: false,
             dialog: None,
             buttons: Default::default(),
@@ -103,7 +124,11 @@ struct Host {
     caption: pell_platform::Caption,
     #[cfg(windows)]
     caption_key: Option<chrome::CaptionKey>,
-    last_title: &'static str,
+    last_title: String,
+    files: Option<Files>,
+    panel: Option<files::Panel>,
+    staged: Option<pell_views::presentation::files::Opened>,
+    file_serial: u64,
     #[cfg(target_os = "macos")]
     lights: Option<gpui::Pixels>,
     tab_navigation: bool,
@@ -130,7 +155,16 @@ impl Host {
             .focused(cx)
             .is_none_or(|handle| !handle.is_rendered(window))
         {
-            if let Some(dialog) = &self.dialog {
+            if let Some(panel) = &self.panel {
+                window.focus(
+                    if panel.busy {
+                        &self.focus
+                    } else {
+                        &panel.focus
+                    },
+                    cx,
+                );
+            } else if let Some(dialog) = &self.dialog {
                 window.focus(&dialog.cancel, cx);
             } else if let Screen::Example(presenter) = &self.screen
                 && presenter.is_editable()
@@ -510,11 +544,45 @@ fn is_traversal(key: &gpui::Keystroke) -> bool {
 impl Host {
     fn content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let p = window_palette(window);
+        let body = if self.panel.is_some() && self.dialog.is_some() {
+            application("waiting", p).track_focus(&self.focus)
+        } else {
+            self.screen_content(p, window, cx)
+        };
+        if let Some(panel) = &self.panel {
+            let overlay = self.file_panel(p, panel, window, cx);
+            body.child(overlay)
+                .capture_key_down(cx.listener(Host::panel_key))
+        } else {
+            body
+        }
+    }
+
+    fn screen_content(
+        &mut self,
+        p: Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let presenter = match &self.screen {
             Screen::Example(presenter) => presenter,
             Screen::Inspection(session) => {
                 self.islands.new_note = true;
-                let root = self.inspection(p, session.present(), cx);
+                let view = session.present();
+                // Rekey the tree across pickers to retire held presses, but keep
+                // the focus targets alive for a canceled Open.
+                for id in std::iter::once(inspection::LISTING).chain(
+                    view.navigation
+                        .iter()
+                        .chain(view.edit_copy.as_ref().map(|(item, _)| item))
+                        .filter(|item| item.activation.is_some())
+                        .map(|item| item.id),
+                ) {
+                    self.buttons
+                        .entry(id)
+                        .or_insert_with(|| cx.focus_handle().tab_stop(true));
+                }
+                let root = self.inspection(p, view, cx);
                 let new = session.new_note();
                 let page = session.page_id();
                 return root.child(
@@ -523,9 +591,11 @@ impl Host {
                 );
             }
         };
-        let title = presenter.title();
+        let title = presenter
+            .file_identity()
+            .map_or_else(|| presenter.title().to_owned(), |i| i.title);
         if self.last_title != title {
-            window.set_window_title(title);
+            window.set_window_title(&title);
             self.last_title = title;
         }
         if let Some(dialog) = &self.dialog {
@@ -588,11 +658,15 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.dialog.is_some() {
+        if self.dialog.is_some() || self.panel.is_some() {
             return;
         }
         if intent.is_new() {
-            self.request_new(intent, window, cx);
+            if self.files.is_some() {
+                self.open_menu(intent, window, cx);
+            } else {
+                self.request_new(intent, window, cx);
+            }
             return;
         }
         if intent.is_inspection() {
@@ -600,9 +674,11 @@ impl Host {
                 return;
             };
             if let Some(presenter) = session.promote(intent) {
-                pell_platform::guard_close(window, cx, Host::request_close);
-                self.last_title = presenter.title();
-                window.set_window_title(self.last_title);
+                if self.files.is_none() {
+                    pell_platform::guard_close(window, cx, Host::request_close);
+                }
+                self.last_title = presenter.title().into();
+                window.set_window_title(&self.last_title);
                 self.screen = Screen::Example(presenter);
                 self.focus_editor(window, cx);
             } else {
@@ -639,10 +715,17 @@ impl Host {
     fn tracked_button(
         &mut self,
         p: Palette,
-        item: Control,
+        mut item: Control,
         icon: Option<Icon>,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
+        if self.panel.is_some() {
+            let enabled = item.activation.take().is_some();
+            if let Some(icon) = icon {
+                let face = button(false, cx, p, item.id, item.label, ButtonKind::Disabled);
+                return icon.decorate(face, p, item.label, enabled);
+            }
+        }
         let id = item.id;
         let activation = item.activation;
         control_face(self.tab_navigation, p, item, icon, cx).when_some(

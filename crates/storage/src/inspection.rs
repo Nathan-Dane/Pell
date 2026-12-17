@@ -1,5 +1,6 @@
 //! Bounded, read-only inspection without decoding or editing a whole document.
 
+pub const EDITABLE_LIMIT: usize = 8192;
 mod reader;
 pub use reader::{Failure, Reader};
 
@@ -102,7 +103,7 @@ impl Page {
     }
 }
 
-fn is_raw_control(c: char) -> bool {
+pub(crate) fn is_raw_control(c: char) -> bool {
     c.is_control() && !matches!(c, '\t' | '\r' | '\n')
 }
 

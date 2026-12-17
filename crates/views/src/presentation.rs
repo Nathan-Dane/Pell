@@ -2,6 +2,7 @@
 mod clipboard;
 mod close;
 mod editor;
+pub mod files;
 mod input;
 mod inspection;
 mod lines;
@@ -91,8 +92,8 @@ impl Control {
 }
 
 pub struct NoteIdentity {
-    pub name: &'static str,
-    pub title: &'static str,
+    pub name: String,
+    pub title: String,
     pub modified: bool,
 }
 
@@ -190,7 +191,7 @@ impl Presenter {
     pub fn title(&self) -> &'static str {
         match &self.0 {
             Model::Editor(editor) if editor.is_untitled() => {
-                if editor.session.document().content().len_bytes() == 0 {
+                if editor.text() == editor.baseline() {
                     en::UNTITLED
                 } else {
                     en::MODIFIED
@@ -316,13 +317,11 @@ impl Presenter {
                         State::Normal,
                         Some(Action::New(snapshot)),
                     )),
-                    identity: editor.is_untitled().then(|| NoteIdentity {
-                        name: en::UNTITLED_NAME,
-                        title: self.title(),
-                        modified: !text.is_empty(),
-                    }),
+                    identity: self.file_identity(),
                     status_is_refusal: editor.message.is_some(),
-                    notice: Some(if editor.source_only() {
+                    notice: Some(if editor.saved.is_some() {
+                        en::SAVED_NOTICE
+                    } else if editor.source_only() {
                         en::COPY_NOTICE
                     } else {
                         en::SAMPLE_NOTICE

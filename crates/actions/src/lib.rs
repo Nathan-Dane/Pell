@@ -14,8 +14,23 @@ pub struct Snapshot {
 /// The resulting session target and the change from the supplied snapshot.
 #[derive(Debug, Eq, PartialEq)]
 pub struct EditOutcome {
-    pub snapshot: Snapshot,
-    pub delta: Option<Delta>,
+    before: Snapshot,
+    snapshot: Snapshot,
+    delta: Option<Delta>,
+}
+
+impl EditOutcome {
+    pub fn before(&self) -> Snapshot {
+        self.before
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        self.snapshot
+    }
+
+    pub fn delta(&self) -> Option<&Delta> {
+        self.delta.as_ref()
+    }
 }
 
 pub struct Session {
@@ -57,6 +72,7 @@ impl Session {
             Edit::Redo => self.document.redo(revision),
         }?;
         Ok(EditOutcome {
+            before: expected,
             snapshot: self.snapshot(),
             delta: outcome.delta,
         })

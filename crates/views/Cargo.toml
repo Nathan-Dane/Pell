@@ -10,3 +10,4 @@ workspace = true
 
 [dependencies]
 pell-actions = { path = "../actions" }
+pell-navigation = { path = "../navigation" }

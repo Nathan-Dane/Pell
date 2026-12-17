@@ -1,7 +1,8 @@
-//! Portable presentations of controlled samples. No general Markdown parsing.
+//! Portable source panes and presentations of controlled samples. No general Markdown parsing.
 mod en;
 mod gallery_en;
 pub mod presentation;
+pub mod source;
 use pell_actions::{Edit, EditOutcome, Rejection, Session, Snapshot};
 
 pub const SAMPLE: &str = include_str!("weekend.md");
@@ -94,15 +95,15 @@ mod tests {
         );
         assert_eq!(sample_text(&session).expect("sample"), text);
         let toggled =
-            dispatch(&mut session, shifted.snapshot, EditIntent::Toggle(FIRST)).expect("toggle");
+            dispatch(&mut session, shifted.snapshot(), EditIntent::Toggle(FIRST)).expect("toggle");
         assert_eq!(
             sample_text(&session).expect("sample"),
             text.replacen("- [ ]", "- [x]", 1)
         );
         let restored =
-            dispatch(&mut session, toggled.snapshot, EditIntent::Undo).expect("undo toggle");
+            dispatch(&mut session, toggled.snapshot(), EditIntent::Undo).expect("undo toggle");
         assert_eq!(sample_text(&session).expect("sample"), text);
-        dispatch(&mut session, restored.snapshot, EditIntent::Undo).expect("undo prefix");
+        dispatch(&mut session, restored.snapshot(), EditIntent::Undo).expect("undo prefix");
         assert_eq!(sample_text(&session).expect("sample"), SAMPLE);
     }
 

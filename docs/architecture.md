@@ -39,6 +39,14 @@ replaced text, affinity chooses the side. If endpoints meet or cross, keep
 one caret at the mapped head. A changed initiating edit ends at the new
 range's end. An identical replacement leaves both selections alone.
 
+Each source pane can overlay its selection with transient marked text.
+Start composition against a captured target and retain the returned handle
+for every callback. The mark has its own directed selection in UTF-8 bytes
+relative to the mark. Movement, cancellation and effective edits discard it.
+Only commit submits the final text through the checked replacement path.
+Even an identical commit retires the handle. A restart at the same target
+gets a fresh handle, so late callbacks cannot affect the new mark.
+
 Document keeps Ropey private. The Git pin includes fixes for backing
 storage layout and ordering. Revisit it when a reviewed stable release
 includes both fixes. Only SIMD is enabled. Byte ranges preserve the BOM

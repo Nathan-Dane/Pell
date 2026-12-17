@@ -235,3 +235,170 @@ fn external_changes_preserve_caret_affinity_and_require_ordered_delivery() {
     left.observe(&next).expect("stay collapsed");
     assert_eq!(left.selection(), Selection::caret(before(0)));
 }
+
+fn reject_callbacks(pane: &mut Pane, session: &mut Session, id: &pell_views::source::Composition) {
+    assert_eq!(
+        pane.update_composition(session, id, "x", Selection::caret(after(1))),
+        Err(Rejection::Stale)
+    );
+    assert_eq!(pane.cancel_composition(session, id), Err(Rejection::Stale));
+    assert_eq!(
+        pane.commit_composition(session, id, "x"),
+        Err(Rejection::Stale)
+    );
+}
+
+#[test]
+fn marked_text_is_local_until_one_checked_replacement() {
+    let mut session = Session::new("a🌱\r\n".into());
+    let mut pane = Pane::new(&session);
+    let mut peer = Pane::new(&session);
+    let original = session.snapshot();
+    let source = Selection {
+        anchor: after(5),
+        head: before(1),
+    };
+    pane.select(&session, source).expect("backwards");
+    let id = pane
+        .begin_composition(&session, &pane.target())
+        .expect("start");
+    let relative = Selection {
+        anchor: after(7),
+        head: before(3),
+    };
+    pane.update_composition(&session, &id, "に🌱", relative)
+        .expect("mark");
+    for byte in [4, 5, 6, 8] {
+        for selection in [
+            Selection {
+                anchor: after(byte),
+                ..relative
+            },
+            Selection {
+                head: before(byte),
+                ..relative
+            },
+        ] {
+            assert_eq!(
+                pane.update_composition(&session, &id, "ほ🌱", selection),
+                Err(Rejection::InvalidRange)
+            );
+        }
+    }
+    let mark = pane.preedit(&session).expect("valid mark retained");
+    assert_eq!(mark.text(), "に🌱");
+    assert_eq!(mark.selection(), relative);
+    pane.update_composition(&session, &id, "にほん", Selection::caret(after(9)))
+        .expect("convert");
+    assert!(peer.preedit(&session).is_none());
+    assert_eq!(pane.selection(), source);
+    assert_eq!(session.snapshot(), original);
+    assert!(!session.document().can_undo());
+
+    let change = pane
+        .commit_composition(&mut session, &id, "日本")
+        .expect("commit");
+    assert!(pane.preedit(&session).is_none());
+    assert_eq!(pane.selection(), Selection::caret(after(7)));
+    reject_callbacks(&mut pane, &mut session, &id);
+    peer.observe(&change).expect("share");
+    let text = session.document().content();
+    assert_eq!(
+        text.chunks(0..text.len_bytes())
+            .expect("content")
+            .collect::<String>(),
+        "a日本\r\n"
+    );
+    let undo = session.apply(change.snapshot(), Edit::Undo).expect("undo");
+    peer.observe(&undo).expect("share undo");
+    assert!(!session.document().can_undo());
+    let text = session.document().content();
+    assert_eq!(
+        text.chunks(0..text.len_bytes())
+            .expect("content")
+            .collect::<String>(),
+        "a🌱\r\n"
+    );
+}
+
+#[test]
+fn cancellation_and_identical_commit_retire_handles_and_keep_redo() {
+    let mut session = Session::new("日".into());
+    let mut pane = Pane::new(&session);
+    let edit = pane
+        .replace(&mut session, &pane.target(), "x")
+        .expect("insert");
+    let undo = session.apply(edit.snapshot(), Edit::Undo).expect("undo");
+    pane.observe(&undo).expect("observe");
+    let source = Selection {
+        anchor: after(3),
+        head: before(0),
+    };
+    pane.select(&session, source).expect("select");
+    let target = pane.target();
+    let old = pane.begin_composition(&session, &target).expect("start");
+    pane.update_composition(&session, &old, "月", Selection::caret(after(3)))
+        .expect("mark");
+    pane.cancel_composition(&session, &old).expect("cancel");
+    assert!(pane.preedit(&session).is_none());
+    assert_eq!(session.snapshot(), undo.snapshot());
+    assert_eq!(pane.selection(), source);
+    assert!(session.document().can_redo());
+
+    let current = pane.begin_composition(&session, &target).expect("restart");
+    pane.update_composition(&session, &current, "ひ", Selection::caret(after(3)))
+        .expect("mark");
+    let mut peer = Pane::new(&session);
+    let foreign = peer
+        .begin_composition(&session, &peer.target())
+        .expect("peer");
+    reject_callbacks(&mut pane, &mut session, &old);
+    reject_callbacks(&mut pane, &mut session, &foreign);
+    reject_callbacks(&mut pane, &mut Session::new("日".into()), &current);
+    assert_eq!(pane.preedit(&session).expect("current").text(), "ひ");
+    let same = pane
+        .commit_composition(&mut session, &current, "日")
+        .expect("identical");
+    assert_eq!(same.delta(), None);
+    assert_eq!(same.snapshot(), undo.snapshot());
+    assert_eq!(pane.selection(), source);
+    assert!(pane.preedit(&session).is_none());
+    peer.observe(&same).expect("no change");
+    assert!(peer.preedit(&session).is_some());
+    reject_callbacks(&mut pane, &mut session, &current);
+    session.apply(undo.snapshot(), Edit::Redo).expect("redo");
+}
+
+#[test]
+fn movement_and_competing_edits_invalidate_compositions() {
+    let mut session = Session::new("ab".into());
+    let mut pane = Pane::new(&session);
+    let mut peer = Pane::new(&session);
+    let start = pane.selection();
+    let moved = pane
+        .begin_composition(&session, &pane.target())
+        .expect("start");
+    pane.select(&session, Selection::caret(after(1)))
+        .expect("move");
+    pane.select(&session, start).expect("return");
+    assert!(pane.preedit(&session).is_none());
+    reject_callbacks(&mut pane, &mut session, &moved);
+
+    let passive = pane
+        .begin_composition(&session, &pane.target())
+        .expect("restart");
+    let local = peer
+        .begin_composition(&session, &peer.target())
+        .expect("peer");
+    let change = peer
+        .replace(&mut session, &peer.target(), "🌱")
+        .expect("competing edit");
+    assert!(peer.preedit(&session).is_none());
+    reject_callbacks(&mut peer, &mut session, &local);
+    assert!(pane.preedit(&session).is_none());
+    reject_callbacks(&mut pane, &mut session, &passive);
+    pane.observe(&change).expect("remap");
+    assert_eq!(pane.selection(), Selection::caret(after(4)));
+    assert!(pane.preedit(&session).is_none());
+    reject_callbacks(&mut pane, &mut session, &passive);
+}

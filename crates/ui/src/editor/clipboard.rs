@@ -1,6 +1,8 @@
 use super::{Host, Screen, SourceInput};
-use gpui::{ClipboardEntry, ClipboardItem, Context, Window};
-use pell_views::presentation::{ClipboardCommand, ClipboardEffect};
+use gpui::{Context, Window};
+use pell_platform::{Clipboard, ClipboardError};
+use pell_views::presentation::{ClipboardCommand, ClipboardReply, ClipboardRequest};
+use std::sync::Arc;
 
 pub(super) fn shortcut(key: &str) -> Option<ClipboardCommand> {
     match key {
@@ -11,14 +13,18 @@ pub(super) fn shortcut(key: &str) -> Option<ClipboardCommand> {
     }
 }
 
-fn plain_text(mut item: ClipboardItem) -> Option<String> {
-    // ClipboardItem::text concatenates entries and can stringify file paths.
-    if item.entries.len() != 1 {
-        return None;
-    }
-    match item.entries.pop()? {
-        ClipboardEntry::String(value) => Some(value.text),
-        _ => None,
+// A weak ticket prevents work queued before a focus change from starting,
+// and prevents old completions from clearing a newer operation.
+pub(super) struct Pending(Arc<()>);
+
+fn exchange(clipboard: Clipboard, request: &ClipboardRequest) -> ClipboardReply {
+    let write = request.write();
+    match clipboard.exchange(write, request.byte_limit()) {
+        Ok(value) if write.is_some() => ClipboardReply::Written(value),
+        Ok(value) => ClipboardReply::Read(value),
+        Err(ClipboardError::TooLarge) => ClipboardReply::TooLarge,
+        Err(ClipboardError::Unavailable) => ClipboardReply::Unavailable,
+        Err(ClipboardError::Failed) => ClipboardReply::Failed,
     }
 }
 
@@ -33,42 +39,59 @@ impl Host {
         let Screen::Example(presenter) = &mut self.screen else {
             return;
         };
-        let _ = presenter.source_clipboard(input, command, |effect| {
-            if let ClipboardEffect::WriteAndRead(text) = effect {
-                // GPUI on Windows normalizes CRLF to LF on readback.
-                if cfg!(windows) && text.contains("\r\n") {
-                    return None;
-                }
-                cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
-            }
-            let item = cx.read_from_clipboard()?;
-            if !self.editor.active(window) {
-                return None;
-            }
-            plain_text(item)
+        if self.editor.clipboard.is_some() {
+            return;
+        }
+        let Ok(Some(request)) = presenter.begin_clipboard(input, command) else {
+            cx.notify();
+            return;
+        };
+        let Some(clipboard) = Clipboard::for_window(window) else {
+            let _ = presenter.finish_clipboard(request, ClipboardReply::Unavailable);
+            cx.notify();
+            return;
+        };
+        let pending = Pending(Arc::new(()));
+        let ticket = Arc::downgrade(&pending.0);
+        self.editor.clipboard = Some(pending);
+        let job = cx.background_spawn(async move {
+            ticket.upgrade()?;
+            let reply = exchange(clipboard, &request);
+            Some((ticket, request, reply))
         });
-        self.notify_input(input, window, cx);
+        cx.spawn_in(window, async move |host, cx| {
+            let Some((ticket, request, reply)) = job.await else {
+                return;
+            };
+            let _ = host.update_in(cx, |host, window, cx| {
+                if ticket.upgrade().is_none() {
+                    return;
+                }
+                host.editor.clipboard = None;
+                let Some(before) = host.input(window) else {
+                    return;
+                };
+                let Screen::Example(presenter) = &mut host.screen else {
+                    return;
+                };
+                let _ = presenter.finish_clipboard(request, reply);
+                host.notify_input(&before, window, cx);
+            });
+        })
+        .detach();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::ExternalPaths;
-
     #[test]
-    fn only_a_single_string_is_plain_text() {
-        let item = ClipboardItem::new_string("🌱".into());
-        assert_eq!(plain_text(item.clone()).as_deref(), Some("🌱"));
-        let path = std::path::PathBuf::from("example.txt");
-        let paths = ExternalPaths([path].into_iter().collect());
-        let files = ClipboardEntry::ExternalPaths(paths);
-        assert!(plain_text(files.clone().into()).is_none());
-        let mut mixed = item.clone();
-        mixed.entries.push(files);
-        assert!(plain_text(mixed).is_none());
-        let mut multiple = item;
-        multiple.entries.push(String::from("other").into());
-        assert!(plain_text(multiple).is_none());
+    fn retired_exchange_cannot_follow_focus_back_to_the_editor() {
+        let pending = Pending(Arc::new(()));
+        let ticket = Arc::downgrade(&pending.0);
+        assert!(ticket.upgrade().is_some());
+        drop(pending);
+        let _new = Pending(Arc::new(()));
+        assert!(ticket.upgrade().is_none());
     }
 }

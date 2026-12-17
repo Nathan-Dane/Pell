@@ -26,7 +26,7 @@ pub const COPY_NOTICE: &str = "Save As to keep a copy · No recovery";
 pub const COPY_TITLE: &str = "Source · Temporary copy";
 pub const COPY_EDITOR: &str = "Temporary copy source editor";
 pub const COPY_LIMIT: &str = "This edit would exceed 8,192 UTF-8 bytes.";
-pub const COPY_CLIPBOARD: &str = "Clipboard unavailable for temporary copies.";
+pub const CLIPBOARD_UNAVAILABLE: &str = "Clipboard unavailable on this system.";
 pub const LOADING: &str = "Loading…";
 pub const EMPTY: &str = "Empty file";
 pub const UNSUPPORTED: &str = "Only regular files can be inspected.";
@@ -56,7 +56,6 @@ pub const UNTITLED: &str = "Untitled — Pell";
 pub const MODIFIED: &str = "Untitled · Modified — Pell";
 pub const DRAFT_EDITOR: &str = "Untitled note editor";
 pub const DRAFT_STATUS: &str = "8,192 byte limit";
-pub const DRAFT_CLIPBOARD: &str = "Clipboard unavailable for untitled notes.";
 pub const NEW_WARNING: &str = "Creating a new note will permanently discard your changes.";
 
 pub const COPY_NAME: &str = "Copy";

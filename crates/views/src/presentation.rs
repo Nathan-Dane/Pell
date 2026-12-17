@@ -9,7 +9,7 @@ mod lines;
 pub use super::en::UNAVAILABLE;
 pub use super::source::{Affinity, Anchor, CommandError, Direction, Selection};
 use super::{EditIntent, SAMPLE, en, gallery_en as gallery, task_marker};
-pub use clipboard::{ClipboardCommand, ClipboardEffect};
+pub use clipboard::{ClipboardCommand, ClipboardReply, ClipboardRequest};
 pub use close::{CloseAnswer, CloseRequest};
 use editor::Editor;
 pub use input::{SourceCommand, SourceInput};

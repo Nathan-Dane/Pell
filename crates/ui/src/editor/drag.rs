@@ -109,6 +109,7 @@ impl Host {
             return;
         };
         if selection != drag.input.selection {
+            self.editor.clipboard = None;
             window.notify_text_selection_changed(&self.editor.focus);
         }
         self.editor.track_caret = false;

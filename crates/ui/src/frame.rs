@@ -7,11 +7,12 @@ use pell_design::{CONTROL_HEIGHT, ISLAND_INSET, NOTE_LINE_HEIGHT, NOTE_SIZE};
 use pell_views::presentation::{Content, Intent, Line, Presentation, Presenter, SourceInput};
 
 const EDGE: f32 = 14.;
-const TOP: f32 = 11.;
+pub(super) const TOP: f32 = 11.;
 const GAP: f32 = 10.;
 pub(super) use super::viewport::CLEAR;
 const NOTE_MEASURE: f32 = 596.;
-const GROUP: f32 = CONTROL_HEIGHT + 2. * ISLAND_INSET;
+pub(super) const GROUP: f32 = CONTROL_HEIGHT + 2. * ISLAND_INSET;
+pub(super) const IDENTITY: f32 = 96.;
 const TASK_FOCUS_GAP: f32 = 4.;
 const MESSAGE_PAD: f32 = 10.;
 const MESSAGE_LINE: f32 = 16.;
@@ -304,6 +305,11 @@ impl Host {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let destination = view.view_destination();
+        self.islands = super::chrome::Islands {
+            new_note: view.new_note.is_some(),
+            identity: view.identity.is_some(),
+            view: destination.is_some(),
+        };
         let notice = view.notice.expect("editable document disclosure");
         let (lines, redo, status) = match view.content {
             Content::Note {
@@ -364,7 +370,7 @@ impl Host {
                             .role(gpui::Role::Label)
                             .aria_label(file.title)
                             .h(px(GROUP))
-                            .w(px(96.))
+                            .w(px(IDENTITY))
                             .flex()
                             .items_center()
                             .justify_center()

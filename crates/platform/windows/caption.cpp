@@ -36,25 +36,21 @@ bool runtime() noexcept {
 
 struct Metrics { int right, height; };
 
-// A drag width also clears the smaller leading New island. Only the
-// trailing side needs the full document identity clearance.
-constexpr int drag_left(int client, int right, int width, int clearance) {
-    const int room = client - right;
-    if (width > room / 2 || clearance > room - 2 * width) return -1;
-    return std::min((client - width) / 2, room - clearance - width);
+struct Band {
+    int top, bottom;
+    int leading_start, leading_end;
+    int trailing_start, trailing_end;
+};
 }
 
-static_assert(drag_left(430, 138, 80, 109) == 103);
-static_assert(drag_left(740, 138, 80, 113) == 330);
-static_assert(drag_left(400, 138, 80, 109) == -1);
-}
-
-// The OS owns the buttons and all nonclient input. The supplied dimensions
-// describe only the permitted drag area and document action clearance.
-extern "C" Metrics pell_caption(INT_PTR handle, int width, int height, int clearance) noexcept {
+// Native rectangles exclude the entire button cluster and each island.
+// GPUI remains responsible for all client hits in those holes.
+extern "C" Metrics pell_caption(INT_PTR handle, Band band) noexcept {
     const HWND hwnd = reinterpret_cast<HWND>(handle);
     if (GetWindowThreadProcessId(hwnd, nullptr) != GetCurrentThreadId()
-        || width <= 0 || height <= 0 || clearance <= 0) return {};
+        || band.top <= 0 || band.bottom <= band.top
+        || band.leading_start < 0 || band.leading_end < band.leading_start
+        || band.trailing_start < 0 || band.trailing_end < band.trailing_start) return {};
     static const bool available = runtime();
     if (!available) return {};
     AppWindowTitleBar bar{nullptr};
@@ -79,13 +75,23 @@ extern "C" Metrics pell_caption(INT_PTR handle, int width, int height, int clear
             bar.ResetToDefault();
             return {};
         }
-        const int left = drag_left(client.right, bounds.right, width, clearance);
-        if (left < 0) {
+        const int right = client.right - bounds.right;
+        if (band.trailing_end >= right || band.leading_end >= right - band.trailing_end) {
             bar.ResetToDefault();
             return {};
         }
-        Windows::Graphics::RectInt32 drag{left,0,width,std::min(height,bounds.height)};
-        bar.SetDragRectangles({drag});
+        Windows::Graphics::RectInt32 regions[5];
+        int count = 0;
+        auto add = [&](int x, int y, int end, int bottom) {
+            if (end > x && bottom > y)
+                regions[count++] = {x, y, end - x, bottom - y};
+        };
+        add(0, 0, right, band.top);
+        add(0, band.top, band.leading_start, band.bottom);
+        add(band.leading_end, band.top, right - band.trailing_end, band.bottom);
+        add(right - band.trailing_start, band.top, right, band.bottom);
+        add(right, bounds.height, client.right, band.bottom);
+        bar.SetDragRectangles({regions, regions + count});
         return bounds;
     } catch (...) {
         try { if (bar) bar.ResetToDefault(); } catch (...) {}

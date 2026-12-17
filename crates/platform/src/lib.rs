@@ -100,13 +100,20 @@ pub fn caption(window: &Window) -> Caption {
     }
 }
 
-/// The OS reports physical caption bounds. Only the platform translates DPI.
+/// Bounds of the draggable top surface. Offsets measure inward from
+/// the respective edges, excluding any native caption buttons.
+#[derive(Clone, Copy)]
+pub struct DragBand {
+    pub top: gpui::Pixels,
+    pub bottom: gpui::Pixels,
+    pub leading_start: gpui::Pixels,
+    pub leading_end: gpui::Pixels,
+    pub trailing_start: gpui::Pixels,
+    pub trailing_end: gpui::Pixels,
+}
+
 #[cfg(windows)]
-pub fn extend_caption(
-    window: &Window,
-    drag: gpui::Size<gpui::Pixels>,
-    clearance: gpui::Pixels,
-) -> Caption {
+pub fn extend_caption(window: &Window, band: DragBand) -> Caption {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     let Ok(handle) = HasWindowHandle::window_handle(window) else {
         return Caption::System;
@@ -115,12 +122,19 @@ pub fn extend_caption(
         return Caption::System;
     };
     let scale = window.scale_factor();
-    let physical = |value: gpui::Pixels| (f32::from(value) * scale).ceil() as i32;
+    // Round drag areas inward so fractional scaling cannot steal an island edge.
+    let start = |value: gpui::Pixels| (f32::from(value) * scale).floor() as i32;
+    let end = |value: gpui::Pixels| (f32::from(value) * scale).ceil() as i32;
     let bounds = pell_windows_caption::extend(
         native.hwnd.get(),
-        physical(drag.width),
-        physical(drag.height),
-        physical(clearance),
+        pell_windows_caption::Band {
+            top: start(band.top),
+            bottom: start(band.bottom),
+            leading_start: start(band.leading_start),
+            leading_end: end(band.leading_end),
+            trailing_start: start(band.trailing_start),
+            trailing_end: end(band.trailing_end),
+        },
     );
     if bounds.right <= 0 || bounds.height <= 0 {
         return Caption::System;

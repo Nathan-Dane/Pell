@@ -13,8 +13,8 @@ impl Host {
         let chrome = self.chrome(window);
         island(p)
             .absolute()
-            .top(px(11.))
-            .left((chrome.leading + chrome.gap).max(chrome.edge))
+            .top(px(super::frame::TOP))
+            .left(chrome.new_left())
             .child(
                 self.tracked_button(p, item, Some(Icon::New), cx)
                     .min_w(chrome.button)

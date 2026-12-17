@@ -7,6 +7,17 @@ pub struct Metrics {
     pub height: i32,
 }
 
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct Band {
+    pub top: i32,
+    pub bottom: i32,
+    pub leading_start: i32,
+    pub leading_end: i32,
+    pub trailing_start: i32,
+    pub trailing_end: i32,
+}
+
 #[cfg(app_window)]
 #[expect(
     unsafe_code,
@@ -15,17 +26,17 @@ pub struct Metrics {
 unsafe extern "C" {
     // The bridge accepts arbitrary integers, checks the HWND against the
     // current UI thread, validates lengths and contains every exception.
-    safe fn pell_caption(hwnd: isize, width: i32, height: i32, clearance: i32) -> Metrics;
+    safe fn pell_caption(hwnd: isize, band: Band) -> Metrics;
 }
 
-pub fn extend(hwnd: isize, width: i32, height: i32, clearance: i32) -> Metrics {
+pub fn extend(hwnd: isize, band: Band) -> Metrics {
     #[cfg(app_window)]
     {
-        pell_caption(hwnd, width, height, clearance)
+        pell_caption(hwnd, band)
     }
     #[cfg(not(app_window))]
     {
-        let _ = (hwnd, width, height, clearance);
+        let _ = (hwnd, band);
         Metrics::default()
     }
 }

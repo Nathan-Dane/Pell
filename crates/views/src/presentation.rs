@@ -1,16 +1,17 @@
 //! The kit can project content and return an activation, without access to the session.
+mod input;
 mod inspection;
 mod sample;
 pub use super::en::UNAVAILABLE;
-pub use super::source::{Affinity, Anchor, Selection};
+pub use super::source::{Affinity, Anchor, CommandError, Direction, Selection};
 use super::{EditIntent, SAMPLE, en, gallery_en as gallery, task_marker};
+pub use input::{SourceCommand, SourceInput};
 pub use inspection::{
     Delivery, Inspection, InspectionView, ReadEffect, ReadError, SourcePage, SourceSpan,
 };
 pub use pell_actions::Rejection;
 use pell_actions::Snapshot;
 use sample::Sample;
-pub use sample::SourceInput;
 
 #[derive(Default)]
 pub struct Gallery {
@@ -111,7 +112,11 @@ impl Presenter {
     pub fn activate(&mut self, Intent(action): Intent) {
         match (&mut self.0, action) {
             (Model::Sample(sample), Action::Source(value)) => sample.switch(value),
-            (Model::Sample(sample), Action::Edit(snapshot, edit)) => sample.edit(snapshot, edit),
+            (Model::Sample(sample), Action::Edit(snapshot, edit)) => {
+                if sample.edit(snapshot, edit).is_err() {
+                    sample.message = Some(en::CONFLICT);
+                }
+            }
             (Model::Gallery(state), Action::Source(value)) => state.source = value,
             (Model::Gallery(state), Action::Dark(value)) => state.dark = value,
             (Model::Gallery(state), Action::ExampleTask) => state.done = !state.done,

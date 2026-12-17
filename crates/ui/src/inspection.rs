@@ -3,6 +3,14 @@ use gpui::{Context, Div, Role, Stateful, div, prelude::*, px, rgb};
 use pell_views::presentation::{InspectionView, SourceSpan};
 use std::fmt::Write;
 
+const END_SPACE: f32 = 160.;
+const START_SPACE: f32 = 68.;
+
+fn page_step(height: gpui::Pixels) -> gpui::Pixels {
+    let line = px(pell_design::SOURCE_LINE_HEIGHT);
+    (height - px(END_SPACE + START_SPACE) - line).max(line)
+}
+
 impl Host {
     pub(super) fn schedule_read(&mut self, cx: &mut Context<Self>) {
         let Screen::Inspection(session) = &mut self.screen else {
@@ -100,7 +108,7 @@ impl Host {
                     return;
                 }
                 let mut pos = host.scroll.offset();
-                let height = host.scroll.bounds().size.height;
+                let height = page_step(host.scroll.bounds().size.height);
                 match key.key.as_str() {
                     "up" => pos.y += px(pell_design::SOURCE_LINE_HEIGHT),
                     "down" => pos.y -= px(pell_design::SOURCE_LINE_HEIGHT),
@@ -119,7 +127,7 @@ impl Host {
             .flex()
             .flex_col()
             .items_start()
-            .child(div().flex_none().h(px(68.)))
+            .child(div().flex_none().h(px(START_SPACE)))
             .child(
                 div()
                     .flex_none()
@@ -137,7 +145,7 @@ impl Host {
                     .line_height(px(pell_design::SOURCE_LINE_HEIGHT))
                     .child(gpui::text!(text)),
             )
-            .child(div().flex_none().h(px(160.)));
+            .child(div().flex_none().h(px(END_SPACE)));
         viewport::mount(root, listing).child(tools)
     }
 }
@@ -180,4 +188,10 @@ fn literal_escapes_and_labels_cannot_create_raw_rows() {
     ];
     let (_, listing) = source_text(&spans, "Text", "Raw", "Listing");
     assert_eq!(listing, "Text \"\\\\xFF\\nRaw FF\"\nRaw FF\n");
+}
+
+#[test]
+fn inspection_pages_overlap_between_controls() {
+    assert_eq!(page_step(px(390.)), px(138.));
+    assert_eq!(page_step(px(200.)), px(24.));
 }

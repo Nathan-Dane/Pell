@@ -98,3 +98,32 @@ pub fn caption(window: &Window) -> Caption {
         Caption::System
     }
 }
+
+/// Alternate activation of the Windows caption. GPUI handles native pointer
+/// releases itself, but its zoom implementation can only maximize.
+pub fn toggle_maximize(window: &Window) {
+    if !window.is_maximized() {
+        window.zoom_window();
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use winsafe::{EnumThreadWindows, GetCurrentThreadId, co, prelude::*};
+
+        let Ok(handle) = HasWindowHandle::window_handle(window) else {
+            return;
+        };
+        let RawWindowHandle::Win32(native) = handle.as_raw() else {
+            return;
+        };
+        // Match the exact live GPUI window on this UI thread. Never restore
+        // another app, a sibling window or the current foreground by accident.
+        let _ = EnumThreadWindows(GetCurrentThreadId(), |hwnd| {
+            if hwnd.ptr() as isize == native.hwnd.get() {
+                let _ = hwnd.ShowWindowAsync(co::SW::RESTORE);
+            }
+            true
+        });
+    }
+}

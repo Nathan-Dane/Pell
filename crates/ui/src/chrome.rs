@@ -87,6 +87,8 @@ pub(super) fn window(content: Stateful<Div>, window: &Window, cx: &Context<Host>
                 .absolute()
                 .top_0()
                 .left_0()
+                .block_mouse_except_scroll()
+                .on_any_mouse_down(|_, window, _| window.prevent_default())
                 .w(layout.leading)
                 .h(layout.depth)
                 .bg(rgb(window_palette(window).paper))
@@ -142,7 +144,7 @@ pub(super) fn window(content: Stateful<Div>, window: &Window, cx: &Context<Host>
                 gpui::accesskit::Action::Click,
                 move |_, window, cx| match area {
                     Area::Min => window.minimize_window(),
-                    Area::Max if !window.is_maximized() => window.zoom_window(),
+                    Area::Max => pell_platform::toggle_maximize(window),
                     Area::Close => {
                         let _ = host.update(cx, |host, cx| {
                             if matches!(&host.screen, Screen::Example(p) if p.is_editable()) {

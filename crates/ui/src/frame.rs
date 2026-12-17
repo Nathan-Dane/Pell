@@ -1,7 +1,7 @@
 use super::{ControlId, Host, Icon, Palette, Screen, application, heading, island};
 use gpui::{
-    Bounds, ClickEvent, Context, Div, FocusHandle, FontWeight, MouseButton, Pixels, Size, Stateful,
-    Window, div, prelude::*, px, rgb, size,
+    Bounds, ClickEvent, Context, Div, FocusHandle, FontWeight, KeyDownEvent, KeyboardButton,
+    MouseButton, Pixels, Size, Stateful, Window, div, prelude::*, px, rgb, size,
 };
 use pell_design::{CONTROL_HEIGHT, ISLAND_INSET, NOTE_LINE_HEIGHT, NOTE_SIZE};
 use pell_views::presentation::{Content, Intent, Line, Presentation, Presenter, SourceInput};
@@ -116,14 +116,65 @@ fn measure_message(
     (size(width + pad, height), false)
 }
 
-// GPUI retains mouse-down across frames but dispatches to the latest listener.
+// GPUI delivers mouse and keyboard clicks to the latest listener after redraw.
 // Keep the original intent until release, independently of the rendered button.
 pub(super) struct Press {
     id: ControlId,
     intent: Intent,
+    key: Option<KeyboardButton>,
 }
 
 impl Press {
+    // Return true to suppress GPUI's default key-down handling. It would
+    // refresh the focus generation on repeat, masking a focus round trip.
+    fn key_down(
+        pending: &mut Option<Self>,
+        event: &KeyDownEvent,
+        id: ControlId,
+        intent: Intent,
+        available: bool,
+    ) -> bool {
+        if event.keystroke.modifiers.modified() {
+            return false;
+        }
+        let key = match event.keystroke.key.as_str() {
+            "space" => KeyboardButton::Space,
+            "enter" => KeyboardButton::Enter,
+            _ => return false,
+        };
+        if event.is_held {
+            return true;
+        }
+        *pending = available.then_some(Self {
+            id,
+            intent,
+            key: Some(key),
+        });
+        !available
+    }
+
+    fn click(
+        pending: &mut Option<Self>,
+        presenter: &Presenter,
+        id: ControlId,
+        intent: Intent,
+        event: &ClickEvent,
+        focused: bool,
+    ) -> Option<Intent> {
+        let press = pending.take();
+        let key = match event {
+            ClickEvent::Mouse(click) if click.up.button == MouseButton::Left => None,
+            ClickEvent::Mouse(_) => return None,
+            ClickEvent::Keyboard(click) => Some(click.button),
+            ClickEvent::Touch(_) => {
+                return presenter.accepts_document_intent(intent).then_some(intent);
+            }
+        };
+        press
+            .filter(|press| press.key == key)?
+            .release(presenter, id, focused)
+    }
+
     fn release(self, presenter: &Presenter, id: ControlId, focused: bool) -> Option<Intent> {
         (focused && self.id == id && presenter.accepts_document_intent(self.intent))
             .then_some(self.intent)
@@ -232,6 +283,48 @@ fn focus_target(view: &Presentation, invoker: Option<ControlId>) -> Option<Contr
     None
 }
 
+pub(super) fn document_button(
+    element: Stateful<Div>,
+    id: ControlId,
+    intent: Intent,
+    cx: &Context<Host>,
+) -> Stateful<Div> {
+    element
+        .capture_any_mouse_down(cx.listener(
+            move |host, event: &gpui::MouseDownEvent, window, cx| {
+                host.begin_press(id, intent, event.button, window, cx);
+            },
+        ))
+        .capture_key_down(cx.listener(move |host, event: &KeyDownEvent, window, _| {
+            let available = window.is_window_active()
+                && host.dialog.is_none()
+                && host.panel.is_none()
+                && host
+                    .buttons
+                    .get(&id)
+                    .is_some_and(|focus| focus.is_focused(window))
+                && matches!(&host.screen, Screen::Example(p) if p.accepts_document_intent(intent));
+            if Press::key_down(&mut host.press, event, id, intent, available) {
+                window.prevent_default();
+            }
+        }))
+        .on_click(cx.listener(move |host, event: &ClickEvent, window, cx| {
+            let Screen::Example(presenter) = &host.screen else {
+                return;
+            };
+            let focused = (!event.is_keyboard() || window.is_window_active())
+                && host
+                    .buttons
+                    .get(&id)
+                    .is_some_and(|focus| focus.is_focused(window));
+            if let Some(original) =
+                Press::click(&mut host.press, presenter, id, intent, event, focused)
+            {
+                host.activate(id, original, window, cx);
+            }
+        }))
+}
+
 impl Host {
     pub(super) fn focus_document(
         &mut self,
@@ -247,7 +340,7 @@ impl Host {
         }
     }
 
-    pub(super) fn begin_press(
+    fn begin_press(
         &mut self,
         id: ControlId,
         intent: Intent,
@@ -265,36 +358,15 @@ impl Host {
             // handler before GPUI transfers focus in the bubble phase.
             self.end_input(window, cx);
             if button == MouseButton::Left {
-                self.press = Some(Press { id, intent });
+                self.press = Some(Press {
+                    id,
+                    intent,
+                    key: None,
+                });
             }
         } else {
             window.prevent_default();
             cx.stop_propagation();
-        }
-    }
-
-    pub(super) fn document_click(
-        &mut self,
-        id: ControlId,
-        intent: Intent,
-        event: &ClickEvent,
-        window: &Window,
-    ) -> Option<Intent> {
-        let Screen::Example(presenter) = &self.screen else {
-            return None;
-        };
-        let press = self.press.take();
-        match event {
-            ClickEvent::Mouse(click) => {
-                let focused = self.buttons.get(&id)?.is_focused(window);
-                if click.up.button != MouseButton::Left {
-                    return None;
-                }
-                press?.release(presenter, id, focused)
-            }
-            ClickEvent::Keyboard(_) | ClickEvent::Touch(_) => {
-                presenter.accepts_document_intent(intent).then_some(intent)
-            }
         }
     }
 
@@ -394,22 +466,8 @@ impl Host {
                         .aria_description(file.title)
                         .when_some(menu, |button, intent| {
                             let focus = self.button_focus(file_id, cx);
-                            AccessibleFocus::Button(intent)
-                                .track(button, focus, cx)
-                                .capture_any_mouse_down(cx.listener(
-                                    move |host, event: &gpui::MouseDownEvent, window, cx| {
-                                        host.begin_press(file_id, intent, event.button, window, cx);
-                                    },
-                                ))
-                                .on_click(cx.listener(
-                                    move |host, event: &ClickEvent, window, cx| {
-                                        if let Some(original) =
-                                            host.document_click(file_id, intent, event, window)
-                                        {
-                                            host.activate(file_id, original, window, cx);
-                                        }
-                                    },
-                                ))
+                            let button = AccessibleFocus::Button(intent).track(button, focus, cx);
+                            document_button(button, file_id, intent, cx)
                         })
                         .h(px(GROUP))
                         .w(px(IDENTITY))
@@ -575,6 +633,96 @@ impl Host {
 mod tests {
     use super::*;
 
+    fn activation(key: &'static str) -> (KeyDownEvent, ClickEvent) {
+        let down = KeyDownEvent {
+            keystroke: gpui::Keystroke::parse(key).expect("key"),
+            is_held: false,
+            prefer_character_input: false,
+        };
+        let click = ClickEvent::Keyboard(gpui::KeyboardClickEvent {
+            button: match key {
+                "space" => KeyboardButton::Space,
+                "enter" => KeyboardButton::Enter,
+                _ => unreachable!(),
+            },
+            ..Default::default()
+        });
+        (down, click)
+    }
+
+    #[test]
+    fn held_keys_cannot_retarget_a_redrawn_undo() {
+        for key in ["space", "enter"] {
+            let mut p = Presenter::source_fixture();
+            let input = p.source_input().expect("source");
+            p.replace_source(&input, "a").expect("edit");
+            let undo = p.present().undo;
+            let (mut down, click) = activation(key);
+            let mut press = None;
+            let original = undo.activation.expect("undo");
+            assert!(!Press::key_down(&mut press, &down, undo.id, original, true));
+
+            let input = p.source_input().expect("source");
+            p.replace_source(&input, "🌱").expect("second edit");
+            let current = p.present().undo.activation.expect("new undo");
+            down.is_held = true;
+            assert!(Press::key_down(&mut press, &down, undo.id, current, true));
+            assert!(Press::click(&mut press, &p, undo.id, current, &click, true).is_none());
+
+            down.is_held = false;
+            assert!(!Press::key_down(&mut press, &down, undo.id, current, true));
+            let fresh =
+                Press::click(&mut press, &p, undo.id, current, &click, true).expect("fresh undo");
+            assert!(Press::click(&mut press, &p, undo.id, current, &click, true).is_none());
+            p.activate(fresh);
+            assert_eq!(p.source_input().expect("source").text, input.text);
+        }
+    }
+
+    #[test]
+    fn keyboard_release_requires_uninterrupted_focus_and_matching_input() {
+        let p = Presenter::untitled();
+        let new = p.present().new_note.expect("new");
+        let intent = new.activation.expect("enabled");
+        let id = ("file-state", 0);
+        let (mut down, space) = activation("space");
+        let (_, enter) = activation("enter");
+        let mut press = None;
+        let button = AccessibleFocus::Button(intent);
+        Press::key_down(&mut press, &down, id, intent, true);
+        assert!(!button.begin(&p, true, &mut press));
+        assert!(Press::click(&mut press, &p, id, intent, &space, true).is_some());
+
+        Press::key_down(&mut press, &down, id, intent, true);
+        assert!(AccessibleFocus::Source.begin(&p, false, &mut press));
+        assert!(button.begin(&p, false, &mut press));
+        down.is_held = true;
+        assert!(Press::key_down(&mut press, &down, id, intent, true));
+        assert!(Press::click(&mut press, &p, id, intent, &space, true).is_none());
+
+        down.is_held = false;
+        for (target, event) in [
+            (new.id, &space),
+            (id, &enter),
+            (id, &ClickEvent::Mouse(Default::default())),
+        ] {
+            Press::key_down(&mut press, &down, id, intent, true);
+            assert!(Press::click(&mut press, &p, target, intent, event, true).is_none());
+        }
+        assert!(Press::key_down(&mut press, &down, id, intent, false));
+        assert!(Press::click(&mut press, &p, id, intent, &space, true).is_none());
+        // AccessKit Click dispatches a left mouse down/up through GPUI.
+        press = Some(Press {
+            id,
+            intent,
+            key: None,
+        });
+        let mouse = ClickEvent::Mouse(Default::default());
+        assert!(Press::click(&mut press, &p, id, intent, &mouse, true).is_some());
+        let tap = ClickEvent::Touch(Default::default());
+        assert!(Press::click(&mut press, &p, id, intent, &tap, false).is_some());
+    }
+
     #[test]
     fn file_release_must_belong_to_the_original_focused_control() {
         let p = Presenter::untitled();
@@ -585,7 +733,11 @@ mod tests {
             .activation
             .expect("available");
         let id = ("file-state", 0);
-        let down = || Press { id, intent };
+        let down = || Press {
+            id,
+            intent,
+            key: None,
+        };
         assert!(down().release(&p, ("new-note", 0), true).is_none());
         assert!(down().release(&p, id, false).is_none());
         assert!(down().release(&p, id, true).is_some());
@@ -630,6 +782,7 @@ mod tests {
         let down = || {
             Some(Press {
                 id: undo.id,
+                key: None,
                 intent,
             })
         };
@@ -654,6 +807,7 @@ mod tests {
         let note = presenter.present().view_destination().expect("note");
         let view_press = Press {
             id: note.id,
+            key: None,
             intent: note.activation.expect("note"),
         };
         let input = presenter.source_input().expect("source");
@@ -661,6 +815,7 @@ mod tests {
         let undo = presenter.present().undo;
         let press = Press {
             id: undo.id,
+            key: None,
             intent: undo.activation.expect("undo"),
         };
         let input = presenter.source_input().expect("source");
@@ -669,17 +824,25 @@ mod tests {
         assert!(current.activation.is_some());
         assert!(press.release(&presenter, current.id, true).is_none());
         assert!(view_press.release(&presenter, note.id, true).is_none());
+        let intent = current.activation.expect("current undo");
         let held = || Press {
             id: current.id,
-            intent: current.activation.expect("current undo"),
+            key: None,
+            intent,
         };
         assert!(held().release(&presenter, current.id, false).is_none());
         let input = presenter.source_input().expect("source");
+        let (down, click) = activation("enter");
+        let mut keyboard = None;
+        Press::key_down(&mut keyboard, &down, current.id, intent, true);
         presenter
             .mark_source(&input, None, "文", None)
             .expect("preedit");
+        assert!(
+            Press::click(&mut keyboard, &presenter, current.id, intent, &click, true).is_none()
+        );
         let mut press = Some(held());
-        let focus = AccessibleFocus::Button(current.activation.expect("previously available"));
+        let focus = AccessibleFocus::Button(intent);
         assert!(!focus.begin(&presenter, false, &mut press));
         assert!(
             press

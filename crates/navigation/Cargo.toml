@@ -10,3 +10,4 @@ workspace = true
 
 [dependencies]
 pell-document = { path = "../../crates/document" }
+unicode-segmentation.workspace = true

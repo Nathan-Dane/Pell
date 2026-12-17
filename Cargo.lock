@@ -3691,6 +3691,7 @@ name = "pell-navigation"
 version = "0.0.0"
 dependencies = [
  "pell-document",
+ "unicode-segmentation",
 ]
 
 [[package]]

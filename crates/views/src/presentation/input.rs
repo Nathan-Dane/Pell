@@ -70,10 +70,10 @@ impl SourceInput {
 
 impl Editor {
     pub(super) fn input(&self) -> Option<SourceInput> {
-        let target = self.active.clone()?;
-        let mut text = self.text();
-        let mut selection = self.pane.selection();
-        let marked = self.pane.preedit(&self.session).map(|mark| {
+        let target = self.pane.active.clone()?;
+        let mut text = self.session.text();
+        let mut selection = self.pane.source.selection();
+        let marked = self.pane.source.preedit(&self.session.actions).map(|mark| {
             let a = selection.anchor.byte;
             let b = selection.head.byte;
             let start = a.min(b);
@@ -84,11 +84,11 @@ impl Editor {
             start..start + mark.text().len()
         });
         Some(SourceInput {
-            label: if self.saved.is_some() {
+            label: if self.session.saved.is_some() {
                 en::SAVED_EDITOR
-            } else if self.is_untitled() {
+            } else if self.session.is_untitled() {
                 en::DRAFT_EDITOR
-            } else if self.source_only() {
+            } else if self.session.source_only() {
                 en::COPY_EDITOR
             } else {
                 en::EDITOR
@@ -100,11 +100,6 @@ impl Editor {
         })
     }
 
-    fn finish_input(&mut self) {
-        self.refresh_target();
-        self.message = None;
-    }
-
     // Validate before moving the selection or starting a composition. A native
     // update may replace the whole mark, never retarget an existing composition.
     fn replacement(
@@ -112,7 +107,7 @@ impl Editor {
         utf16: Option<Range<usize>>,
         value: &str,
     ) -> Result<Selection, Rejection> {
-        let mut selection = self.pane.selection();
+        let mut selection = self.pane.source.selection();
         if let Some(utf16) = utf16 {
             let current = self.input().ok_or(Rejection::Stale)?;
             let range = bytes(&current.text, utf16)?;
@@ -128,9 +123,9 @@ impl Editor {
             }
         }
         let removed = selection.anchor.byte.abs_diff(selection.head.byte);
-        let retained = self.session.document().content().len_bytes() - removed;
-        if value.len() > self.limit() - retained {
-            self.message = Some(if self.source_only() {
+        let retained = self.session.actions.document().content().len_bytes() - removed;
+        if value.len() > self.session.limit() - retained {
+            self.pane.message = Some(if self.session.source_only() {
                 en::COPY_LIMIT
             } else {
                 en::TOO_LONG
@@ -153,7 +148,7 @@ impl Presenter {
         let Model::Editor(editor) = &mut self.0 else {
             return Err(Rejection::Stale);
         };
-        let active = editor.active.as_ref().ok_or(Rejection::Stale)?;
+        let active = editor.pane.active.as_ref().ok_or(Rejection::Stale)?;
         if !Arc::ptr_eq(active, &input.target) {
             return Err(Rejection::Stale);
         }
@@ -166,7 +161,7 @@ impl Presenter {
         selection: Selection,
     ) -> Result<(), Rejection> {
         let editor = self.checked_editor(input)?;
-        if let Some(composition) = &editor.composition {
+        if let Some(composition) = &editor.pane.composition {
             let current = editor.input().ok_or(Rejection::Stale)?;
             let mark = current.marked.ok_or(Rejection::Stale)?;
             let relative = |mut a: Anchor| {
@@ -180,16 +175,19 @@ impl Presenter {
                 anchor: relative(selection.anchor)?,
                 head: relative(selection.head)?,
             };
-            editor.pane.update_composition(
-                &editor.session,
+            editor.pane.source.update_composition(
+                &editor.session.actions,
                 &composition.handle,
                 &current.text[mark],
                 relative,
             )?;
         } else {
-            editor.pane.select(&editor.session, selection)?;
+            editor
+                .pane
+                .source
+                .select(&editor.session.actions, selection)?;
         }
-        editor.finish_input();
+        editor.pane.finish_input();
         Ok(())
     }
 
@@ -199,22 +197,25 @@ impl Presenter {
         command: SourceCommand,
     ) -> Result<(), CommandError> {
         let editor = self.checked_editor(input)?;
-        if editor.composition.is_some() {
+        if editor.pane.composition.is_some() {
             return Err(CommandError::Composing);
         }
-        let limit = editor.limit();
+        let limit = editor.session.limit();
         match command {
             SourceCommand::SelectAll => {
                 let selection = Selection {
                     anchor: anchor(0),
-                    head: anchor(editor.session.document().content().len_bytes()),
+                    head: anchor(editor.session.actions.document().content().len_bytes()),
                 };
-                editor.pane.select(&editor.session, selection)?;
+                editor
+                    .pane
+                    .source
+                    .select(&editor.session.actions, selection)?;
             }
             SourceCommand::LineEdge(direction, extend)
             | SourceCommand::DocumentEdge(direction, extend) => {
-                let current = editor.pane.selection();
-                let text = editor.text();
+                let current = editor.pane.source.selection();
+                let text = editor.session.text();
                 let bounds = if matches!(command, SourceCommand::LineEdge(..)) {
                     let row = super::source_rows(&text)
                         .find(|row| !row.precedes(current.head.byte))
@@ -230,39 +231,40 @@ impl Presenter {
                 let anchor = if extend { current.anchor } else { head };
                 editor
                     .pane
-                    .select(&editor.session, Selection { anchor, head })?;
+                    .source
+                    .select(&editor.session.actions, Selection { anchor, head })?;
             }
-            SourceCommand::Move(direction, extend) => editor.pane.move_grapheme(
-                &editor.session,
+            SourceCommand::Move(direction, extend) => editor.pane.source.move_grapheme(
+                &editor.session.actions,
                 &input.target,
                 direction,
                 extend,
                 limit,
             )?,
             SourceCommand::Delete(direction) => {
-                editor.pane.delete_grapheme(
-                    &mut editor.session,
+                editor.pane.source.delete_grapheme(
+                    &mut editor.session.actions,
                     &input.target,
                     direction,
                     limit,
                 )?;
             }
             SourceCommand::Newline => {
-                let newline = editor.newline();
+                let newline = editor.session.newline();
                 return self.replace_source(input, newline).map_err(Into::into);
             }
             SourceCommand::Undo => {
                 return editor
-                    .edit(editor.session.snapshot(), EditIntent::Undo)
+                    .edit(editor.session.actions.snapshot(), EditIntent::Undo)
                     .map_err(Into::into);
             }
             SourceCommand::Redo => {
                 return editor
-                    .edit(editor.session.snapshot(), EditIntent::Redo)
+                    .edit(editor.session.actions.snapshot(), EditIntent::Redo)
                     .map_err(Into::into);
             }
         }
-        editor.finish_input();
+        editor.pane.finish_input();
         Ok(())
     }
 
@@ -270,7 +272,7 @@ impl Presenter {
     pub fn cancel_source(&mut self, input: &SourceInput) -> Result<(), Rejection> {
         let editor = self.checked_editor(input)?;
         editor.cancel_mark();
-        editor.refresh_target();
+        editor.pane.refresh_target();
         Ok(())
     }
 
@@ -292,24 +294,26 @@ impl Presenter {
         if value.is_empty() {
             return self.cancel_source(input);
         }
-        if editor.composition.is_none() {
-            let original = editor.pane.selection();
-            editor.pane.select(&editor.session, selection)?;
-            let handle = editor
-                .pane
-                .begin_composition(&editor.session, &editor.pane.target())?;
-            editor.composition = Some(Mark { handle, original });
+        let pane = &mut editor.pane;
+        let actions = &editor.session.actions;
+        if pane.composition.is_none() {
+            let original = pane.source.selection();
+            pane.source.select(actions, selection)?;
+            let handle = pane
+                .source
+                .begin_composition(actions, &pane.source.target())?;
+            pane.composition = Some(Mark { handle, original });
         }
-        editor.pane.update_composition(
-            &editor.session,
-            &editor.composition.as_ref().ok_or(Rejection::Stale)?.handle,
+        pane.source.update_composition(
+            actions,
+            &pane.composition.as_ref().ok_or(Rejection::Stale)?.handle,
             value,
             Selection {
                 anchor: anchor(local.start),
                 head: anchor(local.end),
             },
         )?;
-        editor.finish_input();
+        pane.finish_input();
         Ok(())
     }
 
@@ -317,7 +321,7 @@ impl Presenter {
     /// retired it, so a following unmark cannot submit the text twice.
     pub fn unmark_source(&mut self, input: &SourceInput) -> Result<(), Rejection> {
         let editor = self.checked_editor(input)?;
-        let Some(mark) = editor.pane.preedit(&editor.session) else {
+        let Some(mark) = editor.pane.source.preedit(&editor.session.actions) else {
             return Ok(());
         };
         let value = mark.text().to_owned();
@@ -336,7 +340,7 @@ impl Presenter {
             let editor = self.checked_editor(input)?;
             let result = editor.replacement(range, value);
             editor.cancel_mark();
-            editor.refresh_target();
+            editor.pane.refresh_target();
             return result.map(|_| ());
         }
         self.commit_source(input, range, value)
@@ -358,39 +362,40 @@ impl Presenter {
         let selection = match editor.replacement(range, value) {
             Ok(selection) => selection,
             Err(error) => {
-                if editor.composition.is_some() {
+                if editor.pane.composition.is_some() {
                     editor.cancel_mark();
-                    editor.refresh_target();
+                    editor.pane.refresh_target();
                 }
                 return Err(error);
             }
         };
-        let original = editor
+        let pane = &mut editor.pane;
+        let actions = &mut editor.session.actions;
+        let original = pane
             .composition
             .as_ref()
-            .map_or(editor.pane.selection(), |mark| mark.original);
-        let result = if let Some(mark) = &editor.composition {
-            editor
-                .pane
-                .commit_composition(&mut editor.session, &mark.handle, value)
+            .map_or(pane.source.selection(), |mark| mark.original);
+        let result = if let Some(mark) = &pane.composition {
+            pane.source.commit_composition(actions, &mark.handle, value)
         } else {
-            editor.pane.select(&editor.session, selection)?;
-            editor
-                .pane
-                .replace(&mut editor.session, &editor.pane.target(), value)
+            pane.source.select(actions, selection)?;
+            pane.source.replace(actions, &pane.source.target(), value)
         };
         if result.is_err() {
             editor.cancel_mark();
         } else {
-            editor.composition = None;
+            editor.pane.composition = None;
         }
         if !result
             .as_ref()
             .is_ok_and(|outcome| outcome.delta().is_some())
         {
-            editor.pane.select(&editor.session, original)?;
+            editor
+                .pane
+                .source
+                .select(&editor.session.actions, original)?;
         }
-        editor.finish_input();
+        editor.pane.finish_input();
         result.map(|_| ())
     }
 }

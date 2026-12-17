@@ -31,17 +31,17 @@ impl Presenter {
         let Model::Editor(e) = &self.0 else {
             return None;
         };
-        if !e.source_only()
-            || e.composition.is_some()
+        if !e.session.source_only()
+            || e.pane.composition.is_some()
             || e.close
-                .is_some_and(|request| request.snapshot != e.session.snapshot())
+                .is_some_and(|request| request.snapshot != e.session.actions.snapshot())
         {
             return None;
         }
         Some(Draft {
-            snapshot: e.session.snapshot(),
+            snapshot: e.session.actions.snapshot(),
             decision: e.close,
-            bytes: format!("{}{}", e.prefix(), e.text()),
+            bytes: format!("{}{}", e.session.prefix(), e.session.text()),
         })
     }
 
@@ -50,12 +50,12 @@ impl Presenter {
         let Model::Editor(e) = &self.0 else {
             return false;
         };
-        draft.snapshot == e.session.snapshot()
+        draft.snapshot == e.session.actions.snapshot()
             && draft.decision == e.close
             && draft
                 .decision
                 .is_none_or(|request| request.snapshot == draft.snapshot)
-            && e.composition.is_none()
+            && e.pane.composition.is_none()
     }
 
     /// A delayed write must never clear newer changes or authorize a different close.
@@ -67,11 +67,11 @@ impl Presenter {
         let Model::Editor(e) = &mut self.0 else {
             return false;
         };
-        e.saved = Some(Saved {
+        e.session.saved = Some(Saved {
             path,
-            body: e.text(),
+            body: e.session.text(),
         });
-        e.message = None;
+        e.pane.message = None;
         e.close = None;
         true
     }
@@ -80,23 +80,23 @@ impl Presenter {
         let Model::Editor(e) = &self.0 else {
             return None;
         };
-        e.saved.as_ref().map(|s| s.path.as_path())
+        e.session.saved.as_ref().map(|s| s.path.as_path())
     }
 
     pub fn file_identity(&self) -> Option<NoteIdentity> {
         let Model::Editor(e) = &self.0 else {
             return None;
         };
-        if !e.source_only() {
+        if !e.session.source_only() {
             return None;
         }
-        let modified = e.modified();
+        let modified = e.session.modified();
         let name = self
             .destination()
             .and_then(Path::file_name)
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| {
-                if e.is_untitled() {
+                if e.session.is_untitled() {
                     en::UNTITLED_NAME
                 } else {
                     en::COPY_NAME

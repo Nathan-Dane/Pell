@@ -1,12 +1,11 @@
-use super::{Editor, LIGHT, SourceInput};
+use super::{Editor, Palette, SourceInput};
 use gpui::{
     App, Bounds, Pixels, Point, ShapedLine, TextAlign, TextRun, Window, fill, font, point, px, rgb,
     size,
 };
+use pell_design::SOURCE_LINE_HEIGHT as HEIGHT;
 use pell_views::presentation::{SourceRow, source_rows};
 use std::ops::Range;
-
-const HEIGHT: f32 = 24.;
 
 // Include the trailing boundary in the same nearest-position comparison as
 // glyph origins. A click just inside the last glyph still belongs before it.
@@ -30,6 +29,7 @@ struct Row {
 }
 
 pub(super) struct Layout {
+    palette: Palette,
     rows: Vec<Row>,
     bounds: Bounds<Pixels>,
     pub offset: Point<Pixels>,
@@ -44,6 +44,7 @@ impl Layout {
         editor: &Editor,
         window: &Window,
     ) -> Self {
+        let palette = crate::window_palette(window);
         let family = if cfg!(target_os = "macos") {
             "Menlo"
         } else if cfg!(windows) {
@@ -57,19 +58,22 @@ impl Layout {
                 let run = TextRun {
                     len: text.len(),
                     font: font(family),
-                    color: rgb(LIGHT.ink).into(),
+                    color: rgb(palette.ink).into(),
                     background_color: None,
                     underline: None,
                     strikethrough: None,
                 };
-                let line =
-                    window
-                        .text_system()
-                        .shape_line(text.to_owned().into(), px(15.), &[run], None);
+                let line = window.text_system().shape_line(
+                    text.to_owned().into(),
+                    px(pell_design::BODY_SIZE),
+                    &[run],
+                    None,
+                );
                 Row { source, line }
             })
             .collect();
         let mut layout = Self {
+            palette,
             rows,
             bounds,
             offset: editor.offset,
@@ -161,10 +165,10 @@ impl Layout {
     }
 
     pub fn paint(&self, input: &SourceInput, active: bool, window: &mut Window, cx: &mut App) {
-        let accent = rgb(LIGHT.accent);
+        let accent = rgb(self.palette.accent);
         if !input.selected().is_empty() {
             for rect in self.rects(input.selected()) {
-                window.paint_quad(fill(rect, accent.alpha(0.25)));
+                window.paint_quad(fill(rect, rgb(self.palette.selection)));
             }
         }
         for (i, row) in self.rows.iter().enumerate() {
@@ -187,7 +191,10 @@ impl Layout {
             }
         }
         if active {
-            window.paint_quad(fill(self.caret(input.selection.head.byte), rgb(LIGHT.ink)));
+            window.paint_quad(fill(
+                self.caret(input.selection.head.byte),
+                rgb(self.palette.ink),
+            ));
         }
     }
 }

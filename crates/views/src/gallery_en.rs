@@ -6,3 +6,4 @@ pub const DARK: &str = "Dark";
 pub const ISLAND: &str = "Command island";
 pub const CHECKBOX: &str = "Task";
 pub const TASK: &str = "Bring the film camera";
+pub const DISCARD: &str = "Discard example changes";

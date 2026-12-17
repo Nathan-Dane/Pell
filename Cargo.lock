@@ -3618,7 +3618,8 @@ version = "0.0.0"
 name = "pell-desktop"
 version = "0.0.0"
 dependencies = [
- "pell-platform",
+ "pell-actions",
+ "pell-ui",
  "pell-views",
 ]
 
@@ -3659,9 +3660,8 @@ dependencies = [
 name = "pell-gallery"
 version = "0.0.0"
 dependencies = [
- "gpui",
- "pell-platform",
  "pell-ui",
+ "pell-views",
 ]
 
 [[package]]
@@ -3711,15 +3711,15 @@ version = "0.0.0"
 dependencies = [
  "gpui",
  "pell-design",
+ "pell-platform",
+ "pell-views",
 ]
 
 [[package]]
 name = "pell-views"
 version = "0.0.0"
 dependencies = [
- "gpui",
  "pell-actions",
- "pell-ui",
 ]
 
 [[package]]

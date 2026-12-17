@@ -1,3 +1,6 @@
+use pell_actions::Session;
+use pell_views::{SAMPLE, presentation::Presenter};
+
 fn main() {
-    pell_platform::run("Pell", pell_views::Note::new);
+    pell_ui::run(Presenter::sample(Session::new(SAMPLE.into())));
 }

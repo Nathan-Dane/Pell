@@ -28,6 +28,30 @@ exercise keyboard focus, screen readers, long labels, high contrast, reduced
 motion, narrow layouts and opaque fallback. Externalize English strings from
 the first control. Add Danish, Polish and Japanese as editing stabilizes.
 
+## Native presentation
+
+Desktop creates the bundled sample session through actions. Gallery supplies
+isolated example state. Both pass a presenter to `pell_ui::run`. Views owns
+portable content and intent routing. Its `presentation` module supplies stable IDs,
+localized labels, selection and check state, and optional typed activations.
+An unavailable control has no activation. Preserve the activation from the
+displayed projection. The presenter checks the session and revision before
+resolving a unique task marker and submitting one edit through actions.
+
+Only UI consumes design and platform directly. Keep all grouping, layout,
+drawing, accessibility roles and focus behavior inside UI. Add missing controls
+there before using them in either app. The kit consumes only the presentation
+API. Never expose native builders, styles or arbitrary child content to features.
+Platform owns window lifetime, caption constraints, geometry and native
+capabilities. Query window and local backdrop support independently. Both
+currently use the kit's opaque fallback.
+
+At minimum window size, toggle one task and use the keyboard to undo it.
+When Undo becomes unavailable, Tab should reach Note. Redo the change and
+use Shift-Tab to reach the last task. Check that focus stays visible in both
+directions, switching windows preserves a focused available control, and
+the gallery's unavailable Undo is described and skipped during traversal.
+
 ## Extend a format
 
 Use one adapter package per format and group equivalent extensions together.
@@ -39,7 +63,11 @@ Keep disk writes, independent undo and UI out of adapters.
 
 ## Pull request gates
 
-Direct workspace edges and GPUI imports are checked by cargo xtask architecture.
-Review indirect third-party dependencies, build scripts and licensing separately.
+`cargo xtask architecture` checks direct workspace and GPUI dependencies,
+including renamed and target-specific declarations. Only UI and platform may
+use GPUI, and only platform may use `gpui_platform`.
+Run `cargo test -p pell-ui --doc` for the public launch and private styling
+examples. Review semantic ownership, layout, indirect third-party dependencies,
+build scripts and licensing separately.
 CI checks local guide links and artwork, then runs Rust checks on code changes.
 Scheduled verification exercises all hosts. See [performance](performance.md).

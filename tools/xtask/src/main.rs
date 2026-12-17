@@ -43,11 +43,11 @@ fn allowed(name: &str) -> Option<&'static str> {
         "storage" | "navigation" => "document",
         "actions" => "document format-core",
         "layout" => "actions settings",
-        "ui" => "design",
-        "views" => "ui layout navigation actions",
+        "ui" => "design platform views",
+        "views" => "layout navigation actions",
         "mcp" => "actions",
-        "desktop" => "platform views storage mcp",
-        "gallery" => "platform ui",
+        "desktop" => "actions ui views storage mcp",
+        "gallery" => "ui views",
         "format-tabular" => "format-core",
         "format-csv" | "format-tsv" => "format-core format-tabular",
         _ => return None,
@@ -62,9 +62,27 @@ fn check_edge(owner: &str, dependency: &str) -> Result<()> {
         }
     } else if dependency == "xtask"
         || (dependency.starts_with("gpui")
-            && !matches!(owner, "platform" | "ui" | "views" | "desktop" | "gallery"))
+            && !(owner == "platform" || (owner == "ui" && dependency == "gpui")))
     {
         return Err(format!("forbidden dependency: {owner} -> {dependency}").into());
+    }
+    Ok(())
+}
+
+// Cargo reports the package name even for renamed and target-specific dependencies.
+fn check_dependencies(owner: &str, package: &Value, version: &str) -> Result<()> {
+    for dep in package["dependencies"]
+        .as_array()
+        .ok_or("missing dependencies")?
+    {
+        let target = dep["name"].as_str().ok_or("missing dependency name")?;
+        check_edge(owner, target)?;
+        if matches!(target, "gpui" | "gpui_platform")
+            && (dep["req"] != version
+                || dep["source"] != "registry+https://github.com/rust-lang/crates.io-index")
+        {
+            return Err(format!("use the stock {target} {version} release").into());
+        }
     }
     Ok(())
 }
@@ -93,19 +111,7 @@ fn architecture() -> Result<()> {
                 .ok_or("expected pell- package prefix")?,
         };
         allowed(owner).ok_or_else(|| format!("unclassified package {owner}"))?;
-        for dep in package["dependencies"]
-            .as_array()
-            .ok_or("missing dependencies")?
-        {
-            let target = dep["name"].as_str().ok_or("missing dependency name")?;
-            check_edge(owner, target)?;
-            if matches!(target, "gpui" | "gpui_platform")
-                && (dep["req"] != version
-                    || dep["source"] != "registry+https://github.com/rust-lang/crates.io-index")
-            {
-                return Err(format!("use the stock {target} {version} release").into());
-            }
-        }
+        check_dependencies(owner, package, version)?;
     }
     for entry in fs::read_dir("formats/adapters")? {
         let dir = entry?.path();
@@ -147,4 +153,26 @@ fn boundaries() {
     assert!(check_edge("ui", "pell-actions").is_err());
     assert!(check_edge("format-tabular", "pell-format-csv").is_err());
     assert!(check_edge("format-tsv", "pell-format-tabular").is_ok());
+}
+
+#[test]
+fn native_dependencies_stay_behind_the_kit() {
+    for owner in ["desktop", "gallery", "views"] {
+        for target in ["gpui", "gpui_platform", "pell-platform", "pell-design"] {
+            assert!(check_edge(owner, target).is_err());
+            let package = serde_json::json!({"dependencies": [{
+                "name": target, "rename": "native", "target": "cfg(windows)",
+                "req": "=0.3.0", "source": "registry+https://github.com/rust-lang/crates.io-index"
+            }]});
+            assert!(check_dependencies(owner, &package, "=0.3.0").is_err());
+        }
+    }
+    assert!(check_edge("views", "pell-ui").is_err());
+    assert!(check_edge("ui", "gpui_platform").is_err());
+    assert!(check_edge("ui", "gpui").is_ok());
+    assert!(check_edge("platform", "gpui_platform").is_ok());
+    for app in ["desktop", "gallery"] {
+        assert!(check_edge(app, "pell-ui").is_ok());
+        assert!(check_edge(app, "pell-views").is_ok());
+    }
 }

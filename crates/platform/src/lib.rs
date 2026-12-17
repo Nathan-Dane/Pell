@@ -4,7 +4,10 @@ use gpui::{
     px, size,
 };
 
-pub fn run<V: Render + 'static>(title: &'static str, build: fn(&mut Window, &mut Context<V>) -> V) {
+pub fn run<V: Render + 'static>(
+    title: &'static str,
+    build: impl FnOnce(&mut Window, &mut Context<V>) -> V + 'static,
+) {
     gpui_platform::application().run(move |cx: &mut App| {
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
@@ -32,4 +35,21 @@ pub fn run<V: Render + 'static>(title: &'static str, build: fn(&mut Window, &mut
         .detach();
         cx.activate(true);
     });
+}
+
+/// Window composition and effects on individual surfaces are independent.
+pub enum Surface {
+    Window,
+    Local,
+}
+
+pub enum Backdrop {
+    Opaque,
+}
+
+pub fn backdrop(surface: Surface) -> Backdrop {
+    match surface {
+        Surface::Window => Backdrop::Opaque,
+        Surface::Local => Backdrop::Opaque,
+    }
 }

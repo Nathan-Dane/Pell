@@ -568,7 +568,21 @@ impl Host {
             Screen::Example(presenter) => presenter,
             Screen::Inspection(session) => {
                 self.islands.new_note = true;
-                let root = self.inspection(p, session.present(), cx);
+                let view = session.present();
+                // Rekey the tree across pickers to retire held presses, but keep
+                // the focus targets alive for a canceled Open.
+                for id in std::iter::once(inspection::LISTING).chain(
+                    view.navigation
+                        .iter()
+                        .chain(view.edit_copy.as_ref().map(|(item, _)| item))
+                        .filter(|item| item.activation.is_some())
+                        .map(|item| item.id),
+                ) {
+                    self.buttons
+                        .entry(id)
+                        .or_insert_with(|| cx.focus_handle().tab_stop(true));
+                }
+                let root = self.inspection(p, view, cx);
                 let new = session.new_note();
                 let page = session.page_id();
                 return root.child(

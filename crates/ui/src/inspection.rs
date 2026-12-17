@@ -1,8 +1,9 @@
-use super::{Host, Palette, Screen, application, control, group, island, viewport};
+use super::{Host, Palette, Screen, application, control, island, viewport};
 use gpui::{Context, Div, Role, Stateful, div, prelude::*, px, rgb};
 use pell_views::presentation::{InspectionView, SourceSpan};
 use std::fmt::Write;
 
+pub(super) const LISTING: super::ControlId = ("inspection", 0);
 const END_SPACE: f32 = 160.;
 const START_SPACE: f32 = 68.;
 
@@ -52,6 +53,11 @@ impl Host {
         let root = application(("inspection-window", self.file_serial), p)
             .track_focus(&self.focus)
             .aria_label(view.title);
+        let action = |item: pell_views::presentation::Control| {
+            let focus = item.activation.and_then(|_| self.buttons.get(&item.id));
+            control(self.tab_navigation, p, item, cx)
+                .when_some(focus, |el, handle| el.track_focus(handle))
+        };
         let mut tools = div()
             .absolute()
             .bottom(px(14.))
@@ -70,10 +76,7 @@ impl Host {
             .text_size(px(pell_design::LABEL_SIZE));
         if let Some((edit, notice)) = view.edit_copy {
             tools = tools
-                .child(
-                    island(p)
-                        .child(control(self.tab_navigation, p, edit, cx).aria_description(notice)),
-                )
+                .child(island(p).child(action(edit).aria_description(notice)))
                 .child(
                     badge
                         .child(gpui::text!(view.status))
@@ -81,7 +84,7 @@ impl Host {
                 );
         } else {
             tools = tools
-                .child(group(self.tab_navigation, p, view.navigation, cx))
+                .child(island(p).children(view.navigation.into_iter().map(action)))
                 .child(badge.child(gpui::text!(view.status)));
         }
         if view.spans.is_empty() {
@@ -97,7 +100,9 @@ impl Host {
             .id("inspection")
             .role(Role::Group)
             .aria_label(label)
-            .when(self.panel.is_none(), |el| el.focusable().tab_stop(true))
+            .when(self.panel.is_none(), |el| {
+                el.track_focus(&self.buttons[&LISTING])
+            })
             .border_2()
             .border_color(gpui::transparent_black())
             .when(self.tab_navigation, |el| {

@@ -1,4 +1,6 @@
 //! Source positions in UTF-8 bytes.
+pub mod grapheme;
+
 use pell_document::{Delta, Rejection, TextSnapshot};
 
 /// Which side of text inserted at this offset retains the anchor.

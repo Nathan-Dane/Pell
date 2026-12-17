@@ -32,6 +32,8 @@ pub struct Page {
     offset: u64,
     bytes: Vec<u8>,
     more: bool,
+    // Only Reader supplies the length from the checked handle.
+    stamped_len: Option<u64>,
 }
 
 /// Original content. Present raw bytes distinctly from literal text.
@@ -42,6 +44,24 @@ pub enum Span<'a> {
 }
 
 impl Page {
+    /// Return the immutable origin prefix and a detached editable body.
+    /// Only a complete first page from [Reader] without raw spans qualifies.
+    /// Keep the prefix (one UTF-8 BOM or nothing) outside edit coordinates.
+    /// This uses the inspected bytes without checking the file again.
+    pub fn editable_copy(&self) -> Option<(&'static [u8], String)> {
+        if self.offset != 0 || self.more || self.stamped_len? != self.bytes.len() as u64 {
+            return None;
+        }
+        let text = std::str::from_utf8(&self.bytes).ok()?;
+        if text.contains(is_raw_control) {
+            return None;
+        }
+        match text.strip_prefix('\u{feff}') {
+            Some(body) => Some(("\u{feff}".as_bytes(), body.to_owned())),
+            None => Some((&[], text.to_owned())),
+        }
+    }
+
     /// Absolute start of the next page, or None at observed EOF.
     pub fn next_offset(&self) -> Option<u64> {
         self.more.then_some(self.offset + self.bytes.len() as u64)
@@ -113,6 +133,7 @@ fn read_from(source: &mut (impl Read + Seek), offset: u64, limit: usize) -> io::
         offset,
         bytes,
         more,
+        stamped_len: None,
     })
 }
 
@@ -133,6 +154,15 @@ fn boundary(bytes: &[u8], limit: usize) -> usize {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn premature_eof_cannot_become_a_shorter_editable_copy() -> io::Result<()> {
+        let mut page = read_from(&mut Cursor::new(b"abc"), 0, 4096)?;
+        page.stamped_len = Some(4);
+        assert_eq!(page.next_offset(), None);
+        assert!(page.editable_copy().is_none());
+        Ok(())
+    }
 
     #[test]
     fn rejects_invalid_requests_before_seeking() {

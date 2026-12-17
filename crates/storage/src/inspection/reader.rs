@@ -73,6 +73,7 @@ impl Reader {
             page.bytes.drain(..skip);
             page.offset += skip as u64;
         }
+        page.stamped_len = Some(self.stamp.0);
         Ok(page)
     }
 }

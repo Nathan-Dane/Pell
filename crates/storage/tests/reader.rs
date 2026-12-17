@@ -1,6 +1,60 @@
-use pell_storage::inspection::{Failure, Reader, Span};
+use pell_storage::inspection::{Failure, Reader, Span, read_page};
 use std::fs::{self, File};
 use std::io::{self, Write};
+
+#[test]
+fn only_a_complete_stamped_first_page_can_be_copied() -> io::Result<()> {
+    let path = std::env::temp_dir().join(format!("pell-admission-{}", std::process::id()));
+    let mut writer = File::create_new(&path)?;
+    let input = "a".repeat(4096);
+    writer.write_all(input.as_bytes())?;
+    let raw = read_page(&mut File::open(&path)?, 0, 4096)?;
+    assert!(raw.editable_copy().is_none());
+
+    let mut reader = Reader::open(&path).expect("regular file");
+    let first = reader.page(0).expect("exact window");
+    writer.write_all(b"b")?;
+    assert!(matches!(reader.page(0), Err(Failure::Changed)));
+    let (prefix, body) = first.editable_copy().expect("original page");
+    assert!(prefix.is_empty());
+    assert_eq!(body, input);
+    drop(reader);
+    drop(writer);
+
+    let mut reader = Reader::open(&path).expect("4097 bytes");
+    assert!(reader.page(0).expect("partial").editable_copy().is_none());
+    let last = reader.page(1).expect("later page");
+    assert_eq!(last.next_offset(), None);
+    assert!(last.editable_copy().is_none());
+    drop(reader);
+    fs::remove_file(path)
+}
+
+#[test]
+fn editable_copy_separates_one_bom_and_refuses_raw_spans() -> io::Result<()> {
+    let path = std::env::temp_dir().join(format!("pell-prefix-{}", std::process::id()));
+    let bom = "\u{feff}".as_bytes();
+    for (input, expected) in [
+        (b"".as_slice(), Some((b"".as_slice(), ""))),
+        (bom, Some((bom, ""))),
+        ("\u{feff}\u{feff}\t日".as_bytes(), Some((bom, "\u{feff}\t日"))),
+        (b"text\xf0\x9f", None),
+        (b"text\0", None),
+        (b"text\xc2\x85", None),
+    ] {
+        File::create_new(&path)?.write_all(input)?;
+        let page = Reader::open(&path)
+            .expect("regular file")
+            .page(0)
+            .expect("inspection");
+        fs::remove_file(&path)?;
+        assert_eq!(
+            page.editable_copy(),
+            expected.map(|(prefix, body)| (prefix, body.to_owned()))
+        );
+    }
+    Ok(())
+}
 
 #[test]
 fn rejects_directories_before_opening() {

@@ -10,6 +10,14 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  # Rerunning an older revision must never cancel checks on a newer one.
+  group: >-
+    ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.run_attempt == 1
+      && format('pr-{0}', github.event.number)
+      || format('run-{0}-{1}', github.run_id, github.run_attempt) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
+
 jobs:
   scope:
     runs-on: ubuntu-latest
@@ -62,6 +70,8 @@ jobs:
         run: cargo xtask check
       - run: cargo build --locked -p pell-desktop -p pell-gallery --bins
       - run: cargo test --workspace --locked --all-targets
+      - if: runner.os == 'Linux'
+        run: cargo test --locked -p pell-ui --doc
 
   gate:
     name: Pell checks

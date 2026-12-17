@@ -1,5 +1,5 @@
 //! The shared mutation path. Callers must authorize access before dispatch.
-pub use pell_document::Rejection;
+pub use pell_document::{Delta, Rejection};
 use pell_document::{Document, Revision};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -9,6 +9,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub struct Snapshot {
     session: u64,
     revision: Revision,
+}
+
+/// The resulting session target and the change from the supplied snapshot.
+#[derive(Debug, Eq, PartialEq)]
+pub struct EditOutcome {
+    pub snapshot: Snapshot,
+    pub delta: Option<Delta>,
 }
 
 pub struct Session {
@@ -39,17 +46,20 @@ impl Session {
         &self.document
     }
 
-    pub fn apply(&mut self, expected: Snapshot, edit: Edit<'_>) -> Result<Snapshot, Rejection> {
+    pub fn apply(&mut self, expected: Snapshot, edit: Edit<'_>) -> Result<EditOutcome, Rejection> {
         if expected.session != self.id {
             return Err(Rejection::Stale);
         }
         let revision = expected.revision;
-        match edit {
+        let outcome = match edit {
             Edit::Replace { range, value } => self.document.replace(revision, range, value),
             Edit::Undo => self.document.undo(revision),
             Edit::Redo => self.document.redo(revision),
         }?;
-        Ok(self.snapshot())
+        Ok(EditOutcome {
+            snapshot: self.snapshot(),
+            delta: outcome.delta,
+        })
     }
 }
 

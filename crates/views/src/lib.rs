@@ -2,7 +2,7 @@
 mod en;
 mod gallery_en;
 pub mod presentation;
-use pell_actions::{Edit, Rejection, Session, Snapshot};
+use pell_actions::{Edit, EditOutcome, Rejection, Session, Snapshot};
 
 pub const SAMPLE: &str = include_str!("weekend.md");
 
@@ -37,7 +37,7 @@ fn dispatch(
     session: &mut Session,
     snapshot: Snapshot,
     intent: EditIntent,
-) -> Result<Snapshot, Rejection> {
+) -> Result<EditOutcome, Rejection> {
     let edit = match intent {
         EditIntent::Undo => Edit::Undo,
         EditIntent::Redo => Edit::Redo,
@@ -83,14 +83,16 @@ mod tests {
             Err(Rejection::Stale)
         );
         assert_eq!(session.document().text(), text);
-        let toggled = dispatch(&mut session, shifted, EditIntent::Toggle(FIRST)).expect("toggle");
+        let toggled =
+            dispatch(&mut session, shifted.snapshot, EditIntent::Toggle(FIRST)).expect("toggle");
         assert_eq!(
             session.document().text(),
             text.replacen("- [ ]", "- [x]", 1)
         );
-        let restored = dispatch(&mut session, toggled, EditIntent::Undo).expect("undo toggle");
+        let restored =
+            dispatch(&mut session, toggled.snapshot, EditIntent::Undo).expect("undo toggle");
         assert_eq!(session.document().text(), text);
-        dispatch(&mut session, restored, EditIntent::Undo).expect("undo prefix");
+        dispatch(&mut session, restored.snapshot, EditIntent::Undo).expect("undo prefix");
         assert_eq!(session.document().text(), SAMPLE);
     }
 

@@ -1,11 +1,16 @@
 //! The kit can project content and return an activation, without access to the session.
 mod inspection;
+mod sample;
 pub use super::en::UNAVAILABLE;
-use super::{EditIntent, SAMPLE, dispatch, en, gallery_en as gallery, sample_text, task_marker};
+pub use super::source::{Affinity, Anchor, Selection};
+use super::{EditIntent, SAMPLE, en, gallery_en as gallery, task_marker};
 pub use inspection::{
     Delivery, Inspection, InspectionView, ReadEffect, ReadError, SourcePage, SourceSpan,
 };
-use pell_actions::{Session, Snapshot};
+pub use pell_actions::Rejection;
+use pell_actions::Snapshot;
+use sample::Sample;
+pub use sample::SourceInput;
 
 #[derive(Default)]
 pub struct Gallery {
@@ -17,11 +22,7 @@ pub struct Gallery {
 pub struct Presenter(Model);
 
 enum Model {
-    Sample {
-        session: Session,
-        source: bool,
-        conflict: bool,
-    },
+    Sample(Box<Sample>),
     Gallery(Gallery),
 }
 
@@ -96,43 +97,21 @@ pub enum Line {
 }
 
 impl Presenter {
-    /// This projection is specific to the bundled fixture.
-    pub fn sample(session: Session) -> Self {
-        assert!(
-            sample_text(&session).as_deref() == Ok(SAMPLE)
-                && !session.document().can_undo()
-                && !session.document().can_redo(),
-            "expected a fresh sample session"
-        );
-        Self(Model::Sample {
-            session,
-            source: false,
-            conflict: false,
-        })
-    }
-
     pub fn gallery(state: Gallery) -> Self {
         Self(Model::Gallery(state))
     }
 
     pub fn title(&self) -> &'static str {
         match self.0 {
-            Model::Sample { .. } => en::TITLE,
+            Model::Sample(_) => en::TITLE,
             Model::Gallery(_) => gallery::TITLE,
         }
     }
 
     pub fn activate(&mut self, Intent(action): Intent) {
         match (&mut self.0, action) {
-            (Model::Sample { source, .. }, Action::Source(value)) => *source = value,
-            (
-                Model::Sample {
-                    session, conflict, ..
-                },
-                Action::Edit(snapshot, edit),
-            ) => {
-                *conflict = dispatch(session, snapshot, edit).is_err();
-            }
+            (Model::Sample(sample), Action::Source(value)) => sample.switch(value),
+            (Model::Sample(sample), Action::Edit(snapshot, edit)) => sample.edit(snapshot, edit),
             (Model::Gallery(state), Action::Source(value)) => state.source = value,
             (Model::Gallery(state), Action::Dark(value)) => state.dark = value,
             (Model::Gallery(state), Action::ExampleTask) => state.done = !state.done,
@@ -189,14 +168,15 @@ impl Presenter {
                     ),
                 },
             },
-            Model::Sample {
-                session,
-                source,
-                conflict,
-            } => {
-                let snapshot = session.snapshot();
-                let doc = session.document();
-                let text = sample_text(session).expect("sample toggles preserve length");
+            Model::Sample(sample) => {
+                let snapshot = sample.session.snapshot();
+                let doc = sample.session.document();
+                let text = sample.text();
+                let available = sample::note_available(&text);
+                let mut modes = modes(sample.in_source());
+                if !available {
+                    modes[0].activation = None;
+                }
                 let history = |id, label, available: bool, edit| {
                     Control::new(
                         id,
@@ -206,12 +186,12 @@ impl Presenter {
                     )
                 };
                 let redo = history("redo", en::REDO, doc.can_redo(), EditIntent::Redo);
-                let status = if *conflict { en::CONFLICT } else { en::SAMPLE };
+                let status = sample.status(available);
                 Presentation {
                     dark: false,
-                    modes: modes(*source),
+                    modes,
                     undo: history("undo", en::UNDO, doc.can_undo(), EditIntent::Undo),
-                    content: if *source {
+                    content: if sample.in_source() {
                         Content::Source { text, redo, status }
                     } else {
                         Content::Note {
@@ -252,7 +232,7 @@ fn lines(text: &str, snapshot: Snapshot) -> Vec<Line> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pell_actions::Edit;
+    use pell_actions::Session;
 
     fn first_task(presenter: &Presenter) -> Control {
         let Content::Note { lines, .. } = presenter.present().content else {
@@ -275,18 +255,7 @@ mod tests {
         other.activate(stale);
         assert!(other.present().undo.activation.is_none());
 
-        let Model::Sample { session, .. } = &mut presenter.0 else {
-            unreachable!()
-        };
-        session
-            .apply(
-                session.snapshot(),
-                Edit::Replace {
-                    range: 0..0,
-                    value: "🌱",
-                },
-            )
-            .expect("prefix");
+        presenter.activate(stale);
         presenter.activate(stale);
         assert!(matches!(
             presenter.present().content,
@@ -296,19 +265,22 @@ mod tests {
             }
         ));
         let fresh = first_task(&presenter);
-        assert!(matches!(fresh.state, State::Checked(false)));
+        assert!(matches!(fresh.state, State::Checked(true)));
         presenter.activate(fresh.activation.expect("refreshed"));
-        assert!(matches!(first_task(&presenter).state, State::Checked(true)));
+        assert!(matches!(
+            first_task(&presenter).state,
+            State::Checked(false)
+        ));
         presenter.activate(presenter.present().modes[1].activation.expect("source"));
         let Content::Source { text, .. } = presenter.present().content else {
             unreachable!()
         };
-        assert_eq!(text, format!("🌱{SAMPLE}").replacen("- [ ]", "- [x]", 1));
+        assert_eq!(text, SAMPLE);
         presenter.activate(presenter.present().undo.activation.expect("undo"));
         let Content::Source { text, redo, .. } = presenter.present().content else {
             unreachable!()
         };
-        assert_eq!(text, format!("🌱{SAMPLE}"));
+        assert_eq!(text, SAMPLE.replacen("- [ ]", "- [x]", 1));
         assert!(redo.activation.is_some());
     }
 

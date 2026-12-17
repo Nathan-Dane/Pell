@@ -1,0 +1,101 @@
+use pell_views::presentation::{
+    CloseAnswer::{Cancel, Discard},
+    Presenter,
+    SourceCommand::{Redo, Undo},
+    SourceInput,
+};
+fn input(p: &Presenter) -> SourceInput {
+    p.source_input().expect("active editor")
+}
+fn type_text(p: &mut Presenter, s: &str) {
+    p.insert_source(&input(p), None, s).expect("type");
+}
+
+#[test]
+fn first_input_and_history_drive_identity_without_moving_between_sessions() {
+    let mut p = Presenter::untitled();
+    assert!(p.present().modes.is_empty());
+    assert!(p.request_new().is_none());
+    let initial = input(&p);
+    let intent = p
+        .present()
+        .new_note
+        .expect("new")
+        .activation
+        .expect("enabled");
+    assert!(p.accepts_document_intent(intent));
+    type_text(&mut p, "a");
+    type_text(&mut p, "🌱");
+    assert_eq!(input(&p).text, "a🌱");
+    assert!(!p.accepts_document_intent(intent));
+    assert!(p.present().identity.expect("identity").modified);
+    for _ in 0..2 {
+        p.source_command(&input(&p), Undo).expect("undo");
+    }
+    assert_eq!(input(&p).text, "");
+    assert!(p.request_close().is_none());
+    assert!(!p.present().identity.expect("identity").modified);
+    p.source_command(&input(&p), Redo).expect("redo");
+    assert!(p.request_new().is_some());
+    let mut other = Presenter::untitled();
+    assert!(!other.accepts_document_intent(intent));
+    assert!(other.insert_source(&initial, None, "late").is_err());
+    assert_eq!(input(&other).text, "");
+}
+
+#[test]
+fn new_cannot_be_retargeted_or_replayed_and_cancel_preserves_history() {
+    let mut p = Presenter::untitled();
+    type_text(&mut p, "ab");
+    type_text(&mut p, "c");
+    p.source_command(&input(&p), Undo).expect("undo");
+    let before = input(&p);
+    let request = p.request_new().expect("dirty");
+    assert!(request.is_new());
+    assert_eq!(request.id(), p.request_close().expect("same prompt").id());
+    assert!(!p.answer_close(&request, Discard));
+    assert!(!p.answer_new(&request, Cancel));
+    assert_eq!(input(&p).selection, before.selection);
+    assert_eq!(input(&p).text, "ab");
+    p.source_command(&input(&p), Redo).expect("redo");
+    assert_eq!(input(&p).text, "abc");
+    let current = p.request_new().expect("dirty again");
+    assert!(!p.answer_new(&request, Discard));
+    assert!(p.answer_new(&current, Discard));
+    assert!(!p.answer_new(&current, Discard));
+}
+
+#[test]
+fn new_rechecks_revision_and_byte_limit() {
+    let mut p = Presenter::untitled();
+    type_text(&mut p, &"a".repeat(8192));
+    assert!(p.insert_source(&input(&p), None, "b").is_err());
+    assert_eq!(input(&p).text.len(), 8192);
+    let old = p.request_new().expect("dirty");
+    p.source_command(&input(&p), Undo).expect("undo");
+    assert!(!p.answer_new(&old, Discard));
+    assert!(p.request_new().is_none());
+}
+
+#[test]
+fn held_inspection_new_expires_on_page_change() {
+    use pell_views::presentation::{Inspection, SourcePage, SourceSpan};
+    let mut i = Inspection::new(|_| {
+        Ok(SourcePage {
+            offset: 0,
+            more: true,
+            spans: vec![SourceSpan::Text("one".into())],
+            editable: None,
+        })
+    });
+    let read = i.take_read().expect("initial").execute();
+    assert!(i.deliver(read));
+    let held = i.new_note().activation.expect("new");
+    let page = i.page_id();
+    assert!(i.accepts_new(held));
+    let next = i.present().navigation[1].activation.expect("next");
+    i.activate(next);
+    assert_ne!(i.page_id(), page);
+    assert!(!i.accepts_new(held));
+    assert!(i.accepts_new(i.new_note().activation.expect("fresh")));
+}

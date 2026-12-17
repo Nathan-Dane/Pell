@@ -7,6 +7,7 @@ use pell_design::CONTROL_HEIGHT;
 
 #[derive(Clone, Copy)]
 pub(super) enum Icon {
+    New,
     Note,
     Source,
     Undo,
@@ -37,8 +38,8 @@ impl Icon {
         label: &'static str,
         enabled: bool,
     ) -> Stateful<Div> {
-        const SIDE: f32 = 18.;
-        const SCALE: f32 = SIDE / 24.;
+        let side = if matches!(self, Self::New) { 20. } else { 18. };
+        let scale = side / 24.;
         let glyph = canvas(
             |_, _, _| (),
             move |bounds, (), window, _| {
@@ -48,17 +49,23 @@ impl Icon {
                     } else {
                         x
                     };
-                    bounds.origin + point(px(x * SCALE), px(y * SCALE))
+                    bounds.origin + point(px(x * scale), px(y * scale))
                 };
-                let mut path = PathBuilder::stroke(px(1.6 * SCALE)).with_style(PathStyle::Stroke(
+                let mut path = PathBuilder::stroke(px(1.6 * scale)).with_style(PathStyle::Stroke(
                     StrokeOptions {
-                        line_width: 1.6 * SCALE,
+                        line_width: 1.6 * scale,
                         line_cap: LineCap::Round,
                         line_join: LineJoin::Round,
                         ..Default::default()
                     },
                 ));
                 match self {
+                    Self::New => {
+                        path.move_to(at(4., 12.));
+                        path.line_to(at(20., 12.));
+                        path.move_to(at(12., 4.));
+                        path.line_to(at(12., 20.));
+                    }
                     Self::Note => {
                         path.move_to(at(3., 21.));
                         path.line_to(at(4., 16.));
@@ -86,11 +93,17 @@ impl Icon {
                         path.curve_to(at(21., 19.), at(21., 11.));
                     }
                 }
-                let color = if enabled { p.ink } else { p.disabled };
+                let color = if !enabled {
+                    p.disabled
+                } else if matches!(self, Self::New) {
+                    p.accent
+                } else {
+                    p.ink
+                };
                 window.paint_path(path.build().expect("fixed control icon"), rgb(color));
             },
         )
-        .size(px(SIDE));
+        .size(px(side));
         button
             .px_0()
             .size(px(CONTROL_HEIGHT))

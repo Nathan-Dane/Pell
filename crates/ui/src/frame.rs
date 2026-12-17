@@ -329,7 +329,7 @@ impl Host {
         let chrome = super::chrome::Chrome::new(window);
         let mut frame = arrange(
             window.viewport_size(),
-            destination.is_some(),
+            view.new_note.is_some() || destination.is_some(),
             px(HISTORY_WIDTH),
             message,
         );
@@ -349,17 +349,46 @@ impl Host {
                 }
             }));
         mount(root, body)
+            .when_some(view.new_note, |root, new| {
+                root.child(self.new_button(p, new, window, cx))
+            })
+            .when_some(
+                view.identity.filter(|_| chrome.show_identity),
+                |root, file| {
+                    root.child(
+                        div()
+                            .absolute()
+                            .top(px(TOP))
+                            .right(chrome.edge)
+                            .id("file-state")
+                            .role(gpui::Role::Label)
+                            .aria_label(file.title)
+                            .h(px(GROUP))
+                            .w(px(96.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(6.))
+                            .bg(rgb(p.card))
+                            .rounded(px(pell_design::ISLAND_RADIUS))
+                            .text_size(px(pell_design::LABEL_SIZE))
+                            .child(
+                                div()
+                                    .size(px(6.))
+                                    .rounded_full()
+                                    .when(file.modified, |dot| dot.bg(rgb(p.accent))),
+                            )
+                            .child(file.name),
+                    )
+                },
+            )
             .when_some(destination, |root, item| {
                 root.child(
-                    island(p)
-                        .absolute()
-                        .top(px(TOP))
-                        .right((chrome.trailing + chrome.gap).max(chrome.edge))
-                        .child(
-                            self.tracked_button(p, item, Some(current), cx)
-                                .min_w(chrome.button)
-                                .w(chrome.button),
-                        ),
+                    island(p).absolute().top(px(TOP)).right(chrome.edge).child(
+                        self.tracked_button(p, item, Some(current), cx)
+                            .min_w(chrome.button)
+                            .w(chrome.button),
+                    ),
                 )
             })
             .child(

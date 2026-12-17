@@ -21,7 +21,7 @@ pub fn run<V: Render + 'static>(
             window_min_size: Some(size(px(430.), px(390.))),
             titlebar: Some(TitlebarOptions {
                 title: Some(title.into()),
-                appears_transparent: cfg!(any(target_os = "macos", target_os = "windows")),
+                appears_transparent: cfg!(target_os = "macos"),
                 traffic_light_position: None,
             }),
             app_owns_titlebar_drag: cfg!(target_os = "macos"),
@@ -84,49 +84,14 @@ pub fn backdrop(surface: Surface) -> Backdrop {
 pub enum Caption {
     System,
     TrafficLights,
-    Windows,
 }
 
 pub fn caption(window: &Window) -> Caption {
     if window.is_fullscreen() {
         Caption::System
-    } else if cfg!(target_os = "windows") {
-        Caption::Windows
     } else if cfg!(target_os = "macos") {
         Caption::TrafficLights
     } else {
         Caption::System
     }
-}
-
-/// Alternate activation of the Windows caption. GPUI handles native pointer
-/// releases itself, but its zoom implementation can only maximize.
-pub fn toggle_maximize(window: &Window) {
-    if !window.is_maximized() {
-        window.zoom_window();
-    } else {
-        #[cfg(target_os = "windows")]
-        restore(window);
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn restore(window: &Window) {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use winsafe::{EnumThreadWindows, GetCurrentThreadId, co};
-
-    let Ok(handle) = HasWindowHandle::window_handle(window) else {
-        return;
-    };
-    let RawWindowHandle::Win32(native) = handle.as_raw() else {
-        return;
-    };
-    // Match the exact live GPUI window on this UI thread. Never restore
-    // another app, a sibling window or the current foreground by accident.
-    let _ = EnumThreadWindows(GetCurrentThreadId(), |hwnd| {
-        if hwnd.ptr() as isize == native.hwnd.get() {
-            let _ = hwnd.ShowWindowAsync(co::SW::RESTORE);
-        }
-        true
-    });
 }

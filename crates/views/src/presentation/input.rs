@@ -83,8 +83,10 @@ impl Editor {
             start..start + mark.text().len()
         });
         Some(SourceInput {
-            clipboard_available: !self.is_copy(),
-            label: if self.is_copy() {
+            clipboard_available: !self.source_only(),
+            label: if self.is_untitled() {
+                en::DRAFT_EDITOR
+            } else if self.source_only() {
                 en::COPY_EDITOR
             } else {
                 en::EDITOR
@@ -126,7 +128,7 @@ impl Editor {
         let removed = selection.anchor.byte.abs_diff(selection.head.byte);
         let retained = self.session.document().content().len_bytes() - removed;
         if value.len() > self.limit() - retained {
-            self.message = Some(if self.is_copy() {
+            self.message = Some(if self.source_only() {
                 en::COPY_LIMIT
             } else {
                 en::TOO_LONG

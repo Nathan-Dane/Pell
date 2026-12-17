@@ -25,8 +25,12 @@ impl Presenter {
     ) -> Result<(), CommandError> {
         let editor = self.checked_editor(input)?;
         // Native clipboard reads must be bounded before enabling exchanges.
-        if editor.is_copy() {
-            editor.message = Some(en::COPY_CLIPBOARD);
+        if editor.source_only() {
+            editor.message = Some(if editor.is_untitled() {
+                en::DRAFT_CLIPBOARD
+            } else {
+                en::COPY_CLIPBOARD
+            });
             return Err(Rejection::InvalidRange.into());
         }
         if editor.composition.is_some() {

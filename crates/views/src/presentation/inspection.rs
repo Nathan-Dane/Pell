@@ -92,6 +92,22 @@ fn ticket() -> u64 {
 }
 
 impl Inspection {
+    /// Scope retained control state to the page that received the press.
+    pub fn page_id(&self) -> u64 {
+        self.ticket
+    }
+
+    pub fn new_note(&self) -> Control {
+        Control::new(
+            "new-inspection",
+            super::en::NEW,
+            State::Normal,
+            Some(Action::NewInspection(self.ticket)),
+        )
+    }
+    pub fn accepts_new(&self, Intent(action): Intent) -> bool {
+        matches!(action,Action::NewInspection(ticket) if ticket==self.ticket)
+    }
     pub fn new(read: impl FnMut(u64) -> ResultPage + Send + 'static) -> Self {
         Self {
             ticket: ticket(),

@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub struct CloseRequest {
     snapshot: Snapshot,
     id: u64,
+    new_note: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -16,12 +17,16 @@ pub enum CloseAnswer {
 }
 
 impl CloseRequest {
-    fn new(snapshot: Snapshot) -> Self {
+    fn new(snapshot: Snapshot, new_note: bool) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = NEXT
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .expect("close request identifiers exhausted");
-        Self { snapshot, id }
+        Self {
+            snapshot,
+            id,
+            new_note,
+        }
     }
 
     /// Stable across redraws and repeated close attempts. Unlike a pointer,
@@ -30,6 +35,16 @@ impl CloseRequest {
         self.id
     }
 
+    pub fn is_new(&self) -> bool {
+        self.new_note
+    }
+    pub fn warning(&self) -> &'static str {
+        if self.new_note {
+            en::NEW_WARNING
+        } else {
+            Self::WARNING
+        }
+    }
     pub const TITLE: &str = en::DISCARD_CHANGES;
     pub const WARNING: &str = en::CLOSE_WARNING;
     pub const CANCEL: &str = en::CANCEL;
@@ -52,6 +67,16 @@ impl Presenter {
     /// here, outside the input path, independently of undo depth or preedit.
     #[must_use = "a pending confirmation must keep the window open"]
     pub fn request_close(&mut self) -> Option<CloseRequest> {
+        self.request_exit(false)
+    }
+
+    /// A pending choice keeps its original destination, even across repeated commands.
+    #[must_use]
+    pub fn request_new(&mut self) -> Option<CloseRequest> {
+        self.request_exit(true)
+    }
+
+    fn request_exit(&mut self, new_note: bool) -> Option<CloseRequest> {
         let Model::Editor(editor) = &mut self.0 else {
             return None;
         };
@@ -61,7 +86,8 @@ impl Presenter {
         {
             return Some(request);
         }
-        editor.close = (editor.text() != editor.baseline()).then(|| CloseRequest::new(snapshot));
+        editor.close =
+            (editor.text() != editor.baseline()).then(|| CloseRequest::new(snapshot, new_note));
         if editor.close.is_some() && editor.in_source() {
             editor.cancel_mark();
             editor.refresh_target();
@@ -72,6 +98,15 @@ impl Presenter {
     /// Consume only this request. A late reply cannot dismiss a newer prompt.
     #[must_use]
     pub fn answer_close(&mut self, request: &CloseRequest, answer: CloseAnswer) -> bool {
+        !request.is_new() && self.confirm(request, answer)
+    }
+
+    #[must_use]
+    pub fn answer_new(&mut self, request: &CloseRequest, answer: CloseAnswer) -> bool {
+        request.is_new() && self.confirm(request, answer)
+    }
+
+    fn confirm(&mut self, request: &CloseRequest, answer: CloseAnswer) -> bool {
         let Model::Editor(editor) = &mut self.0 else {
             return false;
         };

@@ -28,6 +28,7 @@ mod editor;
 mod frame;
 mod icon;
 mod inspection;
+mod new_note;
 mod viewport;
 use gpui::{
     ClickEvent, Context, Div, FocusHandle, FontWeight, Render, Role, Stateful, Toggled, Window,
@@ -66,6 +67,7 @@ fn launch(title: &'static str, screen: Screen) {
         let mut host = Host {
             #[cfg(target_os = "macos")]
             lights: None,
+            last_title: title,
             tab_navigation: false,
             dialog: None,
             buttons: Default::default(),
@@ -93,6 +95,7 @@ fn launch(title: &'static str, screen: Screen) {
 type ControlId = (&'static str, usize);
 
 struct Host {
+    last_title: &'static str,
     #[cfg(target_os = "macos")]
     lights: Option<gpui::Pixels>,
     tab_navigation: bool,
@@ -465,6 +468,9 @@ impl Render for Host {
             .on_mouse_down_out(cx.listener(clear_focus_cues))
             .on_key_down(cx.listener(|host, event: &gpui::KeyDownEvent, window, cx| {
                 let key = &event.keystroke;
+                if host.new_shortcut(event, window, cx) {
+                    return;
+                }
                 if !is_traversal(key) {
                     return;
                 }
@@ -477,7 +483,7 @@ impl Render for Host {
                 cx.notify();
                 cx.stop_propagation();
             }));
-        chrome::window(content, window, cx)
+        chrome::window(content, window)
     }
 }
 
@@ -491,8 +497,21 @@ impl Host {
         let p = window_palette(window);
         let presenter = match &self.screen {
             Screen::Example(presenter) => presenter,
-            Screen::Inspection(session) => return self.inspection(p, session.present(), cx),
+            Screen::Inspection(session) => {
+                let root = self.inspection(p, session.present(), cx);
+                let new = session.new_note();
+                let page = session.page_id();
+                return root.child(
+                    self.new_button(p, new, window, cx)
+                        .id(("inspection-new", page)),
+                );
+            }
         };
+        let title = presenter.title();
+        if self.last_title != title {
+            window.set_window_title(title);
+            self.last_title = title;
+        }
         if let Some(dialog) = &self.dialog {
             return self.confirm_close(p, dialog, cx);
         }
@@ -556,13 +575,18 @@ impl Host {
         if self.dialog.is_some() {
             return;
         }
+        if intent.is_new() {
+            self.request_new(intent, window, cx);
+            return;
+        }
         if intent.is_inspection() {
             let Screen::Inspection(session) = &mut self.screen else {
                 return;
             };
             if let Some(presenter) = session.promote(intent) {
                 pell_platform::guard_close(window, cx, Host::request_close);
-                window.set_window_title(presenter.title());
+                self.last_title = presenter.title();
+                window.set_window_title(self.last_title);
                 self.screen = Screen::Example(presenter);
                 self.focus_editor(window, cx);
             } else {

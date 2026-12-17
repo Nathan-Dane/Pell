@@ -47,3 +47,8 @@ pub fn range(start: u64, end: u64, hint: Option<&str>) -> String {
         None => format!("Byte offsets {start}–{end}"),
     }
 }
+
+pub const MINIMIZE: &str = "Minimize window";
+pub const MAXIMIZE: &str = "Maximize window";
+pub const RESTORE: &str = "Restore window";
+pub const CLOSE_WINDOW: &str = "Close window";

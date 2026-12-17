@@ -1,7 +1,15 @@
-use super::{Host, Palette, Screen, control, group, heading, island, surface};
+use super::{Host, Palette, Screen, application, control, group, island, viewport};
 use gpui::{Context, Div, Role, Stateful, div, prelude::*, px, rgb};
 use pell_views::presentation::{InspectionView, SourceSpan};
 use std::fmt::Write;
+
+const END_SPACE: f32 = 160.;
+const START_SPACE: f32 = 68.;
+
+fn page_step(height: gpui::Pixels) -> gpui::Pixels {
+    let line = px(pell_design::SOURCE_LINE_HEIGHT);
+    (height - px(END_SPACE + START_SPACE) - line).max(line)
+}
 
 impl Host {
     pub(super) fn schedule_read(&mut self, cx: &mut Context<Self>) {
@@ -33,38 +41,43 @@ impl Host {
         view: InspectionView<'_>,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let mut root = surface(p, &self.focus)
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(heading(view.title))
-                    .when(view.edit_copy.is_none(), |row| {
-                        row.child(group(self.tab_navigation, p, view.navigation, cx))
-                    }),
-            )
-            .child(div().flex_none().child(gpui::text!(view.status)));
+        let root = application("inspection-window", p)
+            .track_focus(&self.focus)
+            .aria_label(view.title);
+        let mut tools = div()
+            .absolute()
+            .bottom(px(14.))
+            .left(px(14.))
+            .right(px(14.))
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .items_center()
+            .justify_between();
+        let badge = div()
+            .rounded(px(pell_design::ISLAND_RADIUS))
+            .bg(rgb(p.card))
+            .px_3()
+            .py_2()
+            .text_size(px(pell_design::LABEL_SIZE));
         if let Some((edit, notice)) = view.edit_copy {
-            root =
-                root.child(
-                    div()
-                        .flex_none()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_2()
-                        .child(gpui::text!(notice))
-                        .child(island(p).child(
-                            control(self.tab_navigation, p, edit, cx).aria_description(notice),
-                        )),
+            tools = tools
+                .child(
+                    island(p)
+                        .child(control(self.tab_navigation, p, edit, cx).aria_description(notice)),
+                )
+                .child(
+                    badge
+                        .child(gpui::text!(view.status))
+                        .child(gpui::text!(notice)),
                 );
+        } else {
+            tools = tools
+                .child(group(self.tab_navigation, p, view.navigation, cx))
+                .child(badge.child(gpui::text!(view.status)));
         }
         if view.spans.is_empty() {
-            return root;
+            return viewport::mount(root, div().size_full()).child(tools);
         }
         let (label, text) = source_text(
             view.spans,
@@ -72,65 +85,68 @@ impl Host {
             view.raw_label,
             view.mixed_label,
         );
-        root.child(
-            div()
-                .id("inspection")
-                .role(Role::Group)
-                .aria_label(label)
-                .focusable()
-                .tab_stop(true)
-                .border_2()
-                .border_color(rgb(p.line))
-                .when(self.tab_navigation, |el| {
-                    el.focus(|el| el.border_color(rgb(p.focus)))
-                })
-                .flex_1()
-                .min_h(px(0.))
-                .min_w(px(0.))
-                .overflow_scroll()
-                .track_scroll(&self.scroll)
-                .on_key_down(cx.listener(|host, event: &gpui::KeyDownEvent, _, cx| {
-                    let key = &event.keystroke;
-                    let mods = key.modifiers;
-                    if mods.alt || mods.control || mods.platform || mods.shift {
-                        return;
-                    }
-                    let mut pos = host.scroll.offset();
-                    let height = host.scroll.bounds().size.height;
-                    match key.key.as_str() {
-                        "up" => pos.y += px(pell_design::SOURCE_LINE_HEIGHT),
-                        "down" => pos.y -= px(pell_design::SOURCE_LINE_HEIGHT),
-                        "left" => pos.x += px(48.),
-                        "right" => pos.x -= px(48.),
-                        "pageup" => pos.y += height,
-                        "pagedown" => pos.y -= height,
-                        "home" => pos = Default::default(),
-                        "end" => pos.y = -host.scroll.max_offset().y,
-                        _ => return,
-                    }
-                    host.scroll.set_offset(pos);
-                    cx.stop_propagation();
-                    cx.notify();
-                }))
-                .flex()
-                .flex_col()
-                .items_start()
-                .child(
-                    div()
-                        .flex_none()
-                        .p_2()
-                        .text_size(px(pell_design::LABEL_SIZE))
-                        .text_color(rgb(p.quiet))
-                        .child(gpui::text!(label)),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .whitespace_nowrap()
-                        .line_height(px(pell_design::SOURCE_LINE_HEIGHT))
-                        .child(gpui::text!(text)),
-                ),
-        )
+        let listing = div()
+            .id("inspection")
+            .role(Role::Group)
+            .aria_label(label)
+            .focusable()
+            .tab_stop(true)
+            .border_2()
+            .border_color(gpui::transparent_black())
+            .when(self.tab_navigation, |el| {
+                el.focus(|el| el.border_color(rgb(p.focus)))
+            })
+            .size_full()
+            .min_h(px(0.))
+            .min_w(px(0.))
+            .overflow_scroll()
+            .track_scroll(&self.scroll)
+            .on_key_down(cx.listener(|host, event: &gpui::KeyDownEvent, _, cx| {
+                let key = &event.keystroke;
+                let mods = key.modifiers;
+                if mods.alt || mods.control || mods.platform || mods.shift {
+                    return;
+                }
+                let mut pos = host.scroll.offset();
+                let height = page_step(host.scroll.bounds().size.height);
+                match key.key.as_str() {
+                    "up" => pos.y += px(pell_design::SOURCE_LINE_HEIGHT),
+                    "down" => pos.y -= px(pell_design::SOURCE_LINE_HEIGHT),
+                    "left" => pos.x += px(48.),
+                    "right" => pos.x -= px(48.),
+                    "pageup" => pos.y += height,
+                    "pagedown" => pos.y -= height,
+                    "home" => pos = Default::default(),
+                    "end" => pos.y = -host.scroll.max_offset().y,
+                    _ => return,
+                }
+                host.scroll.set_offset(pos);
+                cx.stop_propagation();
+                cx.notify();
+            }))
+            .flex()
+            .flex_col()
+            .items_start()
+            .child(div().flex_none().h(px(START_SPACE)))
+            .child(
+                div()
+                    .flex_none()
+                    .p_2()
+                    .text_size(px(pell_design::LABEL_SIZE))
+                    .text_color(rgb(p.quiet))
+                    .child(gpui::text!(label)),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .pl(px(16.))
+                    .pr(px(16.))
+                    .whitespace_nowrap()
+                    .line_height(px(pell_design::SOURCE_LINE_HEIGHT))
+                    .child(gpui::text!(text)),
+            )
+            .child(div().flex_none().h(px(END_SPACE)));
+        viewport::mount(root, listing).child(tools)
     }
 }
 
@@ -172,4 +188,10 @@ fn literal_escapes_and_labels_cannot_create_raw_rows() {
     ];
     let (_, listing) = source_text(&spans, "Text", "Raw", "Listing");
     assert_eq!(listing, "Text \"\\\\xFF\\nRaw FF\"\nRaw FF\n");
+}
+
+#[test]
+fn inspection_pages_overlap_between_controls() {
+    assert_eq!(page_step(px(390.)), px(138.));
+    assert_eq!(page_step(px(200.)), px(24.));
 }

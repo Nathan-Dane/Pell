@@ -22,11 +22,13 @@
 //! ```compile_fail
 //! use pell_ui::Palette;
 //! ```
+mod chrome;
 mod close;
 mod editor;
 mod frame;
 mod icon;
 mod inspection;
+mod viewport;
 use gpui::{
     ClickEvent, Context, Div, FocusHandle, FontWeight, Render, Role, Stateful, Toggled, Window,
     div, prelude::*, px, rgb,
@@ -62,6 +64,8 @@ fn launch(title: &'static str, screen: Screen) {
         cx.observe_window_activation(window, Host::restore_focus)
             .detach();
         let mut host = Host {
+            #[cfg(target_os = "macos")]
+            lights: None,
             tab_navigation: false,
             dialog: None,
             buttons: Default::default(),
@@ -89,6 +93,8 @@ fn launch(title: &'static str, screen: Screen) {
 type ControlId = (&'static str, usize);
 
 struct Host {
+    #[cfg(target_os = "macos")]
+    lights: Option<gpui::Pixels>,
     tab_navigation: bool,
     dialog: Option<close::Dialog>,
     // Sample controls leave the tree during confirmation. Keep their focus
@@ -153,6 +159,7 @@ fn named_surface(id: impl Into<gpui::ElementId>, p: Palette, focus: &FocusHandle
         .track_focus(focus)
         .overflow_y_scroll()
         .p_6()
+        .pt(px(60.))
         .flex()
         .flex_col()
         .gap_5()
@@ -440,7 +447,20 @@ fn heading(title: &'static str) -> Stateful<Div> {
 
 impl Render for Host {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        pointer_focus(self.content(window, cx), cx)
+        #[cfg(target_os = "macos")]
+        if !window.is_fullscreen() {
+            let left = chrome::Chrome::new(window).edge
+                + px(if window.viewport_size().width <= px(630.) {
+                    5.
+                } else {
+                    8.
+                });
+            if self.lights != Some(left) {
+                self.lights = Some(left);
+                window.set_traffic_light_position(gpui::point(left, px(24.)));
+            }
+        }
+        let content = pointer_focus(self.content(window, cx), cx)
             // Native caption presses fall outside the client hitbox.
             .on_mouse_down_out(cx.listener(clear_focus_cues))
             .on_key_down(cx.listener(|host, event: &gpui::KeyDownEvent, window, cx| {
@@ -456,7 +476,8 @@ impl Render for Host {
                 }
                 cx.notify();
                 cx.stop_propagation();
-            }))
+            }));
+        chrome::window(content, window, cx)
     }
 }
 

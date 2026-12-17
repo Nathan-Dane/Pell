@@ -3,13 +3,13 @@ use gpui::{
     Bounds, ClickEvent, Context, Div, FocusHandle, FontWeight, MouseButton, Pixels, Size, Stateful,
     Window, div, prelude::*, px, rgb, size,
 };
-use pell_design::{CONTROL_HEIGHT, ISLAND_INSET, NOTE_LINE_HEIGHT, NOTE_SIZE, SOURCE_LINE_HEIGHT};
+use pell_design::{CONTROL_HEIGHT, ISLAND_INSET, NOTE_LINE_HEIGHT, NOTE_SIZE};
 use pell_views::presentation::{Content, Intent, Line, Presentation, Presenter, SourceInput};
 
 const EDGE: f32 = 14.;
 const TOP: f32 = 11.;
 const GAP: f32 = 10.;
-pub(super) const CLEAR: f32 = 16.;
+pub(super) use super::viewport::CLEAR;
 const NOTE_MEASURE: f32 = 596.;
 const GROUP: f32 = CONTROL_HEIGHT + 2. * ISLAND_INSET;
 const TASK_FOCUS_GAP: f32 = 4.;
@@ -19,14 +19,8 @@ const MESSAGE_SIZE: f32 = 12.;
 const MESSAGE_INSET: f32 = 8.;
 const HISTORY_WIDTH: f32 = 2. * CONTROL_HEIGHT + super::BUTTON_GAP + 2. * ISLAND_INSET;
 
-#[derive(Clone, Copy, Default, PartialEq)]
-pub(super) struct Insets {
-    pub side: Pixels,
-    pub start: Pixels,
-    pub end: Pixels,
-    pub above: Pixels,
-    pub below: Pixels,
-}
+pub(super) use super::viewport::Insets;
+use super::viewport::mount;
 
 struct Frame {
     insets: Insets,
@@ -34,13 +28,7 @@ struct Frame {
     history_bottom: Pixels,
 }
 
-fn arrange(
-    client: Size<Pixels>,
-    measure: Pixels,
-    has_view: bool,
-    history: Pixels,
-    message: Size<Pixels>,
-) -> Frame {
+fn arrange(client: Size<Pixels>, has_view: bool, history: Pixels, message: Size<Pixels>) -> Frame {
     let edge = px(EDGE);
     let center = (client.width - history) / 2.;
     let limit = client.width - edge - message.width - px(GAP) - history;
@@ -53,17 +41,15 @@ fn arrange(
     let below = (history_bottom + px(GROUP)).max(edge + message.height) + px(CLEAR);
     let start = (client.width * 0.085).clamp(px(89.), px(116.));
     let end = px(132.);
-    let compact = client.height < start + end + px(8. * SOURCE_LINE_HEIGHT);
-    let margin = if client.width < px(NOTE_MEASURE + 48.) {
-        px(16.)
-    } else {
-        px(24.)
-    };
+    // No panels or gutter. Measure from both window edges, never from
+    // the space left between caption controls.
+    let measure =
+        (client.width * if client.width <= px(930.) { 0.84 } else { 0.82 }).min(px(NOTE_MEASURE));
     Frame {
         insets: Insets {
-            side: ((client.width - measure) / 2.).max(margin),
-            start: if compact { above } else { start.max(above) },
-            end: if compact { below } else { end.max(below) },
+            side: (client.width - measure) / 2.,
+            start: start.max(above),
+            end: end.max(below),
             above,
             below,
         },
@@ -340,13 +326,14 @@ impl Host {
             (p.quiet, FontWeight::NORMAL)
         };
         let (message, inline) = measure_message(window, [status, notice], status_weight);
-        let frame = arrange(
+        let chrome = super::chrome::Chrome::new(window);
+        let mut frame = arrange(
             window.viewport_size(),
-            px(if lines.is_some() { NOTE_MEASURE } else { 730. }),
             destination.is_some(),
             px(HISTORY_WIDTH),
             message,
         );
+        frame.insets.clear_top(chrome.depth);
         let body = if let Some(lines) = lines {
             self.note(p, lines, frame.insets, window, cx)
         } else {
@@ -354,22 +341,25 @@ impl Host {
             self.editor
                 .render(input.expect("active source"), frame.insets, window, cx)
         };
-        AccessibleFocus::Application
+        let root = AccessibleFocus::Application
             .track(application("document", p), &self.focus, cx)
             .capture_key_down(cx.listener(|host, event: &gpui::KeyDownEvent, _, _| {
                 if event.keystroke.key == "tab" {
                     host.press = None;
                 }
-            }))
-            .overflow_hidden()
-            .child(body)
+            }));
+        mount(root, body)
             .when_some(destination, |root, item| {
                 root.child(
                     island(p)
                         .absolute()
                         .top(px(TOP))
-                        .right(px(EDGE))
-                        .child(self.tracked_button(p, item, Some(current), cx)),
+                        .right((chrome.trailing + chrome.gap).max(chrome.edge))
+                        .child(
+                            self.tracked_button(p, item, Some(current), cx)
+                                .min_w(chrome.button)
+                                .w(chrome.button),
+                        ),
                 )
             })
             .child(
@@ -626,14 +616,7 @@ mod tests {
     #[test]
     fn note_task_reveal_clears_both_islands() {
         let client = Bounds::new(gpui::point(px(0.), px(0.)), size(px(430.), px(390.)));
-        let insets = arrange(
-            client.size,
-            px(NOTE_MEASURE),
-            true,
-            px(130.),
-            size(px(220.), px(44.)),
-        )
-        .insets;
+        let insets = arrange(client.size, true, px(130.), size(px(220.), px(44.))).insets;
         let delta = |y| {
             reveal_task(
                 Bounds::new(gpui::point(px(16.), px(y)), size(px(180.), px(32.))),
@@ -653,7 +636,6 @@ mod tests {
         assert!(!fits_inline(px(430.), px(250.)));
         let compact = arrange(
             size(px(430.), px(390.)),
-            px(730.),
             true,
             px(HISTORY_WIDTH),
             size(px(148.), px(48.)),
@@ -667,7 +649,6 @@ mod tests {
         let frame = |width, message| {
             arrange(
                 size(px(width), px(510.)),
-                px(730.),
                 true,
                 px(130.),
                 size(px(message), px(44.)),
@@ -675,10 +656,10 @@ mod tests {
         };
         let wide = frame(1440., 200.);
         assert_eq!(wide.history_left, px(655.));
-        assert_eq!(wide.insets.side, px(355.));
+        assert_eq!(wide.insets.side, px(422.));
         assert_eq!(wide.insets.start, px(116.));
         assert_eq!(wide.insets.end, px(132.));
-        assert_eq!(frame(740., 200.).insets.side, px(24.));
+        assert_eq!(frame(740., 200.).insets.side, px(72.));
         let shifted = frame(430., 200.);
         assert_eq!(shifted.history_left, px(76.));
         assert_eq!(shifted.history_bottom, px(14.));
@@ -694,16 +675,16 @@ mod tests {
         let compact = |has_view| {
             arrange(
                 size(px(430.), px(390.)),
-                px(596.),
                 has_view,
                 px(130.),
                 size(px(220.), px(44.)),
             )
             .insets
         };
-        assert_eq!(compact(true).start, px(67.));
-        assert_eq!(compact(false).start, px(16.));
-        assert_eq!(compact(true).side, px(16.));
-        assert_eq!(compact(true).end, px(74.));
+        assert_eq!(compact(true).start, px(89.));
+        assert_eq!(compact(false).start, px(89.));
+        assert!((compact(true).side - px(34.4)).abs() < px(0.01));
+        assert_eq!(compact(true).side, compact(false).side);
+        assert_eq!(compact(true).end, px(132.));
     }
 }

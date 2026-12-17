@@ -5,7 +5,7 @@ mod editor;
 mod input;
 mod inspection;
 mod lines;
-pub use super::en::UNAVAILABLE;
+pub use super::en::{CLOSE_WINDOW, MAXIMIZE, MINIMIZE, RESTORE, UNAVAILABLE};
 pub use super::source::{Affinity, Anchor, CommandError, Direction, Selection};
 use super::{EditIntent, SAMPLE, en, gallery_en as gallery, task_marker};
 pub use clipboard::{ClipboardCommand, ClipboardEffect};

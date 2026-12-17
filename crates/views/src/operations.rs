@@ -1,6 +1,6 @@
 //! File operations retain their source and destination across native callbacks.
 use crate::presentation::{
-    CloseAnswer, CloseRequest, Inspection, Presenter,
+    CloseAnswer, CloseRequest, Inspection, Intent, Presenter,
     files::{CreateSequence, Draft, Files, Opened, labels},
 };
 use std::{
@@ -14,7 +14,80 @@ pub enum FileSource<'a> {
     Inspection(&'a Inspection),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FileScope {
+    Background,
+    Panel(u64, Option<CloseRequest>),
+    Confirmation(CloseRequest),
+    Busy,
+}
+
+#[derive(Clone, Copy)]
+pub enum FileCommand {
+    New,
+    Open,
+    SaveAs,
+}
+
+/// The New control already carries the displayed session snapshot or page.
+/// A confirmation instead binds Save As to its particular pending request.
+#[derive(Clone, Copy)]
+pub struct FileTarget {
+    scope: FileScope,
+    intent: Option<Intent>,
+}
+
+impl FileTarget {
+    pub fn displayed(intent: Intent) -> Self {
+        Self {
+            scope: FileScope::Background,
+            intent: Some(intent),
+        }
+    }
+
+    pub fn allows(self, command: FileCommand, current: FileSource<'_>, scope: FileScope) -> bool {
+        if self.scope != scope {
+            return false;
+        }
+        match scope {
+            FileScope::Busy => false,
+            FileScope::Confirmation(request) | FileScope::Panel(_, Some(request)) => {
+                matches!(command, FileCommand::SaveAs)
+                    && matches!(current, FileSource::Document(p)
+                        if p.pending_close() == Some(request) && p.draft().is_some())
+            }
+            FileScope::Background | FileScope::Panel(_, None) => {
+                let Some(intent) = self.intent.filter(|i| i.is_new()) else {
+                    return false;
+                };
+                match current {
+                    FileSource::Document(p) => {
+                        // A shortcut can retire preedit before Picker captures the draft.
+                        // The bundled sample has no file identity even after retirement.
+                        p.accepts_document_intent(intent)
+                            && (matches!(command, FileCommand::New) || p.file_identity().is_some())
+                    }
+                    FileSource::Inspection(i) => {
+                        !matches!(command, FileCommand::SaveAs) && i.accepts_new(intent)
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl FileSource<'_> {
+    pub fn target(self, scope: FileScope) -> FileTarget {
+        let intent = match scope {
+            FileScope::Background | FileScope::Panel(_, None) => match self {
+                Self::Document(p) => p.present().new_note.and_then(|item| item.activation),
+                Self::Inspection(i) => i.new_note().activation,
+            },
+            _ => None,
+        };
+        FileTarget { scope, intent }
+    }
+
     fn owns(self, draft: &Draft) -> bool {
         matches!(self, Self::Document(p) if p.owns_draft(draft))
     }

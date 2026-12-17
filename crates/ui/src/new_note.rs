@@ -1,5 +1,6 @@
 use super::{Host, Icon, Palette, Screen, island};
 use gpui::{Context, Div, KeyDownEvent, Window, prelude::*, px};
+use pell_views::operations::{FileCommand, FileScope, FileTarget};
 use pell_views::presentation::{Control, Intent, Presenter};
 
 impl Host {
@@ -35,29 +36,24 @@ impl Host {
         } else {
             m.control && !m.platform
         };
-        if !primary || m.alt || self.dialog.is_some() || self.panel.is_some() {
+        if !primary || m.alt || self.file_scope() != FileScope::Background {
             return false;
         }
-        if self.files.is_some() && (key.key == "s" || key.key == "o" && !m.shift) {
-            if !event.is_held {
-                self.pick_file(key.key == "s", window, cx);
-            }
-            window.prevent_default();
-            cx.stop_propagation();
-            return true;
-        }
-        if m.shift || key.key != "n" {
-            return false;
-        }
-        let item = match &self.screen {
-            Screen::Example(p) => p.present().new_note,
-            Screen::Inspection(i) => Some(i.new_note()),
+        let command = match key.key.as_str() {
+            "n" if !m.shift => FileCommand::New,
+            "o" if !m.shift && self.files.is_some() => FileCommand::Open,
+            "s" if self.files.is_some() => FileCommand::SaveAs,
+            _ => return false,
         };
-        let Some(intent) = item.and_then(|c| c.activation) else {
+        let source = self.screen.file_source();
+        let target = source.target(FileScope::Background);
+        // Keep reserved file shortcuts consumed even on a read-only page.
+        if matches!(command, FileCommand::New) && !target.allows(command, source, self.file_scope())
+        {
             return false;
-        };
+        }
         if !event.is_held {
-            self.request_new(intent, window, cx);
+            self.run_file(target, command, window, cx);
         }
         window.prevent_default();
         cx.stop_propagation();
@@ -70,17 +66,7 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.panel.is_some() || self.dialog.is_some() || !intent.is_new() {
-            return;
-        }
-        match &self.screen {
-            Screen::Example(p) if p.accepts_document_intent(intent) => {}
-            Screen::Inspection(i) if i.accepts_new(intent) => {}
-            _ => return,
-        }
-        self.press = None;
-        self.end_input(window, cx);
-        self.request_leave(pell_views::operations::Continuation::New, None, window, cx);
+        self.run_file(FileTarget::displayed(intent), FileCommand::New, window, cx);
     }
 
     pub(super) fn start_untitled(&mut self, window: &mut Window, cx: &mut Context<Self>) {

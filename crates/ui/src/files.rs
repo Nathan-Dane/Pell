@@ -2,7 +2,8 @@
 use super::{ButtonKind, Host, Palette, Screen, button};
 use gpui::{Context, Div, FocusHandle, Role, Window, div, prelude::*, px, rgb};
 use pell_views::operations::{
-    Continuation, FileDelivery, FileOutcome, FileSource, Picker, Transition,
+    Continuation, FileCommand, FileDelivery, FileOutcome, FileScope, FileSource, FileTarget,
+    Picker, Transition,
 };
 use pell_views::presentation::{
     Intent,
@@ -22,7 +23,7 @@ pub(super) struct Panel {
 }
 
 impl Screen {
-    fn file_source(&self) -> FileSource<'_> {
+    pub(super) fn file_source(&self) -> FileSource<'_> {
         match self {
             Self::Example(p) => FileSource::Document(p),
             Self::Inspection(i) => FileSource::Inspection(i),
@@ -30,20 +31,18 @@ impl Screen {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Choice {
-    Cancel,
-    New,
-    Open,
-    Save,
-}
-
 impl Host {
-    fn new_intent(&self) -> Option<Intent> {
-        match &self.screen {
-            Screen::Example(p) => p.present().new_note?.activation,
-            Screen::Inspection(i) => i.new_note().activation,
+    pub(super) fn file_scope(&self) -> FileScope {
+        let decision = self.dialog.as_ref().map(|d| d.decision.request());
+        match &self.panel {
+            Some(p) if p.busy => FileScope::Busy,
+            Some(p) => FileScope::Panel(p.id, decision),
+            None => decision.map_or(FileScope::Background, FileScope::Confirmation),
         }
+    }
+
+    fn allows_file(&self, target: FileTarget, command: FileCommand) -> bool {
+        target.allows(command, self.screen.file_source(), self.file_scope())
     }
 
     pub(super) fn open_menu(
@@ -52,18 +51,30 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let valid = match &self.screen {
-            Screen::Example(p) => p.accepts_document_intent(intent),
-            Screen::Inspection(i) => i.accepts_new(intent),
-        };
-        if valid {
+        // The + and File controls share New's displayed source, but only open the menu.
+        if self.files.is_some()
+            && self.retire_for_file(FileTarget::displayed(intent), FileCommand::New, window, cx)
+        {
             self.begin_panel(window, cx);
         }
     }
 
-    fn begin_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn retire_for_file(
+        &mut self,
+        target: FileTarget,
+        command: FileCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.allows_file(target, command) {
+            return false;
+        }
         self.press = None;
         self.end_input(window, cx);
+        self.allows_file(target, command)
+    }
+
+    fn begin_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.tab_navigation = false;
         self.file_serial += 1;
         let focus = cx.focus_handle().tab_stop(true);
@@ -96,16 +107,39 @@ impl Host {
     }
 
     pub(super) fn pick_file(&mut self, save: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let target = self.screen.file_source().target(self.file_scope());
+        let command = if save {
+            FileCommand::SaveAs
+        } else {
+            FileCommand::Open
+        };
+        self.run_file(target, command, window, cx);
+    }
+
+    pub(super) fn run_file(
+        &mut self,
+        target: FileTarget,
+        command: FileCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(command, FileCommand::New) {
+            if self.retire_for_file(target, command, window, cx) {
+                self.panel = None;
+                self.request_leave(Continuation::New, None, window, cx);
+            }
+            return;
+        }
         let Some(files) = self.files else { return };
-        if self.panel.as_ref().is_some_and(|p| p.busy) || (!save && self.dialog.is_some()) {
-            return;
-        }
-        if save && !matches!(&self.screen, Screen::Example(_)) {
-            return;
-        }
         if self.panel.is_none() {
+            if !self.retire_for_file(target, command, window, cx) {
+                return;
+            }
             self.begin_panel(window, cx);
+        } else if !self.allows_file(target, command) {
+            return;
         }
+        let save = matches!(command, FileCommand::SaveAs);
         let id = self.file_serial + 1;
         let Some(request) = Picker::start(id, self.screen.file_source(), save) else {
             self.cancel_panel(window, cx);
@@ -248,10 +282,11 @@ impl Host {
         if key.key == "escape" {
             self.cancel_panel(window, cx);
         } else if super::is_traversal(key) {
-            let handles = panel.handles(
-                self.dialog.is_some(),
-                matches!(self.screen, Screen::Example(_)),
-            );
+            let mut handles = vec![&panel.focus];
+            let target = self.screen.file_source().target(self.file_scope());
+            for (index, _, _, _) in self.panel_commands(target) {
+                handles.push(&panel.actions[index]);
+            }
             let current = handles
                 .iter()
                 .position(|f| f.is_focused(window))
@@ -271,6 +306,19 @@ impl Host {
         cx.stop_propagation();
     }
 
+    fn panel_commands(
+        &self,
+        target: FileTarget,
+    ) -> impl Iterator<Item = (usize, &'static str, &'static str, FileCommand)> {
+        [
+            (0, "new", text::NEW, FileCommand::New),
+            (1, "open", text::OPEN, FileCommand::Open),
+            (2, "save", text::SAVE, FileCommand::SaveAs),
+        ]
+        .into_iter()
+        .filter(move |&(_, _, _, command)| self.allows_file(target, command))
+    }
+
     pub(super) fn file_panel(
         &self,
         p: Palette,
@@ -279,40 +327,34 @@ impl Host {
         cx: &Context<Self>,
     ) -> Div {
         let id = panel.id;
-        let action =
-            |key: &'static str, label: &'static str, choice: Choice, index: Option<usize>| {
-                let handle = index.map_or(&panel.focus, |i| &panel.actions[i]);
-                button(self.tab_navigation, cx, p, key, label, ButtonKind::Normal)
-                    .track_focus(handle)
-                    .w_full()
-                    .flex_none()
-                    .justify_between()
-                    .child(label)
-                    .when_some(index, |row, i| {
-                        row.child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(rgb(p.quiet))
-                                .child(text::KEYS[i]),
-                        )
-                    })
-                    .on_click(cx.listener(move |host, _, window, cx| {
-                        if host.panel.as_ref().is_none_or(|p| p.id != id || p.busy) {
-                            return;
-                        }
-                        match choice {
-                            Choice::Cancel => host.cancel_panel(window, cx),
-                            Choice::New => {
-                                host.panel = None;
-                                if let Some(intent) = host.new_intent() {
-                                    host.request_new(intent, window, cx);
-                                }
-                            }
-                            Choice::Open => host.pick_file(false, window, cx),
-                            Choice::Save => host.pick_file(true, window, cx),
-                        }
-                    }))
-            };
+        let target = self.screen.file_source().target(self.file_scope());
+        let action = |key: &'static str,
+                      label: &'static str,
+                      command: Option<FileCommand>,
+                      index: Option<usize>| {
+            let handle = index.map_or(&panel.focus, |i| &panel.actions[i]);
+            button(self.tab_navigation, cx, p, key, label, ButtonKind::Normal)
+                .track_focus(handle)
+                .w_full()
+                .flex_none()
+                .justify_between()
+                .child(label)
+                .when_some(index, |row, i| {
+                    row.child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(p.quiet))
+                            .child(text::KEYS[i]),
+                    )
+                })
+                .on_click(cx.listener(move |host, _, window, cx| {
+                    if let Some(command) = command {
+                        host.run_file(target, command, window, cx);
+                    } else if host.panel.as_ref().is_some_and(|p| p.id == id) {
+                        host.cancel_panel(window, cx);
+                    }
+                }))
+        };
         let path = panel.path.as_deref().or_else(|| match &self.screen {
             Screen::Example(p) => p.destination(),
             _ => None,
@@ -345,14 +387,13 @@ impl Host {
             .text_size(px(pell_design::LABEL_SIZE))
             .text_color(rgb(p.ink))
             .when(!panel.busy, |el| {
-                el.when(self.dialog.is_none(), |row| {
-                    row.child(action("new", text::NEW, Choice::New, Some(0)))
-                        .child(action("open", text::OPEN, Choice::Open, Some(1)))
-                })
-                .when(matches!(self.screen, Screen::Example(_)), |row| {
-                    row.child(action("save", text::SAVE, Choice::Save, Some(2)))
-                })
-                .child(action("cancel", text::CANCEL, Choice::Cancel, None))
+                el.children(
+                    self.panel_commands(target)
+                        .map(|(index, key, label, command)| {
+                            action(key, label, Some(command), Some(index))
+                        }),
+                )
+                .child(action("cancel", text::CANCEL, None, None))
                 .child(div().mx_2().my_1().h(px(1.)).flex_none().bg(rgb(p.line)))
             })
             .child(
@@ -398,19 +439,6 @@ impl Host {
                     })),
             )
             .child(card)
-    }
-}
-
-impl Panel {
-    fn handles(&self, confirming: bool, editable: bool) -> Vec<&FocusHandle> {
-        let mut handles = vec![&self.focus];
-        if !confirming {
-            handles.extend([&self.actions[0], &self.actions[1]]);
-        }
-        if editable {
-            handles.push(&self.actions[2]);
-        }
-        handles
     }
 }
 

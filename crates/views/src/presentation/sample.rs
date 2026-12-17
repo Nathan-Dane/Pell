@@ -12,6 +12,7 @@ pub(super) struct Mark {
 
 pub(super) struct Sample {
     pub session: Session,
+    pub(super) close: Option<super::CloseRequest>,
     pub(super) pane: Pane,
     pub(super) composition: Option<Mark>,
     // A queued selection needs the same freshness check as a replacement.
@@ -32,6 +33,7 @@ impl Presenter {
         Self(Model::Sample(Box::new(Sample {
             pane: Pane::new(&session),
             session,
+            close: None,
             active: None,
             composition: None,
             message: None,

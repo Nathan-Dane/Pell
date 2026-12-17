@@ -191,7 +191,7 @@ impl Host {
         let Screen::Example(presenter) = &self.screen else {
             return None;
         };
-        if !self.editor.active(window) {
+        if self.dialog.is_some() || !self.editor.active(window) {
             return None;
         }
         presenter.source_input()
@@ -225,13 +225,18 @@ impl Host {
         cx.notify();
     }
 
-    fn place_caret(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus(&self.editor.focus, cx);
+    pub(super) fn focus_control(
+        &self,
+        target: &FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(target, cx);
         // WM_CHAR can arrive without a key event to flush the focus change.
-        // Install the new handler after mouse dispatch releases the host,
+        // Install the new handler after event dispatch releases the host,
         // before Windows delivers the next message. Never reuse the old one.
         #[cfg(windows)]
-        if self.editor.handler.is_none() {
+        if self.editor.handler.is_none() && self.editor.focus.is_focused(window) {
             let focus = self.editor.focus.clone();
             window.defer(cx, move |window, cx| {
                 if window.is_window_active() && focus.is_focused(window) {
@@ -239,6 +244,13 @@ impl Host {
                 }
             });
         }
+    }
+
+    fn place_caret(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog.is_some() {
+            return;
+        }
+        self.focus_control(&self.editor.focus, window, cx);
         let Some(input) = self.input(window) else {
             return;
         };

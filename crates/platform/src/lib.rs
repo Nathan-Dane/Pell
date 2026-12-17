@@ -37,6 +37,29 @@ pub fn run<V: Render + 'static>(
     });
 }
 
+/// Veto native close synchronously. Run the decision outside the platform
+/// callback, against the live root of this window, even for a clean close.
+pub fn guard_close<V: Render + 'static>(
+    window: &Window,
+    cx: &Context<V>,
+    request: fn(&mut V, &mut Window, &mut Context<V>),
+) {
+    let handle = window.window_handle().downcast::<V>().expect("window root");
+    window.on_window_should_close(cx, move |_, cx| {
+        cx.spawn(async move |cx| {
+            // A previous close may already have removed this window.
+            let _ = handle.update(cx, request);
+        })
+        .detach();
+        false
+    });
+}
+
+/// Call in the same window update that authorized removal.
+pub fn close(window: &mut Window) {
+    window.remove_window();
+}
+
 /// Window composition and effects on individual surfaces are independent.
 pub enum Surface {
     Window,

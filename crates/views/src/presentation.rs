@@ -1,5 +1,6 @@
 //! The kit can project content and return an activation, without access to the session.
 mod clipboard;
+mod close;
 mod input;
 mod inspection;
 mod lines;
@@ -8,6 +9,7 @@ pub use super::en::UNAVAILABLE;
 pub use super::source::{Affinity, Anchor, CommandError, Direction, Selection};
 use super::{EditIntent, SAMPLE, en, gallery_en as gallery, task_marker};
 pub use clipboard::{ClipboardCommand, ClipboardEffect};
+pub use close::{CloseAnswer, CloseRequest};
 pub use input::{SourceCommand, SourceInput};
 pub use inspection::{
     Delivery, Inspection, InspectionView, ReadEffect, ReadError, SourcePage, SourceSpan,

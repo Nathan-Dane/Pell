@@ -92,6 +92,11 @@ fn ticket() -> u64 {
 }
 
 impl Inspection {
+    /// Scope retained control state to the page that received the press.
+    pub fn page_id(&self) -> u64 {
+        self.ticket
+    }
+
     pub fn new_note(&self) -> Control {
         Control::new(
             "new-inspection",

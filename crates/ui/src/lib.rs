@@ -500,7 +500,11 @@ impl Host {
             Screen::Inspection(session) => {
                 let root = self.inspection(p, session.present(), cx);
                 let new = session.new_note();
-                return root.child(self.new_button(p, new, window, cx));
+                let page = session.page_id();
+                return root.child(
+                    self.new_button(p, new, window, cx)
+                        .id(("inspection-new", page)),
+                );
             }
         };
         let title = presenter.title();

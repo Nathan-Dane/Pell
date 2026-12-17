@@ -76,3 +76,26 @@ fn new_rechecks_revision_and_byte_limit() {
     assert!(!p.answer_new(&old, Discard));
     assert!(p.request_new().is_none());
 }
+
+#[test]
+fn held_inspection_new_expires_on_page_change() {
+    use pell_views::presentation::{Inspection, SourcePage, SourceSpan};
+    let mut i = Inspection::new(|_| {
+        Ok(SourcePage {
+            offset: 0,
+            more: true,
+            spans: vec![SourceSpan::Text("one".into())],
+            editable: None,
+        })
+    });
+    let read = i.take_read().expect("initial").execute();
+    assert!(i.deliver(read));
+    let held = i.new_note().activation.expect("new");
+    let page = i.page_id();
+    assert!(i.accepts_new(held));
+    let next = i.present().navigation[1].activation.expect("next");
+    i.activate(next);
+    assert_ne!(i.page_id(), page);
+    assert!(!i.accepts_new(held));
+    assert!(i.accepts_new(i.new_note().activation.expect("fresh")));
+}

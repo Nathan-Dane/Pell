@@ -256,6 +256,7 @@ fn paging_retires_both_picker_and_in_flight_read() {
     assert!(Picker::start(1, page, true).is_none());
     let picker = Picker::start(1, page, false).expect("open");
     let read = job(2, page, false, "new").execute(FILES);
+    let failed = job(3, page, false, "missing").execute(FILES);
     i.activate(i.present().navigation[1].activation.expect("next"));
     let next = FileSource::Inspection(&i);
     assert!(
@@ -263,6 +264,10 @@ fn paging_retires_both_picker_and_in_flight_read() {
             .picked(1, next, Ok::<_, ()>(Some("new".into())))
             .is_none()
     );
+    assert!(matches!(
+        failed.finish(3, Some(Path::new("missing")), next),
+        Some(Err(FileError::Stale))
+    ));
     assert!(matches!(
         read.finish(2, Some(Path::new("new")), next),
         Some(Err(FileError::Stale))

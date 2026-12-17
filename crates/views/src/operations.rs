@@ -53,12 +53,12 @@ pub struct FileJob {
 pub struct FileDelivery {
     id: u64,
     path: PathBuf,
-    result: Result<Completed, FileError>,
+    result: Completed,
 }
 
 enum Completed {
-    Read(ReadSource, Opened),
-    Created(Draft),
+    Read(ReadSource, Result<Opened, FileError>),
+    Create(Draft, Result<(), FileError>),
 }
 
 pub enum FileOutcome {
@@ -134,17 +134,20 @@ impl FileJob {
 
     pub fn execute(self, files: Files) -> FileDelivery {
         let result = match self.operation {
-            Operation::Read(source) => files
-                .open(self.path.clone())
-                .map(|opened| Completed::Read(source, opened))
-                .ok_or(FileError::Read),
-            Operation::Create(draft) => (files.save_new)(&self.path, draft.text())
-                .map(|()| Completed::Created(draft))
-                .map_err(|error| match error.kind() {
-                    ErrorKind::AlreadyExists => FileError::Exists,
-                    ErrorKind::InvalidData => FileError::Invalid,
-                    _ => FileError::Write,
-                }),
+            Operation::Read(source) => {
+                Completed::Read(source, files.open(self.path.clone()).ok_or(FileError::Read))
+            }
+            Operation::Create(draft) => {
+                let result =
+                    (files.save_new)(&self.path, draft.text()).map_err(|error| {
+                        match error.kind() {
+                            ErrorKind::AlreadyExists => FileError::Exists,
+                            ErrorKind::InvalidData => FileError::Invalid,
+                            _ => FileError::Write,
+                        }
+                    });
+                Completed::Create(draft, result)
+            }
         };
         FileDelivery {
             id: self.id,
@@ -170,14 +173,13 @@ impl FileDelivery {
             return Some(Err(FileError::Stale));
         }
         Some(match self.result {
-            Ok(Completed::Read(source, next)) if source.matches(current) => {
-                Ok(FileOutcome::Read(next))
+            Completed::Read(source, result) if source.matches(current) => {
+                result.map(FileOutcome::Read)
             }
-            Ok(Completed::Created(draft)) if current.accepts(&draft) => {
-                Ok(FileOutcome::Written(draft, self.path))
+            Completed::Create(draft, result) if current.accepts(&draft) => {
+                result.map(|()| FileOutcome::Written(draft, self.path))
             }
-            Ok(_) => Err(FileError::Stale),
-            Err(error) => Err(error),
+            _ => Err(FileError::Stale),
         })
     }
 }

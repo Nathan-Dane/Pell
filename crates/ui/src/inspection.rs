@@ -1,0 +1,144 @@
+use super::{Host, LIGHT, Screen, group, heading, surface};
+use gpui::{Context, Div, Role, Stateful, div, prelude::*, px, rgb};
+use pell_views::presentation::{InspectionView, SourceSpan};
+use std::fmt::Write;
+
+impl Host {
+    pub(super) fn schedule_read(&mut self, cx: &mut Context<Self>) {
+        let Screen::Inspection(session) = &mut self.screen else {
+            return;
+        };
+        let Some(effect) = session.take_read() else {
+            return;
+        };
+        let pending = cx.background_spawn(async move { effect.execute() });
+        cx.spawn(async move |host, cx| {
+            let response = pending.await;
+            // Closing the window drops the host and its pending result.
+            let _ = host.update(cx, |host, cx| {
+                if let Screen::Inspection(session) = &mut host.screen
+                    && session.deliver(response)
+                {
+                    host.scroll.set_offset(Default::default());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn inspection(&self, view: InspectionView<'_>, cx: &Context<Self>) -> Stateful<Div> {
+        let root = surface(LIGHT, &self.focus)
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(heading(view.title))
+                    .child(group(LIGHT, view.navigation, cx)),
+            )
+            .child(div().flex_none().child(gpui::text!(view.status)));
+        if view.spans.is_empty() {
+            return root;
+        }
+        let (label, text) = source_text(
+            view.spans,
+            view.text_label,
+            view.raw_label,
+            view.mixed_label,
+        );
+        root.child(
+            div()
+                .id("inspection")
+                .role(Role::Group)
+                .aria_label(label)
+                .focusable()
+                .tab_stop(true)
+                .border_2()
+                .border_color(rgb(LIGHT.line))
+                .focus_visible(|el| el.border_color(rgb(LIGHT.ink)))
+                .flex_1()
+                .min_h(px(0.))
+                .min_w(px(0.))
+                .overflow_scroll()
+                .track_scroll(&self.scroll)
+                .on_key_down(cx.listener(|host, event: &gpui::KeyDownEvent, _, cx| {
+                    let key = &event.keystroke;
+                    let mods = key.modifiers;
+                    if mods.alt || mods.control || mods.platform || mods.shift {
+                        return;
+                    }
+                    let mut pos = host.scroll.offset();
+                    let height = host.scroll.bounds().size.height;
+                    match key.key.as_str() {
+                        "up" => pos.y += px(24.),
+                        "down" => pos.y -= px(24.),
+                        "left" => pos.x += px(48.),
+                        "right" => pos.x -= px(48.),
+                        "pageup" => pos.y += height,
+                        "pagedown" => pos.y -= height,
+                        "home" => pos = Default::default(),
+                        "end" => pos.y = -host.scroll.max_offset().y,
+                        _ => return,
+                    }
+                    host.scroll.set_offset(pos);
+                    cx.stop_propagation();
+                    cx.notify();
+                }))
+                .flex()
+                .flex_col()
+                .items_start()
+                .child(div().flex_none().p_2().text_sm().child(gpui::text!(label)))
+                .child(
+                    div()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .line_height(px(24.))
+                        .child(gpui::text!(text)),
+                ),
+        )
+    }
+}
+
+// Plain text keeps its original lines. In a byte listing, quote text (including
+// embedded newlines) so content cannot manufacture a raw row. The same labels
+// and values reach the accessibility tree, independently of color or styling.
+fn source_text(
+    spans: &[SourceSpan],
+    text: &'static str,
+    raw: &'static str,
+    mixed: &'static str,
+) -> (&'static str, String) {
+    if let [SourceSpan::Text(value)] = spans {
+        return (text, value.clone());
+    }
+    let mut listing = String::new();
+    for span in spans {
+        match span {
+            SourceSpan::Text(value) => writeln!(listing, "{text} {value:?}").expect("string"),
+            SourceSpan::Raw(bytes) => {
+                for row in bytes.chunks(16) {
+                    listing.push_str(raw);
+                    for byte in row {
+                        write!(listing, " {byte:02X}").expect("string");
+                    }
+                    listing.push('\n');
+                }
+            }
+        }
+    }
+    (mixed, listing)
+}
+
+#[test]
+fn literal_escapes_and_labels_cannot_create_raw_rows() {
+    let spans = [
+        SourceSpan::Text("\\xFF\nRaw FF".into()),
+        SourceSpan::Raw(vec![255]),
+    ];
+    let (_, listing) = source_text(&spans, "Text", "Raw", "Listing");
+    assert_eq!(listing, "Text \"\\\\xFF\\nRaw FF\"\nRaw FF\n");
+}

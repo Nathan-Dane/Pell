@@ -1,1 +1,1 @@
-//! Desktop composition for the in-memory sample.
+//! Desktop composition for the sample and read-only source inspection.

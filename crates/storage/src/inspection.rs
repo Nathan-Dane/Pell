@@ -1,5 +1,8 @@
 //! Bounded, read-only inspection without decoding or editing a whole document.
 
+mod reader;
+pub use reader::{Failure, Reader};
+
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 
@@ -103,18 +106,7 @@ fn read_from(source: &mut (impl Read + Seek), offset: u64, limit: usize) -> io::
     bytes.truncate(filled);
     let more = filled > limit;
     if more {
-        // Only a scalar starting in the last three bytes can cross the cut.
-        // Lookahead distinguishes it from malformed or incomplete input.
-        let mut end = limit;
-        for start in limit - 3..limit {
-            if let Some(chunk) = bytes[start..].utf8_chunks().next()
-                && let Some(first) = chunk.valid().chars().next()
-                && start + first.len_utf8() > limit
-            {
-                end = start;
-                break;
-            }
-        }
+        let end = boundary(&bytes, limit);
         bytes.truncate(end);
     }
     Ok(Page {
@@ -122,6 +114,19 @@ fn read_from(source: &mut (impl Read + Seek), offset: u64, limit: usize) -> io::
         bytes,
         more,
     })
+}
+
+// Lookahead distinguishes a crossing scalar from malformed input.
+fn boundary(bytes: &[u8], limit: usize) -> usize {
+    for start in limit - 3..limit {
+        if let Some(chunk) = bytes[start..].utf8_chunks().next()
+            && let Some(first) = chunk.valid().chars().next()
+            && start + first.len_utf8() > limit
+        {
+            return start;
+        }
+    }
+    limit
 }
 
 #[cfg(test)]

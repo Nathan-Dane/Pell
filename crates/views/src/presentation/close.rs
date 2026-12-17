@@ -86,8 +86,9 @@ impl Presenter {
         {
             return Some(request);
         }
-        editor.close =
-            (editor.text() != editor.baseline()).then(|| CloseRequest::new(snapshot, new_note));
+        editor.close = editor
+            .modified()
+            .then(|| CloseRequest::new(snapshot, new_note));
         if editor.close.is_some() && editor.in_source() {
             editor.cancel_mark();
             editor.refresh_target();

@@ -191,10 +191,10 @@ impl Presenter {
     pub fn title(&self) -> &'static str {
         match &self.0 {
             Model::Editor(editor) if editor.is_untitled() => {
-                if editor.text() == editor.baseline() {
-                    en::UNTITLED
-                } else {
+                if editor.modified() {
                     en::MODIFIED
+                } else {
+                    en::UNTITLED
                 }
             }
             Model::Editor(editor) if editor.source_only() => en::COPY_TITLE,

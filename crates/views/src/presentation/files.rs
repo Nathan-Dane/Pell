@@ -90,7 +90,7 @@ impl Presenter {
         if !e.source_only() {
             return None;
         }
-        let modified = e.text() != e.baseline();
+        let modified = e.modified();
         let name = self
             .destination()
             .and_then(Path::file_name)

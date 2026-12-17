@@ -105,7 +105,26 @@ impl Editor {
         }
     }
 
-    pub fn baseline(&self) -> &str {
+    /// Only committed bytes count. Undo can restore the baseline at a new revision.
+    pub(super) fn modified(&self) -> bool {
+        let content = self.session.document().content();
+        let mut remaining = self.baseline();
+        if content.len_bytes() != remaining.len() {
+            return true;
+        }
+        let chunks = content
+            .chunks(0..content.len_bytes())
+            .expect("full document range");
+        for chunk in chunks {
+            let Some(rest) = remaining.strip_prefix(chunk) else {
+                return true;
+            };
+            remaining = rest;
+        }
+        !remaining.is_empty()
+    }
+
+    fn baseline(&self) -> &str {
         if let Some(saved) = &self.saved {
             return &saved.body;
         }

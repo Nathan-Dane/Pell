@@ -1,7 +1,7 @@
 use pell_views::presentation::{
     CloseAnswer::{Cancel, Discard},
     Presenter,
-    SourceCommand::{Redo, Undo},
+    SourceCommand::{Redo, SelectAll, Undo},
     SourceInput,
 };
 fn input(p: &Presenter) -> SourceInput {
@@ -121,6 +121,29 @@ fn save_baseline_follows_bytes_without_resetting_history() {
 }
 
 #[test]
+fn selection_retires_input_but_preserves_the_saved_revision_and_redo() {
+    let mut p = Presenter::untitled();
+    type_text(&mut p, "a🌱");
+    let saved = p.draft().expect("committed text");
+    assert!(p.saved(saved, "saved.txt".into()));
+    type_text(&mut p, "b");
+    p.source_command(&input(&p), Undo).expect("undo");
+
+    let draft = p.draft().expect("back at saved bytes");
+    let before = input(&p);
+    p.source_command(&before, SelectAll).expect("select all");
+    assert_eq!(input(&p).selected(), 0.."a🌱".len());
+    assert!(p.insert_source(&before, None, "late").is_err());
+    assert!(p.accepts_draft(&draft));
+    assert!(!p.file_identity().expect("saved identity").modified);
+    assert!(p.request_close().is_none());
+
+    p.source_command(&input(&p), Redo).expect("redo");
+    assert_eq!(input(&p).text, "a🌱b");
+    assert!(p.file_identity().expect("saved identity").modified);
+}
+
+#[test]
 fn same_length_change_and_undo_agree_across_title_identity_and_exit() {
     let mut p = Presenter::untitled();
     let prefix = "\u{1f331}\r\n".repeat(1000);
@@ -128,11 +151,7 @@ fn same_length_change_and_undo_agree_across_title_identity_and_exit() {
     let saved = p.draft().expect("committed text");
     assert!(p.saved(saved, "saved.txt".into()));
     let title = p.title();
-    p.source_command(
-        &input(&p),
-        pell_views::presentation::SourceCommand::SelectAll,
-    )
-    .expect("select all");
+    p.source_command(&input(&p), SelectAll).expect("select all");
     type_text(&mut p, &format!("{prefix}b"));
     assert_ne!(p.title(), title);
     assert!(p.file_identity().expect("saved identity").modified);

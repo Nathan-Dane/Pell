@@ -19,6 +19,12 @@ pub const RAW: &str = "Raw bytes (hex)";
 pub const TEXT: &str = "Text";
 pub const MIXED: &str = "Source with raw bytes";
 
-pub fn range(start: u64, end: u64) -> String {
-    format!("Byte offsets {start}–{end}")
+pub fn range(start: u64, end: u64, hint: Option<&str>) -> String {
+    match hint {
+        Some(id) => format!(
+            "Byte offsets {start}–{end} · {} by extension only",
+            id.to_ascii_uppercase()
+        ),
+        None => format!("Byte offsets {start}–{end}"),
+    }
 }

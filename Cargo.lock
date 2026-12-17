@@ -3619,6 +3619,9 @@ name = "pell-desktop"
 version = "0.0.0"
 dependencies = [
  "pell-actions",
+ "pell-format-core",
+ "pell-format-csv",
+ "pell-format-tsv",
  "pell-storage",
  "pell-ui",
  "pell-views",

@@ -46,7 +46,7 @@ fn allowed(name: &str) -> Option<&'static str> {
         "ui" => "design platform views",
         "views" => "layout navigation actions",
         "mcp" => "actions",
-        "desktop" => "actions ui views storage mcp",
+        "desktop" => "actions ui views storage mcp format-core format-csv format-tsv",
         "gallery" => "ui views",
         "format-tabular" => "format-core",
         "format-csv" | "format-tsv" => "format-core format-tabular",
@@ -153,6 +153,17 @@ fn boundaries() {
     assert!(check_edge("ui", "pell-actions").is_err());
     assert!(check_edge("format-tabular", "pell-format-csv").is_err());
     assert!(check_edge("format-tsv", "pell-format-tabular").is_ok());
+}
+
+#[test]
+fn desktop_composes_format_hints() {
+    for target in ["pell-format-core", "pell-format-csv", "pell-format-tsv"] {
+        assert!(check_edge("desktop", target).is_ok());
+        for owner in ["views", "ui", "gallery", "storage"] {
+            assert!(check_edge(owner, target).is_err());
+        }
+    }
+    assert!(check_edge("desktop", "pell-format-tabular").is_err());
 }
 
 #[test]

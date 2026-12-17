@@ -3,6 +3,13 @@ use pell_views::presentation::{Inspection, ReadError, SourcePage, SourceSpan};
 use std::path::PathBuf;
 
 pub fn inspect(path: PathBuf) -> Inspection {
+    let hint = pell_format_core::extension_hint(
+        path.extension(),
+        &[
+            pell_format_csv::DEFAULT.format,
+            pell_format_tsv::DEFAULT.format,
+        ],
+    );
     let mut reader = None;
     Inspection::new(move |index| {
         if reader.is_none() {
@@ -31,6 +38,7 @@ pub fn inspect(path: PathBuf) -> Inspection {
             more: page.next_offset().is_some(),
         })
     })
+    .with_extension_hint(hint.map(|format| format.id))
 }
 
 fn classify(error: Failure) -> ReadError {
@@ -64,7 +72,7 @@ mod tests {
             name.push(std::ffi::OsStr::from_bytes(b"\xff"));
             name
         };
-        let path = std::env::temp_dir().join(name);
+        let path = std::env::temp_dir().join(name).with_extension("CSV");
         let mut writer = fs::File::create_new(&path)?;
         writer.write_all(&[b'a'; 4095])?;
         writer.write_all("🌱\\xFF".as_bytes())?;
@@ -74,6 +82,10 @@ mod tests {
         load(&mut session);
         let first = [SourceSpan::Text("a".repeat(4095))];
         assert_eq!(session.present().spans, first);
+        assert_eq!(
+            session.present().status,
+            "Byte offsets 0–4094 · CSV by extension only"
+        );
         session.activate(session.present().navigation[1].activation.expect("next"));
         load(&mut session);
         assert_eq!(
@@ -83,6 +95,7 @@ mod tests {
                 SourceSpan::Raw(vec![255, 0])
             ]
         );
+        assert_eq!(session.present().status, "Byte offsets 4095–4104");
         session.activate(
             session.present().navigation[0]
                 .activation
@@ -91,6 +104,28 @@ mod tests {
         load(&mut session);
         assert_eq!(session.present().spans, first);
         drop(session);
+        fs::remove_file(path)
+    }
+
+    #[test]
+    fn misleading_tsv_extension_preserves_source_and_bytes() -> io::Result<()> {
+        let path = std::env::temp_dir().join(format!("pell hint {}.tsv", std::process::id()));
+        let source = "\"unterminated,🌱\r\n";
+        let mut writer = fs::File::create_new(&path)?;
+        writer.write_all(source.as_bytes())?;
+        drop(writer);
+        let mut session = inspect(path.clone());
+        load(&mut session);
+        assert_eq!(session.present().spans, [SourceSpan::Text(source.into())]);
+        assert_eq!(
+            session.present().status,
+            format!(
+                "Byte offsets 0–{} · TSV by extension only",
+                source.len() - 1
+            )
+        );
+        drop(session);
+        assert_eq!(fs::read(&path)?, source.as_bytes());
         fs::remove_file(path)
     }
 

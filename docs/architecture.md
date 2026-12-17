@@ -54,6 +54,12 @@ the gallery's unavailable Undo is described and skipped during traversal.
 
 ## Extend a format
 
+Desktop passes the final path extension and the CSV and TSV defaults to
+format core. Only a unique ASCII case-insensitive match supplies a hint.
+Views labels it as extension-only alongside byte offsets on nonempty text
+pages. A page with raw bytes omits the hint. The reader always provides
+source, even for misleading names. Hinting never parses or validates content.
+
 Use one adapter package per format and group equivalent extensions together.
 Start from CSV or TSV. Supply Cargo.toml, format.toml, README.md, src/lib.rs,
 tests/contract.rs and a synthetic fixtures/sample file. Register the allowed

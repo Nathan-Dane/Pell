@@ -45,6 +45,7 @@ pub struct Inspection {
     index: u64,
     read: Option<Read>,
     result: Option<ResultPage>,
+    extension_hint: Option<&'static str>,
 }
 
 pub struct InspectionView<'a> {
@@ -70,7 +71,13 @@ impl Inspection {
             index: 0,
             read: Some(Box::new(read)),
             result: None,
+            extension_hint: None,
         }
+    }
+
+    pub fn with_extension_hint(mut self, hint: Option<&'static str>) -> Self {
+        self.extension_hint = hint;
+        self
     }
 
     pub fn take_read(&mut self) -> Option<ReadEffect> {
@@ -129,7 +136,10 @@ impl Inspection {
                         SourceSpan::Raw(bytes) => bytes.len(),
                     })
                     .sum::<usize>();
-                en::range(page.offset, page.offset + len as u64 - 1)
+                let hint = self
+                    .extension_hint
+                    .filter(|_| spans.iter().all(|span| matches!(span, SourceSpan::Text(_))));
+                en::range(page.offset, page.offset + len as u64 - 1, hint)
             }
         };
         let button = |id, label, target: Option<u64>| {

@@ -4,6 +4,8 @@ pub const UNDO: &str = "Undo";
 pub const REDO: &str = "Redo";
 pub const SAMPLE: &str = "Sample note   ·   Changes stay in memory";
 pub const CONFLICT: &str = "The note changed. Please try again.";
+pub const TOO_LONG: &str = "This edit would exceed the sample size limit.";
+pub const SOURCE_ONLY: &str = "Note is unavailable until the sample text is restored.";
 pub const TITLE: &str = "Pell";
 pub const UNAVAILABLE: &str = "Unavailable";
 

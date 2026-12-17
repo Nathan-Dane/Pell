@@ -45,21 +45,28 @@ impl Presenter {
         })
     }
 
+    /// Recheck both before starting I/O and before acknowledging a write.
+    pub fn accepts_draft(&self, draft: &Draft) -> bool {
+        let Model::Editor(e) = &self.0 else {
+            return false;
+        };
+        draft.snapshot == e.session.snapshot()
+            && draft.decision == e.close
+            && draft
+                .decision
+                .is_none_or(|request| request.snapshot == draft.snapshot)
+            && e.composition.is_none()
+    }
+
     /// A delayed write must never clear newer changes or authorize a different close.
     #[must_use]
     pub fn saved(&mut self, draft: Draft, path: PathBuf) -> bool {
+        if !self.accepts_draft(&draft) {
+            return false;
+        }
         let Model::Editor(e) = &mut self.0 else {
             return false;
         };
-        if draft.snapshot != e.session.snapshot()
-            || draft.decision != e.close
-            || draft
-                .decision
-                .is_some_and(|request| request.snapshot != draft.snapshot)
-            || e.composition.is_some()
-        {
-            return false;
-        }
         e.saved = Some(Saved {
             path,
             body: e.text(),

@@ -17,6 +17,7 @@ pub struct SourceInput {
 }
 
 pub enum SourceCommand {
+    SelectAll,
     Move(Direction, bool),
     Delete(Direction),
     Newline,
@@ -66,7 +67,7 @@ impl SourceInput {
 }
 
 impl Sample {
-    fn input(&self) -> Option<SourceInput> {
+    pub(super) fn input(&self) -> Option<SourceInput> {
         let target = self.active.clone()?;
         let mut text = self.text();
         let mut selection = self.pane.selection();
@@ -134,7 +135,7 @@ impl Presenter {
         sample.input()
     }
 
-    fn checked_sample(&mut self, input: &SourceInput) -> Result<&mut Sample, Rejection> {
+    pub(super) fn checked_sample(&mut self, input: &SourceInput) -> Result<&mut Sample, Rejection> {
         let Model::Sample(sample) = &mut self.0 else {
             return Err(Rejection::Stale);
         };
@@ -188,6 +189,13 @@ impl Presenter {
             return Err(CommandError::Composing);
         }
         match command {
+            SourceCommand::SelectAll => {
+                let selection = Selection {
+                    anchor: anchor(0),
+                    head: anchor(sample.session.document().content().len_bytes()),
+                };
+                sample.pane.select(&sample.session, selection)?;
+            }
             SourceCommand::Move(direction, extend) => sample.pane.move_grapheme(
                 &sample.session,
                 &input.target,

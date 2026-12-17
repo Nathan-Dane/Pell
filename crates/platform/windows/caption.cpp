@@ -35,6 +35,18 @@ bool runtime() noexcept {
 }
 
 struct Metrics { int right, height; };
+
+// A drag width also clears the smaller leading New island. Only the
+// trailing side needs the full document identity clearance.
+constexpr int drag_left(int client, int right, int width, int clearance) {
+    const int room = client - right;
+    if (width > room / 2 || clearance > room - 2 * width) return -1;
+    return std::min((client - width) / 2, room - clearance - width);
+}
+
+static_assert(drag_left(430, 138, 80, 109) == 103);
+static_assert(drag_left(740, 138, 80, 113) == 330);
+static_assert(drag_left(400, 138, 80, 109) == -1);
 }
 
 // The OS owns the buttons and all nonclient input. The supplied dimensions
@@ -67,12 +79,11 @@ extern "C" Metrics pell_caption(INT_PTR handle, int width, int height, int clear
             bar.ResetToDefault();
             return {};
         }
-        const int room = client.right - bounds.right;
-        if (width > room || clearance > (room-width)/2) {
+        const int left = drag_left(client.right, bounds.right, width, clearance);
+        if (left < 0) {
             bar.ResetToDefault();
             return {};
         }
-        const int left = std::min<int>((client.right - width) / 2, room - clearance - width);
         Windows::Graphics::RectInt32 drag{left,0,width,std::min(height,bounds.height)};
         bar.SetDragRectangles({drag});
         return bounds;

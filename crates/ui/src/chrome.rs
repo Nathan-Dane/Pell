@@ -1,10 +1,13 @@
 //! Platform controls occupy overlay space only. The client always fills the window.
-use super::window_palette;
+use super::{
+    frame::{GROUP, IDENTITY, TOP},
+    window_palette,
+};
 use gpui::{Div, MouseButton, Pixels, Stateful, Window, div, prelude::*, px, rgb};
 use pell_platform::Caption;
 
 const HEIGHT: f32 = 48.;
-use super::frame::{GROUP, IDENTITY, TOP};
+const LIGHTS: f32 = 60.;
 
 #[derive(Default, Copy, Clone, PartialEq, Eq)]
 pub(super) struct Islands {
@@ -15,8 +18,6 @@ pub(super) struct Islands {
 
 #[cfg(windows)]
 pub(super) type CaptionKey = (gpui::Size<Pixels>, f32, bool, bool, Islands);
-
-const LIGHTS: f32 = 60.;
 
 #[derive(Clone, Copy)]
 pub(super) struct Chrome {
@@ -69,6 +70,32 @@ impl Chrome {
         }
     }
 
+    fn regions(
+        self,
+        width: Pixels,
+        native_right: Pixels,
+        islands: Islands,
+    ) -> impl Iterator<Item = (Pixels, Pixels, Pixels, Pixels)> {
+        let band = self.drag(islands);
+        let edge = width - native_right;
+        let zero = px(0.);
+        [
+            (self.leading, zero, edge, band.top),
+            (self.leading, band.top, band.leading_start, band.bottom),
+            (
+                band.leading_end,
+                band.top,
+                edge - band.trailing_end,
+                band.bottom,
+            ),
+            (edge - band.trailing_start, band.top, edge, band.bottom),
+            (zero, self.depth, self.leading, band.bottom),
+            (edge, self.depth, width, band.bottom),
+        ]
+        .into_iter()
+        .filter(|(left, top, right, bottom)| left < right && top < bottom)
+    }
+
     pub(super) fn layout(caption: Caption, width: Pixels) -> Self {
         let (edge, gap, button) = if width <= px(630.) {
             (4., 3., 26.)
@@ -105,13 +132,44 @@ pub(super) fn window(
     caption: Caption,
     islands: Islands,
 ) -> Div {
-    let root = div()
+    let mut root = div()
         .relative()
         .size_full()
         .overflow_hidden()
         .child(content);
+    if caption == Caption::System {
+        return root;
+    }
+    let width = window.viewport_size().width;
+    let layout = Chrome::layout(caption, width);
+    let native_right = match caption {
+        Caption::Overlay { right, .. } => right,
+        _ => px(0.),
+    };
+    // GPUI can forward native caption presses to the client. Shield the
+    // document without consuming OS drag events or wheel scrolling.
+    for (x, y, end, bottom) in layout.regions(width, native_right, islands) {
+        root = root.child(
+            div()
+                .absolute()
+                .left(x)
+                .top(y)
+                .w(end - x)
+                .h(bottom - y)
+                .block_mouse_except_scroll()
+                .on_any_mouse_down(move |event, window, _| {
+                    window.prevent_default();
+                    if caption == Caption::TrafficLights && event.button == MouseButton::Left {
+                        if event.click_count == 2 {
+                            window.titlebar_double_click();
+                        } else {
+                            window.start_window_move();
+                        }
+                    }
+                }),
+        );
+    }
     if let Caption::Overlay { right, height } = caption {
-        // Keep scrolled content legible beside the system-owned glyphs.
         return root.child(
             div()
                 .absolute()
@@ -123,40 +181,6 @@ pub(super) fn window(
                 .rounded_bl(px(10.))
                 .block_mouse_except_scroll(),
         );
-    }
-    if caption == Caption::System {
-        return root;
-    }
-    let layout = Chrome::layout(caption, window.viewport_size().width);
-    let band = layout.drag(islands);
-    let width = window.viewport_size().width;
-    let drag = |left: Pixels, top: Pixels, right: Pixels, bottom: Pixels| {
-        div()
-            .absolute()
-            .top(top)
-            .left(left)
-            .w(right - left)
-            .h(bottom - top)
-            .block_mouse_except_scroll()
-            .on_mouse_down(MouseButton::Left, move |event, window, _| {
-                window.prevent_default();
-                if event.click_count == 2 {
-                    window.titlebar_double_click();
-                } else {
-                    window.start_window_move();
-                }
-            })
-    };
-    // Preserve wheel access through the backing without selecting underneath.
-    let mut root = root.child(drag(layout.leading, px(0.), width, band.top));
-    for (left, right) in [
-        (layout.leading, band.leading_start),
-        (band.leading_end, width - band.trailing_end),
-        (width - band.trailing_start, width),
-    ] {
-        if right > left {
-            root = root.child(drag(left, band.top, right, band.bottom));
-        }
     }
     root.child(
         div()
@@ -305,5 +329,48 @@ fn drag_clears_whole_islands_and_reclaims_absent_controls() {
                 assert!(band.leading_end < px(width) - offset - band.trailing_end);
             }
         }
+    }
+}
+
+#[test]
+fn empty_space_above_and_beside_islands_drags_without_covering_controls() {
+    for native in [
+        Caption::TrafficLights,
+        Caption::Overlay {
+            right: px(138.),
+            height: px(32.),
+        },
+    ] {
+        let frame = Chrome::layout(native, px(430.));
+        let win = native != Caption::TrafficLights;
+        let right = if win { px(138.) } else { px(0.) };
+        let drag = |x: Pixels, y: f32| {
+            frame
+                .regions(
+                    px(430.),
+                    right,
+                    Islands {
+                        new_note: true,
+                        identity: true,
+                        view: false,
+                    },
+                )
+                .any(|(l, t, r, b)| l <= x && x < r && t <= px(y) && px(y) < b)
+        };
+        for x in [
+            frame.new_left(),
+            frame.new_left() + px(33.),
+            px(430.) - frame.trailing - px(96.),
+            px(430.) - frame.trailing - px(1.),
+        ] {
+            assert!(drag(x, 9.));
+            assert!(!drag(x, 11.));
+            assert!(!drag(x, 50.));
+        }
+        let buttons = px(if win { 410. } else { 22. });
+        assert!(!drag(buttons, 18.));
+        assert!(drag(buttons, 49.));
+        assert!(drag(px(175.), 31.));
+        assert!(!drag(px(175.), 51.));
     }
 }

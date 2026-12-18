@@ -595,8 +595,8 @@ fn file_feedback_identical_retry_creates_a_fresh_status() {
     let failure = render_failure(2);
     let redraw = render_failure(2);
     let retry = render_failure(3);
-    assert_eq!(failure.id(), redraw.id());
-    assert_ne!(failure.id(), retry.id());
+    assert_eq!(Element::id(&failure), Element::id(&redraw));
+    assert_ne!(Element::id(&failure), Element::id(&retry));
     for line in [failure, redraw, retry] {
         assert_eq!(line.a11y_role(), Some(Role::Status));
         let mut node = gpui::accesskit::Node::new(Role::Status);

@@ -9,7 +9,7 @@ pub const TASK: &str = "Bring the film camera";
 pub const DISCARD: &str = "Discard example changes";
 
 pub mod patterns {
-    use crate::patterns::{Draft, DraftId, Sample};
+    use super::super::patterns::{DraftId, RecoveryDraft, Sample};
 
     pub fn launcher(sample: Sample) -> &'static str {
         match sample {
@@ -23,20 +23,20 @@ pub mod patterns {
 
     pub const NAME: &str =
         "North shore field notes and observations from the winter seabird survey.md";
-    pub const DRAFTS: [Draft; 3] = [
-        Draft {
+    pub const DRAFTS: [RecoveryDraft; 3] = [
+        RecoveryDraft {
             id: DraftId::Harbor,
             name: NAME,
             origin: "Harbor station",
             modified: "Modified December 8, 09:42",
         },
-        Draft {
+        RecoveryDraft {
             id: DraftId::Island,
             name: NAME,
             origin: "Island station",
             modified: "Modified December 8, 08:15",
         },
-        Draft {
+        RecoveryDraft {
             id: DraftId::Untitled,
             name: "Untitled",
             origin: "Never saved",
@@ -74,7 +74,7 @@ pub mod patterns {
     pub const DONE: &str = "Done";
     pub const CLOSE: &str = "Close";
 
-    pub fn draft_action(label: &str, draft: Draft) -> String {
+    pub fn draft_action(label: &str, draft: RecoveryDraft) -> String {
         format!(
             "{label} — {}, {}, {}",
             draft.name, draft.origin, draft.modified

@@ -370,8 +370,7 @@ impl Host {
         let error = !panel.busy && panel.message != text::HINT;
         let show_message =
             panel.message != text::HINT || self.allows_file(target, FileCommand::SaveAs);
-        let card = div()
-            .id(("file", id))
+        let card = super::modal::elevated_card(("file", id), p)
             .role(Role::Dialog)
             .aria_label(text::TITLE)
             .a11y_synthetic_children(|b| b.parent_node().set_modal())
@@ -380,14 +379,8 @@ impl Host {
             .left(left)
             .w(width)
             .max_h(size.height - top - px(14.))
-            .overflow_y_scroll()
             .occlude()
-            .bg(rgb(p.card))
-            .shadow_md()
-            .rounded(px(pell_design::ISLAND_RADIUS))
             .p(px(8.))
-            .flex()
-            .flex_col()
             .gap(px(2.))
             .text_size(px(pell_design::LABEL_SIZE))
             .text_color(rgb(p.ink))

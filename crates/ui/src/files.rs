@@ -519,6 +519,7 @@ fn feedback_line(
         line.font_weight(gpui::FontWeight::MEDIUM)
             .role(Role::Status)
             .aria_label(message)
+            .aria_value(message)
             .a11y_synthetic_children(|b| {
                 b.parent_node().set_live(gpui::accesskit::Live::Polite);
             })
@@ -602,6 +603,7 @@ fn file_feedback_identical_retry_creates_a_fresh_status() {
         let mut node = gpui::accesskit::Node::new(Role::Status);
         line.write_a11y_info(&mut node);
         assert_eq!(node.label(), Some(text::EXISTS));
+        assert_eq!(node.value(), Some(text::EXISTS));
     }
 }
 

@@ -55,7 +55,7 @@ impl Host {
                 action.activation = None;
             }
         }
-        let root = application(("inspection-window", self.file_serial), p)
+        let root = application(("inspection-window", self.file_lifecycle.generation()), p)
             .track_focus(&self.focus)
             .aria_label(view.title);
         let action = |item: pell_views::presentation::Control| {

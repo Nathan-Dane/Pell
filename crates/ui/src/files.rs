@@ -2,77 +2,30 @@
 use super::{ButtonKind, Host, Palette, Screen, button};
 use gpui::{Context, Div, FocusHandle, Role, Window, div, prelude::*, px, rgb};
 use pell_views::operations::{
-    Continuation, FileCommand, FileDelivery, FileError, FileOutcome, FileScope, FileSource,
-    FileTarget, Picker, Transition,
+    Continuation, FileCommand, FileCompletion, FileDelivery, FileKind, FilePhase, FileScope,
+    FileSource, FileTarget, PickerCompletion,
 };
 use pell_views::presentation::{
     Intent,
     files::{Opened, labels as text},
 };
-use std::path::{Path, PathBuf};
 
 pub(super) struct Panel {
-    id: u64,
     pub focus: FocusHandle,
     previous: FocusHandle,
     actions: [FocusHandle; 3],
     trailing: bool,
-    feedback: Feedback,
 }
 
-enum FileWork {
-    Open,
-    SaveAs,
-}
-
-#[derive(Default)]
-enum Feedback {
-    #[default]
-    Guidance,
-    Working {
-        work: FileWork,
-        path: PathBuf,
-    },
-    Failed {
-        error: FileError,
-        path: Option<PathBuf>,
-    },
-}
-
-impl Feedback {
-    fn message(&self, can_save: bool) -> Option<&'static str> {
-        match self {
-            Self::Guidance => can_save.then_some(text::HINT),
-            Self::Working { work, .. } => Some(match work {
-                FileWork::Open => text::OPENING,
-                FileWork::SaveAs => text::SAVING,
-            }),
-            Self::Failed { error, .. } => Some(error.message()),
-        }
-    }
-
-    fn path(&self) -> Option<&Path> {
-        match self {
-            Self::Guidance => None,
-            Self::Working { path, .. } => Some(path),
-            Self::Failed { path, .. } => path.as_deref(),
-        }
-    }
-
-    fn fail(&mut self, error: FileError) {
-        let Self::Working { path, .. } = std::mem::take(self) else {
-            unreachable!("only accepted file work can deliver a result");
-        };
-        *self = Self::Failed {
-            error,
-            path: Some(path),
-        };
-    }
-}
-
-impl Panel {
-    pub(super) fn is_busy(&self) -> bool {
-        matches!(self.feedback, Feedback::Working { .. })
+fn feedback(phase: &FilePhase, can_save: bool) -> Option<&'static str> {
+    match phase {
+        FilePhase::Menu => can_save.then_some(text::HINT),
+        FilePhase::Working { kind, .. } => Some(match kind {
+            FileKind::Open => text::OPENING,
+            FileKind::SaveAs => text::SAVING,
+        }),
+        FilePhase::Failed { error, .. } => Some(error.message()),
+        FilePhase::Idle | FilePhase::Picking(_) => None,
     }
 }
 
@@ -87,12 +40,7 @@ impl Screen {
 
 impl Host {
     pub(super) fn file_scope(&self) -> FileScope {
-        let decision = self.dialog.as_ref().map(|d| d.decision.request());
-        match &self.panel {
-            Some(p) if p.is_busy() => FileScope::Busy,
-            Some(p) => FileScope::Panel(p.id, decision),
-            None => decision.map_or(FileScope::Background, FileScope::Confirmation),
-        }
+        self.file_lifecycle.scope()
     }
 
     fn allows_file(&self, target: FileTarget, command: FileCommand) -> bool {
@@ -131,10 +79,9 @@ impl Host {
     fn begin_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.tab_navigation = false;
         self.modal_press = None;
-        self.file_serial += 1;
+        self.file_lifecycle.open_menu();
         let focus = cx.focus_handle().tab_stop(true);
         self.panel = Some(Panel {
-            id: self.file_serial,
             focus: focus.clone(),
             actions: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             trailing: self
@@ -142,17 +89,17 @@ impl Host {
                 .get(&("file-state", 0))
                 .is_some_and(|handle| handle.is_focused(window)),
             previous: window.focused(cx).unwrap_or_else(|| self.focus.clone()),
-            feedback: Feedback::Guidance,
         });
         window.focus(&focus, cx);
         cx.notify();
     }
 
     pub(super) fn cancel_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.panel.as_ref().is_some_and(Panel::is_busy) {
+        if self.file_lifecycle.phase().is_busy() {
             return;
         }
         if let Some(panel) = self.panel.take() {
+            self.file_lifecycle.dismiss();
             let focus = self.dialog.as_ref().map_or(&panel.previous, |d| &d.cancel);
             self.focus_control(focus, window, cx);
             cx.notify();
@@ -178,6 +125,7 @@ impl Host {
     ) {
         if matches!(command, FileCommand::New) {
             if self.retire_for_file(target, command, window, cx) {
+                self.file_lifecycle.dismiss();
                 self.panel = None;
                 self.request_leave(Continuation::New, None, window, cx);
             }
@@ -193,13 +141,19 @@ impl Host {
             return;
         }
         let save = matches!(command, FileCommand::SaveAs);
-        let id = self.file_serial + 1;
-        let Some(request) = Picker::start(id, self.screen.file_source(), save) else {
+        let kind = if save {
+            FileKind::SaveAs
+        } else {
+            FileKind::Open
+        };
+        let Some(request) = self
+            .file_lifecycle
+            .start_picker(kind, self.screen.file_source())
+        else {
             self.cancel_panel(window, cx);
             return;
         };
-        self.file_serial = id;
-        let mut panel = self.panel.take().expect("active picker");
+        let panel = self.panel.take().expect("active picker");
         // The native dialog owns modality. Restore the underlying tree before
         // presenting it. Its completion may arrive after the next key event.
         let focus = self.dialog.as_ref().map_or(&panel.previous, |d| &d.cancel);
@@ -210,30 +164,21 @@ impl Host {
             let selected = picker.await;
             let _ = host.update_in(cx, |host, window, cx| {
                 let Some(picked) =
-                    request.picked(host.file_serial, host.screen.file_source(), selected)
+                    host.file_lifecycle
+                        .picked(request, host.screen.file_source(), selected)
                 else {
                     return;
                 };
                 host.press = None;
                 host.end_input(window, cx);
-                panel.id = id;
                 let job = match picked {
-                    Ok(job) => job,
-                    Err(error) => {
-                        panel.feedback = Feedback::Failed { error, path: None };
+                    PickerCompletion::Job(job) => job,
+                    PickerCompletion::Failed => {
                         let panel = host.panel.insert(panel);
                         window.focus(&panel.focus, cx);
                         cx.notify();
                         return;
                     }
-                };
-                panel.feedback = Feedback::Working {
-                    work: if save {
-                        FileWork::SaveAs
-                    } else {
-                        FileWork::Open
-                    },
-                    path: job.path().to_owned(),
                 };
                 host.panel = Some(panel);
                 window.focus(&host.focus, cx);
@@ -251,49 +196,35 @@ impl Host {
     }
 
     fn file_result(&mut self, delivery: FileDelivery, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(panel) = &mut self.panel else {
-            return;
+        let result = match &mut self.screen {
+            Screen::Example(p) => self.file_lifecycle.deliver_document(delivery, p),
+            Screen::Inspection(i) => self.file_lifecycle.deliver_inspection(delivery, i),
         };
-        let Feedback::Working { path, .. } = &panel.feedback else {
-            return;
-        };
-        let Some(result) = delivery.finish(panel.id, Some(path), self.screen.file_source()) else {
+        let Some(result) = result else {
             return;
         };
         cx.notify();
         match result {
-            Err(error) => {
-                panel.feedback.fail(error);
+            FileCompletion::Failed => {
+                let panel = self.panel.as_ref().expect("accepted delivery has a panel");
                 window.focus(&panel.focus, cx);
             }
-            Ok(FileOutcome::Read(next)) => {
-                let previous = panel.previous.clone();
-                self.panel = None;
+            FileCompletion::Opened(next) => {
+                let previous = self
+                    .panel
+                    .take()
+                    .expect("accepted delivery has a panel")
+                    .previous;
                 self.request_leave(Continuation::Open(next), Some(previous), window, cx);
             }
-            Ok(FileOutcome::Written(receipt)) => {
-                if let Screen::Example(p) = &mut self.screen {
-                    if let Some(mut dialog) = self.dialog.take() {
-                        match dialog.decision.written(p, receipt) {
-                            Transition::Proceed(next) => {
-                                self.panel = None;
-                                self.proceed(next, window, cx);
-                                return;
-                            }
-                            Transition::Confirm(decision) => {
-                                dialog.decision = decision;
-                                self.dialog = Some(dialog);
-                            }
-                            Transition::Stay => unreachable!("a save cannot cancel a decision"),
-                        }
-                    } else if receipt.record(p) {
-                        self.panel = None;
-                        self.focus_editor(window, cx);
-                        return;
-                    }
-                }
-                panel.feedback.fail(FileError::Stale);
-                window.focus(&panel.focus, cx);
+            FileCompletion::Saved => {
+                self.panel = None;
+                self.focus_editor(window, cx);
+            }
+            FileCompletion::Proceed(next) => {
+                self.panel = None;
+                self.dialog = None;
+                self.proceed(next, window, cx);
             }
         }
     }
@@ -334,7 +265,7 @@ impl Host {
         if let Some(escape) = super::modal::Escape::from_event(event) {
             window.prevent_default();
             cx.stop_propagation();
-            if !panel.is_busy() {
+            if !self.file_lifecycle.phase().is_busy() {
                 self.modal_press = None;
                 if escape == super::modal::Escape::Fresh {
                     self.cancel_panel(window, cx);
@@ -342,7 +273,7 @@ impl Host {
             }
             return;
         }
-        if panel.is_busy() {
+        if self.file_lifecycle.phase().is_busy() {
             cx.stop_propagation();
             return;
         }
@@ -395,7 +326,8 @@ impl Host {
         window: &Window,
         cx: &Context<Self>,
     ) -> Div {
-        let id = panel.id;
+        let id = self.file_lifecycle.generation();
+        let phase = self.file_lifecycle.phase();
         let target = self.screen.file_source().target(self.file_scope());
         let action = |key: &'static str,
                       label: &'static str,
@@ -418,12 +350,12 @@ impl Host {
             self.modal_action(row, key, handle, cx, move |host, window, cx| {
                 if let Some(command) = command {
                     host.run_file(target, command, window, cx);
-                } else if host.panel.as_ref().is_some_and(|p| p.id == id) {
+                } else if host.file_lifecycle.generation() == id {
                     host.cancel_panel(window, cx);
                 }
             })
         };
-        let path = panel.feedback.path().or_else(|| match &self.screen {
+        let path = phase.path().or_else(|| match &self.screen {
             Screen::Example(p) => p.destination(),
             _ => None,
         });
@@ -432,10 +364,8 @@ impl Host {
         let top = px(super::frame::TOP + super::frame::GROUP + 9.);
         let width = px(226.).min(size.width - px(28.));
         let left = menu_left(chrome, size.width, width, panel.trailing);
-        let message = panel
-            .feedback
-            .message(self.allows_file(target, FileCommand::SaveAs));
-        let failed = matches!(panel.feedback, Feedback::Failed { .. });
+        let message = feedback(phase, self.allows_file(target, FileCommand::SaveAs));
+        let failed = matches!(phase, FilePhase::Failed { .. });
         let card = super::modal::elevated_card(("file", id), p)
             .role(Role::Dialog)
             .aria_label(text::TITLE)
@@ -450,7 +380,7 @@ impl Host {
             .gap(px(2.))
             .text_size(px(pell_design::LABEL_SIZE))
             .text_color(rgb(p.ink))
-            .when(!panel.is_busy(), |el| {
+            .when(!phase.is_busy(), |el| {
                 el.children(
                     self.panel_commands(target)
                         .map(|(index, key, label, command)| {
@@ -490,7 +420,7 @@ impl Host {
                     .occlude()
                     .on_any_mouse_down(cx.listener(move |host, _, window, cx| {
                         window.prevent_default();
-                        if host.panel.as_ref().is_some_and(|p| p.id == id) {
+                        if host.file_lifecycle.generation() == id {
                             host.cancel_panel(window, cx);
                         }
                         cx.stop_propagation();
@@ -545,51 +475,60 @@ fn menu_left(
 
 #[test]
 fn file_feedback_guidance_work_and_failure() {
-    let guidance = Feedback::Guidance;
-    assert_eq!(guidance.message(true), Some(text::HINT));
-    assert_eq!(guidance.message(false), None);
+    use pell_views::operations::FileError;
+    use std::path::Path;
+
+    let guidance = FilePhase::Menu;
+    assert_eq!(feedback(&guidance, true), Some(text::HINT));
+    assert_eq!(feedback(&guidance, false), None);
     assert_eq!(guidance.path(), None);
 
     let path = Path::new("note.txt");
-    for (work, progress, error) in [
-        (FileWork::Open, text::OPENING, FileError::Read),
-        (FileWork::SaveAs, text::SAVING, FileError::Exists),
+    for (kind, progress, error) in [
+        (FileKind::Open, text::OPENING, FileError::Read),
+        (FileKind::SaveAs, text::SAVING, FileError::Exists),
     ] {
-        let mut feedback = Feedback::Working {
-            work,
+        let working = FilePhase::Working {
+            kind,
             path: path.to_owned(),
         };
-        assert_eq!(feedback.message(false), Some(progress));
-        assert_eq!(feedback.path(), Some(path));
+        assert_eq!(feedback(&working, false), Some(progress));
+        assert_eq!(working.path(), Some(path));
 
         let message = error.message();
-        feedback.fail(error);
-        assert_eq!(feedback.message(false), Some(message));
-        assert_eq!(feedback.path(), Some(path));
+        let failed = FilePhase::Failed {
+            kind,
+            path: Some(path.to_owned()),
+            error,
+        };
+        assert_eq!(feedback(&failed, false), Some(message));
+        assert_eq!(failed.path(), Some(path));
     }
 
-    let picker_failure = Feedback::Failed {
+    let picker_failure = FilePhase::Failed {
+        kind: FileKind::SaveAs,
         error: FileError::Write,
         path: None,
     };
-    assert_eq!(picker_failure.message(true), Some(text::WRITE));
+    assert_eq!(feedback(&picker_failure, true), Some(text::WRITE));
     assert_eq!(picker_failure.path(), None);
 }
 
 #[test]
 fn file_feedback_identical_retry_creates_a_fresh_status() {
     use gpui::Element;
+    use pell_views::operations::FileError;
 
     let render_failure = |attempt| {
-        let mut feedback = Feedback::Working {
-            work: FileWork::SaveAs,
-            path: PathBuf::from("existing.txt"),
+        let failed = FilePhase::Failed {
+            kind: FileKind::SaveAs,
+            path: Some("existing.txt".into()),
+            error: FileError::Exists,
         };
-        feedback.fail(FileError::Exists);
         feedback_line(
             attempt,
-            feedback.message(true).expect("failure feedback"),
-            matches!(feedback, Feedback::Failed { .. }),
+            feedback(&failed, true).expect("failure feedback"),
+            matches!(failed, FilePhase::Failed { .. }),
             super::LIGHT,
         )
     };

@@ -1,6 +1,6 @@
 //! Native bindings for the Controls gallery's synthetic decisions.
 mod card;
-use super::{ButtonKind, Host, Palette, button, island, modal};
+use crate::{ButtonKind, ControlId, Host, Palette, button, island, modal};
 use gpui::{
     Bounds, Context, Div, FocusHandle, Pixels, ScrollHandle, Size, Window, div, prelude::*, px,
 };
@@ -8,16 +8,16 @@ use pell_views::patterns::{Action, Decision, Example, Sample, View};
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) enum Key {
-    Control(super::ControlId),
+pub(crate) enum Key {
+    Control(ControlId),
     Launcher(usize),
     Choice(Action),
 }
 
-pub(super) struct Gallery {
+pub(crate) struct Gallery {
     examples: [Example; Sample::ALL.len()],
     active: Option<usize>,
-    pub(super) serial: u64,
+    pub(crate) serial: u64,
     handles: HashMap<Key, FocusHandle>,
     last_focus: Option<(Key, Size<Pixels>)>,
     discard_row: usize,
@@ -47,7 +47,7 @@ impl Gallery {
         self.examples[self.active?].view()
     }
 
-    pub(super) fn default_focus(&self) -> Option<&FocusHandle> {
+    pub(crate) fn default_focus(&self) -> Option<&FocusHandle> {
         self.handles.get(&Key::Choice(self.view()?.preferred_focus))
     }
 
@@ -55,7 +55,7 @@ impl Gallery {
     pub(super) fn reveal_on_change(
         &mut self,
         window: &Window,
-        controls: &HashMap<super::ControlId, FocusHandle>,
+        controls: &HashMap<ControlId, FocusHandle>,
     ) -> Option<Key> {
         let focused = self
             .handles
@@ -75,7 +75,7 @@ impl Gallery {
 }
 
 impl Host {
-    pub(super) fn showing_pattern(&self) -> bool {
+    pub(crate) fn showing_pattern(&self) -> bool {
         self.patterns.as_ref().is_some_and(|g| g.active.is_some())
     }
 

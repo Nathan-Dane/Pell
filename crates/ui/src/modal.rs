@@ -1,5 +1,6 @@
 //! Shared modal surfaces and action guards across redraws and focus changes.
 use super::{Host, Palette};
+use crate::gallery::patterns::Key;
 use gpui::{
     ClickEvent, Context, Div, FocusHandle, KeyDownEvent, KeyboardButton, MouseButton, Stateful,
     Window, div, prelude::*, px, rgb,
@@ -37,7 +38,7 @@ pub(super) fn elevated_card(id: impl Into<gpui::ElementId>, p: Palette) -> State
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Target {
     File(FileScope, &'static str),
-    Gallery(u64, super::patterns::Key),
+    Gallery(u64, Key),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -183,7 +184,7 @@ fn modal_escape_distinguishes_a_repeat_from_a_second_press() {
 
 #[test]
 fn gallery_retry_rejects_the_previous_press_in_the_same_slot() {
-    let key = super::patterns::Key::Choice(pell_views::patterns::Action::SaveAs);
+    let key = Key::Choice(pell_views::patterns::Action::SaveAs);
     let mut pending = Some(Target::Gallery(1, key).pointer());
     let retry = Target::Gallery(2, key);
     let click = ClickEvent::Mouse(Default::default());

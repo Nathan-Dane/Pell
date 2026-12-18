@@ -32,7 +32,6 @@ mod icon;
 mod inspection;
 mod modal;
 mod new_note;
-mod patterns;
 mod viewport;
 use gpui::{
     Context, Div, FocusHandle, FontWeight, Render, Role, Stateful, Toggled, Window, div,
@@ -141,7 +140,7 @@ struct Host {
     buttons: std::collections::HashMap<ControlId, FocusHandle>,
     press: Option<frame::Press>,
     modal_press: Option<modal::Press>,
-    patterns: Option<Box<patterns::Gallery>>,
+    patterns: Option<Box<gallery::patterns::Gallery>>,
     note_focus: Option<frame::NoteFocus>,
     note_scroll: gpui::ScrollHandle,
     focus: FocusHandle,

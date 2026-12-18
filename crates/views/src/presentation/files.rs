@@ -44,15 +44,30 @@ impl Draft {
 }
 
 impl Presenter {
+    pub(crate) fn new_intent(&self) -> Option<super::Intent> {
+        let Model::Editor(e) = &self.0 else {
+            return None;
+        };
+        Some(super::Intent(super::Action::New(
+            e.session.actions.snapshot(),
+        )))
+    }
+
+    pub(crate) fn supports_files(&self) -> bool {
+        matches!(&self.0, Model::Editor(e) if e.session.source_only())
+    }
+
+    pub(crate) fn can_capture_draft(&self) -> bool {
+        matches!(&self.0, Model::Editor(e) if e.session.source_only()
+            && e.pane.composition.is_none()
+            && e.close.is_none_or(|request| request.snapshot == e.session.actions.snapshot()))
+    }
+
     pub fn draft(&self) -> Option<Draft> {
         let Model::Editor(e) = &self.0 else {
             return None;
         };
-        if !e.session.source_only()
-            || e.pane.composition.is_some()
-            || e.close
-                .is_some_and(|request| request.snapshot != e.session.actions.snapshot())
-        {
+        if !self.can_capture_draft() {
             return None;
         }
         Some(Draft {

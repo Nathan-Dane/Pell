@@ -365,6 +365,8 @@ impl Host {
         let width = px(226.).min(size.width - px(28.));
         let left = menu_left(chrome, size.width, width, panel.trailing);
         let error = !panel.busy && panel.message != text::HINT;
+        let show_message =
+            panel.message != text::HINT || self.allows_file(target, FileCommand::SaveAs);
         let card = div()
             .id(("file", id))
             .role(Role::Dialog)
@@ -394,19 +396,23 @@ impl Host {
                         }),
                 )
                 .child(action("cancel", text::CANCEL, None, None))
-                .child(div().mx_2().my_1().h(px(1.)).flex_none().bg(rgb(p.line)))
+                .when(show_message || path.is_some(), |el| {
+                    el.child(div().mx_2().my_1().h(px(1.)).flex_none().bg(rgb(p.line)))
+                })
             })
-            .child(
-                div()
-                    .px_2()
-                    .py_1()
-                    .flex_none()
-                    .text_size(px(12.))
-                    .line_height(px(16.))
-                    .text_color(rgb(if error { p.danger } else { p.quiet }))
-                    .when(error, |el| el.font_weight(gpui::FontWeight::MEDIUM))
-                    .child(gpui::text!(panel.message)),
-            )
+            .when(show_message, |el| {
+                el.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .flex_none()
+                        .text_size(px(12.))
+                        .line_height(px(16.))
+                        .text_color(rgb(if error { p.danger } else { p.quiet }))
+                        .when(error, |el| el.font_weight(gpui::FontWeight::MEDIUM))
+                        .child(gpui::text!(panel.message)),
+                )
+            })
             .when_some(path, |el, path| {
                 el.child(
                     div()

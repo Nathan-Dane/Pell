@@ -54,7 +54,7 @@ impl FileTarget {
             FileScope::Confirmation(request) | FileScope::Panel(_, Some(request)) => {
                 matches!(command, FileCommand::SaveAs)
                     && matches!(current, FileSource::Document(p)
-                        if p.pending_close() == Some(request) && p.draft().is_some())
+                        if p.pending_close() == Some(request) && p.can_capture_draft())
             }
             FileScope::Background | FileScope::Panel(_, None) => {
                 let Some(intent) = self.intent.filter(|i| i.is_new()) else {
@@ -65,7 +65,7 @@ impl FileTarget {
                         // A shortcut can retire preedit before Picker captures the draft.
                         // The bundled sample has no file identity even after retirement.
                         p.accepts_document_intent(intent)
-                            && (matches!(command, FileCommand::New) || p.file_identity().is_some())
+                            && (matches!(command, FileCommand::New) || p.supports_files())
                     }
                     FileSource::Inspection(i) => {
                         !matches!(command, FileCommand::SaveAs) && i.accepts_new(intent)
@@ -80,7 +80,7 @@ impl FileSource<'_> {
     pub fn target(self, scope: FileScope) -> FileTarget {
         let intent = match scope {
             FileScope::Background | FileScope::Panel(_, None) => match self {
-                Self::Document(p) => p.present().new_note.and_then(|item| item.activation),
+                Self::Document(p) => p.new_intent(),
                 Self::Inspection(i) => i.new_note().activation,
             },
             _ => None,

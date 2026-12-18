@@ -119,7 +119,6 @@ pub enum Content {
         status: &'static str,
     },
     Source {
-        text: String,
         redo: Control,
         status: &'static str,
     },
@@ -292,16 +291,16 @@ impl Presenter {
                 },
             },
             Model::Editor(editor) => {
-                let text = editor.session.text();
-                let available = !editor.session.source_only() && editor::note_available(&text);
-                let modes = if editor.session.source_only() {
-                    Vec::new()
-                } else {
+                let sample_text = (!editor.session.source_only()).then(|| editor.session.text());
+                let available = sample_text.as_deref().is_some_and(editor::note_available);
+                let modes = if sample_text.is_some() {
                     let mut controls = modes(editor.pane.in_source(), Some(editor.view_target()));
                     if !available {
                         controls[0].activation = None;
                     }
                     controls
+                } else {
+                    Vec::new()
                 };
                 let target = editor.edit_target();
                 let history = |id, label, command| {
@@ -336,10 +335,13 @@ impl Presenter {
                     modes,
                     undo: history("undo", en::UNDO, HistoryCommand::Undo),
                     content: if editor.pane.in_source() {
-                        Content::Source { text, redo, status }
+                        Content::Source { redo, status }
                     } else {
                         Content::Note {
-                            lines: lines(&text, target),
+                            lines: lines(
+                                sample_text.as_deref().expect("Note requires a sample"),
+                                target,
+                            ),
                             redo,
                             status,
                         }
@@ -416,15 +418,15 @@ mod tests {
             State::Checked(false)
         ));
         presenter.activate(presenter.present().modes[1].activation.expect("source"));
-        let Content::Source { text, .. } = presenter.present().content else {
-            unreachable!()
-        };
-        assert_eq!(text, SAMPLE);
+        assert_eq!(presenter.source_input().expect("source").text, SAMPLE);
         presenter.activate(presenter.present().undo.activation.expect("undo"));
-        let Content::Source { text, redo, .. } = presenter.present().content else {
+        let Content::Source { redo, .. } = presenter.present().content else {
             unreachable!()
         };
-        assert_eq!(text, SAMPLE.replacen("- [ ]", "- [x]", 1));
+        assert_eq!(
+            presenter.source_input().expect("source after undo").text,
+            SAMPLE.replacen("- [ ]", "- [x]", 1)
+        );
         assert!(redo.activation.is_some());
     }
 

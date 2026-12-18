@@ -1,10 +1,22 @@
-//! Protect modal actions across redraws and focus changes.
-use super::Host;
+//! Shared modal surfaces and action guards across redraws and focus changes.
+use super::{Host, Palette};
 use gpui::{
     ClickEvent, Context, Div, FocusHandle, KeyDownEvent, KeyboardButton, MouseButton, Stateful,
-    Window, prelude::*,
+    Window, div, prelude::*, px, rgb,
 };
 use pell_views::operations::FileScope;
+
+/// Callers bound the scroll height and place dialog semantics on the appropriate node.
+pub(super) fn elevated_card(id: impl Into<gpui::ElementId>, p: Palette) -> Stateful<Div> {
+    div()
+        .id(id)
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .bg(rgb(p.card))
+        .rounded(px(pell_design::ISLAND_RADIUS))
+        .shadow_md()
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Target {

@@ -161,18 +161,11 @@ impl Host {
                 }),
             )
             .child(
-                div()
-                    .id("decision")
+                super::modal::elevated_card("decision", p)
                     .max_w(px(400.))
                     .max_h_full()
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
                     .gap_3()
                     .p_4()
-                    .bg(gpui::rgb(p.card))
-                    .rounded(px(pell_design::ISLAND_RADIUS))
-                    .shadow_md()
                     .child(heading(CloseRequest::TITLE).text_size(px(20.)))
                     .child(gpui::text!(warning))
                     .child(

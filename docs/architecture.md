@@ -20,10 +20,12 @@ See [decision 1](decisions/0001-desktop.md).
 
 An actions session owns the document and binds its revision to a session
 identity. Document owns the text and history. Views resolves semantic targets
-against the current session, and actions checks the expected snapshot before
-applying an edit through document. Callers authorize access before dispatch.
-The pane owns selection, a reading anchor, zoom and transient composition.
-Changing views leaves bytes, dirty state and history intact.
+against the current session. Actions checks the expected session identity and
+passes the expected revision to document for Replace, Undo and Redo.
+For bounded sessions, actions preflights replacements against the expected
+snapshot, UTF-8 range and admission policy. Callers authorize access before
+dispatch. The pane owns selection, a reading anchor, zoom and transient
+composition. Changing views leaves bytes, dirty state and history intact.
 
 Replace, Undo and Redo return the resulting revision, bound to the session
 as a snapshot in actions and in-process MCP. A delta describes the full
@@ -42,9 +44,10 @@ and UTF-8/UTF-16 conversions include transient marked text. Its viewport
 anchor uses committed byte offsets. Read it again for each native event and
 keep the captured target for queued work.
 
-MCP currently provides a host-created grant that borrows one actions session
-in process. Its authority covers editing and history, with external access
-disabled and saving outside the grant. Before enabling a second writer,
+The standalone MCP crate provides a host-created grant that borrows one
+actions session in process. Desktop and gallery run without that grant.
+Its authority covers editing and history, with external access disabled and
+saving outside the grant. Before enabling a second writer,
 route accepted operations through the owning session and deliver each outcome
 exactly once and in order to every affected pane, including undo and redo.
 For a passive pane, each outcome must start at the pane's snapshot.
@@ -81,8 +84,9 @@ Borrow chunks from `Document::content()` for a checked range. Clone the
 storage and carries no session authority. Keep the actions snapshot for
 dispatch. History still owns the removed and inserted text of each edit.
 
-A control accepts state and emits intent. Keyboard, menus and the in-process
-grant use shared actions. Consent stays human-controlled. Keep
+A control accepts state and emits intent. Desktop and gallery route edit
+intents from their controls through views to shared actions. The standalone
+in-process grant calls actions directly. Consent stays human-controlled. Keep
 shortcuts customizable and detect context conflicts. The gallery should
 exercise keyboard focus, screen readers, long labels, high contrast, reduced
 motion, narrow layouts and opaque fallback. Externalize English strings from

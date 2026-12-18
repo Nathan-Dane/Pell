@@ -21,6 +21,8 @@ pub struct Revision(pub u64);
 pub enum Rejection {
     Stale,
     InvalidRange,
+    TooLarge,
+    RawControl,
     EmptyHistory,
     RevisionExhausted,
 }

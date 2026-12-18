@@ -89,6 +89,54 @@ fn check_dependencies(owner: &str, package: &Value, version: &str) -> Result<()>
     Ok(())
 }
 
+fn check_lints(name: &str, manifest: &toml::Table, bridge_lints: &toml::Table) -> Result<()> {
+    let lints = manifest.get("lints").and_then(toml::Value::as_table);
+    if !matches!(name, "pell-clipboard" | "pell-windows-caption") {
+        if !lints.is_some_and(|lints| {
+            lints.len() == 1 && lints.get("workspace").and_then(toml::Value::as_bool) == Some(true)
+        }) {
+            return Err(format!("{name} must set lints.workspace = true").into());
+        }
+        return Ok(());
+    }
+
+    for (group, rules) in bridge_lints {
+        let actual = lints.and_then(|lints| lints.get(group));
+        for (lint, expected) in rules
+            .as_table()
+            .ok_or_else(|| format!("workspace.lints.{group} must be a table"))?
+        {
+            if actual.and_then(|rules| rules.get(lint)) != Some(expected) {
+                return Err(format!("{name} must set lints.{group}.{lint} to {expected:?}").into());
+            }
+        }
+    }
+    if lints != Some(bridge_lints) {
+        return Err(format!(
+            "{name} must use only the workspace lint rules and its unsafe_code exception"
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn bridge_lints(root: &toml::Table) -> Result<toml::Table> {
+    let mut lints = root
+        .get("workspace")
+        .and_then(|workspace| workspace.get("lints"))
+        .and_then(toml::Value::as_table)
+        .ok_or("missing workspace.lints")?
+        .clone();
+    let unsafe_code = lints
+        .get_mut("rust")
+        .and_then(|rust| rust.get_mut("unsafe_code"))
+        .filter(|level| level.as_str() == Some("forbid"))
+        .ok_or("workspace.lints.rust.unsafe_code must be forbid")?;
+    // The bridges need a local exception for their native declarations.
+    *unsafe_code = toml::Value::String("deny".into());
+    Ok(lints)
+}
+
 fn architecture() -> Result<()> {
     let output = cargo()
         .args(["metadata", "--locked", "--no-deps", "--format-version", "1"])
@@ -98,6 +146,7 @@ fn architecture() -> Result<()> {
     }
     let metadata: Value = serde_json::from_slice(&output.stdout)?;
     let root = fs::read_to_string("Cargo.toml")?.parse::<toml::Table>()?;
+    let bridge_lints = bridge_lints(&root)?;
     let pins = &root["workspace"]["dependencies"];
     let version = pins["gpui"].as_str().ok_or("missing GPUI pin")?;
     if !version.starts_with('=') || pins["gpui_platform"]["version"].as_str() != Some(version) {
@@ -114,6 +163,14 @@ fn architecture() -> Result<()> {
         };
         allowed(owner).ok_or_else(|| format!("unclassified package {owner}"))?;
         check_dependencies(owner, package, version)?;
+        let path = package["manifest_path"]
+            .as_str()
+            .ok_or_else(|| format!("missing manifest path for {name}"))?;
+        let source = fs::read_to_string(path).map_err(|error| format!("{path}: {error}"))?;
+        let manifest = source
+            .parse::<toml::Table>()
+            .map_err(|error| format!("{path}: {error}"))?;
+        check_lints(name, &manifest, &bridge_lints)?;
     }
     for entry in fs::read_dir("formats/adapters")? {
         let dir = entry?.path();
@@ -145,7 +202,7 @@ fn architecture() -> Result<()> {
             return Err(format!("invalid adapter {id}").into());
         }
     }
-    println!("workspace ownership and adapter checks passed");
+    println!("workspace ownership, lint and adapter checks passed");
     Ok(())
 }
 
@@ -188,4 +245,88 @@ fn native_dependencies_stay_behind_the_kit() {
         assert!(check_edge(app, "pell-ui").is_ok());
         assert!(check_edge(app, "pell-views").is_ok());
     }
+}
+
+#[test]
+fn workspace_lint_inheritance() -> Result<()> {
+    let root = "[workspace.lints.rust]\nunsafe_code = 'forbid'".parse()?;
+    let bridge_lints = bridge_lints(&root)?;
+    let inherited = "[lints]\nworkspace = true".parse()?;
+    for name in ["pell-document", "xtask"] {
+        check_lints(name, &inherited, &bridge_lints)?;
+        for source in [
+            "",
+            "[lints]\nworkspace = false",
+            "[lints.rust]\nunsafe_code = 'deny'",
+            "[lints.rust]\nunsafe_code = 'forbid'",
+        ] {
+            let error = check_lints(name, &source.parse()?, &bridge_lints)
+                .expect_err("ordinary packages must inherit workspace lints");
+            assert_eq!(
+                error.to_string(),
+                format!("{name} must set lints.workspace = true")
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn native_bridge_lints_match_workspace() -> Result<()> {
+    let root = "
+        [workspace.lints.rust]
+        unsafe_code = 'forbid'
+        [workspace.lints.clippy]
+        dbg_macro = { level = 'deny', priority = 1 }
+    "
+    .parse()?;
+    let bridge_lints = bridge_lints(&root)?;
+    let explicit = "
+        [lints.rust]
+        unsafe_code = 'deny'
+        [lints.clippy]
+        dbg_macro = { level = 'deny', priority = 1 }
+    ";
+    for name in ["pell-clipboard", "pell-windows-caption"] {
+        check_lints(name, &explicit.parse()?, &bridge_lints)?;
+        for source in ["", "[lints]\nworkspace = true"] {
+            let error = check_lints(name, &source.parse()?, &bridge_lints)
+                .expect_err("missing explicit bridge lints should fail")
+                .to_string();
+            assert!(
+                error.contains(name)
+                    && (error.contains("lints.rust.unsafe_code")
+                        || error.contains("lints.clippy.dbg_macro")),
+                "{error}"
+            );
+        }
+        for (source, expected) in [
+            (
+                explicit.replace("unsafe_code = 'deny'", "unsafe_code = 'allow'"),
+                "lints.rust.unsafe_code",
+            ),
+            (
+                "[lints.rust]\nunsafe_code = 'deny'".into(),
+                "lints.clippy.dbg_macro",
+            ),
+            (
+                explicit.replace("level = 'deny'", "level = 'warn'"),
+                "lints.clippy.dbg_macro",
+            ),
+            (
+                explicit.replace("priority = 1", "priority = 0"),
+                "lints.clippy.dbg_macro",
+            ),
+            (
+                format!("{explicit}\nunwrap_used = 'allow'"),
+                "only the workspace lint rules",
+            ),
+        ] {
+            let error = check_lints(name, &source.parse()?, &bridge_lints)
+                .expect_err("bridge lint drift should fail")
+                .to_string();
+            assert!(error.contains(name) && error.contains(expected), "{error}");
+        }
+    }
+    Ok(())
 }

@@ -6,6 +6,22 @@ use gpui::{
 };
 use pell_views::operations::FileScope;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Escape {
+    Fresh,
+    Held,
+}
+
+impl Escape {
+    pub(super) fn from_event(event: &KeyDownEvent) -> Option<Self> {
+        (event.keystroke.key == "escape").then_some(if event.is_held {
+            Self::Held
+        } else {
+            Self::Fresh
+        })
+    }
+}
+
 /// Callers bound the scroll height and place dialog semantics on the appropriate node.
 pub(super) fn elevated_card(id: impl Into<gpui::ElementId>, p: Palette) -> Stateful<Div> {
     div()
@@ -145,6 +161,24 @@ impl Host {
                 }
             }))
     }
+}
+
+#[test]
+fn modal_escape_distinguishes_a_repeat_from_a_second_press() {
+    let mut event = KeyDownEvent {
+        keystroke: gpui::Keystroke::parse("escape").expect("escape"),
+        is_held: false,
+        prefer_character_input: false,
+    };
+    // A fresh Escape can leave a failed Save As panel for the pending decision.
+    assert_eq!(Escape::from_event(&event), Some(Escape::Fresh));
+    event.is_held = true;
+    // The confirmation consumes the repeat while the original press is held.
+    assert_eq!(Escape::from_event(&event), Some(Escape::Held));
+    event.is_held = false;
+    assert_eq!(Escape::from_event(&event), Some(Escape::Fresh));
+    event.keystroke = gpui::Keystroke::parse("tab").expect("tab");
+    assert_eq!(Escape::from_event(&event), None);
 }
 
 #[test]

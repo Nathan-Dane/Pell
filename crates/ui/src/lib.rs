@@ -165,7 +165,7 @@ impl Host {
                 window.focus(focus, cx);
             } else if let Some(panel) = &self.panel {
                 window.focus(
-                    if panel.busy {
+                    if panel.is_busy() {
                         &self.focus
                     } else {
                         &panel.focus

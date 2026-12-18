@@ -43,18 +43,35 @@ impl EditOutcome {
 pub struct Session {
     id: u64,
     document: Document,
+    byte_limit: Option<usize>,
 }
 
 impl Session {
     pub fn new(text: String) -> Self {
+        Self::with_document(Document::new(&text), None)
+    }
+
+    /// Validate the initial text and enforce the same policy on replacements.
+    pub fn bounded(text: String, max_bytes: usize) -> Result<Self, Rejection> {
+        check_text(&text, max_bytes)?;
+        Ok(Self::with_document(Document::new(&text), Some(max_bytes)))
+    }
+
+    fn with_document(document: Document, byte_limit: Option<usize>) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = NEXT
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .expect("session identifiers exhausted");
         Self {
             id,
-            document: Document::new(&text),
+            document,
+            byte_limit,
         }
+    }
+
+    /// The maximum UTF-8 byte length, including any BOM in the text.
+    pub fn byte_limit(&self) -> Option<usize> {
+        self.byte_limit
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -68,13 +85,39 @@ impl Session {
         &self.document
     }
 
+    /// Check the target, UTF-8 range and admission policy without mutating history.
+    pub fn check_replace(
+        &self,
+        expected: Snapshot,
+        range: Range<usize>,
+        value: &str,
+    ) -> Result<(), Rejection> {
+        if expected != self.snapshot() {
+            return Err(Rejection::Stale);
+        }
+        let content = self.document.content();
+        let removed = range.len();
+        let _ = content.chunks(range)?;
+        if let Some(limit) = self.byte_limit {
+            // Construction and every history entry satisfy the same limit.
+            let retained = content.len_bytes() - removed;
+            check_text(value, limit - retained)?;
+        }
+        Ok(())
+    }
+
     pub fn apply(&mut self, expected: Snapshot, edit: Edit<'_>) -> Result<EditOutcome, Rejection> {
         if expected.session != self.id {
             return Err(Rejection::Stale);
         }
         let revision = expected.revision;
         let outcome = match edit {
-            Edit::Replace { range, value } => self.document.replace(revision, range, value),
+            Edit::Replace { range, value } => {
+                if self.byte_limit.is_some() {
+                    self.check_replace(expected, range.clone(), value)?;
+                }
+                self.document.replace(revision, range, value)
+            }
             Edit::Undo => self.document.undo(revision),
             Edit::Redo => self.document.redo(revision),
         }?;
@@ -84,6 +127,16 @@ impl Session {
             delta: outcome.delta,
         })
     }
+}
+
+fn check_text(value: &str, max_bytes: usize) -> Result<(), Rejection> {
+    if value.len() > max_bytes {
+        return Err(Rejection::TooLarge);
+    }
+    if value.chars().any(is_raw_control) {
+        return Err(Rejection::RawControl);
+    }
+    Ok(())
 }
 
 #[derive(Debug)]

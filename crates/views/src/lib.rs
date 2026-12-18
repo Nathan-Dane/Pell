@@ -2,6 +2,7 @@
 mod en;
 mod gallery_en;
 pub mod operations;
+pub mod patterns;
 pub mod presentation;
 pub mod source;
 use pell_actions::{Edit, EditOutcome, HistoryCommand, Rejection, Session, Snapshot};

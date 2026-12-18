@@ -1,0 +1,273 @@
+//! Synthetic gallery decisions. Keep one example per launcher to retain dismissed drafts.
+use crate::{en, gallery_en::patterns as copy};
+use std::sync::Arc;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Sample {
+    Conflict,
+    SaveFailed,
+    Recovery,
+    Empty,
+    Unreadable,
+}
+
+impl Sample {
+    pub const ALL: [Self; 5] = [
+        Self::Conflict,
+        Self::SaveFailed,
+        Self::Recovery,
+        Self::Empty,
+        Self::Unreadable,
+    ];
+
+    pub fn label(self) -> &'static str {
+        copy::launcher(self)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DraftId {
+    Harbor,
+    Island,
+    Untitled,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Draft {
+    pub id: DraftId,
+    pub name: &'static str,
+    pub origin: &'static str,
+    pub modified: &'static str,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    Conflict,
+    SaveFailed,
+    Comparison { save_failed: bool },
+    Recovery,
+    Empty,
+    Unreadable,
+    ConfirmDiscard(DraftId),
+    Restored(DraftId),
+}
+
+/// Stable control identity. Save As keeps its slot when its label changes to Retry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Action {
+    Cancel,
+    Compare,
+    SaveAs,
+    Back,
+    Close,
+    RestoreCopy(DraftId),
+    RequestDiscard(DraftId),
+    ConfirmDiscard(DraftId),
+    RetryRead,
+    Done,
+}
+
+/// Capture this from the displayed choice, including for keyboard activation.
+#[derive(Clone, Debug)]
+pub struct Decision {
+    generation: Arc<()>,
+    action: Action,
+}
+
+impl Decision {
+    pub fn id(&self) -> Action {
+        self.action
+    }
+}
+
+pub struct Choice {
+    pub label: &'static str,
+    pub accessible_name: String,
+    pub decision: Decision,
+}
+
+pub struct View {
+    pub state: State,
+    pub title: &'static str,
+    pub message: &'static str,
+    pub error: Option<&'static str>,
+    pub drafts: Vec<Draft>,
+    /// Only available choices, in keyboard order.
+    pub choices: Vec<Choice>,
+    pub preferred_focus: Action,
+}
+
+impl View {
+    fn add(
+        &mut self,
+        generation: &Arc<()>,
+        action: Action,
+        label: &'static str,
+        accessible_name: impl Into<String>,
+    ) {
+        self.choices.push(Choice {
+            label,
+            accessible_name: accessible_name.into(),
+            decision: Decision {
+                generation: generation.clone(),
+                action,
+            },
+        });
+    }
+}
+
+pub struct Example {
+    sample: Sample,
+    state: Option<State>,
+    drafts: Vec<Draft>,
+    generation: Arc<()>,
+}
+
+impl Example {
+    pub fn new(sample: Sample) -> Self {
+        let drafts = match sample {
+            Sample::Recovery | Sample::Unreadable => copy::DRAFTS.to_vec(),
+            _ => Vec::new(),
+        };
+        let mut example = Self {
+            sample,
+            state: None,
+            drafts,
+            generation: Arc::new(()),
+        };
+        example.state = Some(example.initial());
+        example
+    }
+
+    fn initial(&self) -> State {
+        match self.sample {
+            Sample::Conflict => State::Conflict,
+            Sample::SaveFailed => State::SaveFailed,
+            Sample::Unreadable => State::Unreadable,
+            Sample::Recovery if !self.drafts.is_empty() => State::Recovery,
+            Sample::Recovery | Sample::Empty => State::Empty,
+        }
+    }
+
+    pub fn reopen(&mut self) {
+        self.generation = Arc::new(());
+        self.state = Some(self.initial());
+    }
+
+    /// None means the example was dismissed. Repainting preserves pending decisions.
+    pub fn view(&self) -> Option<View> {
+        use Action::*;
+        let state = self.state?;
+        let (title, message, preferred_focus) = match state {
+            State::Conflict => (copy::NAME, copy::UNSAVED, Cancel),
+            State::SaveFailed => (copy::NAME, copy::UNSAVED, SaveAs),
+            State::Comparison { .. } => (copy::DISK, copy::NOTE, Back),
+            State::Recovery => (copy::RECOVERY, copy::DRAFTS_NOTICE, Close),
+            State::Unreadable => (copy::RECOVERY, copy::DRAFTS_NOTICE, RetryRead),
+            State::Empty => (copy::RECOVERY, copy::EMPTY, Done),
+            State::ConfirmDiscard(_) => (copy::DISCARD_TITLE, copy::DISCARD_WARNING, Cancel),
+            State::Restored(_) => (copy::RESTORED, copy::COPY_NOTICE, Done),
+        };
+        let mut view = View {
+            state,
+            title,
+            message,
+            preferred_focus,
+            error: None,
+            drafts: Vec::new(),
+            choices: Vec::new(),
+        };
+        let generation = &self.generation;
+        match state {
+            State::Conflict | State::SaveFailed => {
+                view.add(generation, Cancel, en::CANCEL, copy::KEEP_EDITING);
+                view.add(generation, Compare, copy::COMPARE, copy::COMPARE);
+                if state == State::SaveFailed {
+                    view.error = Some(copy::SAVE_FAILED);
+                    view.add(generation, SaveAs, copy::RETRY, copy::RETRY_SAVE);
+                } else {
+                    view.add(generation, SaveAs, copy::SAVE_AS, copy::SAVE_COPY);
+                }
+            }
+            State::Comparison { .. } => view.add(generation, Back, copy::BACK, copy::BACK),
+            State::Recovery | State::Unreadable => {
+                view.add(generation, Close, copy::CLOSE, copy::CLOSE);
+                if state == State::Unreadable {
+                    view.error = Some(copy::UNREADABLE);
+                    if self.drafts.is_empty() {
+                        view.message = copy::NONE_READABLE;
+                    }
+                    view.add(generation, RetryRead, copy::RETRY, copy::RETRY_READ);
+                }
+                for &draft in &self.drafts {
+                    view.drafts.push(draft);
+                    view.add(
+                        generation,
+                        RestoreCopy(draft.id),
+                        copy::RESTORE,
+                        copy::draft_action(copy::RESTORE, draft),
+                    );
+                    view.add(
+                        generation,
+                        RequestDiscard(draft.id),
+                        copy::DISCARD,
+                        copy::draft_action(copy::DISCARD, draft),
+                    );
+                }
+            }
+            State::ConfirmDiscard(id) | State::Restored(id) => {
+                let draft = *self
+                    .drafts
+                    .iter()
+                    .find(|draft| draft.id == id)
+                    .expect("displayed draft");
+                view.drafts.push(draft);
+                if state == State::ConfirmDiscard(id) {
+                    view.add(generation, Cancel, en::CANCEL, en::CANCEL);
+                    view.add(
+                        generation,
+                        ConfirmDiscard(id),
+                        en::DISCARD,
+                        copy::draft_action(en::DISCARD, draft),
+                    );
+                } else {
+                    view.add(generation, Done, copy::DONE, copy::DONE);
+                }
+            }
+            State::Empty => view.add(generation, Done, copy::DONE, copy::DONE),
+        }
+        Some(view)
+    }
+
+    /// Only this generation's projected choices can be returned. Even an identical
+    /// retry error consumes the old decision and all its siblings.
+    #[must_use]
+    pub fn activate(&mut self, decision: &Decision) -> bool {
+        if !Arc::ptr_eq(&self.generation, &decision.generation) {
+            return false;
+        }
+        self.generation = Arc::new(());
+        self.state = match decision.action {
+            Action::Cancel if matches!(self.state, Some(State::ConfirmDiscard(_))) => {
+                Some(self.initial())
+            }
+            Action::Cancel | Action::Close | Action::Done => None,
+            Action::Compare => Some(State::Comparison {
+                save_failed: self.state == Some(State::SaveFailed),
+            }),
+            Action::Back if self.state == Some(State::Comparison { save_failed: true }) => {
+                Some(State::SaveFailed)
+            }
+            Action::Back => Some(self.initial()),
+            Action::SaveAs => Some(State::SaveFailed),
+            Action::RetryRead => Some(State::Unreadable),
+            Action::RestoreCopy(id) => Some(State::Restored(id)),
+            Action::RequestDiscard(id) => Some(State::ConfirmDiscard(id)),
+            Action::ConfirmDiscard(id) => {
+                self.drafts.retain(|draft| draft.id != id);
+                Some(self.initial())
+            }
+        };
+        true
+    }
+}

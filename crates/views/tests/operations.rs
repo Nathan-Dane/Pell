@@ -1,8 +1,10 @@
+mod support;
+
 use pell_views::{
     operations::{
-        Continuation, CreateReceipt, Decision,
+        Continuation, Decision,
         FileCommand::{New, Open, SaveAs},
-        FileDelivery, FileError, FileJob, FileOutcome,
+        FileError, FileOutcome,
         FileScope::{Background, Busy, Confirmation, Panel},
         FileSource::{self, Document},
         FileTarget, Picker, Transition,
@@ -17,12 +19,21 @@ use std::{
     io::ErrorKind,
     path::{Path, PathBuf},
 };
+use support::{job, receipt};
 
 const FILES: Files = Files {
     inspect: |path| {
         Inspection::new(move |_| {
             if path == Path::new("missing") {
                 return Err(ReadError::Failed);
+            }
+            if path == Path::new("replacement") {
+                return Ok(SourcePage {
+                    offset: 0,
+                    more: false,
+                    spans: vec![SourceSpan::Text("replacement".into())],
+                    editable: Some((b"", "replacement".into())),
+                });
             }
             Ok(SourcePage {
                 offset: 0,
@@ -42,28 +53,11 @@ const FILES: Files = Files {
     },
 };
 
-fn job(id: u64, source: FileSource<'_>, save: bool, path: &str) -> FileJob {
-    Picker::start(id, source, save)
-        .expect("picker")
-        .picked(id, source, Ok::<_, ()>(Some(path.into())))
-        .expect("current")
-        .expect("selection")
-}
-
 fn note(text: &str) -> Presenter {
     let mut p = Presenter::untitled();
     p.insert_source(&p.source_input().expect("input"), None, text)
         .expect("type");
     p
-}
-
-fn receipt(delivery: FileDelivery, id: u64, path: &str, p: &Presenter) -> CreateReceipt {
-    let Some(Ok(FileOutcome::Written(receipt))) =
-        delivery.finish(id, Some(Path::new(path)), Document(p))
-    else {
-        panic!("expected successful create")
-    };
-    receipt
 }
 
 fn open(p: &mut Presenter) -> Decision {
@@ -228,8 +222,17 @@ fn canceled_open_cannot_supply_a_later_new_at_the_same_revision() {
 #[test]
 fn repeated_close_and_foreign_reply_preserve_open_until_save_succeeds() {
     let mut p = note("original");
-    let mut other = note("other");
-    let replacement = note("replacement");
+    let mut other = note("original");
+    let source = Document(&p);
+    let Some(Ok(FileOutcome::Read(Opened::Editable(replacement)))) =
+        job(1, source, false, "replacement").execute(FILES).finish(
+            1,
+            Some(Path::new("replacement")),
+            source,
+        )
+    else {
+        panic!("editable replacement");
+    };
     let expected = replacement.draft().expect("expected session");
     let other_copy = note("replacement").draft().expect("different session");
     let Transition::Confirm(decision) =
@@ -247,20 +250,24 @@ fn repeated_close_and_foreign_reply_preserve_open_until_save_succeeds() {
     let Transition::Confirm(decision) = decision.answer(&mut other, request, Discard) else {
         panic!("wrong session");
     };
-    let wrong = other.draft().expect("other draft");
-    let Transition::Confirm(decision) = decision.saved(&mut p, wrong, "wrong".into()) else {
-        panic!("wrong draft");
+    let wrong = job(1, Document(&other), true, "fresh").execute(FILES);
+    let wrong = receipt(wrong, 1, "fresh", &other);
+    let Transition::Confirm(decision) = decision.written(&mut p, wrong) else {
+        panic!("foreign receipt cannot resume Open");
     };
     assert!(p.destination().is_none());
-    let draft = p.draft().expect("retry");
+    let written = job(2, Document(&p), true, "fresh").execute(FILES);
+    let written = receipt(written, 2, "fresh", &p);
     let Transition::Proceed(Continuation::Open(Opened::Editable(next))) =
-        decision.saved(&mut p, draft, "original.txt".into())
+        decision.written(&mut p, written)
     else {
         panic!("save must resume Open");
     };
     assert!(next.accepts_draft(&expected));
     assert!(!next.accepts_draft(&other_copy));
     assert_eq!(next.source_input().expect("input").text, "replacement");
+    assert_eq!(next.destination(), Some(Path::new("replacement")));
+    assert!(!next.file_identity().expect("opened identity").modified);
     assert!(p.pending_close().is_none());
 }
 
@@ -466,6 +473,10 @@ fn revision_twelve_written_before_edit_thirteen_sets_only_the_body_baseline() {
         let Some(Opened::Editable(mut p)) = files.open("source".into()) else {
             panic!("editable BOM source")
         };
+        assert_eq!(p.destination(), Some(Path::new("source")));
+        assert_eq!(p.draft().expect("opened draft").text(), "\u{feff}start");
+        assert!(!p.file_identity().expect("opened identity").modified);
+        assert!(p.request_close().is_none());
         p.source_command(&p.source_input().expect("input"), SourceCommand::SelectAll)
             .expect("select");
         for ch in "\u{feff}123456789ab".chars() {
@@ -511,12 +522,12 @@ fn dispatch_order_survives_reverse_execution_and_window_id_restart() {
         save_new: |_, _| Ok(()),
         ..FILES
     };
-    let stale = p.draft().expect("before first create");
+    let stale = job(89, Document(&p), true, "stale").execute(files);
     let old = job(90, Document(&p), true, "old");
     let first = job(91, Document(&p), true, "first");
     let first = receipt(first.execute(files), 91, "first", &p);
     assert!(first.record(&mut p));
-    assert!(!p.saved(stale, "stale".into()));
+    assert!(!receipt(stale, 89, "stale", &p).record(&mut p));
     assert_eq!(p.destination(), Some(Path::new("first")));
     p.insert_source(&p.source_input().expect("input"), None, "!")
         .expect("edit");
@@ -527,8 +538,8 @@ fn dispatch_order_survives_reverse_execution_and_window_id_restart() {
     assert!(!p.file_identity().expect("note").modified);
 
     let pending = job(2, Document(&p), true, "pending").execute(files);
-    let draft = p.draft().expect("current");
-    assert!(p.saved(draft, "latest".into()));
+    let latest = job(3, Document(&p), true, "latest").execute(files);
+    assert!(receipt(latest, 3, "latest", &p).record(&mut p));
     assert!(!receipt(pending, 2, "pending", &p).record(&mut p));
     assert_eq!(p.destination(), Some(Path::new("latest")));
 }

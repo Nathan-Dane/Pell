@@ -13,7 +13,7 @@ pub struct Files {
 pub(super) struct Saved {
     pub path: PathBuf,
     pub body: String,
-    sequence: CreateSequence,
+    sequence: Option<CreateSequence>,
 }
 
 /// Window-local picker IDs restart when a presenter moves to a new host.
@@ -31,7 +31,6 @@ impl CreateSequence {
 }
 
 pub struct Draft {
-    baseline: Option<CreateSequence>,
     snapshot: Snapshot,
     decision: Option<CloseRequest>,
     bytes: String,
@@ -69,7 +68,6 @@ impl Presenter {
             return None;
         }
         Some(Draft {
-            baseline: e.session.saved.as_ref().map(|saved| saved.sequence),
             snapshot: e.session.actions.snapshot(),
             decision: e.close,
             bytes: format!("{}{}", e.session.prefix(), e.session.text()),
@@ -94,20 +92,15 @@ impl Presenter {
             && e.pane.composition.is_none()
     }
 
-    /// Synchronous acknowledgment only. Background creates use a CreateReceipt
-    /// ordered at dispatch, even if the document has since changed.
-    #[must_use]
-    pub fn saved(&mut self, draft: Draft, path: PathBuf) -> bool {
-        let Model::Editor(e) = &self.0 else {
-            return false;
+    fn initialize_opened_baseline(&mut self, path: PathBuf) {
+        let Model::Editor(e) = &mut self.0 else {
+            unreachable!("inspection promotion creates an editor");
         };
-        if !self.accepts_draft(&draft)
-            || e.session.saved.as_ref().map(|s| s.sequence) != draft.baseline
-        {
-            return false;
-        }
-        // A synchronous baseline also supersedes any outstanding writes.
-        self.record_create(draft, path, CreateSequence::next(), true)
+        e.session.saved = Some(Saved {
+            path,
+            body: e.session.text(),
+            sequence: None,
+        });
     }
 
     pub(crate) fn record_create(
@@ -127,7 +120,8 @@ impl Presenter {
         if e.session
             .saved
             .as_ref()
-            .is_some_and(|s| s.sequence >= sequence)
+            .and_then(|s| s.sequence)
+            .is_some_and(|recorded| recorded >= sequence)
         {
             return false;
         }
@@ -136,7 +130,7 @@ impl Presenter {
         e.session.saved = Some(Saved {
             path,
             body,
-            sequence,
+            sequence: Some(sequence),
         });
         if exact {
             e.pane.message = None;
@@ -202,7 +196,7 @@ impl Files {
             return Some(Opened::ReadOnly(i));
         };
         let mut p = i.promote(control.activation?)?;
-        let draft = p.draft()?;
-        p.saved(draft, path).then_some(Opened::Editable(p))
+        p.initialize_opened_baseline(path);
+        Some(Opened::Editable(p))
     }
 }

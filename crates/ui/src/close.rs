@@ -153,10 +153,12 @@ impl Host {
             .a11y_synthetic_children(|builder| builder.parent_node().set_modal())
             .on_key_down(
                 cx.listener(move |host, event: &gpui::KeyDownEvent, window, cx| {
-                    if event.keystroke.key == "escape" {
+                    if let Some(escape) = super::modal::Escape::from_event(event) {
                         window.prevent_default();
                         cx.stop_propagation();
-                        host.answer_close(&request, CloseAnswer::Cancel, window, cx);
+                        if escape == super::modal::Escape::Fresh {
+                            host.answer_close(&request, CloseAnswer::Cancel, window, cx);
+                        }
                     }
                 }),
             )

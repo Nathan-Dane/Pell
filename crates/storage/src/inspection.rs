@@ -1,7 +1,7 @@
 //! Bounded, read-only inspection without decoding or editing a whole document.
 
-pub const EDITABLE_LIMIT: usize = 8192;
 mod reader;
+pub use pell_document::EDITABLE_LIMIT;
 pub use reader::{Failure, Reader};
 
 use std::fs::File;

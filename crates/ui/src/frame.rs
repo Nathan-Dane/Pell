@@ -433,7 +433,7 @@ impl Host {
                             self.tab_navigation,
                             cx,
                             p,
-                            ("file-state", self.file_serial),
+                            ("file-state", self.file_lifecycle.generation()),
                             pell_views::presentation::files::labels::TITLE,
                             if menu.is_some() {
                                 super::ButtonKind::Normal

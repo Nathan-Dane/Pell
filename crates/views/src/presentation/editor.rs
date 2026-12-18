@@ -66,28 +66,44 @@ impl Presenter {
                 && !session.document().can_redo(),
             "expected a fresh sample session"
         );
+        let session = Session::bounded(SAMPLE.into(), crate::SAMPLE_LIMIT)
+            .expect("bundled sample fits its editing policy");
         Self::editor(session, Origin::Sample)
     }
 
     pub fn untitled() -> Self {
-        Self::editor(Session::new(String::new()), Origin::Untitled)
+        let session = Session::bounded(String::new(), EDITABLE_LIMIT)
+            .expect("empty note fits its editing policy");
+        Self::editor(session, Origin::Untitled)
     }
 
-    pub(super) fn temporary(prefix: &'static [u8], body: String) -> Self {
+    #[cfg(test)]
+    fn temporary(prefix: &'static [u8], body: String) -> Self {
+        Self::admit_copy(prefix, body.clone(), &body)
+            .expect("temporary copy fixture fits its editing policy")
+    }
+
+    pub(super) fn admit_copy(prefix: &'static [u8], body: String, displayed: &str) -> Option<Self> {
+        let limit = EDITABLE_LIMIT - prefix.len();
+        let session = Session::bounded(body, limit).ok()?;
+        let body = crate::bounded_text(&session, limit).expect("admitted copy fits its byte limit");
+        if body != displayed {
+            return None;
+        }
         let first = super::source_rows(&body).next().expect("at least one row");
         let newline = match &body[first.end..first.next] {
             "\r\n" => "\r\n",
             "\r" => "\r",
             _ => "\n",
         };
-        Self::editor(
-            Session::new(body.clone()),
+        Some(Self::editor(
+            session,
             Origin::Copy(Opening {
                 prefix,
                 body,
                 newline,
             }),
-        )
+        ))
     }
 
     fn editor(session: Session, origin: Origin) -> Self {
@@ -152,10 +168,14 @@ impl EditorSession {
     }
 
     pub fn limit(&self) -> usize {
-        match &self.origin {
-            Origin::Sample => crate::SAMPLE_LIMIT,
-            Origin::Untitled => EDITABLE_LIMIT,
-            Origin::Copy(o) => EDITABLE_LIMIT - o.prefix.len(),
+        self.actions.byte_limit().expect("bounded editor session")
+    }
+
+    pub(super) fn limit_message(&self) -> &'static str {
+        if self.source_only() {
+            en::COPY_LIMIT
+        } else {
+            en::TOO_LONG
         }
     }
 

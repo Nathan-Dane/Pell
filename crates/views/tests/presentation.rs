@@ -347,7 +347,7 @@ fn size_refusal_preserves_selection_and_redo() {
     p.select_source(&input(&p), selection(limit, limit - 1))
         .expect("last byte");
     let before = input(&p);
-    assert_eq!(p.replace_source(&before, "ø"), Err(Rejection::InvalidRange));
+    assert_eq!(p.replace_source(&before, "ø"), Err(Rejection::TooLarge));
     assert_eq!(input(&p).text, full);
     assert_eq!(input(&p).selection, before.selection);
     let Content::Source { status, .. } = p.present().content else {

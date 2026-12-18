@@ -1,5 +1,4 @@
 use super::{Action, Control, Intent, Presenter, State, en};
-use pell_actions::EDITABLE_LIMIT;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -17,20 +16,19 @@ pub struct SourcePage {
 }
 
 impl SourcePage {
-    fn matches_copy(&self, prefix: &[u8], body: &str) -> bool {
+    fn copy_body(&self, prefix: &[u8]) -> Option<&str> {
         if self.more || self.offset != 0 {
-            return false;
+            return None;
         }
         let text: &str = match self.spans.as_slice() {
             [] => "",
             [SourceSpan::Text(text)] => text,
-            _ => return false,
+            _ => return None,
         };
-        text.len() <= EDITABLE_LIMIT
-            && match text.strip_prefix('\u{feff}') {
-                Some(rest) => prefix == "\u{feff}".as_bytes() && rest == body,
-                None => prefix.is_empty() && text == body,
-            }
+        match text.strip_prefix('\u{feff}') {
+            Some(rest) => (prefix == "\u{feff}".as_bytes()).then_some(rest),
+            None => prefix.is_empty().then_some(text),
+        }
     }
 }
 
@@ -52,17 +50,22 @@ pub struct ReadEffect {
     read: Read,
 }
 
-pub struct Delivery(ReadEffect, ResultPage);
+type InspectedPage = (SourcePage, Option<Presenter>);
+
+pub struct Delivery(ReadEffect, Result<InspectedPage, ReadError>);
 
 impl ReadEffect {
     pub fn execute(mut self) -> Delivery {
-        let mut result = (self.read)(self.index);
-        if let Ok(page) = &mut result
-            && let Some((prefix, body)) = &page.editable
-            && (self.index != 0 || !page.matches_copy(prefix, body))
-        {
-            page.editable = None;
-        }
+        let result = (self.read)(self.index).map(|mut page| {
+            let copy = page.editable.take().and_then(|(prefix, body)| {
+                if self.index != 0 {
+                    return None;
+                }
+                let displayed = page.copy_body(prefix)?;
+                Presenter::admit_copy(prefix, body, displayed)
+            });
+            (page, copy)
+        });
         Delivery(self, result)
     }
 }
@@ -71,7 +74,7 @@ pub struct Inspection {
     ticket: u64,
     index: u64,
     read: Option<Read>,
-    result: Option<ResultPage>,
+    result: Option<Result<InspectedPage, ReadError>>,
     extension_hint: Option<&'static str>,
 }
 
@@ -165,10 +168,11 @@ impl Inspection {
         if current != self.ticket {
             return None;
         }
-        let (prefix, body) = self.result.as_mut()?.as_mut().ok()?.editable.take()?;
+        let (_, copy) = self.result.as_mut()?.as_mut().ok()?;
+        let presenter = copy.take()?;
         self.ticket = ticket();
         self.read = None;
-        Some(Presenter::temporary(prefix, body))
+        Some(presenter)
     }
 
     pub(super) fn loaded(&self) -> bool {
@@ -184,8 +188,8 @@ impl Inspection {
             Some(Err(ReadError::Unsupported)) => en::UNSUPPORTED.into(),
             Some(Err(ReadError::Changed)) => en::CHANGED.into(),
             Some(Err(ReadError::Failed)) => en::READ_ERROR.into(),
-            Some(Ok(page)) if page.spans.is_empty() => en::EMPTY.into(),
-            Some(Ok(page)) => {
+            Some(Ok((page, _))) if page.spans.is_empty() => en::EMPTY.into(),
+            Some(Ok((page, _))) => {
                 spans = &page.spans;
                 previous = self.index.checked_sub(1);
                 if page.more {
@@ -217,7 +221,7 @@ impl Inspection {
         };
         InspectionView {
             edit_copy: self.result.as_ref().and_then(|result| {
-                result.as_ref().ok()?.editable.as_ref()?;
+                result.as_ref().ok()?.1.as_ref()?;
                 Some((
                     Control::new(
                         "edit-copy",
@@ -245,6 +249,25 @@ impl Inspection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pell_actions::EDITABLE_LIMIT;
+
+    #[test]
+    fn matching_text_and_copy_payload_with_controls_stays_read_only() {
+        let text = "a\u{85}b";
+        let mut inspection = Inspection::new(move |_| {
+            Ok(SourcePage {
+                editable: Some((&[], text.into())),
+                offset: 0,
+                spans: vec![SourceSpan::Text(text.into())],
+                more: false,
+            })
+        });
+        let page = inspection.take_read().expect("initial").execute();
+        assert!(inspection.deliver(page));
+        let view = inspection.present();
+        assert!(view.edit_copy.is_none());
+        assert_eq!(view.spans, &[SourceSpan::Text(text.into())]);
+    }
 
     #[test]
     fn copy_admission_counts_the_bom_even_on_a_complete_page() {

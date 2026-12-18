@@ -108,7 +108,10 @@ fn bom_and_preedit_count_towards_the_limit_before_effect() {
     let exact = "a".repeat(8192 - BOM.len() - "é".len());
     let over = format!("{exact}x");
     let before = input(&editor);
-    assert!(editor.mark_source(&before, None, &over, None).is_err());
+    assert_eq!(
+        editor.mark_source(&before, None, &over, None),
+        Err(Rejection::TooLarge)
+    );
     assert_eq!(input(&editor).text, "é");
     assert!(input(&editor).marked.is_none());
     assert!(status(&editor).contains("8,192"));
@@ -119,7 +122,10 @@ fn bom_and_preedit_count_towards_the_limit_before_effect() {
     assert!(editor.request_close().is_none());
     editor.unmark_source(&input(&editor)).expect("commit");
     let full = input(&editor);
-    assert!(editor.insert_source(&full, None, "x").is_err());
+    assert_eq!(
+        editor.insert_source(&full, None, "x"),
+        Err(Rejection::TooLarge)
+    );
     assert!(status(&editor).contains("8,192"));
     assert_eq!(input(&editor).text, full.text);
     editor
@@ -184,12 +190,14 @@ fn paste_budget_counts_the_bom_and_credit_for_replaced_text() {
         .expect("start")
         .expect("read");
     assert_eq!(request.byte_limit(), 8192 - 3 - 4);
-    assert!(
+    assert_eq!(
         p.finish_clipboard(
             request,
             pell_views::presentation::ClipboardReply::Read("x".repeat(8186))
-        )
-        .is_err()
+        ),
+        Err(pell_views::presentation::CommandError::Rejected(
+            Rejection::TooLarge
+        ))
     );
     assert_eq!(input(&p).text, "🌱");
     p.source_command(&input(&p), SourceCommand::SelectAll)

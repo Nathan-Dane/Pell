@@ -265,20 +265,6 @@ fn repeated_close_and_foreign_reply_preserve_open_until_save_succeeds() {
 }
 
 #[test]
-fn changed_source_refuses_discard() {
-    let mut p = note("original");
-    let decision = open(&mut p);
-    let request = decision.request();
-    p.source_command(&p.source_input().expect("input"), SourceCommand::Undo)
-        .expect("undo");
-    assert!(matches!(
-        decision.answer(&mut p, request, Discard),
-        Transition::Stay
-    ));
-    assert!(p.pending_close().is_none());
-}
-
-#[test]
 fn an_open_cannot_be_rebuilt_as_new_or_close() {
     let mut p = note("original");
     let decision = open(&mut p);

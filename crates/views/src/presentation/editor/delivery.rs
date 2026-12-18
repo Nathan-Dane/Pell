@@ -1,4 +1,5 @@
 use super::*;
+use crate::presentation::{CloseAnswer::Discard, SourceInput};
 use crate::source::{Affinity, Anchor};
 use pell_actions::HistoryCommand;
 
@@ -9,6 +10,92 @@ impl Editor {
         self.pane.refresh_target();
         previous
     }
+}
+
+fn input(p: &Presenter) -> SourceInput {
+    p.source_input().expect("active source")
+}
+
+fn deliver_external_undo(p: &mut Presenter) -> Result<(), Rejection> {
+    let editor = p.checked_editor(&input(p))?;
+    let actions = &mut editor.session.actions;
+    let snapshot = actions.snapshot();
+    let undo = HistoryCommand::Undo.execute(actions, snapshot)?;
+    editor.pane.observe(&undo)
+}
+
+#[test]
+fn intervening_edit_and_undo_invalidate_discard_even_at_identical_bytes() -> Result<(), Rejection> {
+    let mut p = Presenter::source_fixture();
+    p.replace_source(&input(&p), "x")?;
+    let initial = input(&p).text;
+    let old = p.request_close().expect("dirty");
+    p.replace_source(&input(&p), "x")?;
+    deliver_external_undo(&mut p)?;
+    assert_eq!(input(&p).text, initial);
+    assert!(!p.answer_close(&old, Discard));
+    assert!(p.pending_close().is_none());
+    Ok(())
+}
+
+#[test]
+fn changed_source_refuses_discard() -> Result<(), Rejection> {
+    use crate::operations::{Continuation, Decision, Transition};
+    use crate::presentation::files::{Opened, labels};
+
+    let mut p = Presenter::untitled();
+    p.insert_source(&input(&p), None, "original")?;
+    let mut replacement = Presenter::untitled();
+    replacement.insert_source(&input(&replacement), None, "replacement")?;
+    let next = Continuation::Open(Opened::Editable(replacement));
+    let Transition::Confirm(decision) = Decision::start(&mut p, next) else {
+        panic!("dirty document must prompt");
+    };
+    assert_eq!(decision.warning(), labels::REPLACE);
+    let request = decision.request();
+    deliver_external_undo(&mut p)?;
+    assert!(matches!(
+        decision.answer(&mut p, request, Discard),
+        Transition::Stay
+    ));
+    assert!(p.pending_close().is_none());
+    assert!(input(&p).text.is_empty());
+    Ok(())
+}
+
+#[test]
+fn new_rechecks_revision_and_byte_limit() -> Result<(), Rejection> {
+    let mut p = Presenter::untitled();
+    p.insert_source(&input(&p), None, &"a".repeat(8192))?;
+    assert!(p.insert_source(&input(&p), None, "b").is_err());
+    assert_eq!(input(&p).text.len(), 8192);
+    let old = p.request_new().expect("dirty");
+    deliver_external_undo(&mut p)?;
+    assert!(!p.answer_new(&old, Discard));
+    assert!(p.request_new().is_none());
+    Ok(())
+}
+
+#[test]
+fn canceling_a_picker_preserves_the_decision_and_undo_invalidates_it() -> Result<(), Rejection> {
+    let mut p = Presenter::untitled();
+    p.insert_source(&input(&p), None, "a")?;
+    p.insert_source(&input(&p), None, "b")?;
+    let request = p.request_close().expect("dirty");
+    drop(p.draft().expect("start picker"));
+    assert_eq!(
+        p.pending_close().expect("still deciding").id(),
+        request.id()
+    );
+    assert_eq!(input(&p).text, "ab");
+    assert!(p.destination().is_none());
+    let pending = p.draft().expect("retry");
+    deliver_external_undo(&mut p)?;
+    assert!(p.draft().is_none());
+    assert!(!p.saved(pending, "late".into()));
+    assert!(!p.answer_close(&request, Discard));
+    assert_eq!(input(&p).text, "a");
+    Ok(())
 }
 
 fn after(byte: usize) -> Anchor {
@@ -31,7 +118,6 @@ fn backwards(end: usize) -> Selection {
 #[test]
 fn displayed_history_expires_when_the_same_pane_returns() -> Result<(), Rejection> {
     let mut p = Presenter::untitled();
-    let input = |p: &Presenter| p.source_input().expect("source");
     p.replace_source(&input(&p), "a🌱")?;
     // Both panes move once to the same caret at the same revision.
     p.select_source(&input(&p), Selection::caret(after(1)))?;
@@ -145,7 +231,6 @@ fn two_bindings_share_one_history_and_retire_only_displaced_marks() -> Result<()
 #[test]
 fn undo_remaps_the_directed_selection_displaced_by_preedit() -> Result<(), Rejection> {
     let mut presenter = Presenter::source_fixture();
-    let input = |p: &Presenter| p.source_input().expect("source");
     presenter.replace_source(&input(&presenter), "🌱")?;
     let directed = |offset| Selection {
         anchor: Anchor {
@@ -160,11 +245,7 @@ fn undo_remaps_the_directed_selection_displaced_by_preedit() -> Result<(), Rejec
     let pending = input(&presenter);
 
     // Another writer's accepted undo must reach even a composing pane.
-    let editor = presenter.checked_editor(&pending)?;
-    let actions = &mut editor.session.actions;
-    let snapshot = actions.snapshot();
-    let undo = HistoryCommand::Undo.execute(actions, snapshot)?;
-    editor.pane.observe(&undo)?;
+    deliver_external_undo(&mut presenter)?;
 
     let restored = input(&presenter);
     assert_eq!(restored.text, SAMPLE);

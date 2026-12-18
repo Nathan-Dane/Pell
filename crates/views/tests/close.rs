@@ -99,17 +99,9 @@ fn foreign_reply_at_the_same_revision_cannot_consume_a_request() {
 }
 
 #[test]
-fn intervening_edit_and_undo_invalidate_discard_even_at_identical_bytes() {
+fn intervening_edit_replaces_the_pending_close_request() {
     let mut p = source();
     edit(&mut p);
-    let initial = input(&p).text;
-    let old = p.request_close().expect("dirty");
-    edit(&mut p);
-    p.source_command(&input(&p), Undo).expect("undo");
-    assert_eq!(input(&p).text, initial);
-    assert!(!p.answer_close(&old, Discard));
-    assert!(p.pending_close().is_none());
-
     let stale = p.request_close().expect("dirty");
     edit(&mut p);
     let latest = p.request_close().expect("new revision");

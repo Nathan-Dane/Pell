@@ -517,6 +517,21 @@ impl Render for Host {
             .on_mouse_down_out(cx.listener(clear_focus_cues))
             .on_key_down(cx.listener(|host, event: &gpui::KeyDownEvent, window, cx| {
                 let key = &event.keystroke;
+                // Let the focused button arm first. On Windows, propagating
+                // Space to TranslateMessage can queue a character behind the
+                // release that restores the editor.
+                #[cfg(windows)]
+                if is_button_space(key)
+                    && (host.panel.is_some()
+                        || host.dialog.is_some()
+                        || host
+                            .buttons
+                            .values()
+                            .any(|button| button.is_focused(window)))
+                {
+                    cx.stop_propagation();
+                    return;
+                }
                 if host.new_shortcut(event, window, cx) {
                     return;
                 }
@@ -536,6 +551,21 @@ impl Render for Host {
         #[cfg(windows)]
         self.sync_caption(window, cx);
         chrome::window(content, window, self.caption, self.islands)
+    }
+}
+
+#[cfg(any(windows, test))]
+fn is_button_space(key: &gpui::Keystroke) -> bool {
+    key.key == "space" && !key.modifiers.modified()
+}
+
+#[test]
+fn button_space_preserves_modified_shortcuts() {
+    assert!(is_button_space(
+        &gpui::Keystroke::parse("space").expect("space")
+    ));
+    for key in ["ctrl-space", "alt-space", "tab", "a"] {
+        assert!(!is_button_space(&gpui::Keystroke::parse(key).expect("key")));
     }
 }
 

@@ -1,14 +1,17 @@
 use pell_actions::Session;
 use pell_views::{
     SAMPLE,
+    operations::{Continuation, Decision, Transition},
     presentation::{
-        Affinity, Anchor, CommandError, Content,
+        Affinity, Anchor, CloseAnswer, CommandError, Content,
         Direction::{Next, Previous},
         Presenter,
         Rejection::{InvalidRange, Stale},
         Selection,
         SourceCommand::{Delete, Move, Newline, Redo, SelectAll, Undo},
-        SourceInput, source_rows,
+        SourceInput,
+        files::Opened,
+        source_rows,
     },
 };
 
@@ -231,6 +234,54 @@ fn directed_source() -> (Presenter, Selection) {
     p.select_source(&input(&p), original)
         .expect("backwards selection");
     (p, original)
+}
+
+#[test]
+fn pending_decisions_block_both_history_commands_until_cancel() {
+    for next in [
+        Continuation::Close,
+        Continuation::New,
+        Continuation::Open(Opened::Editable(Presenter::untitled())),
+    ] {
+        let mut p = Presenter::untitled();
+        p.replace_source(&input(&p), "a🌱").expect("first edit");
+        p.replace_source(&input(&p), "!").expect("second edit");
+        p.source_command(&input(&p), Undo).expect("undo second");
+        let Transition::Confirm(decision) = Decision::start(&mut p, next) else {
+            panic!("dirty document must prompt");
+        };
+        let request = decision.request();
+        let pending = input(&p);
+        let draft = p.draft().expect("pending revision");
+        for command in [Undo, Redo] {
+            let view = p.present();
+            assert!(view.undo.activation.is_none());
+            assert!(
+                matches!(view.content, Content::Source { redo, .. } if redo.activation.is_none())
+            );
+            assert_eq!(
+                p.source_command(&pending, command),
+                Err(CommandError::Rejected(Stale))
+            );
+            assert!(p.pending_close() == Some(request));
+            assert!(p.accepts_draft(&draft));
+            assert_eq!(input(&p).text, "a🌱");
+            assert_eq!(input(&p).selection, pending.selection);
+            assert!(!p.present().status_is_refusal);
+        }
+        assert!(matches!(
+            decision.answer(&mut p, request, CloseAnswer::Cancel),
+            Transition::Stay
+        ));
+        assert!(p.pending_close().is_none());
+        let view = p.present();
+        assert!(view.undo.activation.is_some());
+        assert!(matches!(view.content, Content::Source { redo, .. } if redo.activation.is_some()));
+        p.source_command(&pending, Redo).expect("same live input");
+        assert_eq!(input(&p).text, "a🌱!");
+        p.source_command(&input(&p), Undo).expect("fresh undo");
+        assert_eq!(input(&p).text, "a🌱");
+    }
 }
 
 #[test]

@@ -255,6 +255,9 @@ impl Presenter {
                 return self.replace_source(input, newline).map_err(Into::into);
             }
             SourceCommand::Undo | SourceCommand::Redo => {
+                if editor.close.is_some() {
+                    return Err(Rejection::Stale.into());
+                }
                 let history = if matches!(command, SourceCommand::Undo) {
                     HistoryCommand::Undo
                 } else {

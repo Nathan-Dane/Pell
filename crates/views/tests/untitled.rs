@@ -66,18 +66,6 @@ fn new_cannot_be_retargeted_or_replayed_and_cancel_preserves_history() {
 }
 
 #[test]
-fn new_rechecks_revision_and_byte_limit() {
-    let mut p = Presenter::untitled();
-    type_text(&mut p, &"a".repeat(8192));
-    assert!(p.insert_source(&input(&p), None, "b").is_err());
-    assert_eq!(input(&p).text.len(), 8192);
-    let old = p.request_new().expect("dirty");
-    p.source_command(&input(&p), Undo).expect("undo");
-    assert!(!p.answer_new(&old, Discard));
-    assert!(p.request_new().is_none());
-}
-
-#[test]
 fn held_inspection_new_expires_on_page_change() {
     use pell_views::presentation::{Inspection, SourcePage, SourceSpan};
     let mut i = Inspection::new(|_| {
@@ -186,28 +174,6 @@ fn delayed_save_cannot_authorize_another_decision_revision_or_session() {
     assert!(p.saved(current, "ok.txt".into()));
     assert!(p.pending_close().is_none());
     assert!(!p.answer_close(&second, Discard));
-}
-
-#[test]
-fn canceling_a_picker_preserves_the_decision_and_undo_invalidates_it() {
-    let mut p = Presenter::untitled();
-    type_text(&mut p, "a");
-    type_text(&mut p, "b");
-    let request = p.request_close().expect("dirty");
-    drop(p.draft().expect("start picker"));
-    assert_eq!(
-        p.pending_close().expect("still deciding").id(),
-        request.id()
-    );
-    assert_eq!(input(&p).text, "ab");
-    assert!(p.destination().is_none());
-    let pending = p.draft().expect("retry");
-    p.source_command(&input(&p), Undo)
-        .expect("intervening undo");
-    assert!(p.draft().is_none());
-    assert!(!p.saved(pending, "late".into()));
-    assert!(!p.answer_close(&request, Discard));
-    assert_eq!(input(&p).text, "a");
 }
 
 #[test]

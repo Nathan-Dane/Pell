@@ -112,16 +112,7 @@ impl Card<'_, '_> {
                     .text_size(px(pell_design::LABEL_SIZE))
                     .text_color(rgb(self.p.danger))
                     .when_some(self.view.error, |el, error| {
-                        el.child(
-                            div()
-                                .id("failure")
-                                .when(self.gallery.announce, |el| {
-                                    el.role(Role::Status).a11y_synthetic_children(|b| {
-                                        b.parent_node().set_live(gpui::accesskit::Live::Polite);
-                                    })
-                                })
-                                .child(gpui::text!(id = "error", error)),
-                        )
+                        el.child(failure_line(error, self.gallery.announce))
                     }),
             );
         }
@@ -235,5 +226,43 @@ impl Card<'_, '_> {
             }
         }
         row.when(total > self.width, |row| row.flex_col())
+    }
+}
+
+fn failure_line(error: &'static str, announce: bool) -> Stateful<Div> {
+    let line = div().id("failure");
+    if announce {
+        line.role(Role::Status)
+            .aria_label(error)
+            .aria_value(error)
+            .a11y_synthetic_children(|b| {
+                b.parent_node().set_live(gpui::accesskit::Live::Polite);
+            })
+            .child(gpui::Text::new_inaccessible(error.into()))
+    } else {
+        line.child(gpui::text!(id = "error", error))
+    }
+}
+
+#[test]
+fn gallery_failure_status_only_when_announcing() {
+    use gpui::{Element, accesskit::Node};
+    use pell_views::patterns::{Example, Sample};
+
+    for sample in [Sample::SaveFailed, Sample::Unreadable] {
+        let error = Example::new(sample)
+            .view()
+            .and_then(|view| view.error)
+            .expect("failure");
+
+        let announcing = failure_line(error, true);
+        assert_eq!(announcing.a11y_role(), Some(Role::Status));
+        let mut status = Node::new(Role::Status);
+        announcing.write_a11y_info(&mut status);
+        assert_eq!(status.label(), Some(error));
+        assert_eq!(status.value(), Some(error));
+
+        let ordinary = failure_line(error, false);
+        assert_eq!(ordinary.a11y_role(), None);
     }
 }

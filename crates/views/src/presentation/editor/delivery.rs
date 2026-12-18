@@ -78,22 +78,63 @@ fn new_rechecks_revision_and_byte_limit() -> Result<(), Rejection> {
 
 #[test]
 fn canceling_a_picker_preserves_the_decision_and_undo_invalidates_it() -> Result<(), Rejection> {
+    use crate::{
+        operations::{Decision, FileOutcome, FileSource::Document, Picker, Transition},
+        presentation::files::Files,
+    };
+    use std::path::Path;
+
     let mut p = Presenter::untitled();
     p.insert_source(&input(&p), None, "a")?;
     p.insert_source(&input(&p), None, "b")?;
     let request = p.request_close().expect("dirty");
-    drop(p.draft().expect("start picker"));
+    let canceled = Picker::start(1, Document(&p), true).expect("start picker");
+    assert!(
+        canceled
+            .picked(1, Document(&p), Ok::<_, ()>(None))
+            .is_none()
+    );
     assert_eq!(
         p.pending_close().expect("still deciding").id(),
         request.id()
     );
     assert_eq!(input(&p).text, "ab");
     assert!(p.destination().is_none());
-    let pending = p.draft().expect("retry");
+    let decision = Decision::at_launch(&mut p).expect("pending Close");
+    let pending = Picker::start(2, Document(&p), true).expect("retry");
+    let delivery = Picker::start(3, Document(&p), true)
+        .expect("save")
+        .picked(3, Document(&p), Ok::<_, ()>(Some("saved".into())))
+        .expect("current picker")
+        .expect("write selected")
+        .execute(Files {
+            inspect: |_| panic!("Save As should not inspect"),
+            save_new: |_, text| {
+                assert_eq!(text, "ab");
+                Ok(())
+            },
+        });
     deliver_external_undo(&mut p)?;
     assert!(p.draft().is_none());
-    assert!(!p.saved(pending, "late".into()));
-    assert!(!p.answer_close(&request, Discard));
+    assert!(
+        pending
+            .picked(2, Document(&p), Ok::<_, ()>(Some("late".into())))
+            .is_none()
+    );
+    let Some(Ok(FileOutcome::Written(receipt))) =
+        delivery.finish(3, Some(Path::new("saved")), Document(&p))
+    else {
+        panic!("same-session write should survive undo");
+    };
+    let Transition::Confirm(decision) = decision.written(&mut p, receipt) else {
+        panic!("earlier revision cannot complete Close");
+    };
+    assert!(matches!(
+        decision.answer(&mut p, request, Discard),
+        Transition::Stay
+    ));
+    assert_eq!(p.destination(), Some(Path::new("saved")));
+    assert!(p.file_identity().expect("saved identity").modified);
     assert_eq!(input(&p).text, "a");
     Ok(())
 }

@@ -8,6 +8,10 @@ pub use reader::{Failure, Reader};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 
+const LOOKAHEAD: usize = 3;
+const MIN_READ_LIMIT: usize = LOOKAHEAD + 1;
+const MAX_READ_LIMIT: usize = 65_536;
+
 /// Read from an already authorized, dedicated regular file. The caller must
 /// schedule this blocking operation off the input thread and discard stale pages.
 /// Seeking changes the shared cursor, including that of any cloned handles.
@@ -105,13 +109,17 @@ impl Page {
 }
 
 fn read_from(source: &mut (impl Read + Seek), offset: u64, limit: usize) -> io::Result<Page> {
-    if !(4..=65536).contains(&limit) || offset.checked_add(limit as u64 + 3).is_none() {
+    if !(MIN_READ_LIMIT..=MAX_READ_LIMIT).contains(&limit) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let read_len = limit + LOOKAHEAD;
+    if offset.checked_add(read_len as u64).is_none() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     if source.seek(SeekFrom::Start(offset))? != offset {
         return Err(io::Error::other("seek returned an unexpected file offset"));
     }
-    let mut bytes = vec![0; limit + 3];
+    let mut bytes = vec![0; read_len];
     let mut filled = 0;
     while filled < bytes.len() {
         match source.read(&mut bytes[filled..]) {
@@ -137,7 +145,7 @@ fn read_from(source: &mut (impl Read + Seek), offset: u64, limit: usize) -> io::
 
 // Lookahead distinguishes a crossing scalar from malformed input.
 fn boundary(bytes: &[u8], limit: usize) -> usize {
-    for start in limit - 3..limit {
+    for start in limit - LOOKAHEAD..limit {
         if let Some(chunk) = bytes[start..].utf8_chunks().next()
             && let Some(first) = chunk.valid().chars().next()
             && start + first.len_utf8() > limit

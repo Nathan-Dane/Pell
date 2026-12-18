@@ -1,10 +1,11 @@
-use super::{Page, boundary, read_page};
+use super::{MAX_READ_LIMIT, MIN_READ_LIMIT, Page, boundary, read_page};
 use std::fs::{self, File};
 use std::path::Path;
 use std::time::SystemTime;
 
-const WINDOW: usize = super::EDITABLE_LIMIT;
+const WINDOW: usize = 8192;
 const OVERLAP: usize = 3;
+const _: () = assert!(WINDOW >= MIN_READ_LIMIT && WINDOW <= MAX_READ_LIMIT && WINDOW > OVERLAP);
 
 #[derive(Debug)]
 pub enum Failure {

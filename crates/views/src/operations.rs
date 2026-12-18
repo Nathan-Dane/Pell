@@ -369,15 +369,6 @@ impl Decision {
         }
     }
 
-    /// Check the binding before saved clears the presenter's pending request.
-    pub fn saved(self, presenter: &mut Presenter, draft: Draft, path: PathBuf) -> Transition {
-        if presenter.pending_close() == Some(self.request) && presenter.saved(draft, path) {
-            Transition::Proceed(self.next)
-        } else {
-            Transition::Confirm(self)
-        }
-    }
-
     /// A successful write can outlive both the displayed revision and its prompt.
     pub fn written(self, presenter: &mut Presenter, receipt: CreateReceipt) -> Transition {
         let exact = presenter.pending_close() == Some(self.request)

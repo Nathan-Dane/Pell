@@ -48,9 +48,7 @@ impl Presenter {
         let Model::Editor(e) = &self.0 else {
             return None;
         };
-        Some(super::Intent(super::Action::New(
-            e.session.actions.snapshot(),
-        )))
+        Some(super::Intent(super::Action::New(e.view_target())))
     }
 
     pub(crate) fn supports_files(&self) -> bool {

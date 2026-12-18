@@ -56,7 +56,7 @@ impl Intent {
 
 #[derive(Clone, Copy)]
 enum Action {
-    New(Snapshot),
+    New((Snapshot, u64)),
     NewInspection(u64),
     Source(Option<(Snapshot, u64)>, bool),
     Edit(editor::EditTarget, EditIntent),
@@ -183,7 +183,7 @@ impl Presenter {
                 source != editor.pane.in_source() && target == editor.view_target()
             }
             Action::Edit(target, edit) => editor.check_edit(target, edit).is_ok(),
-            Action::New(snapshot) => snapshot == editor.session.actions.snapshot(),
+            Action::New(target) => target == editor.view_target(),
             _ => false,
         }
     }
@@ -290,7 +290,6 @@ impl Presenter {
                 },
             },
             Model::Editor(editor) => {
-                let snapshot = editor.session.actions.snapshot();
                 let text = editor.session.text();
                 let available = !editor.session.source_only() && editor::note_available(&text);
                 let modes = if editor.session.source_only() {
@@ -321,7 +320,7 @@ impl Presenter {
                         "new-note",
                         en::NEW,
                         State::Normal,
-                        Some(Action::New(snapshot)),
+                        Some(Action::New(editor.view_target())),
                     )),
                     identity: self.file_identity(),
                     status_is_refusal: editor.pane.message.is_some(),

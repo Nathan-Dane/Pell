@@ -71,6 +71,59 @@ fn selection_round_trip_retires_history_but_preserves_the_draft() {
 }
 
 #[test]
+fn view_round_trip_retires_new_file_and_cut_without_retiring_fresh_input() {
+    use pell_views::operations::{FileCommand, FileScope, FileSource};
+    use pell_views::presentation::{ClipboardCommand, ClipboardReply};
+
+    let mut p = source();
+    let new = p
+        .present()
+        .new_note
+        .expect("new")
+        .activation
+        .expect("enabled");
+    let file = FileSource::Document(&p).target(FileScope::Background);
+    let allows = |p: &Presenter| {
+        file.allows(
+            FileCommand::New,
+            FileSource::Document(p),
+            FileScope::Background,
+        )
+    };
+    p.source_command(&input(&p), SourceCommand::SelectAll)
+        .expect("select");
+    assert!(p.accepts_document_intent(new));
+    assert!(allows(&p));
+    let cut = p
+        .begin_clipboard(&input(&p), ClipboardCommand::Cut)
+        .expect("cut")
+        .expect("selected");
+    let reply = ClipboardReply::Written(cut.write().expect("text").to_owned());
+    mode(&mut p, 0);
+    mode(&mut p, 1);
+    assert!(matches!(
+        p.finish_clipboard(cut, reply),
+        Err(CommandError::Rejected(Rejection::Stale))
+    ));
+    assert_eq!(input(&p).text, SAMPLE);
+    p.mark_source(&input(&p), None, "draft", None)
+        .expect("mark");
+    let marked = input(&p);
+    assert!(!p.accepts_document_intent(new));
+    assert!(!allows(&p));
+    let fresh = p
+        .present()
+        .new_note
+        .expect("new")
+        .activation
+        .expect("fresh");
+    assert!(p.accepts_document_intent(fresh));
+    p.cancel_source(&marked).expect("still current");
+    assert!(p.accepts_document_intent(fresh));
+    assert_eq!(input(&p).text, SAMPLE);
+}
+
+#[test]
 fn old_view_switch_cannot_cancel_a_new_mark() {
     let mut p = source();
     let old = p.present().modes[0].activation.expect("note");

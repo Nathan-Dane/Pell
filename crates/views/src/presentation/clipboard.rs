@@ -36,7 +36,7 @@ pub enum ClipboardReply {
 }
 
 fn ambiguous(text: &str) -> bool {
-    text.is_empty() || text.contains(['\0', char::REPLACEMENT_CHARACTER])
+    text.is_empty() || text.contains(char::REPLACEMENT_CHARACTER)
 }
 
 impl Presenter {
@@ -71,7 +71,10 @@ impl Presenter {
             command,
             limit: limit - retained,
         };
-        if request.write().is_some_and(ambiguous) {
+        if request
+            .write()
+            .is_some_and(|text| ambiguous(text) || text.contains('\0'))
+        {
             editor.pane.message = Some(en::COPY_FAILED);
             return Err(Rejection::InvalidRange.into());
         }

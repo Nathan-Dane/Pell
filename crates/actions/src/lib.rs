@@ -1,5 +1,5 @@
 //! The shared mutation path. Callers must authorize access before dispatch.
-pub use pell_document::{Delta, EDITABLE_LIMIT, Rejection};
+pub use pell_document::{Delta, EDITABLE_LIMIT, Rejection, is_raw_control};
 use pell_document::{Document, Revision};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};

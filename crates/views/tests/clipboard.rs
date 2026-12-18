@@ -56,6 +56,31 @@ fn confirm(effect: ClipboardEffect<'_>) -> Option<String> {
 }
 
 #[test]
+fn unsupported_paste_preserves_reversed_selection_and_redo() {
+    let mut p = Presenter::temporary(b"", "ab".into());
+    p.replace_source(&input(&p), "x").expect("edit");
+    p.source_command(&input(&p), Undo).expect("undo");
+    p.source_command(&input(&p), Move(Direction::Next, false))
+        .expect("right");
+    p.source_command(&input(&p), Move(Direction::Previous, true))
+        .expect("reverse");
+    let before = input(&p);
+    assert_eq!(before.selection.head.byte, 0);
+    assert_eq!(before.selection.anchor.byte, 1);
+    for text in ["before\u{7}after", "a\u{b}b", "a\0b", "a\u{85}b"] {
+        assert!(exchange(&before, &mut p, Paste, |_| Some(text.into())).is_err());
+        assert!(status(&p).contains("unsupported control character"));
+        assert_eq!(input(&p).selection, before.selection);
+        assert_eq!(input(&p).text, "ab");
+        assert!(p.present().undo.activation.is_none());
+        assert!(p.present().redo.activation.is_some());
+    }
+    exchange(&before, &mut p, Paste, |_| Some("\t\r\n\r\n".into())).expect("valid paste");
+    assert_eq!(input(&p).text, "\t\r\n\r\nb");
+    assert!(!p.present().status_is_refusal);
+}
+
+#[test]
 fn copy_and_cut_require_a_selection_and_exact_confirmation() {
     for command in [Copy, Cut] {
         let mut p = source();

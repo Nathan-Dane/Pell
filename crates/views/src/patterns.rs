@@ -2,6 +2,9 @@
 use crate::{en, gallery_en::patterns as copy};
 use std::sync::Arc;
 
+/// Alternate labels of the same control, for reserving space across retries.
+pub const SAVE_LABELS: [&str; 2] = [copy::SAVE_AS, copy::RETRY];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Sample {
     Conflict,

@@ -31,6 +31,7 @@ mod icon;
 mod inspection;
 mod modal;
 mod new_note;
+mod patterns;
 mod viewport;
 use gpui::{
     Context, Div, FocusHandle, FontWeight, Render, Role, Stateful, Toggled, Window, div,
@@ -98,6 +99,7 @@ fn launch(title: &'static str, screen: Screen, files: Option<Files>) {
             buttons: Default::default(),
             press: None,
             modal_press: None,
+            patterns: None,
             note_focus: None,
             note_scroll: gpui::ScrollHandle::new(),
             focus,
@@ -138,6 +140,7 @@ struct Host {
     buttons: std::collections::HashMap<ControlId, FocusHandle>,
     press: Option<frame::Press>,
     modal_press: Option<modal::Press>,
+    patterns: Option<Box<patterns::Gallery>>,
     note_focus: Option<frame::NoteFocus>,
     note_scroll: gpui::ScrollHandle,
     focus: FocusHandle,
@@ -157,7 +160,10 @@ impl Host {
             .focused(cx)
             .is_none_or(|handle| !handle.is_rendered(window))
         {
-            if let Some(panel) = &self.panel {
+            if let Some(focus) = self.patterns.as_ref().and_then(|g| g.default_focus()) {
+                self.modal_press = None;
+                window.focus(focus, cx);
+            } else if let Some(panel) = &self.panel {
                 window.focus(
                     if panel.busy {
                         &self.focus
@@ -378,6 +384,7 @@ fn gallery_discard(
     }))
     .on_click(cx.listener(move |host, _, window, cx| {
         if host.dialog.is_none()
+            && !host.showing_pattern()
             && let Screen::Example(presenter) = &mut host.screen
             && let Some(id) = reset_gallery(presenter, intent)
         {
@@ -470,19 +477,6 @@ fn control_face(
     .child(label)
 }
 
-fn group(
-    tab_navigation: bool,
-    p: Palette,
-    controls: impl IntoIterator<Item = Control>,
-    cx: &Context<Host>,
-) -> Div {
-    island(p).children(
-        controls
-            .into_iter()
-            .map(|item| control(tab_navigation, p, item, cx)),
-    )
-}
-
 fn heading(title: &'static str) -> Stateful<Div> {
     div()
         .id("heading")
@@ -526,6 +520,7 @@ impl Render for Host {
                 if is_button_space(key)
                     && (host.panel.is_some()
                         || host.dialog.is_some()
+                        || host.showing_pattern()
                         || host
                             .buttons
                             .values()
@@ -534,7 +529,7 @@ impl Render for Host {
                     cx.stop_propagation();
                     return;
                 }
-                if host.new_shortcut(event, window, cx) {
+                if host.patterns.is_none() && host.new_shortcut(event, window, cx) {
                     return;
                 }
                 if !is_traversal(key) {
@@ -651,7 +646,14 @@ impl Host {
             return self.document_frame(p, view, input, window, cx);
         };
         let p = if view.dark { DARK } else { LIGHT };
-        let root = surface(p, &self.focus);
+        let gallery = self
+            .patterns
+            .get_or_insert_with(|| Box::new(patterns::Gallery::new(cx)));
+        let reveal = gallery.reveal_on_change(window, &self.buttons);
+        if let Some(view) = gallery.view() {
+            return self.pattern_card(view, p, reveal, window, cx);
+        }
+        let root = surface(p, &self.focus).track_scroll(&gallery.launch_scroll);
         let row = div().flex().flex_wrap().justify_between().gap_2();
         let section = |id: &'static str, label: &'static str| {
             div()
@@ -659,19 +661,36 @@ impl Host {
                 .text_color(rgb(p.quiet))
                 .child(gpui::text!(id = id, label))
         };
+        let scroll = gallery.launch_scroll.clone();
+        let mut group = |controls: Vec<Control>| {
+            let focus = controls
+                .iter()
+                .position(|item| reveal == Some(patterns::Key::Control(item.id)));
+            let row = island(p).children(
+                controls
+                    .into_iter()
+                    .map(|item| self.tracked_button(p, item, None, cx)),
+            );
+            row.when_some(focus, |row, i| patterns::reveal_control(row, i, &scroll))
+        };
+        let themes = group(Vec::from(*themes));
+        let commands_row = group(view.modes.into_iter().chain([view.undo]).collect());
+        let task_focus = [task.id, discard.id]
+            .iter()
+            .position(|&id| reveal == Some(patterns::Key::Control(id)));
+        let enabled = discard.activation.is_some().then_some(discard.id);
+        let reset = gallery_discard(self.tab_navigation, p, discard, cx)
+            .when_some(enabled, |button, id| {
+                button.track_focus(self.button_focus(id, cx))
+            });
         root.child(
             row.items_center()
                 .child(heading(title).text_size(px(28.)))
-                .child(group(self.tab_navigation, p, *themes, cx)),
+                .child(themes),
         )
         .child(section("help", help))
         .child(section("commands", commands))
-        .child(div().flex().child(group(
-            self.tab_navigation,
-            p,
-            view.modes.into_iter().chain([view.undo]),
-            cx,
-        )))
+        .child(div().flex().child(commands_row))
         .child(section("example", example))
         .child(
             div()
@@ -680,8 +699,12 @@ impl Host {
                 .items_center()
                 .gap_2()
                 .child(self.tracked_button(p, task, None, cx))
-                .child(island(p).child(gallery_discard(self.tab_navigation, p, discard, cx))),
+                .child(island(p).child(reset))
+                .when_some(task_focus, |row, i| {
+                    patterns::reveal_control(row, i, &scroll)
+                }),
         )
+        .child(self.pattern_launchers(p, reveal, cx))
     }
 }
 
@@ -693,7 +716,7 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.dialog.is_some() || self.panel.is_some() {
+        if self.dialog.is_some() || self.panel.is_some() || self.showing_pattern() {
             return;
         }
         if intent.is_new() {

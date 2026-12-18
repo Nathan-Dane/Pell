@@ -137,7 +137,7 @@ impl FileLifecycle {
         let FilePhase::Picking(kind) = self.phase else {
             return None;
         };
-        if picker.id != self.generation {
+        if picker.id != self.generation || picker.kind() != kind {
             return None;
         }
         match picker.picked(self.generation, source, selected) {
@@ -188,10 +188,13 @@ impl FileLifecycle {
         delivery: FileDelivery,
         source: FileSource<'_>,
     ) -> Option<Result<FileOutcome, FileError>> {
-        if !self.phase.is_busy() {
+        let FilePhase::Working { kind, ref path } = self.phase else {
+            return None;
+        };
+        if delivery.kind() != kind {
             return None;
         }
-        delivery.finish(self.generation, self.phase.path(), source)
+        delivery.finish(self.generation, Some(path), source)
     }
 
     fn complete(

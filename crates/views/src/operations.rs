@@ -183,6 +183,13 @@ impl FileError {
 }
 
 impl Picker {
+    fn kind(&self) -> FileKind {
+        match self.operation {
+            Operation::Read(_) => FileKind::Open,
+            Operation::Create(_) => FileKind::SaveAs,
+        }
+    }
+
     pub fn start(id: u64, source: FileSource<'_>, save: bool) -> Option<Self> {
         let operation = match source {
             FileSource::Document(p) if save => Operation::Create(p.draft()?),
@@ -256,6 +263,13 @@ impl FileJob {
 }
 
 impl FileDelivery {
+    fn kind(&self) -> FileKind {
+        match self.result {
+            Completed::Read(..) => FileKind::Open,
+            Completed::Create(..) => FileKind::SaveAs,
+        }
+    }
+
     /// Only a different operation keeps its busy state. A rejected result for
     /// this operation must leave the panel available for retry or cancellation.
     pub fn finish(

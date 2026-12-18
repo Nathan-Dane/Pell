@@ -613,6 +613,73 @@ mod lifecycle {
     }
 
     #[test]
+    fn opposite_kind_picker_cannot_consume_the_same_generation() {
+        let p = note("original");
+        let source = Document(&p);
+        for kind in [FileKind::Open, FileKind::SaveAs] {
+            let mut flow = FileLifecycle::default();
+            flow.open_menu();
+            let picker = flow.start_picker(kind, source).expect("picker");
+            let opposite = || {
+                Picker::start(flow.generation(), source, kind == FileKind::Open)
+                    .expect("opposite picker")
+            };
+            let (wrong_selection, wrong_failure) = (opposite(), opposite());
+            let selected = Ok::<_, ()>(Some("fresh".into()));
+            assert!(
+                flow.picked(wrong_selection, source, selected.clone())
+                    .is_none()
+            );
+            assert!(flow.picked(wrong_failure, source, Err(())).is_none());
+            assert!(matches!(flow.phase(), FilePhase::Picking(active) if *active == kind));
+            let Some(PickerCompletion::Job(job)) = flow.picked(picker, source, selected) else {
+                panic!("genuine picker selection")
+            };
+            assert_eq!(job.path(), Path::new("fresh"));
+            assert!(
+                matches!(flow.phase(), FilePhase::Working { kind: active, .. } if *active == kind)
+            );
+        }
+    }
+
+    #[test]
+    fn opposite_kind_delivery_cannot_consume_the_same_generation_and_path() {
+        let failures = Files {
+            inspect: |_| (FILES.inspect)("missing".into()),
+            save_new: |_, _| Err(ErrorKind::AlreadyExists.into()),
+        };
+        for kind in [FileKind::Open, FileKind::SaveAs] {
+            let mut p = note("original");
+            let mut flow = FileLifecycle::default();
+            flow.open_menu();
+            let genuine = select(&mut flow, Document(&p), kind, "fresh");
+            for files in [FILES, failures] {
+                let opposite = job(
+                    flow.generation(),
+                    Document(&p),
+                    kind == FileKind::Open,
+                    "fresh",
+                );
+                assert!(
+                    flow.deliver_document(opposite.execute(files), &mut p)
+                        .is_none()
+                );
+                assert!(flow.scope() == Busy);
+                assert_eq!(flow.phase().path(), Some(Path::new("fresh")));
+                assert!(p.destination().is_none());
+            }
+            match (kind, flow.deliver_document(genuine.execute(FILES), &mut p)) {
+                (FileKind::Open, Some(FileCompletion::Opened(_))) => {}
+                (FileKind::SaveAs, Some(FileCompletion::Saved)) => {
+                    assert_eq!(p.destination(), Some(Path::new("fresh")));
+                }
+                _ => panic!("genuine delivery completes"),
+            }
+            assert!(matches!(flow.phase(), FilePhase::Idle));
+        }
+    }
+
+    #[test]
     fn cancellation_and_late_picker_leave_the_restored_surface_alone() {
         let mut p = note("original");
         let mut flow = FileLifecycle::default();

@@ -165,7 +165,7 @@ impl Editor {
                         return;
                     }
                     host.editor.bounds = Some(bounds);
-                    host.editor.adopt_offset(&layout, metrics);
+                    host.editor.adopt_offset(layout, metrics);
                 });
             },
         )

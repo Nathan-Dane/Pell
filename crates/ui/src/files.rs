@@ -76,6 +76,7 @@ impl Host {
 
     fn begin_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.tab_navigation = false;
+        self.modal_press = None;
         self.file_serial += 1;
         let focus = cx.focus_handle().tab_stop(true);
         self.panel = Some(Panel {
@@ -278,6 +279,7 @@ impl Host {
             cx.stop_propagation();
             return;
         }
+        self.modal_press = None;
         let key = &event.keystroke;
         if key.key == "escape" {
             self.cancel_panel(window, cx);
@@ -333,8 +335,7 @@ impl Host {
                       command: Option<FileCommand>,
                       index: Option<usize>| {
             let handle = index.map_or(&panel.focus, |i| &panel.actions[i]);
-            button(self.tab_navigation, cx, p, key, label, ButtonKind::Normal)
-                .track_focus(handle)
+            let row = button(self.tab_navigation, cx, p, key, label, ButtonKind::Normal)
                 .w_full()
                 .flex_none()
                 .justify_between()
@@ -346,14 +347,14 @@ impl Host {
                             .text_color(rgb(p.quiet))
                             .child(text::KEYS[i]),
                     )
-                })
-                .on_click(cx.listener(move |host, _, window, cx| {
-                    if let Some(command) = command {
-                        host.run_file(target, command, window, cx);
-                    } else if host.panel.as_ref().is_some_and(|p| p.id == id) {
-                        host.cancel_panel(window, cx);
-                    }
-                }))
+                });
+            self.modal_action(row, key, handle, cx, move |host, window, cx| {
+                if let Some(command) = command {
+                    host.run_file(target, command, window, cx);
+                } else if host.panel.as_ref().is_some_and(|p| p.id == id) {
+                    host.cancel_panel(window, cx);
+                }
+            })
         };
         let path = panel.path.as_deref().or_else(|| match &self.screen {
             Screen::Example(p) => p.destination(),

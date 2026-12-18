@@ -29,6 +29,7 @@ mod files;
 mod frame;
 mod icon;
 mod inspection;
+mod modal;
 mod new_note;
 mod viewport;
 use gpui::{
@@ -96,6 +97,7 @@ fn launch(title: &'static str, screen: Screen, files: Option<Files>) {
             dialog: None,
             buttons: Default::default(),
             press: None,
+            modal_press: None,
             note_focus: None,
             note_scroll: gpui::ScrollHandle::new(),
             focus,
@@ -135,6 +137,7 @@ struct Host {
     // handles so cancellation can return to the exact invoking control.
     buttons: std::collections::HashMap<ControlId, FocusHandle>,
     press: Option<frame::Press>,
+    modal_press: Option<modal::Target>,
     note_focus: Option<frame::NoteFocus>,
     note_scroll: gpui::ScrollHandle,
     focus: FocusHandle,
@@ -147,6 +150,7 @@ impl Host {
     fn restore_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !window.is_window_active() {
             self.press = None;
+            self.modal_press = None;
             return;
         }
         if window
@@ -519,6 +523,7 @@ impl Render for Host {
                 if !is_traversal(key) {
                     return;
                 }
+                host.modal_press = None;
                 host.tab_navigation = true;
                 if key.modifiers.shift {
                     window.focus_prev(cx);

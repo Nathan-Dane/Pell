@@ -6,6 +6,8 @@ use pell_views::presentation::{CloseAnswer, CloseRequest};
 pub(super) struct Dialog {
     pub decision: Decision,
     pub cancel: FocusHandle,
+    save: FocusHandle,
+    discard: FocusHandle,
     previous: FocusHandle,
 }
 
@@ -15,6 +17,7 @@ impl Host {
             self.cancel_panel(window, cx);
             return;
         }
+        self.modal_press = None;
         self.press = None;
         self.end_input(window, cx);
         self.request_leave(Continuation::Close, None, window, cx);
@@ -73,6 +76,8 @@ impl Host {
         let dialog = self.dialog.insert(Dialog {
             decision,
             cancel: cx.focus_handle().tab_stop(true),
+            save: cx.focus_handle().tab_stop(true),
+            discard: cx.focus_handle().tab_stop(true),
             previous: window.focused(cx).unwrap_or_else(|| self.focus.clone()),
         });
         window.focus(&dialog.cancel, cx);
@@ -123,15 +128,14 @@ impl Host {
         let request = dialog.decision.request();
         let warning = dialog.decision.warning();
         let answer_button = |id: &'static str, label: &'static str, answer| {
-            let kind = match answer {
-                CloseAnswer::Cancel => ButtonKind::Normal,
-                CloseAnswer::Discard => ButtonKind::Destructive,
+            let (kind, focus) = match answer {
+                CloseAnswer::Cancel => (ButtonKind::Normal, &dialog.cancel),
+                CloseAnswer::Discard => (ButtonKind::Destructive, &dialog.discard),
             };
-            button(self.tab_navigation, cx, p, id, label, kind)
-                .on_click(cx.listener(move |host, _, window, cx| {
-                    host.answer_close(&request, answer, window, cx);
-                }))
-                .child(label)
+            let el = button(self.tab_navigation, cx, p, id, label, kind).child(label);
+            self.modal_action(el, id, focus, cx, move |host, window, cx| {
+                host.answer_close(&request, answer, window, cx);
+            })
         };
         // GPUI derives AccessKit node IDs from the full element path. A delayed
         // click on a retired Discard must never resolve to the next listener.
@@ -177,37 +181,32 @@ impl Host {
                                 .flex()
                                 .flex_wrap()
                                 .gap(px(2.))
-                                .child(
-                                    answer_button(
-                                        "cancel",
-                                        CloseRequest::CANCEL,
-                                        CloseAnswer::Cancel,
-                                    )
-                                    .track_focus(&dialog.cancel),
-                                )
+                                .child(answer_button(
+                                    "cancel",
+                                    CloseRequest::CANCEL,
+                                    CloseAnswer::Cancel,
+                                ))
                                 .when(self.files.is_some(), |row| {
-                                    row.child(
-                                        button(
-                                            self.tab_navigation,
-                                            cx,
-                                            p,
-                                            "save-before-close",
-                                            pell_views::presentation::files::labels::SAVE,
-                                            ButtonKind::Normal,
-                                        )
-                                        .child(pell_views::presentation::files::labels::SAVE)
-                                        .on_click(
-                                            cx.listener(move |host, _, window, cx| {
-                                                if host.panel.is_none()
-                                                    && host.dialog.as_ref().is_some_and(|d| {
-                                                        d.decision.request() == request
-                                                    })
-                                                {
-                                                    host.pick_file(true, window, cx);
-                                                }
-                                            }),
-                                        ),
+                                    let id = "save-before-close";
+                                    let label = pell_views::presentation::files::labels::SAVE;
+                                    let el = button(
+                                        self.tab_navigation,
+                                        cx,
+                                        p,
+                                        id,
+                                        label,
+                                        ButtonKind::Normal,
                                     )
+                                    .child(label);
+                                    row.child(self.modal_action(
+                                        el,
+                                        id,
+                                        &dialog.save,
+                                        cx,
+                                        |host, window, cx| {
+                                            host.pick_file(true, window, cx);
+                                        },
+                                    ))
                                 })
                                 .child(answer_button(
                                     "discard",

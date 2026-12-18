@@ -27,7 +27,7 @@ fn input(p: &Presenter) -> SourceInput {
 
 #[test]
 fn unsupported_controls_never_retarget_or_commit_a_replacement() {
-    let mut p = Presenter::temporary(b"", "ab".into());
+    let mut p = source();
     p.source_command(&input(&p), Move(Next, false))
         .expect("right");
     p.source_command(&input(&p), Move(Previous, true))
@@ -44,7 +44,7 @@ fn unsupported_controls_never_retarget_or_commit_a_replacement() {
         );
         assert!(p.present().status_is_refusal);
         assert_eq!(input(&p).selection, before.selection);
-        assert_eq!(input(&p).text, "ab");
+        assert_eq!(input(&p).text, SAMPLE);
         assert!(input(&p).marked.is_none());
     }
     p.mark_source(&before, Some(1..2), "x", None)
@@ -53,7 +53,7 @@ fn unsupported_controls_never_retarget_or_commit_a_replacement() {
     assert_eq!(p.insert_source(&marked, None, "y\u{b}z"), Err(InvalidRange));
     assert!(input(&p).marked.is_none());
     assert_eq!(input(&p).selection, before.selection);
-    assert_eq!(input(&p).text, "ab");
+    assert_eq!(input(&p).text, SAMPLE);
     assert!(p.present().status_is_refusal);
     assert!(p.present().undo.activation.is_none());
     assert!(p.request_close().is_none());

@@ -1,4 +1,6 @@
 //! Logical pixels and opaque sRGB colors shared by the kit.
+pub mod placement;
+
 pub const CONTROL_HEIGHT: f32 = 32.;
 pub const CONTROL_RADIUS: f32 = 8.;
 pub const ISLAND_INSET: f32 = 4.;

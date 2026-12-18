@@ -19,9 +19,9 @@ pub(super) fn elevated_card(id: impl Into<gpui::ElementId>, p: Palette) -> State
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Target {
-    scope: FileScope,
-    key: &'static str,
+pub(super) enum Target {
+    File(FileScope, &'static str),
+    Gallery(u64, super::patterns::Key),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -31,6 +31,13 @@ pub(super) struct Press {
 }
 
 impl Target {
+    fn current(self, host: &Host) -> bool {
+        match self {
+            Self::File(scope, _) => host.file_scope() == scope,
+            Self::Gallery(serial, _) => host.patterns.as_ref().is_some_and(|g| g.serial == serial),
+        }
+    }
+
     fn pointer(self) -> Press {
         Press {
             target: self,
@@ -86,10 +93,23 @@ impl Host {
         cx: &Context<Self>,
         activate: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> Stateful<Div> {
-        let target = Target {
-            scope: self.file_scope(),
-            key,
-        };
+        self.guarded_action(
+            button,
+            Target::File(self.file_scope(), key),
+            focus,
+            cx,
+            activate,
+        )
+    }
+
+    pub(super) fn guarded_action(
+        &self,
+        button: Stateful<Div>,
+        target: Target,
+        focus: &FocusHandle,
+        cx: &Context<Self>,
+        activate: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
         let host = cx.weak_entity();
         let destination = focus.clone();
         let keyboard = focus.clone();
@@ -98,27 +118,26 @@ impl Host {
             .track_focus(&focus)
             .capture_any_mouse_down(
                 cx.listener(move |host, event: &gpui::MouseDownEvent, _, _| {
-                    host.modal_press = (event.button == MouseButton::Left
-                        && host.file_scope() == target.scope)
+                    host.modal_press = (event.button == MouseButton::Left && target.current(host))
                         .then_some(target.pointer());
                 }),
             )
             .capture_key_down(cx.listener(move |host, event: &KeyDownEvent, window, _| {
                 let active = window.is_window_active()
                     && keyboard.is_focused(window)
-                    && host.file_scope() == target.scope;
+                    && target.current(host);
                 target.key_down(&mut host.modal_press, event, active);
             }))
             .on_a11y_action(gpui::accesskit::Action::Focus, move |_, window, cx| {
                 let _ = host.update(cx, |host, cx| {
-                    if host.file_scope() == target.scope && !destination.is_focused(window) {
+                    if target.current(host) && !destination.is_focused(window) {
                         host.modal_press = None;
                         window.focus(&destination, cx);
                     }
                 });
             })
             .on_click(cx.listener(move |host, event: &ClickEvent, window, cx| {
-                if host.file_scope() == target.scope
+                if target.current(host)
                     && (!event.is_keyboard() || window.is_window_active())
                     && target.accepts(&mut host.modal_press, event, focus.is_focused(window))
                 {
@@ -129,19 +148,20 @@ impl Host {
 }
 
 #[test]
+fn gallery_retry_rejects_the_previous_press_in_the_same_slot() {
+    let key = super::patterns::Key::Choice(pell_views::patterns::Action::SaveAs);
+    let mut pending = Some(Target::Gallery(1, key).pointer());
+    let retry = Target::Gallery(2, key);
+    let click = ClickEvent::Mouse(Default::default());
+    assert!(!retry.accepts(&mut pending, &click, true));
+    assert!(retry.accepts(&mut Some(retry.pointer()), &click, true));
+}
+
+#[test]
 fn modal_release_requires_the_original_focused_action() {
-    let cancel = Target {
-        scope: FileScope::Panel(1, None),
-        key: "cancel",
-    };
-    let other = Target {
-        key: "new",
-        ..cancel
-    };
-    let next = Target {
-        scope: FileScope::Panel(2, None),
-        ..cancel
-    };
+    let cancel = Target::File(FileScope::Panel(1, None), "cancel");
+    let other = Target::File(FileScope::Panel(1, None), "new");
+    let next = Target::File(FileScope::Panel(2, None), "cancel");
     let click = ClickEvent::Mouse(Default::default());
     let mut held = Some(cancel.pointer());
     assert!(!other.accepts(&mut held, &click, true));
@@ -155,10 +175,7 @@ fn modal_release_requires_the_original_focused_action() {
 
 #[test]
 fn modal_release_cannot_rearm_after_deactivation() {
-    let target = Target {
-        scope: FileScope::Panel(1, None),
-        key: "new",
-    };
+    let target = Target::File(FileScope::Panel(1, None), "new");
     let click = |button| {
         ClickEvent::Keyboard(gpui::KeyboardClickEvent {
             button,

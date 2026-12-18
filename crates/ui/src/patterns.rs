@@ -1,0 +1,234 @@
+//! Native bindings for the Controls gallery's synthetic decisions.
+mod card;
+use super::{ButtonKind, Host, Palette, button, island, modal};
+use gpui::{
+    Bounds, Context, Div, FocusHandle, Pixels, ScrollHandle, Size, Window, div, prelude::*, px,
+};
+use pell_views::patterns::{Action, Decision, Example, Sample, View};
+use std::collections::HashMap;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum Key {
+    Launcher(usize),
+    Choice(Action),
+}
+
+pub(super) struct Gallery {
+    examples: [Example; Sample::ALL.len()],
+    active: Option<usize>,
+    pub(super) serial: u64,
+    handles: HashMap<Key, FocusHandle>,
+    last_focus: Option<(Key, Size<Pixels>)>,
+    discard_row: usize,
+    announce: bool,
+    pub(super) launch_scroll: ScrollHandle,
+    scroll: ScrollHandle,
+}
+
+impl Gallery {
+    pub(super) fn new(cx: &Context<Host>) -> Self {
+        Self {
+            examples: Sample::ALL.map(Example::new),
+            active: None,
+            serial: 0,
+            handles: (0..Sample::ALL.len())
+                .map(|i| (Key::Launcher(i), cx.focus_handle().tab_stop(true)))
+                .collect(),
+            last_focus: None,
+            discard_row: 0,
+            announce: false,
+            launch_scroll: ScrollHandle::new(),
+            scroll: ScrollHandle::new(),
+        }
+    }
+
+    pub(super) fn view(&self) -> Option<View> {
+        self.examples[self.active?].view()
+    }
+
+    pub(super) fn default_focus(&self) -> Option<&FocusHandle> {
+        self.handles.get(&Key::Choice(self.view()?.preferred_focus))
+    }
+
+    // Leave wheel scrolling alone until the focused control or viewport changes.
+    pub(super) fn reveal_on_change(&mut self, window: &Window) -> Option<Key> {
+        let focused = self
+            .handles
+            .iter()
+            .find(|(_, handle)| handle.is_focused(window))
+            .map(|(&key, _)| (key, window.viewport_size()));
+        let previous = std::mem::replace(&mut self.last_focus, focused);
+        focused.filter(|_| previous != focused).map(|(key, _)| key)
+    }
+}
+
+impl Host {
+    pub(super) fn showing_pattern(&self) -> bool {
+        self.patterns.as_ref().is_some_and(|g| g.active.is_some())
+    }
+
+    fn launch_pattern(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let gallery = self.patterns.as_mut().expect("gallery launcher");
+        gallery.examples[index].reopen();
+        gallery.active = Some(index);
+        self.show_pattern(None, window, cx);
+    }
+
+    fn choose(&mut self, decision: &Decision, window: &mut Window, cx: &mut Context<Self>) {
+        let gallery = self.patterns.as_mut().expect("gallery decision");
+        let Some(index) = gallery.active else { return };
+        let row = if let Action::RequestDiscard(id) = decision.id() {
+            gallery
+                .view()
+                .and_then(|v| v.drafts.iter().position(|d| d.id == id))
+        } else {
+            None
+        };
+        if !gallery.examples[index].activate(decision) {
+            return;
+        }
+        if let Some(row) = row {
+            gallery.discard_row = row;
+        }
+        self.show_pattern(Some(decision.id()), window, cx);
+    }
+
+    fn show_pattern(
+        &mut self,
+        previous: Option<Action>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let gallery = self.patterns.as_mut().expect("gallery transition");
+        // Retire native hit targets and AccessKit paths even for identical retry failures.
+        gallery.serial += 1;
+        self.modal_press = None;
+        gallery.last_focus = None;
+        let retry_slot = matches!(previous, Some(Action::SaveAs | Action::RetryRead));
+        gallery.announce = previous.is_none() || retry_slot;
+        if !retry_slot {
+            self.tab_navigation = false;
+            gallery.scroll = ScrollHandle::new();
+        }
+        let key = if let Some(view) = gallery.view() {
+            for choice in &view.choices {
+                gallery
+                    .handles
+                    .entry(Key::Choice(choice.decision.id()))
+                    .or_insert_with(|| cx.focus_handle().tab_stop(true));
+            }
+            Key::Choice(next_focus(&view, previous, gallery.discard_row))
+        } else {
+            Key::Launcher(gallery.active.take().expect("dismissed example"))
+        };
+        window.focus(&gallery.handles[&key], cx);
+        cx.notify();
+    }
+
+    pub(super) fn pattern_launchers(
+        &self,
+        p: Palette,
+        reveal: Option<Key>,
+        cx: &Context<Self>,
+    ) -> Div {
+        let gallery = self.patterns.as_ref().expect("Controls gallery");
+        let mut row = island(p).flex_none();
+        for (index, sample) in Sample::ALL.into_iter().enumerate() {
+            let key = Key::Launcher(index);
+            let face = button(
+                self.tab_navigation,
+                cx,
+                p,
+                ("sample", index),
+                sample.label(),
+                ButtonKind::Normal,
+            )
+            .flex_none()
+            .child(sample.label());
+            row = row.child(self.guarded_action(
+                face,
+                modal::Target::Gallery(gallery.serial, key),
+                &gallery.handles[&key],
+                cx,
+                move |host, window, cx| host.launch_pattern(index, window, cx),
+            ));
+            if reveal == Some(key) {
+                row = reveal_child(row, index, &gallery.launch_scroll);
+            }
+        }
+        div()
+            .flex()
+            .flex_none()
+            .child(row.max_w_full().id(("launchers", gallery.serial)))
+    }
+}
+
+fn next_focus(view: &View, previous: Option<Action>, row: usize) -> Action {
+    match previous {
+        Some(Action::ConfirmDiscard(_)) => view
+            .drafts
+            .get(row)
+            .map(|draft| Action::RestoreCopy(draft.id))
+            .or_else(|| {
+                view.drafts
+                    .last()
+                    .map(|draft| Action::RequestDiscard(draft.id))
+            })
+            .unwrap_or(view.preferred_focus),
+        _ => view.preferred_focus,
+    }
+}
+
+fn reveal_child(row: Div, index: usize, scroll: &ScrollHandle) -> Div {
+    let scroll = scroll.clone();
+    row.on_children_prepainted(move |children, window, _| {
+        let delta = reveal_delta(children[index], scroll.bounds());
+        if delta != px(0.) {
+            let mut offset = scroll.offset();
+            offset.y += delta;
+            scroll.set_offset(offset);
+            window.request_animation_frame();
+        }
+    })
+}
+
+fn reveal_delta(action: Bounds<Pixels>, client: Bounds<Pixels>) -> Pixels {
+    let top = client.top() + px(4.);
+    let bottom = client.bottom() - px(4.) - action.size.height;
+    action.top().clamp(top, bottom.max(top)) - action.top()
+}
+
+#[test]
+fn gallery_focus_after_discard_follows_the_nearest_surviving_choice() {
+    use pell_views::patterns::DraftId::{Harbor, Island, Untitled};
+    let mut example = Example::new(Sample::Recovery);
+    for (row, id, expected) in [
+        (1, Island, Action::RestoreCopy(Untitled)),
+        (1, Untitled, Action::RequestDiscard(Harbor)),
+        (0, Harbor, Action::Done),
+    ] {
+        let confirm = Action::ConfirmDiscard(id);
+        for action in [Action::RequestDiscard(id), confirm] {
+            let choice = example
+                .view()
+                .expect("open example")
+                .choices
+                .into_iter()
+                .find(|c| c.decision.id() == action)
+                .expect("available action");
+            assert!(example.activate(&choice.decision));
+        }
+        let view = example.view().expect("remaining drafts or empty");
+        assert_eq!(next_focus(&view, Some(confirm), row), expected);
+    }
+}
+
+#[test]
+fn gallery_reveals_both_ends_of_a_short_card_after_resize() {
+    let bounds =
+        |y, height| Bounds::new(gpui::point(px(0.), px(y)), gpui::size(px(100.), px(height)));
+    let action = bounds(200., pell_design::CONTROL_HEIGHT);
+    assert_eq!(reveal_delta(action, bounds(52., 200.)), px(0.));
+    assert_eq!(reveal_delta(action, bounds(52., 150.)), px(-34.));
+    assert_eq!(reveal_delta(bounds(15., 32.), bounds(52., 150.)), px(41.));
+}

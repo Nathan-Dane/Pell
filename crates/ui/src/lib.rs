@@ -31,6 +31,7 @@ mod icon;
 mod inspection;
 mod modal;
 mod new_note;
+mod patterns;
 mod viewport;
 use gpui::{
     Context, Div, FocusHandle, FontWeight, Render, Role, Stateful, Toggled, Window, div,
@@ -98,6 +99,7 @@ fn launch(title: &'static str, screen: Screen, files: Option<Files>) {
             buttons: Default::default(),
             press: None,
             modal_press: None,
+            patterns: None,
             note_focus: None,
             note_scroll: gpui::ScrollHandle::new(),
             focus,
@@ -138,6 +140,7 @@ struct Host {
     buttons: std::collections::HashMap<ControlId, FocusHandle>,
     press: Option<frame::Press>,
     modal_press: Option<modal::Press>,
+    patterns: Option<Box<patterns::Gallery>>,
     note_focus: Option<frame::NoteFocus>,
     note_scroll: gpui::ScrollHandle,
     focus: FocusHandle,
@@ -157,7 +160,10 @@ impl Host {
             .focused(cx)
             .is_none_or(|handle| !handle.is_rendered(window))
         {
-            if let Some(panel) = &self.panel {
+            if let Some(focus) = self.patterns.as_ref().and_then(|g| g.default_focus()) {
+                self.modal_press = None;
+                window.focus(focus, cx);
+            } else if let Some(panel) = &self.panel {
                 window.focus(
                     if panel.busy {
                         &self.focus
@@ -378,6 +384,7 @@ fn gallery_discard(
     }))
     .on_click(cx.listener(move |host, _, window, cx| {
         if host.dialog.is_none()
+            && !host.showing_pattern()
             && let Screen::Example(presenter) = &mut host.screen
             && let Some(id) = reset_gallery(presenter, intent)
         {
@@ -524,6 +531,7 @@ impl Render for Host {
                 if is_button_space(key)
                     && (host.panel.is_some()
                         || host.dialog.is_some()
+                        || host.showing_pattern()
                         || host
                             .buttons
                             .values()
@@ -532,7 +540,7 @@ impl Render for Host {
                     cx.stop_propagation();
                     return;
                 }
-                if host.new_shortcut(event, window, cx) {
+                if host.patterns.is_none() && host.new_shortcut(event, window, cx) {
                     return;
                 }
                 if !is_traversal(key) {
@@ -649,7 +657,14 @@ impl Host {
             return self.document_frame(p, view, input, window, cx);
         };
         let p = if view.dark { DARK } else { LIGHT };
-        let root = surface(p, &self.focus);
+        let gallery = self
+            .patterns
+            .get_or_insert_with(|| Box::new(patterns::Gallery::new(cx)));
+        let reveal = gallery.reveal_on_change(window);
+        if let Some(view) = gallery.view() {
+            return self.pattern_card(view, p, reveal, window, cx);
+        }
+        let root = surface(p, &self.focus).track_scroll(&gallery.launch_scroll);
         let row = div().flex().flex_wrap().justify_between().gap_2();
         let section = |id: &'static str, label: &'static str| {
             div()
@@ -680,6 +695,7 @@ impl Host {
                 .child(self.tracked_button(p, task, None, cx))
                 .child(island(p).child(gallery_discard(self.tab_navigation, p, discard, cx))),
         )
+        .child(self.pattern_launchers(p, reveal, cx))
     }
 }
 
@@ -691,7 +707,7 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.dialog.is_some() || self.panel.is_some() {
+        if self.dialog.is_some() || self.panel.is_some() || self.showing_pattern() {
             return;
         }
         if intent.is_new() {

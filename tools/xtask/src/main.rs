@@ -43,12 +43,12 @@ fn allowed(name: &str) -> Option<&'static str> {
         | "xtask" => "",
         "platform" => "windows-caption clipboard",
         "storage" | "navigation" => "document",
-        "actions" => "document format-core",
+        "actions" => "document",
         "layout" => "actions settings",
         "ui" => "design platform views",
-        "views" => "layout navigation actions",
+        "views" => "navigation actions",
         "mcp" => "actions",
-        "desktop" => "actions ui views storage mcp format-core format-csv format-tsv",
+        "desktop" => "actions ui views storage format-core format-csv format-tsv",
         "gallery" => "ui views",
         "format-tabular" => "format-core",
         "format-csv" | "format-tsv" => "format-core format-tabular",
@@ -212,6 +212,22 @@ fn boundaries() {
     assert!(check_edge("ui", "pell-actions").is_err());
     assert!(check_edge("format-tabular", "pell-format-csv").is_err());
     assert!(check_edge("format-tsv", "pell-format-tabular").is_ok());
+}
+
+#[test]
+fn session_and_composition_boundaries() {
+    assert!(check_edge("actions", "pell-format-core").is_err());
+    assert!(check_edge("views", "pell-layout").is_err());
+    assert!(check_edge("desktop", "pell-mcp").is_err());
+
+    assert!(check_edge("actions", "pell-document").is_ok());
+    assert!(check_edge("views", "pell-actions").is_ok());
+    assert!(check_edge("views", "pell-navigation").is_ok());
+    assert!(check_edge("layout", "pell-actions").is_ok());
+    assert!(check_edge("layout", "pell-settings").is_ok());
+    assert!(check_edge("mcp", "pell-actions").is_ok());
+    assert!(check_edge("desktop", "pell-actions").is_ok());
+    assert!(check_edge("desktop", "pell-storage").is_ok());
 }
 
 #[test]

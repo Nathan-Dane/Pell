@@ -81,6 +81,25 @@ impl Host {
             .px_3()
             .py_2()
             .text_size(px(pell_design::LABEL_SIZE));
+        let listing = div()
+            .id("inspection")
+            .role(Role::Group)
+            .when(self.panel.is_none(), |el| {
+                el.track_focus(&self.buttons[&LISTING])
+            })
+            .border_2()
+            .border_color(gpui::transparent_black())
+            .when(self.tab_navigation, |el| {
+                el.focus(|el| el.border_color(rgb(p.focus)))
+            })
+            .size_full();
+        let listing = if view.spans.is_empty() {
+            listing
+                .aria_label(view.title)
+                .aria_description(view.status.clone())
+        } else {
+            listing
+        };
         if let Some((edit, notice)) = view.edit_copy {
             tools = tools
                 .child(island(p).child(action(edit).aria_description(notice)))
@@ -100,13 +119,7 @@ impl Host {
             if self.panel.is_some() || !self.buttons[&LISTING].is_focused(window) {
                 return viewport::mount(root, div().size_full()).child(tools);
             }
-            let placeholder = div()
-                .id("inspection")
-                .size_full()
-                .role(Role::Group)
-                .aria_label(view.title)
-                .track_focus(&self.buttons[&LISTING]);
-            return viewport::mount(root, placeholder).child(tools);
+            return viewport::mount(root, listing).child(tools);
         }
         let (label, text) = source_text(
             view.spans,
@@ -114,19 +127,8 @@ impl Host {
             view.raw_label,
             view.mixed_label,
         );
-        let listing = div()
-            .id("inspection")
-            .role(Role::Group)
+        let listing = listing
             .aria_label(label)
-            .when(self.panel.is_none(), |el| {
-                el.track_focus(&self.buttons[&LISTING])
-            })
-            .border_2()
-            .border_color(gpui::transparent_black())
-            .when(self.tab_navigation, |el| {
-                el.focus(|el| el.border_color(rgb(p.focus)))
-            })
-            .size_full()
             .min_h(px(0.))
             .min_w(px(0.))
             .overflow_scroll()

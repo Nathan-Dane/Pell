@@ -29,6 +29,7 @@ mod files;
 mod frame;
 mod icon;
 mod inspection;
+mod modal;
 mod new_note;
 mod viewport;
 use gpui::{
@@ -96,6 +97,7 @@ fn launch(title: &'static str, screen: Screen, files: Option<Files>) {
             dialog: None,
             buttons: Default::default(),
             press: None,
+            modal_press: None,
             note_focus: None,
             note_scroll: gpui::ScrollHandle::new(),
             focus,
@@ -135,6 +137,7 @@ struct Host {
     // handles so cancellation can return to the exact invoking control.
     buttons: std::collections::HashMap<ControlId, FocusHandle>,
     press: Option<frame::Press>,
+    modal_press: Option<modal::Press>,
     note_focus: Option<frame::NoteFocus>,
     note_scroll: gpui::ScrollHandle,
     focus: FocusHandle,
@@ -147,6 +150,7 @@ impl Host {
     fn restore_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !window.is_window_active() {
             self.press = None;
+            self.modal_press = None;
             return;
         }
         if window
@@ -513,12 +517,28 @@ impl Render for Host {
             .on_mouse_down_out(cx.listener(clear_focus_cues))
             .on_key_down(cx.listener(|host, event: &gpui::KeyDownEvent, window, cx| {
                 let key = &event.keystroke;
+                // Let the focused button arm first. On Windows, propagating
+                // Space to TranslateMessage can queue a character behind the
+                // release that restores the editor.
+                #[cfg(windows)]
+                if is_button_space(key)
+                    && (host.panel.is_some()
+                        || host.dialog.is_some()
+                        || host
+                            .buttons
+                            .values()
+                            .any(|button| button.is_focused(window)))
+                {
+                    cx.stop_propagation();
+                    return;
+                }
                 if host.new_shortcut(event, window, cx) {
                     return;
                 }
                 if !is_traversal(key) {
                     return;
                 }
+                host.modal_press = None;
                 host.tab_navigation = true;
                 if key.modifiers.shift {
                     window.focus_prev(cx);
@@ -531,6 +551,21 @@ impl Render for Host {
         #[cfg(windows)]
         self.sync_caption(window, cx);
         chrome::window(content, window, self.caption, self.islands)
+    }
+}
+
+#[cfg(any(windows, test))]
+fn is_button_space(key: &gpui::Keystroke) -> bool {
+    key.key == "space" && !key.modifiers.modified()
+}
+
+#[test]
+fn button_space_preserves_modified_shortcuts() {
+    assert!(is_button_space(
+        &gpui::Keystroke::parse("space").expect("space")
+    ));
+    for key in ["ctrl-space", "alt-space", "tab", "a"] {
+        assert!(!is_button_space(&gpui::Keystroke::parse(key).expect("key")));
     }
 }
 

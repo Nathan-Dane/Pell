@@ -1,8 +1,11 @@
 use pell_views::{
     operations::{
-        Continuation, CreateReceipt, Decision, FileDelivery, FileError, FileJob, FileOutcome,
+        Continuation, CreateReceipt, Decision,
+        FileCommand::{New, Open, SaveAs},
+        FileDelivery, FileError, FileJob, FileOutcome,
+        FileScope::{Background, Busy, Confirmation, Panel},
         FileSource::{self, Document},
-        Picker, Transition,
+        FileTarget, Picker, Transition,
     },
     presentation::{
         CloseAnswer::{Cancel, Discard},
@@ -70,6 +73,132 @@ fn open(p: &mut Presenter) -> Decision {
     };
     assert_eq!(decision.warning(), labels::REPLACE);
     decision
+}
+
+#[test]
+fn menu_and_shortcuts_keep_the_displayed_session_and_revision() {
+    let mut p = note("original");
+    let other = note("original");
+    let source = Document(&p);
+    let panel = Panel(1, None);
+    let menu = source.target(panel);
+    let shortcut = source.target(Background);
+    let displayed = FileTarget::displayed(
+        p.present()
+            .new_note
+            .expect("new")
+            .activation
+            .expect("enabled"),
+    );
+    let wrong = FileTarget::displayed(p.present().undo.activation.expect("undo"));
+    assert!(displayed.allows(New, source, Background));
+    assert!(!wrong.allows(New, source, Background));
+    for command in [New, Open, SaveAs] {
+        assert!(menu.allows(command, source, panel));
+        assert!(shortcut.allows(command, source, Background));
+        assert!(!menu.allows(command, Document(&other), panel));
+        assert!(!shortcut.allows(command, Document(&other), Background));
+        assert!(!shortcut.allows(command, source, panel));
+        assert!(!menu.allows(command, source, Panel(2, None)));
+        assert!(!menu.allows(command, source, Busy));
+    }
+
+    p.insert_source(&p.source_input().expect("input"), None, "!")
+        .expect("edit");
+    let edited = Document(&p);
+    assert!(!displayed.allows(New, edited, Background));
+    for command in [New, Open, SaveAs] {
+        assert!(!menu.allows(command, edited, panel));
+        assert!(!shortcut.allows(command, edited, Background));
+        assert!(edited.target(panel).allows(command, edited, panel));
+    }
+}
+
+#[test]
+fn file_shortcuts_survive_preedit_retirement_without_saving_the_mark() {
+    let mut p = note("original");
+    p.mark_source(&p.source_input().expect("input"), None, "日", None)
+        .expect("preedit");
+    let source = Document(&p);
+    let shortcut = source.target(Background);
+    assert!(p.draft().is_none());
+    for command in [New, Open, SaveAs] {
+        assert!(shortcut.allows(command, source, Background));
+    }
+    p.cancel_source(&p.source_input().expect("marked"))
+        .expect("retire");
+    let current = Document(&p);
+    for command in [New, Open, SaveAs] {
+        assert!(shortcut.allows(command, current, Background));
+    }
+    assert_eq!(p.draft().expect("draft").text(), "original");
+}
+
+#[test]
+fn sample_can_start_new_without_offering_a_picker() {
+    let sample = Presenter::source_fixture();
+    let source = Document(&sample);
+    let target = source.target(Background);
+    assert!(target.allows(New, source, Background));
+    assert!(!target.allows(Open, source, Background));
+    assert!(!target.allows(SaveAs, source, Background));
+}
+
+#[test]
+fn inspection_commands_follow_the_displayed_page_without_offering_save() {
+    let mut i = (FILES.inspect)("first".into());
+    let read = i.take_read().expect("initial").execute();
+    assert!(i.deliver(read));
+    let page = FileSource::Inspection(&i);
+    let targets = [Background, Panel(1, None)].map(|scope| (scope, page.target(scope)));
+    for (scope, target) in targets {
+        assert!(target.allows(New, page, scope));
+        assert!(target.allows(Open, page, scope));
+        assert!(!target.allows(SaveAs, page, scope));
+    }
+    i.activate(i.present().navigation[1].activation.expect("next"));
+    let next = FileSource::Inspection(&i);
+    for (scope, target) in targets {
+        for command in [New, Open] {
+            assert!(!target.allows(command, next, scope));
+            assert!(next.target(scope).allows(command, next, scope));
+        }
+    }
+}
+
+#[test]
+fn only_the_current_decision_can_start_or_retry_save_as() {
+    let mut p = note("original");
+    let shortcut = Document(&p).target(Background);
+    let menu = Document(&p).target(Panel(1, None));
+    let decision = open(&mut p);
+    let request = decision.request();
+    let source = Document(&p);
+    let dialog = Confirmation(request);
+    let retry = Panel(2, Some(request));
+    let save = source.target(dialog);
+    let again = source.target(retry);
+    for command in [New, Open, SaveAs] {
+        assert!(!shortcut.allows(command, source, dialog));
+        assert!(!menu.allows(command, source, Panel(1, None)));
+    }
+    for command in [New, Open] {
+        assert!(!save.allows(command, source, dialog));
+        assert!(!again.allows(command, source, retry));
+    }
+    assert!(save.allows(SaveAs, source, dialog));
+    assert!(!save.allows(SaveAs, source, retry));
+    assert!(again.allows(SaveAs, source, retry));
+    assert!(matches!(
+        decision.answer(&mut p, request, Cancel),
+        Transition::Stay
+    ));
+    let replacement = open(&mut p);
+    let fresh = Panel(2, Some(replacement.request()));
+    let source = Document(&p);
+    assert!(!again.allows(SaveAs, source, retry));
+    assert!(!again.allows(SaveAs, source, fresh));
+    assert!(source.target(fresh).allows(SaveAs, source, fresh));
 }
 
 #[test]
@@ -451,6 +580,11 @@ fn failed_create_keeps_staged_open_for_a_fresh_retry() {
     ));
     assert!(p.destination().is_none());
     assert!(p.pending_close() == Some(decision.request()));
+    let scope = Panel(1, Some(decision.request()));
+    let target = source.target(scope);
+    assert!(target.allows(SaveAs, source, scope));
+    assert!(!target.allows(Open, source, scope));
+    assert!(!target.allows(New, source, scope));
     let retry = job(2, source, true, "fresh").execute(FILES);
     let written = receipt(retry, 2, "fresh", &p);
     assert!(matches!(

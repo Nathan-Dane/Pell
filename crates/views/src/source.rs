@@ -73,7 +73,32 @@ impl Preedit {
     }
 }
 
+/// Tenths relative to the default text size.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Zoom(i8);
+
+impl Zoom {
+    pub fn larger(self) -> Self {
+        Self((self.0 + 1).min(10))
+    }
+
+    pub fn smaller(self) -> Self {
+        Self((self.0 - 1).max(-3))
+    }
+
+    pub fn factor(self) -> f32 {
+        1. + f32::from(self.0) / 10.
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Viewport {
+    pub reading: Anchor,
+    pub zoom: Zoom,
+}
+
 pub struct Pane {
+    viewport: Viewport,
     target: Target,
     selection: Selection,
     preedit: Option<Preedit>,
@@ -81,18 +106,38 @@ pub struct Pane {
 
 impl Pane {
     pub fn new(session: &Session) -> Self {
+        let start = Anchor {
+            byte: 0,
+            affinity: Affinity::After,
+        };
         Self {
+            viewport: Viewport {
+                reading: start,
+                zoom: Zoom::default(),
+            },
             preedit: None,
             target: Target {
                 pane: Arc::new(()),
                 generation: 0,
                 snapshot: session.snapshot(),
             },
-            selection: Selection::caret(Anchor {
-                byte: 0,
-                affinity: Affinity::After,
-            }),
+            selection: Selection::caret(start),
         }
+    }
+
+    pub fn viewport(&self, session: &Session) -> Result<Viewport, Rejection> {
+        if self.target.snapshot != session.snapshot() {
+            return Err(Rejection::Stale);
+        }
+        Ok(self.viewport)
+    }
+
+    pub fn set_viewport(&mut self, session: &Session, viewport: Viewport) -> Result<(), Rejection> {
+        if self.viewport(session)?.reading != viewport.reading {
+            viewport.reading.check(session.document().content())?;
+        }
+        self.viewport = viewport;
+        Ok(())
     }
 
     pub fn target(&self) -> Target {
@@ -239,6 +284,7 @@ impl Pane {
         self.check_target(session, target)?;
         let outcome = session.apply(target.snapshot, Edit::Replace { range, value })?;
         if let Some(delta) = outcome.delta() {
+            self.viewport.reading = self.viewport.reading.remap(delta)?;
             self.selection = Selection::caret(Anchor {
                 byte: delta.new.end,
                 affinity: Affinity::After,
@@ -264,7 +310,9 @@ impl Pane {
             return Err(Rejection::Stale);
         }
         if let Some(delta) = outcome.delta() {
-            self.selection = selection.remap(delta)?;
+            let selection = selection.remap(delta)?;
+            self.viewport.reading = self.viewport.reading.remap(delta)?;
+            self.selection = selection;
             self.target.snapshot = outcome.snapshot();
             self.preedit = None;
         }

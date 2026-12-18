@@ -1,4 +1,4 @@
-use super::{Editor, Insets, SourceInput};
+use super::{Anchor, Editor, Insets, SourceInput, at, line_height};
 use crate::Palette;
 use crate::frame::CLEAR;
 use gpui::{
@@ -6,7 +6,7 @@ use gpui::{
     size,
 };
 
-use pell_views::presentation::{SourceRow, source_rows};
+use pell_views::presentation::{SourceBinding, SourceRow, source_rows};
 use std::ops::Range;
 
 // Include the trailing boundary in the same nearest-position comparison as
@@ -131,6 +131,73 @@ fn describe(
     node.set_character_widths(widths);
 }
 
+/// Only the kit retains the partial row and the space before the first row.
+#[derive(Clone, Copy)]
+pub(super) struct ReadingPosition {
+    binding: SourceBinding,
+    pub height: Pixels,
+    row_top: Pixels,
+    row: usize,
+}
+
+impl ReadingPosition {
+    fn capture(
+        binding: SourceBinding,
+        y: Pixels,
+        padding: Pixels,
+        height: Pixels,
+        last: usize,
+    ) -> (Self, usize) {
+        let distance = y - padding;
+        let row = ((distance / height) as usize).min(last);
+        (
+            Self {
+                binding,
+                height,
+                row,
+                row_top: padding + height * row as f32,
+            },
+            row,
+        )
+    }
+
+    fn resolve(
+        self,
+        y: Pixels,
+        input: &SourceInput,
+        padding: Pixels,
+        height: Pixels,
+        mapped_row: impl FnOnce() -> usize,
+    ) -> Pixels {
+        if self.binding.same_binding(input.binding) {
+            if self.height == height {
+                return y;
+            }
+            // The committed anchor can lag a page or drag until paint.
+            self.restore(y, self.row, padding, height)
+        } else if input.marked.is_none() {
+            self.restore(y, mapped_row(), padding, height)
+        } else {
+            y
+        }
+    }
+
+    fn restore(self, y: Pixels, row: usize, padding: Pixels, height: Pixels) -> Pixels {
+        // Preserve the natural inset separately from a scrolled first row.
+        if y == px(0.) && row == 0 {
+            return px(0.);
+        }
+        // Include wheel or page movement since the last paint.
+        let within = y - self.row_top;
+        let scaled = if (row == 0 && within < px(0.)) || self.height == height {
+            within
+        } else {
+            height * (within / self.height)
+        };
+        padding + height * row as f32 + scaled
+    }
+}
+
 pub(super) struct Layout {
     palette: Palette,
     rows: Vec<Row>,
@@ -158,6 +225,8 @@ impl Layout {
         } else {
             "monospace"
         };
+        let zoom = input.viewport.zoom;
+        let font_size = px(14. * zoom.factor());
         let rows = source_rows(&input.text)
             .map(|source| {
                 let text = &input.text[source.start..source.end];
@@ -171,7 +240,7 @@ impl Layout {
                 };
                 let line = window.text_system().shape_line(
                     text.to_owned().into(),
-                    px(14. * editor.zoom.factor()),
+                    font_size,
                     &[run],
                     None,
                 );
@@ -184,7 +253,7 @@ impl Layout {
             .map(|row| row.line.width)
             .max()
             .unwrap_or_default();
-        let height = editor.zoom.line();
+        let height = line_height(zoom);
         let maximum = scroll_limit(bounds, insets, width, rows.len(), height);
         let mut layout = Self {
             palette,
@@ -195,9 +264,29 @@ impl Layout {
             height,
             offset: editor.offset,
         };
+        if let Some(previous) = editor.offset_metrics {
+            layout.offset.y = previous.resolve(
+                editor.offset.y,
+                input,
+                insets.start - insets.above,
+                height,
+                || layout.row(input.viewport.reading.byte),
+            );
+        }
         let caret = tracked_caret(editor.track_caret, input).map(|byte| layout.position(byte));
-        layout.offset = scroll_position(editor.offset, maximum, bounds, insets, caret, height);
+        layout.offset = scroll_position(layout.offset, maximum, bounds, insets, caret, height);
         layout
+    }
+
+    pub(super) fn reading_position(&self, binding: SourceBinding) -> (ReadingPosition, Anchor) {
+        let (position, index) = ReadingPosition::capture(
+            binding,
+            self.offset.y,
+            self.insets.start - self.insets.above,
+            self.height,
+            self.rows.len() - 1,
+        );
+        (position, at(self.rows[index].source.start))
     }
 
     fn row(&self, byte: usize) -> usize {
@@ -403,21 +492,74 @@ mod tests {
     }
 
     #[test]
+    fn zoom_then_page_or_drag_before_paint_converts_each_offset_once() {
+        let input = pell_views::presentation::Presenter::source_fixture()
+            .source_input()
+            .expect("source");
+        let padding = px(60.);
+        let old = px(24.);
+        let new = px(26.4);
+        let y = padding + old * 100.;
+        let (before, _) = ReadingPosition::capture(input.binding, y, padding, old, 200);
+        let zoomed = before.resolve(y, &input, padding, new, || 100);
+        let paged = page_offset(zoomed, px(9000.), 108, 120, new);
+        for offset in [paged, zoomed + px(7.)] {
+            let (metrics, row) = ReadingPosition::capture(input.binding, offset, padding, new, 200);
+            let pending = metrics.resolve(offset, &input, padding, new, || 100);
+            assert_eq!(pending, offset);
+            assert_eq!(
+                metrics.resolve(pending, &input, padding, old, || 100),
+                metrics.restore(offset, row, padding, old)
+            );
+        }
+    }
+
+    #[test]
+    fn reading_position_keeps_top_padding_partial_rows_and_detached_zoom() {
+        let input = pell_views::presentation::Presenter::source_fixture()
+            .source_input()
+            .expect("source");
+        let capture = |y| ReadingPosition::capture(input.binding, px(y), px(60.), px(24.), 50);
+        let (top, row) = capture(0.);
+        assert_eq!(row, 0);
+        assert_eq!(top.restore(px(0.), row, px(80.), px(48.)), px(0.));
+        let (first, row) = capture(60.);
+        assert_eq!(row, 0);
+        assert_eq!(first.restore(px(60.), row, px(80.), px(48.)), px(80.));
+        let (manual, row) = capture(306.);
+        assert_eq!(row, 10);
+        assert_eq!(manual.restore(px(306.), row, px(60.), px(24.)), px(306.));
+        // A wheel step arrived before the zoom frame.
+        assert_eq!(manual.restore(px(330.), row, px(60.), px(48.)), px(600.));
+        assert_eq!(manual.restore(px(282.), row, px(60.), px(48.)), px(504.));
+        // Two rows inserted above the reading anchor during a view switch.
+        let y = manual.restore(px(306.), row + 2, px(60.), px(48.));
+        assert_eq!(y, px(648.));
+        let bounds = Bounds::new(Point::default(), size(px(500.), px(400.)));
+        let maximum = point(px(0.), px(900.));
+        let offset = point(px(0.), y);
+        let adjust =
+            |caret| scroll_position(offset, maximum, bounds, Insets::default(), caret, px(48.));
+        assert_eq!(adjust(None), offset);
+        assert_eq!(adjust(Some(point(px(30.), -y))).y, px(0.));
+    }
+
+    #[test]
     fn zoom_limits_and_final_line_use_the_same_metrics() {
         let mut zoom = super::super::Zoom::default();
         for key in ["-", "+", "0"] {
             for _ in 0..15 {
-                zoom = zoom.change(key).expect("zoom key");
+                zoom = super::super::zoom_key(zoom, key).expect("zoom key");
             }
             let scale = match key {
                 "-" => 0.7,
                 "+" => 2.,
                 _ => 1.,
             };
-            assert_eq!(zoom.line(), px(HEIGHT * scale));
+            assert_eq!(line_height(zoom), px(HEIGHT * scale));
             let bounds = Bounds::new(Point::default(), size(px(430.), px(390.)));
-            let max = scroll_limit(bounds, Insets::default(), px(0.), 50, zoom.line());
-            assert_eq!(max.y, zoom.line() * 50. - bounds.size.height);
+            let max = scroll_limit(bounds, Insets::default(), px(0.), 50, line_height(zoom));
+            assert_eq!(max.y, line_height(zoom) * 50. - bounds.size.height);
         }
     }
 

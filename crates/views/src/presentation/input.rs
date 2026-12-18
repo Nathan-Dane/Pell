@@ -7,10 +7,13 @@ use pell_actions::HistoryCommand;
 use std::{ops::Range, sync::Arc};
 
 /// Capture when queuing input. Read again for every event, even before repaint.
-/// All byte offsets refer to the displayed text including any transient mark.
+/// Selection and mark offsets include transient text. The viewport always
+/// refers to committed UTF-8 bytes.
 #[derive(Clone)]
 pub struct SourceInput {
     pub label: &'static str,
+    pub viewport: super::Viewport,
+    pub binding: super::SourceBinding,
     pub text: String,
     pub selection: Selection,
     pub marked: Option<Range<usize>>,
@@ -85,6 +88,8 @@ impl Editor {
             start..start + mark.text().len()
         });
         Some(SourceInput {
+            viewport: self.pane.source.viewport(&self.session.actions).ok()?,
+            binding: super::SourceBinding::new(self.view_target()),
             label: if self.session.saved.is_some() {
                 en::SAVED_EDITOR
             } else if self.session.is_untitled() {

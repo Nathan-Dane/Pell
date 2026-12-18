@@ -279,8 +279,10 @@ impl Host {
             cx.stop_propagation();
             return;
         }
-        self.modal_press = None;
         let key = &event.keystroke;
+        if !super::repeated_activation(event) {
+            self.modal_press = None;
+        }
         if key.key == "escape" {
             self.cancel_panel(window, cx);
         } else if super::is_traversal(key) {

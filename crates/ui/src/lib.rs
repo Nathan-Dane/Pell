@@ -137,7 +137,7 @@ struct Host {
     // handles so cancellation can return to the exact invoking control.
     buttons: std::collections::HashMap<ControlId, FocusHandle>,
     press: Option<frame::Press>,
-    modal_press: Option<modal::Target>,
+    modal_press: Option<modal::Press>,
     note_focus: Option<frame::NoteFocus>,
     note_scroll: gpui::ScrollHandle,
     focus: FocusHandle,

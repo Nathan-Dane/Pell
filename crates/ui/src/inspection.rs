@@ -1,6 +1,6 @@
 use super::{Host, Palette, Screen, application, control, island, viewport};
 use gpui::{Context, Div, Role, Stateful, div, prelude::*, px, rgb};
-use pell_views::presentation::{InspectionView, SourceSpan};
+use pell_views::presentation::{Inspection, InspectionView, Intent, SourceSpan};
 use std::fmt::Write;
 
 pub(super) const LISTING: super::ControlId = ("inspection", 0);
@@ -10,6 +10,12 @@ const START_SPACE: f32 = 68.;
 fn page_step(height: gpui::Pixels) -> gpui::Pixels {
     let line = px(pell_design::SOURCE_LINE_HEIGHT);
     (height - px(END_SPACE + START_SPACE) - line).max(line)
+}
+
+pub(super) fn navigate(session: &mut Inspection, intent: Intent) -> bool {
+    let previous = session.page_id();
+    session.activate(intent);
+    session.page_id() != previous
 }
 
 impl Host {
@@ -40,6 +46,7 @@ impl Host {
         &self,
         p: Palette,
         mut view: InspectionView<'_>,
+        window: &gpui::Window,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         if self.panel.is_some() {
@@ -74,6 +81,25 @@ impl Host {
             .px_3()
             .py_2()
             .text_size(px(pell_design::LABEL_SIZE));
+        let listing = div()
+            .id("inspection")
+            .role(Role::Group)
+            .when(self.panel.is_none(), |el| {
+                el.track_focus(&self.buttons[&LISTING])
+            })
+            .border_2()
+            .border_color(gpui::transparent_black())
+            .when(self.tab_navigation, |el| {
+                el.focus(|el| el.border_color(rgb(p.focus)))
+            })
+            .size_full();
+        let listing = if view.spans.is_empty() {
+            listing
+                .aria_label(view.title)
+                .aria_description(view.status.clone())
+        } else {
+            listing
+        };
         if let Some((edit, notice)) = view.edit_copy {
             tools = tools
                 .child(island(p).child(action(edit).aria_description(notice)))
@@ -88,7 +114,12 @@ impl Host {
                 .child(badge.child(gpui::text!(view.status)));
         }
         if view.spans.is_empty() {
-            return viewport::mount(root, div().size_full()).child(tools);
+            // Keep the listing focus mounted across a slow read. Completion must
+            // not steal focus if the user moved elsewhere while waiting.
+            if self.panel.is_some() || !self.buttons[&LISTING].is_focused(window) {
+                return viewport::mount(root, div().size_full()).child(tools);
+            }
+            return viewport::mount(root, listing).child(tools);
         }
         let (label, text) = source_text(
             view.spans,
@@ -96,19 +127,8 @@ impl Host {
             view.raw_label,
             view.mixed_label,
         );
-        let listing = div()
-            .id("inspection")
-            .role(Role::Group)
+        let listing = listing
             .aria_label(label)
-            .when(self.panel.is_none(), |el| {
-                el.track_focus(&self.buttons[&LISTING])
-            })
-            .border_2()
-            .border_color(gpui::transparent_black())
-            .when(self.tab_navigation, |el| {
-                el.focus(|el| el.border_color(rgb(p.focus)))
-            })
-            .size_full()
             .min_h(px(0.))
             .min_w(px(0.))
             .overflow_scroll()
@@ -209,4 +229,30 @@ fn literal_escapes_and_labels_cannot_create_raw_rows() {
 fn inspection_pages_overlap_between_controls() {
     assert_eq!(page_step(px(390.)), px(138.));
     assert_eq!(page_step(px(200.)), px(24.));
+}
+
+#[test]
+fn only_accepted_page_changes_transfer_focus_to_the_listing() {
+    use pell_views::presentation::SourcePage;
+    let mut session = Inspection::new(|index| {
+        Ok(SourcePage {
+            offset: index,
+            spans: vec![SourceSpan::Text("x".into())],
+            editable: None,
+            more: index == 0,
+        })
+    });
+    for index in [1, 0] {
+        let response = session.take_read().expect("pending read").execute();
+        assert!(session.deliver(response));
+        let intent = session.present().navigation[index]
+            .activation
+            .expect("enabled");
+        assert!(navigate(&mut session, intent));
+        assert!(session.present().spans.is_empty());
+        assert!(!navigate(&mut session, intent));
+    }
+    let first = session.take_read().expect("return").execute();
+    assert!(session.deliver(first));
+    assert!(session.present().navigation[0].activation.is_none());
 }

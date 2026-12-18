@@ -27,6 +27,7 @@ mod close;
 mod editor;
 mod files;
 mod frame;
+mod gallery;
 mod icon;
 mod inspection;
 mod modal;
@@ -329,75 +330,6 @@ fn button(
         .active(|style| style.bg(rgb(p.pressed)))
 }
 
-fn gallery_reset_target(presenter: &Presenter) -> Option<(&'static str, usize)> {
-    if presenter.is_editable() {
-        return None;
-    }
-    let Content::Gallery { task, discard, .. } = presenter.present().content else {
-        return None;
-    };
-    discard.activation?;
-    task.activation?;
-    Some(task.id)
-}
-
-// A queued click after reset must not steal focus from another control.
-fn reset_gallery(presenter: &mut Presenter, intent: Intent) -> Option<(&'static str, usize)> {
-    let target = gallery_reset_target(presenter)?;
-    presenter.activate(intent);
-    Some(target)
-}
-
-fn gallery_discard(
-    tab_navigation: bool,
-    p: Palette,
-    item: Control,
-    cx: &Context<Host>,
-) -> Stateful<Div> {
-    // GPUI focuses the button (or its focusable parent) on mouse down, before
-    // click. The old enabled hitbox can still receive a press before redraw.
-    let Some(intent) = item.activation else {
-        return button(
-            tab_navigation,
-            cx,
-            p,
-            item.id,
-            item.label,
-            ButtonKind::Disabled,
-        )
-        .child(item.label);
-    };
-    button(
-        tab_navigation,
-        cx,
-        p,
-        item.id,
-        item.label,
-        ButtonKind::Destructive,
-    )
-    .capture_any_mouse_down(cx.listener(|host, _, window, _| {
-        if let Screen::Example(presenter) = &host.screen
-            && gallery_reset_target(presenter).is_none()
-        {
-            window.prevent_default();
-        }
-    }))
-    .on_click(cx.listener(move |host, _, window, cx| {
-        if host.dialog.is_none()
-            && !host.showing_pattern()
-            && let Screen::Example(presenter) = &mut host.screen
-            && let Some(id) = reset_gallery(presenter, intent)
-        {
-            // Discard leaves the tab order on this redraw.
-            if let Some(task) = host.buttons.get(&id) {
-                window.focus(task, cx);
-            }
-            cx.notify();
-        }
-    }))
-    .child(item.label)
-}
-
 fn control(tab_navigation: bool, p: Palette, item: Control, cx: &Context<Host>) -> Stateful<Div> {
     control_face(tab_navigation, p, item, None, cx)
 }
@@ -632,79 +564,12 @@ impl Host {
             return self.confirm_close(p, dialog, cx);
         }
         let view = presenter.present();
-        let Content::Gallery {
-            title,
-            themes,
-            help,
-            commands,
-            example,
-            task,
-            discard,
-        } = view.content
-        else {
+        if matches!(view.content, Content::Gallery { .. }) {
+            self.gallery_controls(view, window, cx)
+        } else {
             let input = presenter.source_input();
-            return self.document_frame(p, view, input, window, cx);
-        };
-        let p = if view.dark { DARK } else { LIGHT };
-        let gallery = self
-            .patterns
-            .get_or_insert_with(|| Box::new(patterns::Gallery::new(cx)));
-        let reveal = gallery.reveal_on_change(window, &self.buttons);
-        if let Some(view) = gallery.view() {
-            return self.pattern_card(view, p, reveal, window, cx);
+            self.document_frame(p, view, input, window, cx)
         }
-        let root = surface(p, &self.focus).track_scroll(&gallery.launch_scroll);
-        let row = div().flex().flex_wrap().justify_between().gap_2();
-        let section = |id: &'static str, label: &'static str| {
-            div()
-                .text_size(px(pell_design::LABEL_SIZE))
-                .text_color(rgb(p.quiet))
-                .child(gpui::text!(id = id, label))
-        };
-        let scroll = gallery.launch_scroll.clone();
-        let mut group = |controls: Vec<Control>| {
-            let focus = controls
-                .iter()
-                .position(|item| reveal == Some(patterns::Key::Control(item.id)));
-            let row = island(p).children(
-                controls
-                    .into_iter()
-                    .map(|item| self.tracked_button(p, item, None, cx)),
-            );
-            row.when_some(focus, |row, i| patterns::reveal_control(row, i, &scroll))
-        };
-        let themes = group(Vec::from(*themes));
-        let commands_row = group(view.modes.into_iter().chain([view.undo]).collect());
-        let task_focus = [task.id, discard.id]
-            .iter()
-            .position(|&id| reveal == Some(patterns::Key::Control(id)));
-        let enabled = discard.activation.is_some().then_some(discard.id);
-        let reset = gallery_discard(self.tab_navigation, p, discard, cx)
-            .when_some(enabled, |button, id| {
-                button.track_focus(self.button_focus(id, cx))
-            });
-        root.child(
-            row.items_center()
-                .child(heading(title).text_size(px(28.)))
-                .child(themes),
-        )
-        .child(section("help", help))
-        .child(section("commands", commands))
-        .child(div().flex().child(commands_row))
-        .child(section("example", example))
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .child(self.tracked_button(p, task, None, cx))
-                .child(island(p).child(reset))
-                .when_some(task_focus, |row, i| {
-                    patterns::reveal_control(row, i, &scroll)
-                }),
-        )
-        .child(self.pattern_launchers(p, reveal, cx))
     }
 }
 
@@ -799,31 +664,6 @@ impl Host {
             },
         )
     }
-}
-
-#[test]
-fn gallery_reset_targets_the_enabled_task_only_while_discard_is_available() {
-    use pell_views::presentation::Gallery;
-
-    let mut presenter = Presenter::gallery(Gallery::default());
-    let Content::Gallery { task, .. } = presenter.present().content else {
-        unreachable!()
-    };
-    presenter.activate(task.activation.expect("toggle task"));
-    let Content::Gallery { discard, .. } = presenter.present().content else {
-        unreachable!()
-    };
-    let intent = discard.activation.expect("discard changes");
-    assert_eq!(gallery_reset_target(&presenter), Some(task.id));
-    assert_eq!(reset_gallery(&mut presenter, intent), Some(task.id));
-    // A second mouse down can precede the disabled button's first frame.
-    assert_eq!(gallery_reset_target(&presenter), None);
-    assert_eq!(reset_gallery(&mut presenter, intent), None);
-    let Content::Gallery { task: reset, .. } = presenter.present().content else {
-        unreachable!()
-    };
-    assert_eq!(reset.id, task.id);
-    assert!(reset.activation.is_some());
 }
 
 #[test]

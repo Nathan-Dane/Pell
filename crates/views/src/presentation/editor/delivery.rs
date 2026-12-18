@@ -116,6 +116,104 @@ fn backwards(end: usize) -> Selection {
 }
 
 #[test]
+fn panes_recover_their_viewport_but_never_their_old_file_targets() -> Result<(), Rejection> {
+    use crate::operations::{FileCommand, FileScope, FileSource};
+    let mut p = Presenter::temporary(b"", "a\nb\nc".into());
+    let scope = FileScope::Background;
+    let files = FileSource::Document(&p).target(scope);
+    let draft = p.draft().expect("copy");
+    let original = input(&p);
+    p.zoom_source(&original, original.viewport.zoom.larger())?;
+    p.remember_source_row(&original, after(4))?;
+    assert!(p.accepts_draft(&draft));
+    assert!(files.allows(FileCommand::SaveAs, FileSource::Document(&p), scope));
+    assert!(p.request_close().is_none());
+    let a = input(&p);
+    assert_eq!(a.selection, original.selection);
+    assert_eq!(a.viewport.reading, after(4));
+    assert_eq!(a.viewport.zoom, original.viewport.zoom.larger());
+    let editor = p.checked_editor(&original)?;
+    let second = PaneState::new(&editor.session);
+    let first = editor.bind_source(second);
+    let b = input(&p);
+    assert_eq!(b.viewport, original.viewport);
+    p.remember_source_row(&b, after(2))?;
+    p.zoom_source(&b, b.viewport.zoom.smaller())?;
+    let other_files = FileSource::Document(&p).target(scope);
+    let second = p.checked_editor(&b)?.bind_source(first);
+    let returned = input(&p);
+    assert_eq!(returned.viewport, a.viewport);
+    assert!(!returned.binding.same_binding(a.binding));
+    for stale in [&a, &b] {
+        assert_eq!(
+            p.zoom_source(stale, original.viewport.zoom),
+            Err(Rejection::Stale)
+        );
+        assert_eq!(
+            p.remember_source_row(stale, after(0)),
+            Err(Rejection::Stale)
+        );
+    }
+    let source = FileSource::Document(&p);
+    for command in [FileCommand::Open, FileCommand::SaveAs, FileCommand::New] {
+        assert!(!files.allows(command, source, scope));
+        assert!(!other_files.allows(command, source, scope));
+        assert!(source.target(scope).allows(command, source, scope));
+    }
+    assert_eq!(input(&p).viewport, a.viewport);
+    p.checked_editor(&returned)?.bind_source(second);
+    assert_eq!(input(&p).viewport.reading, after(2));
+    assert_eq!(input(&p).viewport.zoom, original.viewport.zoom.smaller());
+    Ok(())
+}
+
+#[test]
+fn source_return_preserves_reading_but_new_and_open_start_fresh() -> Result<(), Rejection> {
+    let mut p = Presenter::source_fixture();
+    let start = input(&p);
+    let row = super::super::source_rows(&start.text)
+        .nth(1)
+        .expect("second row");
+    p.remember_source_row(&start, after(row.start))?;
+    p.zoom_source(&start, start.viewport.zoom.larger())?;
+    let saved = input(&p);
+    for _ in 0..2 {
+        let switch = p
+            .present()
+            .view_destination()
+            .expect("view")
+            .activation
+            .expect("switch");
+        p.activate(switch);
+    }
+    let returned = input(&p);
+    assert_eq!(returned.viewport, saved.viewport);
+    assert!(!returned.binding.same_binding(saved.binding));
+    p.mark_source(&returned, None, "mark\n", None)?;
+    assert_eq!(
+        p.remember_source_row(&input(&p), after(5)),
+        Err(Rejection::Stale)
+    );
+    p.cancel_source(&input(&p))?;
+    assert_eq!(input(&p).viewport, saved.viewport);
+    for mut replacement in [
+        Presenter::untitled(),
+        Presenter::temporary(b"", "new".into()),
+    ] {
+        let fresh = input(&replacement);
+        assert_eq!(fresh.viewport, start.viewport);
+        assert!(!fresh.binding.same_binding(start.binding));
+        assert_eq!(
+            replacement.zoom_source(&returned, saved.viewport.zoom),
+            Err(Rejection::Stale)
+        );
+        replacement.replace_source(&fresh, "x")?;
+        assert!(input(&replacement).binding.same_binding(fresh.binding));
+    }
+    Ok(())
+}
+
+#[test]
 fn displayed_history_expires_when_the_same_pane_returns() -> Result<(), Rejection> {
     let mut p = Presenter::untitled();
     p.replace_source(&input(&p), "a🌱")?;
@@ -154,6 +252,7 @@ fn displayed_history_expires_when_the_same_pane_returns() -> Result<(), Rejectio
 fn two_bindings_share_one_history_and_retire_only_displaced_marks() -> Result<(), Rejection> {
     let mut presenter = Presenter::temporary(b"", "aøz".into());
     let initial = presenter.source_input().expect("source");
+    presenter.remember_source_row(&initial, after(4))?;
     presenter.select_source(&initial, backwards(4))?;
     let selected = presenter.source_input().expect("selection");
     presenter.mark_source(&selected, Some(0..1), "日", None)?;
@@ -203,6 +302,7 @@ fn two_bindings_share_one_history_and_retire_only_displaced_marks() -> Result<()
 
     let reader = presenter.source_input().expect("restored");
     assert_eq!(reader.selection, backwards(6));
+    assert_eq!(reader.viewport.reading, after(6));
     let editor = presenter.checked_editor(&reader)?;
     let undo = editor.edit(
         editor.edit_target(),
@@ -211,6 +311,10 @@ fn two_bindings_share_one_history_and_retire_only_displaced_marks() -> Result<()
     writer.observe(&undo)?;
     assert_eq!(editor.session.text(), "aøz");
     assert!(!editor.session.actions.document().can_undo());
+    assert_eq!(
+        editor.input().expect("after undo").viewport.reading,
+        after(4)
+    );
     assert_eq!(editor.pane.source.selection(), backwards(4));
     assert_eq!(writer.source.selection(), Selection::caret(after(3)));
 

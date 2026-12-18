@@ -1,7 +1,7 @@
 use pell_actions::{Edit, Rejection, Session};
 use pell_views::source::{
     Affinity::{After, Before},
-    Anchor, Pane, Selection,
+    Anchor, Pane, Selection, Viewport, Zoom,
 };
 
 fn after(byte: usize) -> Anchor {
@@ -16,6 +16,77 @@ fn before(byte: usize) -> Anchor {
         byte,
         affinity: Before,
     }
+}
+
+#[test]
+fn reading_anchors_follow_the_same_edit_once_without_retargeting_input() -> Result<(), Rejection> {
+    let mut session = Session::new("a\r\n\u{1f331}z".into());
+    let mut writer = Pane::new(&session);
+    let mut reader = Pane::new(&session);
+    let queued = writer.target();
+    let original = session.snapshot();
+    let left = Viewport {
+        reading: before(0),
+        zoom: Zoom::default().smaller(),
+    };
+    let right = Viewport {
+        reading: after(3),
+        zoom: Zoom::default().larger(),
+    };
+    writer.set_viewport(&session, left)?;
+    reader.set_viewport(&session, right)?;
+    assert_eq!(
+        reader.set_viewport(
+            &session,
+            Viewport {
+                reading: after(4),
+                ..left
+            }
+        ),
+        Err(Rejection::InvalidRange)
+    );
+    assert_eq!(reader.viewport(&session)?, right);
+    assert_eq!(session.snapshot(), original);
+    assert!(!session.document().can_undo());
+
+    let insert = writer.replace(&mut session, &queued, "\u{65e5}\n")?;
+    assert_eq!(writer.viewport(&session)?, left);
+    assert_eq!(reader.viewport(&session), Err(Rejection::Stale));
+    assert_eq!(reader.set_viewport(&session, left), Err(Rejection::Stale));
+    reader.observe(&insert)?;
+    assert_eq!(reader.observe(&insert), Err(Rejection::Stale));
+    assert_eq!(
+        reader.viewport(&session)?,
+        Viewport {
+            reading: after(7),
+            ..right
+        }
+    );
+
+    let undo = session.apply(insert.snapshot(), Edit::Undo)?;
+    reader.observe(&undo)?;
+    writer.observe(&undo)?;
+    assert_eq!(reader.viewport(&session)?, right);
+    assert_eq!(writer.viewport(&session)?, left);
+    writer.set_viewport(&session, right)?;
+    let same = writer.replace(&mut session, &writer.target(), "")?;
+    assert!(same.delta().is_none());
+    reader.observe(&same)?;
+    assert_eq!(reader.viewport(&session)?, right);
+    assert_eq!(writer.viewport(&session)?, right);
+    assert!(session.document().can_redo());
+    let changed = writer.replace(&mut session, &writer.target(), "abc")?;
+    assert_eq!(writer.viewport(&session)?.reading, after(6));
+    reader.observe(&changed)?;
+    let revert = session.apply(changed.snapshot(), Edit::Undo)?;
+    writer.observe(&revert)?;
+    reader.observe(&revert)?;
+    let redo = session.apply(revert.snapshot(), Edit::Redo)?;
+    writer.observe(&redo)?;
+    reader.observe(&redo)?;
+    assert_eq!(writer.viewport(&session)?.reading, after(6));
+    assert_eq!(reader.viewport(&session)?.reading, after(6));
+    Ok(())
 }
 
 #[test]

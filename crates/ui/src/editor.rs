@@ -13,7 +13,8 @@ use gpui::{
 use layout::Layout;
 use native::Native;
 use pell_views::presentation::{
-    Affinity, Anchor, Direction, Presenter, Selection, SourceCommand, SourceInput, source_rows,
+    Affinity, Anchor, Direction, Presenter, Selection, SourceCommand, SourceInput, Zoom,
+    source_rows,
 };
 
 pub(super) struct Editor {
@@ -25,32 +26,23 @@ pub(super) struct Editor {
     insets: Insets,
     // Only an intentional scroll detaches the viewport from the caret.
     track_caret: bool,
-    zoom: Zoom,
+    painted: Option<layout::ReadingPosition>,
     preferred_x: Option<Pixels>,
     drag: Option<drag::Drag>,
     clipboard: Option<clipboard::Pending>,
 }
 
-#[derive(Clone, Copy, Default)]
-struct Zoom(i8);
+fn zoom_key(zoom: Zoom, key: &str) -> Option<Zoom> {
+    Some(match key {
+        "=" | "+" => zoom.larger(),
+        "-" => zoom.smaller(),
+        "0" => Zoom::default(),
+        _ => return None,
+    })
+}
 
-impl Zoom {
-    fn change(self, key: &str) -> Option<Self> {
-        Some(Self(match key {
-            "=" | "+" => (self.0 + 1).min(10),
-            "-" => (self.0 - 1).max(-3),
-            "0" => 0,
-            _ => return None,
-        }))
-    }
-
-    fn factor(self) -> f32 {
-        1. + f32::from(self.0) / 10.
-    }
-
-    fn line(self) -> Pixels {
-        px(pell_design::SOURCE_LINE_HEIGHT * self.factor())
-    }
+fn line_height(zoom: Zoom) -> Pixels {
+    px(pell_design::SOURCE_LINE_HEIGHT * zoom.factor())
 }
 
 impl Editor {
@@ -73,7 +65,7 @@ impl Editor {
             maximum: Default::default(),
             insets: Default::default(),
             track_caret: true,
-            zoom: Zoom::default(),
+            painted: None,
             preferred_x: None,
             drag: None,
             clipboard: None,
@@ -86,6 +78,7 @@ impl Editor {
         self.preferred_x = None;
         self.handler = None;
         self.bounds = None;
+        self.painted = None;
         self.maximum = Default::default();
         self.offset = Default::default();
         self.track_caret = true;
@@ -154,6 +147,16 @@ impl Editor {
                 }
                 layout.paint(&input, editor.active(window), window, cx);
                 entity.update(cx, |host, _| {
+                    if input.marked.is_none() {
+                        let (position, reading) = layout.reading_position(input.binding);
+                        if input.viewport.reading != reading
+                            && let Screen::Example(presenter) = &mut host.screen
+                            && presenter.remember_source_row(&input, reading).is_err()
+                        {
+                            return;
+                        }
+                        host.editor.painted = Some(position);
+                    }
                     host.editor.bounds = Some(bounds);
                     host.editor.offset = layout.offset;
                     host.editor.maximum = layout.maximum;
@@ -347,7 +350,11 @@ impl Host {
         if self.panel.is_some() || self.dialog.is_some() {
             return;
         }
-        let mut delta = event.delta.pixel_delta(self.editor.zoom.line());
+        let mut delta = event.delta.pixel_delta(
+            self.editor
+                .painted
+                .map_or_else(|| line_height(Zoom::default()), |p| p.height),
+        );
         if event.modifiers.shift && delta.x == px(0.) {
             delta = gpui::point(delta.y, px(0.));
         }
@@ -440,14 +447,17 @@ impl Host {
         if input.marked.is_some() {
             return;
         }
-        if shortcut && let Some(zoom) = self.editor.zoom.change(&key.key) {
-            self.editor.preferred_x = None;
-            self.editor.zoom = zoom;
-            self.editor.track_caret = true;
-            window.invalidate_character_coordinates();
+        if shortcut && let Some(zoom) = zoom_key(input.viewport.zoom, &key.key) {
+            if zoom != input.viewport.zoom
+                && let Screen::Example(presenter) = &mut self.screen
+                && presenter.zoom_source(&input, zoom).is_ok()
+            {
+                self.editor.preferred_x = None;
+                window.invalidate_character_coordinates();
+                cx.notify();
+            }
             window.prevent_default();
             cx.stop_propagation();
-            cx.notify();
             return;
         }
         let command = if shortcut {

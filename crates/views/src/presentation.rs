@@ -6,8 +6,9 @@ pub mod files;
 mod input;
 mod inspection;
 mod lines;
+mod viewport;
 pub use super::en::UNAVAILABLE;
-pub use super::source::{Affinity, Anchor, CommandError, Direction, Selection};
+pub use super::source::{Affinity, Anchor, CommandError, Direction, Selection, Viewport, Zoom};
 use super::{EditIntent, SAMPLE, en, gallery_en as gallery, task_marker};
 pub use clipboard::{ClipboardCommand, ClipboardReply, ClipboardRequest};
 pub use close::{CloseAnswer, CloseRequest};
@@ -19,6 +20,7 @@ pub use inspection::{
 pub use lines::{SourceRow, source_rows};
 pub use pell_actions::Rejection;
 use pell_actions::{HistoryCommand, Snapshot};
+pub use viewport::SourceBinding;
 
 #[derive(Default)]
 pub struct Gallery {

@@ -26,7 +26,7 @@ pub(super) struct Editor {
     insets: Insets,
     // Only an intentional scroll detaches the viewport from the caret.
     track_caret: bool,
-    painted: Option<layout::ReadingPosition>,
+    offset_metrics: Option<layout::ReadingPosition>,
     preferred_x: Option<Pixels>,
     drag: Option<drag::Drag>,
     clipboard: Option<clipboard::Pending>,
@@ -46,6 +46,15 @@ fn line_height(zoom: Zoom) -> Pixels {
 }
 
 impl Editor {
+    // Events can consume a newly zoomed layout before the next paint.
+    fn adopt_offset(&mut self, layout: &Layout, metrics: layout::ReadingPosition) -> bool {
+        let changed = self.offset != layout.offset;
+        self.offset = layout.offset;
+        self.offset_metrics = Some(metrics);
+        self.maximum = layout.maximum;
+        changed
+    }
+
     pub fn new(window: &mut Window, cx: &mut Context<Host>) -> Self {
         let focus = cx.focus_handle().tab_stop(true);
         cx.on_blur(&focus, window, Host::end_input).detach();
@@ -65,7 +74,7 @@ impl Editor {
             maximum: Default::default(),
             insets: Default::default(),
             track_caret: true,
-            painted: None,
+            offset_metrics: None,
             preferred_x: None,
             drag: None,
             clipboard: None,
@@ -78,7 +87,7 @@ impl Editor {
         self.preferred_x = None;
         self.handler = None;
         self.bounds = None;
-        self.painted = None;
+        self.offset_metrics = None;
         self.maximum = Default::default();
         self.offset = Default::default();
         self.track_caret = true;
@@ -147,19 +156,16 @@ impl Editor {
                 }
                 layout.paint(&input, editor.active(window), window, cx);
                 entity.update(cx, |host, _| {
-                    if input.marked.is_none() {
-                        let (position, reading) = layout.reading_position(input.binding);
-                        if input.viewport.reading != reading
-                            && let Screen::Example(presenter) = &mut host.screen
-                            && presenter.remember_source_row(&input, reading).is_err()
-                        {
-                            return;
-                        }
-                        host.editor.painted = Some(position);
+                    let (metrics, reading) = layout.reading_position(input.binding);
+                    if input.marked.is_none()
+                        && input.viewport.reading != reading
+                        && let Screen::Example(presenter) = &mut host.screen
+                        && presenter.remember_source_row(&input, reading).is_err()
+                    {
+                        return;
                     }
                     host.editor.bounds = Some(bounds);
-                    host.editor.offset = layout.offset;
-                    host.editor.maximum = layout.maximum;
+                    host.editor.adopt_offset(&layout, metrics);
                 });
             },
         )
@@ -352,7 +358,7 @@ impl Host {
         }
         let mut delta = event.delta.pixel_delta(
             self.editor
-                .painted
+                .offset_metrics
                 .map_or_else(|| line_height(Zoom::default()), |p| p.height),
         );
         if event.modifiers.shift && delta.x == px(0.) {
@@ -487,7 +493,7 @@ impl Host {
                     let Some(bounds) = self.editor.bounds else {
                         return;
                     };
-                    let layout = Layout::new(&input, bounds, &self.editor, window);
+                    let mut layout = Layout::new(&input, bounds, &self.editor, window);
                     let (byte, column, page_y) = layout.vertical(
                         input.selection.head.byte,
                         matches!(key.key.as_str(), "up" | "pageup"),
@@ -495,11 +501,12 @@ impl Host {
                         self.editor.preferred_x,
                     );
                     self.move_to(byte, mods.shift, window, cx);
-                    if let Some(y) = page_y
-                        && y != self.editor.offset.y
-                    {
-                        self.editor.offset.y = y;
-                        window.invalidate_character_coordinates();
+                    if let Some(y) = page_y {
+                        layout.offset.y = y;
+                        let (metrics, _) = layout.reading_position(input.binding);
+                        if self.editor.adopt_offset(&layout, metrics) {
+                            window.invalidate_character_coordinates();
+                        }
                     }
                     self.editor.preferred_x = Some(column);
                     self.editor.track_caret = true;

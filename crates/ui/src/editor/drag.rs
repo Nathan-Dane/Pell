@@ -113,8 +113,8 @@ impl Host {
             window.notify_text_selection_changed(&self.editor.focus);
         }
         self.editor.track_caret = false;
-        if self.editor.offset != layout.offset {
-            self.editor.offset = layout.offset;
+        let (metrics, _) = layout.reading_position(drag.input.binding);
+        if self.editor.adopt_offset(&layout, metrics) {
             window.invalidate_character_coordinates();
         }
         drag.input = after;

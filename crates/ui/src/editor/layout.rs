@@ -137,6 +137,7 @@ pub(super) struct ReadingPosition {
     binding: SourceBinding,
     pub height: Pixels,
     row_top: Pixels,
+    row: usize,
 }
 
 impl ReadingPosition {
@@ -153,10 +154,32 @@ impl ReadingPosition {
             Self {
                 binding,
                 height,
+                row,
                 row_top: padding + height * row as f32,
             },
             row,
         )
+    }
+
+    fn resolve(
+        self,
+        y: Pixels,
+        input: &SourceInput,
+        padding: Pixels,
+        height: Pixels,
+        mapped_row: impl FnOnce() -> usize,
+    ) -> Pixels {
+        if self.binding.same_binding(input.binding) {
+            if self.height == height {
+                return y;
+            }
+            // The committed anchor can lag a page or drag until paint.
+            self.restore(y, self.row, padding, height)
+        } else if input.marked.is_none() {
+            self.restore(y, mapped_row(), padding, height)
+        } else {
+            y
+        }
     }
 
     fn restore(self, y: Pixels, row: usize, padding: Pixels, height: Pixels) -> Pixels {
@@ -241,13 +264,14 @@ impl Layout {
             height,
             offset: editor.offset,
         };
-        if input.marked.is_none()
-            && let Some(previous) = editor.painted
-            && (!previous.binding.same_binding(input.binding) || previous.height != height)
-        {
-            let row = layout.row(input.viewport.reading.byte);
-            layout.offset.y =
-                previous.restore(editor.offset.y, row, insets.start - insets.above, height);
+        if let Some(previous) = editor.offset_metrics {
+            layout.offset.y = previous.resolve(
+                editor.offset.y,
+                input,
+                insets.start - insets.above,
+                height,
+                || layout.row(input.viewport.reading.byte),
+            );
         }
         let caret = tracked_caret(editor.track_caret, input).map(|byte| layout.position(byte));
         layout.offset = scroll_position(layout.offset, maximum, bounds, insets, caret, height);
@@ -465,6 +489,29 @@ mod tests {
         assert_eq!((b.x0, b.y0, b.x1, b.y1), (-12., 15., 54., 87.));
         assert_eq!(page_rows(px(249.), px(48.)), 4);
         assert_eq!(page_rows(px(1.), px(48.)), 1);
+    }
+
+    #[test]
+    fn zoom_then_page_or_drag_before_paint_converts_each_offset_once() {
+        let input = pell_views::presentation::Presenter::source_fixture()
+            .source_input()
+            .expect("source");
+        let padding = px(60.);
+        let old = px(24.);
+        let new = px(26.4);
+        let y = padding + old * 100.;
+        let (before, _) = ReadingPosition::capture(input.binding, y, padding, old, 200);
+        let zoomed = before.resolve(y, &input, padding, new, || 100);
+        let paged = page_offset(zoomed, px(9000.), 108, 120, new);
+        for offset in [paged, zoomed + px(7.)] {
+            let (metrics, row) = ReadingPosition::capture(input.binding, offset, padding, new, 200);
+            let pending = metrics.resolve(offset, &input, padding, new, || 100);
+            assert_eq!(pending, offset);
+            assert_eq!(
+                metrics.resolve(pending, &input, padding, old, || 100),
+                metrics.restore(offset, row, padding, old)
+            );
+        }
     }
 
     #[test]

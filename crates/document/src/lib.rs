@@ -5,6 +5,10 @@ use std::io::{self, Read};
 use std::ops::Range;
 pub use text::TextSnapshot;
 
+/// Application limit in UTF-8 bytes for an editable note, including any leading BOM.
+/// General document edits do not enforce this limit.
+pub const EDITABLE_LIMIT: usize = 8192;
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Revision(pub u64);
 

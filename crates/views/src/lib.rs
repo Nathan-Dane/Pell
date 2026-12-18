@@ -1,8 +1,13 @@
 //! Portable source panes and presentations of controlled samples. No general Markdown parsing.
 mod en;
-mod gallery_en;
 pub mod operations;
-pub mod patterns;
+pub mod patterns {
+    //! Synthetic gallery decisions. Keep one example per launcher to retain dismissed drafts.
+    pub use crate::presentation::gallery::patterns::{
+        Action, Choice, Decision, DraftId, Example, RecoveryDraft as Draft, SAVE_LABELS, Sample,
+        State, View,
+    };
+}
 pub mod presentation;
 pub mod source;
 use pell_actions::{Edit, EditOutcome, HistoryCommand, Rejection, Session, Snapshot};

@@ -1,5 +1,5 @@
-//! Synthetic gallery decisions. Keep one example per launcher to retain dismissed drafts.
-use crate::{en, gallery_en::patterns as copy};
+use super::en::patterns as copy;
+use crate::en;
 use std::sync::Arc;
 
 /// Alternate labels of the same control, for reserving space across retries.
@@ -36,7 +36,7 @@ pub enum DraftId {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Draft {
+pub struct RecoveryDraft {
     pub id: DraftId,
     pub name: &'static str,
     pub origin: &'static str,
@@ -94,7 +94,7 @@ pub struct View {
     pub title: &'static str,
     pub message: &'static str,
     pub error: Option<&'static str>,
-    pub drafts: Vec<Draft>,
+    pub drafts: Vec<RecoveryDraft>,
     /// Only available choices, in keyboard order.
     pub choices: Vec<Choice>,
     pub preferred_focus: Action,
@@ -122,7 +122,7 @@ impl View {
 pub struct Example {
     sample: Sample,
     state: Option<State>,
-    drafts: Vec<Draft>,
+    drafts: Vec<RecoveryDraft>,
     generation: Arc<()>,
 }
 

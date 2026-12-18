@@ -9,6 +9,11 @@ pub use text::TextSnapshot;
 /// General document edits do not enforce this limit.
 pub const EDITABLE_LIMIT: usize = 8192;
 
+/// Controls that require raw inspection and cannot be inserted into an editable note.
+pub fn is_raw_control(c: char) -> bool {
+    c.is_control() && !matches!(c, '\t' | '\r' | '\n')
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Revision(pub u64);
 

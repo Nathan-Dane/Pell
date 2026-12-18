@@ -138,6 +138,10 @@ impl Editor {
             });
             return Err(Rejection::InvalidRange);
         }
+        if value.contains(pell_actions::is_raw_control) {
+            self.pane.message = Some(en::UNSUPPORTED_CONTROL);
+            return Err(Rejection::InvalidRange);
+        }
         Ok(selection)
     }
 }

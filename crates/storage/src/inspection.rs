@@ -2,6 +2,7 @@
 
 mod reader;
 pub use pell_document::EDITABLE_LIMIT;
+pub(crate) use pell_document::is_raw_control;
 pub use reader::{Failure, Reader};
 
 use std::fs::File;
@@ -101,10 +102,6 @@ impl Page {
                 (start, span)
             })
     }
-}
-
-pub(crate) fn is_raw_control(c: char) -> bool {
-    c.is_control() && !matches!(c, '\t' | '\r' | '\n')
 }
 
 fn read_from(source: &mut (impl Read + Seek), offset: u64, limit: usize) -> io::Result<Page> {

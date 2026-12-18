@@ -1,5 +1,7 @@
 //! The original Controls gallery and its sample reset behavior.
-use super::{ButtonKind, Host, Screen, button, heading, island, patterns, surface};
+pub(super) mod patterns;
+
+use super::{ButtonKind, Host, Screen, button, heading, island, surface};
 use gpui::{Context, Div, Stateful, Window, div, prelude::*, px, rgb};
 use pell_design::{DARK, LIGHT, Palette};
 use pell_views::presentation::{Content, Control, Intent, Presentation, Presenter};

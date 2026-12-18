@@ -1,15 +1,13 @@
 use super::{Host, Palette, Screen, application, control, island, viewport};
 use gpui::{Context, Div, Role, Stateful, div, prelude::*, px, rgb};
+use pell_design::placement::INSPECTION;
 use pell_views::presentation::{Inspection, InspectionView, Intent, SourceSpan};
 use std::fmt::Write;
 
 pub(super) const LISTING: super::ControlId = ("inspection", 0);
-const END_SPACE: f32 = 160.;
-const START_SPACE: f32 = 68.;
 
 fn page_step(height: gpui::Pixels) -> gpui::Pixels {
-    let line = px(pell_design::SOURCE_LINE_HEIGHT);
-    (height - px(END_SPACE + START_SPACE) - line).max(line)
+    px(INSPECTION.page_step(height.into(), pell_design::SOURCE_LINE_HEIGHT))
 }
 
 pub(super) fn navigate(session: &mut Inspection, intent: Intent) -> bool {
@@ -162,7 +160,7 @@ impl Host {
             .flex()
             .flex_col()
             .items_start()
-            .child(div().flex_none().h(px(START_SPACE)))
+            .child(div().flex_none().h(px(INSPECTION.start)))
             .child(
                 div()
                     .flex_none()
@@ -174,13 +172,13 @@ impl Host {
             .child(
                 div()
                     .flex_none()
-                    .pl(px(16.))
-                    .pr(px(16.))
+                    .pl(px(INSPECTION.side))
+                    .pr(px(INSPECTION.side))
                     .whitespace_nowrap()
                     .line_height(px(pell_design::SOURCE_LINE_HEIGHT))
                     .child(gpui::text!(text)),
             )
-            .child(div().flex_none().h(px(END_SPACE)));
+            .child(div().flex_none().h(px(INSPECTION.end)));
         viewport::mount(root, listing).child(tools)
     }
 }

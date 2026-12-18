@@ -6,12 +6,11 @@ use gpui::{
 use pell_design::{CONTROL_HEIGHT, ISLAND_INSET, NOTE_LINE_HEIGHT, NOTE_SIZE};
 use pell_views::presentation::{Content, Intent, Line, Presentation, Presenter, SourceInput};
 
-const EDGE: f32 = 14.;
-pub(super) const TOP: f32 = 11.;
-const GAP: f32 = 10.;
-pub(super) use super::viewport::CLEAR;
-const NOTE_MEASURE: f32 = 596.;
-pub(super) const GROUP: f32 = CONTROL_HEIGHT + 2. * ISLAND_INSET;
+use super::viewport::mount;
+pub(super) use super::viewport::{CLEAR, Insets};
+use pell_design::placement::{self, EDGE};
+pub(super) use pell_design::placement::{GROUP, TOP};
+
 pub(super) const IDENTITY: f32 = 96.;
 const TASK_FOCUS_GAP: f32 = 4.;
 const MESSAGE_PAD: f32 = 10.;
@@ -20,9 +19,6 @@ const MESSAGE_SIZE: f32 = 12.;
 const MESSAGE_INSET: f32 = 8.;
 const HISTORY_WIDTH: f32 = 2. * CONTROL_HEIGHT + super::BUTTON_GAP + 2. * ISLAND_INSET;
 
-pub(super) use super::viewport::Insets;
-use super::viewport::mount;
-
 struct Frame {
     insets: Insets,
     history_left: Pixels,
@@ -30,32 +26,17 @@ struct Frame {
 }
 
 fn arrange(client: Size<Pixels>, has_view: bool, history: Pixels, message: Size<Pixels>) -> Frame {
-    let edge = px(EDGE);
-    let center = (client.width - history) / 2.;
-    let limit = client.width - edge - message.width - px(GAP) - history;
-    let (history_left, history_bottom) = if limit < edge {
-        (center, edge + message.height + px(GAP))
-    } else {
-        (center.min(limit), edge)
-    };
-    let above = px(CLEAR) + if has_view { px(TOP + GROUP) } else { px(0.) };
-    let below = (history_bottom + px(GROUP)).max(edge + message.height) + px(CLEAR);
-    let start = (client.width * 0.085).clamp(px(89.), px(116.));
-    let end = px(132.);
-    // No panels or gutter. Measure from both window edges, never from
-    // the space left between caption controls.
-    let measure =
-        (client.width * if client.width <= px(930.) { 0.84 } else { 0.82 }).min(px(NOTE_MEASURE));
+    let layout = placement::document(
+        client.width.into(),
+        has_view,
+        history.into(),
+        message.width.into(),
+        message.height.into(),
+    );
     Frame {
-        insets: Insets {
-            side: (client.width - measure) / 2.,
-            start: start.max(above),
-            end: end.max(below),
-            above,
-            below,
-        },
-        history_left,
-        history_bottom,
+        insets: layout.insets.into(),
+        history_left: px(layout.history_left),
+        history_bottom: px(layout.history_bottom),
     }
 }
 
@@ -73,7 +54,7 @@ fn label_width(window: &Window, text: &'static str, run: &gpui::TextRun) -> Pixe
 }
 
 fn fits_inline(width: Pixels, message: Pixels) -> bool {
-    message + px(EDGE + GAP) <= (width - px(HISTORY_WIDTH)) / 2.
+    placement::fits_inline(width.into(), HISTORY_WIDTH, message.into())
 }
 
 fn measure_message(
@@ -85,13 +66,14 @@ fn measure_message(
     let mut runs = labels.map(|text| style.to_run(text.len()));
     runs[0].font.weight = status_weight;
     let pad = px(2. * MESSAGE_PAD);
-    let available = (window.viewport_size().width - px(2. * EDGE) - pad).max(px(1.));
+    let width = window.viewport_size().width;
+    let available = px(placement::notice_wrap_width(width.into(), pad.into()));
     let inline = label_width(window, labels[0], &runs[0])
         + label_width(window, "·", &style.to_run("·".len()))
         + label_width(window, labels[1], &runs[1])
         + px(12.)
         + pad;
-    if fits_inline(window.viewport_size().width, inline) {
+    if fits_inline(width, inline) {
         return (size(inline, px(MESSAGE_LINE + 2. * MESSAGE_INSET)), true);
     }
     let mut width = px(0.);
@@ -919,6 +901,36 @@ mod tests {
         assert_eq!(delta(20.), px(47.));
         assert_eq!(delta(200.), px(0.));
         assert_eq!(delta(320.), px(-36.));
+    }
+
+    #[test]
+    fn caption_exclusions_leave_the_full_client_measure_intact() {
+        use crate::chrome::Chrome;
+        use pell_platform::Caption;
+
+        for width in [430.5, 740.25, 5120.] {
+            let client = size(px(width), px(390.));
+            let layout = || arrange(client, false, px(HISTORY_WIDTH), size(px(148.), px(48.)));
+            let base = layout();
+            for caption in [
+                Caption::TrafficLights,
+                Caption::Overlay {
+                    right: px(138.5),
+                    height: px(80.25),
+                },
+            ] {
+                let chrome = Chrome::layout(caption, client.width);
+                let mut frame = layout();
+                frame.insets.clear_top(chrome.depth);
+                assert_eq!(frame.insets.side, base.insets.side);
+                assert_eq!(frame.history_left, base.history_left);
+                assert_eq!(frame.insets.above, chrome.depth + px(CLEAR));
+                assert_eq!(
+                    frame.insets.start,
+                    base.insets.start.max(frame.insets.above)
+                );
+            }
+        }
     }
 
     #[test]

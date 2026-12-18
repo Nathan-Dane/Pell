@@ -509,11 +509,13 @@ impl Render for Host {
         #[cfg(target_os = "macos")]
         if !window.is_fullscreen() {
             let left = self.chrome(window).edge
-                + px(if window.viewport_size().width <= px(630.) {
-                    5.
-                } else {
-                    8.
-                });
+                + px(
+                    if window.viewport_size().width <= px(pell_design::placement::COMPACT_WIDTH) {
+                        5.
+                    } else {
+                        8.
+                    },
+                );
             if self.lights != Some(left) {
                 self.lights = Some(left);
                 window.set_traffic_light_position(gpui::point(left, px(24.)));

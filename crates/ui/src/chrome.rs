@@ -4,6 +4,7 @@ use super::{
     window_palette,
 };
 use gpui::{Div, MouseButton, Pixels, Stateful, Window, div, prelude::*, px, rgb};
+use pell_design::placement;
 use pell_platform::Caption;
 
 const HEIGHT: f32 = 48.;
@@ -97,15 +98,14 @@ impl Chrome {
     }
 
     pub(super) fn layout(caption: Caption, width: Pixels) -> Self {
-        let (edge, gap, button) = if width <= px(630.) {
-            (4., 3., 26.)
-        } else if width <= px(930.) {
-            (10., 7., 30.)
-        } else {
-            (14., 10., 32.)
-        };
+        let placement::Header { edge, gap, button } = placement::header(width.into());
         let leading = px(if caption == Caption::TrafficLights {
-            edge + LIGHTS + if width <= px(630.) { 10. } else { 16. }
+            edge + LIGHTS
+                + if width <= px(placement::COMPACT_WIDTH) {
+                    10.
+                } else {
+                    16.
+                }
         } else {
             0.
         });

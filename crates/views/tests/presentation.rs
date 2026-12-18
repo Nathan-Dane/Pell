@@ -307,6 +307,52 @@ fn queued_input_expires_on_exit_selection_and_edit() {
 }
 
 #[test]
+fn source_only_projection_preserves_status_and_history_during_preedit() {
+    let mut p = Presenter::untitled();
+    let committed = "e\u{301}🌱\r\n";
+    p.replace_source(&input(&p), committed).expect("edit");
+    let before = p.present();
+    let Content::Source {
+        status,
+        redo: control,
+    } = before.content
+    else {
+        panic!("expected source");
+    };
+    assert_eq!(status, "8,192 byte limit");
+    assert!(before.modes.is_empty());
+    assert!(before.undo.activation.is_some());
+    assert!(control.activation.is_none());
+
+    p.mark_source(&input(&p), None, "日本", None)
+        .expect("preedit");
+    let during = p.present();
+    assert!(matches!(
+        during.content,
+        Content::Source {
+            status: "8,192 byte limit",
+            ..
+        }
+    ));
+    assert!(!during.status_is_refusal);
+    assert!(during.undo.activation.is_none());
+    let marked = input(&p);
+    assert_eq!(marked.text, format!("{committed}日本"));
+    assert_eq!(
+        marked.marked,
+        Some(committed.len()..committed.len() + "日本".len())
+    );
+
+    p.cancel_source(&marked).expect("cancel preedit");
+    assert_eq!(input(&p).text, committed);
+    assert!(input(&p).marked.is_none());
+    undo(&mut p);
+    assert!(input(&p).text.is_empty());
+    redo(&mut p);
+    assert_eq!(input(&p).text, committed);
+}
+
+#[test]
 fn only_fixture_checkbox_changes_allow_note() {
     let mut p = source();
     let checked = SAMPLE.replace("[ ]", "[x]");

@@ -9,6 +9,7 @@ use std::collections::HashMap;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Key {
+    Control(super::ControlId),
     Launcher(usize),
     Choice(Action),
 }
@@ -51,12 +52,23 @@ impl Gallery {
     }
 
     // Leave wheel scrolling alone until the focused control or viewport changes.
-    pub(super) fn reveal_on_change(&mut self, window: &Window) -> Option<Key> {
+    pub(super) fn reveal_on_change(
+        &mut self,
+        window: &Window,
+        controls: &HashMap<super::ControlId, FocusHandle>,
+    ) -> Option<Key> {
         let focused = self
             .handles
             .iter()
             .find(|(_, handle)| handle.is_focused(window))
-            .map(|(&key, _)| (key, window.viewport_size()));
+            .map(|(&key, _)| key)
+            .or_else(|| {
+                controls
+                    .iter()
+                    .find(|(_, handle)| handle.is_focused(window))
+                    .map(|(&id, _)| Key::Control(id))
+            })
+            .map(|key| (key, window.viewport_size()));
         let previous = std::mem::replace(&mut self.last_focus, focused);
         focused.filter(|_| previous != focused).map(|(key, _)| key)
     }
@@ -153,7 +165,7 @@ impl Host {
                 move |host, window, cx| host.launch_pattern(index, window, cx),
             ));
             if reveal == Some(key) {
-                row = reveal_child(row, index, &gallery.launch_scroll);
+                row = reveal_control(row, index, &gallery.launch_scroll);
             }
         }
         div()
@@ -179,10 +191,21 @@ fn next_focus(view: &View, previous: Option<Action>, row: usize) -> Action {
     }
 }
 
+pub(super) fn reveal_control(row: Div, index: usize, scroll: &ScrollHandle) -> Div {
+    reveal(row, index, scroll, px(52.))
+}
+
 fn reveal_child(row: Div, index: usize, scroll: &ScrollHandle) -> Div {
+    reveal(row, index, scroll, px(0.))
+}
+
+fn reveal(row: Div, index: usize, scroll: &ScrollHandle, clearance: Pixels) -> Div {
     let scroll = scroll.clone();
     row.on_children_prepainted(move |children, window, _| {
-        let delta = reveal_delta(children[index], scroll.bounds());
+        let mut client = scroll.bounds();
+        client.origin.y += clearance;
+        client.size.height -= clearance;
+        let delta = reveal_delta(children[index], client);
         if delta != px(0.) {
             let mut offset = scroll.offset();
             offset.y += delta;
@@ -193,6 +216,11 @@ fn reveal_child(row: Div, index: usize, scroll: &ScrollHandle) -> Div {
 }
 
 fn reveal_delta(action: Bounds<Pixels>, client: Bounds<Pixels>) -> Pixels {
+    // An opening window can briefly be smaller than one control. Scrolling
+    // then would carry an arbitrary offset into the first usable frame.
+    if client.size.height < action.size.height + px(8.) {
+        return px(0.);
+    }
     let top = client.top() + px(4.);
     let bottom = client.bottom() - px(4.) - action.size.height;
     action.top().clamp(top, bottom.max(top)) - action.top()
@@ -228,6 +256,8 @@ fn gallery_reveals_both_ends_of_a_short_card_after_resize() {
     let bounds =
         |y, height| Bounds::new(gpui::point(px(0.), px(y)), gpui::size(px(100.), px(height)));
     let action = bounds(200., pell_design::CONTROL_HEIGHT);
+    assert_eq!(reveal_delta(bounds(1837., 32.), bounds(37., 31.)), px(0.));
+    assert_eq!(reveal_delta(bounds(0., 32.), bounds(52., 390.)), px(56.));
     assert_eq!(reveal_delta(action, bounds(52., 200.)), px(0.));
     assert_eq!(reveal_delta(action, bounds(52., 150.)), px(-34.));
     assert_eq!(reveal_delta(bounds(15., 32.), bounds(52., 150.)), px(41.));

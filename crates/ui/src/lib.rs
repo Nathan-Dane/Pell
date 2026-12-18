@@ -477,19 +477,6 @@ fn control_face(
     .child(label)
 }
 
-fn group(
-    tab_navigation: bool,
-    p: Palette,
-    controls: impl IntoIterator<Item = Control>,
-    cx: &Context<Host>,
-) -> Div {
-    island(p).children(
-        controls
-            .into_iter()
-            .map(|item| control(tab_navigation, p, item, cx)),
-    )
-}
-
 fn heading(title: &'static str) -> Stateful<Div> {
     div()
         .id("heading")
@@ -662,7 +649,7 @@ impl Host {
         let gallery = self
             .patterns
             .get_or_insert_with(|| Box::new(patterns::Gallery::new(cx)));
-        let reveal = gallery.reveal_on_change(window);
+        let reveal = gallery.reveal_on_change(window, &self.buttons);
         if let Some(view) = gallery.view() {
             return self.pattern_card(view, p, reveal, window, cx);
         }
@@ -674,19 +661,36 @@ impl Host {
                 .text_color(rgb(p.quiet))
                 .child(gpui::text!(id = id, label))
         };
+        let scroll = gallery.launch_scroll.clone();
+        let mut group = |controls: Vec<Control>| {
+            let focus = controls
+                .iter()
+                .position(|item| reveal == Some(patterns::Key::Control(item.id)));
+            let row = island(p).children(
+                controls
+                    .into_iter()
+                    .map(|item| self.tracked_button(p, item, None, cx)),
+            );
+            row.when_some(focus, |row, i| patterns::reveal_control(row, i, &scroll))
+        };
+        let themes = group(Vec::from(*themes));
+        let commands_row = group(view.modes.into_iter().chain([view.undo]).collect());
+        let task_focus = [task.id, discard.id]
+            .iter()
+            .position(|&id| reveal == Some(patterns::Key::Control(id)));
+        let enabled = discard.activation.is_some().then_some(discard.id);
+        let reset = gallery_discard(self.tab_navigation, p, discard, cx)
+            .when_some(enabled, |button, id| {
+                button.track_focus(self.button_focus(id, cx))
+            });
         root.child(
             row.items_center()
                 .child(heading(title).text_size(px(28.)))
-                .child(group(self.tab_navigation, p, *themes, cx)),
+                .child(themes),
         )
         .child(section("help", help))
         .child(section("commands", commands))
-        .child(div().flex().child(group(
-            self.tab_navigation,
-            p,
-            view.modes.into_iter().chain([view.undo]),
-            cx,
-        )))
+        .child(div().flex().child(commands_row))
         .child(section("example", example))
         .child(
             div()
@@ -695,7 +699,10 @@ impl Host {
                 .items_center()
                 .gap_2()
                 .child(self.tracked_button(p, task, None, cx))
-                .child(island(p).child(gallery_discard(self.tab_navigation, p, discard, cx))),
+                .child(island(p).child(reset))
+                .when_some(task_focus, |row, i| {
+                    patterns::reveal_control(row, i, &scroll)
+                }),
         )
         .child(self.pattern_launchers(p, reveal, cx))
     }

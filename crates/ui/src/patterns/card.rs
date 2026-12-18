@@ -106,7 +106,8 @@ impl Card<'_, '_> {
             elements.push(
                 div()
                     .flex_none()
-                    .min_h(px(36.))
+                    // Leave room for both lines to round up at fractional scale.
+                    .min_h(px(38.))
                     .line_height(px(18.))
                     .text_size(px(pell_design::LABEL_SIZE))
                     .text_color(rgb(self.p.danger))

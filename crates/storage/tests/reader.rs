@@ -72,8 +72,9 @@ fn overlapping_windows_match_in_both_directions_and_stop_on_change() -> io::Resu
     let path = std::env::temp_dir().join(format!("pell-window-{}", std::process::id()));
     let mut writer = File::create_new(&path)?;
     // Cuts fall both inside and between four-byte scalars.
-    let input = format!("a{}", "🌱".repeat(6200));
-    writer.write_all(input.as_bytes())?;
+    let seedlings = "🌱".repeat(6199);
+    let input = [b"\xef\xbb\xbf\xffa".as_slice(), seedlings.as_bytes()].concat();
+    writer.write_all(&input)?;
     let mut reader = Reader::open(&path).expect("regular file");
     let mut offsets = vec![0];
     while let Some(next) = reader
@@ -87,11 +88,22 @@ fn overlapping_windows_match_in_both_directions_and_stop_on_change() -> io::Resu
     assert_eq!(offsets, [0, 8189, 16381, 24569, 24801]);
     for (index, pair) in offsets.windows(2).enumerate().rev() {
         let page = reader.page(index as u64).expect("back");
-        let text = &input[pair[0] as usize..pair[1] as usize];
-        assert_eq!(
-            page.spans().collect::<Vec<_>>(),
-            [(pair[0], Span::Text(text))]
-        );
+        let bytes = &input[pair[0] as usize..pair[1] as usize];
+        let spans = page.spans().collect::<Vec<_>>();
+        if index == 0 {
+            let text = std::str::from_utf8(&bytes[4..]).expect("first page after the raw byte");
+            assert_eq!(
+                spans,
+                [
+                    (0, Span::Text("\u{feff}")),
+                    (3, Span::Raw(b"\xff")),
+                    (4, Span::Text(text)),
+                ]
+            );
+        } else {
+            let text = std::str::from_utf8(bytes).expect("later pages contain whole UTF-8 scalars");
+            assert_eq!(spans, [(pair[0], Span::Text(text))]);
+        }
     }
     writer.set_len(0)?;
     assert!(matches!(reader.page(0), Err(Failure::Changed)));

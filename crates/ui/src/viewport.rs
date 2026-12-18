@@ -1,7 +1,8 @@
 //! The renderer owns the entire clipped client and its own scrolling.
 //! Siblings added after mounting are stationary, never children of the scroller.
-pub(super) const CLEAR: f32 = 16.;
 use gpui::{Div, Pixels, Stateful, div, prelude::*, px};
+use pell_design::placement;
+pub(super) use pell_design::placement::CLEAR;
 
 #[derive(Clone, Copy, Default, PartialEq)]
 pub(super) struct Insets {
@@ -12,10 +13,29 @@ pub(super) struct Insets {
     pub below: Pixels,
 }
 
+impl From<placement::Insets> for Insets {
+    fn from(value: placement::Insets) -> Self {
+        Self {
+            side: px(value.side),
+            start: px(value.start),
+            end: px(value.end),
+            above: px(value.above),
+            below: px(value.below),
+        }
+    }
+}
+
 impl Insets {
     pub fn clear_top(&mut self, obstruction: Pixels) {
-        self.above = self.above.max(obstruction + px(CLEAR));
-        self.start = self.start.max(self.above);
+        let mut logical = placement::Insets {
+            side: self.side.into(),
+            start: self.start.into(),
+            end: self.end.into(),
+            above: self.above.into(),
+            below: self.below.into(),
+        };
+        logical.clear_top(obstruction.into());
+        *self = logical.into();
     }
 }
 

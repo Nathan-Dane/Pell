@@ -1,13 +1,11 @@
 use super::{Model, Presenter};
 use crate::source::{Composition, Pane, Selection, Target};
 use crate::{EditIntent, SAMPLE, dispatch, en, sample_text};
-use pell_actions::{EditOutcome, Rejection, Session, Snapshot};
+use pell_actions::{EDITABLE_LIMIT, EditOutcome, Rejection, Session, Snapshot};
 use std::sync::Arc;
 
 #[cfg(test)]
 mod delivery;
-
-pub(super) const LIMIT: usize = 8192;
 
 pub(super) struct Mark {
     pub handle: Composition,
@@ -156,8 +154,8 @@ impl EditorSession {
     pub fn limit(&self) -> usize {
         match &self.origin {
             Origin::Sample => crate::SAMPLE_LIMIT,
-            Origin::Untitled => LIMIT,
-            Origin::Copy(o) => LIMIT - o.prefix.len(),
+            Origin::Untitled => EDITABLE_LIMIT,
+            Origin::Copy(o) => EDITABLE_LIMIT - o.prefix.len(),
         }
     }
 

@@ -1,4 +1,5 @@
 use super::{Action, Control, Intent, Presenter, State, en};
+use pell_actions::EDITABLE_LIMIT;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -25,7 +26,7 @@ impl SourcePage {
             [SourceSpan::Text(text)] => text,
             _ => return false,
         };
-        text.len() <= super::editor::LIMIT
+        text.len() <= EDITABLE_LIMIT
             && match text.strip_prefix('\u{feff}') {
                 Some(rest) => prefix == "\u{feff}".as_bytes() && rest == body,
                 None => prefix.is_empty() && text == body,
@@ -244,6 +245,25 @@ impl Inspection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_admission_counts_the_bom_even_on_a_complete_page() {
+        let bom = "\u{feff}";
+        for extra in [0, 1] {
+            let mut inspection = Inspection::new(move |_| {
+                let body = "a".repeat(EDITABLE_LIMIT - bom.len() + extra);
+                Ok(SourcePage {
+                    offset: 0,
+                    spans: vec![SourceSpan::Text(format!("{bom}{body}"))],
+                    editable: Some((bom.as_bytes(), body)),
+                    more: false,
+                })
+            });
+            let page = inspection.take_read().expect("initial").execute();
+            assert!(inspection.deliver(page));
+            assert_eq!(inspection.present().edit_copy.is_some(), extra == 0);
+        }
+    }
 
     #[test]
     fn obsolete_delivery_and_navigation_cannot_replace_the_current_page() {

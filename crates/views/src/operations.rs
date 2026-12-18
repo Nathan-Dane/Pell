@@ -8,6 +8,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod lifecycle;
+pub use lifecycle::{FileCompletion, FileKind, FileLifecycle, FilePhase, PickerCompletion};
+
 #[derive(Clone, Copy)]
 pub enum FileSource<'a> {
     Document(&'a Presenter),

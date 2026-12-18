@@ -93,7 +93,7 @@ fn launch(title: &'static str, screen: Screen, files: Option<Files>) {
             last_title: title.into(),
             files,
             panel: None,
-            file_serial: 0,
+            file_lifecycle: Default::default(),
             tab_navigation: false,
             dialog: None,
             buttons: Default::default(),
@@ -130,7 +130,7 @@ struct Host {
     last_title: String,
     files: Option<Files>,
     panel: Option<files::Panel>,
-    file_serial: u64,
+    file_lifecycle: pell_views::operations::FileLifecycle,
     #[cfg(target_os = "macos")]
     lights: Option<gpui::Pixels>,
     tab_navigation: bool,
@@ -165,7 +165,7 @@ impl Host {
                 window.focus(focus, cx);
             } else if let Some(panel) = &self.panel {
                 window.focus(
-                    if panel.is_busy() {
+                    if self.file_lifecycle.phase().is_busy() {
                         &self.focus
                     } else {
                         &panel.focus

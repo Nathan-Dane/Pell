@@ -4,7 +4,6 @@ use pell_views::operations::{Continuation, Decision, Transition};
 use pell_views::presentation::{CloseAnswer, CloseRequest};
 
 pub(super) struct Dialog {
-    pub decision: Decision,
     pub cancel: FocusHandle,
     save: FocusHandle,
     discard: FocusHandle,
@@ -17,6 +16,7 @@ impl Host {
             self.cancel_panel(window, cx);
             return;
         }
+        self.file_lifecycle.dismiss();
         self.modal_press = None;
         self.press = None;
         self.end_input(window, cx);
@@ -73,8 +73,8 @@ impl Host {
     ) {
         // Default focus is not Tab traversal, even when the OS omits mouse events.
         self.tab_navigation = false;
+        self.file_lifecycle.set_decision(decision);
         let dialog = self.dialog.insert(Dialog {
-            decision,
             cancel: cx.focus_handle().tab_stop(true),
             save: cx.focus_handle().tab_stop(true),
             discard: cx.focus_handle().tab_stop(true),
@@ -97,17 +97,25 @@ impl Host {
         if self.panel.is_some() {
             return;
         }
-        let Some(mut dialog) = self.dialog.take() else {
+        let Some(dialog) = self.dialog.take() else {
             return;
         };
-        let replacement = dialog.decision.is_replacement();
-        match dialog.decision.answer(presenter, *request, answer) {
-            Transition::Proceed(next) => self.proceed(next, window, cx),
+        let decision = self
+            .file_lifecycle
+            .take_decision()
+            .expect("active confirmation");
+        let replacement = decision.is_replacement();
+        match decision.answer(presenter, *request, answer) {
+            Transition::Proceed(next) => {
+                self.file_lifecycle.dismiss();
+                self.proceed(next, window, cx);
+            }
             Transition::Confirm(decision) => {
-                dialog.decision = decision;
+                self.file_lifecycle.set_decision(decision);
                 self.dialog = Some(dialog);
             }
             Transition::Stay => {
+                self.file_lifecycle.dismiss();
                 if replacement && presenter.source_input().is_some() {
                     self.focus_editor(window, cx);
                 } else {
@@ -125,8 +133,9 @@ impl Host {
         dialog: &Dialog,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let request = dialog.decision.request();
-        let warning = dialog.decision.warning();
+        let decision = self.file_lifecycle.decision().expect("active confirmation");
+        let request = decision.request();
+        let warning = decision.warning();
         let answer_button = |id: &'static str, label: &'static str, answer| {
             let (kind, focus) = match answer {
                 CloseAnswer::Cancel => (ButtonKind::Normal, &dialog.cancel),

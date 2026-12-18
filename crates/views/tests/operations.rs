@@ -590,3 +590,247 @@ fn failed_create_keeps_staged_open_for_a_fresh_retry() {
     ));
     assert_eq!(p.destination(), Some(Path::new("fresh")));
 }
+
+mod lifecycle {
+    use super::*;
+    use pell_views::operations::{
+        FileCompletion, FileJob, FileKind, FileLifecycle, FilePhase, PickerCompletion,
+    };
+
+    fn select(
+        flow: &mut FileLifecycle,
+        source: FileSource<'_>,
+        kind: FileKind,
+        path: &str,
+    ) -> FileJob {
+        let picker = flow.start_picker(kind, source).expect("picker");
+        let Some(PickerCompletion::Job(job)) =
+            flow.picked(picker, source, Ok::<_, ()>(Some(path.into())))
+        else {
+            panic!("current selection")
+        };
+        job
+    }
+
+    #[test]
+    fn cancellation_and_late_picker_leave_the_restored_surface_alone() {
+        let mut p = note("original");
+        let mut flow = FileLifecycle::default();
+        flow.open_menu();
+        let menu = flow.generation();
+        let picker = flow
+            .start_picker(FileKind::Open, Document(&p))
+            .expect("picker");
+        assert_ne!(flow.generation(), menu);
+        assert!(flow.scope() == Background);
+        assert!(
+            flow.picked(picker, Document(&p), Ok::<_, ()>(None))
+                .is_none()
+        );
+        assert!(matches!(flow.phase(), FilePhase::Idle));
+
+        flow.open_menu();
+        let dismissed = flow
+            .start_picker(FileKind::Open, Document(&p))
+            .expect("picker");
+        flow.dismiss();
+        assert!(
+            flow.picked(dismissed, Document(&p), Ok::<_, ()>(Some("new".into())))
+                .is_none()
+        );
+        assert!(matches!(flow.phase(), FilePhase::Idle));
+
+        flow.open_menu();
+        let old = flow
+            .start_picker(FileKind::Open, Document(&p))
+            .expect("old picker");
+        flow.open_menu();
+        let next = flow
+            .start_picker(FileKind::Open, Document(&p))
+            .expect("new picker");
+        assert!(flow.picked(old, Document(&p), Err(())).is_none());
+        assert!(matches!(flow.phase(), FilePhase::Picking(FileKind::Open)));
+        p.insert_source(&p.source_input().expect("input"), None, "!")
+            .expect("type before picker return");
+        assert!(
+            flow.picked(next, Document(&p), Ok::<_, ()>(Some("new".into())))
+                .is_none()
+        );
+        assert!(matches!(flow.phase(), FilePhase::Idle));
+        assert_eq!(p.draft().expect("draft").text(), "original!");
+    }
+
+    #[test]
+    fn matching_delivery_finishes_once_and_wrong_path_exits_busy() {
+        let mut p = note("original");
+        let mut flow = FileLifecycle::default();
+        let mut foreign = FileLifecycle::default();
+        flow.open_menu();
+        foreign.open_menu();
+        let chosen = select(&mut flow, Document(&p), FileKind::Open, "new");
+        let reversed = select(&mut foreign, Document(&p), FileKind::Open, "new");
+        assert!(
+            flow.deliver_document(reversed.execute(FILES), &mut p)
+                .is_none()
+        );
+        assert!(flow.scope() == Busy);
+        let id = flow.generation();
+        let wrong = job(id, Document(&p), false, "other");
+        assert!(matches!(
+            flow.deliver_document(wrong.execute(FILES), &mut p),
+            Some(FileCompletion::Failed)
+        ));
+        assert!(matches!(
+            flow.phase(),
+            FilePhase::Failed {
+                error: FileError::Stale,
+                ..
+            }
+        ));
+        assert_eq!(flow.phase().path(), Some(Path::new("new")));
+
+        let retry = select(&mut flow, Document(&p), FileKind::Open, "new");
+        let duplicate = job(flow.generation(), Document(&p), false, "new");
+        assert!(
+            flow.deliver_document(chosen.execute(FILES), &mut p)
+                .is_none()
+        );
+        assert!(matches!(
+            flow.deliver_document(retry.execute(FILES), &mut p),
+            Some(FileCompletion::Opened(Opened::ReadOnly(_)))
+        ));
+        assert!(matches!(flow.phase(), FilePhase::Idle));
+        flow.open_menu();
+        let latest = select(&mut flow, Document(&p), FileKind::Open, "new");
+        assert!(
+            flow.deliver_document(duplicate.execute(FILES), &mut p)
+                .is_none()
+        );
+        assert!(flow.scope() == Busy);
+        assert!(matches!(
+            flow.deliver_document(latest.execute(FILES), &mut p),
+            Some(FileCompletion::Opened(_))
+        ));
+    }
+
+    #[test]
+    fn page_change_retires_selection_and_reports_matching_stale_read() {
+        for path in ["new", "missing"] {
+            let mut i = (FILES.inspect)("first".into());
+            let read = i.take_read().expect("initial read").execute();
+            assert!(i.deliver(read));
+            let mut flow = FileLifecycle::default();
+            let mut picking = FileLifecycle::default();
+            flow.open_menu();
+            picking.open_menu();
+            let page = FileSource::Inspection(&i);
+            let read = select(&mut flow, page, FileKind::Open, path);
+            let picker = picking.start_picker(FileKind::Open, page).expect("picker");
+            i.activate(i.present().navigation[1].activation.expect("next page"));
+            assert!(
+                picking
+                    .picked(picker, FileSource::Inspection(&i), Err(()))
+                    .is_none()
+            );
+            assert!(matches!(picking.phase(), FilePhase::Idle));
+            assert!(matches!(
+                flow.deliver_inspection(read.execute(FILES), &i),
+                Some(FileCompletion::Failed)
+            ));
+            assert!(matches!(
+                flow.phase(),
+                FilePhase::Failed {
+                    error: FileError::Stale,
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[test]
+    fn later_edit_records_baseline_and_keeps_decision() {
+        let mut p = note("original");
+        let decision = open(&mut p);
+        let request = decision.request();
+        let mut flow = FileLifecycle::default();
+        flow.set_decision(decision);
+        flow.open_menu();
+        let save = select(&mut flow, Document(&p), FileKind::SaveAs, "fresh");
+        p.insert_source(&p.source_input().expect("input"), None, "!")
+            .expect("later edit");
+        assert!(matches!(
+            flow.deliver_document(save.execute(FILES), &mut p),
+            Some(FileCompletion::Failed)
+        ));
+        assert!(matches!(
+            flow.phase(),
+            FilePhase::Failed {
+                error: FileError::Stale,
+                ..
+            }
+        ));
+        assert!(flow.decision().expect("pending Open").request() == request);
+        assert_eq!(p.destination(), Some(Path::new("fresh")));
+        assert!(p.file_identity().expect("note").modified);
+    }
+
+    #[test]
+    fn child_cancel_and_failure_keep_open_until_exact_retry() {
+        let mut p = note("original");
+        let decision = open(&mut p);
+        let request = decision.request();
+        let mut flow = FileLifecycle::default();
+        flow.set_decision(decision);
+        flow.open_menu();
+        let picker = flow
+            .start_picker(FileKind::SaveAs, Document(&p))
+            .expect("picker");
+        assert!(
+            flow.picked(picker, Document(&p), Ok::<_, ()>(None))
+                .is_none()
+        );
+        assert!(flow.scope() == Confirmation(request));
+        flow.open_menu();
+        let picker = flow
+            .start_picker(FileKind::SaveAs, Document(&p))
+            .expect("picker");
+        let attempt = flow.generation();
+        assert!(matches!(
+            flow.picked(picker, Document(&p), Err(())),
+            Some(PickerCompletion::Failed)
+        ));
+        assert!(matches!(
+            flow.phase(),
+            FilePhase::Failed {
+                error: FileError::Write,
+                path: None,
+                ..
+            }
+        ));
+        let taken = select(&mut flow, Document(&p), FileKind::SaveAs, "taken");
+        assert_ne!(flow.generation(), attempt);
+        assert!(matches!(
+            flow.deliver_document(taken.execute(FILES), &mut p),
+            Some(FileCompletion::Failed)
+        ));
+        assert!(matches!(
+            flow.phase(),
+            FilePhase::Failed {
+                error: FileError::Exists,
+                ..
+            }
+        ));
+        flow.dismiss();
+        assert!(flow.scope() == Confirmation(request));
+        flow.open_menu();
+        let retry = select(&mut flow, Document(&p), FileKind::SaveAs, "fresh");
+        assert!(matches!(
+            flow.deliver_document(retry.execute(FILES), &mut p),
+            Some(FileCompletion::Proceed(Continuation::Open(Opened::Editable(next))))
+                if next.draft().expect("opened draft").text() == "replacement"
+        ));
+        assert!(flow.decision().is_none());
+        assert!(p.pending_close().is_none());
+        assert_eq!(p.destination(), Some(Path::new("fresh")));
+    }
+}

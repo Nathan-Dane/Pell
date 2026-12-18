@@ -47,6 +47,13 @@ Only commit submits the final text through the checked replacement path.
 Even an identical commit retires the handle. A restart at the same target
 gets a fresh handle, so late callbacks cannot affect the new mark.
 
+Actions bounds the sample, untitled notes and temporary copies at session
+construction. A temporary copy reserves the original BOM outside the editor's
+byte coordinates. Inspection offers a copy only after the complete first page
+matches an admitted session. The presenter checks proposed preedit and final
+text against the committed range before changing the pane selection. Actions
+rechecks replacements at dispatch so history contains only admitted text.
+
 Document keeps Ropey private. The Git pin includes fixes for backing
 storage layout and ordering. Revisit it when a reviewed stable release
 includes both fixes. Only SIMD is enabled. Byte ranges preserve the BOM

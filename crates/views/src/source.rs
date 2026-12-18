@@ -18,7 +18,7 @@ impl Selection {
         Self { anchor: head, head }
     }
 
-    fn range(self) -> Range<usize> {
+    pub(crate) fn range(self) -> Range<usize> {
         let a = self.anchor.byte;
         let b = self.head.byte;
         a.min(b)..a.max(b)

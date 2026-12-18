@@ -305,6 +305,17 @@ fn unavailable_nontext_busy_or_oversized_paste_preserves_the_original_and_redo()
         assert_eq!(input(&p).selection, original.selection);
         assert_eq!(input(&p).text, original.text);
     }
+    let request = p
+        .begin_clipboard(&original, Paste)
+        .expect("start")
+        .expect("read");
+    assert_eq!(
+        p.finish_clipboard(request, ClipboardReply::Read("a\u{85}b".into())),
+        Err(CommandError::Rejected(Rejection::RawControl))
+    );
+    assert!(p.present().status_is_refusal);
+    assert_eq!(input(&p).selection, original.selection);
+    assert_eq!(input(&p).text, original.text);
     p.source_command(&original, pell_views::presentation::SourceCommand::Redo)
         .expect("kept redo");
     assert_eq!(input(&p).text, "A🌱B!");

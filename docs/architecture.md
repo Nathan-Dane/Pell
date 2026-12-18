@@ -1,25 +1,29 @@
 # How Pell fits together
 
-The workspace establishes ownership before the first desktop build. Most
-packages are intentionally just boundaries. See [decision 1](decisions/0001-desktop.md).
+The desktop and gallery share a native kit and portable presentation API.
+See [decision 1](decisions/0001-desktop.md).
 
 | Package group | Responsibility |
 | --- | --- |
-| document, storage | Revisioned content and undo, file identity, conflict checks and local draft durability |
-| actions, mcp | One command and query model, permission-scoped transport |
-| settings, layout, navigation | Versioned TOML preferences, contextual shortcuts, sparse island overrides and source anchors |
-| design, ui, views | Portable tokens, reusable GPUI controls and application-specific presentation |
+| document | Revisioned content and one undo and redo history |
+| actions, mcp | Session-bound edits and admission in actions, an in-process edit grant in MCP |
+| storage | Bounded inspection and create-only writes |
+| navigation | Source anchors and grapheme movement |
+| settings, layout | Reserved boundaries for preferences and configurable island layout |
+| views | Portable pane state, presentation, intent routing and file lifecycle |
+| design, ui | Portable tokens and placement rules in design, GPUI composition and controls in the kit |
 | platform | Activation, window geometry and native capabilities |
 | apps/desktop, apps/gallery | Product composition and isolated production control examples |
 | formats/core, families, adapters | Format identity, shared semantics and dialect defaults |
 
 ## Changes have one owner
 
-A pane owns selection, scroll and filters. A session owns original bytes,
-revision and history. Map semantic targets to source, validate revision and
-authority, apply a single undo group and notify typed subscribers. Drop
-stale results. Save through storage after rechecking disk identity. Never
-rewrite a file to change views. Keep recovery separate from saved state.
+An actions session owns the document and binds its revision to a session
+identity. Document owns the text and history. Views resolves semantic targets
+against the current session, and actions checks the expected snapshot before
+applying an edit through document. Callers authorize access before dispatch.
+The pane owns selection, a reading anchor, zoom and transient composition.
+Changing views leaves bytes, dirty state and history intact.
 
 Replace, Undo and Redo return the resulting revision, bound to the session
 as a snapshot in actions and in-process MCP. A delta describes the full
@@ -29,14 +33,24 @@ deletions an empty new range. Undo swaps the ranges and Redo restores their
 direction. An identical replacement succeeds without a delta and preserves
 the revision and redo history. Refusals leave text and history unchanged.
 
-Source panes in views borrow one actions session. Capture a pane target when
-queuing a replacement. It binds the pane instance, selection generation and
-session snapshot. Movement invalidates queued input even after moving back.
-Deliver each accepted change in order to passive panes, including undo and
-redo. Each outcome must start at the pane's snapshot. Navigation checks
-scalar boundaries and maps anchors by byte offset. At an insertion or inside
-replaced text, affinity chooses the side. If endpoints meet or cross, keep
-one caret at the mapped head. A changed initiating edit ends at the new
+The desktop presenter has one pane and switches between the available
+representations of its session. Capture a pane target when queuing a
+replacement. It binds the pane instance, selection generation and session
+snapshot. Movement invalidates queued input even after moving back.
+`SourceInput` is the kit's current input projection. Its text, selection
+and UTF-8/UTF-16 conversions include transient marked text. Its viewport
+anchor uses committed byte offsets. Read it again for each native event and
+keep the captured target for queued work.
+
+MCP currently provides a host-created grant that borrows one actions session
+in process. Its authority covers editing and history, with external access
+disabled and saving outside the grant. Before enabling a second writer,
+route accepted operations through the owning session and deliver each outcome
+exactly once and in order to every affected pane, including undo and redo.
+For a passive pane, each outcome must start at the pane's snapshot.
+Navigation checks scalar boundaries and maps anchors by byte offset. At an
+insertion or inside replaced text, affinity chooses the side. If endpoints
+meet or cross, keep one caret at the mapped head. A changed initiating edit ends at the new
 range's end. An identical replacement leaves both selections alone.
 
 Each source pane can overlay its selection with transient marked text.
@@ -47,12 +61,13 @@ Only commit submits the final text through the checked replacement path.
 Even an identical commit retires the handle. A restart at the same target
 gets a fresh handle, so late callbacks cannot affect the new mark.
 
-Actions bounds the sample, untitled notes and temporary copies at session
-construction. A temporary copy reserves the original BOM outside the editor's
-byte coordinates. Inspection offers a copy only after the complete first page
-matches an admitted session. The presenter checks proposed preedit and final
-text against the committed range before changing the pane selection. Actions
-rechecks replacements at dispatch so history contains only admitted text.
+Views configures bounded actions sessions for the sample, untitled notes and
+temporary copies. A temporary copy reserves the original BOM outside the
+editor's byte coordinates. Inspection offers a copy only after the complete
+first page matches an admitted session. The presenter checks proposed preedit
+and final text against the committed range before changing the pane selection.
+Actions enforces the session's byte limit and raw-control admission on
+replacement, including through the in-process grant.
 
 Document keeps Ropey private. The Git pin includes fixes for backing
 storage layout and ordering. Revisit it when a reviewed stable release
@@ -66,27 +81,51 @@ Borrow chunks from `Document::content()` for a checked range. Clone the
 storage and carries no session authority. Keep the actions snapshot for
 dispatch. History still owns the removed and inserted text of each edit.
 
-A control accepts state and emits intent. Keyboard, menus and authorized
-MCP clients use shared actions. Consent stays human-controlled. Keep
+A control accepts state and emits intent. Keyboard, menus and the in-process
+grant use shared actions. Consent stays human-controlled. Keep
 shortcuts customizable and detect context conflicts. The gallery should
 exercise keyboard focus, screen readers, long labels, high contrast, reduced
 motion, narrow layouts and opaque fallback. Externalize English strings from
 the first control. Add Danish, Polish and Japanese as editing stabilizes.
 
+## File operations
+
+Views owns the portable `FileLifecycle`, including the operation generation,
+kind, selected path and retry state. Its pending Close, New or staged Open
+decision survives cancellation or failure of a child Save As. The kit owns
+focus, press guards and scheduling. Desktop supplies storage-backed file I/O,
+which the kit schedules off the input thread. Views checks picker and worker
+replies against the current operation and source.
+
+After a successful read, Open stages an editable session when inspection can
+admit the complete text, or a read-only inspection otherwise. Views initializes
+a fresh editable session's saved baseline from those loaded bytes. Save As is
+create-only.
+Only a successful matching delivery yields a single-use receipt for the
+captured bytes and destination. An accepted receipt can record those bytes
+for the same session after further edits. An older receipt cannot replace a
+newer recorded baseline. Resuming a pending decision also requires the exact
+captured revision and decision.
+A saved path records a destination. Replacing an existing file would
+require separate authorization and a checked disk version.
+
 ## Native presentation
 
-Desktop creates the bundled sample session through actions. Gallery supplies
-isolated example state. Both pass a presenter to `pell_ui::run`. Views owns
+Desktop launches with an untitled note or a path to inspect. Gallery supplies
+isolated example state and uses production controls. Views owns
 portable content and intent routing. Its `presentation` module supplies stable IDs,
 localized labels, selection and check state, and optional typed activations.
 An unavailable control has no activation. Preserve the activation from the
 displayed projection. The presenter checks the session and revision before
 resolving a unique task marker and submitting one edit through actions.
 
-Only UI consumes design and platform directly. Keep all grouping, layout,
-drawing, accessibility roles and focus behavior inside UI. Add missing controls
-there before using them in either app. The kit consumes only the presentation
-API. Never expose native builders, styles or arbitrary child content to features.
+Only UI consumes design and platform directly. Design owns tokens and pure
+placement calculations. The kit measures content and composes, paints and
+handles focus and accessibility using those rules and the platform's native
+constraints. Add missing controls to the kit before using them in either app.
+The kit consumes portable state and typed intents from the views presentation
+API. Never expose native builders, styles or arbitrary child content to
+features. The layout crate is reserved for configurable island layout.
 Platform owns window lifetime, caption constraints, geometry and native
 capabilities. Query window and local backdrop support independently. Both
 currently use the kit's opaque fallback.

@@ -32,8 +32,8 @@ mod inspection;
 mod new_note;
 mod viewport;
 use gpui::{
-    ClickEvent, Context, Div, FocusHandle, FontWeight, Render, Role, Stateful, Toggled, Window,
-    div, prelude::*, px, rgb,
+    Context, Div, FocusHandle, FontWeight, Render, Role, Stateful, Toggled, Window, div,
+    prelude::*, px, rgb,
 };
 use icon::Icon;
 use pell_design::{DARK, LIGHT, Palette};
@@ -256,6 +256,12 @@ fn clear_focus_cues(
     }
 }
 
+// GPUI otherwise treats a repeat after a focus transfer as a fresh press.
+// Keep this on buttons so held keys still produce normal editor input.
+fn repeated_activation(event: &gpui::KeyDownEvent) -> bool {
+    event.is_held && matches!(event.keystroke.key.as_str(), "space" | "enter")
+}
+
 fn button(
     tab_navigation: bool,
     cx: &Context<Host>,
@@ -298,6 +304,11 @@ fn button(
         ButtonKind::Destructive => base.text_color(rgb(p.danger)),
     };
     enabled
+        .capture_key_down(|event, window, _| {
+            if repeated_activation(event) {
+                window.prevent_default();
+            }
+        })
         .focusable()
         .tab_stop(true)
         .cursor_pointer()
@@ -402,24 +413,13 @@ fn control_face(
     };
     let button =
         button(tab_navigation, cx, p, id, label, kind).when_some(activation, |el, intent| {
-            el.when(intent.is_document(), |el| {
-                el.capture_any_mouse_down(cx.listener(
-                    move |host, event: &gpui::MouseDownEvent, window, cx| {
-                        host.begin_press(id, intent, event.button, window, cx);
-                    },
-                ))
-            })
-            .on_click(cx.listener(move |host, event: &ClickEvent, window, cx| {
-                let intent = if intent.is_document() {
-                    let Some(current) = host.document_click(id, intent, event, window) else {
-                        return;
-                    };
-                    current
-                } else {
-                    intent
-                };
-                host.activate(id, intent, window, cx)
-            }))
+            if intent.is_document() {
+                frame::document_button(el, id, intent, cx)
+            } else {
+                el.on_click(
+                    cx.listener(move |host, _, window, cx| host.activate(id, intent, window, cx)),
+                )
+            }
         });
     if let Some(icon) = icon {
         return icon.decorate(button, p, label, activation.is_some());

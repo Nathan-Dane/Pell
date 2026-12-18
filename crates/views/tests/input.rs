@@ -6,7 +6,7 @@ use pell_views::{
         Affinity, Anchor, CloseAnswer, CommandError, Content,
         Direction::{Next, Previous},
         Presenter,
-        Rejection::{InvalidRange, Stale},
+        Rejection::{InvalidRange, RawControl, Stale, TooLarge},
         Selection,
         SourceCommand::{Delete, Move, Newline, Redo, SelectAll, Undo},
         SourceInput,
@@ -34,13 +34,10 @@ fn unsupported_controls_never_retarget_or_commit_a_replacement() {
         .expect("reverse");
     let before = input(&p);
     for value in ["a\u{b}b", "\0", "\u{7f}", "\u{85}"] {
-        assert_eq!(
-            p.insert_source(&before, Some(1..2), value),
-            Err(InvalidRange)
-        );
+        assert_eq!(p.insert_source(&before, Some(1..2), value), Err(RawControl));
         assert_eq!(
             p.mark_source(&before, Some(1..2), value, None),
-            Err(InvalidRange)
+            Err(RawControl)
         );
         assert!(p.present().status_is_refusal);
         assert_eq!(input(&p).selection, before.selection);
@@ -50,7 +47,7 @@ fn unsupported_controls_never_retarget_or_commit_a_replacement() {
     p.mark_source(&before, Some(1..2), "x", None)
         .expect("preedit");
     let marked = input(&p);
-    assert_eq!(p.insert_source(&marked, None, "y\u{b}z"), Err(InvalidRange));
+    assert_eq!(p.insert_source(&marked, None, "y\u{b}z"), Err(RawControl));
     assert!(input(&p).marked.is_none());
     assert_eq!(input(&p).selection, before.selection);
     assert_eq!(input(&p).text, SAMPLE);
@@ -200,7 +197,7 @@ fn mark_relative_utf16_is_exact_and_commit_is_one_edit() {
     invalid.head.byte = 3;
     assert_eq!(p.select_source(&mark, invalid), Err(InvalidRange));
     let large = "x".repeat(SAMPLE.len() + 2);
-    assert_eq!(p.mark_source(&mark, None, &large, None), Err(InvalidRange));
+    assert_eq!(p.mark_source(&mark, None, &large, None), Err(TooLarge));
     assert_eq!(input(&p).text, mark.text);
     assert!(p.present().undo.activation.is_none());
     let mut reversed = mark.selection;
@@ -389,17 +386,17 @@ fn temporary_replacement_ranges_never_redirect_the_next_key() {
 #[test]
 fn refused_terminal_result_retires_mark_before_unmark() {
     let large = "x".repeat(SAMPLE.len() + 2);
-    for (range, value) in [
-        (None, large.as_str()),
-        (Some(0..1), "x"),
-        (Some(0..1), ""),
-        (Some(0..2), "x"),
+    for (range, value, error) in [
+        (None, large.as_str(), TooLarge),
+        (Some(0..1), "x", InvalidRange),
+        (Some(0..1), "", InvalidRange),
+        (Some(0..2), "x", InvalidRange),
     ] {
         let (mut p, original) = directed_source();
         p.mark_source(&input(&p), Some(0..1), "🌱x", None)
             .expect("mark");
         let mark = input(&p);
-        assert_eq!(p.insert_source(&mark, range, value), Err(InvalidRange));
+        assert_eq!(p.insert_source(&mark, range, value), Err(error));
         assert_eq!(p.unmark_source(&mark), Err(Stale));
         p.unmark_source(&input(&p)).expect("late unmark");
         assert!(input(&p).marked.is_none());

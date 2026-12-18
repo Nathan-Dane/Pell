@@ -94,20 +94,17 @@ impl Presenter {
         let error = match (request.command, reply) {
             (_, Busy) => en::CLIPBOARD_BUSY,
             (_, Unavailable) => en::CLIPBOARD_UNAVAILABLE,
-            (ClipboardCommand::Paste, Read(value)) if value.len() <= request.limit => {
-                if !ambiguous(&value) {
-                    return self
-                        .replace_source(&request.input, &value)
-                        .map_err(Into::into);
-                }
-                en::PASTE_FAILED
+            // Oversized replies go through admission even if the transfer is ambiguous.
+            (ClipboardCommand::Paste, Read(value))
+                if value.len() > request.limit || !ambiguous(&value) =>
+            {
+                return self
+                    .replace_source(&request.input, &value)
+                    .map_err(Into::into);
             }
-            (ClipboardCommand::Paste, Read(_) | TooLarge) => {
-                if editor.session.source_only() {
-                    en::COPY_LIMIT
-                } else {
-                    en::TOO_LONG
-                }
+            (ClipboardCommand::Paste, TooLarge) => {
+                editor.pane.message = Some(editor.session.limit_message());
+                return Err(Rejection::TooLarge.into());
             }
             (ClipboardCommand::Paste, _) => en::PASTE_FAILED,
             (command, Written(value)) if request.write() == Some(value.as_str()) => {

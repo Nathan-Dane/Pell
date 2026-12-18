@@ -128,19 +128,18 @@ impl Editor {
                 };
             }
         }
-        let removed = selection.anchor.byte.abs_diff(selection.head.byte);
-        let retained = self.session.actions.document().content().len_bytes() - removed;
-        if value.len() > self.session.limit() - retained {
-            self.pane.message = Some(if self.session.source_only() {
-                en::COPY_LIMIT
-            } else {
-                en::TOO_LONG
-            });
-            return Err(Rejection::InvalidRange);
-        }
-        if value.contains(pell_actions::is_raw_control) {
-            self.pane.message = Some(en::UNSUPPORTED_CONTROL);
-            return Err(Rejection::InvalidRange);
+        let (snapshot, _) = self.pane.source.selection_target();
+        if let Err(error) = self
+            .session
+            .actions
+            .check_replace(snapshot, selection.range(), value)
+        {
+            match error {
+                Rejection::TooLarge => self.pane.message = Some(self.session.limit_message()),
+                Rejection::RawControl => self.pane.message = Some(en::UNSUPPORTED_CONTROL),
+                _ => {}
+            }
+            return Err(error);
         }
         Ok(selection)
     }

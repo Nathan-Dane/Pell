@@ -114,3 +114,48 @@ fn equal_revisions_do_not_redirect_input() {
     assert_text(&b, "B");
     assert!(!b.document().can_undo());
 }
+
+#[test]
+fn bounded_grant_refusals_preserve_text_and_history() {
+    let original = "ø";
+    let replacement = "🌱\t\r\n";
+    let mut session = Session::bounded(original.into(), replacement.len()).expect("bounded");
+    let initial = session.snapshot();
+    let written = EditGrant::for_session(&mut session)
+        .invoke(
+            initial,
+            Edit::Replace {
+                range: 0..original.len(),
+                value: replacement,
+            },
+        )
+        .expect("allowed Unicode and whitespace");
+    assert_text(&session, replacement);
+    let undone = EditGrant::for_session(&mut session)
+        .invoke(written.snapshot(), Edit::Undo)
+        .expect("undo granted edit");
+    let target = undone.snapshot();
+    for (value, rejection) in [
+        ("12345678", Rejection::TooLarge),
+        ("\0", Rejection::RawControl),
+    ] {
+        assert_eq!(
+            EditGrant::for_session(&mut session).invoke(
+                target,
+                Edit::Replace {
+                    range: 0..original.len(),
+                    value,
+                },
+            ),
+            Err(rejection)
+        );
+        assert_eq!(session.snapshot(), target);
+        assert_text(&session, original);
+        assert!(!session.document().can_undo());
+        assert!(session.document().can_redo());
+    }
+    EditGrant::for_session(&mut session)
+        .invoke(target, Edit::Redo)
+        .expect("redo after refusals");
+    assert_text(&session, replacement);
+}

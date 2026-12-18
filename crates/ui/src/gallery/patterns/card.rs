@@ -1,7 +1,7 @@
-use super::*;
-use crate::{BUTTON_PADDING, application, heading};
-use gpui::{FontWeight, Role, Stateful, rgb};
-use pell_views::patterns::{Draft, DraftId, SAVE_LABELS, State};
+use super::{Gallery, Key, reveal_child};
+use crate::{BUTTON_PADDING, ButtonKind, Host, Palette, application, button, heading, modal};
+use gpui::{Context, Div, FontWeight, Pixels, Role, Stateful, Window, div, prelude::*, px, rgb};
+use pell_views::patterns::{Action, Draft, DraftId, SAVE_LABELS, State, View};
 
 const PAD: f32 = 16.;
 const GAP: f32 = 12.;

@@ -615,7 +615,7 @@ impl Host {
                         .entry(id)
                         .or_insert_with(|| cx.focus_handle().tab_stop(true));
                 }
-                let root = self.inspection(p, view, cx);
+                let root = self.inspection(p, view, window, cx);
                 let new = session.new_note();
                 let page = session.page_id();
                 return root.child(
@@ -714,8 +714,9 @@ impl Host {
                 window.set_window_title(&self.last_title);
                 self.screen = Screen::Example(presenter);
                 self.focus_editor(window, cx);
-            } else {
-                session.activate(intent);
+            } else if inspection::navigate(session, intent) {
+                // Both navigation buttons are unavailable while the page loads.
+                window.focus(&self.buttons[&inspection::LISTING], cx);
                 self.schedule_read(cx);
             }
             cx.notify();

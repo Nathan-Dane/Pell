@@ -57,6 +57,27 @@ impl Session {
         Ok(Self::with_document(Document::new(&text), Some(max_bytes)))
     }
 
+    /// Apply a byte limit to a fresh session while retaining its snapshot.
+    /// An existing limit remains in effect if it is stricter.
+    pub fn try_bound_fresh(mut self, max_bytes: usize) -> Option<Self> {
+        if self.document.can_undo() || self.document.can_redo() {
+            return None;
+        }
+        let limit = self
+            .byte_limit
+            .map_or(max_bytes, |limit| limit.min(max_bytes));
+        let content = self.document.content();
+        let len = content.len_bytes();
+        if len > limit {
+            return None;
+        }
+        for chunk in content.chunks(0..len).ok()? {
+            check_text(chunk, limit).ok()?;
+        }
+        self.byte_limit = Some(limit);
+        Some(self)
+    }
+
     fn with_document(document: Document, byte_limit: Option<usize>) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = NEXT

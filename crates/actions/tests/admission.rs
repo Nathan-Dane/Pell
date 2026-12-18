@@ -1,6 +1,43 @@
 use pell_actions::{EDITABLE_LIMIT, Edit, Rejection, Session};
 
 #[test]
+fn binding_preserves_the_snapshot_and_the_stricter_limit() {
+    for (existing, requested) in [(2, 4), (4, 2)] {
+        let session = Session::bounded("ø".into(), existing).expect("bounded");
+        let snapshot = session.snapshot();
+        let session = session.try_bound_fresh(requested).expect("exact limit");
+        assert_eq!(session.snapshot(), snapshot);
+        assert_eq!(session.byte_limit(), Some(2));
+        assert_eq!(
+            session.check_replace(snapshot, 2..2, "x"),
+            Err(Rejection::TooLarge)
+        );
+    }
+}
+
+#[test]
+fn binding_requires_valid_current_text_and_empty_history() {
+    assert!(Session::new("ø".into()).try_bound_fresh(1).is_none());
+    assert!(Session::new("\u{85}".into()).try_bound_fresh(2).is_none());
+    for undo in [false, true] {
+        let mut session = Session::new("a".into());
+        let changed = session
+            .apply(
+                session.snapshot(),
+                Edit::Replace {
+                    range: 0..1,
+                    value: "b",
+                },
+            )
+            .expect("same-length edit");
+        if undo {
+            session.apply(changed.snapshot(), Edit::Undo).expect("undo");
+        }
+        assert!(session.try_bound_fresh(1).is_none());
+    }
+}
+
+#[test]
 fn bounded_initial_content_checks_size_before_controls() {
     assert_eq!(
         Session::bounded("\0".into(), 0).err(),

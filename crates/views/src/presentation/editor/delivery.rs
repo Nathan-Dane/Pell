@@ -16,6 +16,27 @@ fn input(p: &Presenter) -> SourceInput {
     p.source_input().expect("active source")
 }
 
+#[test]
+fn sample_binds_the_supplied_snapshot_to_its_edit_limit() {
+    let session = Session::new(SAMPLE.into());
+    let snapshot = session.snapshot();
+    let mut presenter = Presenter::sample(session);
+    let Model::Editor(editor) = &presenter.0 else {
+        panic!("sample editor");
+    };
+    assert_eq!(editor.view_target().0, snapshot);
+
+    presenter.activate(presenter.present().modes[1].activation.expect("Source"));
+    let source = input(&presenter);
+    let over = "a".repeat(SAMPLE.len() + 1);
+    assert_eq!(
+        presenter.replace_source(&source, &over),
+        Err(Rejection::TooLarge)
+    );
+    assert_eq!(input(&presenter).text, SAMPLE);
+    assert!(presenter.present().undo.activation.is_none());
+}
+
 fn deliver_external_undo(p: &mut Presenter) -> Result<(), Rejection> {
     let editor = p.checked_editor(&input(p))?;
     let actions = &mut editor.session.actions;

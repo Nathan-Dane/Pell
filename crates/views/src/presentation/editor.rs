@@ -61,13 +61,12 @@ impl Presenter {
     /// This projection is specific to the bundled fixture.
     pub fn sample(session: Session) -> Self {
         assert!(
-            sample_text(&session).as_deref() == Ok(SAMPLE)
-                && !session.document().can_undo()
-                && !session.document().can_redo(),
+            sample_text(&session).as_deref() == Ok(SAMPLE),
             "expected a fresh sample session"
         );
-        let session = Session::bounded(SAMPLE.into(), crate::SAMPLE_LIMIT)
-            .expect("bundled sample fits its editing policy");
+        let session = session
+            .try_bound_fresh(crate::SAMPLE_LIMIT)
+            .expect("expected a fresh sample session");
         Self::editor(session, Origin::Sample)
     }
 

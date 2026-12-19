@@ -9,7 +9,7 @@ use gpui::{
     Stateful, Window, div, point, prelude::*, px, rgb, size,
 };
 use pell_design::appearance::{
-    ICON_SIZES, MENU_GROUP_GAP, MENU_ROW_HEIGHT, MENU_ROW_PADDING, SurfaceRole, type_size,
+    ICON_SIZES, MENU_GROUP_GAP, MENU_ROW_PADDING, SurfaceRole, type_size,
 };
 use pell_views::operations::{
     Continuation, FileCommand, FileCompletion, FileDelivery, FileError, FileKind, FileMenu,
@@ -67,9 +67,9 @@ fn reading_offset(key: &str, offset: Pixels, page: Pixels, limit: Pixels) -> Opt
 const DETAILS_LINE_HEIGHT: f32 = 21.;
 const DETAILS_PADDING: f32 = 4.;
 
-fn details_scroll_budget(card_height: Pixels, card_inset: f32) -> Pixels {
-    let chrome = MENU_ROW_HEIGHT + MENU_GROUP_GAP + 2. * (card_inset + DETAILS_PADDING);
-    let available = (card_height - px(chrome)).max(px(0.));
+fn details_scroll_budget(card_height: Pixels, card_inset: f32, row_height: Pixels) -> Pixels {
+    let chrome = row_height + px(MENU_GROUP_GAP + 2. * (card_inset + DETAILS_PADDING));
+    let available = (card_height - chrome).max(px(0.));
     let line = px(DETAILS_LINE_HEIGHT);
     (available / line).floor() * line
 }
@@ -101,7 +101,11 @@ fn destination_body(
             .child(
                 div()
                     .id("destination-body")
-                    .max_h(details_scroll_budget(card_height, inset))
+                    .max_h(details_scroll_budget(
+                        card_height,
+                        inset,
+                        controls::MENU_ROW_MIN_HEIGHT,
+                    ))
                     .overflow_y_scroll()
                     .track_scroll(scroll)
                     .px(px(MENU_ROW_PADDING))
@@ -808,7 +812,8 @@ impl Host {
             });
             if let Some(item) = reveal_action(&panel.revealed, focused, self.modal_press.is_some())
             {
-                // Scroll the measured child into view before its pointer targets register.
+                // Reveal the measured row, including wrapped labels, before its
+                // pointer targets register.
                 panel.scroll.scroll_to_item(item);
             }
             base("file")
@@ -889,7 +894,9 @@ impl Host {
         let ink = p.theme.menu_row(kind).foreground.rgb;
         let row = controls::menu_row(self.tab_navigation, cx, p, key, label, kind, focus)
             .role(role)
-            .line_height(px(type_size::CONTROL * 1.28))
+            .when(!controls::MENU_COARSE_PRIMARY, |row| {
+                row.line_height(px(type_size::CONTROL * 1.28))
+            })
             .font_weight(FontWeight::MEDIUM)
             .child(glyph.element(ICON_SIZES[0], ink))
             .child(
@@ -944,7 +951,9 @@ impl Host {
         let ink = p.theme.menu_row(kind).foreground.rgb;
         let row = controls::menu_row(self.tab_navigation, cx, p, key, label, kind, focus)
             .role(Role::MenuItem)
-            .line_height(px(type_size::CONTROL * 1.28))
+            .when(!controls::MENU_COARSE_PRIMARY, |row| {
+                row.line_height(px(type_size::CONTROL * 1.28))
+            })
             .font_weight(FontWeight::MEDIUM)
             .aria_keyshortcuts(command.accessible_shortcuts())
             .child(glyph.element(ICON_SIZES[0], ink))
@@ -1118,11 +1127,12 @@ fn menu_home_and_end_focus_the_first_and_last_available_actions() {
 #[test]
 fn destination_scroll_budget_uses_whole_lines_and_keeps_back_outside_the_scroll() {
     let inset = 5.;
-    let page = details_scroll_budget(px(357.5), inset);
+    let row = controls::MENU_ROW_MIN_HEIGHT;
+    let page = details_scroll_budget(px(357.5), inset, row);
     assert_eq!(page, px(294.));
-    assert_eq!(details_scroll_budget(px(367.99), inset), page);
-    assert_eq!(details_scroll_budget(px(368.), inset), px(315.));
-    assert_eq!(details_scroll_budget(px(50.), inset), px(0.));
+    assert_eq!(details_scroll_budget(px(367.99), inset, row), page);
+    assert_eq!(details_scroll_budget(px(368.), inset, row), px(315.));
+    assert_eq!(details_scroll_budget(px(50.), inset, row), px(0.));
 
     let overflow = page * 2.;
     assert_eq!(
@@ -1132,6 +1142,30 @@ fn destination_scroll_budget_uses_whole_lines_and_keeps_back_outside_the_scroll(
     assert_eq!(
         reading_offset("end", px(0.), page, overflow),
         Some(-overflow)
+    );
+}
+
+#[test]
+fn compact_coarse_menu_bounds_wrapped_rows_and_reserves_the_back_row() {
+    let client = size(px(200.), px(160.));
+    let trigger = Bounds::new(point(px(15.), px(15.)), size(px(26.), px(32.)));
+    let fit = placement::Fit::new(client, trigger, false, None);
+    assert_eq!(fit.width(), px(180.));
+    assert_eq!(fit.max_height(), px(97.));
+
+    let row = controls::menu_row_height(true);
+    let inset = 5.;
+    // Synthetic measurements for one single-line row and one two-line row.
+    let content = row + px(48. + MENU_GROUP_GAP + 2. * inset);
+    assert!(content > fit.max_height());
+    let origin = fit.origin(content.min(fit.max_height()));
+    assert_eq!(origin.y, px(53.));
+    assert_eq!(origin.y + fit.max_height(), client.height - px(10.));
+
+    assert_eq!(details_scroll_budget(fit.max_height(), inset, row), px(21.));
+    assert_eq!(
+        details_scroll_budget(fit.max_height(), inset, controls::MENU_ROW_MIN_HEIGHT),
+        px(42.)
     );
 }
 

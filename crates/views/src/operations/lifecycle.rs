@@ -1,6 +1,6 @@
 use super::{
-    Continuation, CreateReceipt, Decision, FileDelivery, FileError, FileJob, FileOutcome,
-    FileScope, FileSource, Picker, Transition,
+    Continuation, CreateReceipt, Decision, DeliveryOutcome, FileDelivery, FileError, FileJob,
+    FileOutcome, FileReview, FileScope, FileSource, Picker, Transition,
 };
 use crate::presentation::{Inspection, Presenter, files::Opened};
 use std::{
@@ -11,6 +11,7 @@ use std::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileKind {
     Open,
+    Save,
     SaveAs,
 }
 
@@ -65,6 +66,7 @@ pub struct FileLifecycle {
     generation: u64,
     phase: FilePhase,
     decision: Option<Decision>,
+    review: Option<FileReview>,
 }
 
 impl FileLifecycle {
@@ -74,6 +76,14 @@ impl FileLifecycle {
 
     pub fn phase(&self) -> &FilePhase {
         &self.phase
+    }
+
+    pub fn review(&self) -> Option<&FileReview> {
+        if matches!(self.phase, FilePhase::Failed { .. }) {
+            self.review.as_ref()
+        } else {
+            None
+        }
     }
 
     pub fn decision(&self) -> Option<&Decision> {
@@ -104,6 +114,7 @@ impl FileLifecycle {
     pub fn open_menu(&mut self) {
         if !self.phase.is_busy() {
             self.generation = next_generation();
+            self.review = None;
             self.phase = FilePhase::Menu;
         }
     }
@@ -111,12 +122,56 @@ impl FileLifecycle {
     /// Retire the menu or native attempt while leaving any decision in place.
     pub fn dismiss(&mut self) {
         if !self.phase.is_busy() {
+            self.review = None;
             self.phase = FilePhase::Idle;
         }
     }
 
+    pub fn start_save(&mut self, source: FileSource<'_>) -> Option<FileJob> {
+        if !matches!(self.phase, FilePhase::Idle | FilePhase::Menu) {
+            return None;
+        }
+        let FileSource::Document(presenter) = source else {
+            return None;
+        };
+        let draft = presenter.draft()?;
+        let path = draft.destination()?.to_owned();
+        let version = draft.version()?.clone();
+        let job = FileJob::replace(next_generation(), FileKind::Save, draft, path, version);
+        Some(self.start_job(job, FileKind::Save))
+    }
+
+    pub fn confirm_replace(&mut self, source: FileSource<'_>) -> Option<FileJob> {
+        let review = self.review()?;
+        if !review.can_replace() || !source.accepts(&review.draft) {
+            return None;
+        }
+        let review = self.review.take()?;
+        let job = FileJob::replace(
+            next_generation(),
+            FileKind::SaveAs,
+            review.draft,
+            review.path,
+            review.expected?,
+        );
+        Some(self.start_job(job, FileKind::SaveAs))
+    }
+
+    fn start_job(&mut self, job: FileJob, kind: FileKind) -> FileJob {
+        self.generation = job.id;
+        self.review = None;
+        self.phase = FilePhase::Working {
+            kind,
+            path: job.path().to_owned(),
+        };
+        job
+    }
+
     pub fn start_picker(&mut self, kind: FileKind, source: FileSource<'_>) -> Option<Picker> {
-        if !matches!(self.phase, FilePhase::Menu | FilePhase::Failed { .. }) {
+        if kind == FileKind::Save
+            || !matches!(self.phase, FilePhase::Menu | FilePhase::Failed { .. })
+            || (self.review.is_some() && kind != FileKind::SaveAs)
+        {
             return None;
         }
         let generation = next_generation();
@@ -126,8 +181,8 @@ impl FileLifecycle {
         Some(picker)
     }
 
-    /// Resolve the current picker. Cancellation and stale sources leave the
-    /// underlying surface active without reopening the panel.
+    /// Resolve the current picker. Cancellation restores a review only if its
+    /// prior baseline still belongs to the underlying session.
     pub fn picked<E>(
         &mut self,
         picker: Picker,
@@ -141,14 +196,9 @@ impl FileLifecycle {
             return None;
         }
         match picker.picked(self.generation, source, selected) {
-            Some(Ok(job)) => {
-                self.phase = FilePhase::Working {
-                    kind,
-                    path: job.path().to_owned(),
-                };
-                Some(PickerCompletion::Job(job))
-            }
+            Some(Ok(job)) => Some(PickerCompletion::Job(self.start_job(job, kind))),
             Some(Err(error)) => {
+                self.review = None;
                 self.phase = FilePhase::Failed {
                     kind,
                     path: None,
@@ -157,7 +207,23 @@ impl FileLifecycle {
                 Some(PickerCompletion::Failed)
             }
             None => {
-                self.phase = FilePhase::Idle;
+                self.phase = match &self.review {
+                    Some(review)
+                        if (review.can_replace() && source.accepts(&review.draft))
+                            || (!review.can_replace() && source.owns_session(&review.draft)) =>
+                    {
+                        FilePhase::Failed {
+                            kind: review.kind,
+                            path: Some(review.path.clone()),
+                            error: review.error(),
+                        }
+                    }
+                    _ => {
+                        self.review = None;
+                        FilePhase::Idle
+                    }
+                };
+                self.generation = next_generation();
                 None
             }
         }
@@ -187,27 +253,42 @@ impl FileLifecycle {
         &self,
         delivery: FileDelivery,
         source: FileSource<'_>,
-    ) -> Option<Result<FileOutcome, FileError>> {
+    ) -> Option<Result<DeliveryOutcome, FileError>> {
         let FilePhase::Working { kind, ref path } = self.phase else {
             return None;
         };
         if delivery.kind() != kind {
             return None;
         }
-        delivery.finish(self.generation, Some(path), source)
+        delivery.finish_for_lifecycle(self.generation, Some(path), source)
     }
 
     fn complete(
         &mut self,
-        result: Result<FileOutcome, FileError>,
+        result: Result<DeliveryOutcome, FileError>,
         presenter: Option<&mut Presenter>,
     ) -> FileCompletion {
         let FilePhase::Working { kind, path } = std::mem::take(&mut self.phase) else {
             unreachable!("only accepted file work can deliver a result");
         };
         let completion = match result {
-            Ok(FileOutcome::Read(opened)) => Ok(FileCompletion::Opened(opened)),
-            Ok(FileOutcome::Written(receipt)) => self.record(receipt, presenter),
+            Ok(DeliveryOutcome::Finished(FileOutcome::Read(opened))) => {
+                Ok(FileCompletion::Opened(opened))
+            }
+            Ok(DeliveryOutcome::Finished(FileOutcome::Written(receipt))) => {
+                self.record(receipt, presenter)
+            }
+            Ok(DeliveryOutcome::Review(mut review)) => {
+                let error = review.error();
+                if review.bound_conflict
+                    && let Some(presenter) = presenter
+                {
+                    presenter.note_disk_conflict(&review.draft);
+                }
+                drop(review.lease.take());
+                self.review = Some(review);
+                Err(error)
+            }
             Err(error) => Err(error),
         };
         match completion {

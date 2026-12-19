@@ -40,9 +40,10 @@ fn run(args: &[&str]) -> Result<()> {
 fn allowed(name: &str) -> Option<&'static str> {
     Some(match name {
         "document" | "settings" | "design" | "format-core" | "windows-caption" | "clipboard"
-        | "xtask" => "",
+        | "file-metadata" | "xtask" => "",
         "platform" => "windows-caption clipboard",
-        "storage" | "navigation" => "document",
+        "navigation" => "document",
+        "storage" => "document file-metadata",
         "actions" => "document",
         "layout" => "actions settings",
         "ui" => "design platform views",
@@ -91,7 +92,10 @@ fn check_dependencies(owner: &str, package: &Value, version: &str) -> Result<()>
 
 fn check_lints(name: &str, manifest: &toml::Table, bridge_lints: &toml::Table) -> Result<()> {
     let lints = manifest.get("lints").and_then(toml::Value::as_table);
-    if !matches!(name, "pell-clipboard" | "pell-windows-caption") {
+    if !matches!(
+        name,
+        "pell-clipboard" | "pell-windows-caption" | "pell-file-metadata"
+    ) {
         if !lints.is_some_and(|lints| {
             lints.len() == 1 && lints.get("workspace").and_then(toml::Value::as_bool) == Some(true)
         }) {
@@ -303,7 +307,11 @@ fn native_bridge_lints_match_workspace() -> Result<()> {
         [lints.clippy]
         dbg_macro = { level = 'deny', priority = 1 }
     ";
-    for name in ["pell-clipboard", "pell-windows-caption"] {
+    for name in [
+        "pell-clipboard",
+        "pell-windows-caption",
+        "pell-file-metadata",
+    ] {
         check_lints(name, &explicit.parse()?, &bridge_lints)?;
         for source in ["", "[lints]\nworkspace = true"] {
             let error = check_lints(name, &source.parse()?, &bridge_lints)

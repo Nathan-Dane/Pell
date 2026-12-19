@@ -160,6 +160,7 @@ fn launch(title: &'static str, screen: Screen, files: Option<Files>, scene: Opti
             files,
             panel: None,
             file_lifecycle: Default::default(),
+            file_failure: None,
             tab_navigation: false,
             dialog: None,
             buttons: Default::default(),
@@ -200,6 +201,7 @@ struct Host {
     last_title: String,
     files: Option<Files>,
     panel: Option<files::Panel>,
+    file_failure: Option<&'static str>,
     file_lifecycle: pell_views::operations::FileLifecycle,
     #[cfg(target_os = "macos")]
     lights: Option<gpui::Pixels>,
@@ -250,6 +252,10 @@ impl Host {
             } else if let Some(focus) = self.patterns.as_ref().and_then(|g| g.default_focus()) {
                 self.modal_press = None;
                 window.focus(focus, cx);
+            } else if let Some(focus) = self.file_review_focus() {
+                let focus = focus.clone();
+                self.modal_press = None;
+                window.focus(&focus, cx);
             } else if let Some(panel) = &self.panel {
                 window.focus(
                     if self.file_lifecycle.phase().is_busy() {
@@ -368,7 +374,9 @@ impl Render for Host {
             let (body, p) = self.content(window, cx);
             (body, p, None)
         };
-        let (interactive, backdrop) = if let Some(dialog) = &self.dialog {
+        let (interactive, backdrop) = if let Some(review) = self.save_review(p, window, cx) {
+            (review, Some(body))
+        } else if let Some(dialog) = &self.dialog {
             (self.confirm_close(p, dialog, window, cx), Some(body))
         } else if let Some(decision) = workspace_decision {
             // Keep the passive workspace below the native caption masks.
@@ -466,6 +474,7 @@ impl Host {
         let (body, p) = self.screen_content(p, window, cx);
         if let Some(panel) = &self.panel
             && self.dialog.is_none()
+            && self.file_lifecycle.review().is_none()
         {
             let overlay = self.file_panel(p, panel, window, cx);
             (
@@ -516,9 +525,9 @@ impl Host {
                 let root = self.inspection(p, view, page, window, cx);
                 let new = session.new_note();
                 let generation = self.file_lifecycle.generation();
-                let menu = new
-                    .activation
-                    .filter(|_| self.files.is_some() && self.panel.is_none());
+                let menu = new.activation.filter(|_| {
+                    self.files.is_some() && self.panel.is_none() && !self.file_in_flight()
+                });
                 return (
                     root.child(
                         self.new_button(p, new, window, cx)

@@ -26,6 +26,9 @@ impl Host {
         cx: &Context<Self>,
     ) -> Div {
         let chrome = self.chrome(window);
+        if self.file_in_flight() {
+            item.activation = None;
+        }
         if self.files.is_some()
             && let Some(intent) = item.activation
             && FileMenu::leading(chrome.show_identity)
@@ -55,12 +58,17 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.file_scope() != FileScope::Background {
-            return false;
-        }
         let Some(command) = file_shortcut(event) else {
             return false;
         };
+        if self.file_in_flight() {
+            window.prevent_default();
+            cx.stop_propagation();
+            return true;
+        }
+        if self.file_scope() != FileScope::Background {
+            return false;
+        }
         if command != FileCommand::New && self.files.is_none() {
             return false;
         }
@@ -94,6 +102,7 @@ impl Host {
         }
         self.press = None;
         self.note_focus = None;
+        self.file_failure = None;
         self.tab_navigation = false;
         self.editor.reset_viewport();
         self.screen = Screen::Example(Presenter::untitled());
@@ -103,11 +112,11 @@ impl Host {
 }
 
 #[test]
-fn primary_file_shortcuts_dispatch_one_save_as_command() {
+fn primary_file_shortcuts_distinguish_save_and_save_as() {
     for (key, expected) in [
         ("n", Some(FileCommand::New)),
         ("o", Some(FileCommand::Open)),
-        ("s", Some(FileCommand::SaveAs)),
+        ("s", Some(FileCommand::Save)),
         ("shift-s", Some(FileCommand::SaveAs)),
         ("shift-o", None),
         ("shift-n", None),

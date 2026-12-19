@@ -3643,6 +3643,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "pell-file-metadata"
+version = "0.0.0"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "pell-format-core"
 version = "0.0.0"
 
@@ -3723,7 +3731,11 @@ version = "0.0.0"
 dependencies = [
  "libc",
  "pell-document",
+ "pell-file-metadata",
+ "rustix",
+ "same-file",
  "tempfile",
+ "winapi-util",
 ]
 
 [[package]]

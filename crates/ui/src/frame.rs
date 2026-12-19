@@ -98,11 +98,14 @@ impl Host {
             .status_metrics()
             .expect("editable document metrics");
         let sheet_open = self.panel.is_some();
+        let file_feedback = self
+            .background_file_feedback()
+            .filter(|_| !view.status_is_refusal);
         let (lower, status_island) = status::layout(
             window,
             p,
-            [status, notice],
-            view.status_is_refusal,
+            [file_feedback.unwrap_or(status), notice],
+            file_feedback.is_some() || view.status_is_refusal,
             metrics,
             lines.is_none(),
             sheet_open,
@@ -113,6 +116,19 @@ impl Host {
             lower,
         );
         insets.clear_top(chrome.depth);
+        let mut top = chrome.depth.max(px(TOP + GROUP)) + px(CLEAR);
+        let file_notices: Vec<_> = [
+            ("disk-warning", self.disk_warning()),
+            ("file-failure", self.file_failure),
+        ]
+        .into_iter()
+        .filter_map(|(id, message)| {
+            let (bottom, notice) = status::file_notice(window, p, id, message?, top);
+            insets.clear_top(bottom);
+            top = bottom + px(CLEAR);
+            Some(notice)
+        })
+        .collect();
         if let Some(dialog) = &self.dialog {
             let client = window.viewport_size();
             let caption = caption_mask(self.caption, chrome, client.width);
@@ -168,6 +184,7 @@ impl Host {
             .filter(|&intent| {
                 self.files.is_some()
                     && self.panel.is_none()
+                    && !self.file_in_flight()
                     && FileMenu::File
                         .commands(
                             FileTarget::displayed(intent),
@@ -214,6 +231,7 @@ impl Host {
                 )
             })
             .children(status_island)
+            .children(file_notices)
     }
 }
 

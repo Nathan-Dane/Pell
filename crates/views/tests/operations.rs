@@ -12,7 +12,7 @@ use pell_views::{
     presentation::{
         CloseAnswer::{Cancel, Discard},
         Inspection, Presenter, ReadError, SourceCommand, SourcePage, SourceSpan,
-        files::{Files, Opened, labels},
+        files::{CheckedFiles, DiskVersion, Files, Opened, labels},
     },
 };
 use std::{
@@ -51,6 +51,17 @@ const FILES: Files = Files {
         assert_eq!(path, Path::new("fresh"));
         Ok(())
     },
+    checked: None,
+};
+
+const OPEN_FILES: Files = Files {
+    checked: Some(CheckedFiles {
+        same_destination: |bound, path| Ok(bound == path),
+        probe: |_| Ok(DiskVersion::new("replacement".into(), ())),
+        create: |_, _| unreachable!(),
+        replace: |_, _, _| unreachable!(),
+    }),
+    ..FILES
 };
 
 fn note(text: &str) -> Presenter {
@@ -307,11 +318,9 @@ fn repeated_close_and_foreign_reply_preserve_open_until_save_succeeds() {
     let mut other = note("original");
     let source = Document(&p);
     let Some(Ok(FileOutcome::Read(Opened::Editable(replacement)))) =
-        job(1, source, false, "replacement").execute(FILES).finish(
-            1,
-            Some(Path::new("replacement")),
-            source,
-        )
+        job(1, source, false, "replacement")
+            .execute(OPEN_FILES)
+            .finish(1, Some(Path::new("replacement")), source)
     else {
         panic!("editable replacement");
     };
@@ -546,11 +555,17 @@ fn revision_twelve_written_before_edit_thirteen_sets_only_the_body_baseline() {
                 })
             })
         },
-        save_new: |path, text| {
-            assert_eq!(path, Path::new("fresh"));
-            assert_eq!(text, "\u{feff}\u{feff}123456789ab");
-            Ok(())
-        },
+        save_new: |_, _| unreachable!(),
+        checked: Some(CheckedFiles {
+            same_destination: |bound, path| Ok(bound == path),
+            probe: |_| Ok(DiskVersion::new("\u{feff}start".into(), ())),
+            create: |path, text| {
+                assert_eq!(path, Path::new("fresh"));
+                assert_eq!(text, "\u{feff}\u{feff}123456789ab");
+                Ok(DiskVersion::new(text.into(), ()))
+            },
+            replace: |_, _, _| unreachable!(),
+        }),
     };
     for next in [
         Continuation::Close,
@@ -603,32 +618,34 @@ fn revision_twelve_written_before_edit_thirteen_sets_only_the_body_baseline() {
 }
 
 #[test]
-fn dispatch_order_survives_reverse_execution_and_window_id_restart() {
+fn shared_baseline_excludes_other_jobs_through_delivery_and_retires_them_on_record() {
     let mut p = note("original");
+    let source = Document(&p);
+    let stale = job(89, source, true, "must not execute");
+    let busy = job(90, source, true, "must not execute");
+    let first = job(91, source, true, "fresh").execute(FILES);
+    let written = receipt(first, 91, "fresh", &p);
+    let rejected = busy.execute(FILES);
+    assert!(matches!(
+        rejected.finish(90, Some(Path::new("must not execute")), Document(&p)),
+        Some(Err(FileError::Stale))
+    ));
+    assert!(written.record(&mut p));
+    let rejected = stale.execute(FILES);
+    assert!(matches!(
+        rejected.finish(89, Some(Path::new("must not execute")), Document(&p)),
+        Some(Err(FileError::Stale))
+    ));
+
     let files = Files {
         save_new: |_, _| Ok(()),
         ..FILES
     };
-    let stale = job(89, Document(&p), true, "stale").execute(files);
-    let old = job(90, Document(&p), true, "old");
-    let first = job(91, Document(&p), true, "first");
-    let first = receipt(first.execute(files), 91, "first", &p);
-    assert!(first.record(&mut p));
-    assert!(!receipt(stale, 89, "stale", &p).record(&mut p));
-    assert_eq!(p.destination(), Some(Path::new("first")));
-    p.insert_source(&p.source_input().expect("input"), None, "!")
-        .expect("edit");
-    let fresh = job(1, Document(&p), true, "new").execute(files);
-    assert!(receipt(fresh, 1, "new", &p).record(&mut p));
-    assert!(!receipt(old.execute(files), 90, "old", &p).record(&mut p));
-    assert_eq!(p.destination(), Some(Path::new("new")));
-    assert!(!p.file_identity().expect("note").modified);
-
-    let pending = job(2, Document(&p), true, "pending").execute(files);
-    let latest = job(3, Document(&p), true, "latest").execute(files);
-    assert!(receipt(latest, 3, "latest", &p).record(&mut p));
-    assert!(!receipt(pending, 2, "pending", &p).record(&mut p));
-    assert_eq!(p.destination(), Some(Path::new("latest")));
+    let pending = job(1, Document(&p), true, "pending").execute(files);
+    let retry = job(2, Document(&p), true, "retry");
+    drop(pending);
+    assert!(receipt(retry.execute(files), 2, "retry", &p).record(&mut p));
+    assert_eq!(p.destination(), Some(Path::new("retry")));
 }
 
 #[test]
@@ -790,6 +807,7 @@ mod lifecycle {
         let failures = Files {
             inspect: |_| (FILES.inspect)("missing".into()),
             save_new: |_, _| Err(ErrorKind::AlreadyExists.into()),
+            checked: None,
         };
         for kind in [FileKind::Open, FileKind::SaveAs] {
             let mut p = note("original");

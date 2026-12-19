@@ -1,7 +1,7 @@
 //! File operations retain their source and destination across native callbacks.
 use crate::presentation::{
     CloseAnswer, CloseRequest, Inspection, Intent, Presenter,
-    files::{CreateSequence, Draft, Files, Opened, labels},
+    files::{CheckedFiles, DiskVersion, Draft, Files, Opened, WriteLease, labels},
 };
 use std::{
     io::ErrorKind,
@@ -29,11 +29,12 @@ pub enum FileScope {
 pub enum FileCommand {
     New,
     Open,
+    Save,
     SaveAs,
 }
 
 impl FileCommand {
-    pub const ALL: [Self; 3] = [Self::New, Self::Open, Self::SaveAs];
+    pub const ALL: [Self; 4] = [Self::New, Self::Open, Self::Save, Self::SaveAs];
 
     pub fn index(self) -> usize {
         self as usize
@@ -43,7 +44,8 @@ impl FileCommand {
         match self {
             Self::New => "new",
             Self::Open => "open",
-            Self::SaveAs => "save",
+            Self::Save => "save",
+            Self::SaveAs => "save-as",
         }
     }
 
@@ -51,6 +53,7 @@ impl FileCommand {
         match self {
             Self::New => labels::NEW,
             Self::Open => labels::OPEN,
+            Self::Save => labels::SAVE_CURRENT,
             Self::SaveAs => labels::SAVE,
         }
     }
@@ -63,10 +66,12 @@ impl FileCommand {
         match (self, cfg!(target_os = "macos")) {
             (Self::New, true) => "Meta+N",
             (Self::Open, true) => "Meta+O",
-            (Self::SaveAs, true) => "Meta+S Meta+Shift+S",
+            (Self::Save, true) => "Meta+S",
+            (Self::SaveAs, true) => "Meta+Shift+S",
             (Self::New, false) => "Control+N",
             (Self::Open, false) => "Control+O",
-            (Self::SaveAs, false) => "Control+S Control+Shift+S",
+            (Self::Save, false) => "Control+S",
+            (Self::SaveAs, false) => "Control+Shift+S",
         }
     }
 
@@ -75,7 +80,8 @@ impl FileCommand {
         match (key, shift) {
             ("n", false) => Some(Self::New),
             ("o", false) => Some(Self::Open),
-            ("s", _) => Some(Self::SaveAs),
+            ("s", false) => Some(Self::Save),
+            ("s", true) => Some(Self::SaveAs),
             _ => None,
         }
     }
@@ -105,9 +111,9 @@ impl FileMenu {
     ) -> impl Iterator<Item = FileCommand> {
         FileCommand::ALL.into_iter().filter(move |&command| {
             let belongs = match self {
-                Self::Leading => command != FileCommand::SaveAs,
+                Self::Leading => matches!(command, FileCommand::New | FileCommand::Open),
                 Self::LeadingFallback => true,
-                Self::File => command == FileCommand::SaveAs,
+                Self::File => matches!(command, FileCommand::Save | FileCommand::SaveAs),
             };
             belongs && target.allows(command, source, scope)
         })
@@ -137,9 +143,10 @@ impl FileTarget {
         match scope {
             FileScope::Busy => false,
             FileScope::Confirmation(request) | FileScope::Panel(_, Some(request)) => {
-                matches!(command, FileCommand::SaveAs)
+                matches!(command, FileCommand::Save | FileCommand::SaveAs)
                     && matches!(current, FileSource::Document(p)
-                        if p.pending_close() == Some(request) && p.can_capture_draft())
+                        if p.pending_close() == Some(request) && p.can_capture_draft()
+                            && (command != FileCommand::Save || p.can_save()))
             }
             FileScope::Background | FileScope::Panel(_, None) => {
                 let Some(intent) = self.intent.filter(|i| i.is_new()) else {
@@ -150,10 +157,15 @@ impl FileTarget {
                         // A shortcut can retire preedit before Picker captures the draft.
                         // The bundled sample has no file identity even after retirement.
                         p.accepts_document_intent(intent)
-                            && (matches!(command, FileCommand::New) || p.supports_files())
+                            && match command {
+                                FileCommand::New => true,
+                                FileCommand::Open | FileCommand::SaveAs => p.supports_files(),
+                                FileCommand::Save => p.can_save(),
+                            }
                     }
                     FileSource::Inspection(i) => {
-                        !matches!(command, FileCommand::SaveAs) && i.accepts_new(intent)
+                        matches!(command, FileCommand::New | FileCommand::Open)
+                            && i.accepts_new(intent)
                     }
                 }
             }
@@ -174,6 +186,10 @@ impl FileSource<'_> {
     }
 
     fn owns(self, draft: &Draft) -> bool {
+        matches!(self, Self::Document(p) if p.owns_baseline(draft))
+    }
+
+    fn owns_session(self, draft: &Draft) -> bool {
         matches!(self, Self::Document(p) if p.owns_draft(draft))
     }
 
@@ -209,7 +225,7 @@ pub struct Picker {
 pub struct FileJob {
     id: u64,
     path: PathBuf,
-    operation: Operation<(Draft, CreateSequence)>,
+    operation: JobOperation,
 }
 
 pub struct FileDelivery {
@@ -218,9 +234,20 @@ pub struct FileDelivery {
     result: Completed,
 }
 
+enum JobOperation {
+    Read(ReadSource),
+    Write(WriteJob),
+}
+
+struct WriteJob {
+    kind: FileKind,
+    draft: Draft,
+    replace: Option<DiskVersion>,
+}
+
 enum Completed {
     Read(ReadSource, Result<Opened, FileError>),
-    Create(Draft, CreateSequence, Result<(), FileError>),
+    Write(WriteJob, WriteResult, Option<WriteLease>),
 }
 
 pub enum FileOutcome {
@@ -228,18 +255,93 @@ pub enum FileOutcome {
     Written(CreateReceipt),
 }
 
-/// Only a successful create can yield this single-use proof of the written bytes.
+enum DeliveryOutcome {
+    Finished(FileOutcome),
+    Review(FileReview),
+}
+
+/// Captured comparison shown before a checked replace or after a conflict.
+pub struct FileReview {
+    kind: FileKind,
+    path: PathBuf,
+    draft: Draft,
+    disk: Option<DiskVersion>,
+    expected: Option<DiskVersion>,
+    bound_conflict: bool,
+    lease: Option<WriteLease>,
+}
+
+impl FileReview {
+    pub fn can_replace(&self) -> bool {
+        self.expected.is_some()
+    }
+
+    fn error(&self) -> FileError {
+        if self.can_replace() {
+            FileError::Exists
+        } else {
+            FileError::Conflict
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn disk(&self) -> Option<&str> {
+        self.disk.as_ref().map(DiskVersion::text)
+    }
+
+    pub fn proposed(&self) -> &str {
+        self.draft.text()
+    }
+}
+
+enum WriteResult {
+    Saved(Option<DiskVersion>),
+    Review {
+        disk: Option<DiskVersion>,
+        expected: Option<DiskVersion>,
+        bound_conflict: bool,
+    },
+    Failed(FileError),
+}
+
+impl WriteResult {
+    fn conflict(checked: CheckedFiles, path: &Path, bound_conflict: bool) -> Self {
+        Self::Review {
+            disk: (checked.probe)(path).ok(),
+            expected: None,
+            bound_conflict,
+        }
+    }
+
+    fn written(result: std::io::Result<DiskVersion>, proposed: &str) -> Self {
+        match result {
+            Ok(version) if version.text() == proposed => Self::Saved(Some(version)),
+            Ok(_) => Self::Failed(FileError::Write),
+            Err(error) => Self::Failed(FileError::write(error.kind())),
+        }
+    }
+}
+
+/// Single-use proof of the bytes saved for a captured session and baseline.
 pub struct CreateReceipt {
     draft: Draft,
     path: PathBuf,
-    sequence: CreateSequence,
+    version: Option<DiskVersion>,
+    _lease: WriteLease,
 }
 
 impl CreateReceipt {
     /// Record the baseline without consuming any pending decision.
     #[must_use]
     pub fn record(self, presenter: &mut Presenter) -> bool {
-        presenter.record_create(self.draft, self.path, self.sequence, false)
+        self.record_for_decision(presenter, false)
+    }
+
+    fn record_for_decision(self, presenter: &mut Presenter, exact: bool) -> bool {
+        presenter.record_save(self.draft, self.path, self.version, exact)
     }
 }
 
@@ -248,16 +350,26 @@ pub enum FileError {
     Read,
     Write,
     Exists,
+    Conflict,
     Invalid,
     Stale,
 }
 
 impl FileError {
+    fn write(kind: ErrorKind) -> Self {
+        match kind {
+            ErrorKind::AlreadyExists => Self::Exists,
+            ErrorKind::InvalidData => Self::Invalid,
+            _ => Self::Write,
+        }
+    }
+
     pub fn message(&self) -> &'static str {
         match self {
             Self::Read => labels::ERROR,
             Self::Write => labels::WRITE,
             Self::Exists => labels::EXISTS,
+            Self::Conflict => labels::CONFLICT,
             Self::Invalid => labels::INVALID,
             Self::Stale => labels::STALE,
         }
@@ -307,8 +419,12 @@ impl Picker {
             id: self.id,
             path,
             operation: match self.operation {
-                Operation::Read(source) => Operation::Read(source),
-                Operation::Create(draft) => Operation::Create((draft, CreateSequence::next())),
+                Operation::Read(source) => JobOperation::Read(source),
+                Operation::Create(draft) => JobOperation::Write(WriteJob {
+                    kind: FileKind::SaveAs,
+                    draft,
+                    replace: None,
+                }),
             },
         }))
     }
@@ -319,21 +435,31 @@ impl FileJob {
         &self.path
     }
 
+    fn replace(id: u64, kind: FileKind, draft: Draft, path: PathBuf, version: DiskVersion) -> Self {
+        Self {
+            id,
+            path,
+            operation: JobOperation::Write(WriteJob {
+                kind,
+                draft,
+                replace: Some(version),
+            }),
+        }
+    }
+
     pub fn execute(self, files: Files) -> FileDelivery {
         let result = match self.operation {
-            Operation::Read(source) => {
+            JobOperation::Read(source) => {
                 Completed::Read(source, files.open(self.path.clone()).ok_or(FileError::Read))
             }
-            Operation::Create((draft, sequence)) => {
-                let result =
-                    (files.save_new)(&self.path, draft.text()).map_err(|error| {
-                        match error.kind() {
-                            ErrorKind::AlreadyExists => FileError::Exists,
-                            ErrorKind::InvalidData => FileError::Invalid,
-                            _ => FileError::Write,
-                        }
-                    });
-                Completed::Create(draft, sequence, result)
+            JobOperation::Write(job) => {
+                let lease = job.draft.try_write();
+                let result = if lease.is_some() {
+                    job.execute(files, &self.path)
+                } else {
+                    WriteResult::Failed(FileError::Stale)
+                };
+                Completed::Write(job, result, lease)
             }
         };
         FileDelivery {
@@ -344,11 +470,108 @@ impl FileJob {
     }
 }
 
+impl WriteJob {
+    fn is_bound_destination(&self, checked: CheckedFiles, path: &Path) -> Result<bool, FileError> {
+        let Some(bound) = self.draft.destination() else {
+            return Ok(false);
+        };
+        (checked.same_destination)(bound, path)
+            .map(|same| same || bound == path)
+            .map_err(|error| FileError::write(error.kind()))
+    }
+
+    fn review(&self, checked: CheckedFiles, path: &Path, bound: bool) -> WriteResult {
+        use WriteResult::{Failed, Review};
+        if bound && self.draft.version().is_none() {
+            return Failed(FileError::Write);
+        }
+        let disk = match (checked.probe)(path) {
+            Ok(disk) => disk,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Review {
+                    disk: None,
+                    expected: None,
+                    bound_conflict: bound,
+                };
+            }
+            Err(error) => return Failed(FileError::write(error.kind())),
+        };
+        // A probe supplies comparison text, but only the captured version
+        // authorizes replacement of the bound destination.
+        let expected = if bound {
+            self.draft
+                .version()
+                .filter(|prior| !self.draft.disk_changed && prior.text() == disk.text())
+                .cloned()
+        } else {
+            Some(disk.clone())
+        };
+        Review {
+            bound_conflict: bound && expected.is_none(),
+            disk: Some(disk),
+            expected,
+        }
+    }
+
+    fn execute(&self, files: Files, path: &Path) -> WriteResult {
+        use WriteResult::{Failed, Saved};
+        let proposed = self.draft.text();
+        let Some(checked) = files.checked else {
+            if self.replace.is_some() || self.draft.version().is_some() {
+                return Failed(FileError::Write);
+            }
+            return match (files.save_new)(path, proposed) {
+                Ok(()) => Saved(None),
+                Err(error) => Failed(FileError::write(error.kind())),
+            };
+        };
+        let bound = if self.kind == FileKind::Save {
+            true
+        } else {
+            match self.is_bound_destination(checked, path) {
+                Ok(bound) => bound,
+                Err(error) => return Failed(error),
+            }
+        };
+        if let Some(expected) = &self.replace {
+            if bound && self.draft.disk_changed {
+                return self.review(checked, path, bound);
+            }
+            if bound
+                && self
+                    .draft
+                    .version()
+                    .is_none_or(|prior| !prior.same_capture(expected))
+            {
+                return Failed(FileError::Stale);
+            }
+            let result = (checked.replace)(path, expected, proposed);
+            if matches!(&result, Err(error) if matches!(error.kind(), ErrorKind::AlreadyExists | ErrorKind::NotFound))
+            {
+                return WriteResult::conflict(checked, path, bound);
+            }
+            return WriteResult::written(result, proposed);
+        }
+        if bound {
+            return self.review(checked, path, bound);
+        }
+        match (checked.create)(path, proposed) {
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                match self.is_bound_destination(checked, path) {
+                    Ok(bound) => self.review(checked, path, bound),
+                    Err(error) => Failed(error),
+                }
+            }
+            result => WriteResult::written(result, proposed),
+        }
+    }
+}
+
 impl FileDelivery {
     fn kind(&self) -> FileKind {
         match self.result {
             Completed::Read(..) => FileKind::Open,
-            Completed::Create(..) => FileKind::SaveAs,
+            Completed::Write(ref job, ..) => job.kind,
         }
     }
 
@@ -360,6 +583,19 @@ impl FileDelivery {
         path: Option<&Path>,
         current: FileSource<'_>,
     ) -> Option<Result<FileOutcome, FileError>> {
+        self.finish_for_lifecycle(id, path, current)
+            .map(|result| match result? {
+                DeliveryOutcome::Finished(outcome) => Ok(outcome),
+                DeliveryOutcome::Review(review) => Err(review.error()),
+            })
+    }
+
+    fn finish_for_lifecycle(
+        self,
+        id: u64,
+        path: Option<&Path>,
+        current: FileSource<'_>,
+    ) -> Option<Result<DeliveryOutcome, FileError>> {
         if id != self.id {
             return None;
         }
@@ -368,16 +604,47 @@ impl FileDelivery {
         }
         Some(match self.result {
             Completed::Read(source, result) if source.matches(current) => {
-                result.map(FileOutcome::Read)
+                result.map(|opened| DeliveryOutcome::Finished(FileOutcome::Read(opened)))
             }
-            Completed::Create(draft, sequence, Ok(())) if current.owns(&draft) => {
-                Ok(FileOutcome::Written(CreateReceipt {
-                    draft,
-                    path: self.path,
-                    sequence,
-                }))
-            }
-            Completed::Create(draft, _, Err(error)) if current.accepts(&draft) => Err(error),
+            Completed::Write(job, result, lease) => match result {
+                WriteResult::Saved(version) if current.owns(&job.draft) => Ok(
+                    DeliveryOutcome::Finished(FileOutcome::Written(CreateReceipt {
+                        draft: job.draft,
+                        path: self.path,
+                        version,
+                        _lease: lease.expect("a successful write owns its gate"),
+                    })),
+                ),
+                WriteResult::Review {
+                    disk,
+                    expected,
+                    bound_conflict,
+                } if current.owns(&job.draft)
+                    && (expected.is_none() || current.accepts(&job.draft)) =>
+                {
+                    // A spelling alias never changes the path tied to the
+                    // original authority. Show and submit that exact path.
+                    let path = match (job.draft.version(), &expected) {
+                        (Some(prior), Some(token)) if prior.same_capture(token) => job
+                            .draft
+                            .destination()
+                            .expect("a bound version has a path")
+                            .to_owned(),
+                        _ => self.path,
+                    };
+                    Ok(DeliveryOutcome::Review(FileReview {
+                        kind: job.kind,
+                        path,
+                        draft: job.draft,
+                        disk,
+                        expected,
+                        bound_conflict,
+                        lease,
+                    }))
+                }
+                WriteResult::Failed(error) if current.accepts(&job.draft) => Err(error),
+                _ => Err(FileError::Stale),
+            },
             _ => Err(FileError::Stale),
         })
     }
@@ -472,41 +739,11 @@ impl Decision {
     pub fn written(self, presenter: &mut Presenter, receipt: CreateReceipt) -> Transition {
         let exact = presenter.pending_close() == Some(self.request)
             && presenter.accepts_draft(&receipt.draft);
-        let recorded =
-            presenter.record_create(receipt.draft, receipt.path, receipt.sequence, exact);
+        let recorded = receipt.record_for_decision(presenter, exact);
         if recorded && exact {
             Transition::Proceed(self.next)
         } else {
             Transition::Confirm(self)
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn duplicate_sequence_cannot_complete_a_decision() {
-        let mut p = Presenter::untitled();
-        p.insert_source(&p.source_input().expect("input"), None, "note")
-            .expect("type");
-        let Transition::Confirm(decision) = Decision::start(&mut p, Continuation::Close) else {
-            panic!("expected prompt")
-        };
-        let sequence = CreateSequence::next();
-        let create = || CreateReceipt {
-            draft: p.draft().expect("draft"),
-            path: "fresh".into(),
-            sequence,
-        };
-        let (first, duplicate) = (create(), create());
-        assert!(first.record(&mut p));
-        let request = decision.request();
-        assert!(matches!(
-            decision.written(&mut p, duplicate),
-            Transition::Confirm(_)
-        ));
-        assert!(p.pending_close() == Some(request));
     }
 }

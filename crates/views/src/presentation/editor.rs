@@ -31,7 +31,9 @@ pub(super) struct EditTarget {
 pub(super) struct EditorSession {
     pub(super) actions: Session,
     origin: Origin,
-    pub(super) saved: Option<super::files::Saved>,
+    pub(super) saved: Option<Arc<super::files::Saved>>,
+    pub(super) write_gate: Arc<super::files::WriteGate>,
+    pub(super) disk_changed: bool,
 }
 
 pub(super) struct PaneState {
@@ -110,6 +112,8 @@ impl Presenter {
             actions: session,
             origin,
             saved: None,
+            write_gate: Arc::default(),
+            disk_changed: false,
         };
         let pane = PaneState::new(&session);
         Self(Model::Editor(Box::new(Editor {

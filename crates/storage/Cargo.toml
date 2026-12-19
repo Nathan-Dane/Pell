@@ -11,6 +11,12 @@ workspace = true
 [dependencies]
 tempfile = "3.27"
 pell-document = { path = "../../crates/document" }
+same-file = "1.0.6"
+pell-file-metadata = { path = "metadata" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+rustix = { version = "1.1.6", features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+winapi-util = "0.1.11"

@@ -7,7 +7,8 @@ See [decision 1](decisions/0001-desktop.md).
 | --- | --- |
 | document | Revisioned content and one undo and redo history |
 | actions, mcp | Session-bound edits and admission in actions, an in-process edit grant in MCP |
-| storage | Bounded inspection and create-only writes |
+| storage | Bounded inspection, disk versions and checked file publication |
+| file-metadata | Platform-specific file metadata checks for storage |
 | navigation | Source anchors and grapheme movement |
 | settings, layout | Reserved boundaries for preferences and configurable island layout |
 | views | Portable pane state, presentation, intent routing and file lifecycle |
@@ -101,17 +102,34 @@ focus, press guards and scheduling. Desktop supplies storage-backed file I/O,
 which the kit schedules off the input thread. Views checks picker and worker
 replies against the current operation and source.
 
-After a successful read, Open stages an editable session when inspection can
-admit the complete text, or a read-only inspection otherwise. Views initializes
-a fresh editable session's saved baseline from those loaded bytes. Save As is
-create-only.
+Desktop Open stages an editable session only when inspection admits the
+complete text and storage can bind the same bytes to a writable file version.
+Other readable inputs stay in inspection. Launching with a path still opens
+inspection. Editing a separate copy grants no authority over the source.
+
+Storage owns the file identity and version. Desktop supplies the adapter
+that carries this opaque token alongside the exact bytes, including any BOM.
+Views binds it to the saved destination. Save checks that version even when
+the bytes need no update. Save As first tries exclusive creation. Replacing
+an occupied destination requires a fresh decision for the specific document
+revision, path and observed version. A conflict preserves the draft and
+offers comparison and Save As. Dismissing a warning grants no write access.
+
+Storage serializes writes within the process. It syncs a sibling temporary
+file and rechecks the staged bytes and destination before rename. The last
+check and rename are separate filesystem operations. An unrelated writer
+can still race that interval. This does not guarantee directory durability
+on power loss. Storage rejects extended attributes on Linux and macOS.
+On Windows only storage calls the file-metadata bridge. It rejects extra
+streams and unsupported attributes and compares the owner, group and DACL
+with the empty sibling before writing any document data. The bridge denies
+unsafe code outside its platform query modules.
+
 Only a successful matching delivery yields a single-use receipt for the
 captured bytes and destination. An accepted receipt can record those bytes
 for the same session after further edits. An older receipt cannot replace a
 newer recorded baseline. Resuming a pending decision also requires the exact
 captured revision and decision.
-A saved path records a destination. Replacing an existing file would
-require separate authorization and a checked disk version.
 
 ## Native presentation
 

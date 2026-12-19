@@ -7,7 +7,7 @@ use pell_views::{
         Content, Inspection, Line, Presenter,
         SourceCommand::{Redo, SelectAll, Undo},
         SourceInput, SourcePage, SourceSpan,
-        files::{Files, Opened},
+        files::{CheckedFiles, DiskVersion, Files, Opened},
     },
 };
 use std::path::Path;
@@ -123,6 +123,12 @@ fn inspection() -> Inspection {
 const FILES: Files = Files {
     inspect: |_| inspection(),
     save_new: |_, _| unreachable!(),
+    checked: Some(CheckedFiles {
+        same_destination: |bound, path| Ok(bound == path),
+        probe: |_| Ok(DiskVersion::new("loaded".into(), ())),
+        create: |_, _| unreachable!(),
+        replace: |_, _, _| unreachable!(),
+    }),
 };
 
 #[test]
@@ -298,10 +304,7 @@ fn editable_leave_without_save_asks_about_discard() {
     assert_eq!(close.title(false), "Discard unsaved changes?");
     assert_eq!(close.title(true), "Save before closing?");
     assert_eq!(close.summary(false), close.warning());
-    assert_eq!(
-        close.summary(true),
-        "Discarded edits cannot be recovered. Save As creates a new file."
-    );
+    assert_eq!(close.summary(true), "Discarded edits cannot be recovered.");
     assert!(!p.answer_close(&close, Cancel));
 
     let new = p.request_new().expect("still dirty");

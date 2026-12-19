@@ -1,0 +1,162 @@
+//! Portable reading state for the synthetic gallery workspace.
+
+use super::{Document, Effect, Finder, Target, View, ViewportTarget};
+use crate::source::{Selection, Zoom};
+use std::sync::Arc;
+
+/// Save this state under the active tab's identity. Drop it when that tab closes.
+#[derive(Clone, Copy, Debug)]
+pub struct State {
+    base: &'static str,
+    edited: bool,
+    anchor: usize,
+    selection: Option<Selection>,
+    zoom: Zoom,
+}
+
+impl State {
+    pub fn anchor(self) -> usize {
+        self.anchor
+    }
+
+    pub fn selection(self) -> Option<Selection> {
+        self.selection
+    }
+
+    pub fn zoom(self) -> Zoom {
+        self.zoom
+    }
+}
+
+/// Captured from the displayed synthetic revision.
+#[derive(Clone, Debug)]
+pub struct RevisionTarget(Arc<()>);
+
+pub(super) struct Reading {
+    base: &'static str,
+    edited: bool,
+    selection: Option<Selection>,
+    zoom: Zoom,
+    revision: Option<RevisionTarget>,
+}
+
+impl Finder {
+    /// Bind a workspace tab and restore its reading state in a fresh display.
+    pub fn bind_reading(&mut self, document: Document, saved: Option<State>) -> Effect {
+        self.bind(document);
+        let editable = document.text == harbor_body();
+        let saved = saved.filter(|state| state.base == document.text);
+        let edited = editable && saved.is_some_and(|state| state.edited);
+        if edited {
+            self.document.text = HARBOR_EDITED;
+        }
+        self.reading = Some(Reading {
+            base: document.text,
+            edited,
+            selection: saved.and_then(State::selection),
+            zoom: saved.map_or_else(Zoom::default, State::zoom),
+            revision: editable.then(|| RevisionTarget(Arc::new(()))),
+        });
+        let mut effect = Effect::default();
+        self.reveal(saved.map_or(0, State::anchor), &mut effect);
+        effect
+    }
+
+    /// Record the viewport and an independent directed text selection together.
+    pub fn record_reading(
+        &mut self,
+        target: &ViewportTarget,
+        anchor: usize,
+        selection: Option<Selection>,
+        zoom: Zoom,
+    ) -> bool {
+        if !self.take_viewport_report(target) {
+            return false;
+        }
+        let Some(reading) = &mut self.reading else {
+            return false;
+        };
+        let text = self.document.text;
+        if !text.is_char_boundary(anchor)
+            || selection.is_some_and(|selection| {
+                !text.is_char_boundary(selection.anchor.byte)
+                    || !text.is_char_boundary(selection.head.byte)
+            })
+        {
+            return false;
+        }
+        self.anchor = anchor;
+        reading.selection = selection;
+        reading.zoom = zoom;
+        true
+    }
+
+    /// Swap the static Harbor body for its other revision and rerun the query.
+    pub fn simulate_edit(&mut self, target: &RevisionTarget) -> Option<Effect> {
+        let reading = self.reading.as_mut()?;
+        if !Arc::ptr_eq(&reading.revision.as_ref()?.0, &target.0) {
+            return None;
+        }
+        reading.revision = Some(RevisionTarget(Arc::new(())));
+        reading.edited = !reading.edited;
+        self.document.text = if reading.edited {
+            HARBOR_EDITED
+        } else {
+            reading.base
+        };
+
+        // Only complete unchanged paragraphs retain their source positions.
+        let boundary = reading
+            .base
+            .split_inclusive("\n\n")
+            .zip(HARBOR_EDITED.split_inclusive("\n\n"))
+            .take_while(|(base, edited)| base == edited)
+            .map(|(paragraph, _)| paragraph.len())
+            .sum();
+        reading.selection = reading.selection.filter(|selection| {
+            selection.anchor.byte <= boundary && selection.head.byte <= boundary
+        });
+        self.back = self.back.filter(|offset| *offset <= boundary);
+        self.origin = self.origin.map(|(anchor, back)| {
+            (
+                anchor.min(boundary),
+                back.filter(|offset| *offset <= boundary),
+            )
+        });
+        self.target = Target(Arc::new(()));
+        self.requery();
+
+        let mut effect = Effect::default();
+        self.reveal(self.anchor.min(boundary), &mut effect);
+        Some(effect)
+    }
+}
+
+impl View<'_> {
+    pub fn reading_state(&self) -> State {
+        let reading = self.0.reading.as_ref();
+        State {
+            base: reading.map_or(self.text(), |reading| reading.base),
+            edited: reading.is_some_and(|reading| reading.edited),
+            anchor: self.anchor(),
+            selection: reading.and_then(|reading| reading.selection),
+            zoom: reading.map_or_else(Zoom::default, |reading| reading.zoom),
+        }
+    }
+
+    pub fn revision_target(&self) -> Option<RevisionTarget> {
+        self.0.reading.as_ref()?.revision.clone()
+    }
+}
+
+fn harbor_body() -> &'static str {
+    use super::super::{documents::DocumentId, en::documents};
+    documents::body(DocumentId::HarborNotes)
+}
+
+const HARBOR_EDITED: &str = concat!(
+    "Harbor walk · December 12\n\n",
+    "The wind eased before sunrise. Fifteen gulls gathered on the outer breakwater ",
+    "and moved into the harbor as the tide turned.\n\n",
+    "On the next walk, check the tide gauge beside the slipway before high tide."
+);

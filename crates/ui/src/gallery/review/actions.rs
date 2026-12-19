@@ -10,6 +10,7 @@ pub(super) enum Command {
     Decide(Target, Decision),
     Replay(Decision),
     Disk,
+    Navigate(super::Page),
 }
 
 pub(super) struct Control {

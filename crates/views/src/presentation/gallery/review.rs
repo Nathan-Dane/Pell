@@ -195,6 +195,9 @@ impl Default for Example {
 impl Example {
     pub const PREVIEW_LIMIT: usize = PREVIEW_LIMIT;
     pub const SAMPLE_ONLY: &'static str = copy::SAMPLE_ONLY;
+    pub const SAMPLE_CONTROLS: &'static str = "Sample controls";
+    pub const BACK: &'static str = "Back";
+    pub const NO_DISK: &'static str = "No disk access";
     pub const NO_REQUEST: &'static str = copy::NO_REQUEST;
     pub const SETUP: &'static str = copy::SETUP;
     pub const DOCUMENTS: &'static str = copy::DOCUMENTS;
@@ -487,7 +490,7 @@ mod copy {
             ResultKind::Stale => format!("The review for {target} is out of date."),
             ResultKind::WrongTarget => format!("This decision is scoped to {target}."),
             ResultKind::InvalidPreview => format!("The edited preview for {target} is invalid."),
-            ResultKind::DiskRefused => format!("Disk access refused for {target}. {DISK_ACCESS}"),
+            ResultKind::DiskRefused => format!("Disk access refused for {target}."),
         }
     }
 }

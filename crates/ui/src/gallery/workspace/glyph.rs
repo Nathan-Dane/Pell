@@ -26,7 +26,7 @@ impl Glyph {
         }
     }
 
-    fn size(self) -> f32 {
+    pub(super) fn size(self) -> f32 {
         match self {
             Self::Close | Self::Chevron | Self::Ribbon => 10.,
             Self::Previous | Self::Next | Self::Panel | Self::Note | Self::Table | Self::Folder => {

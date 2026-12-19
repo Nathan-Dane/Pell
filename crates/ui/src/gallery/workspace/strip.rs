@@ -557,9 +557,10 @@ impl Scene<'_, '_> {
         let status = file.status;
         let target = file.target.clone();
         let row = self.collection_row(view, file.row, scroll, Some(file));
-        div()
+        let row = div()
             .flex()
             .flex_col()
+            .flex_none()
             .child(row)
             .children(status.map(|status| {
                 match status {
@@ -583,7 +584,13 @@ impl Scene<'_, '_> {
                             .child(retry_label),
                         ),
                 }
-            }))
+            }));
+        if matches!(self.reveal, Some(Key::Row(target) | Key::Close(target) | Key::FilePin(target) | Key::FileRetry(target)) if target == id)
+        {
+            reveal_control(div().flex_none().child(row), 0, scroll)
+        } else {
+            row
+        }
     }
 
     fn collection_row(
@@ -596,14 +603,15 @@ impl Scene<'_, '_> {
         let files = file.is_some();
         let active = Some(row.id) == view.active();
         let key = Key::Row(row.id);
-        let close_key = Key::Close(row.id);
         let focus = &self.scene.focus[&key];
         let p = self.p;
-        let duplicate = files
-            || view
-                .rows()
+        let duplicate = if files {
+            self.scene.file_state.library.has_duplicate(view, row)
+        } else {
+            view.rows()
                 .iter()
-                .any(|other| other.id != row.id && other.title == row.title);
+                .any(|other| other.id != row.id && other.title == row.title)
+        };
         let mut recipe = surfaces::recipe(p, SurfaceRole::FileRow { active });
         if !files {
             recipe.geometry.radius = surfaces::recipe(p, SurfaceRole::Menu)
@@ -633,6 +641,7 @@ impl Scene<'_, '_> {
         .min_w_0()
         .min_h(px(if files { 30. } else { 28. }))
         .border_2()
+        .when(files && duplicate, |label| label.py(px(2.)))
         .border_color(gpui::transparent_black())
         .px(px(if files { 5. } else { 6. }))
         .gap(px(if files { 9. } else { 8. }))
@@ -718,14 +727,11 @@ impl Scene<'_, '_> {
                 .button(
                     pin_key,
                     file.pin_label,
-                    if file.pinned {
-                        ButtonKind::Selected
-                    } else {
-                        ButtonKind::Quiet
-                    },
+                    ButtonKind::Quiet,
                     Action::Files(FilesCommand::Run(file.target.clone(), Command::TogglePin)),
                 )
                 .aria_selected(file.pinned)
+                .when(file.pinned, |pin| pin.text_color(rgb(p.accent)))
                 .w(px(23.))
                 .min_w(px(23.))
                 .px_0()
@@ -744,18 +750,16 @@ impl Scene<'_, '_> {
             .flex_none()
             .items_center()
             .child(self.action(select, key, select_action));
-        let frame = if self.reveal == Some(key) {
+        let frame = if !files && self.reveal == Some(key) {
             reveal_control(frame, 0, scroll)
-        } else if self.reveal == Some(Key::FilePin(row.id)) && pin.is_some() {
-            reveal_control(frame, 1, scroll)
-        } else if self.reveal == Some(close_key) && close.is_some() {
-            reveal_control(frame, if files { 2 } else { 1 }, scroll)
         } else {
             frame
         };
+        let reserve_close = files && close.is_none();
         frame
             .children(pin)
             .children(close)
+            .when(reserve_close, |row| row.child(div().w(px(28.)).flex_none()))
             .id((
                 gpui::SharedString::from(format!("collection-row-{:?}", row.id)),
                 self.scene.epoch,

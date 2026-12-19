@@ -3,10 +3,10 @@
 use super::{
     Action, Destination, DocumentId, Key, PanelMode, Scene, Workspace, glyph::Glyph, library,
 };
-use crate::{ButtonKind, Host, controls, field::TextField, modal};
+use crate::{ButtonKind, Host, controls, field::TextField, modal, surfaces};
 use gpui::{
-    Context, Div, Entity, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point, Role,
-    ScrollHandle, Stateful, Window, canvas, div, point, prelude::*, px,
+    Context, Div, Entity, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point,
+    Role, ScrollHandle, Stateful, Window, canvas, div, point, prelude::*, px,
 };
 use library::{Command, Effect, OpenRequest, OpenResult, Section, Target, en};
 use pell_views::presentation::field::Field;
@@ -15,7 +15,7 @@ use std::{cell::Cell, rc::Rc, sync::Arc, time::Duration};
 #[derive(Clone)]
 pub(super) enum FilesCommand {
     Section(Section),
-    Context(Target, Point<Pixels>),
+    Context(Target, Point<Pixels>, Option<Pixels>),
     Run(Target, Command),
     Dismiss,
     Close,
@@ -43,6 +43,7 @@ enum PopupKind {
 
 pub(super) struct Popup {
     origin: Key,
+    invoker_top: Option<Pixels>,
     anchor: Point<Pixels>,
     kind: PopupKind,
 }
@@ -209,7 +210,7 @@ impl Workspace {
                 self.files.scroll.set_offset(point(px(0.), px(0.)));
                 self.pending = Some(Destination::Control(origin));
             }
-            FilesCommand::Context(target, anchor) => {
+            FilesCommand::Context(target, anchor, invoker_top) => {
                 let (Key::Tab(id) | Key::Row(id)) = origin else {
                     return false;
                 };
@@ -229,6 +230,7 @@ impl Workspace {
                 self.file_state.library.retain_focus();
                 self.file_state.popup = Some(Popup {
                     origin,
+                    invoker_top,
                     anchor,
                     kind: PopupKind::Row(menu),
                 });
@@ -320,9 +322,13 @@ impl Workspace {
                         } else {
                             invoker
                         };
-                        let anchor = popup.map_or(point(px(10.), px(100.)), |popup| popup.anchor);
+                        let (anchor, invoker_top) = popup
+                            .map_or((point(px(10.), px(100.)), None), |popup| {
+                                (popup.anchor, popup.invoker_top)
+                            });
                         self.file_state.popup = Some(Popup {
                             origin: invoker,
+                            invoker_top,
                             anchor,
                             kind: PopupKind::File(menu),
                         });
@@ -381,8 +387,20 @@ impl Workspace {
         true
     }
 
+    fn file_open_blocked(&self) -> bool {
+        self.file_state.popup.is_some() || self.documents.view().close_confirmation().is_some()
+    }
+
+    fn deliver_file_open(&mut self, request: OpenRequest) -> bool {
+        if self.file_open_blocked() {
+            self.file_state.deferred.push(request);
+            return false;
+        }
+        self.complete_file_open(&request, OpenResult::Ready)
+    }
+
     pub(super) fn resume_file_opens(&mut self) {
-        if self.documents.view().close_confirmation().is_some() {
+        if self.file_open_blocked() {
             return;
         }
         for request in std::mem::take(&mut self.file_state.deferred) {
@@ -397,7 +415,7 @@ impl Workspace {
         let index = match &popup.kind {
             PopupKind::Row(menu) => menu.items.iter().position(|item| {
                 matches!(item, library::MenuItem::Action { command, .. } if Key::Context(*command) == key)
-            }).map(|index| 1 + index),
+            }).map(|index| 2 + index),
             PopupKind::File(_) => Some(3),
         };
         if let Some(index) = index {
@@ -422,11 +440,7 @@ impl Workspace {
                 };
                 match work {
                     Work::Open(request) => {
-                        if scene.documents.view().close_confirmation().is_some() {
-                            scene.file_state.deferred.push(request);
-                            return;
-                        }
-                        if !scene.complete_file_open(&request, OpenResult::Ready) {
+                        if !scene.deliver_file_open(request) {
                             return;
                         }
                         scene.bind_finder(false, window, cx);
@@ -527,6 +541,55 @@ impl Host {
     }
 }
 
+fn context_glyph(key: Key) -> Glyph {
+    match key {
+        Key::Context(Command::Open) => Glyph::Folder,
+        Key::Context(Command::TogglePin) => Glyph::Ribbon,
+        Key::Context(Command::FileOptions) => Glyph::Note,
+        _ => Glyph::Close,
+    }
+}
+
+fn menu_text_height(
+    window: &Window,
+    text: &str,
+    width: Pixels,
+    line_height: Pixels,
+    size: f32,
+    weight: FontWeight,
+) -> Pixels {
+    let mut run = window.text_style().to_run(text.len());
+    run.font.weight = weight;
+    window
+        .text_system()
+        .shape_text(text.to_owned().into(), px(size), &[run], Some(width), None)
+        .map_or(line_height, |lines| {
+            lines.iter().map(|line| line.size(line_height).height).sum()
+        })
+}
+
+fn menu_top(
+    anchor: Pixels,
+    invoker_top: Option<Pixels>,
+    top: Pixels,
+    bottom: Pixels,
+    height: Pixels,
+) -> Pixels {
+    let gap = px(6.);
+    let below = anchor + if invoker_top.is_some() { gap } else { px(0.) };
+    let last_top = (bottom - height).max(top);
+    if below <= last_top {
+        below.max(top)
+    } else if let Some(above) = invoker_top
+        .map(|row_top| row_top - gap - height)
+        .filter(|above| *above >= top)
+    {
+        above
+    } else {
+        last_top
+    }
+}
+
 impl Scene<'_, '_> {
     pub(super) fn context_label(
         &self,
@@ -548,7 +611,7 @@ impl Scene<'_, '_> {
         let epoch = self.scene.epoch;
         let pointer_target = menu.target.clone();
         let focus = self.scene.focus[&key].clone();
-        let anchor = Rc::new(Cell::new(point(px(10.), px(100.))));
+        let anchor = Rc::new(Cell::new((point(px(10.), px(100.)), px(100.))));
         let layout_anchor = anchor.clone();
         label
             .aria_keyshortcuts(if matches!(key, Key::Tab(_)) {
@@ -559,7 +622,10 @@ impl Scene<'_, '_> {
             .child(
                 canvas(
                     move |bounds, _, _| {
-                        layout_anchor.set(bounds.origin + point(px(0.), bounds.size.height))
+                        layout_anchor.set((
+                            bounds.origin + point(px(0.), bounds.size.height),
+                            bounds.top(),
+                        ))
                     },
                     |_, (), _, _| {},
                 )
@@ -579,6 +645,7 @@ impl Scene<'_, '_> {
                             Action::Files(FilesCommand::Context(
                                 pointer_target.clone(),
                                 event.position,
+                                None,
                             )),
                             window,
                             cx,
@@ -601,12 +668,14 @@ impl Scene<'_, '_> {
                         cx.stop_propagation();
                         if !event.is_held {
                             host.tab_navigation = true;
+                            let (bottom, top) = anchor.get();
                             host.workspace_action(
                                 epoch,
                                 key,
                                 Action::Files(FilesCommand::Context(
                                     menu.target.clone(),
-                                    anchor.get(),
+                                    bottom,
+                                    Some(top),
                                 )),
                                 window,
                                 cx,
@@ -640,19 +709,113 @@ impl Scene<'_, '_> {
             248.
         })
         .min((viewport.width - 2. * edge).max(px(0.)));
-        let keys = self.scene.file_popup_keys();
-        let room = (viewport.height - top - 2. * edge).max(px(0.));
-        let clearance = (style.row_height * keys.len() as f32 + px(100.)).min(room);
+        let (menu, file) = match &popup.kind {
+            PopupKind::Row(menu) => (menu, false),
+            PopupKind::File(menu) => (menu, true),
+        };
+        let view = self.scene.documents.view();
+        let document = self
+            .scene
+            .file_state
+            .library
+            .current_row(&view, &menu.target);
+        let origin = document
+            .filter(|row| file || self.scene.file_state.library.has_duplicate(&view, *row))
+            .map(|row| row.parent);
+        let state = document.filter(|_| file).map(|row| {
+            if row.modified {
+                en::MODIFIED
+            } else {
+                en::OPEN_STATE
+            }
+        });
+        let inset = px(
+            surfaces::recipe(self.p, pell_design::appearance::SurfaceRole::Menu)
+                .geometry
+                .inset,
+        );
+        let label_width = (width - 2. * inset - px(16.)).max(px(1.));
+        let title = if file {
+            menu.filename.to_owned()
+        } else {
+            let (stem, extension) = super::strip::filename_parts(menu.filename);
+            modal::filename::fit_middle(stem, extension, f32::from(label_width), |text| {
+                modal::filename::measure_at(window, text, 12., true)
+            })
+        };
+        let title_height = if file {
+            menu_text_height(
+                window,
+                &title,
+                label_width,
+                px(16.),
+                12.,
+                FontWeight::SEMIBOLD,
+            )
+        } else {
+            px(16.)
+        };
+        let metadata = [origin, file.then_some(en::SAMPLE_ORIGIN), state];
+        let metadata_height = metadata
+            .into_iter()
+            .flatten()
+            .map(|line| {
+                menu_text_height(window, line, label_width, px(16.), 12., FontWeight::NORMAL)
+            })
+            .sum::<Pixels>();
+        let action_height = |label, glyph| {
+            let width =
+                (label_width - glyph - px(pell_design::appearance::MENU_ROW_PADDING)).max(px(1.));
+            style.row_height.max(
+                menu_text_height(
+                    window,
+                    label,
+                    width,
+                    px(controls::MENU_LINE_HEIGHT),
+                    pell_design::LABEL_SIZE,
+                    FontWeight::NORMAL,
+                ) + px(8.),
+            )
+        };
+        let rule = px(pell_design::appearance::MENU_GROUP_GAP);
+        let actions = if file {
+            rule + action_height(en::CLOSE, px(10.))
+        } else {
+            menu.items
+                .iter()
+                .map(|item| match item {
+                    library::MenuItem::Action { label, command } => {
+                        action_height(label, px(context_glyph(Key::Context(*command)).size()))
+                    }
+                    library::MenuItem::Rule => rule,
+                })
+                .sum()
+        };
+        let required = 2. * inset
+            + px(8.)
+            + title_height
+            + metadata_height
+            + if metadata_height > px(0.) {
+                px(4.)
+            } else {
+                px(0.)
+            }
+            + actions
+            + px(2.);
+        let available = (viewport.height - top - 2. * edge).max(px(0.));
+        let clearance = required.min(available);
         let x = popup
             .anchor
             .x
             .max(edge)
             .min((viewport.width - edge - width).max(edge));
-        let y = popup
-            .anchor
-            .y
-            .max(top + edge)
-            .min(top + edge + room - clearance);
+        let y = menu_top(
+            popup.anchor.y,
+            popup.invoker_top,
+            top + edge,
+            viewport.height - edge,
+            clearance,
+        );
         let row = |key, label: &'static str, command| {
             self.action(
                 controls::styled_menu_row(
@@ -665,15 +828,7 @@ impl Scene<'_, '_> {
                     &self.scene.focus[&key],
                 )
                 .role(Role::MenuItem)
-                .child(
-                    match key {
-                        Key::Context(Command::Open) => Glyph::Folder,
-                        Key::Context(Command::TogglePin) => Glyph::Ribbon,
-                        Key::Context(Command::FileOptions) => Glyph::Note,
-                        _ => Glyph::Close,
-                    }
-                    .element(),
-                )
+                .child(context_glyph(key).element())
                 .child(
                     div()
                         .min_w_0()
@@ -684,17 +839,15 @@ impl Scene<'_, '_> {
                 Action::Files(command),
             )
         };
-        let (menu, file) = match &popup.kind {
-            PopupKind::Row(menu) => (menu, false),
-            PopupKind::File(menu) => (menu, true),
-        };
         let card = modal::menu_card("workspace-file-menu", self.p)
             .absolute()
             .left(x)
             .top(y)
             .w(width)
-            .max_h((viewport.height - y - edge).max(px(0.)))
-            .track_scroll(&self.scene.file_state.scroll)
+            .max_h(clearance)
+            .when(required > available, |card| {
+                card.track_scroll(&self.scene.file_state.scroll)
+            })
             .occlude()
             .role(Role::Dialog)
             .capture_key_down(self.cx.listener(|host, event: &KeyDownEvent, window, cx| {
@@ -708,38 +861,34 @@ impl Scene<'_, '_> {
             .a11y_synthetic_children(|builder| builder.parent_node().set_modal())
             .child(
                 div()
+                    .flex_none()
                     .px(px(8.))
                     .py(px(4.))
-                    .text_size(px(13.))
+                    .text_size(px(12.))
+                    .line_height(px(16.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(gpui::rgb(self.p.quiet))
+                    .when(file, |title| title.whitespace_normal())
+                    .when(!file, |title| title.whitespace_nowrap())
+                    .child(title),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .px(px(8.))
+                    .when(metadata_height > px(0.), |header| header.pb(px(4.)))
+                    .text_size(px(12.))
+                    .line_height(px(16.))
                     .whitespace_normal()
-                    .child(menu.filename),
+                    .text_color(gpui::rgb(self.p.quiet))
+                    .children(metadata.into_iter().flatten().map(|line| div().child(line))),
             );
         let card = if file {
-            let view = self.scene.documents.view();
-            let document = self
-                .scene
-                .file_state
-                .library
-                .current_row(&view, &menu.target);
-            card.child(
-                div()
-                    .px(px(8.))
-                    .pb(px(4.))
-                    .text_size(px(12.))
-                    .whitespace_normal()
-                    .child(en::SAMPLE_ORIGIN)
-                    .children(document.map(|document| {
-                        div()
-                            .child(document.parent)
-                            .child(div().child(if document.modified {
-                                en::MODIFIED
-                            } else {
-                                en::OPEN_STATE
-                            }))
-                    })),
-            )
-            .child(modal::menu_rule(self.p))
-            .child(row(Key::FileClose, en::CLOSE, FilesCommand::Close))
+            card.child(modal::menu_rule(self.p)).child(row(
+                Key::FileClose,
+                en::CLOSE,
+                FilesCommand::Close,
+            ))
         } else {
             card.children(menu.items.iter().map(|item| {
                 match item {
@@ -828,7 +977,11 @@ mod tests {
             .target;
         let origin = Key::Row(IslandNotes);
         assert!(scene.change(
-            Action::Files(FilesCommand::Context(target, point(px(0.), px(0.)))),
+            Action::Files(FilesCommand::Context(
+                target,
+                point(px(0.), px(0.)),
+                Some(px(0.))
+            )),
             origin
         ));
         assert_eq!(scene.documents.view().active(), Some(HarborNotes));
@@ -850,6 +1003,147 @@ mod tests {
                 .row
                 .id,
             IslandNotes
+        );
+    }
+
+    fn harbor_context(scene: &mut Workspace) {
+        let target = scene
+            .file_state
+            .library
+            .menu(&scene.documents.view(), HarborNotes)
+            .expect("Harbor row")
+            .target;
+        assert!(scene.change(
+            Action::Files(FilesCommand::Context(
+                target,
+                point(px(0.), px(130.)),
+                Some(px(96.))
+            )),
+            Key::Row(HarborNotes),
+        ));
+    }
+
+    fn popup_target(scene: &Workspace) -> Target {
+        let popup = scene.file_state.popup.as_ref().expect("open popup");
+        match &popup.kind {
+            PopupKind::Row(menu) | PopupKind::File(menu) => menu.target.clone(),
+        }
+    }
+
+    #[test]
+    fn delayed_open_waits_for_row_menu_pin_or_dismiss_and_keeps_its_invoker() {
+        for pin in [false, true] {
+            let mut scene = Workspace::with_focus(Default::default());
+            scene.files_open = true;
+            scene.files.mode = PanelMode::Dock;
+            let pending = queued_open(&mut scene, IslandNotes);
+            harbor_context(&mut scene);
+            let captured = popup_target(&scene);
+
+            assert!(!scene.deliver_file_open(pending));
+            scene.resume_file_opens();
+            assert_eq!(scene.documents.view().rows().len(), 1);
+            assert!(
+                scene
+                    .file_state
+                    .library
+                    .current_row(&scene.documents.view(), &captured)
+                    .is_some()
+            );
+            if pin {
+                assert!(scene.change(
+                    Action::Files(FilesCommand::Run(captured, Command::TogglePin)),
+                    Key::Context(Command::TogglePin)
+                ));
+                assert!(scene.file_state.library.pinned(HarborNotes));
+            } else {
+                assert!(scene.change(Action::Files(FilesCommand::Dismiss), Key::ContextDismiss));
+            }
+            scene.resume_file_opens();
+            assert!(scene.file_state.popup.is_none());
+            assert!(matches!(
+                scene.pending,
+                Some(Destination::Control(Key::Row(HarborNotes)))
+            ));
+            assert_eq!(scene.documents.view().active(), Some(HarborNotes));
+            assert!(
+                scene
+                    .documents
+                    .view()
+                    .rows()
+                    .iter()
+                    .any(|row| row.id == IslandNotes)
+            );
+        }
+    }
+
+    #[test]
+    fn delayed_open_waits_through_file_options_and_its_dirty_close() {
+        let mut scene = Workspace::with_focus(Default::default());
+        scene.files_open = true;
+        scene.files.mode = PanelMode::Dock;
+        scene
+            .documents
+            .update_harbor_modified("Changed Harbor sample");
+        let pending = queued_open(&mut scene, IslandNotes);
+        harbor_context(&mut scene);
+        assert!(scene.change(
+            Action::Files(FilesCommand::Run(
+                popup_target(&scene),
+                Command::FileOptions
+            )),
+            Key::Context(Command::FileOptions),
+        ));
+        assert!(!scene.deliver_file_open(pending));
+        scene.resume_file_opens();
+        let harbor = scene
+            .file_state
+            .library
+            .current_row(&scene.documents.view(), &popup_target(&scene))
+            .expect("current File metadata");
+        assert!(harbor.modified);
+        assert_eq!(harbor.id, HarborNotes);
+        assert!(scene.change(Action::Files(FilesCommand::Close), Key::FileClose));
+        scene.resume_file_opens();
+        assert_eq!(scene.documents.view().rows().len(), 1);
+        let cancel = scene
+            .documents
+            .view()
+            .close_confirmation()
+            .expect("guarded Harbor close")
+            .cancel;
+        assert!(scene.change(Action::Decide(cancel), Key::Cancel));
+        scene.resume_file_opens();
+        assert!(matches!(
+            scene.pending,
+            Some(Destination::Document(
+                super::super::Focus::Row(HarborNotes),
+                Key::Row(HarborNotes)
+            ))
+        ));
+        assert_eq!(scene.documents.view().active(), Some(HarborNotes));
+        assert!(
+            scene
+                .documents
+                .view()
+                .rows()
+                .iter()
+                .any(|row| row.id == IslandNotes)
+        );
+    }
+
+    #[test]
+    fn keyboard_menu_leaves_clearance_below_or_above_the_invoking_row() {
+        let top = px(10.);
+        let bottom = px(390.);
+        let height = px(142.);
+        assert_eq!(
+            menu_top(px(130.), Some(px(96.)), top, bottom, height),
+            px(136.)
+        );
+        assert_eq!(
+            menu_top(px(330.), Some(px(296.)), top, bottom, height),
+            px(148.)
         );
     }
 

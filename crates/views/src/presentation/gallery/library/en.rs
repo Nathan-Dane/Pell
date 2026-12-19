@@ -1,6 +1,6 @@
 pub const OPEN_TABS: &str = super::super::documents::OPEN_TABS;
 pub const PINNED: &str = "Pinned";
-pub const AVAILABLE: &str = "Available files";
+pub const AVAILABLE: &str = "Available";
 pub const NO_OPEN_TABS: &str = "No open tabs";
 pub const NO_PINNED: &str = "No pinned files";
 pub const NO_AVAILABLE: &str = "No available files";

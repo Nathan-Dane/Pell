@@ -218,7 +218,10 @@ impl Workspace {
         focused
             .filter(|key| {
                 collection_row(*key)
-                    || matches!(key, Key::FilePin(_) | Key::Find(FindControl::Hit(_)))
+                    || matches!(
+                        key,
+                        Key::FilePin(_) | Key::FileRetry(_) | Key::Find(FindControl::Hit(_))
+                    )
             })
             .or(warning_match.filter(|_| results_visible))
     }
@@ -1278,12 +1281,7 @@ impl Host {
             guide.max(client_start + px(8.))
         };
         let unwrapped = !scene.search.wrap;
-        let pane_left = editor_left + if unwrapped { px(reading.left) } else { px(0.) };
-        let pane_right = if unwrapped {
-            (client_width - pane_left - px(reading.width)).max(editor_right)
-        } else {
-            editor_right
-        };
+        let (pane_left, pane_right) = reading_insets(layout.editor, &reading, unwrapped);
         let current_match = (!large_reading)
             .then(|| {
                 scene
@@ -1356,25 +1354,26 @@ impl Host {
             .child(div().h(end_clearance).flex_none());
         // The text clip leaves room for stationary controls. Keep the pane's
         // wheel target across the gutters and the gaps around those controls.
-        let renderer = div().absolute().inset_0().child(page).when(
-            !large_reading && !passive && !contained,
-            |pane| {
+        let renderer = div()
+            .absolute()
+            .inset_0()
+            .left(editor_left)
+            .right(editor_right)
+            .child(page)
+            .when(!large_reading && !passive && !contained, |pane| {
                 let scroll = scene.search.reading.scroll.clone();
-                pane.left(editor_left)
-                    .right(editor_right)
-                    .on_scroll(move |event, window, _| {
-                        if !scroll.bounds().contains(&event.position)
-                            && reading::scroll_margin(
-                                &scroll,
-                                event.delta.pixel_delta(window.line_height()),
-                                unwrapped,
-                            )
-                        {
-                            window.refresh();
-                        }
-                    })
-            },
-        );
+                pane.on_scroll(move |event, window, _| {
+                    if !scroll.bounds().contains(&event.position)
+                        && reading::scroll_margin(
+                            &scroll,
+                            event.delta.pixel_delta(window.line_height()),
+                            unwrapped,
+                        )
+                    {
+                        window.refresh();
+                    }
+                })
+            });
         let root = viewport::mount(root, renderer)
             .when(!passive, |root| {
                 root.child(
@@ -1903,7 +1902,11 @@ impl Scene<'_, '_> {
                     .line_height(px(1.14 * reading.title)),
             );
         let single = view.rows().len() == 1;
-        if single && let Some(decision) = view.close(row.id) {
+        if single
+            && self.scene.files.mode != PanelMode::Sheet
+            && self.scene.search.panel.mode != PanelMode::Sheet
+            && let Some(decision) = view.close(row.id)
+        {
             identity = identity.child(self.close(Key::SingleClose(row.id), row, decision));
         }
         div()
@@ -1979,6 +1982,51 @@ impl Scene<'_, '_> {
                 }
             }
         }))
+    }
+}
+
+fn reading_insets(
+    editor: panels::Bounds,
+    reading: &workspace::Reading,
+    unwrapped: bool,
+) -> (Pixels, Pixels) {
+    if unwrapped {
+        (
+            px(reading.left),
+            px((editor.width() - reading.left - reading.width).max(0.)),
+        )
+    } else {
+        (px(0.), px(0.))
+    }
+}
+
+#[test]
+fn reading_uses_one_editor_offset_with_left_and_both_docks() {
+    for editor in [
+        panels::Bounds {
+            start: 252.,
+            end: 1250.,
+        },
+        panels::Bounds {
+            start: 252.,
+            end: 998.,
+        },
+    ] {
+        let reading = workspace::reading(1250., editor.width());
+        for wrapped in [true, false] {
+            let (page_left, page_right) = reading_insets(editor, &reading, !wrapped);
+            let content_margin = if wrapped { reading.left } else { 0. };
+            assert_eq!(
+                editor.start + f32::from(page_left) + content_margin,
+                editor.start + reading.left
+            );
+            assert!(
+                editor.end - f32::from(page_right) >= editor.start + reading.left + reading.width
+            );
+            if wrapped {
+                assert_eq!((page_left, page_right), (px(0.), px(0.)));
+            }
+        }
     }
 }
 

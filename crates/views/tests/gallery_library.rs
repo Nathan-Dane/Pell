@@ -380,3 +380,27 @@ fn filtering_distinguishes_empty_scope_from_no_matching_rows() {
         Some("No matching files")
     );
 }
+
+#[test]
+fn duplicate_origins_are_recognized_even_if_the_other_sample_is_closed() {
+    let collection = Collection::new(Sample::Single);
+    let view = collection.view();
+    let library = Library::default();
+    let catalog = library.listing(&view, Section::Available);
+    for id in [HarborNotes, IslandNotes] {
+        let row = catalog
+            .files
+            .iter()
+            .find(|file| file.row.id == id)
+            .expect("duplicate sample")
+            .row;
+        assert!(library.has_duplicate(&view, row));
+    }
+    let survey = catalog
+        .files
+        .iter()
+        .find(|file| file.row.id == Survey)
+        .expect("survey sample")
+        .row;
+    assert!(!library.has_duplicate(&view, survey));
+}

@@ -15,7 +15,7 @@ pub(super) const BUTTON_PADDING: f32 = 9.;
 pub(super) const BUTTON_HORIZONTAL_INSET: f32 = 2. * (BUTTON_BORDER + BUTTON_PADDING);
 pub(super) const BUTTON_GAP: f32 = 2.;
 
-const MENU_LINE_HEIGHT: f32 = 20.;
+pub(super) const MENU_LINE_HEIGHT: f32 = 20.;
 
 #[derive(Clone, Copy)]
 pub(super) struct MenuStyle {

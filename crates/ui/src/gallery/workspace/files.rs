@@ -119,6 +119,32 @@ pub(super) struct PanelFrame {
     pub(super) content_top: Pixels,
 }
 
+fn files_status(message: &'static str) -> Stateful<Div> {
+    div()
+        .id("workspace-files-status")
+        .role(Role::Status)
+        .aria_label(message)
+        .aria_value(message)
+        .a11y_synthetic_children(|builder| {
+            builder.parent_node().set_live(accesskit::Live::Polite);
+        })
+        .text_size(px(12.))
+        .child(gpui::Text::new_inaccessible(message.into()))
+}
+
+#[test]
+fn files_status_exposes_one_named_value_for_loading_and_failure() {
+    use gpui::Element;
+    for message in [en::FILES_LOADING, en::FILES_FAILED] {
+        let line = files_status(message);
+        assert_eq!(line.a11y_role(), Some(Role::Status));
+        let mut node = accesskit::Node::new(Role::Status);
+        line.write_a11y_info(&mut node);
+        assert_eq!(node.label(), Some(message));
+        assert_eq!(node.value(), Some(message));
+    }
+}
+
 impl Scene<'_, '_> {
     pub(super) fn files_trigger(&self, left: Pixels, top: Pixels, button: Pixels) -> Div {
         let open = self.scene.files.mode != PanelMode::Closed;
@@ -224,6 +250,7 @@ impl Scene<'_, '_> {
         let scopes = div()
             .flex()
             .flex_wrap()
+            .flex_none()
             .gap_1()
             .children(Section::ALL.map(|section| {
                 let selected = section == state.section;
@@ -239,7 +266,8 @@ impl Scene<'_, '_> {
                 )
                 .aria_selected(selected)
                 .min_w_0()
-                .px(px(5.))
+                .px(px(4.))
+                .whitespace_nowrap()
                 .child(section.label())
             }));
         let status = state.status().map(|(message, failed)| {
@@ -248,13 +276,7 @@ impl Scene<'_, '_> {
                 .flex_wrap()
                 .items_center()
                 .gap_1()
-                .child(
-                    div()
-                        .id("workspace-files-status")
-                        .role(if failed { Role::Alert } else { Role::Status })
-                        .text_size(px(12.))
-                        .child(message),
-                )
+                .child(files_status(message))
                 .when(failed, |status| {
                     status.child(
                         self.button(
@@ -283,7 +305,7 @@ impl Scene<'_, '_> {
                 listing
                     .files
                     .into_iter()
-                    .map(|file| self.file_row(view, file, scroll)),
+                    .map(|file| super::result_row::WholeRow(self.file_row(view, file, scroll))),
             )
             .when(view.rows().is_empty(), |rows| {
                 rows.child(

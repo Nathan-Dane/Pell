@@ -266,6 +266,18 @@ impl Library {
         }
     }
 
+    pub fn has_duplicate(&self, documents: &View<'_>, row: Row) -> bool {
+        documents
+            .rows()
+            .iter()
+            .any(|other| other.id != row.id && other.title == row.title)
+            || self.catalog.iter().any(|other| {
+                other.id != row.id
+                    && other.title == row.title
+                    && !documents.rows().iter().any(|open| open.id == other.id)
+            })
+    }
+
     /// Open a context menu for a Files label or tab without activating the row.
     pub fn menu(&self, documents: &View<'_>, id: DocumentId) -> Option<Menu> {
         let (row, open) = self.resolve(documents, id)?;

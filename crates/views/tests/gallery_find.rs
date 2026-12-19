@@ -1,6 +1,138 @@
+use pell_navigation::{Affinity, Anchor};
+use pell_views::presentation::gallery_documents::{Collection, DocumentId, Sample};
 use pell_views::presentation::gallery_find::{
     Document, Finder, Focus, HARBOR_NOTES, Landmark, QUERY_BYTES, Summary, Surface,
 };
+use pell_views::source::{Selection, Zoom};
+
+fn workspace_harbor() -> Document {
+    Collection::new(Sample::Many)
+        .view()
+        .rows()
+        .iter()
+        .find(|row| row.id == DocumentId::HarborNotes)
+        .expect("Harbor tab")
+        .find_document()
+}
+
+#[test]
+fn workspace_edit_requeries_and_retires_old_callbacks() {
+    let harbor = workspace_harbor();
+    let mut find = Finder::new(harbor);
+    assert!(find.view().revision_target().is_none());
+    find.bind_reading(harbor, None);
+    let open = find.view().open_from_reading();
+    find.activate(open).expect("open Find");
+    let field = find.view().target();
+    assert!(find.set_query(&field, "tide"));
+    let results = find.view().results().expect("results");
+    find.activate(results).expect("open Results");
+    let field = find.view().target();
+    let replaced = harbor.text.rfind("\n\n").expect("last paragraph") + 2;
+    let viewport = find.begin_viewport_report();
+    assert!(find.record_reading(
+        &viewport,
+        replaced + 1,
+        Some(Selection::caret(Anchor {
+            byte: replaced + 1,
+            affinity: Affinity::After,
+        })),
+        Zoom::default(),
+    ));
+    let hit = find.view().hits().next().expect("original hit");
+    find.activate(hit.select).expect("original match");
+    let stale_hit = find.view().hits().next().expect("refreshed hit").select;
+    let viewport = find.begin_viewport_report();
+    let revision = find.view().revision_target().expect("Harbor revision");
+    find.simulate_edit(&revision).expect("simulated edit");
+
+    assert!(!find.set_query(&field, "late input"));
+    assert!(!find.record_anchor(&viewport, 0));
+    assert!(find.activate(stale_hit).is_none());
+    assert!(find.simulate_edit(&revision).is_none());
+    assert!(find.view().back().is_none());
+    assert!(find.view().reading_state().selection().is_none());
+    assert_eq!(&find.view().text()[..replaced], &harbor.text[..replaced]);
+    assert_eq!(find.view().surface(), Surface::Results);
+    assert_eq!(find.view().query(), "tide");
+    assert_eq!(
+        find.view().summary(),
+        Summary::Matches {
+            count: 3,
+            current: None,
+        }
+    );
+    let current_field = find.view().target();
+    assert!(find.set_query(&current_field, "marker"));
+    assert_eq!(find.view().summary(), Summary::NoMatches);
+    let revision = find.view().revision_target().expect("edited revision");
+    find.simulate_edit(&revision)
+        .expect("restore original body");
+    assert_eq!(find.view().text(), harbor.text);
+    assert_eq!(find.view().hits().count(), 1);
+}
+
+#[test]
+fn workspace_marker_and_tab_return_preserve_independent_reading_state() {
+    let harbor = workspace_harbor();
+    let mut find = Finder::new(harbor);
+    find.bind_reading(harbor, None);
+    let selection = Selection {
+        anchor: Anchor {
+            byte: 11,
+            affinity: Affinity::After,
+        },
+        head: Anchor {
+            byte: 7,
+            affinity: Affinity::Before,
+        },
+    };
+    let zoom = Zoom::default().larger();
+    let viewport = find.begin_viewport_report();
+    assert!(find.record_reading(&viewport, 7, Some(selection), zoom));
+
+    let open = find.view().open_from_reading();
+    find.activate(open).expect("open Find");
+    let field = find.view().target();
+    assert!(find.set_query(&field, "tide"));
+    let marker = find.view().hits().next().expect("marker for first hit");
+    let offset = marker.range.start;
+    assert_eq!(
+        find.activate(marker.select).expect("jump").reveal,
+        Some(offset)
+    );
+    assert!(find.view().hits().next().expect("current match").current);
+    assert_eq!(find.view().reading_state().selection(), Some(selection));
+    let back = find.view().back().expect("Back after marker jump");
+    assert_eq!(find.activate(back).expect("Back").reveal, Some(7));
+
+    let revision = find.view().revision_target().expect("Harbor revision");
+    find.simulate_edit(&revision).expect("edit last paragraph");
+    let edited = find.view().text();
+    assert_eq!(find.view().reading_state().selection(), Some(selection));
+    let saved = find.view().reading_state();
+    let field = find.view().target();
+    let hit = find.view().hits().next().expect("edited hit").select;
+    let viewport = find.begin_viewport_report();
+    let revision = find.view().revision_target().expect("edited revision");
+    find.bind_reading(HARBOR_NOTES, Some(saved));
+    assert_eq!(find.view().reading_state().anchor(), 0);
+    assert!(find.view().revision_target().is_none());
+    let returned = Document {
+        text: Box::leak(harbor.text.to_owned().into_boxed_str()),
+        ..harbor
+    };
+    assert_eq!(find.bind_reading(returned, Some(saved)).reveal, Some(7));
+    let open = find.view().open_from_reading();
+    find.activate(open).expect("open Find on return");
+    assert!(!find.set_query(&field, "late input"));
+    assert!(!find.record_reading(&viewport, 0, None, Zoom::default()));
+    assert!(find.activate(hit).is_none());
+    assert!(find.simulate_edit(&revision).is_none());
+    assert_eq!(find.view().text(), edited);
+    assert_eq!(find.view().reading_state().selection(), Some(selection));
+    assert_eq!(find.view().reading_state().zoom(), zoom);
+}
 
 #[test]
 fn result_excerpts_keep_whole_context_words_and_mark_the_normalized_match() {

@@ -1,14 +1,15 @@
-//! Find and reading state for immutable gallery examples.
+//! Find and reading state for static gallery examples.
 //!
 //! The workspace owns one finder per reading pane. Bind when repurposing the
-//! pane for another example, and refresh after each accepted intent. Keep the
-//! editor selection in the pane and apply focus and reveal effects to the
-//! currently displayed controls and text. Route Return and Escape here only
-//! after the query input has handled active composition.
+//! pane for another example, and refresh after each accepted intent. Use the
+//! reading API for the workspace's per-tab state. Apply focus and reveal
+//! effects to the currently displayed controls and text. Route Return and
+//! Escape here only after the query input has handled active composition.
 
 use std::{ops::Range, sync::Arc};
 
 pub mod progress;
+pub mod reading;
 
 pub const QUERY_BYTES: usize = 256;
 const SEARCH_BYTES: usize = 32 * 1024;
@@ -144,6 +145,7 @@ pub struct Finder {
     anchor: usize,
     back: Option<usize>,
     origin: Option<(usize, Option<usize>)>,
+    reading: Option<reading::Reading>,
 }
 
 pub struct View<'a>(&'a Finder);
@@ -164,6 +166,7 @@ impl Finder {
             anchor: 0,
             back: None,
             origin: None,
+            reading: None,
         }
     }
 
@@ -197,19 +200,23 @@ impl Finder {
     /// Record the reading position before a jump or reflow. The kit owns
     /// scrolling and selection and should map the viewport to a source offset.
     pub fn record_anchor(&mut self, target: &ViewportTarget, offset: usize) -> bool {
-        if !self
-            .viewport
-            .as_ref()
-            .is_some_and(|pending| Arc::ptr_eq(&target.0, &pending.0))
-        {
-            return false;
-        }
-        self.viewport = None;
-        if !self.document.text.is_char_boundary(offset) {
+        if !self.take_viewport_report(target) || !self.document.text.is_char_boundary(offset) {
             return false;
         }
         self.anchor = offset;
         true
+    }
+
+    fn take_viewport_report(&mut self, target: &ViewportTarget) -> bool {
+        if self
+            .viewport
+            .as_ref()
+            .is_some_and(|pending| Arc::ptr_eq(&target.0, &pending.0))
+        {
+            self.viewport = None;
+            return true;
+        }
+        false
     }
 
     pub fn set_query(&mut self, target: &Target, input: &str) -> bool {
@@ -217,11 +224,15 @@ impl Finder {
             return false;
         };
         if changed {
-            (self.matches, self.partial) = search(self.document.text, self.query.trim());
-            self.current = None;
-            self.refresh();
+            self.requery();
         }
         true
+    }
+
+    fn requery(&mut self) {
+        (self.matches, self.partial) = search(self.document.text, self.query.trim());
+        self.current = None;
+        self.refresh();
     }
 
     fn update_query(&mut self, target: &Target, input: &str) -> Option<bool> {

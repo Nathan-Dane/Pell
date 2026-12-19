@@ -18,6 +18,7 @@ use editor::Editor;
 pub use gallery::Gallery;
 pub use gallery::appearance as gallery_appearance;
 pub use gallery::documents as gallery_documents;
+pub use gallery::find as gallery_find;
 pub use input::{SourceCommand, SourceInput};
 pub use inspection::{
     Delivery, Inspection, InspectionView, ReadEffect, ReadError, SourcePage, SourceSpan,

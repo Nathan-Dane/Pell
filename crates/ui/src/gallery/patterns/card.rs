@@ -238,7 +238,7 @@ impl Card<'_, '_> {
             self.view.heading_summary(),
             self.view
                 .file_name
-                .filter(|_| matches!(self.view.state, Comparison { .. })),
+                .filter(|_| matches!(self.view.state, State::Comparison { .. })),
             div()
                 .text_size(px(24.))
                 .text_color(rgb(ink))

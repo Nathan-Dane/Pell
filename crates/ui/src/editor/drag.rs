@@ -92,7 +92,7 @@ impl Host {
             return;
         };
         let mut layout = Layout::new(&drag.input, bounds, &self.editor, window);
-        let delta = step(bounds, pos);
+        let delta = step(layout.content_bounds(), pos);
         let next = super::layout::clamp_offset(layout.offset + delta, layout.maximum);
         if tick {
             layout.offset = next;

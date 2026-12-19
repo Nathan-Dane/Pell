@@ -1,3 +1,4 @@
+pub mod documents;
 mod en;
 pub(crate) mod patterns;
 

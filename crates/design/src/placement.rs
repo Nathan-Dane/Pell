@@ -121,6 +121,7 @@ pub use lower::{
     LowerBounds, LowerInput, LowerLayout, SelectionKind, StatusInput, StatusLayout, StatusSide,
     lower,
 };
+pub mod tabs;
 
 #[cfg(test)]
 mod tests {

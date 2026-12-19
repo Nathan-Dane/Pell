@@ -851,7 +851,7 @@ fn large_find_routes_progress_and_raw_reveal_through_the_shared_surface() {
     assert_eq!(search.apply_effect(effect), Some(Control::Query));
     let narrow = search.layout(px(430.), panels::MIN_EDITOR_WIDTH, None);
     search.panel.update_mode(&narrow);
-    assert_eq!(search.panel.mode, PanelMode::Sheet);
+    assert!(matches!(search.panel.mode, PanelMode::Sheet));
     assert_eq!(
         search.sheet_focus(Some(Control::Next.into()), false),
         Control::SearchProgress.into()

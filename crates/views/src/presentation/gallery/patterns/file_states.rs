@@ -116,6 +116,7 @@ pub(super) struct CopyWorkflow {
     saved_revision: Option<u64>,
     pub leave: Option<Leave>,
     pub flight: Option<CopyFlight>,
+    staged_receipt: Option<(Location, String)>,
 }
 
 pub(super) struct CopyFlight {
@@ -137,6 +138,7 @@ impl CopyWorkflow {
             saved_revision: None,
             leave: None,
             flight: None,
+            staged_receipt: None,
         }
     }
 
@@ -246,6 +248,7 @@ impl Example {
         self.saved_destinations
             .insert((flight.location, flight.name.to_ascii_lowercase()));
         self.copy.saved_revision = Some(flight.revision);
+        self.copy.staged_receipt = Some((flight.location, flight.name));
         if self.copy.revision == flight.revision {
             State::LeaveCompleted(flight.leave)
         } else {
@@ -286,7 +289,12 @@ impl Example {
                         Some(format!("{} / {}", Location::Original.path(), copy::NAME));
                 }
                 if matches!(state, State::ReviewNewerEdits(_)) {
-                    view.save_result = Some(copy::copy_saved_with_newer_edits(&self.copy.name));
+                    let (_, name) = self
+                        .copy
+                        .staged_receipt
+                        .as_ref()
+                        .expect("displayed receipt");
+                    view.save_result = Some(copy::copy_saved_with_newer_edits(name));
                 }
                 view.add(generation, Cancel, en::CANCEL, copy::KEEP_EDITING);
                 view.add(generation, SaveAs, SAVE_AS, SAVE_AS);
@@ -338,9 +346,16 @@ impl Example {
                 }
             }
             State::SavedCopy | State::ModifiedAfterSave | State::LeaveCompleted(_) => {
-                view.destination = Some(self.copy.target());
                 if self.staged_saves && matches!(state, State::LeaveCompleted(_)) {
-                    view.save_result = Some(copy::copy_saved(&self.copy.name));
+                    let (location, name) = self
+                        .copy
+                        .staged_receipt
+                        .as_ref()
+                        .expect("displayed receipt");
+                    view.destination = Some(format!("{} / {name}", location.path()));
+                    view.save_result = Some(copy::copy_saved(name));
+                } else {
+                    view.destination = Some(self.copy.target());
                 }
                 if view.preferred_focus == Back {
                     view.add(generation, Back, copy::BACK, copy::BACK);

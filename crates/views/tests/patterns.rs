@@ -798,6 +798,19 @@ fn staged_leave_with_newer_edits_requires_a_fresh_decision() {
     );
 
     choose(&mut example, SaveAs);
+    name_copy(&mut example, "North shore field notes — copy.md");
+    let occupied = example.view().expect("replacement confirmation");
+    assert_eq!(occupied.state, State::ConfirmCopyReplacement);
+    assert_eq!(occupied.save_result, None);
+    choose(&mut example, Back);
+    choose(&mut example, Back);
+    let returned = example.view().expect("returned to the fresh decision");
+    assert_eq!(returned.state, review.state);
+    assert_eq!(returned.pending_action, review.pending_action);
+    assert_eq!(returned.save_result, review.save_result);
+    assert!(!example.activate(decision(&occupied, ConfirmCopyReplacement)));
+
+    choose(&mut example, SaveAs);
     name_copy(&mut example, "South pier.md");
     let changed = example.view().expect("new save attempt");
     assert_eq!(changed.state, State::SavingCopy);

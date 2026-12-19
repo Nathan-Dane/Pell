@@ -826,6 +826,11 @@ impl Host {
             guide
         };
         let end_clearance = reading::end_clearance(height, reading_bottom);
+        let raw_target = scene
+            .search
+            .large
+            .as_ref()
+            .and_then(|large| large.raw_target(guide, reading_bottom));
         let mut paragraphs = Vec::new();
         let document = if scene.search.large.is_some() {
             ui.large_document(&mut paragraphs)
@@ -875,7 +880,7 @@ impl Host {
                 scene
                     .search
                     .reading
-                    .observe(paragraphs, guide)
+                    .observe(paragraphs, guide, raw_target)
                     .absolute()
                     .size(px(0.)),
             )

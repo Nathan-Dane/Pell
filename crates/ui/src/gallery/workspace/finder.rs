@@ -140,7 +140,7 @@ impl Search {
     fn apply_effect(&mut self, effect: Effect) -> Option<Control> {
         self.wrapped = effect.wrapped;
         if let Some(offset) = effect.reveal {
-            self.reveal(offset);
+            self.reading.reveal(offset);
         }
         Some(match effect.focus? {
             Focus::Reading if self.panel.mode == PanelMode::Sheet && self.results() => {
@@ -247,7 +247,7 @@ impl Search {
 
     pub(super) fn reflow(&mut self) {
         self.report_viewport();
-        self.reveal(self.view().anchor());
+        self.reading.reveal(self.view().anchor());
     }
 
     pub(super) fn layout(

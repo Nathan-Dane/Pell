@@ -20,6 +20,7 @@ pub(super) const FOOTER_GAP: f32 = 6.;
 pub(super) const SUMMARY_TOP: f32 = 3.;
 pub(super) const STATUS_LINE: f32 = 17.;
 const RAW_LINE: f32 = 17.;
+const RAW_COLUMNS: usize = 8;
 const REVEAL_GAP: f32 = 8.;
 
 fn visible_progress(progress: Progress, summary: Summary) -> Option<Progress> {
@@ -71,6 +72,17 @@ impl Large {
         self.example.presentation() == Presentation::Raw
     }
 
+    pub(super) fn raw_target(&self, guide: Pixels, bottom: Pixels) -> Option<Pixels> {
+        if !self.is_raw() {
+            return None;
+        }
+        let (start, bytes) = self.example.raw_page();
+        let within = (self.example.view().anchor() - start).min(bytes.len() - 1);
+        // Include the offset heading and keep as much preceding context as fits.
+        let row_bottom = guide + px((within / RAW_COLUMNS + 2) as f32 * RAW_LINE);
+        Some((bottom - row_bottom).min(px(0.)))
+    }
+
     pub(super) fn can_toggle_search(&self) -> bool {
         matches!(
             self.example.progress().phase,
@@ -99,9 +111,7 @@ impl super::Search {
         };
         let anchor = large.example.set_presentation(presentation);
         self.reading = Reading::new();
-        if presentation == Presentation::Wrapped {
-            self.reading.reveal(anchor);
-        }
+        self.reading.reveal(anchor);
     }
 
     pub(super) fn toggle_search(&mut self, phase: Phase) -> bool {
@@ -152,14 +162,6 @@ impl super::Search {
                 }
             })
         });
-    }
-
-    pub(super) fn reveal(&self, offset: usize) {
-        if self.large.as_ref().is_some_and(Large::is_raw) {
-            self.reading.scroll.set_offset(point(px(0.), px(0.)));
-        } else {
-            self.reading.reveal(offset);
-        }
     }
 }
 
@@ -261,19 +263,23 @@ impl Scene<'_, '_> {
                     div()
                         .id("workspace-raw-position")
                         .role(Role::Label)
+                        .h(px(RAW_LINE))
+                        .flex_none()
                         .aria_label(position.clone())
                         .aria_value(position.clone())
                         .text_color(rgb(self.p.quiet))
                         .child(Text::new_inaccessible(position.into())),
                 )
-                .children(bytes.chunks(8).enumerate().map(|(index, bytes)| {
-                    let row_start = start + index * 8;
+                .children(bytes.chunks(RAW_COLUMNS).enumerate().map(|(index, bytes)| {
+                    let row_start = start + index * RAW_COLUMNS;
                     let offset = format!("{row_start:04X}");
                     let cells: Vec<_> = bytes.iter().map(|byte| format!("{byte:02X}")).collect();
                     let row = format!("{offset} {}", cells.join(" "));
                     div()
                         .id(("workspace-raw-row", index))
                         .role(Role::Label)
+                        .h(px(RAW_LINE))
+                        .flex_none()
                         .aria_label(row.clone())
                         .aria_value(row)
                         .flex()
@@ -346,4 +352,50 @@ fn compact_reveal_band_accounts_for_two_progress_lines_and_the_action() {
     let busy = reading_bottom(viewport, Some((5., Some(searching))));
     assert_eq!(simple - busy, px(2. * STATUS_LINE + CONTROL_HEIGHT));
     assert!(busy >= px(89. + 18. + REVEAL_GAP));
+}
+
+#[test]
+fn cancelled_quick_find_reveals_the_boundary_byte_on_entry_navigation_and_resize() {
+    let mut large = Large::default();
+    let open = large.example.view().open_from_reading();
+    large.example.activate(open).expect("open Quick Find");
+    let target = large.example.view().target();
+    assert!(large.example.set_query(&target, "tide"));
+    let batch = large.example.work().expect("first batch").scan();
+    assert!(large.example.deliver(batch));
+    assert!(large.example.cancel());
+
+    let second = large.example.view().previous().expect("last available hit");
+    large.example.activate(second).expect("select boundary hit");
+    let anchor = large.example.set_presentation(Presentation::Raw);
+    assert_eq!(anchor, 4094);
+    let (page_start, _) = large.example.raw_page();
+    assert_eq!(page_start, 4032);
+    let guide = px(89.);
+    let progress = Some((5., Some(large.example.progress())));
+    let band_bottom = |height| reading_bottom(px(height), progress);
+    let row_bottom = guide + px(9. * RAW_LINE);
+    let expected = band_bottom(390.) - row_bottom;
+
+    assert_eq!(large.raw_target(guide, band_bottom(390.)), Some(expected));
+    assert_eq!(
+        large.raw_target(guide, band_bottom(430.)),
+        Some(expected + px(40.))
+    );
+    assert_eq!(large.raw_target(guide, band_bottom(540.)), Some(px(0.)));
+    let next = large.example.view().next().expect("wrap to first hit");
+    large.example.activate(next).expect("select first hit");
+    assert_eq!(large.example.raw_page().0, 0);
+    assert_eq!(large.raw_target(guide, band_bottom(390.)), Some(px(0.)));
+    let next = large.example.view().next().expect("boundary hit again");
+    large
+        .example
+        .activate(next)
+        .expect("select boundary hit again");
+    assert_eq!(large.example.raw_page().0, page_start);
+    assert_eq!(large.raw_target(guide, band_bottom(390.)), Some(expected));
+    assert_eq!(
+        large.example.set_presentation(Presentation::Wrapped),
+        anchor
+    );
 }

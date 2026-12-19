@@ -21,6 +21,7 @@ struct Viewport {
     rendered: Option<Rendered>,
     last_reported_y: Pixels,
     pending: Option<usize>,
+    raw_target: Option<Pixels>,
     reveal_generation: usize,
 }
 
@@ -85,7 +86,12 @@ impl Reading {
     }
 
     /// Sibling of the scroller so its paint can use the completed text layouts.
-    pub(super) fn observe(&self, paragraphs: Vec<Paragraph>, guide: Pixels) -> Canvas<()> {
+    pub(super) fn observe(
+        &self,
+        paragraphs: Vec<Paragraph>,
+        guide: Pixels,
+        raw_target: Option<Pixels>,
+    ) -> Canvas<()> {
         let scroll = self.scroll.clone();
         let viewport = self.state.clone();
         canvas(
@@ -93,38 +99,46 @@ impl Reading {
             move |_, (), window, cx| {
                 let mut state = viewport.borrow_mut();
                 let y = scroll.offset().y;
-                if let Some(offset) = state.pending.take() {
-                    let paragraph = paragraphs
-                        .iter()
-                        .find(|paragraph| offset <= paragraph.source.end);
-                    if let Some(paragraph) = paragraph
-                        && let Some(at) = paragraph
+                let raw_changed =
+                    std::mem::replace(&mut state.raw_target, raw_target) != raw_target;
+                if raw_changed {
+                    state.reveal_generation += 1;
+                }
+                let pending = state.pending.take();
+                if pending.is_some() || raw_changed {
+                    state.last_reported_y = y;
+                    let target = raw_target.or_else(|| {
+                        let offset = pending?;
+                        let paragraph = paragraphs
+                            .iter()
+                            .find(|paragraph| offset <= paragraph.source.end)?;
+                        let at = paragraph
                             .layout
-                            .position_for_index(offset.saturating_sub(paragraph.source.start))
-                    {
-                        let top = scroll.bounds().top();
-                        let target_y = if offset == 0 {
+                            .position_for_index(offset.saturating_sub(paragraph.source.start))?;
+                        Some(if offset == 0 {
                             px(0.)
                         } else {
-                            (y + top + guide - at.y).clamp(-scroll.max_offset().y, px(0.))
-                        };
-                        // Paint owns a coherent layout snapshot. Apply only if no
-                        // scrolling or newer reveal intervenes before delivery.
-                        if target_y != y {
-                            let scroll = scroll.clone();
-                            let viewport = viewport.clone();
-                            let generation = state.reveal_generation;
-                            window.defer(cx, move |window, _| {
-                                let mut state = viewport.borrow_mut();
-                                if scroll.offset().y == y && state.reveal_generation == generation {
-                                    scroll.set_offset(point(px(0.), target_y));
-                                    state.last_reported_y = target_y;
-                                    window.refresh();
-                                }
-                            });
-                        }
+                            y + scroll.bounds().top() + guide - at.y
+                        })
+                    });
+                    // Paint owns a coherent layout snapshot. Apply only if no
+                    // scrolling or newer reveal intervenes before delivery.
+                    if let Some(target_y) =
+                        target.map(|at| at.clamp(-scroll.max_offset().y, px(0.)))
+                        && target_y != y
+                    {
+                        let scroll = scroll.clone();
+                        let viewport = viewport.clone();
+                        let generation = state.reveal_generation;
+                        window.defer(cx, move |window, _| {
+                            let mut state = viewport.borrow_mut();
+                            if scroll.offset().y == y && state.reveal_generation == generation {
+                                scroll.set_offset(point(px(0.), target_y));
+                                state.last_reported_y = target_y;
+                                window.refresh();
+                            }
+                        });
                     }
-                    state.last_reported_y = y;
                 }
                 state.rendered = Some(Rendered {
                     paragraphs: paragraphs.clone(),

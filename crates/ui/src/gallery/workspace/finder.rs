@@ -2,7 +2,7 @@ use super::{
     Action, Key, Scene, Workspace,
     files::{Panel, PanelFrame, PanelMode},
     glyph::Glyph,
-    large::Large,
+    large::{Large, STATUS_LINE, SUMMARY_TOP},
 };
 use crate::{
     ButtonKind, Host,
@@ -629,6 +629,9 @@ impl Scene<'_, '_> {
             })
             .text_size(px(pell_design::LABEL_SIZE))
             .text_color(rgb(self.p.quiet))
+            .when(self.scene.search.large.is_some(), |status| {
+                status.min_w_0().line_height(px(STATUS_LINE))
+            })
             .child(label)
     }
 
@@ -688,13 +691,19 @@ impl Scene<'_, '_> {
             .child(
                 div()
                     .flex()
-                    .flex_wrap()
+                    .when(self.scene.search.large.is_some(), |row| {
+                        row.flex_nowrap().min_h(px(SUMMARY_TOP + 2. * STATUS_LINE))
+                    })
+                    .when(self.scene.search.large.is_none(), |row| row.flex_wrap())
                     .items_center()
                     .justify_between()
                     .gap(px(3.))
-                    .pt(px(3.))
+                    .pt(px(SUMMARY_TOP))
                     .pl(px(6.))
-                    .child(self.status())
+                    .child(
+                        self.status()
+                            .when(self.scene.search.large.is_some(), |status| status.flex_1()),
+                    )
                     .child(
                         self.find_button(
                             Control::Results,
@@ -703,6 +712,9 @@ impl Scene<'_, '_> {
                             view.results(),
                         )
                         .text_color(rgb(self.p.accent))
+                        .when(self.scene.search.large.is_some(), |button| {
+                            button.flex_none()
+                        })
                         .child(copy::ALL_RESULTS),
                     ),
             )

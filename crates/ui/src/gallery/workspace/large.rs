@@ -5,12 +5,60 @@ use super::{
 };
 use crate::{ButtonKind, Host, island};
 use gpui::{
-    Context, Div, HighlightStyle, Role, Stateful, StyledText, Task, Window, div, point, prelude::*,
-    px, rgb,
+    Context, Div, Pixels, Role, Stateful, Task, Text, Window, div, point, prelude::*, px, rgb,
 };
-use pell_design::appearance::HighlightTone;
-use pell_views::presentation::gallery_find::progress::{self, Example, Phase, Presentation};
-use std::{fmt::Write as _, time::Duration};
+use pell_design::{CONTROL_HEIGHT, appearance::HighlightTone, placement::GROUP};
+use pell_views::presentation::gallery_find::{
+    Summary,
+    progress::{self, Example, Phase, Presentation, Progress},
+};
+use std::time::Duration;
+
+pub(super) const HEADER_WIDTH: f32 = 152.;
+pub(super) const FOOTER_INSET: f32 = 12.;
+pub(super) const FOOTER_GAP: f32 = 6.;
+pub(super) const SUMMARY_TOP: f32 = 3.;
+pub(super) const STATUS_LINE: f32 = 17.;
+const RAW_LINE: f32 = 17.;
+const REVEAL_GAP: f32 = 8.;
+
+fn visible_progress(progress: Progress, summary: Summary) -> Option<Progress> {
+    if matches!(
+        summary,
+        Summary::Matches {
+            count: 1,
+            current: Some(1)
+        }
+    ) && progress.phase == Phase::Complete
+    {
+        return None;
+    }
+    (progress.phase != Phase::Idle).then_some(progress)
+}
+
+fn progress_action(phase: Phase) -> Option<&'static str> {
+    match phase {
+        Phase::Searching => Some(progress::CANCEL),
+        Phase::Cancelled => Some(progress::RESTART),
+        _ => None,
+    }
+}
+
+pub(super) fn reading_bottom(viewport: Pixels, quick: Option<(f32, Option<Progress>)>) -> Pixels {
+    let quick_height = quick.map_or(0., |(inset, progress)| {
+        let status_height = progress.map_or(0., |progress| {
+            let lines = if progress.phase == Phase::Complete {
+                1.
+            } else {
+                2.
+            };
+            let action = progress_action(progress.phase).map_or(0., |_| CONTROL_HEIGHT);
+            lines * STATUS_LINE + action
+        });
+        FOOTER_GAP + 2. * inset + CONTROL_HEIGHT + SUMMARY_TOP + 2. * STATUS_LINE + status_height
+    });
+    viewport - px(FOOTER_INSET + GROUP + quick_height + REVEAL_GAP)
+}
 
 #[derive(Default)]
 pub(super) struct Large {
@@ -32,6 +80,13 @@ impl Large {
 }
 
 impl super::Search {
+    pub(super) fn visible_progress(&self) -> Option<Progress> {
+        visible_progress(
+            self.large.as_ref()?.example.progress(),
+            self.view().summary(),
+        )
+    }
+
     pub(super) fn toggle_raw(&mut self) {
         self.report_viewport();
         let Some(large) = &mut self.large else {
@@ -133,48 +188,48 @@ impl Scene<'_, '_> {
         } else {
             Presentation::Raw.label()
         };
-        island(self.p).child(
+        island(self.p).w_full().child(
             self.button(
                 Key::LargePresentation,
                 label,
                 ButtonKind::Quiet,
                 Action::LargePresentation,
             )
+            .w_full()
             .child(label),
         )
     }
 
     pub(super) fn large_progress(&self) -> Option<Stateful<Div>> {
-        let large = self.scene.search.large.as_ref()?;
-        let progress = large.example.progress();
-        if progress.phase == Phase::Idle {
-            return None;
-        }
+        let progress = self.scene.search.visible_progress()?;
+        let (state, counts) = progress.lines()?;
         let label = progress.label();
-        let toggle = match progress.phase {
-            Phase::Searching => Some(progress::CANCEL),
-            Phase::Cancelled => Some(progress::RESTART),
-            _ => None,
-        };
         Some(
             div()
                 .id("workspace-search-progress")
                 .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap(px(3.))
-                .px(px(6.))
+                .flex_col()
+                .items_start()
+                .flex_none()
+                .w_full()
+                .min_w_0()
+                .px(px(12.))
                 .text_size(px(pell_design::LABEL_SIZE))
+                .line_height(px(STATUS_LINE))
                 .text_color(rgb(self.p.quiet))
                 .child(
                     div()
                         .id("workspace-search-progress-label")
                         .role(Role::Status)
-                        .aria_label(label.clone())
-                        .child(label),
+                        .aria_label(label)
+                        .w_full()
+                        .min_w_0()
+                        .child(div().child(Text::new_inaccessible(state.into())))
+                        .children(
+                            counts.map(|counts| div().child(Text::new_inaccessible(counts.into()))),
+                        ),
                 )
-                .children(toggle.map(|label| {
+                .children(progress_action(progress.phase).map(|label| {
                     self.button(
                         Control::SearchProgress.into(),
                         label,
@@ -199,32 +254,47 @@ impl Scene<'_, '_> {
             let (start, bytes) = large.example.raw_page();
             let anchor = view.anchor();
             let colors = self.p.theme.highlight(HighlightTone::Cool);
+            let position = progress::raw_position(anchor);
             return text
+                .line_height(px(RAW_LINE))
                 .child(
                     div()
+                        .id("workspace-raw-position")
+                        .role(Role::Label)
+                        .aria_label(position.clone())
+                        .aria_value(position.clone())
                         .text_color(rgb(self.p.quiet))
-                        .child(progress::raw_position(anchor)),
+                        .child(Text::new_inaccessible(position.into())),
                 )
                 .children(bytes.chunks(8).enumerate().map(|(index, bytes)| {
                     let row_start = start + index * 8;
-                    let mut row = format!("{row_start:04X}  ");
-                    for byte in bytes {
-                        write!(row, "{byte:02X} ").expect("write byte into string");
-                    }
-                    let selected = anchor
-                        .checked_sub(row_start)
-                        .filter(|&offset| offset < bytes.len())
-                        .map(|offset| 6 + offset * 3);
-                    StyledText::new(row).with_highlights(selected.map(|index| {
-                        (
-                            index..index + 2,
-                            HighlightStyle {
-                                color: Some(rgb(colors.foreground.rgb).into()),
-                                background_color: Some(rgb(colors.background.rgb).into()),
-                                ..Default::default()
-                            },
+                    let offset = format!("{row_start:04X}");
+                    let cells: Vec<_> = bytes.iter().map(|byte| format!("{byte:02X}")).collect();
+                    let row = format!("{offset} {}", cells.join(" "));
+                    div()
+                        .id(("workspace-raw-row", index))
+                        .role(Role::Label)
+                        .aria_label(row.clone())
+                        .aria_value(row)
+                        .flex()
+                        .child(
+                            div()
+                                .w(px(52.))
+                                .flex_none()
+                                .text_color(rgb(self.p.quiet))
+                                .child(Text::new_inaccessible(offset.into())),
                         )
-                    }))
+                        .children(cells.into_iter().enumerate().map(|(index, cell)| {
+                            div()
+                                .w(px(23.))
+                                .flex_none()
+                                .text_center()
+                                .when(row_start + index == anchor, |cell| {
+                                    cell.text_color(rgb(colors.foreground.rgb))
+                                        .bg(rgb(colors.background.rgb))
+                                })
+                                .child(Text::new_inaccessible(cell.into()))
+                        }))
                 }));
         }
         let body = view.text();
@@ -234,4 +304,46 @@ impl Scene<'_, '_> {
             div().min_h(px(18.)).child(line)
         }))
     }
+}
+
+#[test]
+fn compact_end_reveal_keeps_context_and_fits_the_raw_page_above_quick_find() {
+    use pell_design::placement::{TOP, workspace};
+
+    let active = Summary::Matches {
+        count: 1,
+        current: Some(1),
+    };
+    let complete = Progress {
+        phase: Phase::Complete,
+        scanned: 49152,
+        total: 49152,
+    };
+    let progress = visible_progress(complete, active);
+    assert!(progress.is_none());
+    for (width, height) in [(430., 390.), (430., 420.65), (740., 540.)] {
+        let guide = px(workspace::reading(width, width).top);
+        assert!(guide >= px(TOP + GROUP + REVEAL_GAP));
+        let bottom = reading_bottom(px(height), Some((5., progress)));
+        assert!(guide + px(9. * RAW_LINE) <= bottom);
+
+        let tail = super::reading::end_clearance(px(height), bottom);
+        let last_line_bottom = px(1800.);
+        let scroll = last_line_bottom + tail - px(height);
+        assert!(f32::from(last_line_bottom - scroll - bottom).abs() < 0.01);
+    }
+}
+
+#[test]
+fn compact_reveal_band_accounts_for_two_progress_lines_and_the_action() {
+    let viewport = px(390.);
+    let searching = Progress {
+        phase: Phase::Searching,
+        scanned: 4096,
+        total: 49152,
+    };
+    let simple = reading_bottom(viewport, Some((5., None)));
+    let busy = reading_bottom(viewport, Some((5., Some(searching))));
+    assert_eq!(simple - busy, px(2. * STATUS_LINE + CONTROL_HEIGHT));
+    assert!(busy >= px(89. + 18. + REVEAL_GAP));
 }

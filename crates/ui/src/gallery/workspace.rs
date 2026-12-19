@@ -705,12 +705,9 @@ impl Host {
             scene.files_open.then_some(scene.files.preferred),
         );
         let reflow = scene.editor_bounds.replace(layout.editor) != Some(layout.editor);
-        let mut reading = workspace::reading(client_width.into(), layout.editor.width());
+        let reading = workspace::reading(client_width.into(), layout.editor.width());
         let quick = scene.search.view().surface() == finder::copy::Surface::Quick;
         let menu_top = px(TOP + GROUP + 2.);
-        if scene.search.large.is_some() {
-            reading.top = reading.top.max(f32::from(menu_top) + GROUP + 8.);
-        }
         let guide = px(reading.top);
         let results_mode_changed = scene.search.panel.update_mode(&layout);
         let files_mode_changed = scene.files.update_mode(&layout);
@@ -797,7 +794,12 @@ impl Host {
         }
         let mut header = WorkspaceIslands::from(lane.islands(strip.width().into()));
         if scene.sample.is_none() {
-            header.files = (px(0.), px(0.));
+            let left = chrome.new_left();
+            header.files = if contained {
+                (px(0.), px(0.))
+            } else {
+                (left, left + px(large::HEADER_WIDTH))
+            };
             header.tabs = None;
         }
         header.results_cover_caption = !scene.overflow
@@ -809,7 +811,21 @@ impl Host {
             .iter()
             .copied()
             .find(|row| Some(row.id) == view.active());
-        let end_clearance = reading::end_clearance(window.viewport_size().height, guide);
+        let height = window.viewport_size().height;
+        let reading_bottom = if scene.search.large.is_some() {
+            let quick_layout = (quick && !contained).then(|| {
+                (
+                    crate::surfaces::recipe(p, pell_design::appearance::SurfaceRole::Menu)
+                        .geometry
+                        .inset,
+                    scene.search.visible_progress(),
+                )
+            });
+            large::reading_bottom(height, quick_layout)
+        } else {
+            guide
+        };
+        let end_clearance = reading::end_clearance(height, reading_bottom);
         let mut paragraphs = Vec::new();
         let document = if scene.search.large.is_some() {
             ui.large_document(&mut paragraphs)
@@ -890,19 +906,10 @@ impl Host {
                 div()
                     .id("workspace-samples")
                     .absolute()
-                    .bottom(px(12.))
+                    .bottom(px(large::FOOTER_INSET))
                     .right(editor_right + edge)
                     .child(ui.samples()),
             )
-            .when(scene.search.large.is_some(), |root| {
-                root.child(
-                    div()
-                        .absolute()
-                        .top(menu_top)
-                        .left(editor_left + px(reading.left))
-                        .child(ui.large_presentation()),
-                )
-            })
             .when(active.is_some(), |root| {
                 let clearance = edge.max(px(10.));
                 let room = (px(layout.editor.width()) - 2. * clearance).max(px(0.));
@@ -910,11 +917,11 @@ impl Host {
                     div()
                         .absolute()
                         .left(editor_left + clearance)
-                        .bottom(px(12.))
+                        .bottom(px(large::FOOTER_INSET))
                         .flex()
                         .flex_col()
                         .items_start()
-                        .gap(px(6.))
+                        .gap(px(large::FOOTER_GAP))
                         .when(quick, |stack| stack.child(ui.quick_find(room)))
                         .child(island(p).child(ui.find_trigger()).children(ui.back())),
                 )
@@ -978,6 +985,15 @@ impl Host {
                 })
                 .when(scene.sample.is_some(), |layer| {
                     layer.child(ui.files_trigger(header.files.0, px(0.), chrome.button))
+                })
+                .when(scene.sample.is_none() && !contained, |layer| {
+                    layer.child(
+                        div()
+                            .absolute()
+                            .left(header.files.0)
+                            .w(header.files.1 - header.files.0)
+                            .child(ui.large_presentation()),
+                    )
                 })
                 .when_some(header.tabs, |layer, (left, right)| {
                     layer.child(

@@ -81,6 +81,10 @@ impl Progress {
     pub fn label(self) -> String {
         en::progress(self)
     }
+
+    pub fn lines(self) -> Option<(&'static str, Option<String>)> {
+        en::progress_lines(self)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -294,6 +298,20 @@ impl Example {
 
 mod en {
     use super::{Phase, Presentation, Progress};
+
+    pub fn progress_lines(progress: Progress) -> Option<(&'static str, Option<String>)> {
+        let state = match progress.phase {
+            Phase::Idle => return None,
+            Phase::Searching => "Searching…",
+            Phase::Complete => return Some(("Search complete", None)),
+            Phase::Limited => "Result limit reached",
+            Phase::Cancelled => "Search cancelled",
+        };
+        Some((
+            state,
+            Some(format!("{} of {} bytes", progress.scanned, progress.total)),
+        ))
+    }
 
     pub fn progress(progress: Progress) -> String {
         let Progress {

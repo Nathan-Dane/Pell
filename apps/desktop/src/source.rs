@@ -157,7 +157,12 @@ mod tests {
         assert!(editor.file_identity().expect("identity").modified);
         editor.activate(editor.present().undo.activation.expect("undo"));
         assert!(!editor.file_identity().expect("saved").modified);
-        editor.activate(editor.present().redo.activation.expect("redo"));
+        editor
+            .source_command(
+                &editor.source_input().expect("after undo"),
+                SourceCommand::Redo,
+            )
+            .expect("redo");
         lifecycle.open_menu();
         let save = lifecycle
             .start_save(FileSource::Document(&editor))

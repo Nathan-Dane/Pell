@@ -133,8 +133,13 @@ impl Scene<'_, '_> {
         )
         .size(px(16.))
         .flex_none();
+        let backing = if open {
+            div().flex().p(trigger_inset(self.p))
+        } else {
+            island(self.p)
+        };
         div().absolute().left(left).top(top).child(
-            island(self.p).child(
+            backing.child(
                 self.button(
                     Key::Files,
                     docs::FILES,
@@ -263,6 +268,8 @@ impl Scene<'_, '_> {
                                     .role(Role::Heading)
                                     .aria_level(2)
                                     .text_size(px(15.))
+                                    .line_height(px(19.8))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .child(title),
                             )
                             .child(dismiss),

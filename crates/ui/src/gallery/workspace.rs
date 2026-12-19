@@ -588,6 +588,7 @@ impl Host {
             scene,
             p,
             keyboard: self.tab_navigation,
+            focused: scene.focused_key(window),
             cx,
             reveal,
         };
@@ -620,7 +621,7 @@ impl Host {
             .child(
                 div()
                     .w(px(reading.width))
-                    .mx_auto()
+                    .ml(px(reading.left))
                     .flex_none()
                     .pt(px(reading.top))
                     .pb(px(reading.end))
@@ -647,19 +648,16 @@ impl Host {
                 }
             },
         ));
-        let root = root.child(
-            div()
-                .id("workspace-samples")
-                .absolute()
-                .bottom(px(12.))
-                .right(edge)
-                .when(contained, |layer| {
-                    layer
-                        .role(Role::Group)
-                        .a11y_synthetic_children(|builder| builder.parent_node().set_hidden())
-                })
-                .child(ui.samples()),
-        );
+        let root = root.when(!contained, |root| {
+            root.child(
+                div()
+                    .id("workspace-samples")
+                    .absolute()
+                    .bottom(px(12.))
+                    .right(edge)
+                    .child(ui.samples()),
+            )
+        });
         let root = if scene.overflow {
             // While the trigger is hidden at a wider size, retain its last edge.
             let trailing = scene.overflow_anchor.unwrap_or(popup_left + popup_room);
@@ -727,6 +725,7 @@ struct Scene<'a, 'b> {
     scene: &'a Workspace,
     p: Palette,
     keyboard: bool,
+    focused: Option<Key>,
     cx: &'a Context<'b, Host>,
     reveal: Option<Key>,
 }
@@ -940,29 +939,13 @@ impl Scene<'_, '_> {
                         .child(docs::RESET),
                 );
         };
+        let (title, body) = reading_content(row);
         let mut identity = div().flex().items_start().justify_between().gap_2().child(
-            div()
+            heading(title)
                 .min_w_0()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    heading(row.title)
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_size(px(reading.title))
-                        .line_height(px(1.14 * reading.title)),
-                )
-                .child(
-                    div()
-                        .text_size(px(13.))
-                        .line_height(px(18.))
-                        .text_color(rgb(self.p.quiet))
-                        .child(if row.modified {
-                            docs::modified_parent(row)
-                        } else {
-                            row.parent.to_owned()
-                        }),
-                ),
+                .font_weight(FontWeight::MEDIUM)
+                .text_size(px(reading.title))
+                .line_height(px(1.14 * reading.title)),
         );
         if view.rows().len() == 1
             && let Some(decision) = view.close(row.id)
@@ -974,7 +957,7 @@ impl Scene<'_, '_> {
             .font_family("Georgia")
             .flex()
             .flex_col()
-            .gap_5()
+            .gap(px(0.45 * reading.title))
             .child(identity)
             .child(
                 div()
@@ -982,11 +965,8 @@ impl Scene<'_, '_> {
                     .flex_col()
                     .text_size(px(reading.text))
                     .line_height(px(1.57 * reading.text))
-                    .children(
-                        row.body()
-                            .lines()
-                            .map(|line| div().min_h(px(14.)).child(line)),
-                    ),
+                    .gap(px(1.02 * reading.text))
+                    .children(body.map(|paragraph| div().child(paragraph))),
             )
     }
 
@@ -1070,6 +1050,35 @@ impl Scene<'_, '_> {
             }
         }))
     }
+}
+
+fn reading_content(row: Row) -> (&'static str, impl Iterator<Item = &'static str>) {
+    let (title, body) = row.body().split_once('\n').unwrap_or((row.body(), ""));
+    let title = if title.is_empty() { row.title } else { title };
+    (
+        title,
+        body.trim_start_matches('\n')
+            .split("\n\n")
+            .filter(|paragraph| !paragraph.is_empty()),
+    )
+}
+
+#[test]
+fn reading_uses_the_first_line_once_and_keeps_body_paragraph_breaks() {
+    let documents = Collection::new(Sample::Many);
+    let view = documents.view();
+    let (title, body) = reading_content(view.rows()[0]);
+    assert_eq!(title, "Harbor walk · December 12");
+    let paragraphs: Vec<_> = body.collect();
+    assert_eq!(paragraphs.len(), 2);
+    assert!(
+        paragraphs
+            .iter()
+            .all(|paragraph| !paragraph.contains(title))
+    );
+    let (title, body) = reading_content(view.rows()[3]);
+    assert_eq!(title, "Date,Time,Level (m),Direction");
+    assert_eq!(body.count(), 1);
 }
 
 #[test]

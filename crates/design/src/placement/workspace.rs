@@ -58,6 +58,7 @@ pub fn header_lane(
 }
 
 pub struct Reading {
+    pub left: f32,
     pub width: f32,
     pub top: f32,
     pub end: f32,
@@ -66,28 +67,43 @@ pub struct Reading {
 }
 
 pub fn reading(client: f32, pane: f32) -> Reading {
-    let fraction = if client <= 930. { 0.84 } else { 0.82 };
-    let text = (client * 0.0152).clamp(17., 20.);
+    const MEASURE: f32 = 596.;
+    const RAIL_GUTTER: f32 = 54.;
+    const TAIL_GUTTER: f32 = 34.;
+    const SCROLLBAR_GUTTER: f32 = 10.;
+    let available = (pane - SCROLLBAR_GUTTER).max(0.);
+    let compact = pane <= 520.;
+    let text = if compact {
+        16.
+    } else {
+        (client * 0.0152).clamp(17., 20.)
+    };
     Reading {
-        width: (pane * fraction).min(596.),
+        left: ((available - MEASURE) / 2.)
+            .min(available - MEASURE - TAIL_GUTTER)
+            .max(RAIL_GUTTER),
+        width: (available - RAIL_GUTTER - TAIL_GUTTER).clamp(0., MEASURE),
         top: (client * 0.085).clamp(89., 116.),
         end: 132.,
         text,
-        title: text * if pane <= 520. { 1.9 } else { 2.16 },
+        title: text * if compact { 1.9 } else { 2.16 },
     }
 }
 
 #[test]
-fn reading_uses_the_editor_pane_and_centers_the_study_measure() {
-    for (client, pane, width, top) in [
-        (430., 430., 361.2, 89.),
-        (740., 488., 409.92, 89.),
-        (1000., 660., 541.2, 89.),
-        (1600., 1300., 596., 116.),
+fn reading_keeps_the_study_gutters_in_compact_normal_and_docked_panes() {
+    for (client, pane, left, width, top, text, title) in [
+        (430., 430., 54., 332., 89., 16., 30.4),
+        (740., 740., 67., 596., 89., 17., 36.72),
+        (740., 488., 54., 390., 89., 16., 30.4),
+        (1600., 1300., 347., 596., 116., 20., 43.2),
     ] {
         let reading = reading(client, pane);
-        assert!((reading.width - width).abs() < 0.001);
+        assert_eq!(reading.left, left);
+        assert_eq!(reading.width, width);
         assert_eq!(reading.top, top);
         assert_eq!(reading.end, 132.);
+        assert_eq!(reading.text, text);
+        assert!((reading.title - title).abs() < 0.001);
     }
 }

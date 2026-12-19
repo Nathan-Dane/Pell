@@ -17,6 +17,7 @@ use std::cell::Cell;
 const MIN_LABEL: f32 = 52.;
 const MAX_LABEL: f32 = 160.;
 const TAB_LABEL_SIZE: f32 = 12.;
+const TAB_LABEL_WEIGHT: FontWeight = FontWeight(550.);
 const TAB_CLOSE_WIDTH: f32 = 24.;
 const TAB_CLOSE_INSET: f32 = 3.;
 const TAB_CLOSE_BUDGET: f32 = TAB_CLOSE_WIDTH + TAB_CLOSE_INSET;
@@ -79,7 +80,7 @@ impl Strip {
             .map(|(index, row)| {
                 let label = row.title;
                 let mut run = window.text_style().to_run(label.len());
-                run.font.weight = FontWeight::NORMAL;
+                run.font.weight = TAB_LABEL_WEIGHT;
                 let width = window
                     .text_system()
                     .shape_line(label.into(), px(TAB_LABEL_SIZE), &[run], None)
@@ -291,7 +292,7 @@ impl Scene<'_, '_> {
             .aria_label(row.accessible_name())
             .aria_selected(selected)
             .aria_keyshortcuts("Alt+ArrowLeft Alt+ArrowRight Delete")
-            .font_weight(FontWeight::NORMAL)
+            .font_weight(TAB_LABEL_WEIGHT)
             .min_w_0()
             .flex_none()
             .w(px(width - if selected { TAB_CLOSE_BUDGET } else { 0. }))
@@ -311,7 +312,15 @@ impl Scene<'_, '_> {
                 window.viewport_size().width > px(pell_design::placement::COMPACT_WIDTH),
                 |label| label.child(Glyph::document(row.id).element().mr(px(TAB_GLYPH_GAP))),
             )
-            .child(div().min_w_0().flex_1().truncate().child(row.title))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis_middle()
+                    .child(row.title),
+            )
             .when(row.modified, |label| {
                 label.child(
                     div()
@@ -471,12 +480,19 @@ impl Scene<'_, '_> {
                 controls::ButtonKind::Quiet,
                 Action::DismissOverflow,
             )
-            .size(px(OVERFLOW_HEADER_HEIGHT))
-            .min_w(px(OVERFLOW_HEADER_HEIGHT))
+            .w_full()
+            .h(px(OVERFLOW_HEADER_HEIGHT))
             .min_h(px(OVERFLOW_HEADER_HEIGHT))
-            .px_0()
+            .px(px(6.))
+            .justify_start()
+            .text_size(px(12.))
+            .line_height(px(17.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(self.p.quiet))
+            .aria_expanded(true)
+            .aria_keyshortcuts("Escape")
             .flex_none()
-            .child(Glyph::Close.element());
+            .child(title);
         surfaces::paint(div().id("workspace-overflow"), recipe)
             .absolute()
             .left(left)
@@ -493,21 +509,11 @@ impl Scene<'_, '_> {
             .p(px(inset))
             .child(
                 div()
+                    .id("overflow-title")
+                    .role(Role::Heading)
+                    .aria_level(1)
                     .h(px(OVERFLOW_HEADER_HEIGHT))
                     .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .id("overflow-title")
-                            .role(Role::Heading)
-                            .aria_level(1)
-                            .px_2()
-                            .text_size(px(12.))
-                            .text_color(rgb(self.p.quiet))
-                            .child(title),
-                    )
                     .child(dismiss),
             )
             .child(
@@ -531,7 +537,7 @@ impl Scene<'_, '_> {
             .flex()
             .flex_col()
             .flex_none()
-            .gap(px(if files { 8. } else { 2. }))
+            .gap(px(if files { 4. } else { 2. }))
             .when(files, |rows| rows.py(px(4.)))
             .children(
                 view.rows()
@@ -603,7 +609,15 @@ impl Scene<'_, '_> {
         })
         .tooltip(move |_, cx| cx.new(|_| TabHint(row, p)).into())
         .child(Glyph::document(row.id).element())
-        .child(div().min_w_0().flex_1().truncate().child(row.title))
+        .child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis_middle()
+                .child(row.title),
+        )
         .when(duplicate, |select| {
             select.child(div().flex_none().text_color(rgb(p.quiet)).child(row.parent))
         })
@@ -640,13 +654,9 @@ impl Scene<'_, '_> {
         } else {
             select
         };
-        let close = close_decision.filter(|_| files).map(|decision| {
-            self.close(close_key, row, decision)
-                .w(px(28.))
-                .min_w(px(28.))
-                .min_h(px(28.))
-                .px_0()
-        });
+        let close = close_decision
+            .filter(|_| files)
+            .map(|decision| self.file_row_close(row, decision));
         let frame = surfaces::paint(div(), recipe)
             .when(files, |row| row.p(px(1.)))
             .flex()
@@ -666,9 +676,77 @@ impl Scene<'_, '_> {
                 gpui::SharedString::from(format!("collection-row-{:?}", row.id)),
                 self.scene.epoch,
             ))
+            .when(files, |row| row.group("workspace-file-row"))
             .when(!active || !files, |row| {
                 row.hover(|style| style.bg(surfaces::color(p.theme.file_row_hover())))
             })
+    }
+
+    fn file_row_close(&self, row: Row, decision: Decision) -> Stateful<Div> {
+        let key = Key::Close(row.id);
+        let p = self.p;
+        let face = p.theme.control(controls::ButtonKind::Quiet);
+        let reveal = file_close_has_keyboard_focus(self.keyboard, self.focused, row.id);
+        let button = controls::pointer_focus(
+            surfaces::paint_control(
+                div()
+                    .id("file-close")
+                    .role(Role::Button)
+                    .aria_label(row.close_label())
+                    .size(px(28.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .border_2()
+                    .border_color(gpui::transparent_black())
+                    .focusable()
+                    .tab_stop(true)
+                    .cursor_pointer()
+                    .child(Glyph::Close.element()),
+                face,
+            ),
+            self.cx,
+        )
+        .opacity(if reveal { 1. } else { 0. })
+        .group_hover("workspace-file-row", |style| style.opacity(1.))
+        .hover(|style| style.opacity(1.).bg(surfaces::color(face.hover)))
+        .focus(|style| style.opacity(1.))
+        .active(|style| style.opacity(1.).bg(surfaces::color(face.pressed)))
+        .capture_key_down(|event, window, _| {
+            if controls::repeated_activation(event) {
+                window.prevent_default();
+            }
+        });
+        self.action(
+            controls::keyboard_cue(
+                button,
+                self.keyboard,
+                p,
+                controls::ButtonKind::Quiet,
+                &self.scene.focus[&key],
+            ),
+            key,
+            Action::Decide(decision),
+        )
+    }
+}
+
+fn file_close_has_keyboard_focus(keyboard: bool, focused: Option<Key>, row: DocumentId) -> bool {
+    keyboard && matches!(focused, Some(Key::Row(id) | Key::Close(id)) if id == row)
+}
+
+#[test]
+fn file_close_reveals_for_keyboard_focus_on_its_row_or_its_own_target() {
+    let id = DocumentId::HarborNotes;
+    for key in [Key::Row(id), Key::Close(id)] {
+        assert!(file_close_has_keyboard_focus(true, Some(key), id));
+        assert!(!file_close_has_keyboard_focus(false, Some(key), id));
+        assert!(!file_close_has_keyboard_focus(
+            true,
+            Some(key),
+            DocumentId::IslandNotes
+        ));
     }
 }
 

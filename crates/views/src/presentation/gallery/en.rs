@@ -11,6 +11,9 @@ pub const DISCARD: &str = "Discard example changes";
 pub mod documents {
     use super::super::documents::{DocumentId, Row};
 
+    pub const DISCARD_WARNING: &str = "This example document has unsaved changes.";
+    pub const DISCARD_AND_CLOSE: &str = "Discard example changes and close";
+
     const NOTES: &str = "Field notes.md";
     const HARBOR: &str = "Harbor station";
     const ISLAND: &str = "Island station";

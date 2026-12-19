@@ -1,6 +1,7 @@
 pub mod appearance;
 pub mod documents;
 mod en;
+pub mod find;
 pub(crate) mod patterns;
 
 use super::{Action, Content, Control, Presentation, State, modes};

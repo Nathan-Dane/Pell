@@ -28,6 +28,12 @@ pub(super) fn color(value: Color) -> Hsla {
     rgba.into()
 }
 
+// Taffy snaps border boxes to device pixels. GPUI floors and ceils shadow
+// bounds, so a full logical pixel of spread at 110 DPI covers two device
+// pixels outside a snapped face. Keep the one-pixel design token and
+// compensate only the raster spread of opaque exterior contours.
+const OUTSIDE_SPREAD_FACTOR: f32 = 0.75;
+
 fn contour(stroke: Stroke, placement: BorderPlacement, opaque: bool) -> BoxShadow {
     let width = px(stroke.width);
     let at = |x| BoxShadow::new(x, px(0.), color(stroke.color));
@@ -35,7 +41,9 @@ fn contour(stroke: Stroke, placement: BorderPlacement, opaque: bool) -> BoxShado
         (BorderPlacement::Inset, _) | (BorderPlacement::Outside, false) => {
             at(px(0.)).spread_radius(width).inset()
         }
-        (BorderPlacement::Outside, true) => at(px(0.)).spread_radius(width),
+        (BorderPlacement::Outside, true) => {
+            at(px(0.)).spread_radius(px(stroke.width * OUTSIDE_SPREAD_FACTOR))
+        }
         (BorderPlacement::DockRule(side), opaque) => {
             let outside = match side {
                 DockSide::Left => width,
@@ -60,6 +68,27 @@ fn paint_shadow(shadow: Shadow) -> BoxShadow {
 }
 
 pub(super) fn focus_cue(focus: &FocusHandle, radius: f32, stroke: Stroke) -> Canvas<()> {
+    // The absolute canvas spans the padding box on a standard control.
+    focus_outline(focus, (radius - 2.).max(0.), stroke).inset_0()
+}
+
+pub(super) fn menu_focus_cue(
+    focus: &FocusHandle,
+    radius: f32,
+    stroke: Stroke,
+    reserved_border: f32,
+) -> Canvas<()> {
+    // Expand from the padding box to the full border box in layout, so the
+    // negative insets snap together with the row's reserved border.
+    let inset = px(-reserved_border);
+    focus_outline(focus, radius, stroke)
+        .top(inset)
+        .right(inset)
+        .bottom(inset)
+        .left(inset)
+}
+
+fn focus_outline(focus: &FocusHandle, radius: f32, stroke: Stroke) -> Canvas<()> {
     let focus = focus.clone();
     canvas(
         |_, _, _| (),
@@ -70,15 +99,12 @@ pub(super) fn focus_cue(focus: &FocusHandle, radius: f32, stroke: Stroke) -> Can
         },
     )
     .absolute()
-    .inset_0()
 }
 
 fn focus_quad(bounds: Bounds<Pixels>, radius: f32, stroke: Stroke) -> PaintQuad {
-    // The absolute canvas spans the padding box, already inset by the
-    // reserved two-pixel border. The one-pixel face contour stops before it.
     quad(
         bounds,
-        px((radius - 2.).max(0.)),
+        px(radius),
         transparent_black(),
         px(stroke.width),
         color(stroke.color),
@@ -152,7 +178,7 @@ mod tests {
             assert_eq!(style.padding, baseline.style().padding);
             let shadows = style.box_shadow.as_deref().expect("control paint list");
             let stroke = face.focus.expect("affirmative focus");
-            let cue = focus_quad(padding_box, face.radius, stroke);
+            let cue = focus_quad(padding_box, face.radius - 2., stroke);
             assert_eq!(cue.bounds, outer.dilate(px(-2.)));
             assert_eq!(cue.border_widths, gpui::Edges::from(px(2.)));
             assert_eq!(cue.corner_radii, gpui::Corners::from(px(face.radius - 2.)));
@@ -235,11 +261,76 @@ mod tests {
                     );
                     assert_eq!(contour.offset, gpui::point(px(0.), px(0.)));
                     assert_eq!(contour.blur_radius, px(0.));
-                    assert_eq!(contour.spread_radius, px(stroke.width));
+                    let spread = if contour.inset {
+                        stroke.width
+                    } else {
+                        stroke.width * OUTSIDE_SPREAD_FACTOR
+                    };
+                    assert_eq!(contour.spread_radius, px(spread));
                     assert_eq!(contour.color, color(stroke.color));
                     assert_eq!(contour.color.a, stroke.color.alpha);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn menu_outline_avoids_excess_device_pixels_on_snapped_faces() {
+        for (scheme, rgb) in [
+            (ColorScheme::Light, 0x24364e),
+            (ColorScheme::Dark, 0xffffff),
+        ] {
+            let face = Theme {
+                scheme,
+                ..Theme::default()
+            }
+            .surface(SurfaceRole::Menu);
+            let edge = face.border.expect("menu outline");
+            let shadow = contour(edge, face.border_placement, true);
+            assert_eq!(edge.width, 1.);
+            assert_eq!(
+                edge.color,
+                Color {
+                    rgb,
+                    alpha: 26. / 255.
+                }
+            );
+            assert_eq!(shadow.color, color(edge.color));
+            assert_eq!(shadow.blur_radius, px(0.));
+
+            // Window::cover_bounds floors near edges and ceils far edges.
+            let spread = f32::from(shadow.spread_radius);
+            for (scale, pixels) in [(1., 1.), (110. / 96., 1.), (1.25, 1.), (1.5, 2.), (2., 2.)] {
+                let left = 11. / scale;
+                let right = 263. / scale;
+                assert_eq!(((left - spread) * scale).floor(), 11. - pixels);
+                assert_eq!(((right + spread) * scale).ceil(), 263. + pixels);
+            }
+        }
+    }
+
+    #[test]
+    fn menu_focus_outline_uses_the_full_row_bounds_and_the_theme_stroke() {
+        let bounds = Bounds::new(gpui::point(px(10.), px(20.)), gpui::size(px(220.), px(28.)));
+        for (scheme, rgb) in [
+            (ColorScheme::Light, 0x315fc5),
+            (ColorScheme::Dark, 0xa5c7ff),
+        ] {
+            let face = Theme {
+                scheme,
+                ..Theme::default()
+            }
+            .menu_row(ControlRole::Quiet);
+            let stroke = face.focus.expect("enabled menu focus");
+            let outline = focus_quad(bounds, face.radius, stroke);
+            assert_eq!(outline.bounds, bounds);
+            assert_eq!(outline.corner_radii, gpui::Corners::from(px(7.)));
+            assert_eq!(outline.border_widths, gpui::Edges::from(px(2.)));
+            assert_eq!(outline.border_color, Hsla::from(gpui::rgb(rgb)));
+            assert_eq!(
+                outline.background,
+                gpui::Background::from(transparent_black())
+            );
         }
     }
 

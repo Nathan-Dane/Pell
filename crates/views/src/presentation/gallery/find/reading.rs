@@ -1,9 +1,6 @@
 //! Portable reading state for the synthetic gallery workspace.
 
-use super::super::{
-    documents::{DocumentId, RecoveredId, Row},
-    patterns::recovery,
-};
+use super::super::documents::{DocumentId, RecoveredId, Row};
 use super::{Document, Effect, Finder, Target, View, ViewportTarget};
 use crate::source::{Selection, Zoom};
 use std::sync::Arc;
@@ -24,7 +21,7 @@ impl State {
     pub fn text(self) -> &'static str {
         match (self.sample, self.edited) {
             (Some(EditSample::Harbor), true) => HARBOR_EDITED,
-            (Some(EditSample::Recovered(id)), true) => recovery::revision(id.draft(), true),
+            (Some(EditSample::Recovered(id)), true) => id.text(true),
             _ => self.base,
         }
     }
@@ -172,7 +169,7 @@ impl Finder {
                 (text, boundary)
             }
             EditSample::Recovered(id) if reading.edited == undo => {
-                (recovery::revision(id.draft(), !undo), reading.base.len())
+                (id.text(!undo), reading.base.len())
             }
             _ => return None,
         };

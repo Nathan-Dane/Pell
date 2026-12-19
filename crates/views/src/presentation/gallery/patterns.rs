@@ -280,7 +280,7 @@ impl View {
 pub struct Example {
     sample: GallerySample,
     state: Option<State>,
-    drafts: Vec<RecoveryDraft>,
+    drafts: Vec<&'static recovery::DraftSnapshot>,
     read_failed: bool,
     checkpoint_failed: bool,
     checkpoint_retried: bool,
@@ -311,7 +311,7 @@ impl Example {
     fn for_gallery_sample(sample: GallerySample) -> Self {
         use GallerySample::Existing;
         let drafts = match sample {
-            Existing(Sample::Recovery | Sample::Unreadable) => copy::DRAFTS.to_vec(),
+            Existing(Sample::Recovery | Sample::Unreadable) => recovery::DRAFTS.to_vec(),
             _ => Vec::new(),
         };
         let mut example = Self {
@@ -605,7 +605,8 @@ impl Example {
                         recovery::RETRY_CHECKPOINT,
                     );
                 }
-                for &draft in &self.drafts {
+                for snapshot in &self.drafts {
+                    let draft = snapshot.payload.draft;
                     view.drafts.push(draft);
                     view.add(
                         generation,
@@ -622,9 +623,10 @@ impl Example {
                 }
             }
             State::ConfirmDiscard(id) | State::Restored(id) => {
-                let draft = *self
+                let draft = self
                     .drafts
                     .iter()
+                    .map(|snapshot| snapshot.payload.draft)
                     .find(|draft| draft.id == id)
                     .expect("displayed draft");
                 view.drafts.push(draft);
@@ -789,7 +791,7 @@ impl Example {
             Action::RestoreCopy(_) => unreachable!("restore returns a draft payload"),
             Action::RequestDiscard(id) => Some(State::ConfirmDiscard(id)),
             Action::ConfirmDiscard(id) => {
-                self.drafts.retain(|draft| draft.id != id);
+                self.drafts.retain(|draft| draft.payload.draft.id != id);
                 Some(self.initial())
             }
         };

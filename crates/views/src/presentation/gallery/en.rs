@@ -22,7 +22,6 @@ pub mod large {
 pub mod documents {
     use super::super::documents::{DocumentId, Row, Sample};
     use super::super::find::Landmark;
-    use super::super::patterns::recovery;
 
     const HARBOR_HEADING: &str = "Harbor walk · December 12";
     const ISLAND_HEADING: &str = "Island station · December 12";
@@ -96,7 +95,7 @@ pub mod documents {
             DocumentId::Inventory => {
                 "Item\tCount\tLocation\nField radio\t2\tCharging shelf\nSpare batteries\t8\tDrawer B\nRain gauge\t1\tWeather cabinet"
             }
-            DocumentId::Recovered(id) => recovery::revision(id.draft(), false),
+            DocumentId::Recovered(id) => id.text(false),
         }
     }
 

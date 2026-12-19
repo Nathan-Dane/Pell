@@ -2,7 +2,8 @@
 
 use super::en::documents as copy;
 use super::find::Document;
-use super::patterns::{self, DraftId, RecoveryDraft, recovery};
+use super::patterns::{self, RecoveryDraft, recovery::DraftSnapshot};
+use std::hash::{Hash, Hasher};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -32,15 +33,33 @@ pub enum DocumentId {
     Recovered(RecoveredId),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug)]
 pub struct RecoveredId {
     serial: u64,
-    draft: DraftId,
+    snapshot: &'static DraftSnapshot,
+}
+
+impl PartialEq for RecoveredId {
+    fn eq(&self, other: &Self) -> bool {
+        self.serial == other.serial
+    }
+}
+
+impl Eq for RecoveredId {}
+
+impl Hash for RecoveredId {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.serial.hash(state);
+    }
 }
 
 impl RecoveredId {
-    pub(super) fn draft(self) -> DraftId {
-        self.draft
+    pub(super) fn text(self, edited: bool) -> &'static str {
+        if edited {
+            self.snapshot.edited_text
+        } else {
+            self.snapshot.payload.text
+        }
     }
 }
 
@@ -69,7 +88,7 @@ impl Row {
         let DocumentId::Recovered(id) = self.id else {
             return None;
         };
-        Some(recovery::draft(id.draft))
+        Some(id.snapshot.payload.draft)
     }
 
     /// Secondary label for Files and overflow.
@@ -229,18 +248,18 @@ impl Collection {
         if self.pending_close.is_some() {
             return None;
         }
-        let restored = example.restore_copy(decision)?;
+        let snapshot = example.accept_restore(decision)?;
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = DocumentId::Recovered(RecoveredId {
             serial: NEXT
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
                 .expect("recovered document identifiers exhausted"),
-            draft: restored.draft.id,
+            snapshot,
         });
         self.rows.push(Row {
             id,
-            title: restored.draft.name,
-            parent: restored.draft.origin,
+            title: snapshot.payload.draft.name,
+            parent: snapshot.payload.draft.origin,
             modified: true,
         });
         self.active = Some(id);

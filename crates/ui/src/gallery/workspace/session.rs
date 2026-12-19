@@ -1,0 +1,299 @@
+use super::{Action, FindControl, Key, PanelMode, Scene, Workspace, docs, glyph::Glyph, large};
+use crate::{ButtonKind, controls, modal, surfaces};
+use gpui::{Div, FontWeight, Pixels, Role, Stateful, Window, div, prelude::*, px};
+use pell_design::{appearance::SurfaceRole, placement::GROUP};
+
+const WARNING_HEIGHT: f32 = 44.;
+const WARNING_GAP: f32 = 6.;
+
+impl Workspace {
+    pub(super) fn sample_command_keys(&self) -> impl Iterator<Item = Key> {
+        let view = self.documents.view();
+        [
+            Some(Key::SampleCommands),
+            view.quit_sample().map(|_| Key::QuitSample),
+            view.fail_checkpoint().map(|_| Key::FailCheckpoint),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    pub(super) fn sample_return(&self) -> Key {
+        if self.files.mode != PanelMode::Sheet && self.search.accepts(FindControl::Query) {
+            FindControl::Query.into()
+        } else {
+            Key::SampleCommands
+        }
+    }
+
+    pub(super) fn foreground_focus_keys(&self, view: &docs::View<'_>) -> Option<Vec<Key>> {
+        if self.sample_commands {
+            Some(self.sample_command_keys().skip(1).collect())
+        } else if view.close_confirmation().is_some() {
+            Some(
+                [Some(Key::Cancel), Some(Key::Discard), self.retry_key()]
+                    .into_iter()
+                    .flatten()
+                    .collect(),
+            )
+        } else {
+            None
+        }
+    }
+
+    fn retry_key(&self) -> Option<Key> {
+        self.documents
+            .view()
+            .checkpoint_warning()
+            .map(|_| Key::RetryCheckpoint)
+    }
+
+    pub(super) fn sheet_footer_keys(&self) -> impl Iterator<Item = Key> {
+        [
+            self.accepts(self.epoch, Key::SampleCommands)
+                .then_some(Key::SampleCommands),
+            self.retry_key(),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    pub(super) fn warning_band(&self) -> Pixels {
+        self.retry_key()
+            .map_or(px(0.), |_| px(WARNING_HEIGHT + WARNING_GAP))
+    }
+}
+
+impl Scene<'_, '_> {
+    pub(super) fn sample_trigger(&self) -> Stateful<Div> {
+        self.button(
+            Key::SampleCommands,
+            docs::SAMPLE_COMMANDS,
+            ButtonKind::Quiet,
+            Action::ToggleSampleCommands,
+        )
+        .w(px(26.))
+        .min_w(px(26.))
+        .px_0()
+        .child(Glyph::Chevron.element())
+    }
+
+    pub(super) fn sample_footer(
+        &self,
+        root: Stateful<Div>,
+        top: Pixels,
+        edge: Pixels,
+        editor_right: Pixels,
+        client_width: Pixels,
+        sheet_end: Option<Pixels>,
+    ) -> Stateful<Div> {
+        let view = self.scene.documents.view();
+        let root = root.when_some(view.checkpoint_warning(), |root, warning| {
+            root.child(
+                self.checkpoint_warning(warning)
+                    .absolute()
+                    .left(edge)
+                    .right(edge)
+                    .bottom(px(WARNING_GAP))
+                    .h(px(WARNING_HEIGHT)),
+            )
+        });
+        if !self.scene.sample_commands {
+            return root;
+        }
+        let menu = modal::menu_card("sample-command-menu", self.p)
+            .absolute()
+            .w(px(220.).min(client_width - 2. * edge))
+            .when_some(sheet_end, |menu, end| {
+                menu.top(px(96.)).right(client_width - end + edge)
+            })
+            .when(sheet_end.is_none(), |menu| {
+                menu.right(editor_right + edge)
+                    .bottom(self.scene.warning_band() + px(large::FOOTER_INSET + GROUP + 2.))
+            })
+            .occlude()
+            .role(Role::Dialog)
+            .aria_label(docs::SAMPLE_COMMANDS)
+            .a11y_synthetic_children(|builder| builder.parent_node().set_modal())
+            .children(view.quit_sample().map(|quit| {
+                self.sample_command(Key::QuitSample, docs::QUIT_SAMPLE, Action::Decide(quit))
+            }))
+            .children(view.fail_checkpoint().map(|fail| {
+                self.sample_command(
+                    Key::FailCheckpoint,
+                    docs::FAIL_CHECKPOINT,
+                    Action::Checkpoint(fail),
+                )
+            }));
+        self.with_escape(
+            root.child(self.popup_backdrop(top, Key::SampleCommands, Action::ToggleSampleCommands))
+                .child(menu),
+            Key::SampleCommands,
+            Action::ToggleSampleCommands,
+        )
+    }
+
+    fn sample_command(&self, key: Key, label: &'static str, action: Action) -> Stateful<Div> {
+        let row = controls::menu_row(
+            self.keyboard,
+            self.cx,
+            self.p,
+            label,
+            label,
+            ButtonKind::Quiet,
+            &self.scene.focus[&key],
+        );
+        self.action(row.child(label), key, action)
+    }
+
+    fn checkpoint_warning(&self, warning: docs::CheckpointWarning) -> Stateful<Div> {
+        surfaces::paint(div(), surfaces::recipe(self.p, SurfaceRole::Card))
+            .id("workspace-checkpoint-warning")
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_3()
+            .py_1()
+            .block_mouse_except_scroll()
+            .child(
+                div()
+                    .id("workspace-checkpoint-message")
+                    .role(Role::Alert)
+                    .aria_label(warning.message)
+                    .a11y_synthetic_children(|builder| {
+                        builder
+                            .parent_node()
+                            .set_live(gpui::accesskit::Live::Assertive);
+                    })
+                    .text_color(surfaces::color(self.p.theme.warning()))
+                    .text_size(px(13.))
+                    .child(warning.message),
+            )
+            .child(
+                self.button(
+                    Key::RetryCheckpoint,
+                    warning.retry_label,
+                    ButtonKind::Normal,
+                    Action::Checkpoint(warning.retry),
+                )
+                .flex_none()
+                .child(warning.retry_label),
+            )
+    }
+
+    pub(super) fn confirmation(
+        &self,
+        root: Stateful<Div>,
+        confirmation: docs::CloseConfirmation,
+        top: Pixels,
+        window: &Window,
+    ) -> Stateful<Div> {
+        use modal::decision::{self, CLIENT_MARGIN, DecisionLayout};
+
+        let remaining = confirmation.remaining_label();
+        let row = confirmation.row;
+        let cancel = Action::Decide(confirmation.cancel);
+        let kind = if confirmation
+            .remaining_modified
+            .is_none_or(|count| count == 1)
+        {
+            ButtonKind::Discard
+        } else {
+            ButtonKind::Destructive
+        };
+        let body = div()
+            .id("workspace-decision-body")
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                surfaces::paint(div(), surfaces::recipe(self.p, SurfaceRole::Card))
+                    .id("workspace-decision-entity")
+                    .role(Role::Group)
+                    .aria_label(row.accessible_name())
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_2()
+                    .p_3()
+                    .child(Glyph::document(row.id).element())
+                    .child(
+                        div()
+                            .min_w_0()
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child(row.title))
+                            .child(div().text_size(px(12.)).child(super::singleton_origin(row))),
+                    ),
+            )
+            .children(remaining.map(|label| div().text_size(px(13.)).child(label)))
+            .children(
+                self.scene
+                    .documents
+                    .view()
+                    .checkpoint_warning()
+                    .map(|warning| self.checkpoint_warning(warning)),
+            );
+        let discard = self
+            .button(
+                Key::Discard,
+                confirmation.discard_label,
+                kind,
+                Action::Decide(confirmation.discard),
+            )
+            .min_h(px(32.))
+            .px_3()
+            .when(kind == ButtonKind::Discard, |button| {
+                button.child(Glyph::Trash.element())
+            })
+            .child(confirmation.discard_label);
+        let root = root.child(decision::scrim(self.p)).child(
+            div()
+                .id("workspace-close-decision")
+                .absolute()
+                .left_0()
+                .right_0()
+                .top(top)
+                .bottom_0()
+                .flex()
+                .justify_center()
+                .items_center()
+                .px(px(CLIENT_MARGIN))
+                .pb(px(CLIENT_MARGIN))
+                .occlude()
+                .role(Role::AlertDialog)
+                .aria_label(confirmation.title)
+                .aria_description(confirmation.message)
+                .a11y_synthetic_children(|builder| builder.parent_node().set_modal())
+                .child(
+                    DecisionLayout::new(window)
+                        .shell("workspace-decision", self.p)
+                        .child(decision::attention_heading(
+                            self.p,
+                            confirmation.title,
+                            confirmation.message,
+                            None,
+                            div()
+                                .text_color(surfaces::color(self.p.theme.warning()))
+                                .child(Glyph::Leave.element()),
+                        ))
+                        .child(body)
+                        .child(decision::footer(
+                            self.button(
+                                Key::Cancel,
+                                confirmation.cancel_label,
+                                ButtonKind::Normal,
+                                cancel.clone(),
+                            )
+                            .min_h(px(32.))
+                            .px_3()
+                            .child(confirmation.cancel_label),
+                            [discard],
+                        )),
+                ),
+        );
+        self.with_escape(root, Key::Cancel, cancel)
+    }
+}

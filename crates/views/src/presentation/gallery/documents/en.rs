@@ -1,7 +1,9 @@
 pub const QUIT_SAMPLE: &str = "Quit sample";
-pub const QUIT_TITLE: &str = "Review modified document before quitting";
+pub const SAMPLE_COMMANDS: &str = "Sample commands";
+pub const QUIT_TITLE: &str = "Discard changes before quitting?";
+pub const DISCARD_AND_QUIT: &str = "Discard and quit";
 pub const FAIL_CHECKPOINT: &str = "Simulate checkpoint failure";
-pub const CHECKPOINT_WARNING: &str = "Pell could not back up the example drafts locally.";
+pub const CHECKPOINT_WARNING: &str = "Local draft backup failed.";
 pub const RETRY_CHECKPOINT: &str = "Retry checkpoint";
 
 pub fn remaining_modified(count: usize) -> String {

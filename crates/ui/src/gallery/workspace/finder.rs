@@ -72,7 +72,7 @@ pub(super) struct Search {
     pub(super) panel: Panel,
     pub(super) active_side: Side,
     pub(super) reading: super::reading::Reading,
-    id: Option<DocumentId>,
+    pub(super) id: Option<DocumentId>,
     field: Option<Entity<TextField>>,
     reverse: Option<bool>,
     pub(super) suspend_files_sheet: bool,
@@ -211,23 +211,21 @@ impl Search {
         }
     }
 
-    pub(super) fn sheet_focus(&self, current: Option<Key>, reverse: bool) -> Key {
+    pub(super) fn sheet_focus(
+        &self,
+        current: Option<Key>,
+        reverse: bool,
+        footer: impl IntoIterator<Item = Key>,
+    ) -> Key {
         use Control::*;
         let keys: Vec<_> = [Escape, Query, Previous, Next, SearchProgress, Back, Outline]
             .into_iter()
             .chain(self.view().hits().enumerate().map(|(index, _)| Hit(index)))
             .filter(|&key| self.accepts(key))
             .map(Key::from)
+            .chain(footer)
             .collect();
-        let index = keys.iter().position(|key| Some(*key) == current);
-        let index = if reverse {
-            index
-                .and_then(|index| index.checked_sub(1))
-                .unwrap_or(keys.len() - 1)
-        } else {
-            index.map_or(0, |index| (index + 1) % keys.len())
-        };
-        keys[index]
+        super::cycle_focus(&keys, current, reverse)
     }
 
     pub(super) fn report_viewport(&mut self) {
@@ -312,7 +310,7 @@ impl Workspace {
     pub(super) fn bind_finder(&mut self, force: bool, window: &mut Window, cx: &mut Context<Host>) {
         let view = self.documents.view();
         let active = view.active();
-        if !force && self.search.id == active {
+        if view.close_confirmation().is_some() || (!force && self.search.id == active) {
             return;
         }
         if let Some(field) = self.search.field.take() {
@@ -873,7 +871,7 @@ fn large_find_routes_progress_and_raw_reveal_through_the_shared_surface() {
     search.panel.update_mode(&narrow);
     assert!(matches!(search.panel.mode, PanelMode::Sheet));
     assert_eq!(
-        search.sheet_focus(Some(Control::Next.into()), false),
+        search.sheet_focus(Some(Control::Next.into()), false, []),
         Control::SearchProgress.into()
     );
     assert!(search.toggle_search(copy::progress::Phase::Searching));
@@ -982,7 +980,7 @@ fn results_reflow_keeps_the_query_and_saved_widths_as_panels_take_turns() {
     assert_eq!(narrow.sheet.expect("Results sheet").side, Side::Trailing);
     search.panel.update_mode(&narrow);
     assert_eq!(
-        search.sheet_focus(Some(Control::Escape.into()), false),
+        search.sheet_focus(Some(Control::Escape.into()), false, []),
         Control::Query.into()
     );
     assert!(!search.accepts(Control::Open));

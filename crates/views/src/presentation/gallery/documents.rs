@@ -10,7 +10,7 @@ pub use copy::{
     DISCARD_TITLE, DISMISS_FILES, DISMISS_OVERFLOW, EMPTY, FILES, OPEN_DOCUMENTS, OPEN_TABS, RESET,
     RESIZE_FILES, WORKSPACE, files_title, modified_parent, open_documents_title,
 };
-pub use en::{FAIL_CHECKPOINT, QUIT_SAMPLE};
+pub use en::{FAIL_CHECKPOINT, QUIT_SAMPLE, SAMPLE_COMMANDS};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DocumentId {
@@ -342,10 +342,18 @@ impl View<'_> {
                 PendingClose::Document(_) => copy::DISCARD_TITLE,
                 PendingClose::Quit => en::QUIT_TITLE,
             },
-            message: copy::DISCARD_WARNING,
+            message: if remaining_modified.is_none_or(|count| count == 1) {
+                crate::en::FINAL_DISCARD_WARNING
+            } else {
+                copy::DISCARD_WARNING
+            },
             remaining_modified,
             cancel_label: crate::en::CANCEL,
-            discard_label: copy::DISCARD_AND_CLOSE,
+            discard_label: if remaining_modified == Some(1) {
+                en::DISCARD_AND_QUIT
+            } else {
+                copy::DISCARD_AND_CLOSE
+            },
             cancel: self.decision(Action::CancelClose),
             discard: self.decision(Action::ConfirmDiscard),
         })

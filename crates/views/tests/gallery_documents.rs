@@ -469,6 +469,62 @@ fn checkpoint_warning_survives_close_and_quit_until_a_current_retry() {
 }
 
 #[test]
+fn retry_while_quit_is_open_preserves_the_review_and_retires_both_answers() {
+    let mut many = Collection::new(Sample::Many);
+    let fail = many
+        .view()
+        .fail_checkpoint()
+        .expect("simulate checkpoint failure");
+    assert!(many.activate(fail));
+    let quit = many
+        .view()
+        .quit_sample()
+        .expect("quit with modified documents");
+    assert!(many.activate(quit));
+
+    let before = many
+        .view()
+        .close_confirmation()
+        .expect("first quit decision before retry");
+    let retry = many
+        .view()
+        .checkpoint_warning()
+        .expect("checkpoint warning during quit")
+        .retry;
+    let rows = many.view().rows().to_vec();
+    assert_eq!(
+        many.activate_with_focus(retry.clone()),
+        Some(Focus::CancelClose)
+    );
+    assert!(!many.activate(retry));
+    assert!(!many.activate(before.discard));
+    assert!(!many.activate(before.cancel));
+    assert_eq!(many.view().rows(), rows);
+    assert!(many.view().checkpoint_warning().is_none());
+
+    let after = many
+        .view()
+        .close_confirmation()
+        .expect("first quit decision after retry");
+    assert_eq!(after.row, before.row);
+    assert_eq!(after.remaining_modified, before.remaining_modified);
+    assert_eq!(
+        many.activate_with_focus(after.discard),
+        Some(Focus::CancelClose)
+    );
+    let final_item = many
+        .view()
+        .close_confirmation()
+        .expect("last modified document");
+    assert_eq!(final_item.remaining_modified, Some(1));
+    assert_eq!(final_item.discard_label, "Discard and quit");
+    assert_eq!(
+        many.activate_with_focus(final_item.discard),
+        Some(Focus::Empty)
+    );
+}
+
+#[test]
 fn each_workspace_document_searches_its_rendered_body() {
     use pell_views::presentation::{
         gallery_documents::{Collection, DocumentId, Sample},

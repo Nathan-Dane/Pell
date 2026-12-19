@@ -267,7 +267,7 @@ impl Scene<'_, '_> {
             .absolute()
             .left(px(bounds.start))
             .top_0()
-            .bottom_0()
+            .bottom(self.scene.warning_band())
             .w(px(bounds.width()))
             .role(if sheet {
                 Role::Dialog
@@ -275,9 +275,10 @@ impl Scene<'_, '_> {
                 Role::Complementary
             })
             .aria_label(title.clone())
-            .when(sheet, |panel| {
-                panel.a11y_synthetic_children(|builder| builder.parent_node().set_modal())
-            })
+            .when(
+                sheet && self.scene.warning_band() == px(0.) && !self.scene.sample_commands,
+                |panel| panel.a11y_synthetic_children(|builder| builder.parent_node().set_modal()),
+            )
             .child(
                 div()
                     .absolute()
@@ -320,7 +321,20 @@ impl Scene<'_, '_> {
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .child(title),
                             )
-                            .child(dismiss),
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(2.))
+                                    .when(
+                                        sheet
+                                            && (self
+                                                .scene
+                                                .accepts(self.scene.epoch, Key::SampleCommands)
+                                                || self.scene.sample_commands),
+                                        |buttons| buttons.child(self.sample_trigger()),
+                                    )
+                                    .child(dismiss),
+                            ),
                     )
                     .child(content),
             )

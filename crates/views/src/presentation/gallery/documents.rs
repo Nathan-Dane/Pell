@@ -4,10 +4,13 @@ use super::en::documents as copy;
 use super::find::Document;
 use std::sync::Arc;
 
+mod en;
+
 pub use copy::{
     DISCARD_TITLE, DISMISS_FILES, DISMISS_OVERFLOW, EMPTY, FILES, OPEN_DOCUMENTS, OPEN_TABS, RESET,
     RESIZE_FILES, WORKSPACE, files_title, modified_parent, open_documents_title,
 };
+pub use en::{FAIL_CHECKPOINT, QUIT_SAMPLE};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DocumentId {
@@ -78,7 +81,8 @@ pub enum Placement {
 pub struct Collection {
     rows: Vec<Row>,
     active: Option<DocumentId>,
-    pending_close: Option<usize>,
+    pending_close: Option<PendingClose>,
+    checkpoint_failed: bool,
     generation: Arc<()>,
 }
 
@@ -101,11 +105,32 @@ pub enum Focus {
 
 pub struct CloseConfirmation {
     pub row: Row,
+    pub title: &'static str,
     pub message: &'static str,
+    /// Modified documents still awaiting review, including this row, during Quit.
+    pub remaining_modified: Option<usize>,
     pub cancel_label: &'static str,
     pub discard_label: &'static str,
     pub cancel: Decision,
     pub discard: Decision,
+}
+
+impl CloseConfirmation {
+    pub fn remaining_label(&self) -> Option<String> {
+        self.remaining_modified.map(en::remaining_modified)
+    }
+}
+
+pub struct CheckpointWarning {
+    pub message: &'static str,
+    pub retry_label: &'static str,
+    pub retry: Decision,
+}
+
+#[derive(Clone, Copy)]
+enum PendingClose {
+    Document(DocumentId),
+    Quit,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -113,9 +138,12 @@ enum Action {
     Switch(DocumentId),
     Move { from: usize, to: usize },
     Close(usize),
-    RequestDiscard(usize),
+    RequestDiscard(DocumentId),
+    QuitSample,
     ConfirmDiscard,
     CancelClose,
+    FailCheckpoint,
+    RetryCheckpoint,
 }
 
 impl Collection {
@@ -128,6 +156,7 @@ impl Collection {
             rows: rows.to_vec(),
             active: rows.first().map(|row| row.id),
             pending_close: None,
+            checkpoint_failed: false,
             generation: Arc::new(()),
         }
     }
@@ -159,21 +188,57 @@ impl Collection {
                 Focus::Row(row.id)
             }
             Action::Close(index) => self.remove(index),
-            Action::RequestDiscard(index) => {
-                self.pending_close = Some(index);
+            Action::RequestDiscard(id) => {
+                self.pending_close = Some(PendingClose::Document(id));
                 Focus::CancelClose
             }
+            Action::QuitSample => self.continue_quit(),
             Action::ConfirmDiscard => {
-                let index = self.pending_close.take()?;
-                self.remove(index)
+                let (index, pending) = self.pending_target()?;
+                self.pending_close = None;
+                let focus = self.remove(index);
+                match pending {
+                    PendingClose::Document(_) => focus,
+                    PendingClose::Quit => self.continue_quit(),
+                }
             }
             Action::CancelClose => {
-                let index = self.pending_close.take()?;
+                let (index, _) = self.pending_target()?;
+                self.pending_close = None;
                 Focus::Row(self.rows[index].id)
+            }
+            Action::FailCheckpoint | Action::RetryCheckpoint => {
+                self.checkpoint_failed = matches!(decision.action, Action::FailCheckpoint);
+                if self.pending_close.is_some() {
+                    Focus::CancelClose
+                } else {
+                    self.active.map_or(Focus::Empty, Focus::Row)
+                }
             }
         };
         self.generation = Arc::new(());
         Some(focus)
+    }
+
+    fn pending_target(&self) -> Option<(usize, PendingClose)> {
+        let pending = self.pending_close?;
+        let index = self.rows.iter().position(|row| match pending {
+            PendingClose::Document(id) => row.id == id,
+            PendingClose::Quit => row.modified,
+        })?;
+        Some((index, pending))
+    }
+
+    fn continue_quit(&mut self) -> Focus {
+        if let Some(row) = self.rows.iter().find(|row| row.modified) {
+            self.active = Some(row.id);
+            self.pending_close = Some(PendingClose::Quit);
+            Focus::CancelClose
+        } else {
+            self.rows.clear();
+            self.active = None;
+            Focus::Empty
+        }
     }
 
     fn remove(&mut self, index: usize) -> Focus {
@@ -236,18 +301,49 @@ impl View<'_> {
     pub fn close(&self, id: DocumentId) -> Option<Decision> {
         let index = self.available_position(id)?;
         let action = if self.rows()[index].modified {
-            Action::RequestDiscard(index)
+            Action::RequestDiscard(id)
         } else {
             Action::Close(index)
         };
         Some(self.decision(action))
     }
 
+    pub fn quit_sample(&self) -> Option<Decision> {
+        (self.collection.pending_close.is_none() && !self.rows().is_empty())
+            .then(|| self.decision(Action::QuitSample))
+    }
+
+    /// Inject a failure into the sample's local draft checkpoint.
+    pub fn fail_checkpoint(&self) -> Option<Decision> {
+        (self.collection.pending_close.is_none()
+            && !self.collection.checkpoint_failed
+            && !self.rows().is_empty())
+        .then(|| self.decision(Action::FailCheckpoint))
+    }
+
+    /// Retry the synthetic checkpoint without changing any document's save state.
+    pub fn checkpoint_warning(&self) -> Option<CheckpointWarning> {
+        self.collection
+            .checkpoint_failed
+            .then(|| CheckpointWarning {
+                message: en::CHECKPOINT_WARNING,
+                retry_label: en::RETRY_CHECKPOINT,
+                retry: self.decision(Action::RetryCheckpoint),
+            })
+    }
+
     pub fn close_confirmation(&self) -> Option<CloseConfirmation> {
-        let index = self.collection.pending_close?;
+        let (index, pending) = self.collection.pending_target()?;
+        let remaining_modified = matches!(pending, PendingClose::Quit)
+            .then(|| self.rows().iter().filter(|row| row.modified).count());
         Some(CloseConfirmation {
             row: self.rows()[index],
+            title: match pending {
+                PendingClose::Document(_) => copy::DISCARD_TITLE,
+                PendingClose::Quit => en::QUIT_TITLE,
+            },
             message: copy::DISCARD_WARNING,
+            remaining_modified,
             cancel_label: crate::en::CANCEL,
             discard_label: copy::DISCARD_AND_CLOSE,
             cancel: self.decision(Action::CancelClose),
@@ -255,7 +351,7 @@ impl View<'_> {
         })
     }
 
-    /// Only the confirmation choices are available while a dirty close is pending.
+    /// Collection navigation is suspended while a close confirmation is pending.
     fn available_position(&self, id: DocumentId) -> Option<usize> {
         if self.collection.pending_close.is_some() {
             return None;

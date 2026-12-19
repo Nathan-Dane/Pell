@@ -38,8 +38,24 @@ pub enum BorderPolicy {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Material {
     #[default]
-    Translucent,
     Opaque,
+    /// Falls back to opaque unless the bound is at least 192 for light themes
+    /// or at most 64 for dark themes.
+    Translucent(Underlay),
+}
+
+/// A guarantee for every sRGB channel of the effective backdrop beneath the
+/// surface, after any backdrop effects. Resolve each surface with its own bound.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Underlay {
+    #[default]
+    Unknown,
+    Light {
+        min_channel: u8,
+    },
+    Dark {
+        max_channel: u8,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -220,7 +236,7 @@ impl Theme {
             ),
             Card => (
                 self.shape.surface_radius,
-                8.,
+                12.,
                 Some(BorderRole::Entity),
                 Elevation::Flat,
             ),
@@ -315,7 +331,18 @@ impl Theme {
             (_, Card) => return (Color::opaque(palette.card), None),
             (_, Field) => return (Color::opaque(palette.paper), None),
         };
-        if self.material == Material::Opaque {
+        // Per-channel bounds also bound the blended fill. The contrast tests
+        // exercise the darkest permitted light backdrop and the lightest dark one.
+        let safe_underlay = match (self.scheme, self.material) {
+            (ColorScheme::Light, Material::Translucent(Underlay::Light { min_channel })) => {
+                min_channel >= 0xc0
+            }
+            (ColorScheme::Dark, Material::Translucent(Underlay::Dark { max_channel })) => {
+                max_channel <= 0x40
+            }
+            _ => false,
+        };
+        if !safe_underlay {
             return (Color::opaque(rgb), None);
         }
         let (blur, saturation) = match role {

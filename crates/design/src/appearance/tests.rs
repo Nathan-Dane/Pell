@@ -13,7 +13,10 @@ const ROLES: [SurfaceRole; 7] = [
 
 #[test]
 fn theme_axes_change_independently() {
-    let theme = Theme::default();
+    let theme = Theme {
+        material: Material::Translucent(Underlay::Light { min_channel: 0xc0 }),
+        ..Theme::default()
+    };
     assert_eq!(theme.borders, BorderPolicy::Subtle);
     for role in ROLES {
         let base = theme.surface(role);
@@ -138,6 +141,7 @@ fn default_geometry_matches_the_kit_scale() {
         (12., 5., 7.)
     );
     assert_eq!(theme.surface(SurfaceRole::Field).geometry.radius, 8.);
+    assert_eq!(theme.surface(SurfaceRole::Card).geometry.inset, 12.);
     assert_eq!(theme.surface(SurfaceRole::Dialog).geometry.radius, 20.);
     assert_eq!(
         (window.geometry.radius, window.border, window.shadow),
@@ -172,35 +176,106 @@ fn composite(fill: Color, backdrop: u32) -> u32 {
 }
 
 #[test]
-fn foregrounds_survive_default_and_opaque_materials() {
-    for scheme in [ColorScheme::Light, ColorScheme::Dark] {
-        for material in [Material::Translucent, Material::Opaque] {
+fn foregrounds_survive_permitted_and_hostile_underlays() {
+    for (scheme, permitted, boundary, hostile, hostile_rgb, unsafe_bound, outside_bound) in [
+        (
+            ColorScheme::Light,
+            Underlay::Light { min_channel: 0xc0 },
+            0xc0c0c0,
+            Underlay::Dark { max_channel: 0 },
+            0x000000,
+            Underlay::Light { min_channel: 0xbf },
+            0xbfbfbf,
+        ),
+        (
+            ColorScheme::Dark,
+            Underlay::Dark { max_channel: 0x40 },
+            0x404040,
+            Underlay::Light { min_channel: 255 },
+            0xffffff,
+            Underlay::Dark { max_channel: 0x41 },
+            0x414141,
+        ),
+    ] {
+        let default = Theme {
+            scheme,
+            ..Theme::default()
+        };
+        assert_eq!(default.material, Material::Opaque);
+        for (underlay, backdrop) in [
+            (permitted, boundary),
+            (hostile, hostile_rgb),
+            (Underlay::Unknown, hostile_rgb),
+            (unsafe_bound, outside_bound),
+        ] {
             let theme = Theme {
-                scheme,
-                material,
-                ..Theme::default()
+                material: Material::Translucent(underlay),
+                ..default
             };
-            let palette = theme.palette();
-            // Use the theme's paper as the representative window backdrop.
-            let window = composite(theme.surface(SurfaceRole::Window).fill, palette.paper);
             for role in ROLES {
-                let underlay = if role == SurfaceRole::Window {
-                    palette.paper
+                let recipe = theme.surface(role);
+                if underlay == permitted && !matches!(role, SurfaceRole::Card | SurfaceRole::Field)
+                {
+                    assert!(recipe.fill.alpha < 1.);
+                    assert!(recipe.backdrop.is_some());
                 } else {
-                    window
-                };
-                let background = composite(theme.surface(role).fill, underlay);
-                for foreground in [
-                    palette.ink,
-                    palette.quiet,
-                    palette.accent,
-                    palette.danger,
-                    theme.warning().rgb,
-                ] {
-                    contrast(foreground, background, 4.5);
+                    assert_eq!(recipe, default.surface(role));
+                    assert_eq!(recipe.fill.alpha, 1.);
+                    assert_eq!(recipe.backdrop, None);
                 }
-                contrast(theme.focus_ring().stroke.color.rgb, background, 3.);
+                assert_foregrounds(theme, composite(recipe.fill, backdrop));
             }
         }
     }
+}
+
+#[test]
+fn local_surfaces_can_opt_in_over_an_opaque_window() {
+    for (scheme, underlay, island_alpha, menu_alpha) in [
+        (
+            ColorScheme::Light,
+            Underlay::Light { min_channel: 0xf6 },
+            0.68,
+            0.76,
+        ),
+        (
+            ColorScheme::Dark,
+            Underlay::Dark { max_channel: 0x27 },
+            0.885,
+            0.84,
+        ),
+    ] {
+        let window_theme = Theme {
+            scheme,
+            ..Theme::default()
+        };
+        let window = window_theme.surface(SurfaceRole::Window).fill;
+        assert_eq!(window.alpha, 1.);
+        let local = Theme {
+            material: Material::Translucent(underlay),
+            ..window_theme
+        };
+        for (role, alpha) in [
+            (SurfaceRole::Island, island_alpha),
+            (SurfaceRole::Menu, menu_alpha),
+        ] {
+            let recipe = local.surface(role);
+            assert_eq!(recipe.fill.alpha, alpha);
+            assert_foregrounds(local, composite(recipe.fill, window.rgb));
+        }
+    }
+}
+
+fn assert_foregrounds(theme: Theme, background: u32) {
+    let palette = theme.palette();
+    for foreground in [
+        palette.ink,
+        palette.quiet,
+        palette.accent,
+        palette.danger,
+        theme.warning().rgb,
+    ] {
+        contrast(foreground, background, 4.5);
+    }
+    contrast(theme.focus_ring().stroke.color.rgb, background, 3.);
 }

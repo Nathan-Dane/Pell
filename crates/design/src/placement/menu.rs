@@ -75,6 +75,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn width_matches_the_rendered_menu_and_keeps_both_client_margins() {
+        for (client, expected) in [(740., 220.), (240., 220.), (239.5, 219.5), (18., 0.)] {
+            for trailing in [false, true] {
+                let trigger = Bounds {
+                    left: 0.,
+                    top: 10.,
+                    right: client,
+                    bottom: 51.,
+                };
+                let fit = Fit::new((client, 420.), trigger, trailing, None);
+                assert_eq!(fit.width, expected);
+                let expected_x = if trailing && client == 740. {
+                    510.
+                } else {
+                    10.
+                };
+                assert_eq!(fit.origin(28.), (expected_x, 57.));
+            }
+        }
+    }
+
+    #[test]
     fn measured_height_keeps_short_cards_below_and_flips_taller_cards() {
         let client = (260.5, 161.5);
         let trigger = Bounds {

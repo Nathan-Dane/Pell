@@ -1,4 +1,6 @@
-use pell_views::presentation::gallery_documents::{Collection, DocumentId, Placement, Sample};
+use pell_views::presentation::gallery_documents::{
+    Collection, DocumentId, Focus, Placement, Sample,
+};
 
 use DocumentId::{Checklist, HarborNotes, Inventory, IslandNotes, Survey, TideLog};
 
@@ -11,7 +13,7 @@ fn fixtures_share_one_order_and_distinguish_duplicate_titles() {
     let single = Collection::new(Sample::Single);
     let many = Collection::new(Sample::Many);
     assert_eq!(order(&single), [HarborNotes]);
-    assert_eq!(single.view().active(), HarborNotes);
+    assert_eq!(single.view().active(), Some(HarborNotes));
     assert!(single.view().switch(HarborNotes).is_none());
     assert!(single.view().switch(IslandNotes).is_none());
     assert_eq!(
@@ -60,7 +62,7 @@ fn switch_and_reorder_preserve_row_identity_and_active_document() {
             IslandNotes
         ]
     );
-    assert_eq!(many.view().active(), IslandNotes);
+    assert_eq!(many.view().active(), Some(IslandNotes));
     assert!(many.view().rows()[5].modified);
 }
 
@@ -100,5 +102,164 @@ fn stale_and_foreign_decisions_leave_the_current_display_intact() {
     assert!(!many.activate(stale_switch));
     assert!(!many.activate(stale_move));
     assert_eq!(order(&many), original_order);
-    assert_eq!(many.view().active(), Survey);
+    assert_eq!(many.view().active(), Some(Survey));
+}
+
+#[test]
+fn neighboring_moves_keep_other_rows_in_order_and_reject_stale_close() {
+    let mut many = Collection::new(Sample::Many);
+    let view = many.view();
+    assert!(view.move_earlier(HarborNotes).is_none());
+    assert!(view.move_later(Inventory).is_none());
+    let stale_close = view.close(HarborNotes).expect("close active row");
+    let stale_dirty = view.close(IslandNotes).expect("request dirty close");
+    let earlier = view.move_earlier(Inventory).expect("move last row earlier");
+    assert_eq!(
+        many.activate_with_focus(earlier),
+        Some(Focus::Row(Inventory))
+    );
+    assert!(!many.activate(stale_close));
+    assert!(!many.activate(stale_dirty));
+    assert!(many.view().close_confirmation().is_none());
+    assert_eq!(
+        order(&many),
+        [
+            HarborNotes,
+            IslandNotes,
+            Survey,
+            TideLog,
+            Inventory,
+            Checklist
+        ]
+    );
+
+    let later = many
+        .view()
+        .move_later(HarborNotes)
+        .expect("move active row later");
+    assert_eq!(
+        many.activate_with_focus(later),
+        Some(Focus::Row(HarborNotes))
+    );
+    assert_eq!(
+        order(&many),
+        [
+            IslandNotes,
+            HarborNotes,
+            Survey,
+            TideLog,
+            Inventory,
+            Checklist
+        ]
+    );
+    assert_eq!(many.view().active(), Some(HarborNotes));
+}
+
+#[test]
+fn close_resolves_first_last_and_overflow_rows_from_the_shared_order() {
+    let mut many = Collection::new(Sample::Many);
+    let close = many
+        .view()
+        .close(HarborNotes)
+        .expect("close first active row");
+    assert_eq!(
+        many.activate_with_focus(close),
+        Some(Focus::Row(IslandNotes))
+    );
+    assert_eq!(many.view().active(), Some(IslandNotes));
+
+    // A row omitted from the strip uses the same identity and close path.
+    let close = many.view().close(TideLog).expect("close overflow row");
+    assert_eq!(
+        many.activate_with_focus(close),
+        Some(Focus::Row(IslandNotes))
+    );
+    assert_eq!(many.view().active(), Some(IslandNotes));
+
+    let switch = many.view().switch(Inventory).expect("switch to last row");
+    assert!(many.activate(switch));
+    let close = many.view().close(Inventory).expect("close last active row");
+    assert_eq!(many.activate_with_focus(close), Some(Focus::Row(Checklist)));
+    assert_eq!(many.view().active(), Some(Checklist));
+    assert_eq!(order(&many), [IslandNotes, Survey, Checklist]);
+}
+
+#[test]
+fn closing_the_only_row_leaves_an_empty_focus_target() {
+    let mut single = Collection::new(Sample::Single);
+    let view = single.view();
+    assert!(view.move_earlier(HarborNotes).is_none());
+    assert!(view.move_later(HarborNotes).is_none());
+    assert!(view.close(IslandNotes).is_none());
+    let close = view.close(HarborNotes).expect("close the only row");
+    assert_eq!(single.activate_with_focus(close), Some(Focus::Empty));
+    let view = single.view();
+    assert!(view.rows().is_empty());
+    assert_eq!(view.active(), None);
+    assert!(view.close(HarborNotes).is_none());
+    assert!(view.switch(HarborNotes).is_none());
+    assert!(view.close_confirmation().is_none());
+}
+
+#[test]
+fn dirty_close_defaults_to_cancel_and_requires_a_current_confirmation() {
+    let mut many = Collection::new(Sample::Many);
+    let mut other = Collection::new(Sample::Many);
+    let foreign = other.view().close(IslandNotes).expect("foreign request");
+    assert!(!many.activate(foreign.clone()));
+    assert!(other.activate(foreign));
+    let foreign_discard = other
+        .view()
+        .close_confirmation()
+        .expect("foreign confirmation")
+        .discard;
+
+    let original = order(&many);
+    let view = many.view();
+    let request = view.close(IslandNotes).expect("dirty duplicate title row");
+    let queued_switch = view.switch(Survey).expect("switch before the prompt");
+    assert_eq!(many.activate_with_focus(request), Some(Focus::CancelClose));
+    assert_eq!(order(&many), original);
+    assert!(!many.activate(queued_switch));
+    assert!(!many.activate(foreign_discard));
+    let view = many.view();
+    assert!(view.switch(Survey).is_none());
+    assert!(view.move_later(HarborNotes).is_none());
+    assert!(view.close(HarborNotes).is_none());
+    let prompt = view.close_confirmation().expect("pending dirty close");
+    assert_eq!(prompt.row.id, IslandNotes);
+    assert!(prompt.row.modified);
+    assert_ne!(prompt.cancel_label, prompt.discard_label);
+    assert_eq!(
+        many.activate_with_focus(prompt.cancel),
+        Some(Focus::Row(IslandNotes))
+    );
+    assert_eq!(order(&many), original);
+    assert_eq!(many.view().active(), Some(HarborNotes));
+    assert!(many.view().close_confirmation().is_none());
+
+    let later = many
+        .view()
+        .move_later(IslandNotes)
+        .expect("reorder after cancel");
+    assert!(many.activate(later));
+    let request = many.view().close(IslandNotes).expect("request close again");
+    assert!(many.activate(request));
+    assert!(!many.activate(prompt.discard));
+    let discard = many
+        .view()
+        .close_confirmation()
+        .expect("fresh confirmation")
+        .discard;
+    assert_eq!(
+        many.activate_with_focus(discard.clone()),
+        Some(Focus::Row(HarborNotes))
+    );
+    assert!(!many.activate(discard));
+    assert_eq!(
+        order(&many),
+        [HarborNotes, Survey, TideLog, Checklist, Inventory]
+    );
+    assert_eq!(many.view().active(), Some(HarborNotes));
+    assert!(many.view().close_confirmation().is_none());
 }

@@ -3,7 +3,8 @@ pub(crate) mod appearance;
 pub(super) mod patterns;
 
 use super::{
-    ButtonKind, Host, Palette, Screen, application, button, chrome::Chrome, heading, island,
+    ButtonKind, Host, Palette, Screen, application, button, chrome::Chrome, controls::keyboard_cue,
+    heading, island,
 };
 use gpui::{Context, Div, Pixels, Point, ScrollEvent, Stateful, Window, div, prelude::*, px, rgb};
 use pell_design::placement::{GROUP, TOP};
@@ -76,10 +77,12 @@ impl Host {
             .iter()
             .position(|&id| reveal == Some(patterns::Key::Control(id)));
         let enabled = discard.activation.is_some().then_some(discard.id);
-        let reset = gallery_discard(self.tab_navigation, p, discard, cx)
-            .when_some(enabled, |button, id| {
-                button.track_focus(self.button_focus(id, cx))
-            });
+        let tab_navigation = self.tab_navigation;
+        let reset = gallery_discard(p, discard, cx).when_some(enabled, |button, id| {
+            let focus = self.button_focus(id, cx);
+            keyboard_cue(button, tab_navigation, p, ButtonKind::Destructive, focus)
+                .track_focus(focus)
+        });
         let controls = root
             .child(heading(title).text_size(px(28.)))
             .child(section("help", help))
@@ -261,54 +264,34 @@ fn reset_gallery(presenter: &mut Presenter, intent: Intent) -> Option<(&'static 
     Some(target)
 }
 
-fn gallery_discard(
-    tab_navigation: bool,
-    p: Palette,
-    item: Control,
-    cx: &Context<Host>,
-) -> Stateful<Div> {
+fn gallery_discard(p: Palette, item: Control, cx: &Context<Host>) -> Stateful<Div> {
     // GPUI focuses the button (or its focusable parent) on mouse down, before
     // click. The old enabled hitbox can still receive a press before redraw.
     let Some(intent) = item.activation else {
-        return button(
-            tab_navigation,
-            cx,
-            p,
-            item.id,
-            item.label,
-            ButtonKind::Disabled,
-        )
-        .child(item.label);
+        return button(false, cx, p, item.id, item.label, ButtonKind::Disabled).child(item.label);
     };
-    button(
-        tab_navigation,
-        cx,
-        p,
-        item.id,
-        item.label,
-        ButtonKind::Destructive,
-    )
-    .capture_any_mouse_down(cx.listener(|host, _, window, _| {
-        if let Screen::Example(presenter) = &host.screen
-            && gallery_reset_target(presenter).is_none()
-        {
-            window.prevent_default();
-        }
-    }))
-    .on_click(cx.listener(move |host, _, window, cx| {
-        if host.dialog.is_none()
-            && !host.showing_pattern()
-            && let Screen::Example(presenter) = &mut host.screen
-            && let Some(id) = reset_gallery(presenter, intent)
-        {
-            // Discard leaves the tab order on this redraw.
-            if let Some(task) = host.buttons.get(&id) {
-                window.focus(task, cx);
+    button(false, cx, p, item.id, item.label, ButtonKind::Destructive)
+        .capture_any_mouse_down(cx.listener(|host, _, window, _| {
+            if let Screen::Example(presenter) = &host.screen
+                && gallery_reset_target(presenter).is_none()
+            {
+                window.prevent_default();
             }
-            cx.notify();
-        }
-    }))
-    .child(item.label)
+        }))
+        .on_click(cx.listener(move |host, _, window, cx| {
+            if host.dialog.is_none()
+                && !host.showing_pattern()
+                && let Screen::Example(presenter) = &mut host.screen
+                && let Some(id) = reset_gallery(presenter, intent)
+            {
+                // Discard leaves the tab order on this redraw.
+                if let Some(task) = host.buttons.get(&id) {
+                    window.focus(task, cx);
+                }
+                cx.notify();
+            }
+        }))
+        .child(item.label)
 }
 
 #[test]

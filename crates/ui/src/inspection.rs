@@ -1,4 +1,4 @@
-use super::{Host, Palette, Screen, application, control, island, surfaces, viewport};
+use super::{Host, Palette, Screen, application, control, controls, island, surfaces, viewport};
 use gpui::{Context, Div, Role, Stateful, div, prelude::*, px, rgb};
 use pell_design::appearance::SurfaceRole;
 use pell_design::placement::INSPECTION;
@@ -61,8 +61,14 @@ impl Host {
             .aria_label(view.title);
         let action = |item: pell_views::presentation::Control| {
             let focus = item.activation.and_then(|_| self.buttons.get(&item.id));
-            control(self.tab_navigation, p, item, cx)
-                .when_some(focus, |el, handle| el.track_focus(handle))
+            let kind = controls::control_kind(&item, None);
+            control(self.tab_navigation && focus.is_none(), p, item, cx).when_some(
+                focus,
+                |el, handle| {
+                    controls::keyboard_cue(el, self.tab_navigation, p, kind, handle)
+                        .track_focus(handle)
+                },
+            )
         };
         let mut tools = div()
             .absolute()

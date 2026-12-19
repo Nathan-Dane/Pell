@@ -1,6 +1,6 @@
 //! Bind the portable appearance controls to native buttons and surface recipes.
 use super::patterns::{self, Key};
-use crate::{ButtonKind, Host, Palette, Screen, button, modal};
+use crate::{ButtonKind, Host, Palette, Screen, button, controls::keyboard_cue, modal};
 use gpui::{Context, Div, ElementId, Role, ScrollHandle, Stateful, div, prelude::*, px, rgb};
 use pell_design::appearance::{BorderPolicy, ColorScheme, ElevationPolicy, ShapeProfile, Theme};
 use pell_platform::{Backdrop, Surface};
@@ -55,7 +55,7 @@ impl Host {
         let item = appearance.reset;
         let reset_key = (item.id.0, appearance.revision);
         let reset = button(
-            self.tab_navigation,
+            false,
             cx,
             p,
             reset_key,
@@ -82,6 +82,7 @@ impl Host {
                     window.prevent_default();
                 }
             }));
+            let reset = keyboard_cue(reset, self.tab_navigation, p, ButtonKind::Normal, &focus);
             self.guarded_action(
                 reset,
                 modal::Target::Gallery(serial, Key::Control(reset_key)),
@@ -181,6 +182,23 @@ fn gallery_profile_reaches_islands_and_decisions_through_the_shared_recipes() {
     assert_eq!(p.theme.borders, BorderPolicy::HighContrast);
     assert_eq!(p.theme.shape.control_radius, 0.);
     assert_eq!(p.theme.elevation, ElevationPolicy::Flat);
+    let selected = p.theme.control(ButtonKind::Selected);
+    assert_eq!(selected.radius, 0.);
+    assert_eq!(
+        selected,
+        Theme {
+            elevation: ElevationPolicy::Raised,
+            ..p.theme
+        }
+        .control(ButtonKind::Selected)
+    );
+    let mut painted = surfaces::paint_control(div(), selected);
+    let shadows = painted
+        .style()
+        .box_shadow
+        .as_deref()
+        .expect("selected contour");
+    assert!(matches!(shadows, [edge] if edge.inset));
 
     let default = Palette::for_scheme(ColorScheme::Dark);
     for role in [SurfaceRole::Island, SurfaceRole::Menu, SurfaceRole::Dialog] {

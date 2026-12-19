@@ -340,10 +340,9 @@ fn quit_reviews_modified_identities_in_current_order_and_can_resume_after_cancel
     let first = view.close_confirmation().expect("first quit confirmation");
     assert_eq!(first.row.id, Checklist);
     assert_eq!(first.remaining_modified, Some(2));
-    assert_eq!(
-        first.remaining_label().as_deref(),
-        Some("2 modified documents remaining")
-    );
+    assert_eq!(first.progress_label().as_deref(), Some("Document 1 of 2"));
+    assert_eq!(first.discard_label, "Discard and continue");
+    assert_eq!(first.message, "This cannot be undone.");
     assert_eq!(view.active(), Some(Checklist));
     assert!(view.quit_sample().is_none());
     assert!(view.move_earlier(Checklist).is_none());
@@ -358,10 +357,9 @@ fn quit_reviews_modified_identities_in_current_order_and_can_resume_after_cancel
     assert_eq!(second.row.id, IslandNotes);
     assert_ne!(second.row.parent, view.rows()[0].parent);
     assert_eq!(second.remaining_modified, Some(1));
-    assert_eq!(
-        second.remaining_label().as_deref(),
-        Some("1 modified document remaining")
-    );
+    assert_eq!(second.progress_label().as_deref(), Some("Document 2 of 2"));
+    assert_eq!(second.discard_label, "Discard and quit");
+    assert_eq!(second.message, "This cannot be undone.");
     assert_eq!(
         many.activate_with_focus(second.cancel),
         Some(Focus::Row(HarborNotes))
@@ -450,6 +448,7 @@ fn checkpoint_warning_survives_close_and_quit_until_a_current_retry() {
     assert!(view.checkpoint_warning().is_some());
     let close = view.close_confirmation().expect("dirty close confirmation");
     assert_eq!(close.remaining_modified, None);
+    assert_eq!(close.message, "This cannot be undone.");
     assert!(many.activate(close.discard));
     assert!(!many.activate(old_retry));
 
@@ -501,6 +500,33 @@ fn checkpoint_warning_survives_close_and_quit_until_a_current_retry() {
         .retry;
     assert_eq!(many.activate_with_focus(retry), Some(Focus::Empty));
     assert!(many.view().checkpoint_warning().is_none());
+}
+
+#[test]
+fn backup_warning_survives_empty_and_reset_until_service_retry() {
+    let mut collection = Collection::new(Sample::Single);
+    let fail = collection
+        .view()
+        .fail_checkpoint()
+        .expect("fail local backup");
+    assert!(collection.activate(fail));
+    let quit = collection.view().quit_sample().expect("quit clean sample");
+    assert_eq!(collection.activate_with_focus(quit), Some(Focus::Empty));
+    let warning = collection
+        .view()
+        .checkpoint_warning()
+        .expect("backup warning in empty collection");
+    assert_eq!(warning.message, "Local backup service failed.");
+    assert_eq!(warning.retry_label, "Retry backup");
+
+    collection.reset(Sample::Many);
+    assert!(!collection.activate(warning.retry));
+    let live = collection
+        .view()
+        .checkpoint_warning()
+        .expect("service warning after reset");
+    assert!(collection.activate(live.retry));
+    assert!(collection.view().checkpoint_warning().is_none());
 }
 
 #[test]

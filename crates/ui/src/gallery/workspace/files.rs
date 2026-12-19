@@ -276,7 +276,10 @@ impl Scene<'_, '_> {
             })
             .aria_label(title.clone())
             .when(
-                sheet && self.scene.warning_band() == px(0.) && !self.scene.sample_commands,
+                sheet
+                    && !self.passive
+                    && self.scene.warning_band() == px(0.)
+                    && !self.scene.sample_commands,
                 |panel| panel.a11y_synthetic_children(|builder| builder.parent_node().set_modal()),
             )
             .child(

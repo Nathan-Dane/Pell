@@ -200,17 +200,9 @@ impl Scene<'_, '_> {
     ) -> Stateful<Div> {
         use modal::decision::{self, CLIENT_MARGIN, DecisionLayout};
 
-        let remaining = confirmation.remaining_label();
+        let progress = confirmation.progress_label();
         let row = confirmation.row;
         let cancel = Action::Decide(confirmation.cancel);
-        let kind = if confirmation
-            .remaining_modified
-            .is_none_or(|count| count == 1)
-        {
-            ButtonKind::Discard
-        } else {
-            ButtonKind::Destructive
-        };
         let body = div()
             .id("workspace-decision-body")
             .min_h_0()
@@ -223,6 +215,7 @@ impl Scene<'_, '_> {
                     .id("workspace-decision-entity")
                     .role(Role::Group)
                     .aria_label(row.accessible_name())
+                    .aria_description(docs::DISCARD_WARNING)
                     .flex()
                     .flex_none()
                     .items_center()
@@ -236,7 +229,7 @@ impl Scene<'_, '_> {
                             .child(div().text_size(px(12.)).child(super::singleton_origin(row))),
                     ),
             )
-            .children(remaining.map(|label| div().text_size(px(13.)).child(label)))
+            .children(progress.map(|label| div().text_size(px(13.)).child(label)))
             .children(
                 self.scene
                     .documents
@@ -248,14 +241,12 @@ impl Scene<'_, '_> {
             .button(
                 Key::Discard,
                 confirmation.discard_label,
-                kind,
+                ButtonKind::Discard,
                 Action::Decide(confirmation.discard),
             )
             .min_h(px(32.))
             .px_3()
-            .when(kind == ButtonKind::Discard, |button| {
-                button.child(Glyph::Trash.element())
-            })
+            .child(Glyph::Trash.element())
             .child(confirmation.discard_label);
         let root = root.child(decision::scrim(self.p)).child(
             div()

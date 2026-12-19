@@ -7,8 +7,8 @@ use std::sync::Arc;
 mod en;
 
 pub use copy::{
-    DISCARD_TITLE, DISMISS_FILES, DISMISS_OVERFLOW, EMPTY, FILES, OPEN_DOCUMENTS, OPEN_TABS, RESET,
-    RESIZE_FILES, WORKSPACE, files_title, modified_parent, open_documents_title,
+    DISCARD_TITLE, DISCARD_WARNING, DISMISS_FILES, DISMISS_OVERFLOW, EMPTY, FILES, OPEN_DOCUMENTS,
+    OPEN_TABS, RESET, RESIZE_FILES, WORKSPACE, files_title, modified_parent, open_documents_title,
 };
 pub use en::{FAIL_CHECKPOINT, QUIT_SAMPLE, SAMPLE_COMMANDS};
 
@@ -109,6 +109,7 @@ pub struct CloseConfirmation {
     pub message: &'static str,
     /// Modified documents still awaiting review, including this row, during Quit.
     pub remaining_modified: Option<usize>,
+    quit_total: Option<usize>,
     pub cancel_label: &'static str,
     pub discard_label: &'static str,
     pub cancel: Decision,
@@ -116,8 +117,12 @@ pub struct CloseConfirmation {
 }
 
 impl CloseConfirmation {
-    pub fn remaining_label(&self) -> Option<String> {
-        self.remaining_modified.map(en::remaining_modified)
+    pub fn progress_label(&self) -> Option<String> {
+        let total = self.quit_total?;
+        Some(en::quit_progress(
+            total + 1 - self.remaining_modified?,
+            total,
+        ))
     }
 }
 
@@ -130,7 +135,7 @@ pub struct CheckpointWarning {
 #[derive(Clone, Copy)]
 enum PendingClose {
     Document(DocumentId),
-    Quit { original: DocumentId },
+    Quit { original: DocumentId, total: usize },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -147,6 +152,12 @@ enum Action {
 }
 
 impl Collection {
+    pub fn reset(&mut self, sample: Sample) {
+        let checkpoint_failed = self.checkpoint_failed;
+        *self = Self::new(sample);
+        self.checkpoint_failed = checkpoint_failed;
+    }
+
     pub fn new(sample: Sample) -> Self {
         let rows = match sample {
             Sample::Single => &copy::ROWS[..1],
@@ -192,14 +203,17 @@ impl Collection {
                 self.pending_close = Some(PendingClose::Document(id));
                 Focus::CancelClose
             }
-            Action::QuitSample => self.continue_quit(self.active?),
+            Action::QuitSample => self.continue_quit(
+                self.active?,
+                self.rows.iter().filter(|row| row.modified).count(),
+            ),
             Action::ConfirmDiscard => {
                 let (index, pending) = self.pending_target()?;
                 self.pending_close = None;
                 let focus = self.remove(index);
                 match pending {
                     PendingClose::Document(_) => focus,
-                    PendingClose::Quit { original } => self.continue_quit(original),
+                    PendingClose::Quit { original, total } => self.continue_quit(original, total),
                 }
             }
             Action::CancelClose => {
@@ -208,7 +222,7 @@ impl Collection {
                 let reviewed = self.rows[index].id;
                 let target = match pending {
                     PendingClose::Document(_) => reviewed,
-                    PendingClose::Quit { original } => {
+                    PendingClose::Quit { original, .. } => {
                         let target = if self.rows.iter().any(|row| row.id == original) {
                             original
                         } else {
@@ -242,10 +256,10 @@ impl Collection {
         Some((index, pending))
     }
 
-    fn continue_quit(&mut self, original: DocumentId) -> Focus {
+    fn continue_quit(&mut self, original: DocumentId, total: usize) -> Focus {
         if let Some(row) = self.rows.iter().find(|row| row.modified) {
             self.active = Some(row.id);
-            self.pending_close = Some(PendingClose::Quit { original });
+            self.pending_close = Some(PendingClose::Quit { original, total });
             Focus::CancelClose
         } else {
             self.rows.clear();
@@ -355,17 +369,17 @@ impl View<'_> {
                 PendingClose::Document(_) => copy::DISCARD_TITLE,
                 PendingClose::Quit { .. } => en::QUIT_TITLE,
             },
-            message: if remaining_modified.is_none_or(|count| count == 1) {
-                crate::en::FINAL_DISCARD_WARNING
-            } else {
-                copy::DISCARD_WARNING
-            },
+            message: crate::en::FINAL_DISCARD_WARNING,
             remaining_modified,
+            quit_total: match pending {
+                PendingClose::Quit { total, .. } => Some(total),
+                PendingClose::Document(_) => None,
+            },
             cancel_label: crate::en::CANCEL,
-            discard_label: if remaining_modified == Some(1) {
-                en::DISCARD_AND_QUIT
-            } else {
-                copy::DISCARD_AND_CLOSE
+            discard_label: match remaining_modified {
+                Some(1) => en::DISCARD_AND_QUIT,
+                Some(_) => en::DISCARD_AND_CONTINUE,
+                None => copy::DISCARD_AND_CLOSE,
             },
             cancel: self.decision(Action::CancelClose),
             discard: self.decision(Action::ConfirmDiscard),

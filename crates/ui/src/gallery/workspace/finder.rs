@@ -16,6 +16,7 @@ use gpui::{
     Window, div, prelude::*, px, rgb,
 };
 use pell_design::{
+    CONTROL_HEIGHT,
     appearance::{HighlightTone, SurfaceRole},
     placement::panels::{self, Side},
 };
@@ -390,8 +391,20 @@ impl Workspace {
         let surface = self.search.view().surface();
         let select_sheet_row = self.search.panel.mode == PanelMode::Sheet
             && matches!(origin, Key::Find(Control::Hit(_)));
-        let effect = self.search.activate(intent, select_sheet_row)?;
+        let mut effect = self.search.activate(intent, select_sheet_row)?;
         let next = self.search.view().surface();
+        if next == Surface::Quick
+            && self.warning_band() > px(0.)
+            && let Some(offset) = effect.reveal
+            && let Some(hit) = self
+                .search
+                .view()
+                .hits()
+                .find(|hit| hit.current && hit.range.start == offset)
+        {
+            // A match starting at a wrap boundary can map to the previous line.
+            effect.reveal = Some(hit.range.end);
+        }
         if self.files_open
             && (next == Surface::Quick || surface == Surface::Quick && next == Surface::Closed)
         {
@@ -575,6 +588,27 @@ impl Scene<'_, '_> {
     }
 
     fn find_input(&self) -> Stateful<Div> {
+        if self.passive {
+            let view = self.scene.search.view();
+            let query = if view.query().is_empty() {
+                copy::FIND_PROMPT
+            } else {
+                view.query()
+            };
+            return surfaces::paint(
+                div().id("workspace-find-query-preview"),
+                surfaces::recipe(self.p, SurfaceRole::Field),
+            )
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .h(px(CONTROL_HEIGHT))
+            .px(px(10.))
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .child(query.to_owned());
+        }
         let field = self.scene.search.field.as_ref().expect("open Find field");
         let empty = self.scene.search.view().query().is_empty();
         TextField::element(
@@ -971,6 +1005,39 @@ fn compact_commit_highlights_only_the_selected_same_line_match_and_cancel_restor
     let back = search.finder.view().back().expect("pre-Find Back");
     assert_eq!(search.activate(back, false).expect("Back").reveal, Some(2));
     assert!(search.highlights().next().is_none());
+}
+
+#[test]
+fn next_match_with_backup_warning_reveals_past_the_wrap_boundary() {
+    let mut scene = Workspace::with_focus(Default::default());
+    let row = scene.documents.view().rows()[0];
+    scene.search.id = Some(row.id);
+    scene.search.finder.bind(row.find_document());
+    let open = scene.search.view().open_from_reading();
+    scene.search.finder.activate(open).expect("open Quick Find");
+    let target = scene.search.view().target();
+    assert!(scene.search.finder.set_query(&target, "harbor"));
+    let first = scene.search.view().next().expect("first harbor match");
+    scene
+        .search
+        .finder
+        .activate(first)
+        .expect("select first match");
+    let fail = scene
+        .documents
+        .view()
+        .fail_checkpoint()
+        .expect("fail local backup");
+    assert!(scene.change(Action::Checkpoint(fail), Key::FailCheckpoint));
+
+    let next = scene.search.view().next().expect("second harbor match");
+    let effect = scene
+        .activate_find(Control::Next.into(), next)
+        .expect("move to second match");
+    let hit = scene.search.view().hits().nth(1).expect("second match");
+    assert!(hit.current);
+    assert_eq!(effect.reveal, Some(hit.range.end));
+    assert_eq!(scene.search.view().query(), "harbor");
 }
 
 #[test]

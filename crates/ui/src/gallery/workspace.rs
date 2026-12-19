@@ -128,6 +128,7 @@ fn surface_accepts(
         Key::Cancel | Key::Discard | Key::Dismiss | Key::QuitSample | Key::FailCheckpoint => false,
         Key::Splitter => files == PanelMode::Dock,
         Key::FilesReset => files != PanelMode::Closed && empty,
+        Key::Reset => files == PanelMode::Closed && empty,
         _ => files != PanelMode::Sheet,
     }
 }
@@ -200,6 +201,7 @@ pub(crate) struct Workspace {
     scroll: ScrollHandle,
     overflow_anchor: Option<gpui::Pixels>,
     invoking: Option<Key>,
+    decision_reading: Option<Row>,
     sample_commands: bool,
     press: Option<Press>,
     last_reveal: Option<Reveal>,
@@ -267,6 +269,7 @@ impl Workspace {
             scroll: ScrollHandle::new(),
             overflow_anchor: None,
             invoking: None,
+            decision_reading: None,
             sample_commands: false,
             press: None,
             last_reveal: None,
@@ -386,6 +389,12 @@ impl Workspace {
         match action {
             Action::Decide(decision) => {
                 let invoker = self.invoking;
+                let view = self.documents.view();
+                let reading = view
+                    .rows()
+                    .iter()
+                    .find(|row| Some(row.id) == view.active())
+                    .copied();
                 let Some(focus) = self.documents.activate_with_focus(decision) else {
                     return false;
                 };
@@ -394,9 +403,11 @@ impl Workspace {
                 }
                 if focus == Focus::CancelClose && invoker.is_none() {
                     self.invoking = Some(origin);
+                    self.decision_reading = reading;
                 }
                 if focus != Focus::CancelClose {
                     self.invoking = None;
+                    self.decision_reading = None;
                 }
                 let origin = if matches!(origin, Key::Cancel | Key::Discard) {
                     invoker.unwrap_or(origin)
@@ -416,7 +427,7 @@ impl Workspace {
                 if origin == Key::FailCheckpoint
                     && let Some(hit) = self.search.view().hits().find(|hit| hit.current)
                 {
-                    self.search.reading.reveal(hit.range.start);
+                    self.search.reading.reveal(hit.range.end);
                 }
                 self.sample_commands = false;
                 self.pending = Some(match focus {
@@ -508,9 +519,10 @@ impl Workspace {
     }
 
     fn reset(&mut self) {
-        self.documents = Collection::new(self.sample.unwrap_or(Sample::Single));
+        self.documents.reset(self.sample.unwrap_or(Sample::Single));
         self.overflow = false;
         self.invoking = None;
+        self.decision_reading = None;
         self.sample_commands = false;
     }
 
@@ -562,11 +574,7 @@ impl Workspace {
                 Focus::CancelClose => Key::Cancel,
                 Focus::Empty => {
                     self.overflow = false;
-                    if self.files_open {
-                        Key::FilesReset
-                    } else {
-                        Key::Reset
-                    }
+                    empty_reset(self.files.mode)
                 }
                 Focus::Row(id) => resolve_document_row(
                     &view,
@@ -644,6 +652,14 @@ impl Workspace {
 
 fn files_focus(view: &View<'_>) -> Key {
     view.active().map_or(Key::FilesReset, Key::Row)
+}
+
+fn empty_reset(files: PanelMode) -> Key {
+    if files == PanelMode::Closed {
+        Key::Reset
+    } else {
+        Key::FilesReset
+    }
 }
 
 fn resolve_document_row(
@@ -891,17 +907,30 @@ impl Host {
             });
         let reveal = update_reveal(&mut scene.last_reveal, revealed);
         let scene = self.workspace.as_ref().expect("workspace scene");
-        let root = application("workspace", p).track_focus(&self.focus);
+        let application = application("workspace", p)
+            .track_focus(&self.focus)
+            .relative()
+            .overflow_hidden();
+        let view = scene.documents.view();
+        let confirmation = view.close_confirmation();
+        let passive = confirmation.is_some();
         let ui = Scene {
             scene,
             p,
-            keyboard: self.tab_navigation,
+            keyboard: self.tab_navigation && !passive,
             focused: scene.focused_key(window),
             cx,
             reveal,
+            passive,
         };
-        let view = scene.documents.view();
-        let confirmation = view.close_confirmation();
+        let root = div()
+            .id("workspace-content")
+            .absolute()
+            .inset_0()
+            .when(passive, |root| {
+                root.role(Role::Group)
+                    .a11y_synthetic_children(|builder| builder.parent_node().set_hidden())
+            });
         let root = root.when(
             confirmation.is_none()
                 && !scene.sample_commands
@@ -932,18 +961,20 @@ impl Host {
         if confirmation.is_none() {
             self.islands.workspace = Some(header);
         }
-        let active_id = if confirmation.is_some() {
-            scene.search.id
+        let active = if passive {
+            scene.decision_reading
         } else {
-            view.active()
+            view.rows()
+                .iter()
+                .copied()
+                .find(|row| Some(row.id) == view.active())
         };
-        let active = view
-            .rows()
-            .iter()
-            .copied()
-            .find(|row| Some(row.id) == active_id);
         let height = window.viewport_size().height - warning_band;
-        let reading_bottom = if scene.search.large.is_some() {
+        let warning_quick = warning_band > px(0.)
+            && quick
+            && !contained
+            && px(layout.editor.width()) <= px(pell_design::placement::COMPACT_WIDTH);
+        let reading_bottom = if scene.search.large.is_some() || warning_quick {
             let quick_layout = (quick && !contained).then(|| {
                 (
                     crate::surfaces::recipe(p, pell_design::appearance::SurfaceRole::Menu)
@@ -956,7 +987,24 @@ impl Host {
         } else {
             guide
         };
-        let end_clearance = reading::end_clearance(height, reading_bottom);
+        let reveal_guide = if warning_quick {
+            reading::quick_find_reveal_guide(guide, reading_bottom, px(1.57 * reading.text))
+        } else {
+            guide
+        };
+        let reading_height = if warning_quick {
+            reading_bottom.max(px(0.))
+        } else {
+            height
+        };
+        let end_clearance = reading::end_clearance(
+            reading_height,
+            if warning_quick {
+                reveal_guide
+            } else {
+                reading_bottom
+            },
+        );
         let raw = scene
             .search
             .large
@@ -976,7 +1024,7 @@ impl Host {
             .left(editor_left)
             .right(editor_right)
             .top_0()
-            .bottom(warning_band)
+            .bottom(window.viewport_size().height - reading_height)
             .flex()
             .flex_col()
             .overflow_y_scroll()
@@ -1011,19 +1059,17 @@ impl Host {
                     .child(document),
             )
             .child(div().h(end_clearance).flex_none());
-        let root = viewport::mount(root, page);
-        if let Some(confirmation) = confirmation {
-            return ui.confirmation(root, confirmation, client_start, window);
-        }
-        let root = root
-            .child(
-                scene
-                    .search
-                    .reading
-                    .observe(paragraphs, guide)
-                    .absolute()
-                    .size(px(0.)),
-            )
+        let root = viewport::mount(root, page)
+            .when(!passive, |root| {
+                root.child(
+                    scene
+                        .search
+                        .reading
+                        .observe(paragraphs, reveal_guide)
+                        .absolute()
+                        .size(px(0.)),
+                )
+            })
             .capture_key_down(cx.listener(|host, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key != "escape" {
                     host.find_key(event, window, cx);
@@ -1158,14 +1204,25 @@ impl Host {
                         })
                 }),
         );
-        ui.sample_footer(
+        let root = ui.sample_footer(
             root,
             client_start,
             edge,
             editor_right,
             client_width,
             layout.sheet.map(|sheet| px(sheet.bounds.end)),
-        )
+        );
+        let root = application.child(root);
+        if let Some(confirmation) = confirmation {
+            let ui = Scene {
+                passive: false,
+                keyboard: self.tab_navigation,
+                ..ui
+            };
+            ui.confirmation(root, confirmation, client_start, window)
+        } else {
+            root
+        }
     }
 }
 
@@ -1176,6 +1233,7 @@ struct Scene<'a, 'b> {
     focused: Option<Key>,
     cx: &'a Context<'b, Host>,
     reveal: Option<Key>,
+    passive: bool,
 }
 
 impl Scene<'_, '_> {
@@ -1225,7 +1283,7 @@ impl Scene<'_, '_> {
         hidden_touch: Option<Action>,
     ) -> Stateful<Div> {
         let epoch = self.scene.epoch;
-        if !self.scene.accepts(epoch, key) {
+        if self.passive || !self.scene.accepts(epoch, key) {
             return element
                 .tab_stop(false)
                 .on_a11y_action(gpui::accesskit::Action::Focus, |_, _, _| {})
@@ -1412,10 +1470,12 @@ impl Scene<'_, '_> {
                 .items_center()
                 .gap_3()
                 .child(heading(docs::EMPTY))
-                .child(
-                    self.button(Key::Reset, docs::RESET, ButtonKind::Normal, Action::Reset)
-                        .child(docs::RESET),
-                );
+                .when(empty_reset(self.scene.files.mode) == Key::Reset, |empty| {
+                    empty.child(
+                        self.button(Key::Reset, docs::RESET, ButtonKind::Normal, Action::Reset)
+                            .child(docs::RESET),
+                    )
+                });
         };
         let (title, body) = reading_content(row);
         let heading_name = title;
@@ -1768,6 +1828,16 @@ fn files_sheet_contains_actions_but_the_dock_coexists_with_the_strip() {
 }
 
 #[test]
+fn empty_workspace_offers_one_reset_for_its_visible_surface() {
+    for mode in [PanelMode::Closed, PanelMode::Dock, PanelMode::Sheet] {
+        let reset = empty_reset(mode);
+        for key in [Key::Reset, Key::FilesReset] {
+            assert_eq!(surface_accepts(false, false, mode, true, key), key == reset);
+        }
+    }
+}
+
+#[test]
 fn the_empty_files_sheet_keeps_reset_in_both_tab_directions() {
     let mut documents = Collection::new(Sample::Single);
     let close = documents
@@ -1972,6 +2042,13 @@ fn checkpoint_and_quit_restore_find_after_cancel_in_a_crowded_workspace() {
     assert!(scene.change(Action::Decide(quit), Key::QuitSample));
     assert!(!scene.accepts(scene.epoch, query));
     assert!(!scene.accepts(scene.epoch, Key::SampleCommands));
+    assert!(!scene.accepts(scene.epoch, Key::Row(first.id)));
+    assert!(!scene.accepts(scene.epoch, Key::Splitter));
+    assert_eq!(scene.decision_reading, Some(first));
+    assert!(matches!(
+        scene.pending,
+        Some(Destination::Document(Focus::CancelClose, Key::QuitSample))
+    ));
     assert_eq!(
         scene
             .foreground_focus_keys(&scene.documents.view())
@@ -1994,6 +2071,7 @@ fn checkpoint_and_quit_restore_find_after_cancel_in_a_crowded_workspace() {
         scene.pending,
         Some(Destination::Control(Key::Cancel))
     ));
+    assert_eq!(scene.decision_reading, Some(first));
     assert!(!scene.change(Action::Decide(old.discard), Key::Discard));
     assert_eq!(scene.invoking, Some(Key::QuitSample));
     let cancel = scene

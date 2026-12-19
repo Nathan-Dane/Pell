@@ -16,6 +16,25 @@ pub(super) fn end_clearance(viewport: Pixels, bottom: Pixels) -> Pixels {
     (viewport - bottom).max(px(0.))
 }
 
+pub(super) fn quick_find_reveal_guide(guide: Pixels, quick_top: Pixels, line: Pixels) -> Pixels {
+    guide.min((quick_top - line).max(px(0.)))
+}
+
+#[test]
+fn compact_warning_reveal_keeps_a_whole_match_line_above_quick_find() {
+    let compact_height = px(320.);
+    let warning_band = px(50.);
+    let quick_top = super::large::reading_bottom(compact_height - warning_band, Some((5., None)));
+    let line = px(28.);
+    let guide = quick_find_reveal_guide(px(130.), quick_top, line);
+    assert!(guide < px(130.));
+    assert_eq!(guide + line, quick_top);
+    assert_eq!(
+        compact_height - warning_band - end_clearance(compact_height - warning_band, guide),
+        guide
+    );
+}
+
 #[derive(Default)]
 struct Viewport {
     rendered: Option<Rendered>,

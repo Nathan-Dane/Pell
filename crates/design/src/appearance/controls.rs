@@ -1,4 +1,4 @@
-use super::{BorderPolicy, BorderRole, Color, ColorScheme, Stroke, Theme};
+use super::{BorderPolicy, BorderRole, Color, ColorScheme, Stroke, SurfaceRole, Theme};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ControlRole {
@@ -25,6 +25,13 @@ pub struct ControlRecipe {
 }
 
 impl Theme {
+    pub fn menu_row(self, role: ControlRole) -> ControlRecipe {
+        ControlRecipe {
+            radius: self.surface(SurfaceRole::Menu).geometry.inner_radius(),
+            ..self.control(role)
+        }
+    }
+
     pub fn control(self, role: ControlRole) -> ControlRecipe {
         use ControlRole::*;
 

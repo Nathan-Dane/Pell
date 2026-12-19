@@ -49,6 +49,40 @@ impl From<Control> for Key {
     }
 }
 
+fn field_handles_escape(focused: Option<Key>) -> bool {
+    matches!(focused, Some(Key::FilesFilter | Key::Find(Control::Query)))
+}
+
+#[test]
+fn files_filter_escape_leaves_docked_find_open() {
+    let mut scene = Workspace::with_focus(HashMap::new());
+    scene.files_open = true;
+    scene.files.mode = PanelMode::Dock;
+    scene.search.panel.mode = PanelMode::Dock;
+
+    let row = scene.documents.view().rows()[0];
+    scene.search.finder.bind(row.find_document());
+    let open = scene.search.view().open_from_reading();
+    scene.search.finder.activate(open).expect("open Find");
+    let target = scene.search.view().target();
+    assert!(scene.search.finder.set_query(&target, "harbor"));
+    let results = scene.search.view().results().expect("Results command");
+    scene.search.finder.activate(results).expect("open Results");
+
+    assert!(field_handles_escape(Some(Key::FilesFilter)));
+    assert!(field_handles_escape(Some(Control::Query.into())));
+    assert!(!field_handles_escape(Some(Control::Reading.into())));
+    assert!(scene.accepts(scene.epoch, Key::FilesFilter));
+    assert!(scene.change(Action::DismissFiles, Key::FilesFilter));
+    assert!(!scene.files_open);
+    assert!(matches!(
+        scene.pending,
+        Some(super::Destination::AfterFiles)
+    ));
+    assert_eq!(scene.search.view().surface(), Surface::Results);
+    assert_eq!(scene.search.view().query(), "harbor");
+}
+
 pub(super) fn controls() -> impl Iterator<Item = Key> {
     use Control::*;
     [
@@ -630,7 +664,8 @@ impl Host {
             && modal::Escape::from_event(event).is_some()
             && scene.search.accepts(Control::Query)
         {
-            if scene.focused_key(window) == Some(Control::Query.into()) {
+            // The focused field handles Escape, including IME, before its panel.
+            if field_handles_escape(scene.focused_key(window)) {
                 return;
             }
             Control::Escape

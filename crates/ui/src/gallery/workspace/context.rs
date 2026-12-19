@@ -48,6 +48,16 @@ pub(super) struct Popup {
     kind: PopupKind,
 }
 
+impl Popup {
+    fn placement_anchor(&self, strip: Point<Pixels>) -> (Point<Pixels>, Option<Pixels>) {
+        if self.origin == Key::Files && matches!(self.kind, PopupKind::File(_)) {
+            (strip + point(px(0.), px(6.)), None)
+        } else {
+            (self.anchor, self.invoker_top)
+        }
+    }
+}
+
 pub(super) struct FilesState {
     pub(super) library: library::Library,
     pub(super) section: Section,
@@ -575,7 +585,7 @@ fn menu_top(
     bottom: Pixels,
     height: Pixels,
 ) -> Pixels {
-    let gap = px(6.);
+    let gap = px(4.);
     let below = anchor + if invoker_top.is_some() { gap } else { px(0.) };
     let last_top = (bottom - height).max(top);
     if below <= last_top {
@@ -613,6 +623,7 @@ impl Scene<'_, '_> {
         let focus = self.scene.focus[&key].clone();
         let anchor = Rc::new(Cell::new((point(px(10.), px(100.)), px(100.))));
         let layout_anchor = anchor.clone();
+        let pointer_anchor = anchor.clone();
         label
             .aria_keyshortcuts(if matches!(key, Key::Tab(_)) {
                 "ContextMenu Shift+F10 Alt+ArrowLeft Alt+ArrowRight Delete"
@@ -639,13 +650,14 @@ impl Scene<'_, '_> {
                         window.prevent_default();
                         cx.stop_propagation();
                         controls::clear_focus_cues(host, event, window, cx);
+                        let (bottom, top) = pointer_anchor.get();
                         host.workspace_action(
                             epoch,
                             key,
                             Action::Files(FilesCommand::Context(
                                 pointer_target.clone(),
-                                event.position,
-                                None,
+                                point(event.position.x, bottom.y),
+                                Some(top),
                             )),
                             window,
                             cx,
@@ -689,6 +701,7 @@ impl Scene<'_, '_> {
         &self,
         root: Stateful<Div>,
         top: Pixels,
+        strip_anchor: Point<Pixels>,
         window: &Window,
     ) -> Stateful<Div> {
         let Some(popup) = self
@@ -802,20 +815,17 @@ impl Scene<'_, '_> {
             }
             + actions
             + px(2.);
-        let available = (viewport.height - top - 2. * edge).max(px(0.));
-        let clearance = required.min(available);
-        let x = popup
-            .anchor
+        let (anchor, invoker_top) = popup.placement_anchor(strip_anchor);
+        // The row popup can flip into the space alongside the header. The
+        // document popup stays under the strip after a sheet goes away.
+        let top = if file { top + edge } else { edge };
+        let bottom = viewport.height - edge;
+        let clearance = required.min((bottom - top).max(px(0.)));
+        let x = anchor
             .x
             .max(edge)
             .min((viewport.width - edge - width).max(edge));
-        let y = menu_top(
-            popup.anchor.y,
-            popup.invoker_top,
-            top + edge,
-            viewport.height - edge,
-            clearance,
-        );
+        let y = menu_top(anchor.y, invoker_top, top, bottom, clearance);
         let row = |key, label: &'static str, command| {
             self.action(
                 controls::styled_menu_row(
@@ -845,7 +855,7 @@ impl Scene<'_, '_> {
             .top(y)
             .w(width)
             .max_h(clearance)
-            .when(required > available, |card| {
+            .when(required > clearance, |card| {
                 card.track_scroll(&self.scene.file_state.scroll)
             })
             .occlude()
@@ -993,6 +1003,15 @@ mod tests {
         assert_eq!(scene.documents.view().active(), Some(IslandNotes));
         assert!(!scene.files_open);
         assert_eq!(scene.file_popup_keys(), [Key::FileClose]);
+        let popup = scene.file_state.popup.as_ref().expect("File options popup");
+        let strip = point(px(88.), px(48.));
+        let (anchor, invoker_top) = popup.placement_anchor(strip);
+        assert_eq!(anchor, point(px(88.), px(54.)));
+        assert_eq!(invoker_top, None);
+        assert_eq!(
+            menu_top(anchor.y, invoker_top, px(10.), px(410.), px(140.)),
+            px(54.)
+        );
         assert!(scene.change(Action::Files(FilesCommand::Close), Key::FileClose));
         assert_eq!(
             scene
@@ -1139,12 +1158,27 @@ mod tests {
         let height = px(142.);
         assert_eq!(
             menu_top(px(130.), Some(px(96.)), top, bottom, height),
-            px(136.)
+            px(134.)
         );
         assert_eq!(
             menu_top(px(330.), Some(px(296.)), top, bottom, height),
-            px(148.)
+            px(150.)
         );
+    }
+
+    #[test]
+    fn minimum_window_row_menu_fits_above_its_row_alongside_the_header() {
+        // Logical sizes for the minimum capture at 110 DPI.
+        let physical = |value| px(value * 96. / 110.);
+        let y = menu_top(
+            physical(290.),
+            Some(physical(251.)),
+            px(10.),
+            physical(470.),
+            physical(200.),
+        );
+        assert!(y > physical(45.) && y < physical(48.));
+        assert!(y + physical(200.) < physical(251.));
     }
 
     #[test]

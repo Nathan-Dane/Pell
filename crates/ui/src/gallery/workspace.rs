@@ -1599,8 +1599,12 @@ impl Host {
             client_width,
             layout.sheet.map(|sheet| px(sheet.bounds.end)),
         );
+        let strip_x = header.tabs.map_or(header.files.0, |(left, right)| {
+            strip.active_tab_left(left, right)
+        });
+        let strip_anchor = gpui::point(strip_x, top + px(GROUP));
         let root = application
-            .child(ui.file_popup(root, client_start, window))
+            .child(ui.file_popup(root, client_start, strip_anchor, window))
             .when(passive, |root| root.child(passive_wheel_shield()));
         let decision = confirmation.map(|confirmation| {
             let ui = Scene {

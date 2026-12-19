@@ -14,6 +14,7 @@ use pell_design::{
 };
 use pell_views::presentation::gallery_documents::View;
 
+const NO_REVIEW_RESULTS: &str = "No results for this document";
 const SPLITTER_WIDTH: f32 = 8.;
 const WIDTH_STEP: f32 = 16.;
 const SIDE: panels::Side = panels::Side::Leading;
@@ -285,6 +286,7 @@ impl Scene<'_, '_> {
                             ButtonKind::Quiet,
                             Action::Files(FilesCommand::Retry),
                         )
+                        .text_color(rgb(self.p.accent))
                         .child(en::RETRY),
                     )
                 })
@@ -364,6 +366,7 @@ impl Scene<'_, '_> {
             client_start,
             content_top,
         } = frame;
+        let empty_review_results = side == panels::Side::Trailing && !self.shows_document_find();
         let sheet = self.scene.panel(side).mode == PanelMode::Sheet;
         let id = match side {
             panels::Side::Leading => "workspace-files",
@@ -450,18 +453,29 @@ impl Scene<'_, '_> {
                                     .gap(px(2.))
                                     .when(
                                         sheet
+                                            && !empty_review_results
                                             && (self
                                                 .scene
                                                 .accepts(self.scene.epoch, Key::SampleCommands)
                                                 || self.scene.sample_commands),
                                         |buttons| buttons.child(self.sample_trigger()),
                                     )
-                                    .child(dismiss),
+                                    .when(!empty_review_results, |buttons| buttons.child(dismiss)),
                             ),
                     )
-                    .child(content),
+                    .child(content)
+                    .when(empty_review_results, |panel| {
+                        panel.child(
+                            div()
+                                .id("workspace-review-results-empty")
+                                .px(px(6.))
+                                .text_size(px(13.))
+                                .text_color(rgb(self.p.quiet))
+                                .child(NO_REVIEW_RESULTS),
+                        )
+                    }),
             )
-            .when(!sheet, |panel| {
+            .when(!sheet && !empty_review_results, |panel| {
                 panel.child(
                     self.splitter(side, bounds.width(), window)
                         .absolute()

@@ -172,6 +172,17 @@ impl Strip {
         px(inner + 2. * self.inset)
     }
 
+    pub(super) fn active_tab_left(&self, left: Pixels, right: Pixels) -> Pixels {
+        let start = left + (right - left - self.width()) / 2. + px(self.inset);
+        let tabs::Fit::Visible { tabs, .. } = &self.fit else {
+            return start;
+        };
+        start
+            + px((tabs.start..self.active)
+                .map(|index| self.widths[index] + self.gap)
+                .sum())
+    }
+
     pub(super) fn overflow_trailing(&self, edge: Pixels, room: Pixels) -> Option<Pixels> {
         self.overflow()
             .then(|| edge + 0.5 * (room + self.width()) - px(self.inset))
@@ -248,6 +259,25 @@ fn overflow_anchor_is_the_centered_strip_edge_inside_its_inset() {
     };
     assert_eq!(strip.width(), px(256.));
     assert_eq!(strip.overflow_trailing(px(16.), px(400.)), Some(px(340.)));
+}
+
+#[test]
+fn active_tab_anchor_counts_only_visible_tabs_before_it() {
+    let strip = Strip {
+        fit: tabs::Fit::Visible {
+            tabs: 1..3,
+            active_width: 90.,
+            overflow: true,
+        },
+        widths: vec![180., 120., 150.],
+        inset: 4.,
+        active: 2,
+        gap: 4.,
+        overflow_width: 32.,
+        overflow_gap: 2.,
+    };
+    assert_eq!(strip.width(), px(256.));
+    assert_eq!(strip.active_tab_left(px(16.), px(416.)), px(216.));
 }
 
 #[test]
@@ -581,6 +611,7 @@ impl Scene<'_, '_> {
                                 ButtonKind::Quiet,
                                 Action::Files(FilesCommand::Run(target, Command::Open)),
                             )
+                            .text_color(rgb(self.p.accent))
                             .child(retry_label),
                         ),
                 }
@@ -829,15 +860,12 @@ pub(super) fn filename_parts(title: &str) -> (&str, &str) {
 }
 
 pub(super) fn filename(title: &'static str) -> Div {
-    let (stem, extension) = filename_parts(title);
     div()
         .min_w_0()
-        .flex()
-        .items_center()
-        .child(div().min_w_0().max_w_full().truncate().child(stem))
-        .when(!extension.is_empty(), |name| {
-            name.child(div().flex_none().child(extension))
-        })
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .text_ellipsis_middle()
+        .child(title)
 }
 
 fn hidden_close_touch_action(

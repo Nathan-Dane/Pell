@@ -83,6 +83,7 @@ pub enum State {
     Conflict,
     SaveFailed,
     Comparison { save_failed: bool },
+    StaleComparison,
     KeepOne,
     ConfirmUseDisk { from_comparison: bool },
     ConfirmReplaceDisk { from_comparison: bool },
@@ -103,6 +104,12 @@ pub enum State {
     SavedCopy,
     ModifiedAfterSave,
     LeaveCompleted(Leave),
+}
+
+impl State {
+    pub fn is_comparison(self) -> bool {
+        matches!(self, Self::Comparison { .. } | Self::StaleComparison)
+    }
 }
 
 /// Stable control identity. Save a copy keeps its slot when its label changes to Retry.
@@ -129,6 +136,9 @@ pub enum Action {
     AlternateLocation,
     ConfirmCopyReplacement,
     SimulateEdit,
+    SimulateCheckpoint,
+    SimulateDiskChange,
+    RefreshComparison,
     ContinueLeave,
 }
 
@@ -263,6 +273,8 @@ pub struct Example {
     read_failed: bool,
     checkpoint_failed: bool,
     checkpoint_retried: bool,
+    conflict_checkpoint_saved: bool,
+    disk_changed_again: bool,
     copy: CopyWorkflow,
     // Keep occupied paths across pending actions within one launcher run.
     saved_destinations: BTreeSet<(Location, String)>,
@@ -297,6 +309,8 @@ impl Example {
             read_failed: sample == Existing(Sample::Unreadable),
             checkpoint_failed: sample == Existing(Sample::Recovery),
             checkpoint_retried: false,
+            conflict_checkpoint_saved: false,
+            disk_changed_again: false,
             copy: CopyWorkflow::new(State::SaveFailed),
             saved_destinations: BTreeSet::new(),
             generation: Arc::new(()),
@@ -322,6 +336,8 @@ impl Example {
 
     pub fn reopen(&mut self) {
         self.checkpoint_retried = false;
+        self.conflict_checkpoint_saved = false;
+        self.disk_changed_again = false;
         self.copy = CopyWorkflow::new(State::SaveFailed);
         self.saved_destinations.clear();
         self.generation = Arc::new(());
@@ -341,6 +357,7 @@ impl Example {
             State::Conflict => (conflict::TITLE, copy::UNSAVED, Cancel),
             State::SaveFailed => (conflict::SAVE_FAILED_TITLE, copy::UNSAVED, SaveAs),
             State::Comparison { .. } => (conflict::COMPARE_TITLE, conflict::COMPARE_SUMMARY, Back),
+            State::StaleComparison => (conflict::STALE_TITLE, conflict::STALE_SUMMARY, Back),
             State::KeepOne => (conflict::KEEP_ONE_TITLE, conflict::KEEP_ONE_MESSAGE, Back),
             State::ConfirmUseDisk { .. } => {
                 (conflict::DISCARD_TITLE, conflict::DISCARD_MESSAGE, Back)
@@ -425,6 +442,7 @@ impl Example {
             state,
             State::Conflict
                 | State::Comparison { .. }
+                | State::StaleComparison
                 | State::KeepOne
                 | State::ConfirmUseDisk { .. }
                 | State::ConfirmReplaceDisk { .. }
@@ -433,11 +451,28 @@ impl Example {
         ) {
             view.file_name = Some(copy::NAME);
         }
+        if self.conflict_checkpoint_saved
+            && matches!(
+                state,
+                State::Conflict
+                    | State::Comparison { .. }
+                    | State::StaleComparison
+                    | State::KeepOne
+                    | State::ConfirmReplaceDisk { .. }
+                    | State::CopyName { .. }
+            )
+        {
+            view.notice = Some(conflict::CHECKPOINT_SUCCEEDED);
+        }
         match state {
             State::Conflict => {
                 view.add(generation, Cancel, en::CANCEL, copy::KEEP_EDITING);
                 view.add(generation, Compare, copy::COMPARE, copy::COMPARE);
                 view.add(generation, SaveAs, copy::SAVE_COPY, copy::SAVE_COPY);
+                if !self.conflict_checkpoint_saved {
+                    let label = conflict::SIMULATE_CHECKPOINT;
+                    view.add(generation, SimulateCheckpoint, label, label);
+                }
             }
             State::SaveFailed
             | State::Missing
@@ -449,7 +484,11 @@ impl Example {
             | State::ModifiedAfterSave
             | State::LeaveCompleted(_) => self.project_file_state(&mut view),
             State::Comparison { save_failed } => {
-                view.versions = Cow::Borrowed(&conflict::VERSIONS);
+                view.versions = Cow::Borrowed(if self.disk_changed_again {
+                    &conflict::UPDATED_VERSIONS
+                } else {
+                    &conflict::VERSIONS
+                });
                 view.add(generation, Back, copy::BACK, copy::BACK);
                 if !save_failed && roomy {
                     view.add_loss_choices(generation);
@@ -462,6 +501,20 @@ impl Example {
                     );
                 }
                 view.add(generation, SaveAs, copy::SAVE_COPY, copy::SAVE_COPY);
+                if !save_failed && !self.disk_changed_again {
+                    let label = conflict::SIMULATE_DISK_CHANGE;
+                    view.add(generation, SimulateDiskChange, label, label);
+                }
+            }
+            State::StaleComparison => {
+                view.versions = Cow::Borrowed(&conflict::STALE_VERSIONS);
+                view.add(generation, Back, copy::BACK, copy::BACK);
+                view.add(
+                    generation,
+                    RefreshComparison,
+                    conflict::REFRESH,
+                    conflict::REFRESH,
+                );
             }
             State::KeepOne => {
                 view.add(generation, Back, copy::BACK, copy::BACK);
@@ -490,9 +543,16 @@ impl Example {
                 view.add(generation, SaveCopy, save, save);
             }
             State::KeptBoth | State::KeptDisk | State::KeptEdits => {
+                let disk = if self.disk_changed_again {
+                    &conflict::UPDATED_OPENED_DISK_VERSIONS
+                } else {
+                    &conflict::OPENED_DISK_VERSIONS
+                };
                 view.versions = match state {
-                    State::KeptBoth => Cow::Owned(conflict::saved_copy_versions(&self.copy.name)),
-                    State::KeptDisk => Cow::Borrowed(&conflict::OPENED_DISK_VERSIONS),
+                    State::KeptBoth => {
+                        Cow::Owned(conflict::saved_copy_versions(&self.copy.name, &disk[0]))
+                    }
+                    State::KeptDisk => Cow::Borrowed(disk),
                     _ => Cow::Borrowed(&conflict::REPLACED_DISK_VERSIONS),
                 };
                 if self.sample == GallerySample::Existing(Sample::SaveFailed)
@@ -591,6 +651,15 @@ impl Example {
             Action::Compare => Some(State::Comparison {
                 save_failed: current == State::SaveFailed,
             }),
+            Action::SimulateCheckpoint => {
+                self.conflict_checkpoint_saved = true;
+                Some(current)
+            }
+            Action::SimulateDiskChange => {
+                self.disk_changed_again = true;
+                Some(State::StaleComparison)
+            }
+            Action::RefreshComparison => Some(State::Comparison { save_failed: false }),
             Action::Back => Some(match current {
                 State::ConfirmUseDisk {
                     from_comparison: false,

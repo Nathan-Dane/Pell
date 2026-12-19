@@ -69,6 +69,14 @@ impl Leave {
             Self::Close => "Closing the note is paused",
         }
     }
+
+    fn next(self) -> &'static str {
+        match self {
+            Self::New => "Next · New note",
+            Self::Open => "Next · Open Tide log.md",
+            Self::Close => "Next · Close note",
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -128,6 +136,7 @@ impl CopyWorkflow {
         let leave = self.leave?;
         match state {
             State::LeaveStart | State::LeaveCompleted(_) => None,
+            State::SavedCopy => Some(leave.next()),
             State::StaleCopy | State::ModifiedAfterSave => Some(leave.paused()),
             State::ConfirmCopyReplacement if self.pending_revision != Some(self.revision) => {
                 Some(leave.paused())

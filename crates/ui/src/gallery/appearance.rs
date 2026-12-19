@@ -100,9 +100,6 @@ impl Host {
         } else {
             reset
         };
-        let fallback = match pell_platform::backdrop(Surface::Local) {
-            Backdrop::Opaque => OPAQUE_FALLBACK,
-        };
         div()
             .flex()
             .flex_col()
@@ -112,7 +109,7 @@ impl Host {
             .child(borders)
             .child(shapes)
             .child(elevations)
-            .child(appearance_label(fallback, p))
+            .child(appearance_label(p).child(material_status()))
             .child(
                 div()
                     .flex()
@@ -140,17 +137,38 @@ impl Host {
             .flex()
             .flex_col()
             .gap_1()
-            .child(appearance_label(group.label, p))
+            .child(appearance_label(p).child(group.label))
             .child(div().flex().child(row))
     }
 }
 
-fn appearance_label(label: &'static str, p: Palette) -> Div {
+fn appearance_label(p: Palette) -> Div {
     div()
         .whitespace_normal()
         .text_size(px(pell_design::LABEL_SIZE))
         .text_color(rgb(p.quiet))
-        .child(label)
+}
+
+fn material_status() -> gpui::Text {
+    let label = match pell_platform::backdrop(Surface::Local) {
+        Backdrop::Opaque => OPAQUE_FALLBACK,
+    };
+    gpui::text!(id = "appearance-material-status", label)
+}
+
+#[test]
+fn gallery_material_status_exposes_the_fallback_as_a_named_label() {
+    use gpui::{Element, accesskit};
+
+    let text = material_status();
+    assert_eq!(
+        text.id(),
+        Some(ElementId::from("appearance-material-status"))
+    );
+    assert_eq!(text.a11y_role(), Some(Role::Label));
+    let mut node = accesskit::Node::new(Role::Label);
+    text.write_a11y_info(&mut node);
+    assert_eq!(node.value(), Some(OPAQUE_FALLBACK));
 }
 
 #[test]

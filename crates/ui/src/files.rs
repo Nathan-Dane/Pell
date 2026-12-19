@@ -1,29 +1,36 @@
 //! One modal operation per window. Keep the old screen until a replacement is ready.
+mod glyph;
 mod placement;
 
-use super::{ButtonKind, Host, Palette, Screen, controls, surfaces};
+use super::{ButtonKind, Host, Palette, Screen, controls, modal};
+use glyph::Glyph;
 use gpui::{
-    Bounds, Context, Div, FocusHandle, Pixels, Role, ScrollHandle, Size, Window, div, point,
-    prelude::*, px, rgb, size,
+    Bounds, Context, Div, FocusHandle, FontWeight, Pixels, Role, ScrollHandle, Size, Stateful,
+    Window, div, point, prelude::*, px, rgb, size,
 };
-use pell_design::appearance::{BorderRole, MENU_GROUP_GAP, MENU_ROW_PADDING};
+use pell_design::appearance::{
+    ICON_SIZES, MENU_GROUP_GAP, MENU_ROW_HEIGHT, MENU_ROW_PADDING, SurfaceRole, type_size,
+};
 use pell_views::operations::{
-    Continuation, FileCommand, FileCompletion, FileDelivery, FileKind, FileMenu, FilePhase,
-    FileScope, FileSource, FileTarget, PickerCompletion,
+    Continuation, FileCommand, FileCompletion, FileDelivery, FileError, FileKind, FileMenu,
+    FilePhase, FileScope, FileSource, FileTarget, PickerCompletion,
 };
 use pell_views::presentation::{
     Intent,
-    files::{Opened, labels as text},
+    files::{FileDetails, Opened, labels as text},
 };
 use std::cell::Cell;
+use std::path::Path;
 
 pub(super) struct Panel {
     pub focus: FocusHandle,
     previous: FocusHandle,
     actions: [FocusHandle; 3],
+    details: FocusHandle,
+    back: FocusHandle,
     menu: FileMenu,
     previous_was_file: bool,
-    reading: FocusHandle,
+    showing_destination: bool,
     scroll: ScrollHandle,
     revealed: Cell<Option<ActionReveal>>,
 }
@@ -57,18 +64,168 @@ fn reading_offset(key: &str, offset: Pixels, page: Pixels, limit: Pixels) -> Opt
     Some(next.clamp(-limit, px(0.)))
 }
 
+const DETAILS_LINE_HEIGHT: f32 = 21.;
+const DETAILS_PADDING: f32 = 4.;
+
+fn details_scroll_budget(card_height: Pixels, card_inset: f32) -> Pixels {
+    let chrome = MENU_ROW_HEIGHT + MENU_GROUP_GAP + 2. * (card_inset + DETAILS_PADDING);
+    let available = (card_height - px(chrome)).max(px(0.));
+    let line = px(DETAILS_LINE_HEIGHT);
+    (available / line).floor() * line
+}
+
+fn details_scroll_thumb(
+    page: Pixels,
+    overflow: Pixels,
+    offset: Pixels,
+) -> Option<(Pixels, Pixels)> {
+    if overflow <= px(0.) || page <= px(0.) {
+        return None;
+    }
+    let height = (page * (page / (page + overflow))).clamp(px(12.).min(page), page);
+    let top = (page - height) * (-offset / overflow).clamp(0., 1.);
+    Some((top, height))
+}
+
+fn destination_body(
+    p: Palette,
+    details: &FileDetails<'_>,
+    scroll: &ScrollHandle,
+    card_height: Pixels,
+) -> Div {
+    let inset = super::surfaces::recipe(p, SurfaceRole::Menu).geometry.inset;
+    let cue_scroll = scroll.clone();
+    div().py(px(DETAILS_PADDING)).flex_none().child(
+        div()
+            .relative()
+            .child(
+                div()
+                    .id("destination-body")
+                    .max_h(details_scroll_budget(card_height, inset))
+                    .overflow_y_scroll()
+                    .track_scroll(scroll)
+                    .px(px(MENU_ROW_PADDING))
+                    .line_height(px(DETAILS_LINE_HEIGHT))
+                    .child(gpui::text!(
+                        id = "destination-file",
+                        details.identity.name.clone()
+                    ))
+                    .child(div().text_color(rgb(p.quiet)).child(text::DESTINATION))
+                    .child(gpui::text!(
+                        id = "file-destination",
+                        details.destination_label()
+                    )),
+            )
+            .child(
+                gpui::canvas(
+                    |_, _, _| (),
+                    move |bounds, (), window, _| {
+                        if let Some((top, height)) = details_scroll_thumb(
+                            bounds.size.height,
+                            cue_scroll.max_offset().y,
+                            cue_scroll.offset().y,
+                        ) {
+                            let thumb = Bounds::new(
+                                bounds.origin + point(px(0.), top),
+                                size(bounds.size.width, height),
+                            );
+                            window.paint_quad(gpui::fill(thumb, rgb(p.quiet).opacity(0.5)));
+                        }
+                    },
+                )
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .right(px(2.))
+                .w(px(3.)),
+            ),
+    )
+}
+
+#[derive(Clone, Copy)]
+enum MenuNavigation {
+    Forward,
+    Backward,
+    First,
+    Last,
+}
+
+impl MenuNavigation {
+    fn for_key(key: &gpui::Keystroke, showing_destination: bool) -> Option<Self> {
+        if super::is_traversal(key) {
+            return Some(if key.modifiers.shift {
+                Self::Backward
+            } else {
+                Self::Forward
+            });
+        }
+        if key.modifiers.modified() {
+            return None;
+        }
+        match key.key.as_str() {
+            "up" => Some(Self::Backward),
+            "down" => Some(Self::Forward),
+            "home" if !showing_destination => Some(Self::First),
+            "end" if !showing_destination => Some(Self::Last),
+            _ => None,
+        }
+    }
+
+    fn index(self, current: Option<usize>, count: usize) -> Option<usize> {
+        let last = count.checked_sub(1)?;
+        Some(match (self, current) {
+            (Self::Forward, Some(index)) => (index + 1) % count,
+            (Self::Backward, Some(index)) => (index + last) % count,
+            (Self::First | Self::Forward, _) => 0,
+            (Self::Last | Self::Backward, _) => last,
+        })
+    }
+}
+
 pub(super) const FILE_BUTTON: super::ControlId = ("file-state", 0);
 
-fn feedback(phase: &FilePhase, can_save: bool) -> Option<&'static str> {
+fn feedback(phase: &FilePhase) -> Option<&'static str> {
     match phase {
-        FilePhase::Menu => can_save.then_some(text::HINT),
         FilePhase::Working { kind, .. } => Some(match kind {
             FileKind::Open => text::OPENING,
             FileKind::SaveAs => text::SAVING,
         }),
-        FilePhase::Failed { error, .. } => Some(error.message()),
-        FilePhase::Idle | FilePhase::Picking(_) => None,
+        FilePhase::Failed { error, .. } => Some(match error {
+            FileError::Read => text::OPEN_FAILED,
+            FileError::Write => text::SAVE_FAILED,
+            FileError::Exists => text::NAME_TAKEN,
+            FileError::Invalid => text::UNSUPPORTED_CHARACTERS,
+            FileError::Stale => text::DOCUMENT_CHANGED,
+        }),
+        FilePhase::Idle | FilePhase::Menu | FilePhase::Picking(_) => None,
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuItem {
+    Command(FileCommand),
+    Identity,
+    Details,
+    Rule,
+}
+
+fn menu_items(commands: impl Iterator<Item = FileCommand>, identity: bool) -> Vec<MenuItem> {
+    let mut items = Vec::new();
+    for command in commands {
+        if command == FileCommand::SaveAs {
+            if !items.is_empty() {
+                items.push(MenuItem::Rule);
+            }
+            if identity {
+                items.extend([MenuItem::Identity, MenuItem::Rule]);
+            }
+        }
+        items.push(MenuItem::Command(command));
+    }
+    if identity && items.contains(&MenuItem::Identity) {
+        items.extend([MenuItem::Rule, MenuItem::Details]);
+    }
+    items
 }
 
 impl Screen {
@@ -139,14 +296,16 @@ impl Host {
         // invoker. Pointer presses clear them before opening or dismissing it.
         self.modal_press = None;
         self.file_lifecycle.open_menu();
-        let focus = cx.focus_handle().tab_stop(true);
+        let focus = cx.focus_handle().tab_stop(false);
         self.panel = Some(Panel {
             focus: focus.clone(),
             actions: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
+            details: cx.focus_handle().tab_stop(true),
+            back: cx.focus_handle().tab_stop(true),
             menu,
             previous_was_file: self.file_button_focused(window),
             previous: window.focused(cx).unwrap_or_else(|| self.focus.clone()),
-            reading: cx.focus_handle().tab_stop(false),
+            showing_destination: false,
             scroll: ScrollHandle::new(),
             revealed: Cell::new(None),
         });
@@ -169,6 +328,7 @@ impl Host {
             return;
         }
         if let Some(panel) = self.panel.take() {
+            self.modal_press = None;
             self.file_lifecycle.dismiss();
             let focus = self.panel_return_focus(&panel, window);
             self.focus_control(focus, window, cx);
@@ -264,8 +424,8 @@ impl Host {
                         return;
                     }
                 };
+                window.focus(&panel.focus, cx);
                 host.panel = Some(panel);
-                window.focus(&host.focus, cx);
                 cx.notify();
                 let job = cx.background_spawn(async move { job.execute(files) });
                 cx.spawn_in(window, async move |host, cx| {
@@ -350,15 +510,16 @@ impl Host {
         if let Some(escape) = super::modal::Escape::from_event(event) {
             window.prevent_default();
             cx.stop_propagation();
-            if !self.file_lifecycle.phase().is_busy() {
-                self.modal_press = None;
-                if escape == super::modal::Escape::Fresh {
-                    self.cancel_panel(window, cx);
-                }
+            self.modal_press = None;
+            if escape == modal::Escape::Fresh && panel.showing_destination {
+                self.close_destination(window, cx);
+            } else if escape == modal::Escape::Fresh {
+                self.cancel_panel(window, cx);
             }
             return;
         }
         if self.file_lifecycle.phase().is_busy() {
+            window.prevent_default();
             cx.stop_propagation();
             return;
         }
@@ -368,30 +529,32 @@ impl Host {
         }
         let target = self.screen.file_source().target(self.file_scope());
         if let Some(command) = super::new_note::file_shortcut(event) {
-            if !event.is_held {
+            if !panel.showing_destination && !event.is_held {
                 self.run_file(target, command, window, cx);
             }
             window.prevent_default();
             cx.stop_propagation();
             return;
         }
-        if super::is_traversal(key) {
-            let mut handles = vec![&panel.focus];
-            for command in self.panel_commands(panel.menu(window, self), target) {
-                handles.push(&panel.actions[command.index()]);
-            }
-            let current = handles
-                .iter()
-                .position(|f| f.is_focused(window))
-                .unwrap_or(0);
-            let step = if key.modifiers.shift {
-                handles.len() - 1
+        if let Some(navigation) = MenuNavigation::for_key(key, panel.showing_destination) {
+            let menu = panel.menu(window, self);
+            let handles = if panel.showing_destination {
+                vec![&panel.back]
             } else {
-                1
+                menu_items(
+                    self.panel_commands(menu, target),
+                    self.menu_details(menu).is_some(),
+                )
+                .into_iter()
+                .filter_map(|item| panel.item_focus(item))
+                .collect::<Vec<_>>()
             };
+            let current = handles.iter().position(|f| f.is_focused(window));
+            if let Some(next) = navigation.index(current, handles.len()) {
+                window.focus(handles[next], cx);
+            }
             // A one-row menu can cycle back to the same action after scrolling.
             panel.revealed.set(None);
-            window.focus(handles[(current + step) % handles.len()], cx);
             self.tab_navigation = true;
             cx.notify();
         } else if !key.modifiers.modified()
@@ -405,7 +568,7 @@ impl Host {
         {
             // Reading moves focus off the action so Enter cannot activate a row
             // that has scrolled out of view. Tab returns to the action loop.
-            window.focus(&panel.reading, cx);
+            window.focus(&panel.focus, cx);
             panel.scroll.set_offset(point(px(0.), y));
             cx.notify();
         } else {
@@ -423,6 +586,30 @@ impl Host {
         menu.commands(target, self.screen.file_source(), self.file_scope())
     }
 
+    fn menu_details(&self, menu: FileMenu) -> Option<FileDetails<'_>> {
+        match &self.screen {
+            Screen::Example(p) if menu != FileMenu::Leading && self.dialog.is_none() => {
+                p.file_details()
+            }
+            _ => None,
+        }
+    }
+
+    fn close_destination(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel) = self
+            .panel
+            .as_mut()
+            .filter(|panel| panel.showing_destination)
+        else {
+            return;
+        };
+        panel.showing_destination = false;
+        panel.scroll.set_offset(Default::default());
+        self.modal_press = None;
+        window.focus(&panel.details, cx);
+        cx.notify();
+    }
+
     pub(super) fn file_panel(
         &self,
         p: Palette,
@@ -435,63 +622,8 @@ impl Host {
         let target = self.screen.file_source().target(self.file_scope());
         let menu = panel.menu(window, self);
         let trailing = menu == FileMenu::File;
-        let action = |key: &'static str, label: &'static str, command: Option<FileCommand>| {
-            let handle = command.map_or(&panel.focus, |item| &panel.actions[item.index()]);
-            let kind = file_row_kind(command);
-            let row = controls::menu_row(self.tab_navigation, cx, p, key, label, kind, handle)
-                .child(div().min_w_0().child(label))
-                .when_some(command, |row, item| {
-                    row.aria_keyshortcuts(item.accessible_shortcuts()).child(
-                        div()
-                            .flex_none()
-                            .flex()
-                            .flex_col()
-                            .items_end()
-                            .text_size(px(12.))
-                            .when(item == FileCommand::SaveAs, |el| el.line_height(px(14.)))
-                            .text_color(rgb(p.quiet))
-                            .children(
-                                item.shortcut_labels()
-                                    .iter()
-                                    .copied()
-                                    .map(|label| div().child(label)),
-                            ),
-                    )
-                });
-            self.modal_action(row, key, handle, cx, move |host, window, cx| {
-                if let Some(command) = command {
-                    host.run_file(target, command, window, cx);
-                } else if host.file_lifecycle.generation() == id {
-                    host.cancel_panel(window, cx);
-                }
-            })
-        };
-        let path = phase.path();
-        let details = match &self.screen {
-            Screen::Example(p) if menu != FileMenu::Leading => p.file_details(),
-            _ => None,
-        };
+        let details = self.menu_details(menu);
         let client = window.viewport_size();
-        let commands = self.panel_commands(menu, target).collect::<Vec<_>>();
-        let focused = if phase.is_busy() {
-            None
-        } else {
-            commands
-                .iter()
-                .map(|command| &panel.actions[command.index()])
-                .chain(std::iter::once(&panel.focus))
-                .position(|handle| handle.is_focused(window))
-                .map(|index| ActionReveal {
-                    item: usize::from(details.is_some()) + index,
-                    viewport: client,
-                    generation: id,
-                })
-        };
-        if let Some(item) = reveal_action(&panel.revealed, focused, self.modal_press.is_some()) {
-            // GPUI measures the current children and scrolls to the requested
-            // row in prepaint, before it registers the row's pointer targets.
-            panel.scroll.scroll_to_item(item);
-        }
         let chrome = self.chrome(window);
         let fit = placement::Fit::new(
             client,
@@ -499,102 +631,101 @@ impl Host {
             trailing,
             caption_bounds(self.caption, chrome, client.width),
         );
-        let message = feedback(phase, commands.contains(&FileCommand::SaveAs));
-        let failed = matches!(phase, FilePhase::Failed { .. });
-        let divider = p.theme.border(BorderRole::Divider);
-        let card = super::modal::menu_card(("file", id), p)
-            .track_scroll(&panel.scroll)
-            .track_focus(&panel.reading)
-            .role(Role::Dialog)
-            .aria_keyshortcuts("PageUp PageDown Home End")
-            .aria_label(if trailing || self.dialog.is_some() {
-                text::TITLE
-            } else if details.is_some() {
-                text::START_WITH_SAVE
-            } else {
-                text::START
-            })
-            .a11y_synthetic_children(|b| b.parent_node().set_modal())
-            .absolute()
-            .top_0()
-            .left_0()
-            .w(fit.width())
-            .max_h(fit.max_height())
-            .occlude()
-            .text_size(px(pell_design::LABEL_SIZE))
-            .text_color(rgb(p.ink))
-            .when_some(details, |el, details| {
-                let state = details.state();
-                let destination = details.destination_label();
-                let name = details.identity.name;
-                el.child(
-                    div()
-                        .id("file-details")
-                        .px(px(MENU_ROW_PADDING))
-                        .py_1()
-                        .flex_none()
-                        .flex()
-                        .flex_col()
-                        .line_height(px(16.))
-                        .role(Role::Group)
-                        .aria_label(name.clone())
-                        .aria_description(state)
-                        .child(
-                            div()
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .child(gpui::Text::new_inaccessible(name.into())),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .text_size(px(12.))
-                                .text_color(rgb(p.quiet))
-                                .child(gpui::Text::new_inaccessible(state.into()))
-                                .child(
-                                    div()
-                                        .max_w_full()
-                                        .whitespace_normal()
-                                        .child(gpui::text!(id = "file-destination", destination)),
-                                ),
-                        ),
-                )
-            })
-            .when(!phase.is_busy(), |el| {
-                el.children(
-                    commands
-                        .into_iter()
-                        .map(|command| action(command.id(), command.label(), Some(command))),
-                )
-                .child(action("cancel", text::CANCEL, None))
-                .when_some(
-                    divider.filter(|_| message.is_some() || path.is_some()),
-                    |el, stroke| {
-                        el.child(
-                            div()
-                                .mx(px(MENU_ROW_PADDING))
-                                .my(px((MENU_GROUP_GAP - stroke.width) / 2.))
-                                .h(px(stroke.width))
-                                .flex_none()
-                                .bg(surfaces::color(stroke.color)),
-                        )
-                    },
-                )
-            })
-            .when_some(message, |el, message| {
-                el.child(feedback_line(id, message, failed, p))
-            })
-            .when_some(path, |el, path| {
-                el.child(
-                    div()
-                        .px(px(MENU_ROW_PADDING))
-                        .pb_1()
-                        .flex_none()
-                        .text_size(px(12.))
-                        .line_height(px(16.))
-                        .child(path.display().to_string()),
-                )
+        let label = if trailing || self.dialog.is_some() {
+            text::TITLE
+        } else if details.is_some() {
+            text::START_WITH_SAVE
+        } else {
+            text::START
+        };
+        let status = feedback(phase);
+        let base = |key| {
+            modal::menu_card((key, id), p)
+                .track_focus(&panel.focus)
+                .absolute()
+                .top_0()
+                .left_0()
+                .w(fit.width())
+                .max_h(fit.max_height())
+                .occlude()
+                .a11y_synthetic_children(|b| b.parent_node().set_modal())
+                .text_size(px(pell_design::LABEL_SIZE))
+                .text_color(rgb(p.ink))
+        };
+        let card = if let Some(details) = details.as_ref().filter(|_| panel.showing_destination) {
+            let back = self.detail_row(p, panel, menu, true, cx);
+            base("destination")
+                .role(Role::Dialog)
+                .aria_label(text::DETAILS)
+                .aria_keyshortcuts("Escape PageUp PageDown Home End")
+                .child(back)
+                .child(modal::menu_rule(p))
+                .child(destination_body(
+                    p,
+                    details,
+                    &panel.scroll,
+                    fit.max_height(),
+                ))
+        } else if let FilePhase::Working { kind, path } = phase {
+            let destination = matches!(kind, FileKind::SaveAs).then_some(path.as_path());
+            base("file-progress")
+                .role(Role::Dialog)
+                .aria_label(label)
+                .when_some(status, |el, message| {
+                    el.child(feedback_line(id, message, false, destination, p))
+                })
+                .when(destination.is_some(), |el| {
+                    el.child(
+                        div()
+                            .px(px(MENU_ROW_PADDING))
+                            .py_1()
+                            .text_size(px(12.))
+                            .text_color(rgb(p.quiet))
+                            .child(gpui::text!(id = "create-only", text::HINT)),
+                    )
+                })
+        } else {
+            let items = menu_items(self.panel_commands(menu, target), details.is_some());
+            let focused = items.iter().position(|&item| {
+                panel
+                    .item_focus(item)
+                    .is_some_and(|handle| handle.is_focused(window))
             });
+            let focused = focused.map(|item| ActionReveal {
+                item,
+                viewport: client,
+                generation: id,
+            });
+            if let Some(item) = reveal_action(&panel.revealed, focused, self.modal_press.is_some())
+            {
+                // Scroll the measured child into view before its pointer targets register.
+                panel.scroll.scroll_to_item(item);
+            }
+            base("file")
+                .track_scroll(&panel.scroll)
+                .role(Role::Menu)
+                .aria_label(label)
+                .aria_keyshortcuts("Escape ArrowUp ArrowDown PageUp PageDown Home End")
+                .children(items.into_iter().map(|item| {
+                    match item {
+                        MenuItem::Rule => modal::menu_rule(p).into_any_element(),
+                        MenuItem::Identity => {
+                            let details = details.as_ref().expect("displayed file identity");
+                            file_header(p, details).into_any_element()
+                        }
+                        MenuItem::Details => self
+                            .detail_row(p, panel, menu, false, cx)
+                            .into_any_element(),
+                        MenuItem::Command(command) => self
+                            .file_command_row(p, panel, menu, target, command, cx)
+                            .into_any_element(),
+                    }
+                }))
+                .when_some(status, |el, message| {
+                    el.child(modal::menu_rule(p))
+                        .child(feedback_line(id, message, true, None, p))
+                })
+        };
         div()
             .absolute()
             .top_0()
@@ -607,9 +738,10 @@ impl Host {
                     .left_0()
                     .size_full()
                     .occlude()
-                    .on_any_mouse_down(cx.listener(move |host, _, window, cx| {
+                    .on_any_mouse_down(cx.listener(move |host, event, window, cx| {
                         window.prevent_default();
                         if host.file_lifecycle.generation() == id {
+                            controls::clear_focus_cues(host, event, window, cx);
                             host.cancel_panel(window, cx);
                         }
                         cx.stop_propagation();
@@ -617,9 +749,196 @@ impl Host {
             )
             .child(fit.place(card))
     }
+
+    fn detail_row(
+        &self,
+        p: Palette,
+        panel: &Panel,
+        menu: FileMenu,
+        back: bool,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let (key, label, glyph, focus, role) = if back {
+            (
+                "details-back",
+                text::BACK,
+                Glyph::Back,
+                &panel.back,
+                Role::Button,
+            )
+        } else {
+            (
+                "file-details",
+                text::DETAILS,
+                Glyph::Note,
+                &panel.details,
+                Role::MenuItem,
+            )
+        };
+        let kind = ButtonKind::Quiet;
+        let ink = p.theme.menu_row(kind).foreground.rgb;
+        let row = controls::menu_row(self.tab_navigation, cx, p, key, label, kind, focus)
+            .role(role)
+            .line_height(px(type_size::CONTROL * 1.28))
+            .font_weight(FontWeight::MEDIUM)
+            .child(glyph.element(ICON_SIZES[0], ink))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .child(gpui::Text::new_inaccessible(label.into())),
+            );
+        self.file_menu_action(row, menu, key, focus, cx, move |host, window, cx| {
+            if back {
+                host.close_destination(window, cx);
+                return;
+            }
+            let Some(panel) = &host.panel else { return };
+            if panel.showing_destination
+                || panel.menu(window, host) != menu
+                || host.menu_details(menu).is_none()
+            {
+                return;
+            }
+            let panel = host.panel.as_mut().expect("active file panel");
+            panel.showing_destination = true;
+            panel.revealed.set(None);
+            panel.scroll.set_offset(Default::default());
+            window.focus(&panel.back, cx);
+            cx.notify();
+        })
+    }
+
+    fn file_command_row(
+        &self,
+        p: Palette,
+        panel: &Panel,
+        menu: FileMenu,
+        target: FileTarget,
+        command: FileCommand,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let key = command.id();
+        let label = command.label();
+        let kind = file_row_kind(command);
+        let focus = &panel.actions[command.index()];
+        let glyph = match command {
+            FileCommand::New => Glyph::New,
+            FileCommand::Open => Glyph::Folder,
+            FileCommand::SaveAs => Glyph::Duplicate,
+        };
+        let has_destination =
+            matches!(&self.screen, Screen::Example(p) if p.destination().is_some());
+        let shortcut = command.shortcut_labels()
+            [usize::from(command == FileCommand::SaveAs && has_destination)];
+        let ink = p.theme.menu_row(kind).foreground.rgb;
+        let row = controls::menu_row(self.tab_navigation, cx, p, key, label, kind, focus)
+            .role(Role::MenuItem)
+            .line_height(px(type_size::CONTROL * 1.28))
+            .font_weight(FontWeight::MEDIUM)
+            .aria_keyshortcuts(command.accessible_shortcuts())
+            .child(glyph.element(ICON_SIZES[0], ink))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .child(gpui::Text::new_inaccessible(label.into())),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(type_size::DETAIL))
+                    .text_color(rgb(p.quiet))
+                    .child(gpui::Text::new_inaccessible(shortcut.into())),
+            );
+        self.file_menu_action(row, menu, key, focus, cx, move |host, window, cx| {
+            if host
+                .panel
+                .as_ref()
+                .is_some_and(|panel| !panel.showing_destination && panel.menu(window, host) == menu)
+            {
+                host.run_file(target, command, window, cx);
+            }
+        })
+    }
+}
+
+fn file_header(p: Palette, details: &FileDetails<'_>) -> Stateful<Div> {
+    let name = details.identity.name.clone();
+    let state = details.state();
+    let origin = details.origin();
+    let metadata = origin
+        .as_ref()
+        .map_or_else(|| state.to_owned(), |origin| format!("{origin} · {state}"));
+    div()
+        .id("file-identity")
+        .role(Role::Group)
+        .aria_label(name.clone())
+        .aria_description(metadata)
+        .flex()
+        .items_center()
+        .flex_none()
+        .px(px(MENU_ROW_PADDING))
+        .py(px(5.))
+        .gap(px(MENU_ROW_PADDING))
+        .child(Glyph::Note.element(21., p.quiet))
+        .child(
+            div().min_w_0().child(file_header_title(name)).child(
+                div()
+                    .flex()
+                    .min_w_0()
+                    .gap(px(3.))
+                    .text_size(px(type_size::DETAIL))
+                    .line_height(px(type_size::DETAIL * 1.35))
+                    .text_color(rgb(p.quiet))
+                    .when_some(origin, |el, origin| {
+                        el.child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .child(gpui::Text::new_inaccessible(format!("{origin} ·").into())),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex_none()
+                            .child(gpui::Text::new_inaccessible(state.into())),
+                    ),
+            ),
+        )
+}
+
+fn file_header_title(name: String) -> Div {
+    div()
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .text_ellipsis_middle()
+        .font_weight(FontWeight::MEDIUM)
+        .text_size(px(type_size::BODY))
+        .line_height(px(19.))
+        .child(gpui::Text::new_inaccessible(name.into()))
+}
+
+#[test]
+fn file_header_uses_measured_middle_ellipsis_to_preserve_the_filename_tail() {
+    let mut title = file_header_title(
+        "North shore observations and witness notes, final revision 58.txt".into(),
+    );
+    assert!(matches!(
+        title.text_style().text_overflow.as_ref(),
+        Some(gpui::TextOverflow::TruncateMiddle(_))
+    ));
 }
 
 impl Panel {
+    fn item_focus(&self, item: MenuItem) -> Option<&FocusHandle> {
+        match item {
+            MenuItem::Command(command) => Some(&self.actions[command.index()]),
+            MenuItem::Details => Some(&self.details),
+            MenuItem::Identity | MenuItem::Rule => None,
+        }
+    }
+
     fn menu(&self, window: &Window, host: &Host) -> FileMenu {
         if self.menu == FileMenu::File && !host.chrome(window).show_identity {
             FileMenu::LeadingFallback
@@ -630,29 +949,89 @@ impl Panel {
 }
 
 #[test]
-fn file_card_reveals_cancel_on_open_and_follows_focus_and_resize() {
+fn file_card_reveals_focused_rows_and_follows_resize() {
     let previous = Cell::new(None);
-    // Details are the first child, followed by Save As and Cancel.
-    let cancel = ActionReveal {
+    // The File card begins with identity, a divider and Save As.
+    let save = ActionReveal {
         item: 2,
         viewport: size(px(430.), px(390.)),
         generation: 1,
     };
-    let save = ActionReveal { item: 1, ..cancel };
-    assert_eq!(reveal_action(&previous, Some(cancel), false), Some(2));
-    assert_eq!(reveal_action(&previous, Some(save), false), Some(1));
-    assert_eq!(reveal_action(&previous, Some(cancel), false), Some(2));
-    assert_eq!(reveal_action(&previous, Some(cancel), false), None);
+    let details = ActionReveal { item: 4, ..save };
+    assert_eq!(reveal_action(&previous, None, false), None);
+    assert_eq!(reveal_action(&previous, Some(save), false), Some(2));
+    assert_eq!(reveal_action(&previous, Some(details), false), Some(4));
+    assert_eq!(reveal_action(&previous, Some(save), false), Some(2));
+    assert_eq!(reveal_action(&previous, Some(save), false), None);
 
     let resized = ActionReveal {
         viewport: size(px(630.), px(430.)),
-        ..cancel
+        ..save
     };
     assert_eq!(reveal_action(&previous, Some(resized), false), Some(2));
     assert_eq!(reveal_action(&previous, None, false), None);
     assert_eq!(reveal_action(&previous, Some(resized), false), Some(2));
-    assert_eq!(reveal_action(&previous, Some(save), true), None);
-    assert_eq!(reveal_action(&previous, Some(save), false), None);
+    assert_eq!(reveal_action(&previous, Some(details), true), None);
+    assert_eq!(reveal_action(&previous, Some(details), false), None);
+}
+
+#[test]
+fn menu_home_and_end_focus_the_first_and_last_available_actions() {
+    let items = menu_items([FileCommand::SaveAs].into_iter(), true);
+    let actions = items
+        .into_iter()
+        .filter(|item| matches!(item, MenuItem::Command(_) | MenuItem::Details))
+        .collect::<Vec<_>>();
+    for (key, expected) in [
+        ("home", MenuItem::Command(FileCommand::SaveAs)),
+        ("end", MenuItem::Details),
+    ] {
+        let key = gpui::Keystroke::parse(key).expect("menu edge key");
+        let navigation = MenuNavigation::for_key(&key, false).expect("menu navigation");
+        for current in [None, Some(0), Some(1)] {
+            assert_eq!(
+                navigation.index(current, actions.len()).map(|i| actions[i]),
+                Some(expected)
+            );
+        }
+        assert_eq!(navigation.index(None, 1), Some(0));
+        assert_eq!(navigation.index(None, 0), None);
+        assert!(MenuNavigation::for_key(&key, true).is_none());
+    }
+}
+
+#[test]
+fn destination_scroll_budget_uses_whole_lines_and_keeps_back_outside_the_scroll() {
+    let inset = 5.;
+    let page = details_scroll_budget(px(357.5), inset);
+    assert_eq!(page, px(294.));
+    assert_eq!(details_scroll_budget(px(367.99), inset), page);
+    assert_eq!(details_scroll_budget(px(368.), inset), px(315.));
+    assert_eq!(details_scroll_budget(px(50.), inset), px(0.));
+
+    let overflow = page * 2.;
+    assert_eq!(
+        reading_offset("pagedown", px(0.), page, overflow),
+        Some(-page)
+    );
+    assert_eq!(
+        reading_offset("end", px(0.), page, overflow),
+        Some(-overflow)
+    );
+}
+
+#[test]
+fn destination_scroll_cue_only_paints_for_overflow_and_tracks_the_end() {
+    let page = px(294.);
+    assert_eq!(details_scroll_thumb(page, px(0.), px(0.)), None);
+    assert_eq!(
+        details_scroll_thumb(page, page, px(0.)),
+        Some((px(0.), px(147.)))
+    );
+    assert_eq!(
+        details_scroll_thumb(page, page, -page),
+        Some((px(147.), px(147.)))
+    );
 }
 
 #[test]
@@ -675,10 +1054,10 @@ fn keyboard_can_page_through_a_destination_taller_than_the_menu() {
     assert_eq!(reading_offset("enter", px(0.), page, limit), None);
 }
 
-fn file_row_kind(command: Option<FileCommand>) -> ButtonKind {
+fn file_row_kind(command: FileCommand) -> ButtonKind {
     match command {
-        Some(FileCommand::New | FileCommand::SaveAs) => ButtonKind::InlineAffirmative,
-        Some(FileCommand::Open) | None => ButtonKind::Quiet,
+        FileCommand::New | FileCommand::SaveAs => ButtonKind::InlineAffirmative,
+        FileCommand::Open => ButtonKind::Quiet,
     }
 }
 
@@ -696,21 +1075,22 @@ fn file_commands_keep_menu_faces_in_every_border_policy() {
             borders,
             ..Theme::default()
         };
-        for (command, ink) in [
-            (Some(FileCommand::New), theme.palette().accent),
-            (Some(FileCommand::SaveAs), theme.palette().accent),
-            (Some(FileCommand::Open), theme.palette().ink),
-            (None, theme.palette().ink),
+        for (command, expected) in [
+            (FileCommand::New, ButtonKind::InlineAffirmative),
+            (FileCommand::SaveAs, ButtonKind::InlineAffirmative),
+            (FileCommand::Open, ButtonKind::Quiet),
         ] {
             let role = file_row_kind(command);
+            assert_eq!(role, expected);
             let face = theme.menu_row(role);
-            assert_eq!(face.radius, 7.);
-            assert_eq!(face.foreground.rgb, ink);
-            assert_eq!(face.fill.alpha, 0.);
+            let recipe = theme.menu_row(expected);
+            assert_eq!(face.radius, recipe.radius);
+            assert_eq!(face.foreground, recipe.foreground);
+            assert_eq!(face.fill, recipe.fill);
             assert_eq!(face.border, None);
-            assert_eq!(face.hover.rgb, theme.palette().hover);
-            assert_eq!(face.pressed.rgb, theme.palette().pressed);
-            assert_eq!(face.focus, Some(theme.focus_ring().stroke));
+            assert_eq!(face.hover, recipe.hover);
+            assert_eq!(face.pressed, recipe.pressed);
+            assert_eq!(face.focus, recipe.focus);
 
             let square = Theme {
                 shape: ShapeProfile {
@@ -728,29 +1108,44 @@ fn feedback_line(
     attempt: u64,
     message: &'static str,
     failed: bool,
+    destination: Option<&Path>,
     p: Palette,
 ) -> gpui::Stateful<Div> {
     // The attempt ID stays stable on redraw and changes for an identical retry.
-    let line = div()
+    let value = destination.map_or_else(|| message.to_owned(), |path| path.display().to_string());
+    div()
         .id(("file-feedback", attempt))
         .px(px(MENU_ROW_PADDING))
         .py_1()
         .flex_none()
         .text_size(px(12.))
         .line_height(px(16.))
-        .text_color(rgb(if failed { p.danger } else { p.quiet }));
-    if failed {
-        line.font_weight(gpui::FontWeight::MEDIUM)
-            .role(Role::Status)
-            .aria_label(message)
-            .aria_value(message)
-            .a11y_synthetic_children(|b| {
-                b.parent_node().set_live(gpui::accesskit::Live::Polite);
-            })
-            .child(gpui::Text::new_inaccessible(message.into()))
-    } else {
-        line.child(gpui::text!(message))
-    }
+        .text_color(rgb(if failed { p.danger } else { p.quiet }))
+        .when(failed, |el| el.font_weight(FontWeight::MEDIUM))
+        .role(Role::Status)
+        .aria_label(message)
+        .aria_value(value)
+        .a11y_synthetic_children(|b| {
+            b.parent_node().set_live(gpui::accesskit::Live::Polite);
+        })
+        .flex()
+        .min_w_0()
+        .gap(px(4.))
+        .child(
+            div()
+                .min_w_0()
+                .when(destination.is_some(), |el| el.flex_none())
+                .child(gpui::Text::new_inaccessible(message.into())),
+        )
+        .when_some(destination.and_then(Path::file_name), |el, basename| {
+            let basename = basename.to_string_lossy();
+            el.child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .child(gpui::Text::new_inaccessible(format!("· {basename}").into())),
+            )
+        })
 }
 
 fn caption_bounds(
@@ -780,54 +1175,63 @@ fn menu_trigger(chrome: super::chrome::Chrome, client: Pixels, trailing: bool) -
     } else {
         (chrome.new_left(), chrome.button + px(2. * ISLAND_INSET))
     };
-    Bounds::new(point(left, px(TOP)), size(width, px(GROUP)))
+    // Align horizontally with the island and use the inset control edge
+    // vertically, so the gap starts at the same edge as the menu trigger.
+    let inset = px(ISLAND_INSET);
+    Bounds::new(
+        point(left, px(TOP) + inset),
+        size(width, px(GROUP) - inset * 2.),
+    )
 }
 
 #[test]
-fn file_feedback_guidance_work_and_failure() {
-    use pell_views::operations::FileError;
-    use std::path::Path;
+fn standard_menus_only_contain_supported_commands_and_compact_status() {
+    use FileCommand::{New, Open, SaveAs};
+    use MenuItem::{Command, Details, Identity, Rule};
 
-    let guidance = FilePhase::Menu;
-    assert_eq!(feedback(&guidance, true), Some(text::HINT));
-    assert_eq!(feedback(&guidance, false), None);
-    assert_eq!(guidance.path(), None);
-
-    let path = Path::new("note.txt");
-    for (kind, progress, error) in [
-        (FileKind::Open, text::OPENING, FileError::Read),
-        (FileKind::SaveAs, text::SAVING, FileError::Exists),
+    assert_eq!(
+        menu_items([New, Open].into_iter(), false),
+        [Command(New), Command(Open)]
+    );
+    assert_eq!(
+        menu_items([SaveAs].into_iter(), true),
+        [Identity, Rule, Command(SaveAs), Rule, Details]
+    );
+    assert_eq!(
+        menu_items([New, Open, SaveAs].into_iter(), true),
+        [
+            Command(New),
+            Command(Open),
+            Rule,
+            Identity,
+            Rule,
+            Command(SaveAs),
+            Rule,
+            Details
+        ]
+    );
+    assert_eq!(feedback(&FilePhase::Menu), None);
+    for (error, fragment) in [
+        (FileError::Read, "Open failed · Check access"),
+        (FileError::Write, "Save failed · Try another location"),
+        (FileError::Exists, "Name taken · Choose a new name"),
+        (FileError::Invalid, "Unsupported control characters"),
+        (FileError::Stale, "Document changed · Check destination"),
     ] {
-        let working = FilePhase::Working {
-            kind,
-            path: path.to_owned(),
-        };
-        assert_eq!(feedback(&working, false), Some(progress));
-        assert_eq!(working.path(), Some(path));
-
-        let message = error.message();
-        let failed = FilePhase::Failed {
-            kind,
-            path: Some(path.to_owned()),
-            error,
-        };
-        assert_eq!(feedback(&failed, false), Some(message));
-        assert_eq!(failed.path(), Some(path));
+        assert_eq!(
+            feedback(&FilePhase::Failed {
+                kind: FileKind::SaveAs,
+                error,
+                path: Some("private/destination.txt".into()),
+            }),
+            Some(fragment)
+        );
     }
-
-    let picker_failure = FilePhase::Failed {
-        kind: FileKind::SaveAs,
-        error: FileError::Write,
-        path: None,
-    };
-    assert_eq!(feedback(&picker_failure, true), Some(text::WRITE));
-    assert_eq!(picker_failure.path(), None);
 }
 
 #[test]
 fn file_feedback_identical_retry_creates_a_fresh_status() {
     use gpui::Element;
-    use pell_views::operations::FileError;
 
     let render_failure = |attempt| {
         let failed = FilePhase::Failed {
@@ -837,8 +1241,9 @@ fn file_feedback_identical_retry_creates_a_fresh_status() {
         };
         feedback_line(
             attempt,
-            feedback(&failed, true).expect("failure feedback"),
+            feedback(&failed).expect("failure feedback"),
             matches!(failed, FilePhase::Failed { .. }),
+            None,
             Palette::for_scheme(pell_design::appearance::ColorScheme::Light),
         )
     };
@@ -851,9 +1256,30 @@ fn file_feedback_identical_retry_creates_a_fresh_status() {
         assert_eq!(line.a11y_role(), Some(Role::Status));
         let mut node = gpui::accesskit::Node::new(Role::Status);
         line.write_a11y_info(&mut node);
-        assert_eq!(node.label(), Some(text::EXISTS));
-        assert_eq!(node.value(), Some(text::EXISTS));
+        assert_eq!(node.label(), Some(text::NAME_TAKEN));
+        assert_eq!(node.value(), Some(text::NAME_TAKEN));
     }
+}
+
+#[test]
+fn saving_status_exposes_the_full_chosen_destination() {
+    let path = Path::new("projects/notes/chosen copy.txt");
+    let phase = FilePhase::Working {
+        kind: FileKind::SaveAs,
+        path: path.into(),
+    };
+    let line = feedback_line(
+        1,
+        feedback(&phase).expect("saving feedback"),
+        false,
+        phase.path(),
+        Palette::for_scheme(pell_design::appearance::ColorScheme::Light),
+    );
+    assert_eq!(line.a11y_role(), Some(Role::Status));
+    let mut node = gpui::accesskit::Node::new(Role::Status);
+    line.write_a11y_info(&mut node);
+    assert_eq!(node.label(), Some(text::SAVING));
+    assert_eq!(node.value(), Some("projects/notes/chosen copy.txt"));
 }
 
 #[test]
@@ -879,17 +1305,17 @@ fn popup_tracks_its_invoker_and_stays_inside_the_client() {
             assert_eq!(end.width(), px(220.));
             assert_eq!(
                 start.origin(px(180.)),
-                point(frame.new_left().max(px(10.)), plus.bottom() + px(6.))
+                point(frame.new_left().max(px(10.)), px(53.))
             );
             assert_eq!(
                 end.origin(px(180.)),
                 point(
                     client.width - frame.trailing.max(px(10.)) - end.width(),
-                    identity.bottom() + px(6.)
+                    px(53.)
                 )
             );
-            assert_eq!(plus.bottom(), px(51.));
-            assert_eq!(identity.bottom(), px(51.));
+            assert_eq!(plus.bottom(), px(47.));
+            assert_eq!(identity.bottom(), px(47.));
         }
     }
 }

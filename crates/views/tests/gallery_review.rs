@@ -68,6 +68,41 @@ fn approval_applies_only_the_displayed_preview_and_undoes_one_step() {
 }
 
 #[test]
+fn successive_approved_edits_undo_through_the_session_history() {
+    let mut example = Example::default();
+    let original = example.document(HARBOR).text;
+    let intermediate = "Meet at the harbor at noon.\n";
+    let final_text = "Meet at the harbor at one.\n";
+
+    for replacement in [intermediate, final_text] {
+        example.request(HARBOR);
+        let edit = example
+            .preview()
+            .expect("edit request is displayed")
+            .edit_target;
+        example
+            .edit_preview(HARBOR, &edit, replacement)
+            .expect("replacement fits the preview");
+        let decision = approve(&example);
+        assert_eq!(
+            example.activate(HARBOR, &decision).kind,
+            ResultKind::Applied
+        );
+        assert_eq!(example.document(HARBOR).text, replacement);
+    }
+
+    for expected in [intermediate, original.as_str()] {
+        let undo = example
+            .document(HARBOR)
+            .undo
+            .expect("a prior edit is available to undo");
+        assert_eq!(example.activate(HARBOR, &undo).kind, ResultKind::Undone);
+        assert_eq!(example.document(HARBOR).text, expected);
+    }
+    assert!(example.document(HARBOR).undo.is_none());
+}
+
+#[test]
 fn refresh_and_denial_retire_decisions_even_for_the_same_scope() {
     let mut example = Example::default();
     let original = example.document(HARBOR).text;

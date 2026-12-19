@@ -140,7 +140,6 @@ impl Report {
 struct Document {
     session: Session,
     granted: bool,
-    undo_available: bool,
 }
 
 impl Document {
@@ -178,7 +177,6 @@ impl Default for Example {
                 session: Session::bounded(copy::initial_text(target).into(), PREVIEW_LIMIT)
                     .expect("synthetic review fixture fits the preview limit"),
                 granted: false,
-                undo_available: false,
             }),
             pending: None,
             generation: Arc::new(()),
@@ -226,7 +224,9 @@ impl Example {
                 .granted
                 .then(|| self.decision(scope, Action::Revoke)),
             undo: document
-                .undo_available
+                .session
+                .document()
+                .can_undo()
                 .then(|| self.decision(scope, Action::Undo)),
         }
     }
@@ -329,7 +329,6 @@ impl Example {
                     Ok(outcome) => {
                         document.granted = true;
                         if outcome.delta().is_some() {
-                            document.undo_available = true;
                             ResultKind::Applied
                         } else {
                             ResultKind::NoChange
@@ -354,7 +353,6 @@ impl Example {
                 session
                     .apply(session.snapshot(), Edit::Undo)
                     .expect("current undo targets a synthetic session with an edit");
-                document.undo_available = false;
                 ResultKind::Undone
             }
         }

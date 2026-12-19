@@ -147,10 +147,15 @@ fn selected_segments_keep_a_tint_and_unselected_segments_stay_quiet() {
     use pell_views::presentation::{Content, Gallery, Presenter};
 
     let view = Presenter::gallery(Gallery::default()).present();
-    let Content::Gallery { themes, .. } = view.content else {
+    let Content::Gallery { appearance, .. } = view.content else {
         panic!("expected gallery controls");
     };
-    for (item, expected) in themes.iter().zip([ButtonKind::Selected, ButtonKind::Quiet]) {
+    for (item, expected) in appearance
+        .schemes
+        .controls
+        .iter()
+        .zip([ButtonKind::Selected, ButtonKind::Quiet])
+    {
         assert_eq!(control_kind(item, None), expected);
     }
 }

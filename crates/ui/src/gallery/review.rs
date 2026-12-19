@@ -3,7 +3,7 @@ mod actions;
 
 use super::{controls_scroll_insets, patterns::reveal_control};
 use crate::{
-    ControlId, Host, Palette, application,
+    Host, Palette, application,
     chrome::Chrome,
     field::{Event, TextField},
     heading, modal, surfaces,

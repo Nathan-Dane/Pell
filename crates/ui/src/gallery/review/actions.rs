@@ -1,7 +1,6 @@
 use crate::{ButtonKind, ControlId, Host, Palette, button, controls::keyboard_cue};
 use gpui::{
-    ClickEvent, Context, Div, KeyDownEvent, KeyboardButton, MouseButton, Stateful, Window,
-    prelude::*,
+    ClickEvent, Context, Div, KeyDownEvent, KeyboardButton, MouseButton, Stateful, prelude::*,
 };
 use pell_views::gallery_review::{Action, Decision, Target};
 

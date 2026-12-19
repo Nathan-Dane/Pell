@@ -53,7 +53,15 @@ impl Popup {
         if self.origin == Key::Files && matches!(self.kind, PopupKind::File(_)) {
             (strip + point(px(0.), px(6.)), None)
         } else {
-            (self.anchor, self.invoker_top)
+            let mut below = self.anchor;
+            if self.invoker_top.is_some() {
+                below.y = match self.origin {
+                    Key::Tab(_) => (below.y + px(8.)).max(strip.y),
+                    Key::Row(_) => below.y + px(6.),
+                    _ => below.y,
+                };
+            }
+            (below, self.invoker_top)
         }
     }
 }
@@ -579,19 +587,17 @@ fn menu_text_height(
 }
 
 fn menu_top(
-    anchor: Pixels,
+    below: Pixels,
     invoker_top: Option<Pixels>,
     top: Pixels,
     bottom: Pixels,
     height: Pixels,
 ) -> Pixels {
-    let gap = px(4.);
-    let below = anchor + if invoker_top.is_some() { gap } else { px(0.) };
     let last_top = (bottom - height).max(top);
     if below <= last_top {
         below.max(top)
     } else if let Some(above) = invoker_top
-        .map(|row_top| row_top - gap - height)
+        .map(|row_top| row_top - px(4.) - height)
         .filter(|above| *above >= top)
     {
         above
@@ -1157,13 +1163,49 @@ mod tests {
         let bottom = px(390.);
         let height = px(142.);
         assert_eq!(
-            menu_top(px(130.), Some(px(96.)), top, bottom, height),
+            menu_top(px(134.), Some(px(96.)), top, bottom, height),
             px(134.)
         );
         assert_eq!(
-            menu_top(px(330.), Some(px(296.)), top, bottom, height),
+            menu_top(px(336.), Some(px(296.)), top, bottom, height),
             px(150.)
         );
+    }
+
+    #[test]
+    fn roomy_menus_clear_the_tab_strip_and_files_rows() {
+        let scene = Workspace::with_focus(Default::default());
+        let view = scene.documents.view();
+        let tile = |origin, bottom, top, file| {
+            let menu = scene
+                .file_state
+                .library
+                .menu(&view, HarborNotes)
+                .expect("sample menu");
+            Popup {
+                origin,
+                anchor: point(px(16.), bottom),
+                invoker_top: Some(top),
+                kind: if file {
+                    PopupKind::File(menu)
+                } else {
+                    PopupKind::Row(menu)
+                },
+            }
+        };
+        let physical = |value: f32| px(value * 96. / 110.);
+        let strip = point(px(88.), physical(61.));
+        let tab = tile(Key::Tab(HarborNotes), physical(52.5), physical(17.), false);
+        let (below, top) = tab.placement_anchor(strip);
+        let y = menu_top(below.y, top, px(10.), physical(610.), physical(200.));
+        assert!(y >= physical(61.));
+
+        for file in [false, true] {
+            let row = tile(Key::Row(HarborNotes), physical(288.), physical(251.), file);
+            let (below, top) = row.placement_anchor(strip);
+            let y = menu_top(below.y, top, px(10.), physical(610.), physical(160.));
+            assert!(y >= physical(294.));
+        }
     }
 
     #[test]
@@ -1171,7 +1213,7 @@ mod tests {
         // Logical sizes for the minimum capture at 110 DPI.
         let physical = |value: f32| px(value * 96. / 110.);
         let y = menu_top(
-            physical(290.),
+            physical(290.) + px(6.),
             Some(physical(251.)),
             px(10.),
             physical(470.),

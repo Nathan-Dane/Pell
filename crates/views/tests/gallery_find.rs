@@ -135,6 +135,30 @@ fn workspace_marker_and_tab_return_preserve_independent_reading_state() {
 }
 
 #[test]
+fn workspace_edit_clamps_the_live_viewport_before_any_jump() {
+    let harbor = workspace_harbor();
+    let boundary = harbor.text.rfind("\n\n").expect("replaced paragraph") + 2;
+    let zoom = Zoom::default().larger().larger();
+    let mut find = Finder::new(harbor);
+    find.bind_reading(harbor, None);
+    let viewport = find.begin_viewport_report();
+    assert!(find.record_reading(&viewport, boundary + 12, None, zoom));
+
+    let revision = find.view().revision_target().expect("displayed revision");
+    let edit = find.simulate_edit(&revision).expect("edit live viewport");
+    assert_eq!(edit.reveal, Some(boundary));
+    let saved = find.view().reading_state();
+    assert_eq!(saved.anchor(), boundary);
+    assert_eq!(saved.zoom(), zoom);
+    assert!(find.view().back().is_none());
+    assert_eq!(
+        find.bind_reading(harbor, Some(saved)).reveal,
+        Some(boundary)
+    );
+    assert_eq!(find.view().reading_state().zoom(), zoom);
+}
+
+#[test]
 fn result_excerpts_keep_whole_context_words_and_mark_the_normalized_match() {
     let text = "Harbor walk · December 12\n\nThe wind eased before sunrise. Fifteen gulls gathered on the outer breakwater and moved into the  harbor as the tide turned.\n\nOn the next walk.";
     let mut finder = Finder::new(Document { text, outline: &[] });

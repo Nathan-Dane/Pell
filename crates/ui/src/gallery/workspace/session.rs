@@ -1,10 +1,31 @@
-use super::{Action, FindControl, Key, PanelMode, Scene, Workspace, docs, glyph::Glyph, large};
+use super::{
+    Action, FindControl, Key, PanelMode, Scene, Workspace, docs, glyph::Glyph, large, reading,
+};
 use crate::{ButtonKind, controls, modal, surfaces};
 use gpui::{Div, FontWeight, Pixels, Role, Stateful, Window, div, prelude::*, px};
-use pell_design::{appearance::SurfaceRole, placement::GROUP};
+use pell_design::appearance::{MENU_GROUP_GAP, SurfaceRole};
 
 const WARNING_HEIGHT: f32 = 44.;
 const WARNING_GAP: f32 = 6.;
+
+pub(super) fn sample_menu_width(client: Pixels, edge: Pixels) -> Pixels {
+    px(220.).min((client - 2. * edge).max(px(0.)))
+}
+
+fn sample_menu_bottom(warning: Pixels, island_inset: Pixels) -> Pixels {
+    warning + px(large::FOOTER_INSET + pell_design::CONTROL_HEIGHT + 6.) + 2. * island_inset
+}
+
+#[test]
+fn compact_warning_menu_leaves_six_pixels_and_room_for_keyboard_scrolling() {
+    let trigger_top = px(large::FOOTER_INSET + pell_design::CONTROL_HEIGHT) + px(8.) + px(50.);
+    let bottom = sample_menu_bottom(px(50.), px(4.));
+    assert_eq!(bottom - trigger_top, px(6.));
+    let available = px(390.) - px(96.) - bottom;
+    let row = px(pell_design::appearance::MENU_ROW_HEIGHT);
+    assert!(available >= row);
+    assert!(available < 8. * row);
+}
 
 impl Workspace {
     pub(super) fn sample_command_keys(&self) -> impl Iterator<Item = Key> {
@@ -16,6 +37,24 @@ impl Workspace {
         ]
         .into_iter()
         .flatten()
+        .chain(self.reading_commands().map(|(key, ..)| key))
+    }
+
+    fn reading_commands(&self) -> impl Iterator<Item = (Key, &'static str, bool, Action)> + '_ {
+        reading::Control::ALL
+            .into_iter()
+            .filter(|_| {
+                self.search.id == self.documents.view().active() && self.search.id.is_some()
+            })
+            .filter_map(|control| {
+                let (label, selected, command) = control.project(&self.search)?;
+                Some((
+                    Key::ReadingCommand(control),
+                    label,
+                    selected,
+                    Action::Reading(command),
+                ))
+            })
     }
 
     pub(super) fn sample_return(&self) -> Key {
@@ -108,30 +147,53 @@ impl Scene<'_, '_> {
         if !self.scene.sample_commands {
             return root;
         }
+        let (client, _, _) = self.scene.geometry.expect("rendered workspace geometry");
+        let sheet_top = px(96.);
+        let warning = self.scene.warning_band();
+        let inset = px(surfaces::recipe(self.p, SurfaceRole::Island).geometry.inset);
+        let footer = sample_menu_bottom(warning, inset);
+        let clearance = if sheet_end.is_some() {
+            sheet_top + warning + edge
+        } else {
+            top + footer
+        };
         let menu = modal::menu_card("sample-command-menu", self.p)
             .absolute()
-            .w(px(220.).min(client_width - 2. * edge))
+            .w(sample_menu_width(client_width, edge))
+            .max_h((client.height - clearance).max(px(0.)))
+            .track_scroll(&self.scene.sample_scroll)
             .when_some(sheet_end, |menu, end| {
-                menu.top(px(96.)).right(client_width - end + edge)
+                menu.top(sheet_top).right(client_width - end + edge)
             })
             .when(sheet_end.is_none(), |menu| {
-                menu.right(editor_right + edge)
-                    .bottom(self.scene.warning_band() + px(large::FOOTER_INSET + GROUP + 2.))
+                menu.right(editor_right + edge).bottom(footer)
             })
             .occlude()
             .role(Role::Dialog)
             .aria_label(docs::SAMPLE_COMMANDS)
             .a11y_synthetic_children(|builder| builder.parent_node().set_modal())
             .children(view.quit_sample().map(|quit| {
-                self.sample_command(Key::QuitSample, docs::QUIT_SAMPLE, Action::Decide(quit))
+                self.sample_command(
+                    Key::QuitSample,
+                    docs::QUIT_SAMPLE,
+                    false,
+                    Action::Decide(quit),
+                )
             }))
             .children(view.fail_checkpoint().map(|fail| {
                 self.sample_command(
                     Key::FailCheckpoint,
                     docs::FAIL_CHECKPOINT,
+                    false,
                     Action::Checkpoint(fail),
                 )
-            }));
+            }))
+            .children(self.scene.reading_commands().enumerate().map(
+                |(index, (key, label, selected, action))| {
+                    self.sample_command(key, label, selected, action)
+                        .when(index == 0, |row| row.mt(px(MENU_GROUP_GAP)))
+                },
+            ));
         self.with_escape(
             root.child(self.popup_backdrop(
                 top,
@@ -144,15 +206,30 @@ impl Scene<'_, '_> {
         )
     }
 
-    fn sample_command(&self, key: Key, label: &'static str, action: Action) -> Stateful<Div> {
+    fn sample_command(
+        &self,
+        key: Key,
+        label: &'static str,
+        selected: bool,
+        action: Action,
+    ) -> Stateful<Div> {
+        let kind = if selected {
+            ButtonKind::Selected
+        } else {
+            ButtonKind::Quiet
+        };
         let row = controls::menu_row(
             self.keyboard,
             self.cx,
             self.p,
             label,
             label,
-            ButtonKind::Quiet,
+            kind,
             &self.scene.focus[&key],
+        )
+        .when(
+            matches!(key, Key::ReadingCommand(reading::Control::Wrap)),
+            |row| row.aria_selected(selected),
         );
         self.action(row.child(label), key, action)
     }

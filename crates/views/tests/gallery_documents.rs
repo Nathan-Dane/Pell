@@ -9,6 +9,44 @@ fn order(collection: &Collection) -> Vec<DocumentId> {
 }
 
 #[test]
+fn opening_a_closed_sample_inserts_a_clean_row_and_keeps_background_focus() {
+    let mut collection = Collection::new(Sample::Many);
+    collection.update_harbor_modified("Edited Harbor");
+    let close = collection.view().close(HarborNotes).expect("Harbor row");
+    assert!(collection.activate(close));
+    let discard = collection
+        .view()
+        .close_confirmation()
+        .expect("edited Harbor")
+        .discard;
+    assert!(!collection.open_sample(HarborNotes, true));
+    assert!(collection.activate(discard));
+    let active = collection.view().active();
+    let stale = collection.view().close(Survey).expect("Survey row");
+    assert!(collection.open_sample(HarborNotes, false));
+    assert_eq!(collection.view().active(), active);
+    assert!(!collection.activate(stale));
+    assert!(!collection.open_sample(HarborNotes, true));
+    let harbor = collection
+        .view()
+        .rows()
+        .last()
+        .copied()
+        .expect("reopened Harbor");
+    assert_eq!(harbor.id, HarborNotes);
+    assert!(!harbor.modified);
+
+    let mut empty = Collection::new(Sample::Single);
+    let close = empty.view().close(HarborNotes).expect("clean Harbor");
+    assert!(empty.activate(close));
+    assert!(empty.open_sample(IslandNotes, false));
+    assert_eq!(empty.view().active(), Some(IslandNotes));
+    assert!(!empty.view().rows()[0].modified);
+    assert!(empty.open_sample(HarborNotes, true));
+    assert_eq!(empty.view().active(), Some(HarborNotes));
+}
+
+#[test]
 fn tab_and_overflow_names_preserve_full_title_origin_and_modified_state() {
     let mut many = Collection::new(Sample::Many);
     let view = many.view();

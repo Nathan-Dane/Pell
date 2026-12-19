@@ -10,6 +10,10 @@ pub use copy::{
     DISCARD_TITLE, DISCARD_WARNING, DISMISS_FILES, DISMISS_OVERFLOW, EMPTY, FILES, OPEN_DOCUMENTS,
     OPEN_TABS, RESET, RESIZE_FILES, WORKSPACE, files_title, modified_parent, open_documents_title,
 };
+pub use en::{
+    CLEAR_READING_SELECTION, RESET_ZOOM, SELECT_PASSAGE, SIMULATE_EDIT, WRAP_LINES, ZOOM_IN,
+    ZOOM_OUT,
+};
 pub use en::{FAIL_CHECKPOINT, QUIT_SAMPLE, SAMPLE_COMMANDS};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -178,6 +182,39 @@ impl Collection {
 
     pub fn view(&self) -> View<'_> {
         View { collection: self }
+    }
+
+    /// Insert a clean catalog sample, optionally making it the active tab.
+    pub fn open_sample(&mut self, id: DocumentId, activate: bool) -> bool {
+        if self.pending_close.is_some() || self.rows.iter().any(|row| row.id == id) {
+            return false;
+        }
+        let Some(row) = copy::ROWS.iter().find(|row| row.id == id) else {
+            return false;
+        };
+        self.rows.push(Row {
+            modified: false,
+            ..*row
+        });
+        if activate || self.active.is_none() {
+            self.active = Some(id);
+        }
+        self.generation = Arc::new(());
+        true
+    }
+
+    /// Compare the accepted synthetic revision with the original Harbor text.
+    pub fn update_harbor_modified(&mut self, text: &str) {
+        if self.pending_close.is_none()
+            && self.active == Some(DocumentId::HarborNotes)
+            && let Some(row) = self
+                .rows
+                .iter_mut()
+                .find(|row| row.id == DocumentId::HarborNotes)
+        {
+            row.modified = row.body() != text;
+            self.generation = Arc::new(());
+        }
     }
 
     /// Apply a decision from the current display of this collection.

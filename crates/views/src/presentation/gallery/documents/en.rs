@@ -2,6 +2,13 @@ use super::Sample;
 
 pub const QUIT_SAMPLE: &str = "Quit sample";
 pub const SAMPLE_COMMANDS: &str = "Sample commands";
+pub const SIMULATE_EDIT: &str = "Simulate Harbor edit";
+pub const SELECT_PASSAGE: &str = "Select sample passage";
+pub const CLEAR_READING_SELECTION: &str = "Clear selection";
+pub const WRAP_LINES: &str = "Wrap lines";
+pub const ZOOM_IN: &str = "Zoom in";
+pub const ZOOM_OUT: &str = "Zoom out";
+pub const RESET_ZOOM: &str = "Reset zoom";
 pub const QUIT_TITLE: &str = "Discard changes before quitting?";
 pub const DISCARD_AND_QUIT: &str = "Discard and quit";
 pub const DISCARD_AND_CONTINUE: &str = "Discard and continue";

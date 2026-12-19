@@ -50,6 +50,7 @@ enum Key {
     QuitSample,
     FailCheckpoint,
     RetryCheckpoint,
+    ReadingCommand(reading::Control),
     Find(FindControl),
 }
 
@@ -71,6 +72,7 @@ enum Action {
     OpenSampleCommands,
     DismissSampleCommands,
     Checkpoint(Decision),
+    Reading(reading::Command),
 }
 
 fn header_dismissal(overflow: bool, files: PanelMode) -> Option<(Key, Action)> {
@@ -202,6 +204,7 @@ pub(crate) struct Workspace {
     overflow_anchor: Option<gpui::Pixels>,
     invoking: Option<Key>,
     sample_commands: bool,
+    sample_scroll: ScrollHandle,
     press: Option<Press>,
     last_reveal: Option<Reveal>,
     warning_result_reveal: Option<Key>,
@@ -257,6 +260,7 @@ impl Workspace {
                 Key::FailCheckpoint,
                 Key::RetryCheckpoint,
             ])
+            .chain(reading::Control::ALL.map(Key::ReadingCommand))
             .chain(finder::controls());
         let focus = keys
             .map(|key| (key, cx.focus_handle().tab_stop(true)))
@@ -284,6 +288,7 @@ impl Workspace {
             overflow_anchor: None,
             invoking: None,
             sample_commands: false,
+            sample_scroll: ScrollHandle::new(),
             press: None,
             last_reveal: None,
             warning_result_reveal: None,
@@ -363,6 +368,11 @@ impl Workspace {
         let view = self.documents.view();
         if let Some(keys) = self.foreground_focus_keys(&view) {
             let key = cycle_focus(&keys, self.focused_key(window), reverse);
+            if self.sample_commands
+                && let Some(index) = keys.iter().position(|&item| item == key)
+            {
+                self.sample_scroll.scroll_to_item(index);
+            }
             window.focus(&self.focus[&key], cx);
             return true;
         }
@@ -450,6 +460,7 @@ impl Workspace {
             }
             Action::OpenSampleCommands => {
                 self.sample_commands = true;
+                self.sample_scroll.set_offset(gpui::point(px(0.), px(0.)));
                 self.pending = Some(Destination::Control(Key::QuitSample));
             }
             Action::DismissSampleCommands => {
@@ -522,7 +533,10 @@ impl Workspace {
             Action::RevealFileClose(id) => {
                 self.pending = Some(Destination::Document(Focus::Row(id), origin));
             }
-            Action::Find(_) | Action::LargePresentation | Action::LargeSearch(_) => {
+            Action::Find(_)
+            | Action::LargePresentation
+            | Action::LargeSearch(_)
+            | Action::Reading(_) => {
                 unreachable!("Find and presentation actions have their own effects")
             }
         }
@@ -744,6 +758,43 @@ fn display_scroll(live: &ScrollHandle, passive: bool) -> ScrollHandle {
     }
 }
 
+fn quick_find_width(room: Pixels) -> Pixels {
+    room.min(px(316.))
+}
+
+fn quick_find_overlaps_commands(
+    pane: Pixels,
+    clearance: Pixels,
+    edge: Pixels,
+    client: Pixels,
+) -> bool {
+    let quick_right = clearance + quick_find_width((pane - 2. * clearance).max(px(0.)));
+    let menu_left = pane - edge - session::sample_menu_width(client, edge);
+    quick_right > menu_left
+}
+
+#[test]
+fn commands_hide_quick_find_only_where_their_footprints_intersect() {
+    assert!(quick_find_overlaps_commands(
+        px(430.),
+        px(10.),
+        px(4.),
+        px(430.)
+    ));
+    assert!(!quick_find_overlaps_commands(
+        px(930.),
+        px(14.),
+        px(14.),
+        px(930.)
+    ));
+    assert!(quick_find_overlaps_commands(
+        px(430.),
+        px(14.),
+        px(14.),
+        px(930.)
+    ));
+}
+
 fn footer_width(
     inset: Pixels,
     labels: &[&str],
@@ -833,12 +884,45 @@ impl Host {
                 return;
             };
             scene.finish_find(effect, window, cx);
+            if origin == Key::Find(FindControl::Back)
+                && scene.search.large.is_none()
+                && let Some(offset) = effect.reveal
+            {
+                scene.search.reading.restore_back(offset);
+            }
             scene.epoch += 1;
             scene.interrupt_drag(window, cx);
             cx.notify();
             return;
         }
         match action {
+            Action::Reading(command) => {
+                let editing = matches!(command, reading::Command::Edit(_));
+                let Some(mut effect) = scene.search.change_reading(command) else {
+                    return;
+                };
+                scene.sample_commands = false;
+                if editing {
+                    scene
+                        .documents
+                        .update_harbor_modified(scene.search.view().text());
+                    scene.warning_result_reveal = None;
+                    scene.retire_find_field(window, cx);
+                    effect.focus = match scene.search.view().surface() {
+                        finder::copy::Surface::Closed => None,
+                        finder::copy::Surface::Quick => Some(finder::copy::Focus::QuickQuery),
+                        finder::copy::Surface::Results => Some(finder::copy::Focus::ResultsQuery),
+                    };
+                }
+                scene.finish_find(effect, window, cx);
+                if scene.pending.is_none() {
+                    scene.pending = Some(Destination::Control(Key::SampleCommands));
+                }
+                scene.epoch += 1;
+                scene.interrupt_drag(window, cx);
+                cx.notify();
+                return;
+            }
             Action::LargePresentation => {
                 scene.search.toggle_raw();
                 scene.epoch += 1;
@@ -919,7 +1003,10 @@ impl Host {
             scene.files_open.then_some(scene.files.preferred),
         );
         let reflow = scene.editor_bounds.replace(layout.editor) != Some(layout.editor);
-        let reading = workspace::reading(client_width.into(), layout.editor.width());
+        let mut reading = workspace::reading(client_width.into(), layout.editor.width());
+        let zoom = scene.search.view().reading_state().zoom().factor();
+        reading.text *= zoom;
+        reading.title *= zoom;
         let quick = scene.search.view().surface() == finder::copy::Surface::Quick;
         let menu_top = px(TOP + GROUP + 2.);
         let guide = px(reading.top);
@@ -1060,7 +1147,8 @@ impl Host {
             && quick
             && !contained
             && px(layout.editor.width()) <= px(pell_design::placement::COMPACT_WIDTH);
-        let reading_bottom = if scene.search.large.is_some() || warning_quick {
+        let large_reading = scene.search.large.is_some();
+        let reading_bottom = {
             let quick_layout = (quick && !contained).then(|| {
                 (
                     crate::surfaces::recipe(p, pell_design::appearance::SurfaceRole::Menu)
@@ -1070,27 +1158,51 @@ impl Host {
                 )
             });
             large::reading_bottom(height, quick_layout)
-        } else {
-            guide
         };
-        let reveal_guide = if warning_quick {
+        let reveal_guide = if !large_reading {
+            px(0.)
+        } else if warning_quick {
             reading::quick_find_reveal_guide(guide, reading_bottom, px(1.57 * reading.text))
         } else {
             guide
         };
-        let reading_height = if warning_quick {
+        let reading_height = if !large_reading || warning_quick {
             reading_bottom.max(px(0.))
         } else {
             height
         };
-        let end_clearance = reading::end_clearance(
-            reading_height,
-            if warning_quick {
-                reveal_guide
-            } else {
-                reading_bottom
-            },
-        );
+        let end_clearance = if large_reading {
+            reading::end_clearance(
+                reading_height,
+                if warning_quick {
+                    reveal_guide
+                } else {
+                    reading_bottom
+                },
+            )
+        } else {
+            px(0.)
+        };
+        let reading_top = if large_reading {
+            px(0.)
+        } else {
+            guide.max(client_start + px(8.))
+        };
+        let unwrapped = !scene.search.wrap;
+        let pane_left = editor_left + if unwrapped { px(reading.left) } else { px(0.) };
+        let pane_right = if unwrapped {
+            (client_width - pane_left - px(reading.width)).max(editor_right)
+        } else {
+            editor_right
+        };
+        let current_match = (!large_reading)
+            .then(|| {
+                scene
+                    .search
+                    .highlights()
+                    .find_map(|(range, current)| current.then_some(range))
+            })
+            .flatten();
         let raw = scene
             .search
             .large
@@ -1107,13 +1219,16 @@ impl Host {
         let page = div()
             .id("workspace-reading")
             .absolute()
-            .left(editor_left)
-            .right(editor_right)
-            .top_0()
-            .bottom(window.viewport_size().height - reading_height)
+            .left(pane_left)
+            .right(pane_right)
+            .top(reading_top)
+            .bottom(window.viewport_size().height - reading_height.max(reading_top))
             .flex()
             .flex_col()
             .overflow_y_scroll()
+            .when(!scene.search.wrap, |page| {
+                page.overflow_x_scroll().items_start()
+            })
             .when(show_find, |page| {
                 page.track_scroll(&display_scroll(&scene.search.reading.scroll, passive))
             })
@@ -1140,14 +1255,38 @@ impl Host {
             })
             .child(
                 div()
-                    .w(px(reading.width))
-                    .ml(px(reading.left))
+                    .min_w(px(reading.width))
+                    .when(scene.search.wrap, |content| content.w(px(reading.width)))
+                    .ml(if unwrapped { px(0.) } else { px(reading.left) })
                     .flex_none()
-                    .pt(raw.as_ref().map_or(guide, |raw| raw.top))
+                    .pt(raw
+                        .as_ref()
+                        .map_or(if large_reading { guide } else { px(0.) }, |raw| raw.top))
                     .child(document),
             )
             .child(div().h(end_clearance).flex_none());
-        let root = viewport::mount(root, page)
+        // The text clip leaves room for stationary controls. Keep the pane's
+        // wheel target across the gutters and the gaps around those controls.
+        let renderer = div().absolute().inset_0().child(page).when(
+            !large_reading && !passive && !contained,
+            |pane| {
+                let scroll = scene.search.reading.scroll.clone();
+                pane.left(editor_left)
+                    .right(editor_right)
+                    .on_scroll(move |event, window, _| {
+                        if !scroll.bounds().contains(&event.position)
+                            && reading::scroll_margin(
+                                &scroll,
+                                event.delta.pixel_delta(window.line_height()),
+                                unwrapped,
+                            )
+                        {
+                            window.refresh();
+                        }
+                    })
+            },
+        );
+        let root = viewport::mount(root, renderer)
             .when(!passive, |root| {
                 root.child(
                     scene
@@ -1156,7 +1295,10 @@ impl Host {
                         .observe(
                             paragraphs,
                             reveal_guide,
-                            warning_quick.then_some(px(1.57 * reading.text)),
+                            !large_reading || warning_quick,
+                            unwrapped,
+                            current_match,
+                            !large_reading,
                         )
                         .absolute()
                         .size(px(0.)),
@@ -1246,15 +1388,27 @@ impl Host {
                             .child(ui.samples(compact_samples)),
                     ),
             )
-            .when(active.is_some() && quick && show_find, |root| {
-                root.child(
-                    div()
-                        .absolute()
-                        .left(editor_left + clearance)
-                        .bottom(bottom + px(GROUP + large::FOOTER_GAP))
-                        .child(ui.quick_find(room)),
-                )
-            })
+            .when(
+                active.is_some()
+                    && quick
+                    && show_find
+                    && !(scene.sample_commands
+                        && quick_find_overlaps_commands(
+                            px(layout.editor.width()),
+                            clearance,
+                            edge,
+                            client_width,
+                        )),
+                |root| {
+                    root.child(
+                        div()
+                            .absolute()
+                            .left(editor_left + clearance)
+                            .bottom(bottom + px(GROUP + large::FOOTER_GAP))
+                            .child(ui.quick_find(room)),
+                    )
+                },
+            )
             .when(active.is_some() && show_find, |root| {
                 root.child(
                     ui.position_markers()
@@ -1262,7 +1416,7 @@ impl Host {
                         .right(editor_right + px(15.))
                         .top(px(reading.top))
                         .bottom(px(90.) + warning_band)
-                        .w(px(6.)),
+                        .w(px(16.)),
                 )
             })
         });
@@ -1628,28 +1782,35 @@ impl Scene<'_, '_> {
                     )
                 });
         };
-        let (title, body) = reading_content(row);
+        let source = self.scene.search.document_text(row);
+        let (title, body) = reading_content(source);
         let heading_name = title;
-        let (title, layout) = self.search_text(row.body(), title);
+        let (title, layout) = self.search_text(source, title);
         paragraphs.push(layout);
-        let mut identity = div().flex().items_start().justify_between().gap_2().child(
-            div()
-                .id("workspace-document-heading")
-                .role(Role::Heading)
-                .aria_level(1)
-                .aria_label(heading_name)
-                .child(title)
-                .min_w_0()
-                .font_weight(FontWeight::MEDIUM)
-                .text_size(px(reading.title))
-                .line_height(px(1.14 * reading.title)),
-        );
+        let mut identity = div()
+            .max_w(px(reading.width))
+            .flex()
+            .items_start()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .id("workspace-document-heading")
+                    .role(Role::Heading)
+                    .aria_level(1)
+                    .aria_label(heading_name)
+                    .child(reading::WholeLines::new(title))
+                    .min_w_0()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_size(px(reading.title))
+                    .line_height(px(1.14 * reading.title)),
+            );
         let single = view.rows().len() == 1;
         if single && let Some(decision) = view.close(row.id) {
             identity = identity.child(self.close(Key::SingleClose(row.id), row, decision));
         }
         div()
-            .w_full()
+            .when(self.scene.search.wrap, |document| document.w_full())
             .font_family("Georgia")
             .flex()
             .flex_col()
@@ -1683,9 +1844,11 @@ impl Scene<'_, '_> {
                     .line_height(px(1.57 * reading.text))
                     .gap(px(1.02 * reading.text))
                     .children(body.map(|fragment| {
-                        let (text, layout) = self.search_text(row.body(), fragment);
+                        let (text, layout) = self.search_text(source, fragment);
                         paragraphs.push(layout);
-                        div().child(text)
+                        div()
+                            .when(!self.scene.search.wrap, |line| line.whitespace_nowrap())
+                            .child(reading::WholeLines::new(text))
                     })),
             )
     }
@@ -1722,8 +1885,8 @@ impl Scene<'_, '_> {
     }
 }
 
-fn reading_content(row: Row) -> (&'static str, impl Iterator<Item = &'static str>) {
-    let (title, body) = row.body().split_once('\n').unwrap_or((row.body(), ""));
+fn reading_content(text: &'static str) -> (&'static str, impl Iterator<Item = &'static str>) {
+    let (title, body) = text.split_once('\n').unwrap_or((text, ""));
     (
         title,
         body.trim_start_matches('\n')
@@ -1762,7 +1925,7 @@ fn closing_to_the_dirty_duplicate_keeps_its_singleton_identity() {
 fn reading_uses_the_first_line_once_and_keeps_body_paragraph_breaks() {
     let documents = Collection::new(Sample::Many);
     let view = documents.view();
-    let (title, body) = reading_content(view.rows()[0]);
+    let (title, body) = reading_content(view.rows()[0].body());
     assert_eq!(title, "Harbor walk · December 12");
     let paragraphs: Vec<_> = body.collect();
     assert_eq!(paragraphs.len(), 2);
@@ -1771,7 +1934,7 @@ fn reading_uses_the_first_line_once_and_keeps_body_paragraph_breaks() {
             .iter()
             .all(|paragraph| !paragraph.contains(title))
     );
-    let (title, body) = reading_content(view.rows()[3]);
+    let (title, body) = reading_content(view.rows()[3].body());
     assert_eq!(title, "Date,Time,Level (m),Direction");
     assert_eq!(body.count(), 1);
 }
@@ -2328,6 +2491,32 @@ fn checkpoint_and_quit_restore_find_after_cancel_in_a_crowded_workspace() {
             .range,
         match_range
     );
+}
+
+#[test]
+fn compact_sample_menu_includes_reset_zoom_after_the_warning_commands() {
+    let mut scene = Workspace::with_focus(HashMap::new());
+    let row = scene.documents.view().rows()[0];
+    scene.search.id = Some(row.id);
+    scene.search.finder.bind_reading(row.find_document(), None);
+    scene
+        .search
+        .change_reading(reading::Command::ZoomIn)
+        .expect("zoom");
+    let warning = scene
+        .documents
+        .view()
+        .fail_checkpoint()
+        .expect("simulate warning");
+    assert!(scene.change(Action::Checkpoint(warning), Key::FailCheckpoint));
+    assert!(scene.change(Action::OpenSampleCommands, Key::SampleCommands));
+    let keys = scene
+        .foreground_focus_keys(&scene.documents.view())
+        .expect("sample commands");
+    let reset = Key::ReadingCommand(reading::Control::ResetZoom);
+    assert_eq!(keys.last(), Some(&reset));
+    assert_eq!(cycle_focus(&keys, Some(Key::QuitSample), true), reset);
+    assert!(scene.accepts(scene.epoch, reset));
 }
 
 #[test]

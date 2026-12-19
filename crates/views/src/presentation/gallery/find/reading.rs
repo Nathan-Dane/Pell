@@ -15,6 +15,15 @@ pub struct State {
 }
 
 impl State {
+    /// Text of this saved synthetic revision, including when its tab is inactive.
+    pub fn text(self) -> &'static str {
+        if self.edited {
+            HARBOR_EDITED
+        } else {
+            self.base
+        }
+    }
+
     pub fn anchor(self) -> usize {
         self.anchor
     }

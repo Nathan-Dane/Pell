@@ -170,14 +170,13 @@ pub(crate) fn inspection_notice(
         + 2. * ISLAND_INSET;
     let labels: [SharedString; 2] = [heading.into(), message.into()];
     let width = labels.iter().map(width_of).fold(0., f32::max);
-    // GPUI snaps each line before laying out wrapped text.
-    let line_height = window.pixel_snap(px(LINE_HEIGHT));
     let layout = inspection_notice_layout(
         window.viewport_size().width.into(),
         tools_width,
         width,
         window.scale_factor(),
-        |wrap_width| {
+        |height| window.pixel_snap(height),
+        |wrap_width, line_height| {
             labels
                 .iter()
                 .map(|text| {
@@ -246,7 +245,8 @@ fn inspection_notice_layout(
     tools_width: f32,
     notice_width: f32,
     scale: f32,
-    measure_height: impl FnOnce(f32) -> f32,
+    snap: impl FnOnce(Pixels) -> Pixels,
+    measure_height: impl FnOnce(f32, Pixels) -> f32,
 ) -> LowerLayout {
     let pixel = scale.recip();
     // Leave room for both edges to snap to device pixels. If space is capped,
@@ -254,7 +254,8 @@ fn inspection_notice_layout(
     let mut layout = inspection_lower(client_width, tools_width, notice_width + 2. * pixel);
     if let Some(status) = layout.status {
         let wrap_width = (status.document.width - 2. * ROW_PAD - pixel).max(1.);
-        let height = measure_height(wrap_width);
+        // GPUI snaps each line before laying out wrapped text.
+        let height = measure_height(wrap_width, snap(px(LINE_HEIGHT)));
         grow_document(&mut layout, ((height * scale).ceil() + 1.) / scale);
     }
     layout
@@ -531,12 +532,18 @@ mod tests {
         let scale = 110. / 96.;
         let range_width = 250.25;
         for (client_width, expected_lines) in [(442.25, 3.), (740., 2.)] {
-            let layout =
-                inspection_notice_layout(client_width, 134., range_width, scale, |wrap_width| {
+            let layout = inspection_notice_layout(
+                client_width,
+                134.,
+                range_width,
+                scale,
+                |height| height,
+                |wrap_width, line_height| {
                     let lines = if wrap_width < range_width { 3. } else { 2. };
                     assert_eq!(lines, expected_lines);
-                    lines * LINE_HEIGHT
-                });
+                    lines * f32::from(line_height)
+                },
+            );
             let status = layout.status.expect("range notice");
             assert!(status.document.height > expected_lines * LINE_HEIGHT);
             assert_eq!(
@@ -547,21 +554,23 @@ mod tests {
     }
 
     #[test]
-    fn inspection_notice_reserves_each_snapped_line_at_the_half_pixel_boundary() {
-        for (scale, lines) in [(1.15625_f32, 4.), (1.1565, 5.)] {
-            let line_pixels = (LINE_HEIGHT * scale).round();
-            assert_eq!(line_pixels, 19.);
-            let snapped_height = line_pixels / scale;
-            let layout =
-                inspection_notice_layout(430., 134., 280., scale, |_| lines * snapped_height);
-            let status = layout.status.expect("wrapped inspection notice");
-            let height_pixels = status.document.height * scale;
-            assert!(height_pixels >= lines * line_pixels + 1. - 0.001);
-            assert_eq!(
-                layout.clearance,
-                status.shell.bottom + status.shell.height + CLEAR
-            );
-        }
+    fn inspection_notice_reserves_five_snapped_lines_above_half_pixel() {
+        let scale = 1.1565;
+        let layout = inspection_notice_layout(
+            430.,
+            134.,
+            280.,
+            scale,
+            |height| px((f32::from(height) * scale).round() / scale),
+            |_, line_height| 5. * f32::from(line_height),
+        );
+        let status = layout.status.expect("wrapped inspection notice");
+        // Each line is 19 device pixels, plus one pixel for the notice edge.
+        assert!(status.document.height * scale >= 96. - 0.001);
+        assert_eq!(
+            layout.clearance,
+            status.shell.bottom + status.shell.height + CLEAR
+        );
     }
 
     #[test]

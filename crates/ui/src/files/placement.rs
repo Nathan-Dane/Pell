@@ -73,7 +73,6 @@ impl Fit {
 
 /// Keep the card in the normal tree and position it after GPUI measures its
 /// wrapped contents at the constrained width and maximum available height.
-#[derive(IntoElement)]
 pub(super) struct PlacedCard {
     fit: Fit,
     card: AnyElement,

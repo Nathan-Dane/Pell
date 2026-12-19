@@ -336,6 +336,21 @@ fn assert_foregrounds(theme: Theme, background: u32) {
 }
 
 #[test]
+fn decisions_use_the_study_scrim_and_attention_wash() {
+    for (scheme, wash) in [
+        (ColorScheme::Light, 0xf0ac3421),
+        (ColorScheme::Dark, 0xf0ac3426),
+    ] {
+        let theme = Theme {
+            scheme,
+            ..Theme::default()
+        };
+        assert_eq!(theme.decision_scrim(), Color::hex(0x192d491f));
+        assert_eq!(theme.attention_wash(), Color::hex(wash));
+    }
+}
+
+#[test]
 fn solid_fallback_uses_the_effective_fills_and_sizes() {
     use SurfaceRole::*;
 

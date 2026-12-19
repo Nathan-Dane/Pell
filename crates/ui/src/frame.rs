@@ -5,7 +5,7 @@ mod status;
 use super::viewport::mount;
 pub(super) use super::viewport::{CLEAR, Insets};
 use super::{Host, Icon, Palette, Screen, application, island, surfaces};
-use gpui::{Context, Div, Stateful, Window, div, prelude::*, px, rgb};
+use gpui::{Bounds, Context, Div, Pixels, Stateful, Window, div, point, prelude::*, px, rgb, size};
 pub(super) use interaction::{AccessibleFocus, Press, document_button};
 pub(super) use note::NoteFocus;
 use pell_design::appearance::SurfaceRole;
@@ -22,6 +22,41 @@ fn document_insets(width: f32, has_view: bool, lower: placement::LowerLayout) ->
     let mut insets = placement::document(width, has_view, HISTORY_WIDTH, 0., 0.).insets;
     lower.apply_clearance(&mut insets);
     insets.into()
+}
+
+fn caption_mask(
+    caption: pell_platform::Caption,
+    chrome: super::chrome::Chrome,
+    width: Pixels,
+) -> Option<Bounds<Pixels>> {
+    use pell_platform::Caption;
+    match caption {
+        Caption::System => None,
+        Caption::TrafficLights => Some(Bounds::new(
+            point(px(0.), px(0.)),
+            size(chrome.leading, chrome.depth),
+        )),
+        Caption::Overlay { right, height } => Some(Bounds::new(
+            point(width - right, px(0.)),
+            size(right, height),
+        )),
+    }
+}
+
+pub(super) fn passive_clearance(
+    caption: Option<Bounds<Pixels>>,
+    viewport: Bounds<Pixels>,
+    side: Pixels,
+    content_top: Pixels,
+) -> Pixels {
+    let Some(caption) = caption else {
+        return px(0.);
+    };
+    if viewport.left() + side >= caption.right() || viewport.right() - side <= caption.left() {
+        return px(0.);
+    }
+    let visible_top = content_top.max(viewport.top());
+    (caption.bottom() + px(4.) - visible_top).max(px(0.))
 }
 
 impl Host {
@@ -79,6 +114,35 @@ impl Host {
             lower,
         );
         insets.clear_top(chrome.depth);
+        if let Some(dialog) = &self.dialog {
+            let client = window.viewport_size();
+            let caption = caption_mask(self.caption, chrome, client.width);
+            let body = if let Some(lines) = lines {
+                self.note_paint_only(
+                    p,
+                    lines,
+                    insets,
+                    caption,
+                    Bounds::new(point(px(0.), px(0.)), client),
+                    dialog.note_backdrop_offset.clone(),
+                )
+                .into_any_element()
+            } else {
+                self.editor
+                    .paint_only(input.expect("current source"), insets, caption)
+                    .into_any_element()
+            };
+            // Share the live frame's placement and clipping without mounting
+            // focus handles, status nodes or commands beneath the decision.
+            let root = surfaces::paint(
+                div().id("document-backdrop"),
+                surfaces::recipe(p, SurfaceRole::Window),
+            )
+            .size_full()
+            .text_color(rgb(p.ink))
+            .text_size(px(pell_design::BODY_SIZE));
+            return mount(root, body);
+        }
         let body = if let Some(lines) = lines {
             self.note(p, lines, insets, window, cx)
         } else {
@@ -204,6 +268,29 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn passive_clearance_translates_only_the_intersecting_content_column() {
+        let client = Bounds::new(point(px(0.), px(0.)), size(px(430.), px(390.)));
+        let caption = Some(Bounds::new(
+            point(px(300.), px(0.)),
+            size(px(130.), px(32.)),
+        ));
+        assert_eq!(
+            passive_clearance(caption, client, px(16.), px(25.5)),
+            px(10.5)
+        );
+        assert_eq!(passive_clearance(caption, client, px(16.), px(37.)), px(0.));
+        assert_eq!(
+            passive_clearance(caption, client, px(140.), px(25.5)),
+            px(0.)
+        );
+        assert_eq!(
+            passive_clearance(caption, client, px(16.), px(-20.5)),
+            px(36.)
+        );
+        assert_eq!(passive_clearance(None, client, px(16.), px(0.)), px(0.));
+    }
 
     #[test]
     fn caption_exclusions_leave_the_full_client_measure_intact() {

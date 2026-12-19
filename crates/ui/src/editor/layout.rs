@@ -1,9 +1,9 @@
 use super::{Anchor, Editor, Insets, SourceInput, at, line_height};
 use crate::Palette;
-use crate::frame::CLEAR;
+use crate::frame::{CLEAR, passive_clearance};
 use gpui::{
-    App, Bounds, Pixels, Point, ShapedLine, TextAlign, TextRun, Window, fill, font, point, px, rgb,
-    size,
+    App, Bounds, ContentMask, Pixels, Point, ShapedLine, TextAlign, TextRun, Window, fill, font,
+    point, px, rgb, size,
 };
 
 use pell_views::presentation::{SourceBinding, SourceRow, source_rows};
@@ -206,6 +206,7 @@ pub(super) struct Layout {
     pub offset: Point<Pixels>,
     height: Pixels,
     pub maximum: Point<Pixels>,
+    paint_clearance: Pixels,
 }
 
 impl Layout {
@@ -215,6 +216,26 @@ impl Layout {
         input: &SourceInput,
         bounds: Bounds<Pixels>,
         editor: &Editor,
+        window: &Window,
+    ) -> Self {
+        Self::with_viewport(
+            input,
+            bounds,
+            editor.insets,
+            editor.offset,
+            editor.offset_metrics,
+            tracked_caret(editor.track_caret, input),
+            window,
+        )
+    }
+
+    pub(super) fn with_viewport(
+        input: &SourceInput,
+        bounds: Bounds<Pixels>,
+        insets: Insets,
+        offset: Point<Pixels>,
+        offset_metrics: Option<ReadingPosition>,
+        tracked_byte: Option<usize>,
         window: &Window,
     ) -> Self {
         let palette = crate::window_palette(window);
@@ -247,7 +268,6 @@ impl Layout {
                 Row { source, line }
             })
             .collect::<Vec<_>>();
-        let insets = editor.insets;
         let width = rows
             .iter()
             .map(|row| row.line.width)
@@ -262,20 +282,24 @@ impl Layout {
             insets,
             maximum,
             height,
-            offset: editor.offset,
+            offset,
+            paint_clearance: px(0.),
         };
-        if let Some(previous) = editor.offset_metrics {
-            layout.offset.y = previous.resolve(
-                editor.offset.y,
-                input,
-                insets.start - insets.above,
-                height,
-                || layout.row(input.viewport.reading.byte),
-            );
+        if let Some(previous) = offset_metrics {
+            layout.offset.y =
+                previous.resolve(offset.y, input, insets.start - insets.above, height, || {
+                    layout.row(input.viewport.reading.byte)
+                });
         }
-        let caret = tracked_caret(editor.track_caret, input).map(|byte| layout.position(byte));
+        let caret = tracked_byte.map(|byte| layout.position(byte));
         layout.offset = scroll_position(layout.offset, maximum, bounds, insets, caret, height);
         layout
+    }
+
+    pub(super) fn clear_passive_caption(mut self, mask: Option<Bounds<Pixels>>) -> Self {
+        self.paint_clearance =
+            passive_clearance(mask, self.bounds, self.insets.side, self.origin(0).y);
+        self
     }
 
     pub(super) fn reading_position(&self, binding: SourceBinding) -> (ReadingPosition, Anchor) {
@@ -423,14 +447,7 @@ impl Layout {
                 window.paint_quad(fill(rect, rgb(self.palette.selection)));
             }
         }
-        for (i, row) in self.rows.iter().enumerate() {
-            let pos = self.origin(i);
-            if pos.y + self.height > self.bounds.top() && pos.y < self.bounds.bottom() {
-                row.line
-                    .paint(pos, self.height, TextAlign::Left, None, window, cx)
-                    .expect("paint shaped sample line");
-            }
-        }
+        self.paint_text(window, cx);
         if let Some(mark) = &input.marked {
             for rect in self.rects(mark.clone()) {
                 window.paint_quad(fill(
@@ -449,12 +466,41 @@ impl Layout {
             ));
         }
     }
+
+    pub(super) fn paint_text(&self, window: &mut Window, cx: &mut App) {
+        let shift = point(px(0.), self.paint_clearance);
+        let clip = (self.paint_clearance > px(0.)).then(|| ContentMask {
+            bounds: Bounds::new(self.bounds.origin + shift, self.bounds.size),
+        });
+        window.with_content_mask(clip, |window| {
+            for (i, row) in self.rows.iter().enumerate() {
+                let pos = self.origin(i);
+                if pos.y + self.height > self.bounds.top()
+                    && pos.y + self.paint_clearance < self.bounds.bottom()
+                {
+                    row.line
+                        .paint(pos + shift, self.height, TextAlign::Left, None, window, cx)
+                        .expect("paint shaped sample line");
+                }
+            }
+        });
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use pell_design::SOURCE_LINE_HEIGHT as HEIGHT;
+
+    #[test]
+    fn passive_viewport_preserves_the_reading_offset_until_it_needs_clamping() {
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(430.), px(390.)));
+        let offset = point(px(40.), px(300.));
+        let clamped =
+            |maximum| scroll_position(offset, maximum, bounds, Insets::default(), None, px(HEIGHT));
+        assert_eq!(clamped(point(px(60.), px(600.))), offset);
+        assert_eq!(clamped(point(px(0.), px(220.))), point(px(0.), px(220.)));
+    }
 
     #[test]
     fn paging_keeps_the_caret_row_at_its_original_height_until_clamped() {

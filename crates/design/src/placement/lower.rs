@@ -6,6 +6,7 @@ const DOCUMENT_HEIGHT: f32 = 24.;
 const SELECTION_HEIGHT: f32 = 26.;
 const ROW_GAP: f32 = 1.;
 const STATUS_PADDING: f32 = 2. * ISLAND_INSET;
+const DOCUMENT_AFFORDANCE: f32 = 34.;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StatusSide {
@@ -94,7 +95,20 @@ pub fn lower(input: LowerInput) -> LowerLayout {
     let left = (input.left_inset + EDGE).min(input.client_width);
     let right = (input.client_width - input.right_inset - EDGE).max(left);
     let width = right - left;
-    let tools_width = input.tools_width.min(width);
+    let selection_kind = input
+        .status
+        .and_then(|status| status.selection_kind)
+        .filter(|_| !input.sheet_open);
+    let measured_tools = input.tools_width.min(width);
+    let stacked = measured_tools > 0.
+        && selection_kind.is_some_and(|kind| width - measured_tools - GAP < kind.budget());
+    let tools_width = match input.status {
+        Some(status) if !stacked => {
+            let reserve = (status.document_width + STATUS_PADDING).min(DOCUMENT_AFFORDANCE);
+            measured_tools.min((width - reserve - GAP).max(0.))
+        }
+        _ => measured_tools,
+    };
     let centered = left + (width - tools_width) / 2.;
     let mut tools = (tools_width > 0.).then_some(LowerBounds {
         left: centered,
@@ -104,11 +118,8 @@ pub fn lower(input: LowerInput) -> LowerLayout {
     });
 
     let status = input.status.and_then(|status| {
-        let selection_kind = status.selection_kind.filter(|_| !input.sheet_open);
         let gap = if tools.is_some() { GAP } else { 0. };
         let inline_width = (width - tools_width - gap).max(0.);
-        let stacked =
-            tools.is_some() && selection_kind.is_some_and(|kind| inline_width < kind.budget());
         let status_width_limit = if stacked { width } else { inline_width };
         if status_width_limit == 0. {
             return None;
@@ -325,5 +336,39 @@ mod tests {
         assert_eq!(tools.width, 404.25);
         input.tools_width = 0.;
         assert_eq!(lower(input).clearance, 0.);
+    }
+
+    #[test]
+    fn narrow_sheet_keeps_document_status_beside_wide_tools_on_either_side() {
+        for side in [StatusSide::Left, StatusSide::Right] {
+            let mut input = input(430., side, SelectionKind::Table);
+            input.tools_width = 400.;
+            input.sheet_open = true;
+            input
+                .status
+                .as_mut()
+                .expect("fixture configures status")
+                .selection_width = Some(300.);
+            let layout = lower(input);
+            let tools = layout.tools.expect("fixture has room for tools");
+            let status = layout
+                .status
+                .expect("sheet keeps the document status visible");
+            assert!(!status.stacked);
+            assert_eq!(status.selection, None);
+            assert_eq!(status.shell.width, 34.);
+            assert_eq!(status.document.width, 26.);
+            assert_eq!(tools.width, 358.);
+            match side {
+                StatusSide::Left => {
+                    assert_eq!(status.shell.left, 14.);
+                    assert_eq!(tools.left - (status.shell.left + status.shell.width), 10.);
+                }
+                StatusSide::Right => {
+                    assert_eq!(tools.left, 14.);
+                    assert_eq!(status.shell.left - (tools.left + tools.width), 10.);
+                }
+            }
+        }
     }
 }

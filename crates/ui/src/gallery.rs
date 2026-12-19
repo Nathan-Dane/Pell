@@ -2,8 +2,12 @@
 pub(crate) mod appearance;
 pub(super) mod patterns;
 
-use super::{ButtonKind, Host, Palette, Screen, button, heading, island, surface};
-use gpui::{Context, Div, Stateful, Window, div, prelude::*, px, rgb};
+use super::{
+    ButtonKind, Host, Palette, Screen, application, button, chrome::Chrome, heading, island,
+};
+use gpui::{Context, Div, Pixels, Stateful, Window, div, prelude::*, px, rgb};
+use pell_design::placement::{GROUP, TOP};
+use pell_platform::Caption;
 use pell_views::presentation::{Content, Control, Intent, Presentation, Presenter};
 
 impl Host {
@@ -29,11 +33,26 @@ impl Host {
         let gallery = self
             .patterns
             .get_or_insert_with(|| Box::new(patterns::Gallery::new(cx)));
-        let reveal = gallery.reveal_on_change(window, &self.buttons);
         if let Some(view) = gallery.view() {
+            let reveal = gallery.reveal_on_change(window, &self.buttons, px(0.));
             return self.pattern_card(view, p, reveal, window, cx);
         }
-        let root = surface(p, &self.focus).track_scroll(&gallery.launch_scroll);
+        let (top, padding) = controls_scroll_insets(self.caption, window.viewport_size().width);
+        let reveal = gallery.reveal_on_change(window, &self.buttons, top);
+        let root = div()
+            .id("controls-scroll")
+            .absolute()
+            .top(top)
+            .bottom_0()
+            .left_0()
+            .right_0()
+            .overflow_y_scroll()
+            .track_scroll(&gallery.launch_scroll)
+            .p_6()
+            .pt(padding)
+            .flex()
+            .flex_col()
+            .gap_5();
         let serial = gallery.serial;
         let section = |id: &'static str, label: &'static str| {
             div()
@@ -58,7 +77,8 @@ impl Host {
             .when_some(enabled, |button, id| {
                 button.track_focus(self.button_focus(id, cx))
             });
-        root.child(heading(title).text_size(px(28.)))
+        let controls = root
+            .child(heading(title).text_size(px(28.)))
             .child(section("help", help))
             .child(appearance)
             .child(section("commands", commands))
@@ -76,7 +96,11 @@ impl Host {
                         patterns::reveal_control(row, i, &scroll)
                     }),
             )
-            .child(self.pattern_launchers(p, reveal, cx))
+            .child(self.pattern_launchers(p, reveal, cx));
+        application("surface", p)
+            .relative()
+            .track_focus(&self.focus)
+            .child(controls)
     }
 
     fn gallery_control_group(
@@ -99,6 +123,49 @@ impl Host {
             );
         }
         row
+    }
+}
+
+fn controls_scroll_insets(caption: Caption, width: Pixels) -> (Pixels, Pixels) {
+    let top = if caption == Caption::System {
+        px(0.)
+    } else {
+        Chrome::layout(caption, width).depth.max(px(TOP + GROUP))
+    };
+    // Keep the initial heading at its original client position when it fits below the caption.
+    (top, (px(60.) - top).max(px(0.)))
+}
+
+#[test]
+fn controls_scrollport_clears_the_caption_without_moving_the_initial_heading() {
+    let width = px(430.);
+    for (caption, expected_top, expected_heading) in [
+        (Caption::System, px(0.), px(60.)),
+        (
+            Caption::TrafficLights,
+            px(TOP + GROUP).max(px(48.)),
+            px(60.),
+        ),
+        (
+            Caption::Overlay {
+                right: px(140.),
+                height: px(32.),
+            },
+            px(TOP + GROUP),
+            px(60.),
+        ),
+        (
+            Caption::Overlay {
+                right: px(140.),
+                height: px(68.),
+            },
+            px(68.),
+            px(68.),
+        ),
+    ] {
+        let (top, padding) = controls_scroll_insets(caption, width);
+        assert_eq!(top, expected_top);
+        assert_eq!(top + padding, expected_heading);
     }
 }
 

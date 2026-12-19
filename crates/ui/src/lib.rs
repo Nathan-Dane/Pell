@@ -229,21 +229,6 @@ fn effective_palette(native: Palette, view: &Presentation) -> Palette {
     }
 }
 
-fn surface(p: Palette, focus: &FocusHandle) -> Stateful<Div> {
-    named_surface("surface", p, focus)
-}
-
-fn named_surface(id: impl Into<gpui::ElementId>, p: Palette, focus: &FocusHandle) -> Stateful<Div> {
-    application(id, p)
-        .track_focus(focus)
-        .overflow_y_scroll()
-        .p_6()
-        .pt(px(60.))
-        .flex()
-        .flex_col()
-        .gap_5()
-}
-
 fn application(id: impl Into<gpui::ElementId>, p: Palette) -> Stateful<Div> {
     surfaces::paint(div().id(id), surfaces::recipe(p, SurfaceRole::Window))
         .role(Role::Application)

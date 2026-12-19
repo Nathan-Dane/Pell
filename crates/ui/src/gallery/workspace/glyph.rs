@@ -7,6 +7,8 @@ pub(super) enum Glyph {
     Chevron,
     Note,
     Table,
+    Leave,
+    Trash,
 }
 
 pub(super) const DOCUMENT_WIDTH: f32 = 16.;
@@ -23,6 +25,8 @@ impl Glyph {
         match self {
             Self::Close | Self::Chevron => 10.,
             Self::Note | Self::Table => DOCUMENT_WIDTH,
+            Self::Leave => 24.,
+            Self::Trash => 16.,
         }
     }
 
@@ -69,6 +73,33 @@ impl Glyph {
                         path.line_to(at(6., 13.));
                         path.move_to(at(1.5, 7.));
                         path.line_to(at(14.5, 7.));
+                    }
+                    Self::Leave => {
+                        path.move_to(at(14., 4.));
+                        path.line_to(at(5., 4.));
+                        path.line_to(at(5., 20.));
+                        path.line_to(at(14., 20.));
+                        path.move_to(at(11., 12.));
+                        path.line_to(at(21., 12.));
+                        path.move_to(at(17., 8.));
+                        path.line_to(at(21., 12.));
+                        path.line_to(at(17., 16.));
+                    }
+                    Self::Trash => {
+                        path.move_to(at(2., 4.));
+                        path.line_to(at(14., 4.));
+                        path.move_to(at(6., 4.));
+                        path.line_to(at(6., 2.));
+                        path.line_to(at(10., 2.));
+                        path.line_to(at(10., 4.));
+                        path.move_to(at(3.5, 4.));
+                        path.line_to(at(4.5, 14.));
+                        path.line_to(at(11.5, 14.));
+                        path.line_to(at(12.5, 4.));
+                        for x in [6.5, 9.5] {
+                            path.move_to(at(x, 6.5));
+                            path.line_to(at(x, 11.5));
+                        }
                     }
                 }
                 if let Ok(path) = path.build() {

@@ -350,9 +350,19 @@ impl Render for Host {
                 window.set_traffic_light_position(gpui::point(left, px(24.)));
             }
         }
-        let (body, p) = self.content(window, cx);
+        let (body, p, workspace_decision) = if self.workspace.is_some() && self.review.is_none() {
+            let p = window_palette(window);
+            let (body, decision) = self.gallery_workspace(p, window, cx);
+            (body, p, decision)
+        } else {
+            let (body, p) = self.content(window, cx);
+            (body, p, None)
+        };
         let (interactive, backdrop) = if let Some(dialog) = &self.dialog {
             (self.confirm_close(p, dialog, window, cx), Some(body))
+        } else if let Some(decision) = workspace_decision {
+            // Keep the passive workspace below the native caption masks.
+            (decision, Some(body))
         } else if self.showing_pattern() {
             (
                 body.absolute().inset_0(),
@@ -438,9 +448,6 @@ impl Host {
         let p = window_palette(window);
         if self.review.is_some() {
             return (self.gallery_review(p, window, cx), p);
-        }
-        if self.workspace.is_some() {
-            return (self.gallery_workspace(p, window, cx), p);
         }
         let (body, p) = self.screen_content(p, window, cx);
         if let Some(panel) = &self.panel

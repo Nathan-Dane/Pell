@@ -319,7 +319,11 @@ impl Library {
                 self.retain_focus();
                 Some(Effect::FileOptions { id })
             }
-            Command::Close if open => documents.close(id).map(Effect::Close),
+            Command::Close if open => {
+                let decision = documents.close(id)?;
+                self.retain_focus();
+                Some(Effect::Close(decision))
+            }
             Command::Close => None,
         }
     }

@@ -223,6 +223,49 @@ fn failed_open_can_retry_and_ignores_late_completion_from_original_attempt() {
 }
 
 #[test]
+fn closing_last_clean_tab_keeps_late_open_from_taking_activation() {
+    let mut collection = Collection::new(Sample::Single);
+    let mut library = Library::default();
+    let view = collection.view();
+    let pending = request(&mut library, &view, IslandNotes);
+    let menu = library
+        .menu(&view, HarborNotes)
+        .expect("last open tab menu");
+    let Some(Effect::Close(close)) = library.apply(&view, &menu.target, Command::Close) else {
+        panic!("expected Collection close for the last clean tab");
+    };
+    assert!(collection.activate(close));
+    let view = collection.view();
+    assert!(view.rows().is_empty());
+    assert_eq!(view.active(), None);
+    library.invalidate_targets(&view);
+
+    let Some(Effect::Open { row, activate }) =
+        library.complete_open(&view, &pending, OpenResult::Ready)
+    else {
+        panic!("expected the pending sample to remain eligible for insertion");
+    };
+    assert_eq!(row.id, IslandNotes);
+    assert!(!activate);
+}
+
+#[test]
+fn refused_close_preserves_pending_open_activation() {
+    let collection = Collection::new(Sample::Single);
+    let mut library = Library::default();
+    let view = collection.view();
+    let pending = request(&mut library, &view, IslandNotes);
+    let menu = library
+        .menu(&view, Survey)
+        .expect("closed Survey sample menu");
+    assert!(library.apply(&view, &menu.target, Command::Close).is_none());
+    assert!(matches!(
+        library.complete_open(&view, &pending, OpenResult::Ready),
+        Some(Effect::Open { activate: true, .. })
+    ));
+}
+
+#[test]
 fn close_uses_collection_guard_and_captured_open_actions_refuse_a_closed_tab() {
     let mut collection = Collection::new(Sample::Many);
     let mut library = Library::default();

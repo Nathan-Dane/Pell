@@ -1,5 +1,17 @@
 use pell_views::gallery_review::{Action, Decision, Example, Operation, ResultKind, Target};
 
+#[test]
+fn review_graphemes_reach_the_end_at_the_preview_limit() {
+    let tail = "e\u{301}";
+    let text = format!("{}{tail}", "x".repeat(Example::PREVIEW_LIMIT - tail.len()));
+    assert!(Example::grapheme_ends("").is_empty());
+    let ends = Example::grapheme_ends(&text);
+    assert_eq!(
+        &ends[ends.len() - 2..],
+        &[Example::PREVIEW_LIMIT - tail.len(), Example::PREVIEW_LIMIT]
+    );
+}
+
 const HARBOR: Target = Target::HarborNotes;
 const TIDE: Target = Target::TideLog;
 
@@ -203,24 +215,80 @@ fn no_change_preserves_undo_and_invalid_input_preserves_preview() {
 }
 
 #[test]
-fn consent_after_a_local_undo_rejects_the_stale_document_revision() {
+fn local_undo_retires_preview_until_explicit_refresh_and_fresh_consent() {
     let mut example = Example::default();
     let original = example.document(TIDE).text;
     example.request(TIDE);
     let allow = approve(&example);
     assert_eq!(example.activate(TIDE, &allow).kind, ResultKind::Applied);
     example.request(TIDE);
+    let retired = approve(&example);
+    let retired_edit = example.preview().expect("pending preview").edit_target;
     let undo = example
         .document(TIDE)
         .undo
         .expect("local edit can be undone");
     assert_eq!(example.activate(TIDE, &undo).kind, ResultKind::Undone);
 
-    let refreshed_control = approve(&example);
+    assert!(example.preview().is_none());
+    assert_eq!(example.refresh_target(), Some(TIDE));
     assert_eq!(
-        example.activate(TIDE, &refreshed_control).kind,
+        example
+            .edit_preview(TIDE, &retired_edit, "Queued input")
+            .expect_err("retired field cannot update the preview")
+            .kind,
         ResultKind::Stale
     );
+    assert_eq!(example.activate(TIDE, &retired).kind, ResultKind::Stale);
     assert_eq!(example.document(TIDE).text, original);
     assert!(example.document(TIDE).undo.is_none());
+
+    example.request(TIDE);
+    assert_eq!(example.refresh_target(), None);
+    let preview = example.preview().expect("refreshed preview");
+    assert_eq!(preview.before, original);
+    let proposed = preview.after.to_owned();
+    assert_eq!(example.document(TIDE).text, original);
+    assert_eq!(example.activate(TIDE, &retired).kind, ResultKind::Stale);
+    let fresh = approve(&example);
+    assert_eq!(example.activate(TIDE, &fresh).kind, ResultKind::Applied);
+    assert_eq!(example.document(TIDE).text, proposed);
+}
+
+#[test]
+fn disk_refusal_preserves_the_edit_grant_preview_and_history() {
+    let mut example = Example::default();
+    example.request(HARBOR);
+    let retired = approve(&example);
+    assert_eq!(example.activate(HARBOR, &retired).kind, ResultKind::Applied);
+    let applied = example.document(HARBOR).text;
+
+    example.request(HARBOR);
+    let current = approve(&example);
+    let refusal = example.request_disk(HARBOR);
+    assert_eq!(refusal.kind, ResultKind::DiskRefused);
+    assert_eq!(refusal.scope.operation, Operation::DiskAccess);
+    assert_eq!(refusal.scope.target, HARBOR);
+    assert_eq!(example.result(), Some(refusal));
+    assert!(example.is_current(&current));
+    assert!(!example.is_current(&retired));
+    let expired = example.activate(HARBOR, &retired);
+    assert_eq!(expired.kind, ResultKind::Stale);
+    assert_eq!(
+        example.outcome_message(expired),
+        "Earlier approval expired. Nothing changed. Review the current edit."
+    );
+    let wrong = example.activate(TIDE, &current);
+    assert_eq!(wrong.kind, ResultKind::WrongTarget);
+    assert_eq!(
+        example.outcome_message(wrong),
+        "Tried Tide log. This decision applies to Harbor notes. Nothing changed."
+    );
+    assert_eq!(example.document(HARBOR).text, applied);
+    assert!(example.document(HARBOR).revoke.is_some());
+    assert!(example.document(HARBOR).undo.is_some());
+    assert_eq!(
+        example.activate(HARBOR, &current).kind,
+        ResultKind::NoChange
+    );
 }

@@ -176,6 +176,19 @@ impl Host {
         cx: &Context<Self>,
         activate: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> Stateful<Div> {
+        self.guarded_action_when(button, target, focus, cx, |_| true, activate)
+    }
+
+    pub(super) fn guarded_action_when(
+        &self,
+        button: Stateful<Div>,
+        target: Target,
+        focus: &FocusHandle,
+        cx: &Context<Self>,
+        available: impl Fn(&Self) -> bool + Copy + 'static,
+        activate: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        let current = move |host: &Host| target.current(host) && available(host);
         let host = cx.weak_entity();
         let destination = focus.clone();
         let keyboard = focus.clone();
@@ -184,26 +197,25 @@ impl Host {
             .track_focus(&focus)
             .capture_any_mouse_down(
                 cx.listener(move |host, event: &gpui::MouseDownEvent, _, _| {
-                    host.modal_press = (event.button == MouseButton::Left && target.current(host))
+                    host.modal_press = (event.button == MouseButton::Left && current(host))
                         .then_some(target.pointer());
                 }),
             )
             .capture_key_down(cx.listener(move |host, event: &KeyDownEvent, window, _| {
-                let active = window.is_window_active()
-                    && keyboard.is_focused(window)
-                    && target.current(host);
+                let active =
+                    window.is_window_active() && keyboard.is_focused(window) && current(host);
                 target.key_down(&mut host.modal_press, event, active);
             }))
             .on_a11y_action(gpui::accesskit::Action::Focus, move |_, window, cx| {
                 let _ = host.update(cx, |host, cx| {
-                    if target.current(host) && !destination.is_focused(window) {
+                    if current(host) && !destination.is_focused(window) {
                         host.modal_press = None;
                         window.focus(&destination, cx);
                     }
                 });
             })
             .on_click(cx.listener(move |host, event: &ClickEvent, window, cx| {
-                if target.current(host)
+                if current(host)
                     && (!event.is_keyboard() || window.is_window_active())
                     && target.accepts(&mut host.modal_press, event, focus.is_focused(window))
                 {

@@ -157,10 +157,16 @@ fn desktop_file_triggers_group_commands_and_keep_save_as_reachable() {
 
 #[test]
 fn file_details_expose_saved_destination_and_modified_state() {
+    let blank = Presenter::untitled();
+    let draft = blank.file_details().expect("blank draft identity");
+    assert_eq!(draft.state(), labels::DRAFT);
+    assert_eq!(draft.destination_label(), labels::NO_DESTINATION);
+
     let mut p = note("original");
     let untitled = p.file_details().expect("untitled identity");
     assert!(untitled.identity.modified);
-    assert_eq!(untitled.state(), labels::MODIFIED);
+    assert_eq!(untitled.state(), labels::UNSAVED_EDITS);
+    assert_eq!(untitled.origin(), None);
     assert_eq!(untitled.destination_label(), labels::NO_DESTINATION);
 
     let path = "folder/a name longer than the header.txt";
@@ -173,13 +179,14 @@ fn file_details_expose_saved_destination_and_modified_state() {
     let saved = p.file_details().expect("saved identity");
     assert_eq!(saved.identity.name, "a name longer than the header.txt");
     assert_eq!(saved.destination_label(), path);
+    assert_eq!(saved.origin().as_deref(), Some("folder"));
     assert_eq!(saved.state(), labels::CLEAN);
 
     p.insert_source(&p.source_input().expect("input"), None, "!")
         .expect("edit");
     let modified = p.file_details().expect("modified identity");
     assert_eq!(modified.destination_label(), path);
-    assert_eq!(modified.state(), labels::MODIFIED);
+    assert_eq!(modified.state(), labels::UNSAVED_EDITS);
     assert!(modified.identity.title.contains(labels::MODIFIED));
 }
 

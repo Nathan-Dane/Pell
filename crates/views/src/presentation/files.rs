@@ -16,9 +16,17 @@ pub struct FileDetails<'a> {
 }
 
 impl FileDetails<'_> {
+    /// The containing directory's final component for compact file identity.
+    pub fn origin(&self) -> Option<String> {
+        let directory = self.destination?.parent()?.file_name()?;
+        Some(directory.to_string_lossy().into_owned())
+    }
+
     pub fn state(&self) -> &'static str {
         if self.identity.modified {
-            labels::MODIFIED
+            labels::UNSAVED_EDITS
+        } else if self.destination.is_none() {
+            labels::DRAFT
         } else {
             labels::CLEAN
         }

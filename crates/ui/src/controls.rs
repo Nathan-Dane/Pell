@@ -94,8 +94,20 @@ fn button_with_face(
     .when_some(face.focus.filter(|_| tab_navigation), |el, focus| {
         el.focus(|style| style.border_color(surfaces::color(focus.color)))
     })
-    .hover(|style| style.bg(surfaces::color(face.hover)))
-    .active(|style| style.bg(surfaces::color(face.pressed)))
+    .hover(|style| {
+        let style = style.bg(surfaces::color(face.hover));
+        match face.hover_foreground {
+            Some(foreground) => style.text_color(surfaces::color(foreground)),
+            None => style,
+        }
+    })
+    .active(|style| {
+        let style = style.bg(surfaces::color(face.pressed));
+        match face.pressed_foreground {
+            Some(foreground) => style.text_color(surfaces::color(foreground)),
+            None => style,
+        }
+    })
 }
 
 pub(super) fn menu_row(

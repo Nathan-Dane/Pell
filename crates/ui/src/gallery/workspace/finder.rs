@@ -1,0 +1,751 @@
+use super::{
+    Action, Key, Scene, Workspace,
+    files::{Panel, PanelFrame, PanelMode},
+    glyph::Glyph,
+};
+use crate::{
+    ButtonKind, Host,
+    field::{Event, TextField},
+    island, modal,
+};
+use copy::{Document, Effect, Finder, Focus, Intent, Surface};
+use gpui::{
+    Context, Div, Entity, KeyDownEvent, Pixels, Render, Role, Stateful, Window, div, prelude::*,
+    px, rgb,
+};
+use pell_design::placement::panels::{self, Side};
+pub(super) use pell_views::presentation::gallery_find as copy;
+use pell_views::presentation::{field::Field, gallery_documents::DocumentId};
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(super) enum Control {
+    Reading,
+    Open,
+    Query,
+    Previous,
+    Next,
+    Results,
+    Close,
+    Escape,
+    Back,
+    Outline,
+    Hit(usize),
+    Splitter,
+}
+
+impl From<Control> for Key {
+    fn from(control: Control) -> Self {
+        Self::Find(control)
+    }
+}
+
+pub(super) fn controls() -> impl Iterator<Item = Key> {
+    use Control::*;
+    [
+        Reading, Open, Previous, Next, Results, Close, Escape, Back, Outline, Splitter,
+    ]
+    .into_iter()
+    .chain((0..copy::MATCH_LIMIT).map(Hit))
+    .map(Key::from)
+}
+
+pub(super) struct Search {
+    pub(super) finder: Finder,
+    pub(super) panel: Panel,
+    pub(super) active_side: Side,
+    pub(super) reading: super::reading::Reading,
+    id: Option<DocumentId>,
+    field: Option<Entity<TextField>>,
+    reverse: Option<bool>,
+    pub(super) suspend_files_sheet: bool,
+    wrapped: bool,
+}
+
+impl Search {
+    pub(super) fn new() -> Self {
+        Self {
+            finder: Finder::new(Document {
+                text: "",
+                outline: &[],
+            }),
+            panel: Panel::for_side(Side::Trailing),
+            active_side: Side::Leading,
+            reading: super::reading::Reading::new(),
+            id: None,
+            field: None,
+            reverse: Some(false),
+            suspend_files_sheet: false,
+            wrapped: false,
+        }
+    }
+
+    pub(super) fn results(&self) -> bool {
+        self.finder.view().surface() == Surface::Results
+    }
+
+    pub(super) fn accepts(&self, control: Control) -> bool {
+        let view = self.finder.view();
+        if self.id.is_none() {
+            return false;
+        }
+        let sheet = self.panel.mode == PanelMode::Sheet;
+        match control {
+            Control::Open | Control::Reading => !sheet,
+            Control::Back => view.back().is_some(),
+            Control::Outline => {
+                view.surface() != Surface::Closed && view.outline().next().is_some()
+            }
+            Control::Query => {
+                view.surface() == Surface::Quick || self.panel.mode != PanelMode::Closed
+            }
+            Control::Escape => view.surface() != Surface::Closed,
+            Control::Close => view.surface() == Surface::Quick,
+            Control::Previous => view.previous().is_some(),
+            Control::Next => view.next().is_some(),
+            Control::Results => view.results().is_some(),
+            Control::Hit(index) => {
+                self.panel.mode != PanelMode::Closed && view.hits().nth(index).is_some()
+            }
+            Control::Splitter => self.panel.mode == PanelMode::Dock,
+        }
+    }
+
+    pub(super) fn sheet_focus(&self, current: Option<Key>, reverse: bool) -> Key {
+        use Control::*;
+        let keys: Vec<_> = [Escape, Query, Previous, Next, Back, Outline]
+            .into_iter()
+            .chain(
+                self.finder
+                    .view()
+                    .hits()
+                    .enumerate()
+                    .map(|(index, _)| Hit(index)),
+            )
+            .filter(|&key| self.accepts(key))
+            .map(Key::from)
+            .collect();
+        let index = keys.iter().position(|key| Some(*key) == current);
+        let index = if reverse {
+            index
+                .and_then(|index| index.checked_sub(1))
+                .unwrap_or(keys.len() - 1)
+        } else {
+            index.map_or(0, |index| (index + 1) % keys.len())
+        };
+        keys[index]
+    }
+
+    fn report_viewport(&mut self) {
+        if let Some(offset) = self.reading.take_position() {
+            let target = self.finder.begin_viewport_report();
+            self.finder.record_anchor(&target, offset);
+        }
+    }
+
+    pub(super) fn reflow(&mut self) {
+        self.report_viewport();
+        self.reading.reveal(self.finder.view().anchor());
+    }
+
+    pub(super) fn layout(
+        &self,
+        width: Pixels,
+        editor_min: f32,
+        files: Option<f32>,
+    ) -> panels::Layout {
+        let mut layout = panels::fit(
+            width.into(),
+            editor_min,
+            files,
+            self.results().then_some(self.panel.preferred),
+            self.active_side,
+        );
+        if self.suspend_files_sheet
+            && layout
+                .sheet
+                .is_some_and(|sheet| sheet.side == Side::Leading)
+        {
+            layout.sheet = None;
+        }
+        layout
+    }
+
+    pub(super) fn focused_panel(&self, key: Option<Key>) -> Option<Side> {
+        match key {
+            Some(
+                Key::Row(_) | Key::Close(_) | Key::DismissFiles | Key::FilesReset | Key::Splitter,
+            ) => Some(Side::Leading),
+            Some(Key::Find(
+                Control::Query
+                | Control::Previous
+                | Control::Next
+                | Control::Escape
+                | Control::Outline
+                | Control::Hit(_)
+                | Control::Splitter,
+            )) if self.results() => Some(Side::Trailing),
+            _ => None,
+        }
+    }
+}
+
+impl Workspace {
+    pub(super) fn panel(&self, side: Side) -> &Panel {
+        match side {
+            Side::Leading => &self.files,
+            Side::Trailing => &self.search.panel,
+        }
+    }
+
+    pub(super) fn panel_mut(&mut self, side: Side) -> &mut Panel {
+        match side {
+            Side::Leading => &mut self.files,
+            Side::Trailing => &mut self.search.panel,
+        }
+    }
+
+    pub(super) fn bind_finder(&mut self, force: bool, window: &mut Window, cx: &mut Context<Host>) {
+        let view = self.documents.view();
+        let active = view.active();
+        if !force && self.search.id == active {
+            return;
+        }
+        if let Some(field) = self.search.field.take() {
+            field.update(cx, |field, cx| field.retire(window, cx));
+        }
+        self.focus.remove(&Control::Query.into());
+        self.search.id = active;
+        let document = view
+            .rows()
+            .iter()
+            .find(|row| Some(row.id) == active)
+            .map_or(
+                Document {
+                    text: "",
+                    outline: &[],
+                },
+                |row| row.find_document(),
+            );
+        self.search.finder.bind(document);
+        self.search.reading = super::reading::Reading::new();
+        self.search.panel.scroll = gpui::ScrollHandle::new();
+        self.search.wrapped = false;
+    }
+
+    pub(super) fn finish_find(
+        &mut self,
+        effect: Effect,
+        window: &mut Window,
+        cx: &mut Context<Host>,
+    ) {
+        if self.search.finder.view().surface() == Surface::Closed {
+            if let Some(field) = self.search.field.take() {
+                field.update(cx, |field, cx| field.retire(window, cx));
+            }
+            self.focus.remove(&Control::Query.into());
+        }
+        self.search.wrapped = effect.wrapped;
+        if let Some(offset) = effect.reveal {
+            self.search.reading.reveal(offset);
+        }
+        if self.search.results() {
+            self.search.active_side = Side::Trailing;
+        }
+        let Some(focus) = effect.focus else { return };
+        let key = match focus {
+            Focus::Reading
+                if self.search.panel.mode == PanelMode::Sheet && self.search.results() =>
+            {
+                Control::Query
+            }
+            Focus::Reading => Control::Reading,
+            Focus::More => Control::Open,
+            Focus::QuickQuery | Focus::ResultsQuery => Control::Query,
+        };
+        if key == Control::Query && self.search.field.is_none() {
+            let value = self.search.finder.view().query().to_owned();
+            let model = Field::new(&value, copy::QUERY_BYTES).expect("bounded Find query");
+            let field = cx.new(|cx| TextField::new(model, window, cx));
+            cx.subscribe_in(&field, window, |host, emitter, event, window, cx| {
+                host.find_field_event(emitter, event, window, cx);
+            })
+            .detach();
+            self.focus
+                .insert(key.into(), field.read(cx).focus().clone());
+            self.search.field = Some(field);
+        }
+        self.pending = Some(super::Destination::Find(key));
+    }
+
+    pub(super) fn activate_find(&mut self, intent: Intent) -> Option<Effect> {
+        let surface = self.search.finder.view().surface();
+        self.search.report_viewport();
+        let effect = self.search.finder.activate(intent)?;
+        let next = self.search.finder.view().surface();
+        if self.files_open
+            && (next == Surface::Quick || surface == Surface::Quick && next == Surface::Closed)
+        {
+            self.search.suspend_files_sheet = true;
+        }
+        Some(effect)
+    }
+}
+
+impl Host {
+    fn find_field_event(
+        &mut self,
+        emitter: &Entity<TextField>,
+        event: &Event,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(scene) = self.workspace.as_mut() else {
+            return;
+        };
+        if scene.search.field.as_ref() != Some(emitter)
+            || !scene.accepts(scene.epoch, Control::Query.into())
+            || !emitter.read(cx).focus().is_focused(window)
+        {
+            return;
+        }
+        let view = scene.search.finder.view();
+        let intent = match event {
+            Event::Change(value) => {
+                if emitter.read(cx).submittable() == Some(value.as_str()) {
+                    let target = view.target();
+                    if scene.search.finder.set_query(&target, value) {
+                        scene.search.wrapped = false;
+                        scene
+                            .search
+                            .panel
+                            .scroll
+                            .set_offset(gpui::point(px(0.), px(0.)));
+                        scene.epoch += 1;
+                        scene.clear_press();
+                        cx.notify();
+                    }
+                }
+                return;
+            }
+            Event::Submit(value) if emitter.read(cx).submittable() == Some(value.as_str()) => {
+                scene.search.reverse.and_then(|reverse| {
+                    if reverse {
+                        view.previous()
+                    } else {
+                        view.next()
+                    }
+                })
+            }
+            Event::Escape => view.escape(),
+            Event::Submit(_) => None,
+        };
+        if let Some(intent) = intent {
+            let epoch = scene.epoch;
+            self.workspace_action(
+                epoch,
+                Control::Query.into(),
+                Action::Find(intent),
+                window,
+                cx,
+            );
+        }
+    }
+
+    pub(super) fn find_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(scene) = self.workspace.as_mut() else {
+            return;
+        };
+        let key = &event.keystroke.key;
+        let m = event.keystroke.modifiers;
+        if !m.modified()
+            && scene.focused_key(window) == Some(Control::Reading.into())
+            && scene.accepts(scene.epoch, Control::Reading.into())
+            && scene.search.reading.scroll_key(key)
+        {
+            window.prevent_default();
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        let primary = if cfg!(target_os = "macos") {
+            m.platform && !m.control
+        } else {
+            m.control && !m.platform
+        };
+        let view = scene.search.finder.view();
+        let control = if key == "f" && primary && !m.alt && !m.shift {
+            Control::Open
+        } else if key == "escape"
+            && modal::Escape::from_event(event).is_some()
+            && scene.search.accepts(Control::Query)
+        {
+            if scene.focused_key(window) == Some(Control::Query.into()) {
+                return;
+            }
+            Control::Escape
+        } else {
+            if key == "enter" {
+                scene.search.reverse = (!m.alt && !m.control && !m.platform).then_some(m.shift);
+            }
+            return;
+        };
+        let origin = if control == Control::Open && scene.search.panel.mode == PanelMode::Sheet {
+            Control::Query
+        } else {
+            control
+        };
+        if !scene.accepts(scene.epoch, origin.into()) {
+            return;
+        }
+        let intent = if control == Control::Open {
+            Some(view.open_from_reading())
+        } else {
+            view.escape()
+        };
+        if let Some(intent) = intent {
+            window.prevent_default();
+            cx.stop_propagation();
+            if !event.is_held {
+                let epoch = scene.epoch;
+                self.workspace_action(epoch, origin.into(), Action::Find(intent), window, cx);
+            }
+        }
+    }
+}
+
+impl Scene<'_, '_> {
+    pub(super) fn find_trigger(&self) -> Stateful<Div> {
+        let view = self.scene.search.finder.view();
+        let presented =
+            view.surface() == Surface::Quick || self.scene.search.panel.mode != PanelMode::Closed;
+        let kind = if presented {
+            ButtonKind::Selected
+        } else {
+            ButtonKind::Quiet
+        };
+        let palette = self.p;
+        self.find_button(Control::Open, copy::FIND, kind, Some(view.open_from_more()))
+            .aria_keyshortcuts(if cfg!(target_os = "macos") {
+                "Meta+F"
+            } else {
+                "Control+F"
+            })
+            .child(copy::FIND)
+            .tooltip(move |_, cx| cx.new(|_| FindHint(palette)).into())
+    }
+
+    fn find_button(
+        &self,
+        control: Control,
+        label: &'static str,
+        kind: ButtonKind,
+        intent: Option<Intent>,
+    ) -> Stateful<Div> {
+        let Some(intent) = intent else {
+            return crate::button(
+                false,
+                self.cx,
+                self.p,
+                ("unavailable-find", label),
+                label,
+                ButtonKind::Disabled,
+            );
+        };
+        self.button(control.into(), label, kind, Action::Find(intent))
+    }
+
+    fn find_input(&self) -> Stateful<Div> {
+        let field = self.scene.search.field.as_ref().expect("open Find field");
+        let empty = self.scene.search.finder.view().query().is_empty();
+        TextField::element(
+            field,
+            "workspace-find-query",
+            copy::FIND_INPUT,
+            self.p,
+            self.keyboard,
+            self.cx,
+        )
+        .flex_1()
+        .min_w_0()
+        .when(
+            empty && self.focused != Some(Control::Query.into()),
+            |input| {
+                input.child(
+                    div()
+                        .absolute()
+                        .left(px(10.))
+                        .top_0()
+                        .bottom_0()
+                        .flex()
+                        .items_center()
+                        .text_color(rgb(self.p.quiet))
+                        .child(gpui::Text::new_inaccessible(copy::FIND_PROMPT.into())),
+                )
+            },
+        )
+    }
+
+    fn navigation(&self) -> [Stateful<Div>; 2] {
+        let view = self.scene.search.finder.view();
+        [
+            (
+                Control::Previous,
+                copy::PREVIOUS,
+                copy::PREVIOUS_KEY,
+                "↑",
+                view.previous(),
+            ),
+            (Control::Next, copy::NEXT, copy::NEXT_KEY, "↓", view.next()),
+        ]
+        .map(|(key, label, shortcut, icon, intent)| {
+            self.find_button(key, label, ButtonKind::Quiet, intent)
+                .aria_keyshortcuts(shortcut)
+                .w(px(28.))
+                .min_w(px(28.))
+                .px_0()
+                .flex_none()
+                .child(icon)
+        })
+    }
+
+    fn status(&self) -> Stateful<Div> {
+        let view = self.scene.search.finder.view();
+        let summary = view.summary().label(view.partial());
+        let label = if self.scene.search.wrapped {
+            copy::wrapped_summary(&summary)
+        } else {
+            summary
+        };
+        div()
+            .id("workspace-find-status")
+            .role(Role::Status)
+            .aria_label(label.clone())
+            .a11y_synthetic_children(|builder| {
+                builder
+                    .parent_node()
+                    .set_live(gpui::accesskit::Live::Polite)
+            })
+            .text_size(px(pell_design::LABEL_SIZE))
+            .text_color(rgb(self.p.quiet))
+            .child(label)
+    }
+
+    fn outline(&self) -> Option<Stateful<Div>> {
+        let view = self.scene.search.finder.view();
+        let entry = view.outline().next()?;
+        Some(
+            self.find_button(
+                Control::Outline,
+                copy::OUTLINE,
+                ButtonKind::Quiet,
+                Some(entry.jump),
+            )
+            .aria_label(copy::outline_name(entry.landmark.label))
+            .child(copy::OUTLINE),
+        )
+    }
+
+    pub(super) fn back(&self) -> Option<Stateful<Div>> {
+        let intent = self.scene.search.finder.view().back()?;
+        Some(
+            self.find_button(Control::Back, copy::BACK, ButtonKind::Quiet, Some(intent))
+                .child(copy::BACK_SHORT),
+        )
+    }
+
+    pub(super) fn quick_find(&self, right: Pixels, top: Pixels, room: Pixels) -> Div {
+        let view = self.scene.search.finder.view();
+        div()
+            .absolute()
+            .right(right)
+            .top(top)
+            .w(room.min(px(316.)))
+            .child(
+                island(self.p)
+                    .w_full()
+                    .flex_col()
+                    .flex_nowrap()
+                    .items_stretch()
+                    .gap(px(3.))
+                    .block_mouse_except_scroll()
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(3.))
+                            .child(self.find_input())
+                            .children(self.navigation())
+                            .child(
+                                self.find_button(
+                                    Control::Close,
+                                    copy::CLOSE,
+                                    ButtonKind::Quiet,
+                                    view.close(),
+                                )
+                                .w(px(28.))
+                                .min_w(px(28.))
+                                .px_0()
+                                .child(Glyph::Close.element()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(3.))
+                            .child(self.status())
+                            .children(self.outline())
+                            .child(
+                                self.find_button(
+                                    Control::Results,
+                                    copy::ALL_RESULTS,
+                                    ButtonKind::Quiet,
+                                    view.results(),
+                                )
+                                .child(copy::ALL_RESULTS),
+                            ),
+                    ),
+            )
+    }
+
+    pub(super) fn results_panel(
+        &self,
+        bounds: panels::Bounds,
+        client_start: Pixels,
+        top: Pixels,
+        window: &Window,
+    ) -> Stateful<Div> {
+        let view = self.scene.search.finder.view();
+        let dismiss = self
+            .find_button(
+                Control::Escape,
+                copy::CLOSE_RESULTS,
+                ButtonKind::Quiet,
+                view.escape(),
+            )
+            .w(px(28.))
+            .min_w(px(28.))
+            .px_0()
+            .child(Glyph::Close.element());
+        let hits = view.hits().enumerate().map(|(index, hit)| {
+            let kind = if hit.current {
+                ButtonKind::Selected
+            } else {
+                ButtonKind::Quiet
+            };
+            let row = self
+                .find_button(Control::Hit(index), copy::RESULTS, kind, Some(hit.select))
+                .aria_label(copy::result_name(index + 1, hit.excerpt, hit.current))
+                .w_full()
+                .min_h(px(28.))
+                .py(px(4.))
+                .justify_start()
+                .child(div().min_w_0().whitespace_normal().child(hit.excerpt));
+            let holder = div().child(row);
+            if self.reveal == Some(Control::Hit(index).into()) {
+                crate::gallery::patterns::reveal_control(holder, 0, &self.scene.search.panel.scroll)
+            } else {
+                holder
+            }
+        });
+        let content = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .gap(px(3.))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(3.))
+                    .child(self.find_input())
+                    .children(self.navigation()),
+            )
+            .child(self.status())
+            .child(
+                div()
+                    .flex()
+                    .gap(px(3.))
+                    .children(self.outline())
+                    .when(self.scene.search.panel.mode == PanelMode::Sheet, |row| {
+                        row.children(self.back())
+                    }),
+            )
+            .child(
+                div()
+                    .id("workspace-result-rows")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scene.search.panel.scroll)
+                    .children(hits),
+            );
+        self.panel(
+            PanelFrame {
+                side: Side::Trailing,
+                bounds,
+                client_start,
+                content_top: top,
+            },
+            copy::RESULTS.to_owned(),
+            dismiss,
+            content,
+            window,
+        )
+    }
+}
+
+struct FindHint(crate::Palette);
+
+impl Render for FindHint {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        island(self.0)
+            .text_color(rgb(self.0.ink))
+            .child(copy::open_hint(cfg!(target_os = "macos")))
+    }
+}
+
+#[test]
+fn results_reflow_keeps_the_query_and_saved_widths_as_panels_take_turns() {
+    let mut search = Search::new();
+    search.id = Some(DocumentId::HarborNotes);
+    search.finder.bind(copy::HARBOR_NOTES);
+    let open = search.finder.view().open_from_reading();
+    search.finder.activate(open).expect("Quick Find");
+    let target = search.finder.view().target();
+    assert!(search.finder.set_query(&target, "tide"));
+    let next = search.finder.view().next().expect("next match");
+    search.finder.activate(next).expect("select a match");
+    let results = search.finder.view().results().expect("Results");
+    search.finder.activate(results).expect("show Results");
+    search.panel.preferred = 290.;
+    search.active_side = Side::Trailing;
+    let both = search.layout(px(1000.), panels::MIN_EDITOR_WIDTH, Some(270.));
+    assert_eq!(both.leading.map(panels::Bounds::width), Some(270.));
+    assert_eq!(both.trailing.map(panels::Bounds::width), Some(290.));
+    let narrow = search.layout(px(430.), panels::MIN_EDITOR_WIDTH, Some(270.));
+    assert!(narrow.leading.is_none() && narrow.trailing.is_none());
+    assert_eq!(narrow.sheet.expect("Results sheet").side, Side::Trailing);
+    search.panel.update_mode(&narrow);
+    assert_eq!(
+        search.sheet_focus(Some(Control::Escape.into()), false),
+        Control::Query.into()
+    );
+    assert!(!search.accepts(Control::Open));
+
+    search.active_side = Side::Leading;
+    let leading = search.layout(px(780.), panels::MIN_EDITOR_WIDTH, Some(270.));
+    search.panel.update_mode(&leading);
+    assert_eq!(leading.collapsed, Some(Side::Trailing));
+    assert!(!search.accepts(Control::Query));
+    assert!(search.accepts(Control::Open));
+    assert_eq!(search.finder.view().query(), "tide");
+    assert!(search.finder.view().hits().next().expect("match").current);
+    assert_eq!(search.panel.preferred, 290.);
+}

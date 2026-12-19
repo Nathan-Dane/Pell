@@ -1,6 +1,7 @@
 //! Synthetic open documents for the gallery's tabs, overflow and file panel.
 
 use super::en::documents as copy;
+use super::find::Document;
 use std::sync::Arc;
 
 pub use copy::{
@@ -29,6 +30,13 @@ pub struct Row {
 impl Row {
     pub fn body(self) -> &'static str {
         copy::body(self.id)
+    }
+
+    pub fn find_document(self) -> Document {
+        Document {
+            text: self.body(),
+            outline: copy::outline(self.id),
+        }
     }
 
     /// Full name shared by the tab strip, overflow list and Files.

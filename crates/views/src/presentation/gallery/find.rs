@@ -12,11 +12,12 @@ pub mod progress;
 
 pub const QUERY_BYTES: usize = 256;
 const SEARCH_BYTES: usize = 32 * 1024;
-const MATCH_LIMIT: usize = 80;
+pub const MATCH_LIMIT: usize = 80;
 
 pub use en::{
-    ALL_RESULTS, BACK, CLOSE, FIND, FIND_INPUT, FIND_PROMPT, NEXT, NEXT_KEY, OPEN_KEY, OUTLINE,
-    PREVIOUS, PREVIOUS_KEY, RESULTS, RETURN_KEY, WRAPPED,
+    ALL_RESULTS, BACK, BACK_SHORT, CLOSE, CLOSE_RESULTS, FIND, FIND_INPUT, FIND_PROMPT, NEXT,
+    NEXT_KEY, OPEN_KEY, OUTLINE, PREVIOUS, PREVIOUS_KEY, READING, RESIZE_RESULTS, RESULTS,
+    RETURN_KEY, WRAPPED, open_hint, outline_name, result_name, wrapped_summary,
 };
 
 #[derive(Clone, Copy)]
@@ -501,7 +502,11 @@ mod en {
     pub const PREVIOUS: &str = "Previous match";
     pub const NEXT: &str = "Next match";
     pub const CLOSE: &str = "Close Find";
+    pub const CLOSE_RESULTS: &str = "Close Results";
     pub const BACK: &str = "Back to previous reading position";
+    pub const BACK_SHORT: &str = "Back";
+    pub const READING: &str = "Reading";
+    pub const RESIZE_RESULTS: &str = "Results panel width";
     pub const OUTLINE: &str = "Outline";
     /// Pair with the platform's primary shortcut modifier.
     pub const OPEN_KEY: &str = "F";
@@ -509,6 +514,27 @@ mod en {
     pub const PREVIOUS_KEY: &str = "Shift+Enter";
     pub const RETURN_KEY: &str = "Esc";
     pub const WRAPPED: &str = "Wrapped through available matches";
+
+    pub fn open_hint(mac: bool) -> String {
+        let modifier = if mac { "⌘" } else { "Ctrl+" };
+        format!("{FIND} · {modifier}{OPEN_KEY}")
+    }
+
+    pub fn outline_name(heading: &str) -> String {
+        format!("{OUTLINE} · {heading}")
+    }
+
+    pub fn result_name(index: usize, excerpt: &str, current: bool) -> String {
+        if current {
+            format!("Match {index}, current: {excerpt}")
+        } else {
+            format!("Match {index}: {excerpt}")
+        }
+    }
+
+    pub fn wrapped_summary(summary: &str) -> String {
+        format!("{summary} · {WRAPPED}")
+    }
     pub const HARBOR_TITLE: &str = "Harbor Notes";
     pub const HARBOR_TEXT: &str = concat!(
         "Harbor Notes\n\n",

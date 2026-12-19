@@ -51,6 +51,16 @@ fn label_width(text: f32, padding: f32, max_width: f32, modified: bool, icon: bo
 }
 
 impl Strip {
+    pub(super) fn overflow_width(client: Pixels) -> f32 {
+        if client <= px(520.) {
+            20.
+        } else if client <= px(930.) {
+            26.
+        } else {
+            CONTROL_HEIGHT
+        }
+    }
+
     pub(super) fn measure(view: &View<'_>, p: Palette, room: Pixels, window: &Window) -> Self {
         let inset = crate::surfaces::recipe(p, SurfaceRole::Island)
             .geometry
@@ -63,13 +73,7 @@ impl Strip {
         let compact = window.viewport_size().width <= px(930.);
         let narrow = window.viewport_size().width <= px(520.);
         let gap = if compact { 1. } else { 4. };
-        let overflow_width = if narrow {
-            20.
-        } else if compact {
-            26.
-        } else {
-            CONTROL_HEIGHT
-        };
+        let overflow_width = Self::overflow_width(window.viewport_size().width);
         let overflow_gap = if narrow { 0. } else { 2. };
         let padding = if compact { 4. } else { 6. };
         let max_width = if compact { 119. } else { MAX_LABEL };

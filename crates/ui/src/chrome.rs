@@ -78,6 +78,26 @@ impl Chrome {
         )
     }
 
+    pub(super) fn workspace_editor_minimum(
+        self,
+        caption: Caption,
+        width: Pixels,
+        inset: Pixels,
+        overflow: f32,
+    ) -> f32 {
+        let native_right = match caption {
+            Caption::Overlay { right, .. } => right,
+            _ => px(0.),
+        };
+        placement::workspace::editor_minimum(
+            width.into(),
+            self.leading.into(),
+            native_right.into(),
+            inset.into(),
+            overflow,
+        )
+    }
+
     // Exclude the complete island including its inset and disabled controls.
     // Trailing offsets are relative to the inner edge of the native buttons.
     fn drag(self, islands: Islands) -> pell_platform::DragBand {

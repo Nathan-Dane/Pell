@@ -321,3 +321,33 @@ fn dirty_close_defaults_to_cancel_and_requires_a_current_confirmation() {
     assert_eq!(many.view().active(), Some(HarborNotes));
     assert!(many.view().close_confirmation().is_none());
 }
+#[test]
+fn each_workspace_document_searches_its_rendered_body() {
+    use pell_views::presentation::{
+        gallery_documents::{Collection, DocumentId, Sample},
+        gallery_find::Finder,
+    };
+
+    let collection = Collection::new(Sample::Many);
+    for row in collection.view().rows() {
+        let mut finder = Finder::new(row.find_document());
+        assert_eq!(finder.view().text(), row.body());
+        let open = finder.view().open_from_reading();
+        finder.activate(open).expect("open Find");
+        let target = finder.view().target();
+        let first = row.body().split_whitespace().next().expect("fixture text");
+        assert!(finder.set_query(&target, first));
+        let hit = finder.view().hits().next().expect("body match");
+        assert_eq!(&row.body()[hit.range], first);
+
+        let outline = finder.view().outline().next().map(|entry| entry.landmark);
+        match row.id {
+            DocumentId::HarborNotes | DocumentId::IslandNotes | DocumentId::Survey => {
+                let heading = outline.expect("article heading");
+                assert_eq!(heading.offset, 0);
+                assert_eq!(Some(heading.label), row.body().lines().next());
+            }
+            _ => assert!(outline.is_none()),
+        }
+    }
+}

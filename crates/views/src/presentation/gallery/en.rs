@@ -10,6 +10,29 @@ pub const DISCARD: &str = "Discard example changes";
 
 pub mod documents {
     use super::super::documents::{DocumentId, Row, Sample};
+    use super::super::find::Landmark;
+
+    const HARBOR_HEADING: &str = "Harbor walk · December 12";
+    const ISLAND_HEADING: &str = "Island station · December 12";
+    const SURVEY_HEADING: &str = "Winter seabird survey";
+
+    pub fn outline(id: DocumentId) -> &'static [Landmark] {
+        match id {
+            DocumentId::HarborNotes => &[Landmark {
+                offset: 0,
+                label: HARBOR_HEADING,
+            }],
+            DocumentId::IslandNotes => &[Landmark {
+                offset: 0,
+                label: ISLAND_HEADING,
+            }],
+            DocumentId::Survey => &[Landmark {
+                offset: 0,
+                label: SURVEY_HEADING,
+            }],
+            _ => &[],
+        }
+    }
 
     pub const OPEN_DOCUMENTS: &str = "Open documents";
     pub fn open_documents_title(count: usize) -> String {

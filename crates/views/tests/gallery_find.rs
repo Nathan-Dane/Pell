@@ -3,6 +3,35 @@ use pell_views::presentation::gallery_find::{
 };
 
 #[test]
+fn results_dismissal_preserves_the_exact_back_offset_and_retires_old_rows() {
+    let mut finder = Finder::new(HARBOR_NOTES);
+    let open = finder.view().open_from_reading();
+    finder.activate(open).expect("open");
+    let target = finder.view().target();
+    assert!(finder.set_query(&target, "tide"));
+    let report = finder.begin_viewport_report();
+    assert!(finder.record_anchor(&report, 29));
+    let results = finder.view().results().expect("results");
+    finder.activate(results).expect("show results");
+    let row = finder.view().hits().next().expect("result");
+    let stale = row.select.clone();
+    assert_eq!(
+        finder.activate(row.select).expect("jump").reveal,
+        Some(row.range.start)
+    );
+    let escape = finder.view().escape().expect("dismiss results");
+    finder.activate(escape).expect("return to Quick");
+    assert!(finder.activate(stale).is_none());
+    assert_eq!(finder.view().query(), "tide");
+    assert!(finder.view().hits().next().expect("active hit").current);
+    let escape = finder.view().escape().expect("dismiss Quick");
+    finder.activate(escape).expect("return to reading");
+    let back = finder.view().back().expect("back");
+    assert_eq!(finder.activate(back).expect("exact Back").reveal, Some(29));
+    assert!(finder.view().back().is_none());
+}
+
+#[test]
 fn quick_find_and_results_share_selection_and_focus_handoff() {
     let mut find = Finder::new(HARBOR_NOTES);
     let open = find.view().open_from_more();

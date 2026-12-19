@@ -1,5 +1,5 @@
-//! Placement in logical pixels. Widths always refer to the full client or
-//! measured controls. Insets describe scroll content and reveal limits only.
+//! Placement in logical pixels. Client widths include panel space. Panel
+//! insets constrain overlays, while editor insets govern scrolling and reveal.
 use crate::{CONTROL_HEIGHT, ISLAND_INSET};
 
 pub mod menu;
@@ -116,6 +116,12 @@ pub fn document(
     }
 }
 
+mod lower;
+pub use lower::{
+    LowerBounds, LowerInput, LowerLayout, SelectionKind, StatusInput, StatusLayout, StatusSide,
+    lower,
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -174,6 +180,39 @@ mod tests {
             for zoom in [0.7, 1., 1.25, 2.] {
                 assert_endpoints(insets, 390.5, SOURCE_LINE_HEIGHT * zoom);
             }
+        }
+    }
+
+    #[test]
+    fn measured_lower_clearance_reveals_the_last_zoomed_row() {
+        let layout = lower(LowerInput {
+            client_width: 420.25,
+            left_inset: 0.,
+            right_inset: 0.,
+            tools_width: 180.5,
+            tools_height: GROUP,
+            status: Some(StatusInput {
+                side: StatusSide::Right,
+                document_width: 200.,
+                selection_width: Some(600.),
+                selection_kind: Some(SelectionKind::Text),
+            }),
+            sheet_open: false,
+        });
+        assert_eq!(layout.clearance, 137.);
+        let mut insets = document(420.25, true, 74., 100., 32.).insets;
+        let original = insets;
+        layout.apply_clearance(&mut insets);
+        assert_eq!(
+            insets,
+            Insets {
+                below: 137.,
+                end: 137.,
+                ..original
+            }
+        );
+        for zoom in [0.7, 1., 1.25, 2.] {
+            assert_endpoints(insets, 390.5, SOURCE_LINE_HEIGHT * zoom);
         }
     }
 

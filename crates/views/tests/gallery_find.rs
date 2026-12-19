@@ -127,9 +127,14 @@ fn reading_anchors_survive_find_and_retired_targets_cannot_jump() {
     let target = find.view().target();
     let outline = find.view().outline().next().expect("heading");
     assert_eq!(outline.landmark.offset, 0);
-    let viewport = find.view().viewport_target();
-    assert!(find.record_anchor(&viewport, 25));
-    assert!(!find.record_anchor(&viewport, HARBOR_NOTES.text.len() + 1));
+    let older = find.begin_viewport_report();
+    let newer = find.begin_viewport_report();
+    assert!(!find.record_anchor(&older, 25));
+    assert!(find.record_anchor(&newer, 40));
+    assert!(!find.record_anchor(&older, 25));
+    assert!(!find.record_anchor(&newer, 25));
+    assert_eq!(find.view().anchor(), 40);
+    let viewport = find.begin_viewport_report();
     assert_eq!(
         find.activate(outline.jump).expect("heading jump").reveal,
         Some(0)
@@ -138,16 +143,16 @@ fn reading_anchors_survive_find_and_retired_targets_cannot_jump() {
     assert_eq!(find.view().anchor(), 0);
     assert!(find.set_query(&target, "tide"));
 
-    let viewport = find.view().viewport_target();
+    let viewport = find.begin_viewport_report();
     let back = find.view().back().expect("back");
-    assert_eq!(find.activate(back).expect("return").reveal, Some(25));
+    assert_eq!(find.activate(back).expect("return").reveal, Some(40));
     assert!(!find.record_anchor(&viewport, 0));
-    assert_eq!(find.view().anchor(), 25);
+    assert_eq!(find.view().anchor(), 40);
     assert!(find.set_query(&target, "harbor"));
     let next = find.view().next().expect("match");
     assert!(find.set_query(&target, "tide"));
     assert!(find.activate(next).is_none());
-    let viewport = find.view().viewport_target();
+    let viewport = find.begin_viewport_report();
     let next = find.view().next().expect("match");
     let reveal = find
         .activate(next)
@@ -156,7 +161,8 @@ fn reading_anchors_survive_find_and_retired_targets_cannot_jump() {
         .expect("match offset");
     assert!(!find.record_anchor(&viewport, 25));
     assert_eq!(find.view().anchor(), reveal);
-    assert!(find.record_anchor(&find.view().viewport_target(), 25));
+    let viewport = find.begin_viewport_report();
+    assert!(find.record_anchor(&viewport, 25));
     assert!(find.set_query(&target, "harbor"));
     assert_eq!(find.view().query(), "harbor");
     let close = find.view().close().expect("close Find");
@@ -168,7 +174,7 @@ fn reading_anchors_survive_find_and_retired_targets_cannot_jump() {
     let open = find.view().open_from_reading();
     find.activate(open).expect("reopen");
     let target = find.view().target();
-    let viewport = find.view().viewport_target();
+    let viewport = find.begin_viewport_report();
     let next = find.view().next().expect("retained query match");
     find.bind(Document {
         text: "海\nPlain text",
@@ -180,7 +186,9 @@ fn reading_anchors_survive_find_and_retired_targets_cannot_jump() {
     let open = find.view().open_from_reading();
     find.activate(open).expect("open another document");
     assert!(find.view().outline().next().is_none());
-    assert!(!find.record_anchor(&find.view().viewport_target(), 1));
+    assert!(!find.record_anchor(&viewport, 0));
+    let viewport = find.begin_viewport_report();
+    assert!(!find.record_anchor(&viewport, 1));
     assert!(!find.record_anchor(&viewport, 0));
     assert!(!find.set_query(&target, "late query"));
     assert!(find.activate(next).is_none());

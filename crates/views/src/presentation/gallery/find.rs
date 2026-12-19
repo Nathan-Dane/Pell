@@ -81,7 +81,7 @@ impl Summary {
 #[derive(Clone, Debug)]
 pub struct Target(Arc<()>);
 
-/// Capture this token when scheduling a viewport report. Reveals retire it.
+/// A single-use viewport report. A newer capture or reveal retires it.
 #[derive(Clone, Debug)]
 pub struct ViewportTarget(Arc<()>);
 
@@ -118,7 +118,7 @@ pub struct OutlineEntry {
 pub struct Finder {
     document: Document,
     target: Target,
-    viewport: ViewportTarget,
+    viewport: Option<ViewportTarget>,
     generation: Arc<()>,
     surface: Surface,
     return_focus: Focus,
@@ -137,7 +137,7 @@ impl Finder {
         Self {
             document,
             target: Target(Arc::new(())),
-            viewport: ViewportTarget(Arc::new(())),
+            viewport: None,
             generation: Arc::new(()),
             surface: Surface::Closed,
             return_focus: Focus::Reading,
@@ -159,11 +159,24 @@ impl Finder {
         View(self)
     }
 
+    pub fn begin_viewport_report(&mut self) -> ViewportTarget {
+        let target = ViewportTarget(Arc::new(()));
+        self.viewport = Some(target.clone());
+        target
+    }
+
     /// Record the reading position before a jump or reflow. The kit owns
     /// scrolling and selection and should map the viewport to a source offset.
     pub fn record_anchor(&mut self, target: &ViewportTarget, offset: usize) -> bool {
-        if !Arc::ptr_eq(&target.0, &self.viewport.0) || !self.document.text.is_char_boundary(offset)
+        if !self
+            .viewport
+            .as_ref()
+            .is_some_and(|pending| Arc::ptr_eq(&target.0, &pending.0))
         {
+            return false;
+        }
+        self.viewport = None;
+        if !self.document.text.is_char_boundary(offset) {
             return false;
         }
         self.anchor = offset;
@@ -268,7 +281,7 @@ impl Finder {
 
     fn reveal(&mut self, offset: usize, effect: &mut Effect) {
         self.anchor = offset;
-        self.viewport = ViewportTarget(Arc::new(()));
+        self.viewport = None;
         effect.reveal = Some(offset);
         self.refresh();
     }
@@ -281,10 +294,6 @@ impl<'a> View<'a> {
 
     pub fn target(&self) -> Target {
         self.0.target.clone()
-    }
-
-    pub fn viewport_target(&self) -> ViewportTarget {
-        self.0.viewport.clone()
     }
 
     pub fn text(&self) -> &'static str {

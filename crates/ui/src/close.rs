@@ -332,17 +332,17 @@ impl Host {
                                 let scroll = dialog.details.clone();
                                 card.child(
                                     div()
+                                        .on_children_prepainted(move |_, window, _| {
+                                            if (scroll.max_offset().y > px(0.)) != path_overflows {
+                                                window.request_animation_frame();
+                                            }
+                                        })
                                         .id("leave-path")
                                         .mt_1()
                                         .min_h_0()
                                         .max_h(px(48.))
                                         .overflow_y_scroll()
                                         .track_scroll(&dialog.details)
-                                        .on_children_prepainted(move |_, window, _| {
-                                            if (scroll.max_offset().y > px(0.)) != path_overflows {
-                                                window.request_animation_frame();
-                                            }
-                                        })
                                         .text_size(px(12.))
                                         .line_height(px(16.))
                                         .text_color(rgb(p.quiet))

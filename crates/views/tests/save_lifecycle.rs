@@ -118,7 +118,7 @@ fn install(path: &str, text: &str) {
 }
 
 fn opened() -> Presenter {
-    DISK.set(RefCell::default());
+    DISK.set(Disk::default());
     install("bound", INITIAL);
     let Some(Opened::Editable(p)) = FILES.open("bound".into()) else {
         panic!("matched inspection and probe should open editable");
@@ -156,7 +156,7 @@ fn finish(flow: &mut FileLifecycle, p: &mut Presenter, job: FileJob) -> FileComp
 #[test]
 fn open_requires_exact_bytes_including_bom_and_keeps_edit_copy() {
     for version in [None, Some("original\r\n"), Some("\u{feff}changed\r\n")] {
-        DISK.set(RefCell::default());
+        DISK.set(Disk::default());
         if let Some(text) = version {
             install("bound", text);
         }

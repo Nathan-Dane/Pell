@@ -77,48 +77,15 @@ fn scroll_position(
     clamp_offset(offset + adjustment, maximum)
 }
 
-fn live_clip(bounds: Bounds<Pixels>, insets: Insets, height: Pixels) -> Bounds<Pixels> {
-    let rows = |distance: Pixels| (distance / height).floor();
-    let first = bounds.top() + insets.start;
-    let above = bounds.top() + insets.above;
-    let below = bounds.bottom() - insets.below;
-    let top = first - height * rows(first - above);
-    let count = rows(below - top);
-    // Keep the available band usable if the client is briefly undersized.
-    let (top, bottom) = if count >= 1. {
-        (top, top + height * count)
-    } else {
-        (above, below.max(above))
-    };
-    let left = (bounds.left() + insets.side).min(bounds.right());
-    Bounds::new(point(left, top), size(bounds.right() - left, bottom - top))
-}
-
-fn row_aligned(y: Pixels, height: Pixels) -> Pixels {
-    height * (y / height).round()
-}
-
-fn live_scroll_limit(
+fn visible_rows(
     bounds: Bounds<Pixels>,
-    insets: Insets,
-    clip: Bounds<Pixels>,
-    width: Pixels,
-    rows: usize,
+    first_top: Pixels,
     height: Pixels,
-) -> Point<Pixels> {
-    let bottom = clip.bottom().min(bounds.bottom() - insets.end);
-    let maximum = scroll_limit(
-        bounds,
-        Insets {
-            end: bounds.bottom() - bottom,
-            ..insets
-        },
-        width,
-        rows,
-        height,
-    );
-    // Round outward to keep the original final-row clearance at the last stop.
-    point(maximum.x, height * (maximum.y / height).ceil())
+    rows: usize,
+) -> Range<usize> {
+    let first = ((bounds.top() - first_top) / height).floor() as usize;
+    let end = ((bounds.bottom() - first_top) / height).ceil() as usize;
+    first.min(rows)..end.min(rows)
 }
 
 fn tracked_caret(tracking: bool, input: &SourceInput) -> Option<usize> {
@@ -261,8 +228,6 @@ pub(super) struct Layout {
     height: Pixels,
     pub maximum: Point<Pixels>,
     paint_clearance: Pixels,
-    clip: Bounds<Pixels>,
-    smooth: bool,
 }
 
 impl Layout {
@@ -283,22 +248,12 @@ impl Layout {
             editor.offset_metrics,
             window,
         );
-        layout.smooth = editor.wheel_settle.is_some() && input.marked.is_none();
-        let clip = layout.clip;
-        let caret = tracked_caret(editor.track_caret, input).map(|byte| {
-            let pos = layout.position(byte);
-            // Reveal from the accumulated offset in the same row grid as paint.
-            point(pos.x, pos.y + layout.display_offset().y - layout.offset.y)
-        });
+        let caret = tracked_caret(editor.track_caret, input).map(|byte| layout.position(byte));
         layout.offset = scroll_position(
             layout.offset,
             layout.maximum,
             bounds,
-            Insets {
-                above: clip.top() - bounds.top(),
-                below: bounds.bottom() - clip.bottom(),
-                ..insets
-            },
+            insets,
             caret,
             layout.height,
         );
@@ -349,8 +304,7 @@ impl Layout {
             .max()
             .unwrap_or_default();
         let height = line_height(zoom);
-        let clip = live_clip(bounds, insets, height);
-        let maximum = live_scroll_limit(bounds, insets, clip, width, rows.len(), height);
+        let maximum = scroll_limit(bounds, insets, width, rows.len(), height);
         let mut layout = Self {
             palette,
             rows,
@@ -360,29 +314,27 @@ impl Layout {
             height,
             offset,
             paint_clearance: px(0.),
-            clip,
-            smooth: false,
         };
         if let Some(previous) = offset_metrics {
-            layout.offset.y =
-                previous.resolve(offset.y, input, insets.start - insets.above, height, || {
-                    layout.row(input.viewport.reading.byte)
-                });
+            layout.offset.y = previous.resolve(offset.y, input, insets.start, height, || {
+                layout.row(input.viewport.reading.byte)
+            });
         }
         layout
     }
 
     pub(super) fn clear_passive_caption(mut self, mask: Option<Bounds<Pixels>>) -> Self {
         self.offset = clamp_offset(self.offset, self.maximum);
-        // The modal keeps the last displayed wheel phase and the live left edge.
-        // Its existing caption translation still applies to the whole column.
-        self.smooth = true;
-        self.paint_clearance = passive_clearance(
-            mask,
-            self.bounds,
-            self.insets.side,
-            self.origin(0).y.max(self.clip.top()),
-        );
+        // Keep the live scroll phase while clearing the native caption on the modal backdrop.
+        if let Some(caption) = mask {
+            let origin = self.origin(0);
+            let side = if caption.left() <= self.bounds.left() {
+                (origin.x - self.bounds.left()).max(px(0.))
+            } else {
+                px(0.)
+            };
+            self.paint_clearance = passive_clearance(mask, self.bounds, side, origin.y);
+        }
         self
     }
 
@@ -390,7 +342,7 @@ impl Layout {
         let (position, index) = ReadingPosition::capture(
             binding,
             self.offset.y,
-            self.insets.start - self.insets.above,
+            self.insets.start,
             self.height,
             self.rows.len() - 1,
         );
@@ -405,16 +357,8 @@ impl Layout {
         self.rows[self.row(byte)].source.start == byte
     }
 
-    pub(super) fn display_offset(&self) -> Point<Pixels> {
-        let mut offset = self.offset;
-        if !self.smooth {
-            offset.y = row_aligned(offset.y, self.height);
-        }
-        offset
-    }
-
     fn origin(&self, row: usize) -> Point<Pixels> {
-        self.bounds.origin - self.display_offset()
+        self.bounds.origin - self.offset
             + point(
                 self.insets.side,
                 self.insets.start + self.height * row as f32,
@@ -447,35 +391,20 @@ impl Layout {
         Some(self.drag_hit(pos))
     }
 
-    fn visible_rows(&self) -> Range<usize> {
-        let top = self.origin(0).y;
-        let row = |y: Pixels| (y - top) / self.height;
-        let first = if self.smooth {
-            row(self.clip.top()).floor()
-        } else {
-            row(self.clip.top()).round()
-        };
-        let end = if self.smooth {
-            row(self.clip.bottom()).ceil()
-        } else {
-            row(self.clip.bottom()).round()
-        };
-        let first = (first as usize).min(self.rows.len() - 1);
-        first..(end as usize).clamp(first + 1, self.rows.len())
-    }
-
     pub(super) fn drag_hit(&self, pos: Point<Pixels>) -> usize {
-        let clip = self.content_bounds();
-        let visible = self.visible_rows();
-        let index = ((pos.y - self.origin(0).y) / self.height) as usize;
+        let first_top = self.origin(0).y;
+        let visible = visible_rows(self.bounds, first_top, self.height, self.rows.len());
+        let index = ((pos.y - first_top) / self.height) as usize;
+        let first = visible.start.min(self.rows.len() - 1);
+        let last = visible.end.saturating_sub(1).max(first);
         self.closest(
-            index.clamp(visible.start, visible.end - 1),
-            pos.x.clamp(clip.left(), clip.right()),
+            index.clamp(first, last),
+            pos.x.clamp(self.bounds.left(), self.bounds.right()),
         )
     }
 
     pub(super) fn content_bounds(&self) -> Bounds<Pixels> {
-        self.clip
+        self.bounds
     }
 
     pub fn vertical(
@@ -488,7 +417,10 @@ impl Layout {
         let i = self.row(byte);
         let x = goal.unwrap_or_else(|| self.position(byte).x - self.origin(i).x);
         let count = if page {
-            page_rows(self.content_bounds().size.height, self.height)
+            page_rows(
+                self.bounds.size.height - self.insets.above - self.insets.below,
+                self.height,
+            )
         } else {
             1
         };
@@ -564,9 +496,14 @@ impl Layout {
     }
 
     pub fn paint(&self, input: &SourceInput, active: bool, window: &mut Window, cx: &mut App) {
-        window.with_content_mask(Some(ContentMask { bounds: self.clip }), |window| {
-            self.paint_live(input, active, window, cx);
-        });
+        window.with_content_mask(
+            Some(ContentMask {
+                bounds: self.bounds,
+            }),
+            |window| {
+                self.paint_live(input, active, window, cx);
+            },
+        );
     }
 
     fn paint_live(&self, input: &SourceInput, active: bool, window: &mut Window, cx: &mut App) {
@@ -576,7 +513,7 @@ impl Layout {
                 window.paint_quad(fill(rect, rgb(self.palette.selection)));
             }
         }
-        self.paint_text(window, cx);
+        self.paint_text(px(0.), window, cx);
         if let Some(mark) = &input.marked {
             for rect in self.rects(mark.clone()) {
                 window.paint_quad(fill(
@@ -596,29 +533,37 @@ impl Layout {
         }
     }
 
-    fn paint_text(&self, window: &mut Window, cx: &mut App) {
-        let shift = point(px(0.), self.paint_clearance);
-        let clip = (self.paint_clearance > px(0.)).then(|| ContentMask {
-            bounds: Bounds::new(self.bounds.origin + shift, self.bounds.size),
-        });
-        window.with_content_mask(clip, |window| {
-            for (i, row) in self.rows.iter().enumerate() {
-                let pos = self.origin(i);
-                if pos.y + self.height > self.bounds.top()
-                    && pos.y + self.paint_clearance < self.bounds.bottom()
-                {
-                    row.line
-                        .paint(pos + shift, self.height, TextAlign::Left, None, window, cx)
-                        .expect("paint shaped sample line");
-                }
-            }
-        });
+    fn paint_text(&self, clearance: Pixels, window: &mut Window, cx: &mut App) {
+        let shift = point(px(0.), clearance);
+        let first_top = self.origin(0).y + shift.y;
+        for i in visible_rows(self.bounds, first_top, self.height, self.rows.len()) {
+            self.rows[i]
+                .line
+                .paint(
+                    self.origin(i) + shift,
+                    self.height,
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                )
+                .expect("paint shaped sample line");
+        }
     }
 
     pub(super) fn paint_passive(&self, window: &mut Window, cx: &mut App) {
-        window.with_content_mask(Some(ContentMask { bounds: self.clip }), |window| {
-            self.paint_text(window, cx);
-        });
+        let shifted = Bounds::new(
+            self.bounds.origin + point(px(0.), self.paint_clearance),
+            self.bounds.size,
+        );
+        window.with_content_mask(
+            Some(ContentMask {
+                bounds: self.bounds.intersect(&shifted),
+            }),
+            |window| {
+                self.paint_text(self.paint_clearance, window, cx);
+            },
+        );
     }
 }
 
@@ -628,7 +573,7 @@ mod tests {
     use pell_design::SOURCE_LINE_HEIGHT as HEIGHT;
 
     #[test]
-    fn compact_long_line_reveals_end_and_home_inside_the_content_clip() {
+    fn partial_rows_remain_visible_while_automatic_reveal_uses_clearance() {
         let bounds = Bounds::new(point(px(10.), px(20.)), size(px(430.), px(420.)));
         let insets = Insets {
             side: px(34.4),
@@ -638,32 +583,40 @@ mod tests {
             below: px(86.),
         };
         let height = px(HEIGHT);
-        let clip = live_clip(bounds, insets, height);
         let width = px(492.);
         let rows = 32;
-        let maximum = live_scroll_limit(bounds, insets, clip, width, rows, height);
-        let reveal_insets = Insets {
-            above: clip.top() - bounds.top(),
-            below: bounds.bottom() - clip.bottom(),
-            ..insets
-        };
+        let maximum = scroll_limit(bounds, insets, width, rows, height);
         let reveal =
-            |offset, caret| scroll_position(offset, maximum, bounds, reveal_insets, caret, height);
+            |offset, caret| scroll_position(offset, maximum, bounds, insets, caret, height);
         let first = bounds.origin + point(insets.side, insets.start);
         let end = first + point(width, height * (rows - 1) as f32);
         let offset = reveal(Point::default(), Some(end));
-        assert_eq!(clip.left(), first.x);
-        assert!(clip.top() >= bounds.top() + insets.above);
-        assert_eq!(clip.size.height, row_aligned(clip.size.height, height));
         assert_eq!(end.x - offset.x, bounds.right() - px(CLEAR + 2.));
-        assert_eq!(end.y - offset.y + height, clip.bottom());
+        assert_eq!(end.y - offset.y + height, bounds.bottom() - insets.below);
         assert!(end.y - maximum.y + height <= bounds.bottom() - insets.end);
-        assert_eq!(reveal(offset, Some(first - offset)), Point::default());
+        let home = reveal(offset, Some(first - offset));
+        assert_eq!(home.x, px(0.));
+        assert_eq!(first.y - home.y, bounds.top() + insets.above);
 
-        let wheel = offset - point(px(7.), px(5.));
+        let wheel = point(px(55.), insets.start + height * 3. + px(5.));
         assert_eq!(reveal(wheel, None), wheel);
-        let settled = row_aligned(wheel.y, height);
-        assert_eq!(settled, offset.y);
+        let panned = first - wheel;
+        assert_eq!(visible_rows(bounds, panned.y, height, rows), 3..21);
+        let row = |index: f32| {
+            Bounds::new(panned + point(px(0.), height * index), size(width, height))
+                .intersect(&bounds)
+        };
+        assert_eq!(
+            row(3.),
+            Bounds::new(bounds.origin, size(bounds.size.width, px(19.)))
+        );
+        assert_eq!(
+            row(20.),
+            Bounds::new(
+                point(bounds.left(), px(423.)),
+                size(bounds.size.width, px(17.))
+            )
+        );
     }
 
     #[test]

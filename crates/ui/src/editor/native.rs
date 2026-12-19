@@ -179,7 +179,7 @@ impl EntityInputHandler for Native {
                     && (bytes.start == mark.start || layout.is_row_start(bytes.start))))
             && !layout
                 .content_bounds()
-                .contains(&layout.caret(bytes.start).origin)
+                .intersects(&layout.caret(bytes.start))
         {
             return Some(layout.caret(input.selection.head.byte));
         }
@@ -209,9 +209,6 @@ impl EntityInputHandler for Native {
         cx: &mut Context<Self>,
     ) -> Option<usize> {
         let (input, layout) = self.layout(window, cx, None)?;
-        if !layout.content_bounds().contains(&point) {
-            return None;
-        }
         let byte = layout.hit(point)?;
         Some(input.utf16_range(byte..byte)?.start)
     }

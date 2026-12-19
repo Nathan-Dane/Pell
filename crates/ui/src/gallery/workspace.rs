@@ -171,7 +171,6 @@ pub(crate) struct Workspace {
     panel_resize: Option<Resize>,
     search: Search,
     editor_bounds: Option<panels::Bounds>,
-    reading_guide: Option<Pixels>,
     editor_min: f32,
     sample: Sample,
     overflow: bool,
@@ -228,7 +227,6 @@ impl Workspace {
             panel_resize: None,
             search: Search::new(),
             editor_bounds: None,
-            reading_guide: None,
             editor_min: panels::MIN_EDITOR_WIDTH,
             sample: Sample::Single,
             overflow: false,
@@ -605,7 +603,7 @@ impl Host {
             return;
         };
         if let Action::Find(intent) = action {
-            let Some(effect) = scene.activate_find(intent) else {
+            let Some(effect) = scene.activate_find(origin, intent) else {
                 return;
             };
             scene.finish_find(effect, window, cx);
@@ -670,17 +668,12 @@ impl Host {
         let reading = workspace::reading(client_width.into(), layout.editor.width());
         let quick = scene.search.finder.view().surface() == finder::copy::Surface::Quick;
         let menu_top = px(TOP + GROUP + 2.);
-        let guide = if quick {
-            px(reading.top).max(menu_top.max(client_start) + px(108.))
-        } else {
-            px(reading.top)
-        };
-        let guide_changed = scene.reading_guide.replace(guide) != Some(guide);
+        let guide = px(reading.top);
         let results_mode_changed = scene.search.panel.update_mode(&layout);
         let files_mode_changed = scene.files.update_mode(&layout);
         let geometry = Some((window.viewport_size(), window.scale_factor(), caption));
         let changed_geometry = std::mem::replace(&mut scene.geometry, geometry) != geometry;
-        if reflow || changed_geometry || guide_changed {
+        if reflow || changed_geometry {
             scene.search.reflow();
         }
         if files_mode_changed || results_mode_changed || changed_geometry {
@@ -766,7 +759,9 @@ impl Host {
         if let Some(confirmation) = scene.documents.view().close_confirmation() {
             return ui.confirmation(root, confirmation, client_start);
         }
-        let header = WorkspaceIslands::from(lane.islands(strip.width().into()));
+        let mut header = WorkspaceIslands::from(lane.islands(strip.width().into()));
+        header.results_cover_caption = !scene.overflow
+            && results_bounds.is_some_and(|bounds| px(bounds.start) <= header.native_edge);
         self.islands.workspace = Some(header);
         let view = scene.documents.view();
         let active = view
@@ -856,12 +851,19 @@ impl Host {
                     .child(ui.samples()),
             )
             .when(active.is_some(), |root| {
+                let clearance = edge.max(px(10.));
+                let room = (px(layout.editor.width()) - 2. * clearance).max(px(0.));
                 root.child(
                     div()
                         .absolute()
-                        .left(editor_left + edge)
+                        .left(editor_left + clearance)
                         .bottom(px(12.))
-                        .child(island(p).children(ui.back()).child(ui.find_trigger())),
+                        .flex()
+                        .flex_col()
+                        .items_start()
+                        .gap(px(6.))
+                        .when(quick, |stack| stack.child(ui.quick_find(room)))
+                        .child(island(p).child(ui.find_trigger()).children(ui.back())),
                 )
             })
             .when(active.is_some(), |root| {
@@ -873,13 +875,6 @@ impl Host {
                         .bottom(px(90.))
                         .w(px(6.)),
                 )
-            })
-            .when(quick, |root| {
-                root.child(ui.quick_find(
-                    editor_right + edge,
-                    menu_top.max(client_start),
-                    popup_room,
-                ))
             })
         });
         let root = root.when(results_sheet && !scene.overflow, |root| {

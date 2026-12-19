@@ -6,14 +6,17 @@ use super::{
 use crate::{
     ButtonKind, Host,
     field::{Event, TextField},
-    island, modal,
+    island, modal, surfaces,
 };
 use copy::{Document, Effect, Finder, Focus, Intent, Surface};
 use gpui::{
-    Context, Div, Entity, KeyDownEvent, Pixels, Render, Role, Stateful, Window, div, prelude::*,
-    px, rgb,
+    Context, Div, Entity, HighlightStyle, KeyDownEvent, Pixels, Render, Role, Stateful, StyledText,
+    Window, div, prelude::*, px, rgb,
 };
-use pell_design::placement::panels::{self, Side};
+use pell_design::{
+    appearance::{HighlightTone, SurfaceRole},
+    placement::panels::{self, Side},
+};
 pub(super) use pell_views::presentation::gallery_find as copy;
 use pell_views::presentation::{field::Field, gallery_documents::DocumentId};
 
@@ -59,9 +62,35 @@ pub(super) struct Search {
     reverse: Option<bool>,
     pub(super) suspend_files_sheet: bool,
     wrapped: bool,
+    origin: Option<usize>,
 }
 
 impl Search {
+    fn activate(&mut self, intent: Intent, select_sheet_row: bool) -> Option<Effect> {
+        self.report_viewport();
+        let before = self.finder.view().surface();
+        let anchor = self.finder.view().anchor();
+        let mut effect = self.finder.activate(intent)?;
+        let after = self.finder.view().surface();
+        if before == Surface::Closed && after == Surface::Quick {
+            self.origin = Some(anchor);
+        } else if select_sheet_row && effect.reveal.is_some() {
+            let close = self.finder.view().close()?;
+            self.finder.activate(close)?;
+            self.origin = None;
+            self.suspend_files_sheet = true;
+            effect.focus = Some(Focus::Reading);
+        } else if after == Surface::Closed
+            && let Some(origin) = self.origin.take()
+        {
+            let target = self.finder.begin_viewport_report();
+            if self.finder.record_anchor(&target, origin) {
+                effect.reveal = Some(origin);
+            }
+        }
+        Some(effect)
+    }
+
     fn apply_effect(&mut self, effect: Effect) -> Option<Control> {
         self.wrapped = effect.wrapped;
         if let Some(offset) = effect.reveal {
@@ -95,6 +124,7 @@ impl Search {
             reverse: Some(false),
             suspend_files_sheet: false,
             wrapped: false,
+            origin: None,
         }
     }
 
@@ -112,7 +142,7 @@ impl Search {
             Control::Open | Control::Reading => !sheet,
             Control::Back => view.back().is_some(),
             Control::Outline => {
-                view.surface() != Surface::Closed && view.outline().next().is_some()
+                self.panel.mode != PanelMode::Closed && view.outline().next().is_some()
             }
             Control::Query => {
                 view.surface() == Surface::Quick || self.panel.mode != PanelMode::Closed
@@ -249,6 +279,7 @@ impl Workspace {
         self.search.reading = super::reading::Reading::new();
         self.search.panel.scroll = gpui::ScrollHandle::new();
         self.search.wrapped = false;
+        self.search.origin = None;
     }
 
     pub(super) fn finish_find(
@@ -281,10 +312,11 @@ impl Workspace {
         self.pending = Some(super::Destination::Find(key));
     }
 
-    pub(super) fn activate_find(&mut self, intent: Intent) -> Option<Effect> {
+    pub(super) fn activate_find(&mut self, origin: Key, intent: Intent) -> Option<Effect> {
         let surface = self.search.finder.view().surface();
-        self.search.report_viewport();
-        let effect = self.search.finder.activate(intent)?;
+        let select_sheet_row = self.search.panel.mode == PanelMode::Sheet
+            && matches!(origin, Key::Find(Control::Hit(_)));
+        let effect = self.search.activate(intent, select_sheet_row)?;
         let next = self.search.finder.view().surface();
         if self.files_open
             && (next == Surface::Quick || surface == Surface::Quick && next == Surface::Closed)
@@ -562,58 +594,55 @@ impl Scene<'_, '_> {
         )
     }
 
-    pub(super) fn quick_find(&self, right: Pixels, top: Pixels, room: Pixels) -> Div {
+    pub(super) fn quick_find(&self, room: Pixels) -> Stateful<Div> {
         let view = self.scene.search.finder.view();
-        div()
-            .absolute()
-            .right(right)
-            .top(top)
+        let recipe = surfaces::recipe(self.p, SurfaceRole::Menu);
+        surfaces::paint(div().id("workspace-quick-find"), recipe)
             .w(room.min(px(316.)))
+            .p(px(recipe.geometry.inset))
+            .flex()
+            .flex_col()
+            .flex_nowrap()
+            .items_stretch()
+            .block_mouse_except_scroll()
             .child(
-                island(self.p)
-                    .w_full()
-                    .flex_col()
-                    .flex_nowrap()
-                    .items_stretch()
+                div()
+                    .flex()
                     .gap(px(3.))
-                    .block_mouse_except_scroll()
+                    .child(self.find_input())
+                    .children(self.navigation())
                     .child(
-                        div()
-                            .flex()
-                            .gap(px(3.))
-                            .child(self.find_input())
-                            .children(self.navigation())
-                            .child(
-                                self.find_button(
-                                    Control::Close,
-                                    copy::CLOSE,
-                                    ButtonKind::Quiet,
-                                    view.close(),
-                                )
-                                .w(px(28.))
-                                .min_w(px(28.))
-                                .px_0()
-                                .child(Glyph::Close.element()),
-                            ),
-                    )
+                        self.find_button(
+                            Control::Close,
+                            copy::CLOSE,
+                            ButtonKind::Quiet,
+                            view.close(),
+                        )
+                        .w(px(28.))
+                        .min_w(px(28.))
+                        .px_0()
+                        .child(Glyph::Close.element()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(3.))
+                    .pt(px(3.))
+                    .pl(px(6.))
+                    .child(self.status())
                     .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(3.))
-                            .child(self.status())
-                            .children(self.outline())
-                            .child(
-                                self.find_button(
-                                    Control::Results,
-                                    copy::ALL_RESULTS,
-                                    ButtonKind::Quiet,
-                                    view.results(),
-                                )
-                                .child(copy::ALL_RESULTS),
-                            ),
+                        self.find_button(
+                            Control::Results,
+                            copy::ALL_RESULTS,
+                            ButtonKind::Quiet,
+                            view.results(),
+                        )
+                        .text_color(rgb(self.p.accent))
+                        .child(copy::ALL_RESULTS),
                     ),
             )
     }
@@ -643,15 +672,40 @@ impl Scene<'_, '_> {
             } else {
                 ButtonKind::Quiet
             };
+            let excerpt = hit.excerpt();
+            let name = copy::result_name(index + 1, &excerpt.text, hit.current);
+            let tone = if hit.current {
+                HighlightTone::Cool
+            } else {
+                HighlightTone::Warm
+            };
+            let colors = self.p.theme.highlight(tone);
+            let text = StyledText::new(excerpt.text).with_highlights([(
+                excerpt.matched,
+                HighlightStyle {
+                    color: Some(surfaces::color(colors.foreground)),
+                    background_color: Some(surfaces::color(colors.background)),
+                    ..Default::default()
+                },
+            )]);
             let row = self
                 .find_button(Control::Hit(index), copy::RESULTS, kind, Some(hit.select))
-                .aria_label(copy::result_name(index + 1, hit.excerpt, hit.current))
+                .aria_label(name)
                 .w_full()
                 .min_h(px(28.))
-                .py(px(4.))
+                .py(px(7.))
+                .px(px(7.))
                 .justify_start()
-                .child(div().min_w_0().whitespace_normal().child(hit.excerpt));
-            let holder = div().child(row);
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .line_height(px(17.))
+                        .line_clamp(3)
+                        .text_ellipsis()
+                        .child(text),
+                );
+            let holder = div().border_b_1().border_color(rgb(self.p.line)).child(row);
             if self.reveal == Some(Control::Hit(index).into()) {
                 crate::gallery::patterns::reveal_control(holder, 0, &self.scene.search.panel.scroll)
             } else {
@@ -713,6 +767,52 @@ impl Render for FindHint {
             .text_color(rgb(self.0.ink))
             .child(copy::open_hint(cfg!(target_os = "macos")))
     }
+}
+
+#[test]
+fn cancel_restores_quick_find_origin_and_selecting_a_sheet_row_reveals_its_match() {
+    let mut search = Search::new();
+    search.finder.bind(copy::HARBOR_NOTES);
+    let report = search.finder.begin_viewport_report();
+    assert!(search.finder.record_anchor(&report, 29));
+    let open = search.finder.view().open_from_reading();
+    search.activate(open, false).expect("Quick Find");
+    let target = search.finder.view().target();
+    assert!(search.finder.set_query(&target, "harbor"));
+    let next = search.finder.view().next().expect("next match");
+    assert_eq!(
+        search.activate(next, false).expect("first match").reveal,
+        Some(0)
+    );
+    let escape = search.finder.view().escape().expect("cancel Quick Find");
+    let effect = search.activate(escape, false).expect("return to reading");
+    assert_eq!(effect.reveal, Some(29));
+    assert_eq!(search.apply_effect(effect), Some(Control::Reading));
+
+    let open = search.finder.view().open_from_reading();
+    search.activate(open, false).expect("reopen Quick Find");
+    let results = search.finder.view().results().expect("show Results");
+    search.activate(results, false).expect("Results");
+    let hit = search.finder.view().hits().nth(1).expect("second hit");
+    let effect = search
+        .activate(hit.select, true)
+        .expect("select and dismiss");
+    assert_eq!(search.finder.view().surface(), Surface::Closed);
+    assert_eq!(effect.reveal, Some(hit.range.start));
+    assert_eq!(search.apply_effect(effect), Some(Control::Reading));
+    assert!(
+        search
+            .layout(px(430.), panels::MIN_EDITOR_WIDTH, Some(252.))
+            .sheet
+            .is_none()
+    );
+    assert_eq!(search.finder.view().query(), "harbor");
+    let back = search
+        .finder
+        .view()
+        .back()
+        .expect("previous reading position");
+    assert_eq!(search.activate(back, false).expect("Back").reveal, Some(29));
 }
 
 #[test]

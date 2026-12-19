@@ -25,6 +25,7 @@ pub(super) struct WorkspaceIslands {
     pub files: (Pixels, Pixels),
     pub tabs: Option<(Pixels, Pixels)>,
     pub native_edge: Pixels,
+    pub results_cover_caption: bool,
 }
 
 impl From<placement::workspace::HeaderIslands> for WorkspaceIslands {
@@ -35,6 +36,7 @@ impl From<placement::workspace::HeaderIslands> for WorkspaceIslands {
                 .tabs
                 .map(|bounds| (px(bounds.start), px(bounds.end))),
             native_edge: px(islands.native_edge),
+            results_cover_caption: false,
         }
     }
 }
@@ -246,8 +248,13 @@ pub(super) fn window(
                 }),
         );
     }
-    let mask = surfaces::paint(div(), surfaces::recipe(p, SurfaceRole::Window));
     if let Caption::Overlay { right, height } = caption {
+        let results_cover_caption = islands
+            .workspace
+            .is_some_and(|workspace| workspace.results_cover_caption);
+        let mask = div().when(!results_cover_caption, |mask| {
+            surfaces::paint(mask, surfaces::recipe(p, SurfaceRole::Window))
+        });
         return root.child(
             mask.absolute()
                 .top_0()
@@ -259,7 +266,8 @@ pub(super) fn window(
         );
     }
     root.child(
-        mask.absolute()
+        surfaces::paint(div(), surfaces::recipe(p, SurfaceRole::Window))
+            .absolute()
             .top_0()
             .left_0()
             .block_mouse_except_scroll()
@@ -504,6 +512,18 @@ fn workspace_caption_preserves_two_measured_controls_and_drag_gaps_at_y31() {
             assert!(left - workspace.files.1 >= px(16.));
             assert!(workspace.native_edge - right >= px(16.));
             let regions = frame.regions(width, width - workspace.native_edge, islands);
+            let tinted = Islands {
+                workspace: Some(WorkspaceIslands {
+                    results_cover_caption: true,
+                    ..workspace
+                }),
+                ..islands
+            };
+            assert!(
+                frame
+                    .regions(width, width - workspace.native_edge, tinted)
+                    .eq(frame.regions(width, width - workspace.native_edge, islands))
+            );
             let row = regions.filter(|(_, t, _, b)| *t <= px(31.) && px(31.) < *b);
             for (l, _, r, _) in row {
                 assert!(r <= workspace.files.0 || l >= workspace.files.1);

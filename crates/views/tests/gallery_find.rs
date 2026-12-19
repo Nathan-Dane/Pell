@@ -3,6 +3,28 @@ use pell_views::presentation::gallery_find::{
 };
 
 #[test]
+fn result_excerpts_keep_whole_context_words_and_mark_the_normalized_match() {
+    let text = "Harbor walk · December 12\n\nThe wind eased before sunrise. Fifteen gulls gathered on the outer breakwater and moved into the  harbor as the tide turned.\n\nOn the next walk.";
+    let mut finder = Finder::new(Document { text, outline: &[] });
+    let open = finder.view().open_from_reading();
+    finder.activate(open).expect("open");
+    let target = finder.view().target();
+    assert!(finder.set_query(&target, "harbor"));
+
+    let excerpts: Vec<_> = finder.view().hits().map(|hit| hit.excerpt()).collect();
+    let [heading, body] = excerpts.as_slice() else {
+        panic!("one target per actual hit");
+    };
+    assert_eq!(heading.text, "Harbor walk · December 12 …");
+    assert_eq!(
+        body.text,
+        "… and moved into the harbor as the tide turned. …"
+    );
+    assert_eq!(&heading.text[heading.matched.clone()], "Harbor");
+    assert_eq!(&body.text[body.matched.clone()], "harbor");
+}
+
+#[test]
 fn results_dismissal_preserves_the_exact_back_offset_and_retires_old_rows() {
     let mut finder = Finder::new(HARBOR_NOTES);
     let open = finder.view().open_from_reading();

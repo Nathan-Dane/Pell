@@ -108,9 +108,21 @@ enum Action {
 
 pub struct Hit {
     pub range: Range<usize>,
-    pub excerpt: &'static str,
     pub current: bool,
     pub select: Intent,
+    text: &'static str,
+}
+
+pub struct Excerpt {
+    pub text: String,
+    /// UTF-8 bytes in the normalized excerpt, including any leading ellipsis.
+    pub matched: Range<usize>,
+}
+
+impl Hit {
+    pub fn excerpt(&self) -> Excerpt {
+        excerpt(self.text, &self.range)
+    }
 }
 
 pub struct OutlineEntry {
@@ -344,16 +356,11 @@ impl<'a> View<'a> {
         } else {
             self.0.matches.as_slice()
         };
-        matches.iter().enumerate().map(|(index, range)| {
-            let text = self.text();
-            let start = text.ceil_char_boundary(range.start.saturating_sub(26));
-            let end = text.floor_char_boundary(range.end.saturating_add(40));
-            Hit {
-                range: range.clone(),
-                excerpt: text[start..end].trim(),
-                current: self.0.current == Some(index),
-                select: self.intent(Action::Hit(index)),
-            }
+        matches.iter().enumerate().map(|(index, range)| Hit {
+            range: range.clone(),
+            current: self.0.current == Some(index),
+            select: self.intent(Action::Hit(index)),
+            text: self.text(),
         })
     }
 
@@ -430,6 +437,59 @@ impl<'a> View<'a> {
             generation: self.0.generation.clone(),
             action,
         }
+    }
+}
+
+fn excerpt(text: &str, hit: &Range<usize>) -> Excerpt {
+    let mut start = text.ceil_char_boundary(hit.start.saturating_sub(26));
+    let mut end = text.floor_char_boundary(hit.end.saturating_add(40).min(text.len()));
+
+    // Keep context on the matched line and omit words cut by the byte budget.
+    if let Some(line_break) = text[start..hit.start].rfind(['\r', '\n']) {
+        start += line_break + 1;
+    } else if start != 0 && !text[..start].ends_with(char::is_whitespace) {
+        start += text[start..hit.start]
+            .find(char::is_whitespace)
+            .unwrap_or(hit.start - start);
+    }
+    if let Some(line_break) = text[hit.end..end].find(['\r', '\n']) {
+        end = hit.end + line_break;
+    } else if end != text.len() && !text[end..].starts_with(char::is_whitespace) {
+        end = text[hit.end..end]
+            .rfind(char::is_whitespace)
+            .map_or(hit.end, |space| hit.end + space);
+    }
+
+    let mut excerpt = String::new();
+    if start != 0 {
+        excerpt.push_str("… ");
+    }
+    let mut matched = 0..0;
+    let mut whitespace = false;
+    for (index, ch) in text[start..end].char_indices() {
+        if ch.is_whitespace() {
+            whitespace = true;
+            continue;
+        }
+        if whitespace && !excerpt.is_empty() && !excerpt.ends_with(' ') {
+            excerpt.push(' ');
+        }
+        whitespace = false;
+        let source = start + index;
+        if source == hit.start {
+            matched.start = excerpt.len();
+        }
+        excerpt.push(ch);
+        if source + ch.len_utf8() == hit.end {
+            matched.end = excerpt.len();
+        }
+    }
+    if end != text.len() {
+        excerpt.push_str(" …");
+    }
+    Excerpt {
+        text: excerpt,
+        matched,
     }
 }
 

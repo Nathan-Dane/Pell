@@ -1,13 +1,14 @@
 use super::{GROUP, HISTORY_WIDTH, Palette};
-use crate::{Surface, backdrop};
+use crate::surfaces;
 use gpui::{
     Div, FontFeatures, FontWeight, PathBuilder, Pixels, Role, SharedString, TextRun, TextStyle,
     Window, canvas, div, point, prelude::*, px, rgb,
 };
+use pell_design::ISLAND_INSET;
+use pell_design::appearance::SurfaceRole;
 use pell_design::placement::{
     self, CLEAR, LowerBounds, LowerInput, LowerLayout, StatusInput, StatusLayout,
 };
-use pell_design::{ISLAND_INSET, ISLAND_RADIUS};
 use pell_views::presentation::{StatusMetrics, TextMetrics};
 use std::sync::{Arc, LazyLock};
 
@@ -332,12 +333,14 @@ pub(super) fn layout(
 }
 
 fn row(bounds: LowerBounds, shell: LowerBounds) -> Div {
+    // Clip to the inset row bounds to contain content inside the shell corners.
     div()
         .absolute()
         .left(px(bounds.left - shell.left))
         .bottom(px(bounds.bottom - shell.bottom))
         .w(px(bounds.width))
         .h(px(bounds.height))
+        .overflow_hidden()
         .px(px(ROW_PAD))
 }
 
@@ -366,10 +369,7 @@ fn selection_glyph(p: Palette) -> Div {
 }
 
 fn status_shell(p: Palette) -> Div {
-    div()
-        .rounded(px(ISLAND_RADIUS))
-        .bg(backdrop(p, Surface::Local))
-        .shadow_sm()
+    surfaces::paint(div(), surfaces::recipe(p, SurfaceRole::Island))
 }
 
 #[cfg(test)]

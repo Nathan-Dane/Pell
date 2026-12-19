@@ -100,14 +100,19 @@ impl Host {
 
 #[cfg(test)]
 mod tests {
-    use super::super::arrange;
+    use super::super::{document_insets, status};
     use super::*;
     use gpui::size;
 
     #[test]
     fn note_task_reveal_clears_both_islands() {
         let client = Bounds::new(gpui::point(px(0.), px(0.)), size(px(430.), px(390.)));
-        let insets = arrange(client.size, true, px(130.), size(px(220.), px(44.))).insets;
+        let width = client.size.width.into();
+        let mut lower = status::lower(width, 220., None, false, false);
+        // Feedback and disclosure measured to three 16 px lines.
+        status::grow_document(&mut lower, 48.);
+        let insets = document_insets(width, true, lower);
+        assert_eq!(insets.below, px(86.));
         let delta = |y| {
             reveal_task(
                 Bounds::new(gpui::point(px(16.), px(y)), size(px(180.), px(32.))),
@@ -117,6 +122,6 @@ mod tests {
         };
         assert_eq!(delta(20.), px(47.));
         assert_eq!(delta(200.), px(0.));
-        assert_eq!(delta(320.), px(-36.));
+        assert_eq!(delta(320.), px(-48.));
     }
 }

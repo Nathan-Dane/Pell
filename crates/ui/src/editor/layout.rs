@@ -549,7 +549,8 @@ impl Layout {
         let clip = self.content_bounds();
         self.rects(range)
             .into_iter()
-            .filter_map(|rect| rect.intersects(&clip).then(|| rect.intersect(&clip)))
+            .filter(|rect| rect.intersects(&clip))
+            .map(|rect| rect.intersect(&clip))
             .collect()
     }
 

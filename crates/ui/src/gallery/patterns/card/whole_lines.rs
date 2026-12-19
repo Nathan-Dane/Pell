@@ -4,26 +4,45 @@ use gpui::{
 };
 
 /// Paint complete text lines at scroll edges while preserving layout and accessibility.
-pub(super) struct WholeLines<E>(pub E);
+pub(super) struct ScrollPaint<E> {
+    inner: E,
+    first_line: Option<Pixels>,
+}
 
-impl<E: Element> Element for WholeLines<E> {
+impl<E> ScrollPaint<E> {
+    pub(super) fn whole_lines(inner: E) -> Self {
+        Self {
+            inner,
+            first_line: None,
+        }
+    }
+
+    pub(super) fn card(inner: E, first_line: Pixels) -> Self {
+        Self {
+            inner,
+            first_line: Some(first_line),
+        }
+    }
+}
+
+impl<E: Element> Element for ScrollPaint<E> {
     type RequestLayoutState = E::RequestLayoutState;
     type PrepaintState = E::PrepaintState;
 
     fn id(&self) -> Option<ElementId> {
-        self.0.id()
+        self.inner.id()
     }
 
     fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        self.0.source_location()
+        self.inner.source_location()
     }
 
     fn a11y_role(&self) -> Option<accesskit::Role> {
-        self.0.a11y_role()
+        self.inner.a11y_role()
     }
 
     fn write_a11y_info(&self, node: &mut accesskit::Node) {
-        self.0.write_a11y_info(node);
+        self.inner.write_a11y_info(node);
     }
 
     fn request_layout(
@@ -33,7 +52,7 @@ impl<E: Element> Element for WholeLines<E> {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        self.0.request_layout(id, inspector, window, cx)
+        self.inner.request_layout(id, inspector, window, cx)
     }
 
     fn prepaint(
@@ -45,7 +64,8 @@ impl<E: Element> Element for WholeLines<E> {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        self.0.prepaint(id, inspector, bounds, layout, window, cx)
+        self.inner
+            .prepaint(id, inspector, bounds, layout, window, cx)
     }
 
     fn paint(
@@ -59,18 +79,56 @@ impl<E: Element> Element for WholeLines<E> {
         cx: &mut App,
     ) {
         let visible = window.content_mask().bounds;
+        if let Some(first_line) = self.first_line {
+            if card_has_visible_content(bounds, visible, first_line) {
+                self.inner
+                    .paint(id, inspector, bounds, layout, prepaint, window, cx);
+            }
+            return;
+        }
         if let Some(bounds_mask) = line_mask(bounds, visible, window.line_height()) {
             window.with_content_mask(
                 Some(ContentMask {
                     bounds: bounds_mask,
                 }),
                 |window| {
-                    self.0
+                    self.inner
                         .paint(id, inspector, bounds, layout, prepaint, window, cx);
                 },
             );
         }
     }
+}
+
+fn card_has_visible_content(
+    card: Bounds<Pixels>,
+    viewport: Bounds<Pixels>,
+    first_line: Pixels,
+) -> bool {
+    // At the lower edge, hide the card face until its first title line can paint.
+    // The card's bounds stay in the scroll layout so focus reveal remains exact.
+    card.top() < viewport.top() || card.top() + first_line <= viewport.bottom()
+}
+
+#[test]
+fn recovery_card_face_appears_with_its_first_line() {
+    let bounds = |y, height| Bounds::new(point(px(0.), px(y)), size(px(100.), px(height)));
+    let viewport = bounds(100., 200.);
+    assert!(!card_has_visible_content(
+        bounds(269., 110.),
+        viewport,
+        px(32.)
+    ));
+    assert!(card_has_visible_content(
+        bounds(268., 110.),
+        viewport,
+        px(32.)
+    ));
+    assert!(card_has_visible_content(
+        bounds(80., 110.),
+        viewport,
+        px(32.)
+    ));
 }
 
 #[test]
@@ -93,7 +151,7 @@ fn draft_clip_omits_a_line_cut_at_110_dpi() {
 
 #[test]
 fn draft_clip_preserves_the_accessible_text_value_and_identity() {
-    let label = WholeLines(gpui::text!(id = "metadata", "Never saved"));
+    let label = ScrollPaint::whole_lines(gpui::text!(id = "metadata", "Never saved"));
     assert_eq!(label.id(), Some("metadata".into()));
     assert_eq!(label.a11y_role(), Some(accesskit::Role::Label));
     let mut node = accesskit::Node::new(accesskit::Role::Label);

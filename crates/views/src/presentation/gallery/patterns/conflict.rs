@@ -3,7 +3,11 @@ use std::{borrow::Cow, ops::Range};
 use super::copy;
 
 pub const TITLE: &str = "This file changed on disk";
+pub const SUMMARY: &str = "Compare versions or save your edits as a copy.";
 pub const SAVE_FAILED_TITLE: &str = "Could not save a copy";
+pub const SAVE_FAILED_SUMMARY: &str = "Your unsaved edits are still here.";
+pub const READ_ONLY_FOLDER: &str = "The folder is read-only.";
+pub const KEEP_BOTH: &str = "Keep both";
 pub const COMPARE_TITLE: &str = "Compare versions";
 pub const COMPARE_SUMMARY: &str = "4 text differences";
 pub const SCROLL_HINT: &str = "Scroll to see more";

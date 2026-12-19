@@ -124,6 +124,29 @@ pub struct View {
 }
 
 impl View {
+    pub fn heading_summary(&self) -> &'static str {
+        match self.state {
+            State::Conflict => conflict::SUMMARY,
+            State::SaveFailed => conflict::SAVE_FAILED_SUMMARY,
+            _ => self.message,
+        }
+    }
+
+    pub fn error_summary(&self) -> Option<&'static str> {
+        self.error.map(|error| {
+            if self.state == State::SaveFailed {
+                conflict::READ_ONLY_FOLDER
+            } else {
+                error
+            }
+        })
+    }
+
+    pub fn keep_both_hint(&self) -> Option<&'static str> {
+        matches!(self.state, State::Comparison { save_failed: false })
+            .then_some(conflict::KEEP_BOTH)
+    }
+
     pub fn scroll_hint(&self, above: bool, below: bool) -> Option<&'static str> {
         match (above, below) {
             (true, true) => Some(recovery::MORE_BOTH_WAYS),

@@ -10,11 +10,14 @@ use pell_design::appearance::{
     COMPACT_DIALOG_INSET, COMPACT_DIALOG_MAX_WIDTH, HighlightRecipe, HighlightTone, SurfaceRole,
 };
 use pell_views::patterns::{Action, Draft, DraftId, SAVE_LABELS, State, View};
-use whole_lines::WholeLines;
+use whole_lines::ScrollPaint;
 
 const WINDOW_GUTTER: f32 = 14.;
 const OBJECT_PAD: f32 = 12.;
+const DRAFT_TITLE_LINE: f32 = 20.;
 const DRAFT_SCROLL_MARGIN: f32 = 6.;
+const ACTION_ICON_WIDTH: f32 = 14.;
+const ACTION_ICON_GAP: f32 = 7.;
 
 struct Card<'a, 'b> {
     host: &'a Host,
@@ -156,7 +159,7 @@ impl Host {
 fn dialog_width(state: State) -> Pixels {
     px(match state {
         State::Recovery | State::Unreadable => 470.,
-        State::Conflict => 458.,
+        State::Conflict | State::SaveFailed => 458.,
         State::Comparison { .. } => 710.,
         _ => 418.,
     })
@@ -167,6 +170,10 @@ fn gallery_shell_uses_the_study_widths() {
     assert_eq!(dialog_width(State::Recovery), px(470.));
     assert_eq!(dialog_width(State::Unreadable), px(470.));
     assert_eq!(dialog_width(State::Conflict), px(458.));
+    assert_eq!(
+        dialog_width(State::SaveFailed),
+        dialog_width(State::Conflict)
+    );
     assert_eq!(
         dialog_width(State::Comparison { save_failed: false }),
         px(710.),
@@ -195,7 +202,7 @@ impl Card<'_, '_> {
         decision::attention_heading(
             self.p,
             self.view.title,
-            self.view.message,
+            self.view.heading_summary(),
             self.view
                 .file_name
                 .filter(|_| matches!(self.view.state, Comparison { .. })),
@@ -291,18 +298,27 @@ impl Card<'_, '_> {
                     .text_size(px(pell_design::LABEL_SIZE))
                     .text_color(rgb(self.p.danger))
                     .when_some(self.view.error, |el, error| {
-                        el.child(failure_line(error, self.gallery.announce))
+                        el.child(feedback_line(
+                            self.view.error_summary().unwrap_or(error),
+                            error,
+                            self.gallery.announce,
+                        ))
                     })
                     .into_any_element(),
             );
         }
         let draft_start = elements.len();
         for draft in &self.view.drafts {
-            elements.push(
-                self.draft(draft)
-                    .when(list, |item| item.child(self.body_actions(Some(draft.id))))
-                    .into_any_element(),
-            );
+            let card = self.draft(draft);
+            elements.push(if list {
+                ScrollPaint::card(
+                    card.child(self.body_actions(Some(draft.id))),
+                    px(OBJECT_PAD + DRAFT_TITLE_LINE),
+                )
+                .into_any_element()
+            } else {
+                card.into_any_element()
+            });
         }
         let status = recovery.then(|| self.recovery_status()).flatten();
         if elements.is_empty() {
@@ -423,7 +439,7 @@ impl Card<'_, '_> {
                             HighlightTone::Cool
                         };
                         let highlight = version_highlight(self.p.theme.highlight(tone));
-                        let text = div().line_height(px(21.)).child(WholeLines(
+                        let text = div().line_height(px(21.)).child(ScrollPaint::whole_lines(
                             StyledText::new(version.text).with_highlights(
                                 version
                                     .changed
@@ -471,8 +487,8 @@ impl Card<'_, '_> {
                 div()
                     .flex_none()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .line_height(px(20.))
-                    .child(WholeLines(gpui::text!(
+                    .line_height(px(DRAFT_TITLE_LINE))
+                    .child(ScrollPaint::whole_lines(gpui::text!(
                         id = ("name", draft.id as usize),
                         draft.name
                     ))),
@@ -483,7 +499,7 @@ impl Card<'_, '_> {
                     .text_size(px(pell_design::LABEL_SIZE))
                     .line_height(px(18.))
                     .text_color(rgb(self.p.quiet))
-                    .child(WholeLines(gpui::text!(
+                    .child(ScrollPaint::whole_lines(gpui::text!(
                         id = ("metadata", draft.id as usize),
                         format!("{} · {}", draft.origin, draft.modified)
                     ))),
@@ -502,20 +518,42 @@ impl Card<'_, '_> {
     }
 
     fn footer(&self) -> Div {
-        let mut actions = self
-            .view
-            .choices
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| {
-                let action = c.decision.id();
-                action != Action::RetryRead
-                    && draft_action(action).is_none()
-                    && !self.is_comparison_resolution(action)
-            })
-            .map(|(slot, choice)| self.action(slot, choice, self.width, false));
-        let exit = actions.next().expect("safe exit");
-        decision::footer(exit, actions)
+        let mut actions = self.view.choices.iter().enumerate().filter(|(_, c)| {
+            let action = c.decision.id();
+            action != Action::RetryRead
+                && draft_action(action).is_none()
+                && !self.is_comparison_resolution(action)
+        });
+        let (slot, exit) = actions.next().expect("safe exit");
+        decision::footer(
+            self.action(slot, exit, self.width, false),
+            actions.flat_map(|(slot, choice)| {
+                let keep_both = self
+                    .keep_both_hint()
+                    .filter(|_| choice.decision.id() == Action::SaveAs)
+                    .map(|hint| {
+                        div()
+                            .id("keep-both")
+                            .flex_none()
+                            .self_center()
+                            .text_size(px(pell_design::LABEL_SIZE))
+                            .text_color(rgb(self.p.quiet))
+                            .child(gpui::Text::new_inaccessible(hint.into()))
+                    });
+                [
+                    keep_both,
+                    Some(self.action(slot, choice, self.width, false)),
+                ]
+                .into_iter()
+                .flatten()
+            }),
+        )
+    }
+
+    fn keep_both_hint(&self) -> Option<&'static str> {
+        self.view
+            .keep_both_hint()
+            .filter(|_| self.window.viewport_size().width >= px(541.))
     }
 
     fn is_comparison_resolution(&self, action: Action) -> bool {
@@ -571,6 +609,7 @@ impl Card<'_, '_> {
         .flex_none()
         .max_w(available)
         .px(px(padding))
+        .gap(px(ACTION_ICON_GAP))
         .when(kind == ButtonKind::Affirmative, |face| {
             face.min_w(px(88.)).font_weight(FontWeight::SEMIBOLD)
         })
@@ -584,16 +623,19 @@ impl Card<'_, '_> {
                 .map(|label| self.label_width(label))
                 .max()
                 .expect("save labels");
-            face.min_w((label + px(2. * (padding + 2.))).max(px(88.)))
+            face.min_w(
+                (label + px(2. * (padding + 2.) + ACTION_ICON_WIDTH + ACTION_ICON_GAP))
+                    .max(px(88.)),
+            )
         })
-        .when(
-            matches!(
-                action,
-                Action::RestoreCopy(_) | Action::RequestDiscard(_) | Action::ConfirmDiscard(_)
-            ),
-            |face| face.child(draft_action_icon(action)),
-        )
+        .when_some(ActionIcon::for_action(action), |face, icon| {
+            face.child(action_icon(icon))
+        })
         .aria_label(choice.accessible_name.clone())
+        .when_some(
+            self.keep_both_hint().filter(|_| action == Action::SaveAs),
+            |face, hint| face.aria_description(hint),
+        )
         .child(choice.label);
         self.host.pattern_action(
             face,
@@ -612,38 +654,78 @@ fn draft_action(action: Action) -> Option<DraftId> {
     }
 }
 
-fn draft_action_icon(action: Action) -> impl IntoElement {
-    let restore = matches!(action, Action::RestoreCopy(_));
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ActionIcon {
+    Restore,
+    Trash,
+    Copy,
+}
+
+impl ActionIcon {
+    fn for_action(action: Action) -> Option<Self> {
+        match action {
+            Action::RestoreCopy(_) => Some(Self::Restore),
+            Action::RequestDiscard(_)
+            | Action::ConfirmDiscard(_)
+            | Action::ConfirmUseDisk
+            | Action::ConfirmReplaceDisk => Some(Self::Trash),
+            Action::SaveAs => Some(Self::Copy),
+            _ => None,
+        }
+    }
+}
+
+fn action_icon(icon: ActionIcon) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |bounds, (), window, _| {
             let at = |x, y| bounds.origin + point(px(x), px(y));
             let mut path = PathBuilder::stroke(px(1.25));
-            if restore {
-                path.move_to(at(5., 3.));
-                path.line_to(at(2., 6.));
-                path.line_to(at(5., 9.));
-                path.move_to(at(2., 6.));
-                path.line_to(at(8.5, 6.));
-                path.curve_to(at(11.5, 11.5), at(12., 6.));
-            } else {
-                path.move_to(at(2., 4.));
-                path.line_to(at(12., 4.));
-                path.move_to(at(5., 4.));
-                path.line_to(at(5., 2.25));
-                path.line_to(at(9., 2.25));
-                path.line_to(at(9., 4.));
-                path.move_to(at(3.5, 4.));
-                path.line_to(at(4., 12.));
-                path.line_to(at(10., 12.));
-                path.line_to(at(10.5, 4.));
+            match icon {
+                ActionIcon::Restore => {
+                    path.move_to(at(5., 3.));
+                    path.line_to(at(2., 6.));
+                    path.line_to(at(5., 9.));
+                    path.move_to(at(2., 6.));
+                    path.line_to(at(8.5, 6.));
+                    path.curve_to(at(11.5, 11.5), at(12., 6.));
+                }
+                ActionIcon::Trash => {
+                    path.move_to(at(2., 4.));
+                    path.line_to(at(12., 4.));
+                    path.move_to(at(5., 4.));
+                    path.line_to(at(5., 2.25));
+                    path.line_to(at(9., 2.25));
+                    path.line_to(at(9., 4.));
+                    path.move_to(at(3.5, 4.));
+                    path.line_to(at(4., 12.));
+                    path.line_to(at(10., 12.));
+                    path.line_to(at(10.5, 4.));
+                }
+                ActionIcon::Copy => {
+                    path.move_to(at(6., 5.));
+                    path.line_to(at(6., 1.5));
+                    path.line_to(at(10., 1.5));
+                    path.line_to(at(12.5, 4.));
+                    path.line_to(at(12.5, 9.));
+                    path.line_to(at(10., 9.));
+                    path.move_to(at(2., 5.));
+                    path.line_to(at(6.5, 5.));
+                    path.line_to(at(9.5, 8.));
+                    path.line_to(at(9.5, 12.5));
+                    path.line_to(at(2., 12.5));
+                    path.close();
+                    path.move_to(at(6.5, 5.));
+                    path.line_to(at(6.5, 8.));
+                    path.line_to(at(9.5, 8.));
+                }
             }
             if let Ok(path) = path.build() {
                 window.paint_path(path, window.text_style().color);
             }
         },
     )
-    .size(px(14.))
+    .size(px(ACTION_ICON_WIDTH))
     .flex_none()
 }
 
@@ -691,8 +773,9 @@ fn choice_kind(action: Action) -> ButtonKind {
         Action::SaveAs | Action::SaveCopy => ButtonKind::Affirmative,
         Action::RestoreCopy(_) => ButtonKind::InlineAffirmative,
         Action::RequestDiscard(_) => ButtonKind::Quiet,
-        Action::ConfirmDiscard(_) => ButtonKind::Discard,
-        Action::ConfirmUseDisk | Action::ConfirmReplaceDisk => ButtonKind::Destructive,
+        Action::ConfirmDiscard(_) | Action::ConfirmUseDisk | Action::ConfirmReplaceDisk => {
+            ButtonKind::Discard
+        }
         Action::Cancel
         | Action::Compare
         | Action::Back
@@ -737,22 +820,31 @@ fn gallery_copy_actions_keep_their_intent_across_save_retry() {
         assert_eq!(choice_kind(action), ButtonKind::Normal);
     }
     for action in [Action::ConfirmUseDisk, Action::ConfirmReplaceDisk] {
-        assert_eq!(choice_kind(action), ButtonKind::Destructive);
+        assert_eq!(choice_kind(action), ButtonKind::Discard);
+        assert_eq!(ActionIcon::for_action(action), Some(ActionIcon::Trash));
     }
+    assert_eq!(
+        ActionIcon::for_action(Action::SaveAs),
+        Some(ActionIcon::Copy)
+    );
 }
 
 fn failure_line(error: &'static str, announce: bool) -> Stateful<Div> {
+    feedback_line(error, error, announce)
+}
+
+fn feedback_line(text: &'static str, detail: &'static str, announce: bool) -> Stateful<Div> {
     let line = div().id("failure");
     if announce {
         line.role(Role::Status)
-            .aria_label(error)
-            .aria_value(error)
+            .aria_label(detail)
+            .aria_value(detail)
             .a11y_synthetic_children(|b| {
                 b.parent_node().set_live(gpui::accesskit::Live::Polite);
             })
-            .child(gpui::Text::new_inaccessible(error.into()))
+            .child(gpui::Text::new_inaccessible(text.into()))
     } else {
-        line.child(gpui::text!(id = "error", error))
+        line.child(gpui::text!(id = "error", text))
     }
 }
 

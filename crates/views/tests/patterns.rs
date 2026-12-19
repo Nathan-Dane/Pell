@@ -51,6 +51,10 @@ fn conflict_compares_two_labelled_versions_with_separate_changed_ranges() {
     assert_eq!(conflict.preferred_focus, Cancel);
     assert!(conflict.message.contains("disk") && conflict.message.contains("unsaved"));
     assert!(conflict.error.is_none());
+    assert_eq!(
+        conflict.heading_summary(),
+        "Compare versions or save your edits as a copy."
+    );
 
     choose(&mut example, Compare);
     let comparison = example.view().expect("comparison");
@@ -59,6 +63,7 @@ fn conflict_compares_two_labelled_versions_with_separate_changed_ranges() {
     assert!(comparison.comparison_resolution().is_none());
     assert_eq!(comparison.preferred_focus, Back);
     assert_eq!(comparison.choices[2].label, SAVE_LABELS[0]);
+    assert_eq!(comparison.keep_both_hint(), Some("Keep both"));
     assert!(
         example
             .view_with_comparison_space(true)
@@ -266,6 +271,11 @@ fn save_failure_preserves_slot_error_and_focus_through_retry_and_comparison() {
     let mut example = Example::new(Sample::SaveFailed);
     let failure = Example::new(Sample::SaveFailed).view().expect("failure");
     assert!(failure.error.is_some());
+    assert_eq!(
+        failure.heading_summary(),
+        "Your unsaved edits are still here."
+    );
+    assert_eq!(failure.error_summary(), Some("The folder is read-only."));
     let [save_copy_label, retry_label] = SAVE_LABELS;
     assert_eq!(save_copy_label, "Save a copy…");
     assert_eq!(retry_label, "Retry");

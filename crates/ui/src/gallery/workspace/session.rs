@@ -193,7 +193,6 @@ impl Scene<'_, '_> {
 
     pub(super) fn confirmation(
         &self,
-        root: Stateful<Div>,
         confirmation: docs::CloseConfirmation,
         top: Pixels,
         window: &Window,
@@ -248,51 +247,58 @@ impl Scene<'_, '_> {
             .px_3()
             .child(Glyph::Trash.element())
             .child(confirmation.discard_label);
-        let root = root.child(decision::scrim(self.p)).child(
-            div()
-                .id("workspace-close-decision")
-                .absolute()
-                .left_0()
-                .right_0()
-                .top(top)
-                .bottom_0()
-                .flex()
-                .justify_center()
-                .items_center()
-                .px(px(CLIENT_MARGIN))
-                .pb(px(CLIENT_MARGIN))
-                .occlude()
-                .role(Role::AlertDialog)
-                .aria_label(confirmation.title)
-                .aria_description(confirmation.message)
-                .a11y_synthetic_children(|builder| builder.parent_node().set_modal())
-                .child(
-                    DecisionLayout::new(window)
-                        .shell("workspace-decision", self.p)
-                        .child(decision::attention_heading(
-                            self.p,
-                            confirmation.title,
-                            confirmation.message,
-                            None,
-                            div()
-                                .text_color(surfaces::color(self.p.theme.warning()))
-                                .child(Glyph::Leave.element()),
-                        ))
-                        .child(body)
-                        .child(decision::footer(
-                            self.button(
-                                Key::Cancel,
-                                confirmation.cancel_label,
-                                ButtonKind::Normal,
-                                cancel.clone(),
-                            )
-                            .min_h(px(32.))
-                            .px_3()
-                            .child(confirmation.cancel_label),
-                            [discard],
-                        )),
-                ),
-        );
+        let root = div()
+            .id("workspace-decision-overlay")
+            .absolute()
+            .inset_0()
+            .text_color(gpui::rgb(self.p.ink))
+            .text_size(px(pell_design::BODY_SIZE))
+            .child(decision::scrim(self.p))
+            .child(
+                div()
+                    .id("workspace-close-decision")
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(top)
+                    .bottom_0()
+                    .flex()
+                    .justify_center()
+                    .items_center()
+                    .px(px(CLIENT_MARGIN))
+                    .pb(px(CLIENT_MARGIN))
+                    .occlude()
+                    .role(Role::AlertDialog)
+                    .aria_label(confirmation.title)
+                    .aria_description(confirmation.message)
+                    .a11y_synthetic_children(|builder| builder.parent_node().set_modal())
+                    .child(
+                        DecisionLayout::new(window)
+                            .shell("workspace-decision", self.p)
+                            .child(decision::attention_heading(
+                                self.p,
+                                confirmation.title,
+                                confirmation.message,
+                                None,
+                                div()
+                                    .text_color(surfaces::color(self.p.theme.warning()))
+                                    .child(Glyph::Leave.element()),
+                            ))
+                            .child(body)
+                            .child(decision::footer(
+                                self.button(
+                                    Key::Cancel,
+                                    confirmation.cancel_label,
+                                    ButtonKind::Normal,
+                                    cancel.clone(),
+                                )
+                                .min_h(px(32.))
+                                .px_3()
+                                .child(confirmation.cancel_label),
+                                [discard],
+                            )),
+                    ),
+            );
         self.with_escape(root, Key::Cancel, cancel)
     }
 }

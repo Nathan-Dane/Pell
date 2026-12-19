@@ -717,6 +717,18 @@ fn client_start(caption: Caption, chrome: Chrome) -> Pixels {
     }
 }
 
+fn workspace_content() -> Stateful<Div> {
+    div().id("workspace-content").size_full()
+}
+
+#[test]
+fn workspace_content_fills_the_client_after_mounting_the_absolute_viewport() {
+    let mut content = viewport::mount(workspace_content(), div().absolute().inset_0());
+    let full = Some(gpui::Length::Definite(gpui::relative(1.)));
+    assert_eq!(content.style().size.width, full);
+    assert_eq!(content.style().size.height, full);
+}
+
 impl Host {
     fn workspace_action(
         &mut self,
@@ -789,7 +801,7 @@ impl Host {
         p: Palette,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> (Stateful<Div>, Option<Stateful<Div>>) {
         let caption = if window.is_fullscreen() {
             Caption::System
         } else {
@@ -907,13 +919,16 @@ impl Host {
             });
         let reveal = update_reveal(&mut scene.last_reveal, revealed);
         let scene = self.workspace.as_ref().expect("workspace scene");
-        let application = application("workspace", p)
-            .track_focus(&self.focus)
-            .relative()
-            .overflow_hidden();
         let view = scene.documents.view();
         let confirmation = view.close_confirmation();
         let passive = confirmation.is_some();
+        let application = application("workspace", p)
+            .relative()
+            .overflow_hidden()
+            .when(!passive, |root| root.track_focus(&self.focus))
+            .when(passive, |root| {
+                root.a11y_synthetic_children(|builder| builder.parent_node().set_hidden())
+            });
         let ui = Scene {
             scene,
             p,
@@ -923,15 +938,7 @@ impl Host {
             reveal,
             passive,
         };
-        let root = div()
-            .id("workspace-content")
-            .absolute()
-            .inset_0()
-            .when(passive, |root| {
-                root.role(Role::Group)
-                    .a11y_synthetic_children(|builder| builder.parent_node().set_hidden())
-            });
-        let root = root.when(
+        let root = workspace_content().when(
             confirmation.is_none()
                 && !scene.sample_commands
                 && warning_band > px(0.)
@@ -1213,16 +1220,16 @@ impl Host {
             layout.sheet.map(|sheet| px(sheet.bounds.end)),
         );
         let root = application.child(root);
-        if let Some(confirmation) = confirmation {
+        let decision = confirmation.map(|confirmation| {
             let ui = Scene {
                 passive: false,
                 keyboard: self.tab_navigation,
                 ..ui
             };
-            ui.confirmation(root, confirmation, client_start, window)
-        } else {
-            root
-        }
+            ui.confirmation(confirmation, client_start, window)
+                .track_focus(&self.focus)
+        });
+        (root, decision)
     }
 }
 

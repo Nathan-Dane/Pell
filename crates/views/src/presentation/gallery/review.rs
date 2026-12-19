@@ -136,6 +136,7 @@ pub enum ResultKind {
 pub struct Report {
     pub scope: Scope,
     pub kind: ResultKind,
+    recipient: Target,
 }
 
 impl Report {
@@ -208,6 +209,20 @@ impl Example {
     pub const REFRESH: &'static str = "Refresh preview";
     pub const REFRESH_REQUIRED: &'static str =
         "The document changed. Refresh the preview to review the edit again.";
+    pub const EXPIRED_APPROVAL: &'static str =
+        "Earlier approval expired. Nothing changed. Review the current edit.";
+
+    pub fn reading_position(first: usize, last: usize, total: usize) -> String {
+        format!("{first}–{last} of {total} · PgUp/PgDn")
+    }
+
+    pub fn outcome_message(&self, report: Report) -> String {
+        if report.kind == ResultKind::Stale && self.preview().is_some() {
+            Self::EXPIRED_APPROVAL.into()
+        } else {
+            report.message()
+        }
+    }
 
     /// Start or refresh a synthetic request. A refresh always needs a new decision.
     pub fn request(&mut self, target: Target) {
@@ -282,6 +297,7 @@ impl Example {
                 operation: Operation::DiskAccess,
             },
             kind: ResultKind::DiskRefused,
+            recipient: target,
         };
         self.result = Some(report);
         report
@@ -304,7 +320,11 @@ impl Example {
                 .map_err(edit_rejection)
         };
         if let Err(kind) = validate() {
-            let report = Report { scope, kind };
+            let report = Report {
+                scope,
+                kind,
+                recipient,
+            };
             self.result = Some(report);
             return Err(report);
         }
@@ -326,7 +346,11 @@ impl Example {
             }
             Err(kind) => kind,
         };
-        let report = Report { scope, kind };
+        let report = Report {
+            scope,
+            kind,
+            recipient,
+        };
         self.result = Some(report);
         report
     }
@@ -488,7 +512,10 @@ mod copy {
             ResultKind::Revoked => format!("Edit access revoked for {target}."),
             ResultKind::Undone => format!("Edit undone in {target}."),
             ResultKind::Stale => format!("The review for {target} is out of date."),
-            ResultKind::WrongTarget => format!("This decision is scoped to {target}."),
+            ResultKind::WrongTarget => format!(
+                "Tried {}. This decision applies to {target}. Nothing changed.",
+                report.recipient.label(),
+            ),
             ResultKind::InvalidPreview => format!("The edited preview for {target} is invalid."),
             ResultKind::DiskRefused => format!("Disk access refused for {target}."),
         }

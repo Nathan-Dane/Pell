@@ -1,5 +1,6 @@
 //! Native binding for the isolated permission review sample.
 mod actions;
+mod reading;
 
 use super::controls_scroll_insets;
 use crate::{
@@ -17,6 +18,7 @@ use pell_views::{
     },
     presentation::field::Field,
 };
+use reading::Reader;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -33,6 +35,7 @@ pub(crate) struct Scene {
     field: Option<Entity<TextField>>,
     retired: Option<Decision>,
     page: Page,
+    reader: Reader,
     epoch: u64,
     press: Option<Press>,
 }
@@ -44,6 +47,7 @@ impl Scene {
             field: None,
             retired: None,
             page: Page::Review,
+            reader: Reader::default(),
             epoch: 0,
             press: None,
         }
@@ -84,6 +88,7 @@ impl Scene {
 impl Host {
     fn review_command(&mut self, command: &Command, window: &mut Window, cx: &mut Context<Self>) {
         let scene = self.review.as_mut().expect("review scene");
+        let previous_page = scene.page;
         let focus = match command {
             Command::Request(target) => {
                 if let Some(preview) = scene.example.preview() {
@@ -93,6 +98,7 @@ impl Host {
                 scene.retire_field(window, cx);
                 scene.example.request(*target);
                 scene.page = Page::Review;
+                scene.reader.reset();
                 self.mount_review_field(window, cx);
                 Some(actions::decision_id(Action::Deny, *target))
             }
@@ -100,6 +106,9 @@ impl Host {
                 let target = decision.scope().target;
                 let mut focus = None;
                 let report = scene.example.activate(*recipient, decision);
+                if report.kind == ResultKind::Undone {
+                    scene.reader.reset();
+                }
                 if *recipient == target {
                     match decision.action() {
                         Action::Deny | Action::Approve if scene.example.preview().is_none() => {
@@ -145,7 +154,6 @@ impl Host {
                 Some((SAMPLE_CONTROLS, 0))
             }
             Command::Navigate(page) => {
-                scene.leave_input(window, cx);
                 scene.page = *page;
                 Some((
                     if *page == Page::Review {
@@ -157,7 +165,16 @@ impl Host {
                 ))
             }
         };
-        self.review.as_mut().expect("review scene").advance();
+        let scene = self.review.as_mut().expect("review scene");
+        scene.advance();
+        if scene.page != previous_page {
+            scene.reader.reset();
+            if scene.page != Page::Review {
+                scene.retire_field(window, cx);
+            } else if scene.field.is_none() && scene.visible_preview().is_some() {
+                self.mount_review_field(window, cx);
+            }
+        }
         if let Some(id) = focus {
             window.focus(self.button_focus(id, cx), cx);
         }
@@ -183,7 +200,7 @@ impl Host {
             else {
                 return;
             };
-            let Some(preview) = scene.example.preview() else {
+            let Some(preview) = scene.visible_preview() else {
                 return;
             };
             let target = preview.scope.target;
@@ -223,6 +240,8 @@ impl Host {
         let chrome = Chrome::layout(self.caption, width);
         let (top, _) = controls_scroll_insets(self.caption, chrome);
         let wide = width >= px(541.);
+        let inset = if wide { 18. } else { 16. };
+        let content_gap = if wide { 12. } else { 8. };
         let scene = self.review.as_ref().expect("review scene");
         let page = scene.page;
         let preview = scene.visible_preview();
@@ -232,6 +251,7 @@ impl Host {
             None
         };
         let report = scene.example.result();
+        let message = report.map(|report| scene.example.outcome_message(report));
         let result_color = report
             .filter(|report| {
                 matches!(
@@ -251,14 +271,41 @@ impl Host {
             .role(Role::Status)
             .flex_none()
             .text_size(px(12.))
+            .line_height(px(16.))
+            .when(preview.is_some(), |line| {
+                line.min_h(px(if wide { 16. } else { 32. }))
+            })
             .text_color(result_color)
             .a11y_synthetic_children(|b| b.parent_node().set_live(gpui::accesskit::Live::Polite))
-            .children(report.map(|report| gpui::text!(id = "review-outcome", report.message())));
+            .children(message.map(|message| gpui::text!(id = "review-outcome", message)));
         let footer = preview.as_ref().map(|preview| preview.choices.clone());
+        let card_width =
+            (width - px(28.)).min(px(if wide && footer.is_some() { 710. } else { 418. }));
+        let content_width = card_width - px(inset * 2.);
         let body = if let Some(preview) = preview {
+            let before = preview.before.to_owned();
+            let scope = preview.scope;
+            let reading_width = if wide {
+                (content_width - px(content_gap)) / 2.
+            } else {
+                content_width
+            };
             stack()
-                .child(review_scope(preview.scope, p))
-                .child(self.review_preview(preview.before, wide, p, cx))
+                .gap(px(content_gap))
+                .child(review_scope(scope, p))
+                .child(self.review_preview(
+                    reading::Text {
+                        label: review::BEFORE,
+                        value: &before,
+                        width: reading_width,
+                        rows: 1,
+                        center_line: wide,
+                    },
+                    wide,
+                    p,
+                    window,
+                    cx,
+                ))
         } else {
             match page {
                 Page::Review if refresh.is_some() => quiet(p, Example::REFRESH_REQUIRED),
@@ -269,7 +316,9 @@ impl Host {
                     ),
                 ),
                 Page::Setup => self.review_setup(p, cx),
-                Page::Document(target) => self.review_document(target, p, cx),
+                Page::Document(target) => {
+                    self.review_document(target, content_width, p, window, cx)
+                }
             }
         };
         let navigation = if page == Page::Review {
@@ -332,18 +381,20 @@ impl Host {
                         modal::decision_card("review-card", p)
                             .overflow_hidden()
                             .w_full()
-                            .max_w(px(if wide && footer.is_some() { 710. } else { 418. }))
+                            .max_w(card_width)
                             .max_h_full()
-                            .p(px(14.))
-                            .gap(px(8.))
+                            .p(px(inset))
+                            .gap(px(if wide { 15. } else { 8. }))
                             .child(review_heading(page, p))
                             .child(body)
-                            .when(report.is_some() && page != Page::Setup, |card| {
-                                card.child(result)
-                            })
+                            .when(
+                                (report.is_some() && page != Page::Setup) || footer.is_some(),
+                                |card| card.child(result),
+                            )
                             .child(
                                 row()
                                     .flex_none()
+                                    .justify_between()
                                     .child(navigation)
                                     .when_some(refresh, |row, target| {
                                         row.child(self.review_button(
@@ -356,20 +407,35 @@ impl Host {
                                             cx,
                                         ))
                                     })
-                                    .when_some(footer, |row, [deny, allow]| {
-                                        row.child(self.review_button(
-                                            Control::decision(deny),
-                                            p,
-                                            cx,
-                                        ))
-                                        .child(self.review_button(Control::decision(allow), p, cx))
+                                    .when_some(footer, |footer, [deny, allow]| {
+                                        footer.child(
+                                            row()
+                                                .justify_end()
+                                                .child(self.review_button(
+                                                    Control::decision(deny),
+                                                    p,
+                                                    cx,
+                                                ))
+                                                .child(self.review_button(
+                                                    Control::decision(allow),
+                                                    p,
+                                                    cx,
+                                                )),
+                                        )
                                     }),
                             ),
                     ),
             )
     }
 
-    fn review_preview(&self, before: &str, wide: bool, p: Palette, cx: &Context<Self>) -> Div {
+    fn review_preview(
+        &mut self,
+        before: reading::Text<'_>,
+        wide: bool,
+        p: Palette,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
         let scene = self.review.as_ref().expect("review scene");
         let field = scene.field.as_ref().expect("request field");
         let field_row = stack()
@@ -379,6 +445,7 @@ impl Host {
             .child(
                 div()
                     .text_size(px(12.))
+                    .line_height(px(16.))
                     .text_color(rgb(p.quiet))
                     .child(gpui::Text::new_inaccessible(review::AFTER.into())),
             )
@@ -391,15 +458,8 @@ impl Host {
                 cx,
             ));
         stack()
-            .when(wide, |comparison| comparison.flex_row())
-            .child(
-                stack()
-                    .when(wide, |column| column.flex_1())
-                    .min_w_0()
-                    .gap(px(4.))
-                    .child(quiet(p, review::BEFORE))
-                    .child(document_text(before, 18.)),
-            )
+            .when(wide, |comparison| comparison.flex_row().gap(px(12.)))
+            .child(self.review_reader(before, p, window, cx))
             .child(field_row)
     }
 
@@ -435,7 +495,14 @@ impl Host {
             )))
     }
 
-    fn review_document(&mut self, target: Target, p: Palette, cx: &Context<Self>) -> Div {
+    fn review_document(
+        &mut self,
+        target: Target,
+        width: gpui::Pixels,
+        p: Palette,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
         let scene = self.review.as_ref().expect("review scene");
         let doc = scene.example.document(target);
         let other = match target {
@@ -445,8 +512,18 @@ impl Host {
         stack()
             .child(
                 object(p)
-                    .child(name(target.label()))
-                    .child(document_text(&doc.text, 36.))
+                    .child(self.review_reader(
+                        reading::Text {
+                            label: target.label(),
+                            value: &doc.text,
+                            width: width - px(24.),
+                            rows: 2,
+                            center_line: false,
+                        },
+                        p,
+                        window,
+                        cx,
+                    ))
                     .when(doc.revoke.is_none(), |card| {
                         card.child(quiet(p, Example::EMPTY_GRANTS))
                     })
@@ -526,19 +603,6 @@ fn name(label: &'static str) -> Div {
         .child(label)
 }
 
-fn document_text(text: &str, max_height: f32) -> Stateful<Div> {
-    div()
-        .id("review-text-scroll")
-        .max_h(px(max_height))
-        .line_height(px(18.))
-        .overflow_y_scroll()
-        .font_family("monospace")
-        .child(gpui::text!(
-            id = "review-text",
-            text.trim_end_matches('\n').to_owned()
-        ))
-}
-
 #[test]
 fn sample_pages_keep_pending_consent_hidden_and_undo_still_retires_it() {
     let target = Target::HarborNotes;
@@ -607,7 +671,9 @@ fn review_scope(scope: Scope, p: Palette) -> Div {
         .child(
             row()
                 .child(quiet(p, scope.requester()))
+                .child(div().child(gpui::Text::new_inaccessible("·".into())))
                 .child(quiet(p, scope.operation_label()))
+                .child(div().child(gpui::Text::new_inaccessible("·".into())))
                 .child(quiet(p, Example::NO_DISK)),
         )
 }

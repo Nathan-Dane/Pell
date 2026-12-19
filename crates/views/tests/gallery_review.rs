@@ -260,10 +260,17 @@ fn disk_refusal_preserves_the_edit_grant_preview_and_history() {
     assert_eq!(example.result(), Some(refusal));
     assert!(example.is_current(&current));
     assert!(!example.is_current(&retired));
-    assert_eq!(example.activate(HARBOR, &retired).kind, ResultKind::Stale);
+    let expired = example.activate(HARBOR, &retired);
+    assert_eq!(expired.kind, ResultKind::Stale);
     assert_eq!(
-        example.activate(TIDE, &current).kind,
-        ResultKind::WrongTarget
+        example.outcome_message(expired),
+        "Earlier approval expired. Nothing changed. Review the current edit."
+    );
+    let wrong = example.activate(TIDE, &current);
+    assert_eq!(wrong.kind, ResultKind::WrongTarget);
+    assert_eq!(
+        example.outcome_message(wrong),
+        "Tried Tide log. This decision applies to Harbor notes. Nothing changed."
     );
     assert_eq!(example.document(HARBOR).text, applied);
     assert!(example.document(HARBOR).revoke.is_some());

@@ -107,12 +107,16 @@ pub mod file {
     pub const START: &str = super::NEW;
     pub const START_WITH_SAVE: &str = "New, Open, or Save As";
     pub const MODIFIED: &str = "Modified";
-    pub const CLEAN: &str = "No unsaved changes";
+    pub const CLEAN: &str = "Saved";
+    pub const UNSAVED_EDITS: &str = "Unsaved edits";
+    pub const DRAFT: &str = "Unsaved draft";
     pub const NO_DESTINATION: &str = "No saved destination";
+    pub const DESTINATION: &str = "Saved destination";
+    pub const DETAILS: &str = "File details";
+    pub const BACK: &str = "Back";
     pub const NEW: &str = "New note";
     pub const OPEN: &str = "Open…";
     pub const SAVE: &str = "Save As…";
-    pub const CANCEL: &str = "Cancel";
     pub const OPENING: &str = "Opening…";
     pub const SAVING: &str = "Saving…";
     pub const ERROR: &str = "Could not open this file. Check access and try again.";
@@ -122,6 +126,11 @@ pub mod file {
     pub const STALE: &str = "The document changed. Check the destination before trying again.";
     pub const REPLACE: &str = "Opening the selected file will discard your changes.";
     pub const HINT: &str = "Save As creates a new file. Existing files are never replaced.";
+    pub const OPEN_FAILED: &str = "Open failed · Check access";
+    pub const SAVE_FAILED: &str = "Save failed · Try another location";
+    pub const NAME_TAKEN: &str = "Name taken · Choose a new name";
+    pub const UNSUPPORTED_CHARACTERS: &str = "Unsupported control characters";
+    pub const DOCUMENT_CHANGED: &str = "Document changed · Check destination";
     pub const KEYS: [&[&str]; 3] = if cfg!(target_os = "macos") {
         [&["⌘N"], &["⌘O"], &["⌘S", "⇧⌘S"]]
     } else {

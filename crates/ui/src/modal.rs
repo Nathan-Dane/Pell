@@ -5,8 +5,9 @@ use gpui::{
     ClickEvent, Context, Div, FocusHandle, KeyDownEvent, KeyboardButton, MouseButton, Stateful,
     Window, div, prelude::*, px,
 };
-use pell_design::appearance::{SurfaceRecipe, SurfaceRole};
-use pell_views::operations::FileScope;
+use pell_design::appearance::{BorderRole, MENU_GROUP_GAP, SurfaceRecipe, SurfaceRole};
+use pell_views::operations::{FileMenu, FileScope};
+use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Escape {
@@ -35,6 +36,17 @@ pub(super) fn decision_card(id: impl Into<gpui::ElementId>, p: Palette) -> State
     scrollable_card(id, surfaces::recipe(p, SurfaceRole::Dialog))
 }
 
+pub(super) fn menu_rule(p: Palette) -> Div {
+    let rule = div()
+        .flex_none()
+        .h(px(1.))
+        .mx(px(7.))
+        .my(px((MENU_GROUP_GAP - 1.) / 2.));
+    rule.when_some(p.theme.border(BorderRole::Divider), |el, stroke| {
+        el.bg(surfaces::color(stroke.color))
+    })
+}
+
 fn scrollable_card(id: impl Into<gpui::ElementId>, recipe: SurfaceRecipe) -> Stateful<Div> {
     surfaces::paint(div().id(id), recipe)
         .overflow_y_scroll()
@@ -45,6 +57,7 @@ fn scrollable_card(id: impl Into<gpui::ElementId>, recipe: SurfaceRecipe) -> Sta
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Target {
     File(FileScope, &'static str),
+    FileMenu(FileScope, FileMenu, &'static str),
     Gallery(u64, Key),
 }
 
@@ -57,7 +70,7 @@ pub(super) struct Press {
 impl Target {
     fn current(self, host: &Host) -> bool {
         match self {
-            Self::File(scope, _) => host.file_scope() == scope,
+            Self::File(scope, _) | Self::FileMenu(scope, _, _) => host.file_scope() == scope,
             Self::Gallery(serial, _) => host.patterns.as_ref().is_some_and(|g| g.serial == serial),
         }
     }
@@ -109,6 +122,32 @@ impl Target {
 }
 
 impl Host {
+    pub(super) fn file_menu_action(
+        &self,
+        row: Stateful<Div>,
+        menu: FileMenu,
+        key: &'static str,
+        focus: &FocusHandle,
+        cx: &Context<Self>,
+        activate: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        let target = Target::FileMenu(self.file_scope(), menu, key);
+        let host = cx.weak_entity();
+        let activate = Rc::new(activate);
+        let accessible = Rc::clone(&activate);
+        let row = row.on_a11y_action(gpui::accesskit::Action::Click, move |_, window, cx| {
+            let _ = host.update(cx, |host, cx| {
+                if target.current(host) {
+                    host.modal_press = None;
+                    accessible(host, window, cx);
+                }
+            });
+        });
+        self.guarded_action(row, target, focus, cx, move |host, window, cx| {
+            activate(host, window, cx);
+        })
+    }
+
     pub(super) fn modal_action(
         &self,
         button: Stateful<Div>,
@@ -178,10 +217,10 @@ fn modal_escape_distinguishes_a_repeat_from_a_second_press() {
         is_held: false,
         prefer_character_input: false,
     };
-    // A fresh Escape can leave a failed Save As panel for the pending decision.
+    // A fresh Escape dismisses the active layer.
     assert_eq!(Escape::from_event(&event), Some(Escape::Fresh));
     event.is_held = true;
-    // The confirmation consumes the repeat while the original press is held.
+    // The returned-to menu or confirmation consumes repeats from that press.
     assert_eq!(Escape::from_event(&event), Some(Escape::Held));
     event.is_held = false;
     assert_eq!(Escape::from_event(&event), Some(Escape::Fresh));
@@ -215,18 +254,43 @@ fn gallery_retry_rejects_the_previous_press_in_the_same_slot() {
 
 #[test]
 fn modal_release_requires_the_original_focused_action() {
-    let cancel = Target::File(FileScope::Panel(1, None), "cancel");
+    let save = Target::File(FileScope::Panel(1, None), "save");
     let other = Target::File(FileScope::Panel(1, None), "new");
-    let next = Target::File(FileScope::Panel(2, None), "cancel");
+    let next = Target::File(FileScope::Panel(2, None), "save");
     let click = ClickEvent::Mouse(Default::default());
-    let mut held = Some(cancel.pointer());
+    let mut held = Some(save.pointer());
     assert!(!other.accepts(&mut held, &click, true));
-    assert!(!next.accepts(&mut Some(cancel.pointer()), &click, true));
-    assert!(!cancel.accepts(&mut Some(cancel.pointer()), &click, false));
-    assert!(!cancel.accepts(&mut None, &click, true));
-    held = Some(cancel.pointer());
-    assert!(cancel.accepts(&mut held, &click, true));
-    assert!(!cancel.accepts(&mut held, &click, true));
+    assert!(!next.accepts(&mut Some(save.pointer()), &click, true));
+    assert!(!save.accepts(&mut Some(save.pointer()), &click, false));
+    assert!(!save.accepts(&mut None, &click, true));
+    held = Some(save.pointer());
+    assert!(save.accepts(&mut held, &click, true));
+    assert!(!save.accepts(&mut held, &click, true));
+}
+
+#[test]
+fn file_menu_release_requires_a_fresh_press_in_the_current_anchor() {
+    let scope = FileScope::Panel(1, None);
+    let file = Target::FileMenu(scope, FileMenu::File, "save");
+    let fallback = Target::FileMenu(scope, FileMenu::LeadingFallback, "save");
+    let click = ClickEvent::Mouse(Default::default());
+    assert!(!fallback.accepts(&mut Some(file.pointer()), &click, true));
+
+    let mut pending = None;
+    let mut event = KeyDownEvent {
+        keystroke: gpui::Keystroke::parse("enter").expect("enter"),
+        is_held: true,
+        prefer_character_input: false,
+    };
+    let release = ClickEvent::Keyboard(gpui::KeyboardClickEvent {
+        button: KeyboardButton::Enter,
+        ..Default::default()
+    });
+    fallback.key_down(&mut pending, &event, true);
+    assert!(!fallback.accepts(&mut pending, &release, true));
+    event.is_held = false;
+    fallback.key_down(&mut pending, &event, true);
+    assert!(fallback.accepts(&mut pending, &release, true));
 }
 
 #[test]

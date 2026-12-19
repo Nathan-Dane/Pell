@@ -38,7 +38,7 @@ use controls::{
 use gpui::{Context, Div, FocusHandle, Render, Role, Stateful, Window, div, prelude::*, px, rgb};
 use icon::Icon;
 use pell_design::appearance::{ColorScheme, SurfaceRole, Theme};
-use pell_views::presentation::{Content, Control, Inspection, Intent, Presenter};
+use pell_views::presentation::{Content, Control, Inspection, Intent, Presentation, Presenter};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Palette {
@@ -221,6 +221,18 @@ fn window_palette(window: &Window) -> Palette {
     })
 }
 
+fn effective_palette(native: Palette, view: &Presentation) -> Palette {
+    if matches!(view.content, Content::Gallery { .. }) {
+        Palette::for_scheme(if view.dark {
+            ColorScheme::Dark
+        } else {
+            ColorScheme::Light
+        })
+    } else {
+        native
+    }
+}
+
 fn surface(p: Palette, focus: &FocusHandle) -> Stateful<Div> {
     named_surface("surface", p, focus)
 }
@@ -285,7 +297,8 @@ impl Render for Host {
                 window.set_traffic_light_position(gpui::point(left, px(24.)));
             }
         }
-        let content = pointer_focus(self.content(window, cx), cx)
+        let (body, p) = self.content(window, cx);
+        let content = pointer_focus(body, cx)
             // Native caption presses fall outside the client hitbox.
             .on_mouse_down_out(cx.listener(clear_focus_cues))
             .on_key_down(cx.listener(|host, event: &gpui::KeyDownEvent, window, cx| {
@@ -324,24 +337,27 @@ impl Render for Host {
             }));
         #[cfg(windows)]
         self.sync_caption(window, cx);
-        chrome::window(content, window, self.caption, self.islands)
+        chrome::window(content, window, self.caption, self.islands, p)
     }
 }
 
 impl Host {
-    fn content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> (Stateful<Div>, Palette) {
         let p = window_palette(window);
-        let body = if self.panel.is_some() && self.dialog.is_some() {
-            application("waiting", p).track_focus(&self.focus)
+        let (body, p) = if self.panel.is_some() && self.dialog.is_some() {
+            (application("waiting", p).track_focus(&self.focus), p)
         } else {
             self.screen_content(p, window, cx)
         };
         if let Some(panel) = &self.panel {
             let overlay = self.file_panel(p, panel, window, cx);
-            body.child(overlay)
-                .capture_key_down(cx.listener(Host::panel_key))
+            (
+                body.child(overlay)
+                    .capture_key_down(cx.listener(Host::panel_key)),
+                p,
+            )
         } else {
-            body
+            (body, p)
         }
     }
 
@@ -350,7 +366,7 @@ impl Host {
         p: Palette,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> (Stateful<Div>, Palette) {
         let presenter = match &self.screen {
             Screen::Example(presenter) => presenter,
             Screen::Inspection(session) => {
@@ -372,9 +388,12 @@ impl Host {
                 let root = self.inspection(p, view, window, cx);
                 let new = session.new_note();
                 let page = session.page_id();
-                return root.child(
-                    self.new_button(p, new, window, cx)
-                        .id(("inspection-new", page)),
+                return (
+                    root.child(
+                        self.new_button(p, new, window, cx)
+                            .id(("inspection-new", page)),
+                    ),
+                    p,
                 );
             }
         };
@@ -386,15 +405,17 @@ impl Host {
             self.last_title = title;
         }
         if let Some(dialog) = &self.dialog {
-            return self.confirm_close(p, dialog, cx);
+            return (self.confirm_close(p, dialog, cx), p);
         }
         let view = presenter.present();
-        if matches!(view.content, Content::Gallery { .. }) {
-            self.gallery_controls(view, window, cx)
+        let p = effective_palette(p, &view);
+        let body = if matches!(view.content, Content::Gallery { .. }) {
+            self.gallery_controls(p, view, window, cx)
         } else {
             let input = presenter.source_input();
             self.document_frame(p, view, input, window, cx)
-        }
+        };
+        (body, p)
     }
 }
 

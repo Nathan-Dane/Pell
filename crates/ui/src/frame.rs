@@ -4,10 +4,11 @@ mod status;
 
 use super::viewport::mount;
 pub(super) use super::viewport::{CLEAR, Insets};
-use super::{Host, Icon, Palette, Screen, application, island};
+use super::{Host, Icon, Palette, Screen, application, island, surfaces};
 use gpui::{Context, Div, Stateful, Window, div, prelude::*, px, rgb};
 pub(super) use interaction::{AccessibleFocus, Press, document_button};
 pub(super) use note::NoteFocus;
+use pell_design::appearance::SurfaceRole;
 use pell_design::placement;
 pub(super) use pell_design::placement::{GROUP, TOP};
 use pell_design::{CONTROL_HEIGHT, ISLAND_INSET};
@@ -108,46 +109,45 @@ impl Host {
             .when_some(
                 view.identity.filter(|_| chrome.show_identity),
                 |root, file| {
-                    root.child(
-                        super::button(
-                            self.tab_navigation,
-                            cx,
-                            p,
-                            ("file-state", self.file_lifecycle.generation()),
-                            pell_views::presentation::files::labels::TITLE,
-                            if menu.is_some() {
-                                super::ButtonKind::Normal
-                            } else {
-                                super::ButtonKind::Disabled
-                            },
-                        )
-                        .absolute()
-                        .top(px(TOP))
-                        .right(chrome.trailing)
-                        .text_color(rgb(p.ink))
-                        .aria_description(file.title)
-                        .when_some(menu, |button, intent| {
-                            let focus = self.button_focus(file_id, cx);
-                            let button = AccessibleFocus::Button(intent).track(button, focus, cx);
-                            document_button(button, file_id, intent, cx)
-                        })
-                        .h(px(GROUP))
-                        .w(px(IDENTITY))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(6.))
-                        .bg(rgb(p.card))
-                        .rounded(px(pell_design::ISLAND_RADIUS))
-                        .text_size(px(pell_design::LABEL_SIZE))
-                        .child(
-                            div()
-                                .size(px(6.))
-                                .rounded_full()
-                                .when(file.modified, |dot| dot.bg(rgb(p.accent))),
-                        )
-                        .child(div().min_w_0().truncate().child(file.name)),
+                    let button = super::button(
+                        self.tab_navigation,
+                        cx,
+                        p,
+                        ("file-state", self.file_lifecycle.generation()),
+                        pell_views::presentation::files::labels::TITLE,
+                        if menu.is_some() {
+                            super::ButtonKind::Normal
+                        } else {
+                            super::ButtonKind::Disabled
+                        },
                     )
+                    .absolute()
+                    .top(px(TOP))
+                    .right(chrome.trailing)
+                    .aria_description(file.title)
+                    .when_some(menu, |button, intent| {
+                        let focus = self.button_focus(file_id, cx);
+                        let button = AccessibleFocus::Button(intent).track(button, focus, cx);
+                        document_button(button, file_id, intent, cx)
+                    })
+                    .h(px(GROUP))
+                    .w(px(IDENTITY))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.))
+                    .text_size(px(pell_design::LABEL_SIZE))
+                    .child(
+                        div()
+                            .size(px(6.))
+                            .rounded_full()
+                            .when(file.modified, |dot| dot.bg(rgb(p.accent))),
+                    )
+                    .child(div().min_w_0().truncate().child(file.name));
+                    root.child(surfaces::paint(
+                        button,
+                        surfaces::recipe(p, SurfaceRole::Island),
+                    ))
                 },
             )
             .when_some(destination, |root, item| {

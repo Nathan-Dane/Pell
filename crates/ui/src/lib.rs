@@ -45,6 +45,7 @@ use pell_views::presentation::{Content, Control, Inspection, Intent, Presentatio
 pub(crate) struct Palette {
     theme: Theme,
     colors: pell_design::Palette,
+    scale_factor: f32,
 }
 
 impl Palette {
@@ -52,6 +53,7 @@ impl Palette {
         Self {
             theme,
             colors: theme.palette(),
+            scale_factor: 1.,
         }
     }
 
@@ -247,18 +249,37 @@ impl Host {
 
 fn window_palette(window: &Window) -> Palette {
     use gpui::WindowAppearance::*;
-    Palette::for_scheme(match window.appearance() {
+    let scheme = match window.appearance() {
         Light | VibrantLight => ColorScheme::Light,
         Dark | VibrantDark => ColorScheme::Dark,
-    })
+    };
+    Palette {
+        scale_factor: window.scale_factor(),
+        ..Palette::for_scheme(scheme)
+    }
 }
 
 fn effective_palette(native: Palette, view: &Presentation) -> Palette {
     if let Content::Gallery { appearance, .. } = &view.content {
-        Palette::new(gallery::appearance::theme(appearance.profile))
+        Palette {
+            scale_factor: native.scale_factor,
+            ..Palette::new(gallery::appearance::theme(appearance.profile))
+        }
     } else {
         native
     }
+}
+
+#[test]
+fn effective_gallery_palette_keeps_the_native_window_scale() {
+    let native = Palette {
+        scale_factor: 4.,
+        ..Palette::for_scheme(ColorScheme::Dark)
+    };
+    let view = Presenter::gallery(Default::default()).present();
+    let effective = effective_palette(native, &view);
+    assert_eq!(effective.theme.scheme, ColorScheme::Light);
+    assert_eq!(effective.scale_factor, 4.);
 }
 
 fn application(id: impl Into<gpui::ElementId>, p: Palette) -> Stateful<Div> {

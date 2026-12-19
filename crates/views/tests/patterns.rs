@@ -416,7 +416,11 @@ fn interrupted_leave_keeps_its_request_through_backout_retry_and_stale_refusal()
         choose(&mut example, Back);
         assert_eq!(example.view().expect("cancelled name").state, pending.state);
         choose(&mut example, SaveAs);
-        let name = example.view().expect("naming").proposed_copy_name.unwrap();
+        let name = example
+            .view()
+            .expect("naming")
+            .proposed_copy_name
+            .expect("proposed filename");
         name_copy(&mut example, &name);
         choose(&mut example, SaveAs);
         choose(&mut example, AlternateLocation);

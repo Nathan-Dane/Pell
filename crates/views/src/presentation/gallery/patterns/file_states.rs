@@ -28,7 +28,7 @@ pub const LEAVE_PENDING_MESSAGE: &str =
     "The requested action will wait until the current edits are saved.";
 pub const CONTINUE: &str = "Continue";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Leave {
     New,
     Open,

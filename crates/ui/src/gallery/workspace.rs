@@ -5,6 +5,7 @@ mod glyph;
 mod large;
 mod reading;
 mod result_row;
+mod session;
 mod strip;
 
 use super::super::{
@@ -45,6 +46,10 @@ enum Key {
     DismissFiles,
     FilesReset,
     Splitter,
+    SampleCommands,
+    QuitSample,
+    FailCheckpoint,
+    RetryCheckpoint,
     Find(FindControl),
 }
 
@@ -63,6 +68,9 @@ enum Action {
     DismissFiles,
     RevealFileClose(DocumentId),
     Find(finder::copy::Intent),
+    OpenSampleCommands,
+    DismissSampleCommands,
+    Checkpoint(Decision),
 }
 
 fn header_dismissal(overflow: bool, files: PanelMode) -> Option<(Key, Action)> {
@@ -81,6 +89,7 @@ enum Destination {
     Files,
     AfterFiles,
     Find(FindControl),
+    Control(Key),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -116,9 +125,10 @@ fn surface_accepts(
         return files != PanelMode::Closed;
     }
     match key {
-        Key::Cancel | Key::Discard | Key::Dismiss => false,
+        Key::Cancel | Key::Discard | Key::Dismiss | Key::QuitSample | Key::FailCheckpoint => false,
         Key::Splitter => files == PanelMode::Dock,
         Key::FilesReset => files != PanelMode::Closed && empty,
+        Key::Reset => files == PanelMode::Closed && empty,
         _ => files != PanelMode::Sheet,
     }
 }
@@ -145,14 +155,16 @@ fn next_collection_focus(
     dismiss: Key,
     focused: Option<Key>,
     reverse: bool,
+    footer: impl IntoIterator<Item = Key>,
 ) -> Key {
-    let mut keys = collection_focus_keys(view, dismiss).collect::<Vec<_>>();
-    if dismiss == Key::DismissFiles && view.rows().is_empty() {
-        keys.push(Key::FilesReset);
-    }
-    if keys.is_empty() {
-        return dismiss;
-    }
+    let keys = collection_focus_keys(view, dismiss)
+        .chain((dismiss == Key::DismissFiles && view.rows().is_empty()).then_some(Key::FilesReset))
+        .chain(footer)
+        .collect::<Vec<_>>();
+    cycle_focus(&keys, focused, reverse)
+}
+
+fn cycle_focus(keys: &[Key], focused: Option<Key>, reverse: bool) -> Key {
     let current = keys.iter().position(|key| Some(*key) == focused);
     let index = if reverse {
         current
@@ -189,12 +201,28 @@ pub(crate) struct Workspace {
     scroll: ScrollHandle,
     overflow_anchor: Option<gpui::Pixels>,
     invoking: Option<Key>,
+    sample_commands: bool,
     press: Option<Press>,
     last_reveal: Option<Reveal>,
+    warning_result_reveal: Option<Key>,
     geometry: Option<(Size<Pixels>, f32, Caption)>,
 }
 
 impl Workspace {
+    fn shows_document_find(&self, passive: bool) -> bool {
+        !passive || self.search.id == self.documents.view().active()
+    }
+
+    fn reveal_row(&mut self, focused: Option<Key>, results_visible: bool) -> Option<Key> {
+        let warning_match = self.warning_result_reveal.take();
+        if self.documents.view().close_confirmation().is_some() {
+            return None;
+        }
+        focused
+            .filter(|key| collection_row(*key) || matches!(key, Key::Find(FindControl::Hit(_))))
+            .or(warning_match.filter(|_| results_visible))
+    }
+
     pub(crate) fn new(cx: &Context<Host>) -> Self {
         let documents = Collection::new(Sample::Many);
         let rows = documents.view();
@@ -224,11 +252,19 @@ impl Workspace {
                 Key::DismissFiles,
                 Key::FilesReset,
                 Key::Splitter,
+                Key::SampleCommands,
+                Key::QuitSample,
+                Key::FailCheckpoint,
+                Key::RetryCheckpoint,
             ])
             .chain(finder::controls());
         let focus = keys
             .map(|key| (key, cx.focus_handle().tab_stop(true)))
             .collect();
+        Self::with_focus(focus)
+    }
+
+    fn with_focus(focus: HashMap<Key, FocusHandle>) -> Self {
         Self {
             documents: Collection::new(Sample::Single),
             files: Panel::for_side(panels::Side::Leading),
@@ -247,8 +283,10 @@ impl Workspace {
             scroll: ScrollHandle::new(),
             overflow_anchor: None,
             invoking: None,
+            sample_commands: false,
             press: None,
             last_reveal: None,
+            warning_result_reveal: None,
             geometry: None,
         }
     }
@@ -285,20 +323,30 @@ impl Workspace {
             return false;
         }
         let view = self.documents.view();
+        let confirming = view.close_confirmation().is_some();
+        if self.sample_commands {
+            return self.sample_command_keys().any(|command| command == key);
+        }
+        if key == Key::RetryCheckpoint {
+            return !self.overflow && view.checkpoint_warning().is_some();
+        }
+        if key == Key::SampleCommands {
+            return !confirming
+                && !self.overflow
+                && self.sample.is_some()
+                && !view.rows().is_empty();
+        }
         if let Key::Find(control) = key {
             return !self.overflow
-                && view.close_confirmation().is_none()
+                && !confirming
                 && self.files.mode != PanelMode::Sheet
                 && self.search.accepts(control);
         }
-        if self.search.panel.mode == PanelMode::Sheet
-            && !self.overflow
-            && view.close_confirmation().is_none()
-        {
+        if self.search.panel.mode == PanelMode::Sheet && !self.overflow && !confirming {
             return false;
         }
         surface_accepts(
-            view.close_confirmation().is_some(),
+            confirming,
             self.overflow,
             self.files.mode,
             view.rows().is_empty(),
@@ -313,11 +361,17 @@ impl Workspace {
         cx: &mut Context<Host>,
     ) -> bool {
         let view = self.documents.view();
-        if view.close_confirmation().is_some() {
-            return false;
+        if let Some(keys) = self.foreground_focus_keys(&view) {
+            let key = cycle_focus(&keys, self.focused_key(window), reverse);
+            window.focus(&self.focus[&key], cx);
+            return true;
         }
         if !self.overflow && self.search.panel.mode == PanelMode::Sheet {
-            let key = self.search.sheet_focus(self.focused_key(window), reverse);
+            let key = self.search.sheet_focus(
+                self.focused_key(window),
+                reverse,
+                self.sheet_footer_keys(),
+            );
             window.focus(&self.focus[&key], cx);
             return true;
         }
@@ -328,7 +382,16 @@ impl Workspace {
         } else {
             return false;
         };
-        let key = next_collection_focus(&view, dismiss, self.focused_key(window), reverse);
+        let key = next_collection_focus(
+            &view,
+            dismiss,
+            self.focused_key(window),
+            reverse,
+            (dismiss == Key::DismissFiles)
+                .then(|| self.sheet_footer_keys())
+                .into_iter()
+                .flatten(),
+        );
         let Some(focus) = self.focus.get(&key) else {
             return false;
         };
@@ -339,18 +402,59 @@ impl Workspace {
     fn change(&mut self, action: Action, origin: Key) -> bool {
         match action {
             Action::Decide(decision) => {
+                let invoker = self.invoking;
                 let Some(focus) = self.documents.activate_with_focus(decision) else {
                     return false;
                 };
-                if focus == Focus::CancelClose {
+                if origin == Key::QuitSample {
+                    self.sample_commands = false;
+                }
+                if focus == Focus::CancelClose && invoker.is_none() {
                     self.invoking = Some(origin);
                 }
+                if focus != Focus::CancelClose {
+                    self.invoking = None;
+                }
                 let origin = if matches!(origin, Key::Cancel | Key::Discard) {
-                    self.invoking.take().unwrap_or(origin)
+                    invoker.unwrap_or(origin)
                 } else {
                     origin
                 };
-                self.pending = Some(Destination::Document(focus, origin));
+                if origin == Key::QuitSample && matches!(focus, Focus::Row(_)) {
+                    self.pending = Some(Destination::Control(self.sample_return()));
+                } else {
+                    self.pending = Some(Destination::Document(focus, origin));
+                }
+            }
+            Action::Checkpoint(decision) => {
+                let Some(focus) = self.documents.activate_with_focus(decision) else {
+                    return false;
+                };
+                if origin == Key::FailCheckpoint
+                    && let Some((index, hit)) = self
+                        .search
+                        .view()
+                        .hits()
+                        .enumerate()
+                        .find(|(_, hit)| hit.current)
+                {
+                    self.search.reading.reveal(hit.range.end);
+                    self.warning_result_reveal = Some(FindControl::Hit(index).into());
+                }
+                self.sample_commands = false;
+                self.pending = Some(match focus {
+                    Focus::CancelClose => Destination::Control(Key::Cancel),
+                    Focus::Empty => Destination::Document(focus, origin),
+                    Focus::Row(_) => Destination::Control(self.sample_return()),
+                });
+            }
+            Action::OpenSampleCommands => {
+                self.sample_commands = true;
+                self.pending = Some(Destination::Control(Key::QuitSample));
+            }
+            Action::DismissSampleCommands => {
+                self.sample_commands = false;
+                self.pending = Some(Destination::Control(Key::SampleCommands));
             }
             Action::Switch(id, decision) => {
                 let focus = if let Some(decision) = decision {
@@ -427,9 +531,11 @@ impl Workspace {
     }
 
     fn reset(&mut self) {
-        self.documents = Collection::new(self.sample.unwrap_or(Sample::Single));
+        self.documents.reset(self.sample.unwrap_or(Sample::Single));
         self.overflow = false;
         self.invoking = None;
+        self.sample_commands = false;
+        self.warning_result_reveal = None;
     }
 
     fn resolve_focus(&mut self, strip: &Strip, window: &Window) -> Option<Key> {
@@ -460,6 +566,15 @@ impl Workspace {
                     });
                 }
                 Destination::Files => return Some(files_focus(&view)),
+                Destination::Control(key) => {
+                    return Some(if self.accepts(self.epoch, key) {
+                        key
+                    } else if self.files.mode == PanelMode::Sheet {
+                        files_focus(&view)
+                    } else {
+                        Key::SampleCommands
+                    });
+                }
             };
             if self.search.panel.mode == PanelMode::Sheet
                 && view.close_confirmation().is_none()
@@ -471,11 +586,7 @@ impl Workspace {
                 Focus::CancelClose => Key::Cancel,
                 Focus::Empty => {
                     self.overflow = false;
-                    if self.files_open {
-                        Key::FilesReset
-                    } else {
-                        Key::Reset
-                    }
+                    empty_reset(self.files.mode)
                 }
                 Focus::Row(id) => resolve_document_row(
                     &view,
@@ -487,7 +598,7 @@ impl Workspace {
                 ),
             });
         }
-        if view.close_confirmation().is_some() {
+        if view.close_confirmation().is_some() || self.sample_commands {
             return None;
         }
         if self.overflow {
@@ -497,8 +608,10 @@ impl Workspace {
             };
         }
         if self.search.panel.mode == PanelMode::Sheet {
-            return (!matches!(self.focused_key(window), Some(Key::Find(control)) if self.search.accepts(control)))
-                .then_some(FindControl::Query.into());
+            return (!self
+                .focused_key(window)
+                .is_some_and(|key| self.accepts(self.epoch, key)))
+            .then_some(FindControl::Query.into());
         }
         if self.search.results()
             && self.search.panel.mode == PanelMode::Closed
@@ -551,6 +664,14 @@ impl Workspace {
 
 fn files_focus(view: &View<'_>) -> Key {
     view.active().map_or(Key::FilesReset, Key::Row)
+}
+
+fn empty_reset(files: PanelMode) -> Key {
+    if files == PanelMode::Closed {
+        Key::Reset
+    } else {
+        Key::FilesReset
+    }
 }
 
 fn resolve_document_row(
@@ -608,6 +729,89 @@ fn client_start(caption: Caption, chrome: Chrome) -> Pixels {
     }
 }
 
+fn workspace_content() -> Stateful<Div> {
+    div().id("workspace-content").size_full()
+}
+
+fn display_scroll(live: &ScrollHandle, passive: bool) -> ScrollHandle {
+    if passive {
+        // Layout can clamp the preview without moving the live scroller.
+        let preview = ScrollHandle::new();
+        preview.set_offset(live.offset());
+        preview
+    } else {
+        live.clone()
+    }
+}
+
+fn footer_width(
+    inset: Pixels,
+    labels: &[&str],
+    commands: bool,
+    measure: impl Fn(&str) -> Pixels,
+) -> Pixels {
+    let padding = px(2. * (controls::BUTTON_PADDING + 2.));
+    let buttons: Pixels = labels
+        .iter()
+        .map(|label| (measure(label) + padding).max(px(pell_design::CONTROL_HEIGHT)))
+        .sum();
+    buttons
+        + 2. * inset
+        + px(controls::BUTTON_GAP * (labels.len() + usize::from(commands) - 1) as f32)
+        + if commands { px(26.) } else { px(0.) }
+}
+
+#[test]
+fn compact_sample_labels_leave_a_gap_beside_find_and_back() {
+    let measure = |label: &str| px(7. * label.len() as f32);
+    let find = footer_width(px(4.), &["Find", "Back"], false, measure);
+    let room = px(430. - 10. - 4. - large::FOOTER_GAP) - find;
+    assert!(
+        footer_width(
+            px(4.),
+            &["One document", "Many documents", "Large"],
+            true,
+            measure
+        ) > room
+    );
+    assert!(footer_width(px(4.), &["One", "Many", "Large"], true, measure) <= room);
+}
+
+fn passive_wheel_shield() -> Stateful<Div> {
+    // A scroll listener alone leaves caption buttons and drag hitboxes in charge of presses.
+    div()
+        .id("workspace-passive-wheel-shield")
+        .absolute()
+        .inset_0()
+        .size_full()
+        .on_scroll(|_, _, cx| cx.stop_propagation())
+}
+
+#[test]
+fn passive_wheel_shield_fills_the_client_without_changing_caption_clearance() {
+    let mut shield = passive_wheel_shield();
+    let full = Some(gpui::Length::Definite(gpui::relative(1.)));
+    assert_eq!(shield.style().size.width, full);
+    assert_eq!(shield.style().size.height, full);
+    assert_eq!(shield.style().position, Some(gpui::Position::Absolute));
+    let caption = Caption::Overlay {
+        right: px(140.),
+        height: px(30.),
+    };
+    assert_eq!(
+        client_start(caption, Chrome::layout(caption, px(430.))),
+        px(TOP + GROUP)
+    );
+}
+
+#[test]
+fn workspace_content_fills_the_client_after_mounting_the_absolute_viewport() {
+    let mut content = viewport::mount(workspace_content(), div().absolute().inset_0());
+    let full = Some(gpui::Length::Definite(gpui::relative(1.)));
+    assert_eq!(content.style().size.width, full);
+    assert_eq!(content.style().size.height, full);
+}
+
 impl Host {
     fn workspace_action(
         &mut self,
@@ -654,10 +858,19 @@ impl Host {
             _ => {}
         }
         let reset = matches!(&action, Action::Sample(_) | Action::Large | Action::Reset);
+        let quit_cancel = origin == Key::Cancel && scene.invoking == Some(Key::QuitSample);
         if !scene.change(action, origin) {
             return;
         }
+        let find = (quit_cancel && scene.search.id != scene.documents.view().active())
+            .then(|| scene.search.open_query())
+            .flatten();
         scene.bind_finder(reset, window, cx);
+        if let Some((surface, query)) = find
+            && let Some(effect) = scene.search.restore_query(surface, &query)
+        {
+            scene.finish_find(effect, window, cx);
+        }
         scene.interrupt_drag(window, cx);
         // Pending document destinations are resolved against the next tab fit.
         if scene.pending.is_none() {
@@ -671,7 +884,7 @@ impl Host {
         p: Palette,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> (Stateful<Div>, Option<Stateful<Div>>) {
         let caption = if window.is_fullscreen() {
             Caption::System
         } else {
@@ -737,7 +950,8 @@ impl Host {
             scene.preferred = key;
             window.focus(scene.default_focus(), cx);
         }
-        let bottom = px(60.);
+        let warning_band = scene.warning_band();
+        let bottom = px(60.) + warning_band;
         let height = (window.viewport_size().height - menu_top - bottom).max(px(0.));
         let popup_left = editor_left + edge;
         let popup_room = (px(layout.editor.width()) - 2. * edge).max(px(0.));
@@ -761,8 +975,7 @@ impl Host {
         });
         let contained = header_dismiss.is_some();
         let revealed = scene
-            .focused_key(window)
-            .filter(|key| collection_row(*key) || matches!(key, Key::Find(FindControl::Hit(_))))
+            .reveal_row(scene.focused_key(window), results_bounds.is_some())
             .map(|key| Reveal {
                 key,
                 width: if scene.overflow {
@@ -781,18 +994,40 @@ impl Host {
             });
         let reveal = update_reveal(&mut scene.last_reveal, revealed);
         let scene = self.workspace.as_ref().expect("workspace scene");
-        let root = application("workspace", p).track_focus(&self.focus);
+        let view = scene.documents.view();
+        let confirmation = view.close_confirmation();
+        let passive = confirmation.is_some();
+        let application = application("workspace", p)
+            .relative()
+            .overflow_hidden()
+            .when(!passive, |root| root.track_focus(&self.focus))
+            .when(passive, |root| {
+                root.a11y_synthetic_children(|builder| builder.parent_node().set_hidden())
+            });
         let ui = Scene {
             scene,
             p,
-            keyboard: self.tab_navigation,
+            keyboard: self.tab_navigation && !passive,
             focused: scene.focused_key(window),
             cx,
             reveal,
+            passive,
         };
-        if let Some(confirmation) = scene.documents.view().close_confirmation() {
-            return ui.confirmation(root, confirmation, client_start);
-        }
+        let root = workspace_content().when(
+            confirmation.is_none()
+                && !scene.sample_commands
+                && warning_band > px(0.)
+                && (results_sheet || scene.files.mode == PanelMode::Sheet),
+            |root| {
+                root.role(Role::Dialog)
+                    .aria_label(if results_sheet {
+                        finder::copy::RESULTS
+                    } else {
+                        docs::FILES
+                    })
+                    .a11y_synthetic_children(|builder| builder.parent_node().set_modal())
+            },
+        );
         let mut header = WorkspaceIslands::from(lane.islands(strip.width().into()));
         if scene.sample.is_none() {
             let left = chrome.new_left();
@@ -805,15 +1040,27 @@ impl Host {
         }
         header.results_cover_caption = !scene.overflow
             && results_bounds.is_some_and(|bounds| px(bounds.start) <= header.native_edge);
-        self.islands.workspace = Some(header);
-        let view = scene.documents.view();
+        self.islands.workspace = Some(if passive {
+            WorkspaceIslands {
+                files: (chrome.leading, chrome.leading),
+                tabs: None,
+                ..header
+            }
+        } else {
+            header
+        });
         let active = view
             .rows()
             .iter()
             .copied()
             .find(|row| Some(row.id) == view.active());
-        let height = window.viewport_size().height;
-        let reading_bottom = if scene.search.large.is_some() {
+        let show_find = ui.shows_document_find();
+        let height = window.viewport_size().height - warning_band;
+        let warning_quick = warning_band > px(0.)
+            && quick
+            && !contained
+            && px(layout.editor.width()) <= px(pell_design::placement::COMPACT_WIDTH);
+        let reading_bottom = if scene.search.large.is_some() || warning_quick {
             let quick_layout = (quick && !contained).then(|| {
                 (
                     crate::surfaces::recipe(p, pell_design::appearance::SurfaceRole::Menu)
@@ -826,7 +1073,24 @@ impl Host {
         } else {
             guide
         };
-        let end_clearance = reading::end_clearance(height, reading_bottom);
+        let reveal_guide = if warning_quick {
+            reading::quick_find_reveal_guide(guide, reading_bottom, px(1.57 * reading.text))
+        } else {
+            guide
+        };
+        let reading_height = if warning_quick {
+            reading_bottom.max(px(0.))
+        } else {
+            height
+        };
+        let end_clearance = reading::end_clearance(
+            reading_height,
+            if warning_quick {
+                reveal_guide
+            } else {
+                reading_bottom
+            },
+        );
         let raw = scene
             .search
             .large
@@ -835,6 +1099,8 @@ impl Host {
         let mut paragraphs = Vec::new();
         let document = if scene.search.large.is_some() {
             ui.large_document(&mut paragraphs, raw.as_ref())
+        } else if confirmation.is_some() && active.is_none() {
+            div()
         } else {
             ui.document(active, &view, &reading, &mut paragraphs)
         };
@@ -844,26 +1110,31 @@ impl Host {
             .left(editor_left)
             .right(editor_right)
             .top_0()
-            .bottom_0()
+            .bottom(window.viewport_size().height - reading_height)
             .flex()
             .flex_col()
             .overflow_y_scroll()
-            .track_scroll(&scene.search.reading.scroll)
-            .when(active.is_some() && !contained, |page| {
-                page.track_focus(&scene.focus[&FindControl::Reading.into()])
-                    .role(Role::Group)
-                    .aria_label(finder::copy::READING)
-                    .when(ui.keyboard, |page| {
-                        controls::keyboard_cue(
-                            page,
-                            true,
-                            p,
-                            ButtonKind::Quiet,
-                            &scene.focus[&FindControl::Reading.into()],
-                        )
-                    })
+            .when(show_find, |page| {
+                page.track_scroll(&display_scroll(&scene.search.reading.scroll, passive))
             })
-            .when(contained, |page| {
+            .when(
+                active.is_some() && !contained && confirmation.is_none(),
+                |page| {
+                    page.track_focus(&scene.focus[&FindControl::Reading.into()])
+                        .role(Role::Group)
+                        .aria_label(finder::copy::READING)
+                        .when(ui.keyboard, |page| {
+                            controls::keyboard_cue(
+                                page,
+                                true,
+                                p,
+                                ButtonKind::Quiet,
+                                &scene.focus[&FindControl::Reading.into()],
+                            )
+                        })
+                },
+            )
+            .when(contained || confirmation.is_some(), |page| {
                 page.role(Role::Group)
                     .a11y_synthetic_children(|builder| builder.parent_node().set_hidden())
             })
@@ -877,14 +1148,20 @@ impl Host {
             )
             .child(div().h(end_clearance).flex_none());
         let root = viewport::mount(root, page)
-            .child(
-                scene
-                    .search
-                    .reading
-                    .observe(paragraphs, guide)
-                    .absolute()
-                    .size(px(0.)),
-            )
+            .when(!passive, |root| {
+                root.child(
+                    scene
+                        .search
+                        .reading
+                        .observe(
+                            paragraphs,
+                            reveal_guide,
+                            warning_quick.then_some(px(1.57 * reading.text)),
+                        )
+                        .absolute()
+                        .size(px(0.)),
+                )
+            })
             .capture_key_down(cx.listener(|host, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key != "escape" {
                     host.find_key(event, window, cx);
@@ -908,37 +1185,83 @@ impl Host {
                 }
             }));
         let root = root.when(!contained, |root| {
+            let clearance = edge.max(px(10.));
+            let room = (px(layout.editor.width()) - 2. * clearance).max(px(0.));
+            let back = show_find.then(|| ui.back()).flatten();
+            let find_labels = if back.is_some() {
+                &[finder::copy::FIND, finder::copy::BACK_SHORT][..]
+            } else {
+                &[finder::copy::FIND][..]
+            };
+            let inset = px(crate::surfaces::recipe(
+                p,
+                pell_design::appearance::SurfaceRole::Island,
+            )
+            .geometry
+            .inset);
+            let measure = |label: &str| {
+                px(modal::filename::measure_at(
+                    window,
+                    label,
+                    pell_design::LABEL_SIZE,
+                    true,
+                ))
+            };
+            let find_width = active.map_or(px(0.), |_| {
+                footer_width(inset, find_labels, false, measure) + px(large::FOOTER_GAP)
+            });
+            let sample_labels = [
+                Sample::Single.label(),
+                Sample::Many.label(),
+                finder::copy::progress::SAMPLE,
+            ];
+            let compact_samples =
+                footer_width(inset, &sample_labels, ui.shows_sample_trigger(), measure)
+                    > px(layout.editor.width()) - clearance - edge - find_width;
+            let bottom = px(large::FOOTER_INSET) + warning_band;
             root.child(
                 div()
-                    .id("workspace-samples")
+                    .id("workspace-footer")
                     .absolute()
-                    .bottom(px(large::FOOTER_INSET))
+                    .left(editor_left + clearance)
                     .right(editor_right + edge)
-                    .child(ui.samples()),
+                    .bottom(bottom)
+                    .flex()
+                    .items_center()
+                    .gap(px(large::FOOTER_GAP))
+                    .when(active.is_some(), |footer| {
+                        footer.child(
+                            island(p)
+                                .flex_none()
+                                .flex_nowrap()
+                                .child(ui.find_trigger())
+                                .children(back),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("workspace-samples")
+                            .ml_auto()
+                            .flex_none()
+                            .child(ui.samples(compact_samples)),
+                    ),
             )
-            .when(active.is_some(), |root| {
-                let clearance = edge.max(px(10.));
-                let room = (px(layout.editor.width()) - 2. * clearance).max(px(0.));
+            .when(active.is_some() && quick && show_find, |root| {
                 root.child(
                     div()
                         .absolute()
                         .left(editor_left + clearance)
-                        .bottom(px(large::FOOTER_INSET))
-                        .flex()
-                        .flex_col()
-                        .items_start()
-                        .gap(px(large::FOOTER_GAP))
-                        .when(quick, |stack| stack.child(ui.quick_find(room)))
-                        .child(island(p).child(ui.find_trigger()).children(ui.back())),
+                        .bottom(bottom + px(GROUP + large::FOOTER_GAP))
+                        .child(ui.quick_find(room)),
                 )
             })
-            .when(active.is_some(), |root| {
+            .when(active.is_some() && show_find, |root| {
                 root.child(
                     ui.position_markers()
                         .absolute()
                         .right(editor_right + px(15.))
                         .top(px(reading.top))
-                        .bottom(px(90.))
+                        .bottom(px(90.) + warning_band)
                         .w(px(6.)),
                 )
             })
@@ -976,7 +1299,7 @@ impl Host {
         } else {
             root
         };
-        ui.track_resize(root).child(
+        let root = ui.track_resize(root).child(
             div()
                 .id("workspace-header")
                 .absolute()
@@ -1018,7 +1341,28 @@ impl Host {
                             layer.child(ui.header_shield(tabs, key, action))
                         })
                 }),
-        )
+        );
+        let root = ui.sample_footer(
+            root,
+            client_start,
+            edge,
+            editor_right,
+            client_width,
+            layout.sheet.map(|sheet| px(sheet.bounds.end)),
+        );
+        let root = application
+            .child(root)
+            .when(passive, |root| root.child(passive_wheel_shield()));
+        let decision = confirmation.map(|confirmation| {
+            let ui = Scene {
+                passive: false,
+                keyboard: self.tab_navigation,
+                ..ui
+            };
+            ui.confirmation(confirmation, client_start, window)
+                .track_focus(&self.focus)
+        });
+        (root, decision)
     }
 }
 
@@ -1029,9 +1373,14 @@ struct Scene<'a, 'b> {
     focused: Option<Key>,
     cx: &'a Context<'b, Host>,
     reveal: Option<Key>,
+    passive: bool,
 }
 
 impl Scene<'_, '_> {
+    fn shows_document_find(&self) -> bool {
+        self.scene.shows_document_find(self.passive)
+    }
+
     fn header_shield(&self, (left, right): (Pixels, Pixels), key: Key, action: Action) -> Div {
         self.dismiss_on_press(
             div()
@@ -1078,7 +1427,7 @@ impl Scene<'_, '_> {
         hidden_touch: Option<Action>,
     ) -> Stateful<Div> {
         let epoch = self.scene.epoch;
-        if !self.scene.accepts(epoch, key) {
+        if self.passive || !self.scene.accepts(epoch, key) {
             return element
                 .tab_stop(false)
                 .on_a11y_action(gpui::accesskit::Action::Focus, |_, _, _| {})
@@ -1225,8 +1574,13 @@ impl Scene<'_, '_> {
         )
     }
 
-    fn samples(&self) -> Div {
+    fn shows_sample_trigger(&self) -> bool {
+        self.scene.accepts(self.scene.epoch, Key::SampleCommands) || self.scene.sample_commands
+    }
+
+    fn samples(&self, compact: bool) -> Div {
         island(self.p)
+            .flex_nowrap()
             .children([Sample::Single, Sample::Many].map(|sample| {
                 let selected = Some(sample) == self.scene.sample;
                 let kind = if selected {
@@ -1241,9 +1595,16 @@ impl Scene<'_, '_> {
                     Action::Sample(sample),
                 )
                 .aria_selected(selected)
-                .child(sample.label())
+                .child(if compact {
+                    sample.compact_label()
+                } else {
+                    sample.label()
+                })
             }))
             .child(self.large_sample())
+            .when(self.shows_sample_trigger(), |samples| {
+                samples.child(self.sample_trigger())
+            })
     }
 
     fn document(
@@ -1260,10 +1621,12 @@ impl Scene<'_, '_> {
                 .items_center()
                 .gap_3()
                 .child(heading(docs::EMPTY))
-                .child(
-                    self.button(Key::Reset, docs::RESET, ButtonKind::Normal, Action::Reset)
-                        .child(docs::RESET),
-                );
+                .when(empty_reset(self.scene.files.mode) == Key::Reset, |empty| {
+                    empty.child(
+                        self.button(Key::Reset, docs::RESET, ButtonKind::Normal, Action::Reset)
+                            .child(docs::RESET),
+                    )
+                });
         };
         let (title, body) = reading_content(row);
         let heading_name = title;
@@ -1340,65 +1703,15 @@ impl Scene<'_, '_> {
         .child(glyph::Glyph::Close.element())
     }
 
-    fn confirmation(
-        &self,
-        root: Stateful<Div>,
-        confirmation: docs::CloseConfirmation,
-        top: gpui::Pixels,
-    ) -> Stateful<Div> {
-        let cancel = Action::Decide(confirmation.cancel.clone());
-        let root = root
-            .flex()
-            .justify_center()
-            .items_center()
-            .px_4()
-            .pt(top)
-            .pb_4()
-            .role(Role::AlertDialog)
-            .aria_label(docs::DISCARD_TITLE)
-            .aria_description(confirmation.message)
-            .a11y_synthetic_children(|builder| builder.parent_node().set_modal())
-            .child(
-                modal::decision_card("discard-document", self.p)
-                    .max_w(px(400.))
-                    .max_h_full()
-                    .gap_3()
-                    .p_4()
-                    .child(heading(docs::DISCARD_TITLE).text_size(px(19.)))
-                    .child(div().child(confirmation.row.accessible_name()))
-                    .child(div().child(confirmation.message))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(
-                                self.button(
-                                    Key::Cancel,
-                                    confirmation.cancel_label,
-                                    ButtonKind::Normal,
-                                    Action::Decide(confirmation.cancel),
-                                )
-                                .child(confirmation.cancel_label),
-                            )
-                            .child(
-                                self.button(
-                                    Key::Discard,
-                                    confirmation.discard_label,
-                                    ButtonKind::Destructive,
-                                    Action::Decide(confirmation.discard),
-                                )
-                                .child(confirmation.discard_label),
-                            ),
-                    ),
-            );
-        self.with_escape(root, Key::Cancel, cancel)
-    }
-
     fn with_escape(&self, root: Stateful<Div>, key: Key, action: Action) -> Stateful<Div> {
         let epoch = self.scene.epoch;
         root.on_key_down(self.cx.listener(move |host, event, window, cx| {
-            if let Some(escape) = modal::Escape::from_event(event) {
+            if let Some(escape) = modal::Escape::from_event(event)
+                && host
+                    .workspace
+                    .as_ref()
+                    .is_some_and(|scene| scene.accepts(epoch, key))
+            {
                 window.prevent_default();
                 cx.stop_propagation();
                 if escape == modal::Escape::Fresh {
@@ -1573,23 +1886,23 @@ fn overflow_tab_order_wraps_through_entity_buttons() {
     let first = DocumentId::HarborNotes;
     let last = DocumentId::Inventory;
     assert_eq!(
-        next_collection_focus(&view, Key::Dismiss, Some(Key::Dismiss), false),
+        next_collection_focus(&view, Key::Dismiss, Some(Key::Dismiss), false, []),
         Key::Row(first)
     );
     assert_eq!(
-        next_collection_focus(&view, Key::Dismiss, Some(Key::Dismiss), true),
+        next_collection_focus(&view, Key::Dismiss, Some(Key::Dismiss), true, []),
         Key::Row(last)
     );
     assert_eq!(
-        next_collection_focus(&view, Key::Dismiss, Some(Key::Row(first)), false),
+        next_collection_focus(&view, Key::Dismiss, Some(Key::Row(first)), false, []),
         Key::Row(DocumentId::IslandNotes)
     );
     assert_eq!(
-        next_collection_focus(&view, Key::Dismiss, Some(Key::Row(last)), false),
+        next_collection_focus(&view, Key::Dismiss, Some(Key::Row(last)), false, []),
         Key::Dismiss
     );
     assert_eq!(
-        next_collection_focus(&view, Key::Dismiss, Some(Key::Tab(first)), false),
+        next_collection_focus(&view, Key::Dismiss, Some(Key::Tab(first)), false, []),
         Key::Dismiss
     );
 }
@@ -1666,6 +1979,16 @@ fn files_sheet_contains_actions_but_the_dock_coexists_with_the_strip() {
 }
 
 #[test]
+fn empty_workspace_offers_one_reset_for_its_visible_surface() {
+    for mode in [PanelMode::Closed, PanelMode::Dock, PanelMode::Sheet] {
+        let reset = empty_reset(mode);
+        for key in [Key::Reset, Key::FilesReset] {
+            assert_eq!(surface_accepts(false, false, mode, true, key), key == reset);
+        }
+    }
+}
+
+#[test]
 fn the_empty_files_sheet_keeps_reset_in_both_tab_directions() {
     let mut documents = Collection::new(Sample::Single);
     let close = documents
@@ -1691,11 +2014,17 @@ fn the_empty_files_sheet_keeps_reset_in_both_tab_directions() {
     ));
     for reverse in [false, true] {
         assert_eq!(
-            next_collection_focus(&view, Key::DismissFiles, Some(Key::FilesReset), reverse),
+            next_collection_focus(&view, Key::DismissFiles, Some(Key::FilesReset), reverse, []),
             Key::DismissFiles
         );
         assert_eq!(
-            next_collection_focus(&view, Key::DismissFiles, Some(Key::DismissFiles), reverse),
+            next_collection_focus(
+                &view,
+                Key::DismissFiles,
+                Some(Key::DismissFiles),
+                reverse,
+                []
+            ),
             Key::FilesReset
         );
     }
@@ -1808,4 +2137,245 @@ fn closing_to_one_document_from_overflow_focuses_the_surviving_sheet_row() {
         assert_eq!(key, expected);
         assert!(surface_accepts(false, overflow, mode, false, key));
     }
+}
+
+#[test]
+fn checkpoint_result_reveal_does_not_repeat_during_quit_or_cancel() {
+    for (original, shows_passive_results) in [
+        (DocumentId::IslandNotes, true),
+        (DocumentId::HarborNotes, false),
+    ] {
+        let mut scene = Workspace::with_focus(HashMap::new());
+        scene.documents = Collection::new(Sample::Many);
+        scene.sample = Some(Sample::Many);
+        if let Some(switch) = scene.documents.view().switch(original) {
+            assert!(scene.documents.activate(switch));
+        }
+        let row = scene
+            .documents
+            .view()
+            .rows()
+            .iter()
+            .find(|row| row.id == original)
+            .copied()
+            .expect("document with search results");
+        scene.search.id = Some(original);
+        scene.search.finder.bind(row.find_document());
+        let open = scene.search.view().open_from_reading();
+        scene.search.finder.activate(open).expect("open Find");
+        let target = scene.search.view().target();
+        let term = row.body().split_whitespace().next().expect("search term");
+        assert!(scene.search.finder.set_query(&target, term));
+        let next = scene
+            .search
+            .view()
+            .next()
+            .expect("match in original document");
+        scene.search.finder.activate(next).expect("select a match");
+        let results = scene.search.view().results().expect("Results command");
+        scene.search.finder.activate(results).expect("open Results");
+
+        let fail = scene
+            .documents
+            .view()
+            .fail_checkpoint()
+            .expect("fail backup");
+        assert!(scene.change(Action::Checkpoint(fail), Key::FailCheckpoint));
+        let hit = Key::Find(FindControl::Hit(0));
+        assert_eq!(scene.reveal_row(None, true), Some(hit));
+        assert_eq!(scene.reveal_row(None, true), None);
+
+        let manual = gpui::point(px(0.), px(-70.));
+        scene.search.panel.scroll.set_offset(manual);
+        let quit = scene
+            .documents
+            .view()
+            .quit_sample()
+            .expect("quit Many sample");
+        assert!(scene.change(Action::Decide(quit), Key::QuitSample));
+        assert_eq!(scene.shows_document_find(true), shows_passive_results);
+        assert_eq!(scene.reveal_row(Some(hit), true), None);
+        let preview = display_scroll(&scene.search.panel.scroll, true);
+        assert_eq!(preview.offset(), manual);
+        preview.set_offset(gpui::point(px(0.), px(0.)));
+        assert_eq!(scene.search.panel.scroll.offset(), manual);
+
+        let cancel = scene
+            .documents
+            .view()
+            .close_confirmation()
+            .expect("quit confirmation")
+            .cancel;
+        assert!(scene.change(Action::Decide(cancel), Key::Cancel));
+        assert_eq!(scene.documents.view().active(), Some(original));
+        assert_eq!(
+            scene.reveal_row(Some(FindControl::Query.into()), true),
+            None
+        );
+        assert_eq!(
+            display_scroll(&scene.search.panel.scroll, false).offset(),
+            manual
+        );
+        assert_eq!(scene.reveal_row(Some(hit), true), Some(hit));
+    }
+}
+
+#[test]
+fn checkpoint_and_quit_restore_find_after_cancel_in_a_crowded_workspace() {
+    let mut scene = Workspace::with_focus(HashMap::new());
+    scene.documents = Collection::new(Sample::Many);
+    scene.sample = Some(Sample::Many);
+    scene.files_open = true;
+    scene.files.mode = PanelMode::Dock;
+    let first = scene.documents.view().rows()[0];
+    scene.search.id = Some(first.id);
+    scene.search.finder.bind(first.find_document());
+    let open = scene.search.finder.view().open_from_reading();
+    scene.search.finder.activate(open).expect("open Quick Find");
+    let target = scene.search.finder.view().target();
+    assert!(scene.search.finder.set_query(&target, "harbor"));
+    let next = scene.search.finder.view().next().expect("harbor match");
+    scene
+        .search
+        .finder
+        .activate(next)
+        .expect("select harbor match");
+    let match_range = scene
+        .search
+        .view()
+        .hits()
+        .find(|hit| hit.current)
+        .expect("current match before opening Results")
+        .range;
+    let results = scene.search.view().results().expect("Results command");
+    scene.search.finder.activate(results).expect("open Results");
+    scene.search.panel.mode = PanelMode::Sheet;
+
+    let query = Key::Find(FindControl::Query);
+    assert!(scene.accepts(scene.epoch, query));
+    assert!(scene.accepts(scene.epoch, Key::SampleCommands));
+    assert!(scene.change(Action::OpenSampleCommands, Key::SampleCommands));
+    let fail = scene
+        .documents
+        .view()
+        .fail_checkpoint()
+        .expect("simulate checkpoint failure");
+    assert!(scene.accepts(scene.epoch, Key::FailCheckpoint));
+    assert!(scene.change(Action::Checkpoint(fail), Key::FailCheckpoint));
+    assert!(matches!(scene.pending, Some(Destination::Control(key)) if key == query));
+    assert!(scene.accepts(scene.epoch, Key::RetryCheckpoint));
+
+    assert!(scene.change(Action::OpenSampleCommands, Key::SampleCommands));
+    let quit = scene
+        .documents
+        .view()
+        .quit_sample()
+        .expect("quit the Many sample");
+    assert!(scene.change(Action::Decide(quit), Key::QuitSample));
+    assert!(!scene.accepts(scene.epoch, query));
+    assert!(!scene.accepts(scene.epoch, Key::SampleCommands));
+    assert!(!scene.accepts(scene.epoch, Key::Row(first.id)));
+    assert!(!scene.accepts(scene.epoch, Key::Splitter));
+    assert_ne!(scene.search.id, scene.documents.view().active());
+    assert!(!scene.shows_document_find(true));
+    assert!(matches!(
+        scene.pending,
+        Some(Destination::Document(Focus::CancelClose, Key::QuitSample))
+    ));
+    assert_eq!(
+        scene
+            .foreground_focus_keys(&scene.documents.view())
+            .expect("quit decision focus order"),
+        [Key::Cancel, Key::Discard, Key::RetryCheckpoint]
+    );
+    let old = scene
+        .documents
+        .view()
+        .close_confirmation()
+        .expect("quit decision before retry");
+    let retry = scene
+        .documents
+        .view()
+        .checkpoint_warning()
+        .expect("checkpoint warning during quit")
+        .retry;
+    assert!(scene.change(Action::Checkpoint(retry), Key::RetryCheckpoint));
+    assert!(matches!(
+        scene.pending,
+        Some(Destination::Control(Key::Cancel))
+    ));
+    assert_ne!(scene.search.id, scene.documents.view().active());
+    assert!(!scene.change(Action::Decide(old.discard), Key::Discard));
+    assert_eq!(scene.invoking, Some(Key::QuitSample));
+    let cancel = scene
+        .documents
+        .view()
+        .close_confirmation()
+        .expect("refreshed quit decision")
+        .cancel;
+    assert!(scene.change(Action::Decide(cancel), Key::Cancel));
+    assert!(matches!(scene.pending, Some(Destination::Control(key)) if key == query));
+    assert_eq!(scene.documents.view().active(), Some(first.id));
+    assert!(scene.shows_document_find(false));
+    assert_eq!(scene.search.view().query(), "harbor");
+    assert_eq!(
+        scene
+            .search
+            .view()
+            .hits()
+            .find(|hit| hit.current)
+            .expect("current match after cancelling quit")
+            .range,
+        match_range
+    );
+}
+
+#[test]
+fn keyboard_escape_from_sample_commands_returns_to_the_trigger_with_find_open() {
+    let mut scene = Workspace::with_focus(HashMap::new());
+    let row = scene.documents.view().rows()[0];
+    scene.search.id = Some(row.id);
+    scene.search.finder.bind(row.find_document());
+    let open = scene.search.view().open_from_reading();
+    scene.search.finder.activate(open).expect("open Quick Find");
+    let target = scene.search.view().target();
+    assert!(scene.search.finder.set_query(&target, "harbor"));
+
+    assert!(scene.change(Action::OpenSampleCommands, Key::SampleCommands));
+    assert!(matches!(
+        scene.pending,
+        Some(Destination::Control(Key::QuitSample))
+    ));
+    assert!(scene.accepts(scene.epoch, Key::SampleCommands));
+    assert!(scene.change(Action::DismissSampleCommands, Key::SampleCommands));
+    assert!(matches!(
+        scene.pending,
+        Some(Destination::Control(Key::SampleCommands))
+    ));
+    assert!(scene.accepts(scene.epoch, Key::SampleCommands));
+    assert!(scene.accepts(scene.epoch, FindControl::Query.into()));
+    assert_eq!(scene.search.view().query(), "harbor");
+}
+
+#[test]
+fn sample_commands_reach_empty_and_reset_without_changing_samples() {
+    let mut scene = Workspace::with_focus(HashMap::new());
+    assert!(scene.change(Action::OpenSampleCommands, Key::SampleCommands));
+    let quit = scene
+        .documents
+        .view()
+        .quit_sample()
+        .expect("quit the clean Single sample");
+    let epoch = scene.epoch;
+    assert!(scene.change(Action::Decide(quit), Key::QuitSample));
+    assert!(!scene.accepts(epoch, Key::QuitSample));
+    assert!(!scene.accepts(scene.epoch, Key::SampleCommands));
+    assert!(scene.accepts(scene.epoch, Key::Reset));
+    assert!(matches!(
+        scene.pending,
+        Some(Destination::Document(Focus::Empty, _))
+    ));
+    assert!(scene.change(Action::Reset, Key::Reset));
+    assert_eq!(scene.documents.view().rows().len(), 1);
+    assert!(scene.accepts(scene.epoch, Key::SampleCommands));
 }

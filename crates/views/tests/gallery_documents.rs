@@ -340,10 +340,9 @@ fn quit_reviews_modified_identities_in_current_order_and_can_resume_after_cancel
     let first = view.close_confirmation().expect("first quit confirmation");
     assert_eq!(first.row.id, Checklist);
     assert_eq!(first.remaining_modified, Some(2));
-    assert_eq!(
-        first.remaining_label().as_deref(),
-        Some("2 modified documents remaining")
-    );
+    assert_eq!(first.progress_label().as_deref(), Some("Document 1 of 2"));
+    assert_eq!(first.discard_label, "Discard and continue");
+    assert_eq!(first.message, "This cannot be undone.");
     assert_eq!(view.active(), Some(Checklist));
     assert!(view.quit_sample().is_none());
     assert!(view.move_earlier(Checklist).is_none());
@@ -358,15 +357,14 @@ fn quit_reviews_modified_identities_in_current_order_and_can_resume_after_cancel
     assert_eq!(second.row.id, IslandNotes);
     assert_ne!(second.row.parent, view.rows()[0].parent);
     assert_eq!(second.remaining_modified, Some(1));
-    assert_eq!(
-        second.remaining_label().as_deref(),
-        Some("1 modified document remaining")
-    );
+    assert_eq!(second.progress_label().as_deref(), Some("Document 2 of 2"));
+    assert_eq!(second.discard_label, "Discard and quit");
+    assert_eq!(second.message, "This cannot be undone.");
     assert_eq!(
         many.activate_with_focus(second.cancel),
-        Some(Focus::Row(IslandNotes))
+        Some(Focus::Row(HarborNotes))
     );
-    assert_eq!(many.view().active(), Some(IslandNotes));
+    assert_eq!(many.view().active(), Some(HarborNotes));
     assert_eq!(
         order(&many),
         [HarborNotes, IslandNotes, Survey, TideLog, Inventory]
@@ -388,6 +386,38 @@ fn quit_reviews_modified_identities_in_current_order_and_can_resume_after_cancel
     assert_eq!(many.view().active(), None);
     assert!(many.view().quit_sample().is_none());
     assert!(many.view().close_confirmation().is_none());
+}
+
+#[test]
+fn quit_cancel_selects_the_reviewed_row_when_the_original_was_discarded() {
+    let mut many = Collection::new(Sample::Many);
+    let original = many
+        .view()
+        .switch(IslandNotes)
+        .expect("activate modified island notes");
+    assert!(many.activate(original));
+    let quit = many
+        .view()
+        .quit_sample()
+        .expect("quit with island notes active");
+    assert!(many.activate(quit));
+    let first = many
+        .view()
+        .close_confirmation()
+        .expect("review island notes");
+    assert_eq!(first.row.id, IslandNotes);
+    assert_eq!(
+        many.activate_with_focus(first.discard),
+        Some(Focus::CancelClose)
+    );
+    let next = many.view().close_confirmation().expect("review checklist");
+    assert_eq!(next.row.id, Checklist);
+    assert_eq!(
+        many.activate_with_focus(next.cancel),
+        Some(Focus::Row(Checklist))
+    );
+    assert_eq!(many.view().active(), Some(Checklist));
+    assert!(!order(&many).contains(&IslandNotes));
 }
 
 #[test]
@@ -418,6 +448,7 @@ fn checkpoint_warning_survives_close_and_quit_until_a_current_retry() {
     assert!(view.checkpoint_warning().is_some());
     let close = view.close_confirmation().expect("dirty close confirmation");
     assert_eq!(close.remaining_modified, None);
+    assert_eq!(close.message, "This cannot be undone.");
     assert!(many.activate(close.discard));
     assert!(!many.activate(old_retry));
 
@@ -437,7 +468,10 @@ fn checkpoint_warning_survives_close_and_quit_until_a_current_retry() {
         .checkpoint_warning()
         .expect("warning after cancel")
         .retry;
-    assert_eq!(many.activate_with_focus(retry), Some(Focus::Row(Checklist)));
+    assert_eq!(
+        many.activate_with_focus(retry),
+        Some(Focus::Row(HarborNotes))
+    );
     assert!(many.view().checkpoint_warning().is_none());
     assert!(
         many.view()
@@ -466,6 +500,89 @@ fn checkpoint_warning_survives_close_and_quit_until_a_current_retry() {
         .retry;
     assert_eq!(many.activate_with_focus(retry), Some(Focus::Empty));
     assert!(many.view().checkpoint_warning().is_none());
+}
+
+#[test]
+fn backup_warning_survives_empty_and_reset_until_service_retry() {
+    let mut collection = Collection::new(Sample::Single);
+    let fail = collection
+        .view()
+        .fail_checkpoint()
+        .expect("fail local backup");
+    assert!(collection.activate(fail));
+    let quit = collection.view().quit_sample().expect("quit clean sample");
+    assert_eq!(collection.activate_with_focus(quit), Some(Focus::Empty));
+    let warning = collection
+        .view()
+        .checkpoint_warning()
+        .expect("backup warning in empty collection");
+    assert_eq!(warning.message, "Local backup service failed.");
+    assert_eq!(warning.retry_label, "Retry backup");
+
+    collection.reset(Sample::Many);
+    assert!(!collection.activate(warning.retry));
+    let live = collection
+        .view()
+        .checkpoint_warning()
+        .expect("service warning after reset");
+    assert!(collection.activate(live.retry));
+    assert!(collection.view().checkpoint_warning().is_none());
+}
+
+#[test]
+fn retry_while_quit_is_open_preserves_the_review_and_retires_both_answers() {
+    let mut many = Collection::new(Sample::Many);
+    let fail = many
+        .view()
+        .fail_checkpoint()
+        .expect("simulate checkpoint failure");
+    assert!(many.activate(fail));
+    let quit = many
+        .view()
+        .quit_sample()
+        .expect("quit with modified documents");
+    assert!(many.activate(quit));
+
+    let before = many
+        .view()
+        .close_confirmation()
+        .expect("first quit decision before retry");
+    let retry = many
+        .view()
+        .checkpoint_warning()
+        .expect("checkpoint warning during quit")
+        .retry;
+    let rows = many.view().rows().to_vec();
+    assert_eq!(
+        many.activate_with_focus(retry.clone()),
+        Some(Focus::CancelClose)
+    );
+    assert!(!many.activate(retry));
+    assert!(!many.activate(before.discard));
+    assert!(!many.activate(before.cancel));
+    assert_eq!(many.view().rows(), rows);
+    assert!(many.view().checkpoint_warning().is_none());
+
+    let after = many
+        .view()
+        .close_confirmation()
+        .expect("first quit decision after retry");
+    assert_eq!(after.row, before.row);
+    assert_eq!(after.remaining_modified, before.remaining_modified);
+    assert_eq!(
+        many.activate_with_focus(after.discard),
+        Some(Focus::CancelClose)
+    );
+    let final_item = many
+        .view()
+        .close_confirmation()
+        .expect("last modified document");
+    assert_eq!(final_item.remaining_modified, Some(1));
+    assert_eq!(final_item.discard_label, "Discard and quit");
+    assert_eq!(
+        many.activate_with_focus(final_item.discard),
+        Some(Focus::Empty)
+    );
 }
 
 #[test]

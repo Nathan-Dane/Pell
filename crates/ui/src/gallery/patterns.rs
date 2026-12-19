@@ -206,7 +206,10 @@ impl Host {
             || retry_slot
             || matches!(
                 previous,
-                Some((Action::SaveCopy | Action::ConfirmCopyReplacement, _))
+                Some((
+                    Action::SaveCopy | Action::ConfirmCopyReplacement | Action::SimulateCheckpoint,
+                    _
+                ))
             );
         if !retry_slot {
             gallery.scroll = ScrollHandle::new();
@@ -390,7 +393,10 @@ fn next_focus(view: &View, previous: Option<(Action, State)>, row: usize) -> Act
             | State::SavedCopy
             | State::ModifiedAfterSave,
         )) => loss_return_focus(view, Action::SaveAs),
-        Some((Action::Back, State::Comparison { .. })) => loss_return_focus(view, Action::Compare),
+        Some((Action::Back, State::Comparison { .. } | State::StaleComparison))
+        | Some((Action::SimulateCheckpoint, State::Conflict)) => {
+            loss_return_focus(view, Action::Compare)
+        }
         Some((Action::Cancel, State::LeavePending(leave))) => Action::RequestLeave(leave),
         Some((Action::Back, State::ConfirmUseDisk { .. })) => {
             loss_return_focus(view, Action::UseDisk)
@@ -424,6 +430,64 @@ fn loss_return_focus(view: &View, invoking: Action) -> Action {
                 .any(|choice| choice.decision.id() == action)
         })
         .unwrap_or(view.preferred_focus)
+}
+
+#[test]
+fn conflict_simulations_and_stale_exits_transfer_focus_to_available_safe_controls() {
+    use Action::*;
+    for roomy in [false, true] {
+        let mut example = Example::new(Sample::Conflict);
+        for (action, expected) in [
+            (SimulateCheckpoint, Compare),
+            (Compare, Back),
+            (SimulateDiskChange, Back),
+            (Back, Compare),
+        ] {
+            let before = example
+                .view_with_comparison_space(roomy)
+                .expect("before action");
+            let choice = before
+                .choices
+                .iter()
+                .find(|c| c.decision.id() == action)
+                .expect("invoking control");
+            assert!(example.activate(&choice.decision));
+            let after = example
+                .view_with_comparison_space(roomy)
+                .expect("after action");
+            let focus = next_focus(&after, Some((action, before.state)), 0);
+            assert_eq!(focus, expected);
+            assert!(after.choices.iter().any(|c| c.decision.id() == focus));
+        }
+        let conflict = example.view().expect("returned to conflict");
+        let compare = conflict
+            .choices
+            .iter()
+            .find(|c| c.decision.id() == Compare)
+            .expect("Compare");
+        assert!(example.activate(&compare.decision));
+        assert_eq!(
+            example.view().expect("reopened comparison").versions[0].detail,
+            "Modified 09:44"
+        );
+    }
+
+    let mut example = Example::new(Sample::Conflict);
+    for action in [Compare, SimulateDiskChange, RefreshComparison] {
+        let before = example.view().expect("before action");
+        let choice = before
+            .choices
+            .iter()
+            .find(|c| c.decision.id() == action)
+            .expect("invoking control");
+        assert!(example.activate(&choice.decision));
+    }
+    let after = example.view().expect("refreshed comparison");
+    assert_eq!(
+        next_focus(&after, Some((RefreshComparison, State::StaleComparison)), 0),
+        Back
+    );
+    assert_eq!(after.choices[0].decision.id(), Back);
 }
 
 #[test]

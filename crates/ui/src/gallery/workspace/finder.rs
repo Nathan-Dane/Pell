@@ -2,6 +2,7 @@ use super::{
     Action, Key, Scene, Workspace,
     files::{Panel, PanelFrame, PanelMode},
     glyph::Glyph,
+    large::Large,
 };
 use crate::{
     ButtonKind, Host,
@@ -32,6 +33,7 @@ pub(super) enum Control {
     Close,
     Escape,
     Back,
+    SearchProgress,
     Outline,
     Hit(usize),
     Splitter,
@@ -46,7 +48,17 @@ impl From<Control> for Key {
 pub(super) fn controls() -> impl Iterator<Item = Key> {
     use Control::*;
     [
-        Reading, Open, Previous, Next, Results, Close, Escape, Back, Outline, Splitter,
+        Reading,
+        Open,
+        Previous,
+        Next,
+        Results,
+        Close,
+        Escape,
+        Back,
+        SearchProgress,
+        Outline,
+        Splitter,
     ]
     .into_iter()
     .chain((0..copy::MATCH_LIMIT).map(Hit))
@@ -55,6 +67,7 @@ pub(super) fn controls() -> impl Iterator<Item = Key> {
 
 pub(super) struct Search {
     pub(super) finder: Finder,
+    pub(super) large: Option<Large>,
     pub(super) panel: Panel,
     pub(super) active_side: Side,
     pub(super) reading: super::reading::Reading,
@@ -62,27 +75,50 @@ pub(super) struct Search {
     field: Option<Entity<TextField>>,
     reverse: Option<bool>,
     pub(super) suspend_files_sheet: bool,
-    wrapped: bool,
+    pub(super) wrapped: bool,
     committed: Option<Range<usize>>,
 }
 
 impl Search {
+    pub(super) fn view(&self) -> copy::View<'_> {
+        match &self.large {
+            Some(large) => large.example.view(),
+            None => self.finder.view(),
+        }
+    }
+
+    fn activate_intent(&mut self, intent: Intent) -> Option<Effect> {
+        match &mut self.large {
+            Some(large) => {
+                let effect = large.example.activate(intent)?;
+                if large.example.view().surface() == Surface::Closed {
+                    large.task = None;
+                }
+                Some(effect)
+            }
+            None => self.finder.activate(intent),
+        }
+    }
+
     fn activate(&mut self, intent: Intent, select_sheet_row: bool) -> Option<Effect> {
         self.report_viewport();
-        let before = self.finder.view().surface();
-        let mut effect = self.finder.activate(intent)?;
-        let after = self.finder.view().surface();
+        let before = self.view().surface();
+        let mut effect = self.activate_intent(intent)?;
+        let after = self.view().surface();
         if select_sheet_row && effect.reveal.is_some() {
-            let view = self.finder.view();
+            let view = self.view();
             let range = view.hits().find(|hit| hit.current)?.range;
             let close = view.close()?;
-            self.finder.activate(close)?;
+            self.activate_intent(close)?;
             self.committed = Some(range);
             self.suspend_files_sheet = true;
             effect.focus = Some(Focus::Reading);
         } else if after == Surface::Closed {
             if before != Surface::Closed {
-                self.finder.restore_reading_origin(&mut effect);
+                match &mut self.large {
+                    Some(large) => large.example.restore_reading_origin(&mut effect),
+                    None => self.finder.restore_reading_origin(&mut effect),
+                }
             } else if effect.reveal.is_some() {
                 self.committed = None;
             }
@@ -91,7 +127,7 @@ impl Search {
     }
 
     pub(super) fn highlights(&self) -> impl Iterator<Item = (Range<usize>, bool)> + '_ {
-        let view = self.finder.view();
+        let view = self.view();
         let committed = self
             .committed
             .clone()
@@ -104,7 +140,7 @@ impl Search {
     fn apply_effect(&mut self, effect: Effect) -> Option<Control> {
         self.wrapped = effect.wrapped;
         if let Some(offset) = effect.reveal {
-            self.reading.reveal(offset);
+            self.reveal(offset);
         }
         Some(match effect.focus? {
             Focus::Reading if self.panel.mode == PanelMode::Sheet && self.results() => {
@@ -126,6 +162,7 @@ impl Search {
                 text: "",
                 outline: &[],
             }),
+            large: None,
             panel: Panel::for_side(Side::Trailing),
             active_side: Side::Leading,
             reading: super::reading::Reading::new(),
@@ -139,11 +176,11 @@ impl Search {
     }
 
     pub(super) fn results(&self) -> bool {
-        self.finder.view().surface() == Surface::Results
+        self.view().surface() == Surface::Results
     }
 
     pub(super) fn accepts(&self, control: Control) -> bool {
-        let view = self.finder.view();
+        let view = self.view();
         if self.id.is_none() {
             return false;
         }
@@ -151,6 +188,10 @@ impl Search {
         match control {
             Control::Open | Control::Reading => !sheet,
             Control::Back => view.back().is_some(),
+            Control::SearchProgress => {
+                view.surface() != Surface::Closed
+                    && self.large.as_ref().is_some_and(Large::can_toggle_search)
+            }
             Control::Outline => {
                 self.panel.mode != PanelMode::Closed && view.outline().next().is_some()
             }
@@ -171,15 +212,9 @@ impl Search {
 
     pub(super) fn sheet_focus(&self, current: Option<Key>, reverse: bool) -> Key {
         use Control::*;
-        let keys: Vec<_> = [Escape, Query, Previous, Next, Back, Outline]
+        let keys: Vec<_> = [Escape, Query, Previous, Next, SearchProgress, Back, Outline]
             .into_iter()
-            .chain(
-                self.finder
-                    .view()
-                    .hits()
-                    .enumerate()
-                    .map(|(index, _)| Hit(index)),
-            )
+            .chain(self.view().hits().enumerate().map(|(index, _)| Hit(index)))
             .filter(|&key| self.accepts(key))
             .map(Key::from)
             .collect();
@@ -194,16 +229,25 @@ impl Search {
         keys[index]
     }
 
-    fn report_viewport(&mut self) {
+    pub(super) fn report_viewport(&mut self) {
         if let Some(offset) = self.reading.take_position() {
-            let target = self.finder.begin_viewport_report();
-            self.finder.record_anchor(&target, offset);
+            match &mut self.large {
+                Some(large) if !large.is_raw() => {
+                    let target = large.example.begin_viewport_report();
+                    large.example.record_anchor(&target, offset);
+                }
+                Some(_) => {}
+                None => {
+                    let target = self.finder.begin_viewport_report();
+                    self.finder.record_anchor(&target, offset);
+                }
+            }
         }
     }
 
     pub(super) fn reflow(&mut self) {
         self.report_viewport();
-        self.reading.reveal(self.finder.view().anchor());
+        self.reveal(self.view().anchor());
     }
 
     pub(super) fn layout(
@@ -238,6 +282,7 @@ impl Search {
                 Control::Query
                 | Control::Previous
                 | Control::Next
+                | Control::SearchProgress
                 | Control::Escape
                 | Control::Outline
                 | Control::Hit(_)
@@ -286,6 +331,7 @@ impl Workspace {
                 |row| row.find_document(),
             );
         self.search.finder.bind(document);
+        self.search.large = self.sample.is_none().then(Large::default);
         self.search.reading = super::reading::Reading::new();
         self.search.panel.scroll = gpui::ScrollHandle::new();
         self.search.wrapped = false;
@@ -298,7 +344,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Host>,
     ) {
-        if self.search.finder.view().surface() == Surface::Closed {
+        if self.search.view().surface() == Surface::Closed {
             if let Some(field) = self.search.field.take() {
                 field.update(cx, |field, cx| field.retire(window, cx));
             }
@@ -308,7 +354,7 @@ impl Workspace {
             return;
         };
         if key == Control::Query && self.search.field.is_none() {
-            let value = self.search.finder.view().query().to_owned();
+            let value = self.search.view().query().to_owned();
             let model = Field::new(&value, copy::QUERY_BYTES).expect("bounded Find query");
             let field = cx.new(|cx| TextField::new(model, window, cx));
             cx.subscribe_in(&field, window, |host, emitter, event, window, cx| {
@@ -323,11 +369,11 @@ impl Workspace {
     }
 
     pub(super) fn activate_find(&mut self, origin: Key, intent: Intent) -> Option<Effect> {
-        let surface = self.search.finder.view().surface();
+        let surface = self.search.view().surface();
         let select_sheet_row = self.search.panel.mode == PanelMode::Sheet
             && matches!(origin, Key::Find(Control::Hit(_)));
         let effect = self.search.activate(intent, select_sheet_row)?;
-        let next = self.search.finder.view().surface();
+        let next = self.search.view().surface();
         if self.files_open
             && (next == Surface::Quick || surface == Surface::Quick && next == Surface::Closed)
         {
@@ -354,12 +400,16 @@ impl Host {
         {
             return;
         }
-        let view = scene.search.finder.view();
         let intent = match event {
             Event::Change(value) => {
                 if emitter.read(cx).submittable() == Some(value.as_str()) {
-                    let target = view.target();
-                    if scene.search.finder.set_query(&target, value) {
+                    let target = scene.search.view().target();
+                    let accepted = match &mut scene.search.large {
+                        Some(large) => large.example.set_query(&target, value),
+                        None => scene.search.finder.set_query(&target, value),
+                    };
+                    if accepted {
+                        scene.search.update_large_task(window, cx);
                         scene.search.wrapped = false;
                         scene
                             .search
@@ -374,6 +424,7 @@ impl Host {
                 return;
             }
             Event::Submit(value) if emitter.read(cx).submittable() == Some(value.as_str()) => {
+                let view = scene.search.view();
                 scene.search.reverse.and_then(|reverse| {
                     if reverse {
                         view.previous()
@@ -382,7 +433,7 @@ impl Host {
                     }
                 })
             }
-            Event::Escape => view.escape(),
+            Event::Escape => scene.search.view().escape(),
             Event::Submit(_) => None,
         };
         if let Some(intent) = intent {
@@ -423,7 +474,7 @@ impl Host {
         } else {
             m.control && !m.platform
         };
-        let view = scene.search.finder.view();
+        let view = scene.search.view();
         let control = if key == "f" && primary && !m.alt && !m.shift {
             Control::Open
         } else if key == "escape"
@@ -466,7 +517,7 @@ impl Host {
 
 impl Scene<'_, '_> {
     pub(super) fn find_trigger(&self) -> Stateful<Div> {
-        let view = self.scene.search.finder.view();
+        let view = self.scene.search.view();
         let presented =
             view.surface() == Surface::Quick || self.scene.search.panel.mode != PanelMode::Closed;
         let kind = if presented {
@@ -507,7 +558,7 @@ impl Scene<'_, '_> {
 
     fn find_input(&self) -> Stateful<Div> {
         let field = self.scene.search.field.as_ref().expect("open Find field");
-        let empty = self.scene.search.finder.view().query().is_empty();
+        let empty = self.scene.search.view().query().is_empty();
         TextField::element(
             field,
             "workspace-find-query",
@@ -537,7 +588,7 @@ impl Scene<'_, '_> {
     }
 
     fn navigation(&self) -> [Stateful<Div>; 2] {
-        let view = self.scene.search.finder.view();
+        let view = self.scene.search.view();
         [
             (
                 Control::Previous,
@@ -560,7 +611,7 @@ impl Scene<'_, '_> {
     }
 
     fn status(&self) -> Stateful<Div> {
-        let view = self.scene.search.finder.view();
+        let view = self.scene.search.view();
         let summary = view.summary().label(view.partial());
         let label = if self.scene.search.wrapped {
             copy::wrapped_summary(&summary)
@@ -582,7 +633,7 @@ impl Scene<'_, '_> {
     }
 
     fn outline(&self) -> Option<Stateful<Div>> {
-        let view = self.scene.search.finder.view();
+        let view = self.scene.search.view();
         let entry = view.outline().next()?;
         Some(
             self.find_button(
@@ -597,7 +648,7 @@ impl Scene<'_, '_> {
     }
 
     pub(super) fn back(&self) -> Option<Stateful<Div>> {
-        let intent = self.scene.search.finder.view().back()?;
+        let intent = self.scene.search.view().back()?;
         Some(
             self.find_button(Control::Back, copy::BACK, ButtonKind::Quiet, Some(intent))
                 .child(copy::BACK_SHORT),
@@ -605,7 +656,7 @@ impl Scene<'_, '_> {
     }
 
     pub(super) fn quick_find(&self, room: Pixels) -> Stateful<Div> {
-        let view = self.scene.search.finder.view();
+        let view = self.scene.search.view();
         let recipe = surfaces::recipe(self.p, SurfaceRole::Menu);
         surfaces::paint(div().id("workspace-quick-find"), recipe)
             .w(room.min(px(316.)))
@@ -655,6 +706,7 @@ impl Scene<'_, '_> {
                         .child(copy::ALL_RESULTS),
                     ),
             )
+            .children(self.large_progress())
     }
 
     pub(super) fn results_panel(
@@ -664,7 +716,7 @@ impl Scene<'_, '_> {
         top: Pixels,
         window: &Window,
     ) -> Stateful<Div> {
-        let view = self.scene.search.finder.view();
+        let view = self.scene.search.view();
         let dismiss = self
             .find_button(
                 Control::Escape,
@@ -736,6 +788,7 @@ impl Scene<'_, '_> {
                     .children(self.navigation()),
             )
             .child(self.status())
+            .children(self.large_progress())
             .child(
                 div()
                     .flex()
@@ -777,6 +830,49 @@ impl Render for FindHint {
             .text_color(rgb(self.0.ink))
             .child(copy::open_hint(cfg!(target_os = "macos")))
     }
+}
+
+#[test]
+fn large_find_routes_progress_and_raw_reveal_through_the_shared_surface() {
+    let mut search = Search::new();
+    search.id = Some(DocumentId::HarborNotes);
+    search.large = Some(Large::default());
+    let open = search.view().open_from_reading();
+    let effect = search.activate(open, false).expect("open Quick Find");
+    assert_eq!(search.apply_effect(effect), Some(Control::Query));
+    let target = search.view().target();
+    let large = search.large.as_mut().expect("Large sample");
+    assert!(large.example.set_query(&target, "tide"));
+    let batch = large.example.work().expect("first batch").scan();
+    assert!(large.example.deliver(batch));
+
+    let results = search.view().results().expect("open Results");
+    let effect = search.activate(results, false).expect("open Results");
+    assert_eq!(search.apply_effect(effect), Some(Control::Query));
+    let narrow = search.layout(px(430.), panels::MIN_EDITOR_WIDTH, None);
+    search.panel.update_mode(&narrow);
+    assert_eq!(search.panel.mode, PanelMode::Sheet);
+    assert_eq!(
+        search.sheet_focus(Some(Control::Next.into()), false),
+        Control::SearchProgress.into()
+    );
+    assert!(search.toggle_search(copy::progress::Phase::Searching));
+    let hit = search.view().hits().nth(1).expect("partial boundary hit");
+    let anchor = hit.range.start;
+    let effect = search.activate(hit.select, true).expect("commit hit");
+    assert_eq!(search.apply_effect(effect), Some(Control::Reading));
+    assert!(!search.accepts(Control::SearchProgress));
+    search.toggle_raw();
+    let large = search.large.as_ref().expect("Large sample");
+    assert!(large.is_raw());
+    let (start, bytes) = large.example.raw_page();
+    assert!((start..start + bytes.len()).contains(&anchor));
+    search.toggle_raw();
+    assert_eq!(search.view().anchor(), anchor);
+    assert_eq!(
+        search.highlights().next().expect("committed hit").0.start,
+        anchor
+    );
 }
 
 #[test]

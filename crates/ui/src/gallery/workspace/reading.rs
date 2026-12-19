@@ -192,7 +192,7 @@ impl Scene<'_, '_> {
     }
 
     pub(super) fn position_markers(&self) -> Canvas<()> {
-        let view = self.scene.search.finder.view();
+        let view = self.scene.search.view();
         let length = view.text().len().max(1) as f32;
         let hits: Vec<_> = self.scene.search.highlights().collect();
         let palette = self.p;

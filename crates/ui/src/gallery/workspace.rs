@@ -2,7 +2,9 @@
 mod files;
 mod finder;
 mod glyph;
+mod large;
 mod reading;
+mod result_row;
 mod strip;
 
 use super::super::{
@@ -32,6 +34,8 @@ enum Key {
     Close(DocumentId),
     SingleClose(DocumentId),
     Sample(Sample),
+    Large,
+    LargePresentation,
     Overflow,
     Dismiss,
     Reset,
@@ -49,6 +53,9 @@ enum Action {
     Decide(Decision),
     Switch(DocumentId, Option<Decision>),
     Sample(Sample),
+    Large,
+    LargePresentation,
+    LargeSearch(finder::copy::progress::Phase),
     OpenOverflow,
     DismissOverflow,
     Reset,
@@ -172,7 +179,7 @@ pub(crate) struct Workspace {
     search: Search,
     editor_bounds: Option<panels::Bounds>,
     editor_min: f32,
-    sample: Sample,
+    sample: Option<Sample>,
     overflow: bool,
     epoch: usize,
     drag_epoch: usize,
@@ -206,6 +213,8 @@ impl Workspace {
             .chain([
                 Key::Sample(Sample::Single),
                 Key::Sample(Sample::Many),
+                Key::Large,
+                Key::LargePresentation,
                 Key::Overflow,
                 Key::Dismiss,
                 Key::Reset,
@@ -228,7 +237,7 @@ impl Workspace {
             search: Search::new(),
             editor_bounds: None,
             editor_min: panels::MIN_EDITOR_WIDTH,
-            sample: Sample::Single,
+            sample: Some(Sample::Single),
             overflow: false,
             epoch: 0,
             drag_epoch: 0,
@@ -357,9 +366,15 @@ impl Workspace {
                 self.overflow = false;
             }
             Action::Sample(sample) => {
-                self.sample = sample;
+                self.sample = Some(sample);
                 self.reset();
                 self.preferred = Key::Sample(sample);
+            }
+            Action::Large => {
+                self.sample = None;
+                self.files_open = false;
+                self.reset();
+                self.preferred = Key::Large;
             }
             Action::Reset => {
                 self.reset();
@@ -392,7 +407,7 @@ impl Workspace {
                 self.files_open = false;
                 self.pending = Some(
                     if self.files.mode == PanelMode::Sheet
-                        && self.search.finder.view().surface() == finder::copy::Surface::Quick
+                        && self.search.view().surface() == finder::copy::Surface::Quick
                     {
                         Destination::Find(FindControl::Query)
                     } else {
@@ -403,14 +418,16 @@ impl Workspace {
             Action::RevealFileClose(id) => {
                 self.pending = Some(Destination::Document(Focus::Row(id), origin));
             }
-            Action::Find(_) => unreachable!("Find actions have their own focus effects"),
+            Action::Find(_) | Action::LargePresentation | Action::LargeSearch(_) => {
+                unreachable!("Find and presentation actions have their own effects")
+            }
         }
         self.epoch += 1;
         true
     }
 
     fn reset(&mut self) {
-        self.documents = Collection::new(self.sample);
+        self.documents = Collection::new(self.sample.unwrap_or(Sample::Single));
         self.overflow = false;
         self.invoking = None;
     }
@@ -488,6 +505,11 @@ impl Workspace {
             && matches!(self.focused_key(window), Some(Key::Find(control)) if control != FindControl::Open && control != FindControl::Reading && control != FindControl::Back)
         {
             return Some(FindControl::Open.into());
+        }
+        if self.focused_key(window) == Some(FindControl::SearchProgress.into())
+            && !self.search.accepts(FindControl::SearchProgress)
+        {
+            return Some(FindControl::Query.into());
         }
         if self.files.mode == PanelMode::Closed
             && matches!(
@@ -612,7 +634,26 @@ impl Host {
             cx.notify();
             return;
         }
-        let reset = matches!(&action, Action::Sample(_) | Action::Reset);
+        match action {
+            Action::LargePresentation => {
+                scene.search.toggle_raw();
+                scene.epoch += 1;
+                scene.clear_press();
+                cx.notify();
+                return;
+            }
+            Action::LargeSearch(phase) => {
+                if scene.search.toggle_search(phase) {
+                    scene.search.update_large_task(window, cx);
+                    scene.epoch += 1;
+                    scene.clear_press();
+                    cx.notify();
+                }
+                return;
+            }
+            _ => {}
+        }
+        let reset = matches!(&action, Action::Sample(_) | Action::Large | Action::Reset);
         if !scene.change(action, origin) {
             return;
         }
@@ -666,7 +707,7 @@ impl Host {
         );
         let reflow = scene.editor_bounds.replace(layout.editor) != Some(layout.editor);
         let reading = workspace::reading(client_width.into(), layout.editor.width());
-        let quick = scene.search.finder.view().surface() == finder::copy::Surface::Quick;
+        let quick = scene.search.view().surface() == finder::copy::Surface::Quick;
         let menu_top = px(TOP + GROUP + 2.);
         let guide = px(reading.top);
         let results_mode_changed = scene.search.panel.update_mode(&layout);
@@ -714,14 +755,7 @@ impl Host {
             results_sheet.then(|| {
                 (
                     FindControl::Escape.into(),
-                    Action::Find(
-                        scene
-                            .search
-                            .finder
-                            .view()
-                            .escape()
-                            .expect("Results is open"),
-                    ),
+                    Action::Find(scene.search.view().escape().expect("Results is open")),
                 )
             })
         });
@@ -760,6 +794,15 @@ impl Host {
             return ui.confirmation(root, confirmation, client_start);
         }
         let mut header = WorkspaceIslands::from(lane.islands(strip.width().into()));
+        if scene.sample.is_none() {
+            let left = chrome.new_left();
+            header.files = if contained {
+                (px(0.), px(0.))
+            } else {
+                (left, left + px(large::HEADER_WIDTH))
+            };
+            header.tabs = None;
+        }
         header.results_cover_caption = !scene.overflow
             && results_bounds.is_some_and(|bounds| px(bounds.start) <= header.native_edge);
         self.islands.workspace = Some(header);
@@ -769,9 +812,32 @@ impl Host {
             .iter()
             .copied()
             .find(|row| Some(row.id) == view.active());
-        let end_clearance = reading::end_clearance(window.viewport_size().height, guide);
+        let height = window.viewport_size().height;
+        let reading_bottom = if scene.search.large.is_some() {
+            let quick_layout = (quick && !contained).then(|| {
+                (
+                    crate::surfaces::recipe(p, pell_design::appearance::SurfaceRole::Menu)
+                        .geometry
+                        .inset,
+                    scene.search.visible_progress(),
+                )
+            });
+            large::reading_bottom(height, quick_layout)
+        } else {
+            guide
+        };
+        let end_clearance = reading::end_clearance(height, reading_bottom);
+        let raw = scene
+            .search
+            .large
+            .as_ref()
+            .and_then(|large| large.raw_layout(guide, reading_bottom));
         let mut paragraphs = Vec::new();
-        let document = ui.document(active, &view, &reading, &mut paragraphs);
+        let document = if scene.search.large.is_some() {
+            ui.large_document(&mut paragraphs, raw.as_ref())
+        } else {
+            ui.document(active, &view, &reading, &mut paragraphs)
+        };
         let page = div()
             .id("workspace-reading")
             .absolute()
@@ -806,7 +872,7 @@ impl Host {
                     .w(px(reading.width))
                     .ml(px(reading.left))
                     .flex_none()
-                    .pt(px(reading.top))
+                    .pt(raw.as_ref().map_or(guide, |raw| raw.top))
                     .child(document),
             )
             .child(div().h(end_clearance).flex_none());
@@ -846,7 +912,7 @@ impl Host {
                 div()
                     .id("workspace-samples")
                     .absolute()
-                    .bottom(px(12.))
+                    .bottom(px(large::FOOTER_INSET))
                     .right(editor_right + edge)
                     .child(ui.samples()),
             )
@@ -857,11 +923,11 @@ impl Host {
                     div()
                         .absolute()
                         .left(editor_left + clearance)
-                        .bottom(px(12.))
+                        .bottom(px(large::FOOTER_INSET))
                         .flex()
                         .flex_col()
                         .items_start()
-                        .gap(px(6.))
+                        .gap(px(large::FOOTER_GAP))
                         .when(quick, |stack| stack.child(ui.quick_find(room)))
                         .child(island(p).child(ui.find_trigger()).children(ui.back())),
                 )
@@ -923,7 +989,18 @@ impl Host {
                         .role(Role::Group)
                         .a11y_synthetic_children(|builder| builder.parent_node().set_hidden())
                 })
-                .child(ui.files_trigger(header.files.0, px(0.), chrome.button))
+                .when(scene.sample.is_some(), |layer| {
+                    layer.child(ui.files_trigger(header.files.0, px(0.), chrome.button))
+                })
+                .when(scene.sample.is_none() && !contained, |layer| {
+                    layer.child(
+                        div()
+                            .absolute()
+                            .left(header.files.0)
+                            .w(header.files.1 - header.files.0)
+                            .child(ui.large_presentation()),
+                    )
+                })
                 .when_some(header.tabs, |layer, (left, right)| {
                     layer.child(
                         div()
@@ -1149,22 +1226,24 @@ impl Scene<'_, '_> {
     }
 
     fn samples(&self) -> Div {
-        island(self.p).children([Sample::Single, Sample::Many].map(|sample| {
-            let selected = sample == self.scene.sample;
-            let kind = if selected {
-                ButtonKind::Selected
-            } else {
-                ButtonKind::Quiet
-            };
-            self.button(
-                Key::Sample(sample),
-                sample.label(),
-                kind,
-                Action::Sample(sample),
-            )
-            .aria_selected(selected)
-            .child(sample.label())
-        }))
+        island(self.p)
+            .children([Sample::Single, Sample::Many].map(|sample| {
+                let selected = Some(sample) == self.scene.sample;
+                let kind = if selected {
+                    ButtonKind::Selected
+                } else {
+                    ButtonKind::Quiet
+                };
+                self.button(
+                    Key::Sample(sample),
+                    sample.label(),
+                    kind,
+                    Action::Sample(sample),
+                )
+                .aria_selected(selected)
+                .child(sample.label())
+            }))
+            .child(self.large_sample())
     }
 
     fn document(

@@ -140,3 +140,31 @@ fn raw_inspection_and_unwrapped_text_share_bytes_and_reading_position() {
     assert_eq!(example.view().anchor(), anchor);
     assert!(example.view().hits().any(|hit| hit.current));
 }
+
+#[test]
+fn restarting_from_the_cancelled_control_reuses_the_query_and_retires_old_batches() {
+    let mut example = Example::default();
+    open(&mut example);
+    query(&mut example, "tide");
+    assert!(!example.restart());
+    assert!(example.deliver(example.work().expect("first batch").scan()));
+    let late = example.work().expect("second batch").scan();
+    assert!(example.cancel());
+    let results = example.view().results().expect("open Results");
+    assert!(example.activate(results).is_some());
+    assert_eq!(example.view().hits().count(), 2);
+
+    assert!(example.restart());
+    assert_eq!(example.view().query(), "tide");
+    assert_eq!(example.progress().phase, Phase::Searching);
+    assert_eq!(example.progress().scanned, 0);
+    assert_eq!(example.view().hits().count(), 0);
+    assert!(!example.deliver(late));
+    assert!(example.deliver(example.work().expect("new first batch").scan()));
+    assert_eq!(example.view().hits().count(), 2);
+
+    let close = example.view().close().expect("close Find");
+    assert!(example.activate(close).is_some());
+    assert!(!example.restart());
+    assert!(example.work().is_none());
+}

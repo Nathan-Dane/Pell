@@ -23,19 +23,29 @@ const fn write(text: &mut [u8], offset: usize, value: &[u8]) {
 }
 
 const fn fixture() -> [u8; TEXT_BYTES] {
-    let mut text = [b'.'; TEXT_BYTES];
-    write(
-        &mut text,
-        0,
-        b"Station 07\r\n06:15\ttide rising\r\n06:20\tSensor trace ",
-    );
-    write(&mut text, CHUNK_BYTES - 2, b"tide");
+    let mut text = [b' '; TEXT_BYTES];
+    let header = b"Station 07\r\n06:15\ttide rising\r\n06:20\tSensor trace ";
+    write(&mut text, 0, header);
+    let trace = b"1.24 1.28 1.25 1.23 1.26 ";
+    let mut offset = header.len();
+    while offset + trace.len() < 9 * CHUNK_BYTES {
+        write(&mut text, offset, trace);
+        offset += trace.len();
+    }
+    write(&mut text, CHUNK_BYTES - 3, b" tide ");
     let mut offset = 9 * CHUNK_BYTES;
     while offset < 10 * CHUNK_BYTES {
         write(&mut text, offset, b"\r\n07:00\ttide within range");
         offset += 32;
     }
     let footer = b"\r\nStation closed\r\n";
+    let final_trace = b"\r\n07:15\tFinal trace ";
+    write(&mut text, offset, final_trace);
+    offset += final_trace.len();
+    while offset + trace.len() < TEXT_BYTES - footer.len() {
+        write(&mut text, offset, trace);
+        offset += trace.len();
+    }
     write(&mut text, TEXT_BYTES - footer.len(), footer);
     text
 }
@@ -71,6 +81,10 @@ impl Progress {
     pub fn label(self) -> String {
         en::progress(self)
     }
+
+    pub fn lines(self) -> Option<(&'static str, Option<String>)> {
+        en::progress_lines(self)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -87,7 +101,7 @@ impl Presentation {
     }
 }
 
-pub use en::CANCEL;
+pub use super::super::en::large::{CANCEL, RESTART, RETURN_TO_TEXT, SAMPLE, raw_position};
 
 /// One bounded batch. The token binds it to the originating search and example.
 pub struct Work {
@@ -187,6 +201,19 @@ impl Example {
         Some(effect)
     }
 
+    pub fn restore_reading_origin(&mut self, effect: &mut Effect) {
+        self.finder.restore_reading_origin(effect);
+    }
+
+    pub fn restart(&mut self) -> bool {
+        if self.phase != Phase::Cancelled {
+            return false;
+        }
+        let target = self.view().target();
+        let query = self.view().query().to_owned();
+        self.set_query(&target, &query)
+    }
+
     pub fn progress(&self) -> Progress {
         Progress {
             phase: self.phase,
@@ -272,7 +299,19 @@ impl Example {
 mod en {
     use super::{Phase, Presentation, Progress};
 
-    pub const CANCEL: &str = "Cancel search";
+    pub fn progress_lines(progress: Progress) -> Option<(&'static str, Option<String>)> {
+        let state = match progress.phase {
+            Phase::Idle => return None,
+            Phase::Searching => "Searching…",
+            Phase::Complete => return Some(("Search complete", None)),
+            Phase::Limited => "Result limit reached",
+            Phase::Cancelled => "Search cancelled",
+        };
+        Some((
+            state,
+            Some(format!("{} of {} bytes", progress.scanned, progress.total)),
+        ))
+    }
 
     pub fn progress(progress: Progress) -> String {
         let Progress {

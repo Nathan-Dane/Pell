@@ -8,6 +8,17 @@ pub const CHECKBOX: &str = "Task";
 pub const TASK: &str = "Bring the film camera";
 pub const DISCARD: &str = "Discard example changes";
 
+pub mod large {
+    pub const SAMPLE: &str = "Large";
+    pub const CANCEL: &str = "Cancel search";
+    pub const RESTART: &str = "Restart search";
+    pub const RETURN_TO_TEXT: &str = "Return to text";
+
+    pub fn raw_position(anchor: usize) -> String {
+        format!("Byte offset {anchor:#06X}")
+    }
+}
+
 pub mod documents {
     use super::super::documents::{DocumentId, Row, Sample};
     use super::super::find::Landmark;

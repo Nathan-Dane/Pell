@@ -16,6 +16,7 @@ pub use clipboard::{ClipboardCommand, ClipboardReply, ClipboardRequest};
 pub use close::{CloseAnswer, CloseRequest};
 use editor::Editor;
 pub use gallery::Gallery;
+pub use gallery::appearance as gallery_appearance;
 pub use gallery::documents as gallery_documents;
 pub use input::{SourceCommand, SourceInput};
 pub use inspection::{
@@ -60,7 +61,7 @@ enum Action {
     NewInspection(u64),
     Source(Option<(Snapshot, u64)>, bool),
     Edit(editor::EditTarget, EditIntent),
-    Dark(bool),
+    Appearance(gallery_appearance::Change),
     ExampleTask,
     DiscardExample,
     EditCopy(u64),
@@ -98,7 +99,6 @@ pub struct NoteIdentity {
 }
 
 pub struct Presentation {
-    pub dark: bool,
     pub modes: Vec<Control>,
     pub new_note: Option<Control>,
     pub identity: Option<NoteIdentity>,
@@ -122,7 +122,7 @@ pub enum Content {
     },
     Gallery {
         title: &'static str,
-        themes: Box<[Control; 2]>,
+        appearance: Box<gallery_appearance::Appearance>,
         help: &'static str,
         commands: &'static str,
         example: &'static str,
@@ -191,6 +191,13 @@ impl Presenter {
         Self(Model::Gallery(state))
     }
 
+    /// Validate a displayed appearance reset before moving native focus.
+    pub fn accepts_appearance_reset(&self, Intent(action): Intent) -> bool {
+        matches!((&self.0, action),
+            (Model::Gallery(state), Action::Appearance(gallery_appearance::Change::Reset(revision)))
+                if state.appearance.accepts_reset(revision))
+    }
+
     pub fn title(&self) -> &'static str {
         match &self.0 {
             Model::Editor(editor) if editor.session.is_untitled() => {
@@ -252,7 +259,6 @@ impl Presenter {
                 let redo = history("redo", en::REDO, HistoryCommand::Redo);
                 let status = editor.status(available);
                 Presentation {
-                    dark: false,
                     new_note: Some(Control::new(
                         "new-note",
                         en::NEW,

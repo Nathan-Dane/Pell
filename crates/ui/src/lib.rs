@@ -222,30 +222,11 @@ fn window_palette(window: &Window) -> Palette {
 }
 
 fn effective_palette(native: Palette, view: &Presentation) -> Palette {
-    if matches!(view.content, Content::Gallery { .. }) {
-        Palette::for_scheme(if view.dark {
-            ColorScheme::Dark
-        } else {
-            ColorScheme::Light
-        })
+    if let Content::Gallery { appearance, .. } = &view.content {
+        Palette::new(gallery::appearance::theme(appearance.profile))
     } else {
         native
     }
-}
-
-fn surface(p: Palette, focus: &FocusHandle) -> Stateful<Div> {
-    named_surface("surface", p, focus)
-}
-
-fn named_surface(id: impl Into<gpui::ElementId>, p: Palette, focus: &FocusHandle) -> Stateful<Div> {
-    application(id, p)
-        .track_focus(focus)
-        .overflow_y_scroll()
-        .p_6()
-        .pt(px(60.))
-        .flex()
-        .flex_col()
-        .gap_5()
 }
 
 fn application(id: impl Into<gpui::ElementId>, p: Palette) -> Stateful<Div> {

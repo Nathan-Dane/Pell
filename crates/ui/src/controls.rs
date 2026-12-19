@@ -12,6 +12,10 @@ const BUTTON_BORDER: f32 = 2.;
 pub(super) const BUTTON_PADDING: f32 = 9.;
 pub(super) const BUTTON_GAP: f32 = 2.;
 
+fn checkbox_glyph_radius(control_radius: f32) -> gpui::Pixels {
+    px(control_radius * (5. / pell_design::CONTROL_RADIUS))
+}
+
 // Buttons block pointer hits on the surface, so both share this capture hook.
 pub(super) fn pointer_focus(element: Stateful<Div>, cx: &Context<Host>) -> Stateful<Div> {
     element.capture_any_mouse_down(cx.listener(clear_focus_cues))
@@ -103,6 +107,10 @@ pub(super) fn menu_row(
     kind: ButtonKind,
     focus: &FocusHandle,
 ) -> Stateful<Div> {
+    const VERTICAL_INSET: f32 = 4.;
+    const LINE_HEIGHT: f32 = MENU_ROW_HEIGHT - 2. * VERTICAL_INSET;
+    const { assert!(MENU_ROW_HEIGHT == 28. && LINE_HEIGHT == 20.) };
+
     let face = p.theme.menu_row(kind);
     button_with_face(false, cx, id, label, kind, face)
         .w_full()
@@ -113,7 +121,8 @@ pub(super) fn menu_row(
         .gap(px(MENU_ROW_PADDING))
         // The reserved focus border is part of the row's label inset.
         .px(px(MENU_ROW_PADDING - BUTTON_BORDER))
-        .py(px(4. - BUTTON_BORDER))
+        .py(px(VERTICAL_INSET - BUTTON_BORDER))
+        .line_height(px(LINE_HEIGHT))
         .when_some(face.focus.filter(|_| tab_navigation), |el, stroke| {
             el.child(surfaces::focus_cue(focus, face.radius, stroke))
         })
@@ -184,10 +193,15 @@ fn selected_segments_keep_a_tint_and_unselected_segments_stay_quiet() {
     use pell_views::presentation::{Content, Gallery, Presenter};
 
     let view = Presenter::gallery(Gallery::default()).present();
-    let Content::Gallery { themes, .. } = view.content else {
+    let Content::Gallery { appearance, .. } = view.content else {
         panic!("expected gallery controls");
     };
-    for (item, expected) in themes.iter().zip([ButtonKind::Selected, ButtonKind::Quiet]) {
+    for (item, expected) in appearance
+        .schemes
+        .controls
+        .iter()
+        .zip([ButtonKind::Selected, ButtonKind::Quiet])
+    {
         assert_eq!(control_kind(item, None), expected);
     }
 }
@@ -250,7 +264,7 @@ pub(super) fn control_face(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .rounded(px(5.))
+                        .rounded(checkbox_glyph_radius(p.theme.shape.control_radius))
                         .border_1()
                         .border_color(rgb(p.accent))
                         .when(done, |el| {
@@ -273,6 +287,19 @@ pub(super) fn control_face(
 #[cfg(any(windows, test))]
 pub(super) fn is_button_space(key: &gpui::Keystroke) -> bool {
     key.key == "space" && !key.modifiers.modified()
+}
+
+#[test]
+fn checkbox_glyph_follows_the_control_shape() {
+    use pell_design::appearance::ShapeProfile;
+
+    let rounded = ShapeProfile::default();
+    let square = ShapeProfile {
+        control_radius: 0.,
+        ..rounded
+    };
+    assert_eq!(checkbox_glyph_radius(rounded.control_radius), px(5.));
+    assert_eq!(checkbox_glyph_radius(square.control_radius), px(0.));
 }
 
 #[test]

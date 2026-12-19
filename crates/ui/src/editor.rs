@@ -22,6 +22,8 @@ pub(super) struct Editor {
     handler: Option<gpui::Entity<Native>>,
     bounds: Option<Bounds<Pixels>>,
     offset: Point<Pixels>,
+    displayed_offset: Point<Pixels>,
+    wheel_settle: Option<gpui::Task<()>>,
     maximum: Point<Pixels>,
     insets: Insets,
     // Only an intentional scroll detaches the viewport from the caret.
@@ -50,6 +52,7 @@ impl Editor {
     fn adopt_offset(&mut self, layout: &Layout, metrics: layout::ReadingPosition) -> bool {
         let changed = self.offset != layout.offset;
         self.offset = layout.offset;
+        self.displayed_offset = layout.display_offset();
         self.offset_metrics = Some(metrics);
         self.maximum = layout.maximum;
         changed
@@ -71,6 +74,8 @@ impl Editor {
             handler: None,
             bounds: None,
             offset: Default::default(),
+            displayed_offset: Default::default(),
+            wheel_settle: None,
             maximum: Default::default(),
             insets: Default::default(),
             track_caret: true,
@@ -90,6 +95,8 @@ impl Editor {
         self.offset_metrics = None;
         self.maximum = Default::default();
         self.offset = Default::default();
+        self.displayed_offset = Default::default();
+        self.wheel_settle = None;
         self.track_caret = true;
     }
 
@@ -103,6 +110,7 @@ impl Editor {
             || before.marked != after.marked
         {
             self.clipboard = None;
+            self.wheel_settle = None;
             self.track_caret = true;
         }
     }
@@ -196,15 +204,15 @@ impl Editor {
         insets: Insets,
         caption_mask: Option<Bounds<Pixels>>,
     ) -> Div {
-        let offset = self.offset;
+        let offset = self.displayed_offset;
         let metrics = self.offset_metrics;
         div().size_full().overflow_hidden().child(
             canvas(
                 move |bounds, window, _| {
-                    Layout::with_viewport(&input, bounds, insets, offset, metrics, None, window)
+                    Layout::with_viewport(&input, bounds, insets, offset, metrics, window)
                         .clear_passive_caption(caption_mask)
                 },
-                |_, layout, window, cx| layout.paint_text(window, cx),
+                |_, layout, window, cx| layout.paint_passive(window, cx),
             )
             .size_full(),
         )
@@ -387,6 +395,21 @@ impl Host {
         let editor = &mut self.editor;
         let next = layout::clamp_offset(editor.offset - delta, editor.maximum);
         if next != editor.offset {
+            if next.y != editor.offset.y {
+                // Keep pixel scrolling smooth through a wheel or trackpad gesture.
+                // Align the shared geometry once vertical input settles.
+                let executor = cx.background_executor().clone();
+                editor.wheel_settle = Some(cx.spawn_in(window, async move |host, cx| {
+                    executor.timer(std::time::Duration::from_millis(120)).await;
+                    let _ = host.update_in(cx, |host, window, cx| {
+                        host.editor.wheel_settle = None;
+                        if host.editor.active(window) {
+                            window.invalidate_character_coordinates();
+                        }
+                        cx.notify();
+                    });
+                }));
+            }
             editor.offset = next;
             editor.track_caret = false;
             if editor.active(window) {
@@ -546,6 +569,9 @@ impl Host {
         });
         // Even a stationary Home or End must recover a scrolled-away caret.
         self.editor.track_caret |= accepted && reveal;
+        if accepted && reveal {
+            self.editor.wheel_settle = None;
+        }
         window.prevent_default();
         cx.stop_propagation();
     }

@@ -1,11 +1,12 @@
 //! Native bindings for the Controls gallery's synthetic decisions.
 mod card;
 use self::reveal_control as reveal_child;
-use crate::{ButtonKind, ControlId, Host, Palette, button, island, modal};
+use crate::{ButtonKind, ControlId, Host, Palette, button, controls, island, modal};
 use gpui::{
-    Bounds, Context, Div, FocusHandle, Pixels, ScrollHandle, Size, Window, div, prelude::*, px,
+    Bounds, Context, Div, FocusHandle, KeyDownEvent, Pixels, ScrollHandle, Size, Stateful, Window,
+    div, prelude::*, px,
 };
-use pell_views::patterns::{Action, Decision, Example, Sample, View};
+use pell_views::patterns::{Action, Decision, Example, Sample, State, View};
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -25,6 +26,7 @@ pub(crate) struct Gallery {
     announce: bool,
     pub(super) launch_scroll: ScrollHandle,
     scroll: ScrollHandle,
+    comparison_roomy: bool,
 }
 
 impl Gallery {
@@ -41,11 +43,16 @@ impl Gallery {
             announce: false,
             launch_scroll: ScrollHandle::new(),
             scroll: ScrollHandle::new(),
+            comparison_roomy: false,
         }
     }
 
     pub(super) fn view(&self) -> Option<View> {
         self.examples[self.active?].view()
+    }
+
+    fn comparison_view(&self, roomy: bool) -> Option<View> {
+        self.examples[self.active?].view_with_comparison_space(roomy)
     }
 
     pub(crate) fn default_focus(&self) -> Option<&FocusHandle> {
@@ -91,10 +98,18 @@ impl Host {
     fn choose(&mut self, decision: &Decision, window: &mut Window, cx: &mut Context<Self>) {
         let gallery = self.patterns.as_mut().expect("gallery decision");
         let Some(index) = gallery.active else { return };
+        let Some(view) = gallery.comparison_view(roomy_comparison(window.viewport_size())) else {
+            return;
+        };
+        if !view
+            .choices
+            .iter()
+            .any(|choice| choice.decision.id() == decision.id())
+        {
+            return;
+        }
         let row = if let Action::RequestDiscard(id) = decision.id() {
-            gallery
-                .view()
-                .and_then(|v| v.drafts.iter().position(|d| d.id == id))
+            view.drafts.iter().position(|d| d.id == id)
         } else {
             None
         };
@@ -121,11 +136,20 @@ impl Host {
         let retry_slot = matches!(previous, Some(Action::SaveAs | Action::RetryRead));
         gallery.announce = previous.is_none() || retry_slot;
         if !retry_slot {
-            self.tab_navigation = false;
             gallery.scroll = ScrollHandle::new();
         }
+        gallery.comparison_roomy = roomy_comparison(window.viewport_size());
         let key = if let Some(view) = gallery.view() {
-            for choice in &view.choices {
+            // Register both comparison layouts so a resize can preserve or transfer focus
+            // before the next tree is built.
+            let roomy = matches!(view.state, State::Comparison { .. })
+                .then(|| gallery.comparison_view(true))
+                .flatten();
+            for choice in view
+                .choices
+                .iter()
+                .chain(roomy.iter().flat_map(|v| &v.choices))
+            {
                 gallery
                     .handles
                     .entry(Key::Choice(choice.decision.id()))
@@ -137,6 +161,29 @@ impl Host {
         };
         window.focus(&gallery.handles[&key], cx);
         cx.notify();
+    }
+
+    fn pattern_action(
+        &self,
+        face: Stateful<Div>,
+        target: modal::Target,
+        focus: &FocusHandle,
+        cx: &Context<Self>,
+        activate: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        let keyboard = focus.clone();
+        let face =
+            face.capture_key_down(cx.listener(move |host, event: &KeyDownEvent, window, cx| {
+                if !host.tab_navigation
+                    && !event.is_held
+                    && keyboard.is_focused(window)
+                    && matches!(event.keystroke.key.as_str(), "enter" | "space")
+                {
+                    host.tab_navigation = true;
+                    cx.notify();
+                }
+            }));
+        self.guarded_action(face, target, focus, cx, activate)
     }
 
     pub(super) fn pattern_launchers(
@@ -151,7 +198,7 @@ impl Host {
             let key = Key::Launcher(index);
             let focus = &gallery.handles[&key];
             let kind = ButtonKind::Normal;
-            let face = crate::controls::keyboard_cue(
+            let face = controls::keyboard_cue(
                 button(false, cx, p, ("sample", index), sample.label(), kind),
                 self.tab_navigation,
                 p,
@@ -160,7 +207,7 @@ impl Host {
             )
             .flex_none()
             .child(sample.label());
-            row = row.child(self.guarded_action(
+            row = row.child(self.pattern_action(
                 face,
                 modal::Target::Gallery(gallery.serial, key),
                 focus,
@@ -176,6 +223,17 @@ impl Host {
             .flex_none()
             .child(row.max_w_full().id(("launchers", gallery.serial)))
     }
+}
+
+fn roomy_comparison(size: Size<Pixels>) -> bool {
+    size.width >= px(541.) && size.height >= px(541.)
+}
+
+#[test]
+fn comparison_requires_room_in_both_dimensions_for_direct_alternatives() {
+    assert!(roomy_comparison(gpui::size(px(541.), px(541.))));
+    assert!(!roomy_comparison(gpui::size(px(540.), px(700.))));
+    assert!(!roomy_comparison(gpui::size(px(700.), px(540.))));
 }
 
 fn next_focus(view: &View, previous: Option<Action>, row: usize) -> Action {

@@ -1,4 +1,4 @@
-use super::{Gallery, Key, reveal_child};
+use super::{Gallery, Key, reveal_child, roomy_comparison};
 use crate::{
     BUTTON_PADDING, ButtonKind, Host, Palette, application, button, heading, modal, surfaces,
 };
@@ -25,16 +25,51 @@ struct Card<'a, 'b> {
 
 impl Host {
     pub(crate) fn pattern_card(
-        &self,
+        &mut self,
         view: View,
         p: Palette,
         reveal: Option<Key>,
-        window: &Window,
-        cx: &Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let gallery = self.patterns.as_ref().expect("gallery decision");
+        let gallery = self.patterns.as_mut().expect("gallery decision");
         let comparing = matches!(view.state, State::Comparison { .. });
         let wide = window.viewport_size().width >= px(541.);
+        let roomy = roomy_comparison(window.viewport_size());
+        let view = if comparing && roomy {
+            gallery.comparison_view(true).expect("comparison")
+        } else {
+            view
+        };
+        if matches!(view.state, State::Comparison { save_failed: false })
+            && gallery.comparison_roomy != roomy
+        {
+            gallery.comparison_roomy = roomy;
+            gallery.serial += 1;
+            gallery.last_focus = None;
+            self.modal_press = None;
+            if [Action::KeepOne, Action::UseDisk, Action::ReplaceDisk]
+                .iter()
+                .any(|&action| {
+                    !view
+                        .choices
+                        .iter()
+                        .any(|choice| choice.decision.id() == action)
+                        && gallery
+                            .handles
+                            .get(&Key::Choice(action))
+                            .is_some_and(|handle| handle.is_focused(window))
+                })
+            {
+                let fallback = if roomy {
+                    view.preferred_focus
+                } else {
+                    Action::KeepOne
+                };
+                window.focus(&gallery.handles[&Key::Choice(fallback)], cx);
+            }
+        }
+        let gallery = self.patterns.as_ref().expect("gallery decision");
         let width = px(if comparing && wide { 640. } else { 400. })
             .min(window.viewport_size().width - px(2. * PAD));
         let content = Card {
@@ -51,12 +86,13 @@ impl Host {
         // Back from comparison or confirmation and Cancel from discard confirmation.
         let escape = view.choices[0].decision.clone();
         let preview_scroll = comparing.then(|| gallery.scroll.clone());
+        let more = comparing && more_versions_below(&gallery.scroll);
         let role = match view.state {
             State::Conflict
             | State::SaveFailed
             | State::ConfirmDiscard(_)
-            | State::ConfirmUseDisk
-            | State::ConfirmReplaceDisk => Role::AlertDialog,
+            | State::ConfirmUseDisk { .. }
+            | State::ConfirmReplaceDisk { .. } => Role::AlertDialog,
             _ => Role::Dialog,
         };
         // Replace the entire Controls tree so it has no pointer, tab or accessibility targets.
@@ -72,6 +108,7 @@ impl Host {
                         window.prevent_default();
                         cx.stop_propagation();
                         if !event.is_held {
+                            host.tab_navigation = true;
                             host.choose(&escape, window, cx);
                         }
                     } else if preview_scroll
@@ -106,16 +143,30 @@ impl Host {
                     .child(
                         div()
                             .flex_none()
+                            .when(comparing, |row| {
+                                row.flex().flex_wrap().justify_between().gap(px(4.))
+                            })
                             .line_height(px(21.))
-                            .child(gpui::text!(id = "message", view.message)),
+                            .child(gpui::text!(id = "message", view.message))
+                            .when(more, |row| {
+                                row.child(
+                                    div()
+                                        .text_size(px(pell_design::LABEL_SIZE))
+                                        .text_color(rgb(p.quiet))
+                                        .child(gpui::text!(
+                                            id = "more-versions",
+                                            view.comparison_scroll_hint()
+                                        )),
+                                )
+                            }),
                     )
-                    .children(content.body(comparing, wide)),
+                    .children(content.body(comparing, wide, more)),
             )
     }
 }
 
 impl Card<'_, '_> {
-    fn body(&self, comparing: bool, wide: bool) -> Vec<gpui::AnyElement> {
+    fn body(&self, comparing: bool, wide: bool, more: bool) -> Vec<gpui::AnyElement> {
         let mut elements = Vec::new();
         if let Some(name) = self.view.file_name {
             elements.push(
@@ -127,8 +178,14 @@ impl Card<'_, '_> {
             );
         }
         if comparing {
+            let scroll = self.gallery.scroll.clone();
             elements.push(
                 div()
+                    .on_children_prepainted(move |_, window, _| {
+                        if more_versions_below(&scroll) != more {
+                            window.request_animation_frame();
+                        }
+                    })
                     .id("version-scroll")
                     .min_h_0()
                     .overflow_y_scroll()
@@ -320,7 +377,7 @@ impl Card<'_, '_> {
             .w(width.min(self.width))
             .aria_label(choice.accessible_name.clone())
             .child(choice.label);
-            row = row.child(self.host.guarded_action(
+            row = row.child(self.host.pattern_action(
                 face,
                 modal::Target::Gallery(self.gallery.serial, key),
                 focus,
@@ -337,6 +394,10 @@ impl Card<'_, '_> {
             row.when(total > self.width, |row| row.flex_col())
         }
     }
+}
+
+fn more_versions_below(scroll: &ScrollHandle) -> bool {
+    scroll.max_offset().y + scroll.offset().y > px(1.)
 }
 
 fn version_highlight(recipe: HighlightRecipe) -> HighlightStyle {

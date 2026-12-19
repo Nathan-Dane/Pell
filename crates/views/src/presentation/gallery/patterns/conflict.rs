@@ -5,6 +5,7 @@ use super::copy;
 pub const TITLE: &str = "This file changed on disk";
 pub const COMPARE_TITLE: &str = "Compare versions";
 pub const COMPARE_SUMMARY: &str = "4 text differences";
+pub const SCROLL_HINT: &str = "Scroll to see more";
 pub const KEEP_ONE: &str = "Keep one…";
 pub const KEEP_ONE_TITLE: &str = "Keep one version";
 pub const KEEP_ONE_MESSAGE: &str = "The other version will be lost after confirmation.";

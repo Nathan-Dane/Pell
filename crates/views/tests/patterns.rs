@@ -171,6 +171,30 @@ fn keep_one_requires_fresh_confirmation_and_returns_one_step_at_a_time() {
 }
 
 #[test]
+fn roomy_comparison_offers_both_loss_choices_directly() {
+    use Action::*;
+    for (request, confirm) in [(UseDisk, ConfirmUseDisk), (ReplaceDisk, ConfirmReplaceDisk)] {
+        let mut example = Example::new(Sample::Conflict);
+        choose(&mut example, Compare);
+        let comparison = example
+            .view_with_comparison_space(true)
+            .expect("roomy comparison");
+        assert_eq!(ids(&comparison), [Back, UseDisk, ReplaceDisk, SaveAs]);
+        assert_eq!(comparison.preferred_focus, Back);
+        assert!(example.activate(decision(&comparison, request)));
+
+        let confirmation = example.view().expect("confirmation");
+        assert_eq!(ids(&confirmation), [Back, confirm]);
+        assert_eq!(confirmation.preferred_focus, Back);
+        choose(&mut example, Back);
+        let compact = example.view().expect("comparison after resize");
+        assert_eq!(ids(&compact), [Back, KeepOne, SaveAs]);
+        assert!(!example.activate(decision(&confirmation, confirm)));
+        assert!(!example.activate(decision(&comparison, request)));
+    }
+}
+
+#[test]
 fn save_failure_preserves_slot_error_and_focus_through_retry_and_comparison() {
     use Action::*;
     let mut example = Example::new(Sample::SaveFailed);

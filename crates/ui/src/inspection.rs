@@ -13,6 +13,7 @@ pub(super) fn action_id(name: &'static str, page: u64, generation: u64) -> Eleme
 }
 
 const FOCUS_BORDER: f32 = 2.;
+const LISTING_PADDING: f32 = 6.;
 const HEX_FONT: &str = if cfg!(target_os = "macos") {
     "Menlo"
 } else if cfg!(windows) {
@@ -28,7 +29,7 @@ fn page_step(height: Pixels) -> Pixels {
 }
 
 fn hex_columns(client_width: Pixels, wide_row: Pixels) -> usize {
-    let available = client_width - px(2. * INSPECTION.side);
+    let available = client_width - px(2. * (INSPECTION.side + LISTING_PADDING));
     if client_width > px(COMPACT_WIDTH) && available >= wide_row {
         16
     } else {
@@ -223,6 +224,7 @@ impl Host {
             .min_w(px(0.))
             .overflow_scroll()
             .track_scroll(&self.scroll)
+            .px(px(LISTING_PADDING))
             .flex()
             .flex_col()
             .items_start()
@@ -318,8 +320,9 @@ fn compact_hex_rows_include_the_tail_and_share_the_block_heading() {
     ];
     assert_eq!(hex_columns(px(430.), px(376.)), 8);
     assert_eq!(hex_columns(px(630.), px(423.)), 8);
-    assert_eq!(hex_columns(px(642.99), px(611.)), 8);
-    assert_eq!(hex_columns(px(643.), px(611.)), 16);
+    assert_eq!(hex_columns(px(643.), px(611.)), 8);
+    assert_eq!(hex_columns(px(654.75), px(611.)), 8);
+    assert_eq!(hex_columns(px(655.), px(611.)), 16);
     assert_eq!(hex_columns(px(740.), px(423.)), 16);
     assert_eq!(
         byte_listing(&spans, 8, "Text", "Raw"),

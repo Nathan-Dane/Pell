@@ -1,3 +1,4 @@
+pub mod appearance;
 pub mod documents;
 mod en;
 pub(crate) mod patterns;
@@ -6,7 +7,7 @@ use super::{Action, Content, Control, Presentation, State, modes};
 
 #[derive(Default)]
 pub struct Gallery {
-    pub dark: bool,
+    pub(super) appearance: appearance::Lab,
     pub source: bool,
     pub done: bool,
 }
@@ -17,7 +18,7 @@ impl Gallery {
     pub(super) fn activate(&mut self, action: Action) {
         match action {
             Action::Source(None, value) => self.source = value,
-            Action::Dark(value) => self.dark = value,
+            Action::Appearance(change) => self.appearance.activate(change),
             Action::ExampleTask => self.done = !self.done,
             Action::DiscardExample => {
                 self.source = false;
@@ -33,25 +34,11 @@ impl Gallery {
             identity: None,
             status_is_refusal: false,
             notice: None,
-            dark: self.dark,
             modes: modes(self.source, None),
             undo: Control::new("undo", crate::en::UNDO, State::Normal, None),
             content: Content::Gallery {
                 title: en::CONTROLS,
-                themes: Box::new([
-                    Control::new(
-                        "light",
-                        en::LIGHT,
-                        State::Selected(!self.dark),
-                        Some(Action::Dark(false)),
-                    ),
-                    Control::new(
-                        "dark",
-                        en::DARK,
-                        State::Selected(self.dark),
-                        Some(Action::Dark(true)),
-                    ),
-                ]),
+                appearance: Box::new(self.appearance.present()),
                 help: en::HELP,
                 commands: en::ISLAND,
                 example: en::CHECKBOX,
@@ -83,7 +70,7 @@ mod tests {
         let view = presenter.present();
         assert!(view.undo.activation.is_none());
         let Content::Gallery {
-            mut themes,
+            mut appearance,
             task,
             discard,
             ..
@@ -93,13 +80,14 @@ mod tests {
         };
         assert!(discard.activation.is_none());
         presenter.activate(view.modes[1].activation.expect("source"));
+        let themes = &mut appearance.schemes.controls;
         themes[1].label = themes[0].label;
         assert_ne!(themes[0].id, themes[1].id);
         presenter.activate(themes[1].activation.expect("dark"));
         presenter.activate(task.activation.expect("example"));
         let updated = presenter.present();
         let Content::Gallery {
-            themes,
+            appearance,
             task,
             discard,
             ..
@@ -107,16 +95,25 @@ mod tests {
         else {
             unreachable!()
         };
-        assert!(updated.dark);
-        assert!(matches!(themes[1].state, State::Selected(true)));
+        assert!(appearance.profile.dark);
+        assert!(matches!(
+            appearance.schemes.controls[1].state,
+            State::Selected(true)
+        ));
         assert!(matches!(task.state, State::Checked(true)));
         presenter.activate(discard.activation.expect("discard example"));
         let reset = presenter.present();
-        assert!(reset.dark);
         assert!(matches!(reset.modes[0].state, State::Selected(true)));
-        let Content::Gallery { task, discard, .. } = reset.content else {
+        let Content::Gallery {
+            task,
+            discard,
+            appearance,
+            ..
+        } = reset.content
+        else {
             unreachable!()
         };
+        assert!(appearance.profile.dark);
         assert!(matches!(task.state, State::Checked(false)));
         assert!(discard.activation.is_none());
     }

@@ -1,4 +1,5 @@
 //! The original Controls gallery and its sample reset behavior.
+pub(crate) mod appearance;
 pub(super) mod patterns;
 
 use super::{ButtonKind, Host, Palette, Screen, button, heading, island, surface};
@@ -15,7 +16,7 @@ impl Host {
     ) -> Stateful<Div> {
         let Content::Gallery {
             title,
-            themes,
+            appearance,
             help,
             commands,
             example,
@@ -33,7 +34,7 @@ impl Host {
             return self.pattern_card(view, p, reveal, window, cx);
         }
         let root = surface(p, &self.focus).track_scroll(&gallery.launch_scroll);
-        let row = div().flex().flex_wrap().justify_between().gap_2();
+        let serial = gallery.serial;
         let section = |id: &'static str, label: &'static str| {
             div()
                 .text_size(px(pell_design::LABEL_SIZE))
@@ -41,19 +42,14 @@ impl Host {
                 .child(gpui::text!(id = id, label))
         };
         let scroll = gallery.launch_scroll.clone();
-        let mut group = |controls: Vec<Control>| {
-            let focus = controls
-                .iter()
-                .position(|item| reveal == Some(patterns::Key::Control(item.id)));
-            let row = island(p).children(
-                controls
-                    .into_iter()
-                    .map(|item| self.tracked_button(p, item, None, cx)),
-            );
-            row.when_some(focus, |row, i| patterns::reveal_control(row, i, &scroll))
-        };
-        let themes = group(Vec::from(*themes));
-        let commands_row = group(view.modes.into_iter().chain([view.undo]).collect());
+        let appearance = self.gallery_appearance(p, *appearance, reveal, &scroll, serial, cx);
+        let commands_row = self.gallery_control_group(
+            p,
+            view.modes.into_iter().chain([view.undo]),
+            reveal,
+            &scroll,
+            cx,
+        );
         let task_focus = [task.id, discard.id]
             .iter()
             .position(|&id| reveal == Some(patterns::Key::Control(id)));
@@ -62,28 +58,47 @@ impl Host {
             .when_some(enabled, |button, id| {
                 button.track_focus(self.button_focus(id, cx))
             });
-        root.child(
-            row.items_center()
-                .child(heading(title).text_size(px(28.)))
-                .child(themes),
-        )
-        .child(section("help", help))
-        .child(section("commands", commands))
-        .child(div().flex().child(commands_row))
-        .child(section("example", example))
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .child(self.tracked_button(p, task, None, cx))
-                .child(island(p).child(reset))
-                .when_some(task_focus, |row, i| {
-                    patterns::reveal_control(row, i, &scroll)
-                }),
-        )
-        .child(self.pattern_launchers(p, reveal, cx))
+        root.child(heading(title).text_size(px(28.)))
+            .child(section("help", help))
+            .child(appearance)
+            .child(section("commands", commands))
+            .child(div().flex().child(commands_row))
+            .child(section("example", example))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(self.tracked_button(p, task, None, cx))
+                    .child(island(p).child(reset))
+                    .when_some(task_focus, |row, i| {
+                        patterns::reveal_control(row, i, &scroll)
+                    }),
+            )
+            .child(self.pattern_launchers(p, reveal, cx))
+    }
+
+    fn gallery_control_group(
+        &mut self,
+        p: Palette,
+        controls: impl IntoIterator<Item = Control>,
+        reveal: Option<patterns::Key>,
+        scroll: &gpui::ScrollHandle,
+        cx: &Context<Self>,
+    ) -> Div {
+        let mut row = island(p).max_w_full();
+        for (index, item) in controls.into_iter().enumerate() {
+            if reveal == Some(patterns::Key::Control(item.id)) {
+                row = patterns::reveal_control(row, index, scroll);
+            }
+            row = row.child(
+                self.tracked_button(p, item, None, cx)
+                    .max_w_full()
+                    .whitespace_normal(),
+            );
+        }
+        row
     }
 }
 
@@ -164,10 +179,14 @@ fn gallery_theme_overrides_the_native_palette_for_the_window_surface() {
 
     let mut presenter = Presenter::gallery(Gallery::default());
     let light = presenter.present();
-    let Content::Gallery { themes, .. } = &light.content else {
+    let Content::Gallery { appearance, .. } = &light.content else {
         unreachable!()
     };
-    presenter.activate(themes[1].activation.expect("dark theme"));
+    presenter.activate(
+        appearance.schemes.controls[1]
+            .activation
+            .expect("dark theme"),
+    );
     let dark = presenter.present();
 
     for (view, native, expected) in [

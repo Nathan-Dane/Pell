@@ -222,12 +222,8 @@ fn window_palette(window: &Window) -> Palette {
 }
 
 fn effective_palette(native: Palette, view: &Presentation) -> Palette {
-    if matches!(view.content, Content::Gallery { .. }) {
-        Palette::for_scheme(if view.dark {
-            ColorScheme::Dark
-        } else {
-            ColorScheme::Light
-        })
+    if let Content::Gallery { appearance, .. } = &view.content {
+        Palette::new(gallery::appearance::theme(appearance.profile))
     } else {
         native
     }

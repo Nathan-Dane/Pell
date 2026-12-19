@@ -1,0 +1,199 @@
+//! Bind the portable appearance controls to native buttons and surface recipes.
+use super::patterns::{self, Key};
+use crate::{ButtonKind, Host, Palette, Screen, button, modal};
+use gpui::{Context, Div, Role, ScrollHandle, div, prelude::*, px, rgb};
+use pell_design::appearance::{BorderPolicy, ColorScheme, ElevationPolicy, ShapeProfile, Theme};
+use pell_platform::{Backdrop, Surface};
+use pell_views::presentation::gallery_appearance::{
+    Appearance, Borders, Elevation, Group, OPAQUE_FALLBACK, Profile, Shape,
+};
+
+pub(crate) fn theme(profile: Profile) -> Theme {
+    Theme {
+        scheme: if profile.dark {
+            ColorScheme::Dark
+        } else {
+            ColorScheme::Light
+        },
+        borders: match profile.borders {
+            Borders::Subtle => BorderPolicy::Subtle,
+            Borders::Defined => BorderPolicy::Defined,
+            Borders::Minimal => BorderPolicy::Minimal,
+            Borders::HighContrast => BorderPolicy::HighContrast,
+        },
+        shape: match profile.shape {
+            Shape::Rounded => ShapeProfile::default(),
+            Shape::Square => ShapeProfile {
+                control_radius: 0.,
+                surface_radius: 0.,
+                dialog_radius: 0.,
+            },
+        },
+        elevation: match profile.elevation {
+            Elevation::Raised => ElevationPolicy::Raised,
+            Elevation::Flat => ElevationPolicy::Flat,
+        },
+        ..Theme::default()
+    }
+}
+
+impl Host {
+    pub(super) fn gallery_appearance(
+        &mut self,
+        p: Palette,
+        appearance: Appearance,
+        reveal: Option<Key>,
+        scroll: &ScrollHandle,
+        serial: u64,
+        cx: &Context<Self>,
+    ) -> Div {
+        let reset_target = appearance.schemes.controls[0].id;
+        let schemes = self.appearance_group(p, appearance.schemes, reveal, scroll, cx);
+        let borders = self.appearance_group(p, appearance.borders, reveal, scroll, cx);
+        let shapes = self.appearance_group(p, appearance.shapes, reveal, scroll, cx);
+        let elevations = self.appearance_group(p, appearance.elevations, reveal, scroll, cx);
+        let item = appearance.reset;
+        let reset_key = (item.id.0, appearance.revision);
+        let reset = button(
+            self.tab_navigation,
+            cx,
+            p,
+            reset_key,
+            item.label,
+            if item.activation.is_some() {
+                ButtonKind::Normal
+            } else {
+                ButtonKind::Disabled
+            },
+        )
+        .max_w_full()
+        .whitespace_normal()
+        .child(item.label);
+        let reset = if let Some(intent) = item.activation {
+            let focus = self.button_focus(item.id, cx).clone();
+            let current = move |host: &Host| {
+                host.dialog.is_none()
+                    && host.panel.is_none()
+                    && !host.showing_pattern()
+                    && matches!(&host.screen, Screen::Example(p) if p.accepts_appearance_reset(intent))
+            };
+            let reset = reset.capture_any_mouse_down(cx.listener(move |host, _, window, _| {
+                if !current(host) {
+                    window.prevent_default();
+                }
+            }));
+            self.guarded_action(
+                reset,
+                modal::Target::Gallery(serial, Key::Control(reset_key)),
+                &focus,
+                cx,
+                move |host, window, cx| {
+                    if current(host) {
+                        host.activate(item.id, intent, window, cx);
+                        if let Some(focus) = host.buttons.get(&reset_target) {
+                            window.focus(focus, cx);
+                        }
+                    }
+                },
+            )
+        } else {
+            reset
+        };
+        let fallback = match pell_platform::backdrop(Surface::Local) {
+            Backdrop::Opaque => OPAQUE_FALLBACK,
+        };
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap_2()
+            .child(schemes)
+            .child(borders)
+            .child(shapes)
+            .child(elevations)
+            .child(appearance_label(fallback, p))
+            .child(
+                div()
+                    .flex()
+                    .child(reset)
+                    .when(reveal == Some(Key::Control(item.id)), |row| {
+                        patterns::reveal_control(row, 0, scroll)
+                    }),
+            )
+    }
+
+    fn appearance_group<const N: usize>(
+        &mut self,
+        p: Palette,
+        group: Group<N>,
+        reveal: Option<Key>,
+        scroll: &ScrollHandle,
+        cx: &Context<Self>,
+    ) -> Div {
+        let row = self.gallery_control_group(p, group.controls, reveal, scroll, cx);
+        div()
+            .role(Role::Group)
+            .aria_label(group.label)
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(appearance_label(group.label, p))
+            .child(div().flex().child(row))
+    }
+}
+
+fn appearance_label(label: &'static str, p: Palette) -> Div {
+    div()
+        .whitespace_normal()
+        .text_size(px(pell_design::LABEL_SIZE))
+        .text_color(rgb(p.quiet))
+        .child(label)
+}
+
+#[test]
+fn gallery_profile_reaches_islands_and_decisions_through_the_shared_recipes() {
+    use crate::{effective_palette, surfaces};
+    use pell_design::appearance::SurfaceRole;
+    use pell_views::presentation::{Content, Gallery, Presenter};
+
+    fn appearance(presenter: &Presenter) -> Box<Appearance> {
+        let Content::Gallery { appearance, .. } = presenter.present().content else {
+            unreachable!()
+        };
+        appearance
+    }
+
+    let mut presenter = Presenter::gallery(Gallery::default());
+    let controls = appearance(&presenter);
+    for item in [
+        &controls.schemes.controls[1],
+        &controls.borders.controls[3],
+        &controls.shapes.controls[1],
+        &controls.elevations.controls[1],
+    ] {
+        presenter.activate(item.activation.expect("available appearance choice"));
+    }
+    let native = Palette::for_scheme(ColorScheme::Light);
+    let p = effective_palette(native, &presenter.present());
+    assert_eq!(p.theme.scheme, ColorScheme::Dark);
+    assert_eq!(p.theme.borders, BorderPolicy::HighContrast);
+    assert_eq!(p.theme.shape.control_radius, 0.);
+    assert_eq!(p.theme.elevation, ElevationPolicy::Flat);
+
+    let default = Palette::for_scheme(ColorScheme::Dark);
+    for role in [SurfaceRole::Island, SurfaceRole::Menu, SurfaceRole::Dialog] {
+        let recipe = surfaces::recipe(p, role);
+        let baseline = surfaces::recipe(default, role);
+        assert_eq!(recipe.fill, baseline.fill);
+        assert_eq!(recipe.geometry.inset, baseline.geometry.inset);
+        assert_eq!(recipe.geometry.radius, 0.);
+        assert_ne!(recipe.border, baseline.border);
+        assert!(recipe.shadow.is_none());
+        assert!(recipe.backdrop.is_none());
+    }
+    presenter.activate(appearance(&presenter).reset.activation.expect("reset"));
+    assert_eq!(
+        effective_palette(native, &presenter.present()).theme,
+        Theme::default()
+    );
+}

@@ -104,8 +104,9 @@ replies against the current operation and source.
 
 Desktop Open stages an editable session only when inspection admits the
 complete text and storage can bind the same bytes to a writable file version.
-Other readable inputs stay in inspection. Launching with a path still opens
-inspection. Editing a separate copy grants no authority over the source.
+Other readable inputs stay in inspection. Launch paths use the same eligibility checks as Open.
+The active tab owns native input. Parked tabs retain their sessions, histories
+and viewport state. Recent paths are kept only in the current window. Editing a separate copy grants no authority over the source.
 
 Storage owns the file identity and version. Desktop supplies the adapter
 that carries this opaque token alongside the exact bytes, including any BOM.
@@ -119,7 +120,8 @@ Storage serializes writes within the process. It syncs a sibling temporary
 file and rechecks the staged bytes and destination before rename. The last
 check and rename are separate filesystem operations. An unrelated writer
 can still race that interval. This does not guarantee directory durability
-on power loss. Storage rejects extended attributes on Linux and macOS.
+on power loss. Storage rejects extended attributes on Linux. On macOS, bounded extended
+attributes must match the captured snapshot and survive staging exactly.
 On Windows only storage calls the file-metadata bridge. It rejects extra
 streams and unsupported attributes and compares the owner, group and DACL
 with the empty sibling before writing any document data. The bridge denies
@@ -133,7 +135,7 @@ captured revision and decision.
 
 ## Native presentation
 
-Desktop launches with an untitled note or a path to inspect. Gallery supplies
+Desktop launches with an untitled note or a path to open. Gallery supplies
 isolated example state and uses production controls. Views owns
 portable content and intent routing. Its `presentation` module supplies stable IDs,
 localized labels, selection and check state, and optional typed activations.
@@ -224,7 +226,7 @@ Views captures a single-use pane target and computes the paste budget after
 subtracting retained text and the original BOM. The kit retires pending work on
 focus or document changes. Only platform calls the isolated clipboard bridge.
 It uses one by-value native declaration and the existing C/C++ build toolchain.
-The transfer holds at most 8,192 UTF-8 bytes. External providers and the OS can
+The transfer holds at most 128 KiB of UTF-8. External providers and the OS can
 materialize larger data before returning a native handle or data object. Run
 that work off the UI thread and check its length before copying.
 

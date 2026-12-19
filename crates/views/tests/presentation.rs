@@ -319,7 +319,7 @@ fn source_only_projection_preserves_status_and_history_during_preedit() {
     else {
         panic!("expected source");
     };
-    assert_eq!(status, "8,192 byte limit");
+    assert_eq!(status, "131,072 byte limit");
     assert!(before.modes.is_empty());
     assert!(before.undo.activation.is_some());
     assert!(control.activation.is_none());
@@ -330,7 +330,7 @@ fn source_only_projection_preserves_status_and_history_during_preedit() {
     assert!(matches!(
         during.content,
         Content::Source {
-            status: "8,192 byte limit",
+            status: "131,072 byte limit",
             ..
         }
     ));

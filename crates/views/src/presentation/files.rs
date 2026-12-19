@@ -86,6 +86,10 @@ impl FileDetails<'_> {
         }
     }
 
+    pub fn path(&self) -> Option<&Path> {
+        self.destination
+    }
+
     pub fn destination_label(&self) -> String {
         self.destination.map_or_else(
             || labels::NO_DESTINATION.into(),

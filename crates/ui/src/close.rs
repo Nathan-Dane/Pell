@@ -115,6 +115,7 @@ impl Host {
             self.request_leave(Continuation::Close, None, window, cx);
             return;
         }
+        self.tabs.closing_one = false;
         self.file_lifecycle.dismiss();
         self.modal_press = None;
         self.press = None;
@@ -161,7 +162,7 @@ impl Host {
         cx: &mut Context<Self>,
     ) {
         match next {
-            Continuation::Close => pell_platform::close(window),
+            Continuation::Close => self.finish_desktop_close(window, cx),
             Continuation::New => self.start_untitled(window, cx),
             Continuation::Open(opened) => self.install_opened(opened, window, cx),
         }

@@ -26,6 +26,9 @@ const MAX_READ_LIMIT: usize = 65_536;
 /// truncation can mix versions even within a page. Continuation guarantees
 /// lossless traversal only while the underlying content remains unchanged.
 pub fn read_page(file: &mut File, offset: u64, limit: usize) -> io::Result<Page> {
+    if limit > MAX_READ_LIMIT {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
     if !file.metadata()?.is_file() {
         return Err(io::Error::other("inspection requires a regular file"));
     }
@@ -55,17 +58,24 @@ impl Page {
     /// Keep the prefix (one UTF-8 BOM or nothing) outside edit coordinates.
     /// This uses the inspected bytes without checking the file again.
     pub fn editable_copy(&self) -> Option<(&'static [u8], String)> {
-        if self.offset != 0 || self.more || self.stamped_len? != self.bytes.len() as u64 {
+        if self.offset != 0
+            || self.more
+            || self.bytes.len() > EDITABLE_LIMIT
+            || self.stamped_len? != self.bytes.len() as u64
+        {
             return None;
         }
-        let text = std::str::from_utf8(&self.bytes).ok()?;
-        if text.contains(is_raw_control) {
-            return None;
-        }
+        let text = self.safe_text()?;
         match text.strip_prefix('\u{feff}') {
             Some(body) => Some(("\u{feff}".as_bytes(), body.to_owned())),
             None => Some((&[], text.to_owned())),
         }
+    }
+
+    fn safe_text(&self) -> Option<&str> {
+        std::str::from_utf8(&self.bytes)
+            .ok()
+            .filter(|text| !text.contains(is_raw_control))
     }
 
     /// Absolute start of the next page, or None at observed EOF.
@@ -109,7 +119,7 @@ impl Page {
 }
 
 fn read_from(source: &mut (impl Read + Seek), offset: u64, limit: usize) -> io::Result<Page> {
-    if !(MIN_READ_LIMIT..=MAX_READ_LIMIT).contains(&limit) {
+    if !(MIN_READ_LIMIT..=EDITABLE_LIMIT).contains(&limit) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let read_len = limit + LOOKAHEAD;
@@ -173,7 +183,12 @@ mod tests {
     #[test]
     fn rejects_invalid_requests_before_seeking() {
         let mut source = Cursor::new(b"");
-        for (offset, limit) in [(1, 3), (1, 65537), (1, usize::MAX), (u64::MAX - 4, 4)] {
+        for (offset, limit) in [
+            (1, 3),
+            (1, EDITABLE_LIMIT + 1),
+            (1, usize::MAX),
+            (u64::MAX - 4, 4),
+        ] {
             assert_eq!(
                 read_from(&mut source, offset, limit)
                     .expect_err("invalid request")

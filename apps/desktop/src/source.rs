@@ -79,6 +79,7 @@ fn classify(error: Failure) -> ReadError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pell_storage::inspection::EDITABLE_LIMIT;
     use std::{
         fs,
         io::{self, Write},
@@ -92,8 +93,10 @@ mod tests {
             .canonicalize()?
             .join(format!("pell-new-{}", std::process::id()));
         assert!(files.open(path.clone()).is_none());
-        let limit = "🌱".repeat(2048);
-        for text in ["", "\u{feff}日本\r\næ\rc\nz", &limit] {
+        let ordinary = format!("\u{feff}{}", "Row 🌱\r\n".repeat(10 * 1024));
+        assert_eq!(ordinary.len(), 100 * 1024 + "\u{feff}".len());
+        let limit = "🌱".repeat(EDITABLE_LIMIT / "🌱".len());
+        for text in ["", "\u{feff}日本\r\næ\rc\nz", &ordinary, &limit] {
             (files.save_new)(&path, text)?;
             let Some(Opened::Editable(mut editor)) = files.open(path.clone()) else {
                 panic!("expected editable file")
@@ -105,12 +108,13 @@ mod tests {
             assert_eq!(fs::read(&path)?, text.as_bytes());
             fs::remove_file(&path)?;
         }
-        for bytes in [vec![0xff], vec![b'a'; 8193]] {
+        for (bytes, paged) in [(vec![0xff], false), (vec![b'a'; EDITABLE_LIMIT + 1], true)] {
             fs::File::create_new(&path)?.write_all(&bytes)?;
-            assert!(matches!(
-                files.open(path.clone()),
-                Some(Opened::ReadOnly(_))
-            ));
+            let Some(Opened::ReadOnly(reader)) = files.open(path.clone()) else {
+                panic!("expected read-only file")
+            };
+            assert_eq!(reader.present().navigation[1].activation.is_some(), paged);
+            drop(reader);
             fs::remove_file(&path)?;
         }
         Ok(())
@@ -367,8 +371,8 @@ mod tests {
         for (bytes, eligible) in [
             (vec![], true),
             ("\u{feff}".as_bytes().to_vec(), true),
-            (vec![b'a'; 8192], true),
-            (vec![b'a'; 8193], false),
+            (vec![b'a'; EDITABLE_LIMIT], true),
+            (vec![b'a'; EDITABLE_LIMIT + 1], false),
             (vec![0xff], false),
             (vec![0], false),
         ] {

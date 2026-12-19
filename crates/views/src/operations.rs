@@ -448,13 +448,33 @@ impl FileJob {
     }
 
     pub fn execute(self, files: Files) -> FileDelivery {
+        self.execute_with_tabs(files, 0, &[]).0
+    }
+
+    /// The caller holds tab order fixed until delivery. Resolve aliases on the
+    /// worker, before a Save As can claim another document's destination.
+    pub fn execute_with_tabs(
+        self,
+        files: Files,
+        active: usize,
+        tabs: &[(usize, PathBuf)],
+    ) -> (FileDelivery, Option<usize>) {
+        let existing = tabs.iter().find_map(|(slot, path)| {
+            (path == &self.path
+                || files
+                    .checked
+                    .is_some_and(|c| (c.same_destination)(path, &self.path).unwrap_or(false)))
+            .then_some(*slot)
+        });
         let result = match self.operation {
             JobOperation::Read(source) => {
                 Completed::Read(source, files.open(self.path.clone()).ok_or(FileError::Read))
             }
             JobOperation::Write(job) => {
                 let lease = job.draft.try_write();
-                let result = if lease.is_some() {
+                let result = if existing.is_some_and(|slot| slot != active) {
+                    WriteResult::Failed(FileError::Exists)
+                } else if lease.is_some() {
                     job.execute(files, &self.path)
                 } else {
                     WriteResult::Failed(FileError::Stale)
@@ -462,11 +482,14 @@ impl FileJob {
                 Completed::Write(job, result, lease)
             }
         };
-        FileDelivery {
-            id: self.id,
-            path: self.path,
-            result,
-        }
+        (
+            FileDelivery {
+                id: self.id,
+                path: self.path,
+                result,
+            },
+            existing,
+        )
     }
 }
 

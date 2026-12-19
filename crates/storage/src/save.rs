@@ -1,6 +1,8 @@
 //! Checked disk versions for bounded UTF-8 notes.
 use crate::inspection::{EDITABLE_LIMIT, is_raw_control};
 use same_file::Handle;
+#[cfg(target_os = "macos")]
+use std::ffi::CString;
 use std::fmt;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
@@ -55,6 +57,8 @@ pub struct Version {
     file: Arc<Handle>,
     #[cfg(windows)]
     security: Arc<[u8]>,
+    #[cfg(target_os = "macos")]
+    attributes: Arc<MacAttributes>,
     access: Access,
 }
 
@@ -75,17 +79,19 @@ impl fmt::Debug for Version {
 pub fn probe(path: &Path) -> io::Result<Version> {
     let dir = parent_path(path)?;
     let parent = Arc::new(directory(dir)?);
-    let (bytes, file, metadata) = capture(path, dir, &parent, None)?;
-    let text = String::from_utf8(bytes).map_err(|_| ErrorKind::InvalidData)?;
+    let captured = capture(path, dir, &parent, None)?;
+    let text = String::from_utf8(captured.bytes).map_err(|_| ErrorKind::InvalidData)?;
     validate_text(&text)?;
     Ok(Version {
         path: path.into(),
         text: text.into(),
         parent,
         #[cfg(windows)]
-        security: pell_file_metadata::metadata(file.as_file())?.into(),
-        file: Arc::new(file),
-        access: access(&metadata),
+        security: pell_file_metadata::metadata(captured.file.as_file())?.into(),
+        #[cfg(target_os = "macos")]
+        attributes: Arc::new(captured.attributes),
+        file: Arc::new(captured.file),
+        access: access(&captured.metadata),
     })
 }
 
@@ -93,7 +99,8 @@ pub fn probe(path: &Path) -> io::Result<Version> {
 /// save still checks disk. A changed save syncs a sibling file, then publishes
 /// it by rename. The last check and rename are separate OS operations, so an
 /// external writer can still race between them. Directory durability and
-/// preservation of extended metadata such as ACLs are outside this contract.
+/// ACL preservation are outside this contract. On macOS, the replacement
+/// must retain the exact extended attributes visible on the original.
 pub fn replace(path: &Path, expected: &Version, text: &str) -> io::Result<Version> {
     replace_checked(path, expected, text, |_| Ok(()))
 }
@@ -110,7 +117,7 @@ fn replace_checked(
         return Err(ErrorKind::AlreadyExists.into());
     }
     let _save = serialize()?;
-    let (_, _, metadata) = capture(path, dir, &expected.parent, Some(expected))?;
+    let captured = capture(path, dir, &expected.parent, Some(expected))?;
     if text == expected.text() {
         return Ok(expected.clone());
     }
@@ -121,7 +128,9 @@ fn replace_checked(
         return Err(ErrorKind::Unsupported.into());
     }
     stage.write_all(text.as_bytes())?;
-    preserve_permissions(stage.as_file(), &metadata)?;
+    #[cfg(target_os = "macos")]
+    preserve_mac_attributes(stage.as_file(), &captured.attributes)?;
+    preserve_permissions(stage.as_file(), &captured.metadata)?;
     stage.as_file().sync_all()?;
     let version = staged_version(path, text, Arc::clone(&expected.parent), &stage)?;
     if version.access != expected.access {
@@ -130,6 +139,10 @@ fn replace_checked(
     #[cfg(windows)]
     if version.security != expected.security {
         return Err(ErrorKind::PermissionDenied.into());
+    }
+    #[cfg(target_os = "macos")]
+    if version.attributes != expected.attributes {
+        return Err(ErrorKind::Unsupported.into());
     }
     before_publish(stage.path())?;
     capture(stage.path(), dir, &expected.parent, Some(&version))?;
@@ -303,14 +316,12 @@ fn open_regular(path: &Path, write: bool) -> io::Result<File> {
 fn check_file(file: &File) -> io::Result<Metadata> {
     let metadata = file.metadata()?;
     regular(&metadata)?;
-    // Publishing a new inode would discard named attributes, including
-    // resource forks and Linux extended ACLs. Require a plain file.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        pell_file_metadata::check_unix(file)?;
-        if rustix::fs::flistxattr_query(file)? != 0 {
-            return Err(ErrorKind::Unsupported.into());
-        }
+    pell_file_metadata::check_unix(file)?;
+    // Linux xattrs can include extended ACLs. Require a plain file.
+    #[cfg(target_os = "linux")]
+    if rustix::fs::flistxattr_query(file)? != 0 {
+        return Err(ErrorKind::Unsupported.into());
     }
     #[cfg(unix)]
     {
@@ -379,12 +390,83 @@ fn stamp(metadata: &Metadata) -> io::Result<Stamp> {
     })
 }
 
+#[cfg(target_os = "macos")]
+type MacAttributes = Vec<(CString, Vec<u8>)>;
+
+#[cfg(target_os = "macos")]
+fn mac_attributes(file: &File) -> io::Result<MacAttributes> {
+    use rustix::fs::{fgetxattr, fgetxattr_query, flistxattr, flistxattr_query};
+
+    // Inspection and save are bounded even when a small note has a large
+    // resource fork or other metadata.
+    const LIMIT: usize = 1024 * 1024;
+    const MAX_ATTRIBUTES: usize = 256;
+    let names_len = flistxattr_query(file)?;
+    let mut left = LIMIT.checked_sub(names_len).ok_or(ErrorKind::Unsupported)?;
+    // A nonempty buffer even for an empty list/value distinguishes a read
+    // from a size query if an attribute grows between the two calls.
+    let mut names = vec![0; names_len.max(1)];
+    if flistxattr(file, names.as_mut_slice())? != names_len {
+        return Err(ErrorKind::AlreadyExists.into());
+    }
+    let mut attributes = Vec::new();
+    for name in names[..names_len].split_inclusive(|&byte| byte == 0) {
+        if attributes.len() == MAX_ATTRIBUTES {
+            return Err(ErrorKind::Unsupported.into());
+        }
+        let name = std::ffi::CStr::from_bytes_with_nul(name).map_err(|_| ErrorKind::InvalidData)?;
+        if name.is_empty() {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        let len = fgetxattr_query(file, name)?;
+        left = left.checked_sub(len).ok_or(ErrorKind::Unsupported)?;
+        let mut value = vec![0; len.max(1)];
+        if fgetxattr(file, name, value.as_mut_slice())? != len {
+            return Err(ErrorKind::AlreadyExists.into());
+        }
+        value.truncate(len);
+        attributes.push((name.to_owned(), value));
+    }
+    attributes.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+    if attributes.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    Ok(attributes)
+}
+
+#[cfg(target_os = "macos")]
+fn preserve_mac_attributes(file: &File, original: &MacAttributes) -> io::Result<()> {
+    use rustix::fs::{XattrFlags, fsetxattr};
+
+    // The system can supply attributes when creating the sibling. Leave an
+    // exact match intact, and let the final comparison reject unexpected ones.
+    let staged = mac_attributes(file)?;
+    for (name, value) in original {
+        if staged
+            .binary_search_by(|(candidate, _)| candidate.cmp(name))
+            .is_ok_and(|index| staged[index].1 == *value)
+        {
+            continue;
+        }
+        fsetxattr(file, name.as_c_str(), value, XattrFlags::empty())?;
+    }
+    Ok(())
+}
+
+struct Captured {
+    bytes: Vec<u8>,
+    file: Handle,
+    metadata: Metadata,
+    #[cfg(target_os = "macos")]
+    attributes: MacAttributes,
+}
+
 fn capture(
     path: &Path,
     dir: &Path,
     parent: &Handle,
     expected: Option<&Version>,
-) -> io::Result<(Vec<u8>, Handle, Metadata)> {
+) -> io::Result<Captured> {
     check_parent(dir, parent)?;
     let source = Handle::from_file(open_regular(path, true)?)?;
     let metadata = check_file(source.as_file())?;
@@ -409,6 +491,8 @@ fn capture(
         .into());
     }
     let current = Handle::from_file(open_regular(path, false)?)?;
+    #[cfg(target_os = "macos")]
+    let attributes = mac_attributes(source.as_file())?;
     #[cfg(windows)]
     if let Some(expected) = expected
         && pell_file_metadata::metadata(current.as_file())? != expected.security.as_ref()
@@ -423,7 +507,17 @@ fn capture(
     {
         return Err(ErrorKind::AlreadyExists.into());
     }
-    Ok((bytes, current, metadata))
+    #[cfg(target_os = "macos")]
+    if expected.is_some_and(|expected| attributes != *expected.attributes) {
+        return Err(ErrorKind::AlreadyExists.into());
+    }
+    Ok(Captured {
+        bytes,
+        file: current,
+        metadata,
+        #[cfg(target_os = "macos")]
+        attributes,
+    })
 }
 
 fn stage_in(dir: &Path) -> io::Result<tempfile::NamedTempFile> {
@@ -462,6 +556,8 @@ fn staged_version(
         access: access(&check_file(file.as_file())?),
         #[cfg(windows)]
         security: pell_file_metadata::metadata(file.as_file())?.into(),
+        #[cfg(target_os = "macos")]
+        attributes: Arc::new(mac_attributes(file.as_file())?),
         file: Arc::new(file),
     })
 }
@@ -713,6 +809,87 @@ mod tests {
         );
         assert_eq!(fs::read(real_path)?, b"original");
         assert!(!real_dir.join("fresh.txt").exists());
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_save_preserves_extended_attributes() -> io::Result<()> {
+        use rustix::fs::{XattrFlags, fsetxattr};
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().canonicalize()?.join("note.txt");
+        create(&path, "old")?;
+        let file = open_regular(&path, true)?;
+        let tags = concat!(
+            "<?xml version=\"1.0\"?>",
+            "<plist version=\"1.0\"><array><string>Test</string></array></plist>"
+        );
+        let quarantine = "0081;00000000;Pell;00000000-0000-0000-0000-000000000000";
+        for (name, value) in [
+            ("com.apple.metadata:_kMDItemUserTags", tags.as_bytes()),
+            ("com.apple.quarantine", quarantine.as_bytes()),
+            ("org.pell.synthetic", &b"\x00\xff"[..]),
+            ("org.pell.empty", &b""[..]),
+        ] {
+            fsetxattr(&file, name, value, XattrFlags::empty())?;
+        }
+        let original = mac_attributes(&file)?;
+        let before = probe(&path)?;
+        let saved = replace(&path, &before, "new\r\n")?;
+        assert_eq!(fs::read(&path)?, b"new\r\n");
+        assert_eq!(mac_attributes(&open_regular(&path, false)?)?, original);
+        assert_eq!(probe(&path)?.attributes, saved.attributes);
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_attribute_changes_on_source_or_stage_conflict() -> io::Result<()> {
+        use rustix::fs::{XattrFlags, fsetxattr};
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().canonicalize()?.join("note.txt");
+        create(&path, "old")?;
+        for change_stage in [true, false] {
+            let before = probe(&path)?;
+            let error = replace_checked(&path, &before, "new", |stage| {
+                let target = if change_stage { stage } else { &path };
+                let file = open_regular(target, true)?;
+                fsetxattr(&file, "org.pell.synthetic", b"changed", XattrFlags::empty())?;
+                Ok(())
+            })
+            .expect_err("attribute changes invalidate the captured version");
+            assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+            assert_eq!(fs::read(&path)?, b"old");
+            assert_eq!(dir.path().read_dir()?.count(), 1);
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_extended_acl_refuses_probe_and_replacement() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().canonicalize()?.join("note.txt");
+        let before = create(&path, "old")?;
+        assert!(
+            std::process::Command::new("/bin/chmod")
+                .args(["+a", "everyone allow read"])
+                .arg(&path)
+                .status()?
+                .success()
+        );
+        assert_eq!(
+            probe(&path).expect_err("extended ACL").kind(),
+            ErrorKind::Unsupported
+        );
+        assert_eq!(
+            replace(&path, &before, "new")
+                .expect_err("extended ACL")
+                .kind(),
+            ErrorKind::Unsupported
+        );
+        assert_eq!(fs::read(path)?, b"old");
         Ok(())
     }
 }

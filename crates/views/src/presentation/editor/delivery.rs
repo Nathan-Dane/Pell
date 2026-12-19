@@ -87,9 +87,9 @@ fn changed_source_refuses_discard() -> Result<(), Rejection> {
 #[test]
 fn new_rechecks_revision_and_byte_limit() -> Result<(), Rejection> {
     let mut p = Presenter::untitled();
-    p.insert_source(&input(&p), None, &"a".repeat(8192))?;
+    p.insert_source(&input(&p), None, &"a".repeat(EDITABLE_LIMIT))?;
     assert!(p.insert_source(&input(&p), None, "b").is_err());
-    assert_eq!(input(&p).text.len(), 8192);
+    assert_eq!(input(&p).text.len(), EDITABLE_LIMIT);
     let old = p.request_new().expect("dirty");
     deliver_external_undo(&mut p)?;
     assert!(!p.answer_new(&old, Discard));

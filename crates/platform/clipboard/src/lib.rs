@@ -1,5 +1,5 @@
 //! Only bounded values cross the native boundary. No borrowed pointers.
-const MAX: usize = 8192;
+const MAX: usize = 128 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {

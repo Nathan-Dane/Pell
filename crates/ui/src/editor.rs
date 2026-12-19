@@ -17,6 +17,13 @@ use pell_views::presentation::{
     source_rows,
 };
 
+#[derive(Default)]
+pub(super) struct SavedViewport {
+    offset: Point<Pixels>,
+    metrics: Option<layout::ReadingPosition>,
+    follow: bool,
+}
+
 pub(super) struct Editor {
     focus: FocusHandle,
     handler: Option<gpui::Entity<Native>>,
@@ -94,6 +101,20 @@ impl Editor {
         self.maximum = Default::default();
         self.offset = Default::default();
         self.displayed_offset = Default::default();
+        self.track_caret = true;
+    }
+
+    pub(super) fn exchange(&mut self, saved: &mut SavedViewport) {
+        std::mem::swap(&mut self.offset, &mut saved.offset);
+        std::mem::swap(&mut self.offset_metrics, &mut saved.metrics);
+        std::mem::swap(&mut self.track_caret, &mut saved.follow);
+        self.displayed_offset = self.offset;
+        self.bounds = None;
+        self.preferred_x = None;
+        self.drag = None;
+    }
+
+    pub(super) fn reveal(&mut self) {
         self.track_caret = true;
     }
 

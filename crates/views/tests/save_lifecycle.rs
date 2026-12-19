@@ -489,3 +489,34 @@ fn lifecycle_and_public_picker_share_the_write_gate() {
     ));
     assert_eq!(DISK.with_borrow(|disk| disk.writes), 1);
 }
+
+#[test]
+fn alias_of_another_open_tab_cannot_receive_a_write() {
+    let mut p = opened();
+    insert(&mut p, "edit");
+    let tabs = [(0, PathBuf::from("other")), (1, PathBuf::from("bound"))];
+    let mut flow = FileLifecycle::default();
+    flow.open_menu();
+    let job = select(&mut flow, &p, "OTHER");
+    let (delivery, slot) = job.execute_with_tabs(FILES, 1, &tabs);
+    assert_eq!(slot, Some(0));
+    assert!(matches!(
+        flow.deliver_document(delivery, &mut p),
+        Some(FileCompletion::Failed)
+    ));
+    assert!(flow.review().is_none());
+    DISK.with_borrow(|disk| assert_eq!(disk.writes, 0));
+    flow.dismiss();
+    flow.open_menu();
+    let picker = flow
+        .start_picker(FileKind::Open, Document(&p))
+        .expect("open");
+    let Some(PickerCompletion::Job(job)) =
+        flow.picked(picker, Document(&p), Ok::<_, ()>(Some("BOUND".into())))
+    else {
+        panic!("selected")
+    };
+    let (_, slot) = job.execute_with_tabs(FILES, 1, &tabs);
+    assert_eq!(slot, Some(1));
+    assert!(p.draft().expect("still open").text().contains("edit"));
+}

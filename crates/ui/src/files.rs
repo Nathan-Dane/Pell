@@ -1,5 +1,8 @@
 //! One modal operation per window. Keep the old screen until a replacement is ready.
 mod glyph;
+pub(super) fn folder_icon(ink: u32) -> impl gpui::IntoElement {
+    glyph::Glyph::Folder.element(18., ink)
+}
 mod placement;
 mod review;
 
@@ -437,6 +440,10 @@ impl Host {
         if self.files.is_none() || self.file_in_flight() {
             return;
         }
+        if invoker != FILE_BUTTON && self.retire_for_file(target, FileCommand::New, window, cx) {
+            self.show_desktop_menu(super::desktop::Page::Start, window, cx);
+            return;
+        }
         if invoker == FILE_BUTTON {
             if !file_visible {
                 return;
@@ -482,7 +489,12 @@ impl Host {
             .is_some_and(|handle| handle.is_focused(window))
     }
 
-    fn begin_panel(&mut self, menu: FileMenu, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn begin_panel(
+        &mut self,
+        menu: FileMenu,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // The window's input handlers own focus cues across the panel and its
         // invoker. Pointer presses clear them before opening or dismissing it.
         self.file_lifecycle.open_menu();
@@ -552,6 +564,7 @@ impl Host {
     }
 
     pub(super) fn cancel_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.hide_desktop_menu();
         if self.file_in_flight() {
             return;
         }
@@ -599,11 +612,16 @@ impl Host {
         if matches!(command, FileCommand::New) {
             if self.retire_for_file(target, command, window, cx) {
                 self.file_lifecycle.dismiss();
-                let previous = self
-                    .panel
-                    .take()
-                    .map(|panel| self.panel_return_focus(&panel, window).clone());
-                self.request_leave(Continuation::New, previous, window, cx);
+                self.panel = None;
+                if self.files.is_some() {
+                    self.add_document(
+                        Opened::Editable(pell_views::presentation::Presenter::untitled()),
+                        window,
+                        cx,
+                    );
+                } else {
+                    self.request_leave(Continuation::New, None, window, cx);
+                }
             }
             return;
         }
@@ -736,7 +754,7 @@ impl Host {
         }
     }
 
-    fn spawn_file(
+    pub(super) fn spawn_file(
         &mut self,
         job: FileJob,
         files: pell_views::presentation::files::Files,
@@ -745,15 +763,25 @@ impl Host {
     ) {
         self.file_failure = None;
         cx.notify();
-        let job = cx.background_spawn(async move { job.execute(files) });
+        let paths = self.tab_paths();
+        let active = self.tabs.active;
+        let job = cx.background_spawn(async move { job.execute_with_tabs(files, active, &paths) });
         cx.spawn_in(window, async move |host, cx| {
-            let result = job.await;
-            let _ = host.update_in(cx, |host, window, cx| host.file_result(result, window, cx));
+            let (result, existing) = job.await;
+            let _ = host.update_in(cx, |host, window, cx| {
+                host.file_result(result, existing, window, cx)
+            });
         })
         .detach();
     }
 
-    fn file_result(&mut self, delivery: FileDelivery, window: &mut Window, cx: &mut Context<Self>) {
+    fn file_result(
+        &mut self,
+        delivery: FileDelivery,
+        existing: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let result = match &mut self.screen {
             Screen::Example(p) => self.file_lifecycle.deliver_document(delivery, p),
             Screen::Inspection(i) => self.file_lifecycle.deliver_inspection(delivery, i),
@@ -777,16 +805,21 @@ impl Host {
                 }
             }
             FileCompletion::Opened(next) => {
-                let panel = self.panel.take().expect("accepted delivery has a panel");
-                let previous = self.panel_return_focus(&panel, window).clone();
-                self.request_leave(Continuation::Open(next), Some(previous), window, cx);
+                self.panel = None;
+                if let Some(slot) = existing {
+                    self.switch_tab(slot, window, cx);
+                } else {
+                    self.add_document(next, window, cx);
+                }
             }
             FileCompletion::Saved => {
+                self.remember_current();
                 if self.dialog.is_some() {
                     self.focus_leave_save(window, cx);
                 }
             }
             FileCompletion::Proceed(next) => {
+                self.remember_current();
                 self.panel = None;
                 self.dialog = None;
                 self.proceed(next, window, cx);

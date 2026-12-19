@@ -19,6 +19,7 @@
 mod chrome;
 mod close;
 mod controls;
+mod desktop;
 mod editor;
 mod field;
 mod files;
@@ -115,10 +116,13 @@ enum Screen {
 
 use pell_views::presentation::files::Files;
 
-pub fn desktop(files: Files, initial: Option<Inspection>) {
+pub fn desktop(files: Files, initial: Option<pell_views::presentation::files::Opened>) {
     let screen = initial.map_or_else(
         || Screen::Example(Presenter::untitled()),
-        Screen::Inspection,
+        |opened| match opened {
+            pell_views::presentation::files::Opened::Editable(p) => Screen::Example(p),
+            pell_views::presentation::files::Opened::ReadOnly(i) => Screen::Inspection(i),
+        },
     );
     let title = match &screen {
         Screen::Example(p) => p.title(),
@@ -158,6 +162,7 @@ fn launch(title: &'static str, screen: Screen, files: Option<Files>, scene: Opti
             caption_key: None,
             last_title: title.into(),
             files,
+            tabs: Default::default(),
             panel: None,
             file_lifecycle: Default::default(),
             file_failure: None,
@@ -186,6 +191,8 @@ fn launch(title: &'static str, screen: Screen, files: Option<Files>, scene: Opti
         {
             host.focus_editor(window, cx);
         }
+        host.tabs.pristine = matches!(&host.screen,Screen::Example(p) if p.destination().is_none());
+        host.remember_current();
         host.schedule_read(cx);
         host
     });
@@ -200,6 +207,7 @@ struct Host {
     caption_key: Option<chrome::CaptionKey>,
     last_title: String,
     files: Option<Files>,
+    tabs: desktop::Tabs,
     panel: Option<files::Panel>,
     file_failure: Option<&'static str>,
     file_lifecycle: pell_views::operations::FileLifecycle,
@@ -472,6 +480,17 @@ impl Host {
             return (self.gallery_review(p, window, cx), p);
         }
         let (body, p) = self.screen_content(p, window, cx);
+        let body = if self.files.is_some()
+            && self.dialog.is_none()
+            && self.file_lifecycle.review().is_none()
+        {
+            self.desktop_header(body, p, window, cx)
+        } else {
+            body
+        };
+        if self.tabs.menu.is_some() {
+            return (self.desktop_menu(body, p, window, cx), p);
+        }
         if let Some(panel) = &self.panel
             && self.dialog.is_none()
             && self.file_lifecycle.review().is_none()

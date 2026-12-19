@@ -61,6 +61,7 @@ fn scrollable_card(id: impl Into<gpui::ElementId>, recipe: SurfaceRecipe) -> Sta
 pub(super) enum Target {
     File(FileScope, &'static str),
     FileMenu(FileScope, FileMenu, &'static str),
+    Desktop(u64, usize),
     Gallery(u64, Key),
 }
 
@@ -74,6 +75,7 @@ impl Target {
     fn current(self, host: &Host) -> bool {
         match self {
             Self::File(scope, _) | Self::FileMenu(scope, _, _) => host.file_scope() == scope,
+            Self::Desktop(epoch, _) => host.desktop_current(epoch),
             Self::Gallery(serial, _) => host.patterns.as_ref().is_some_and(|g| g.serial == serial),
         }
     }

@@ -1,6 +1,7 @@
 //! The kit can project content and return an activation, without access to the session.
 mod clipboard;
 mod close;
+pub mod desktop;
 mod editor;
 pub mod field;
 pub mod files;

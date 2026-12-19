@@ -40,7 +40,7 @@ pub const COPY_TITLE: &str = "Source · Temporary copy";
 pub const COPY_EDITOR: &str = "Temporary copy source editor";
 pub const UNSUPPORTED_CONTROL: &str =
     "Nothing inserted. The text contains an unsupported control character.";
-pub const COPY_LIMIT: &str = "This edit would exceed 8,192 UTF-8 bytes.";
+pub const COPY_LIMIT: &str = "This edit would exceed 131,072 UTF-8 bytes.";
 pub const CLIPBOARD_BUSY: &str = "Clipboard busy. Try again.";
 pub const CLIPBOARD_UNAVAILABLE: &str = "Clipboard unavailable on this system.";
 pub const LOADING: &str = "Loading…";
@@ -75,7 +75,7 @@ pub const UNTITLED_NAME: &str = "Untitled";
 pub const UNTITLED: &str = "Untitled — Pell";
 pub const MODIFIED: &str = "Untitled · Modified — Pell";
 pub const DRAFT_EDITOR: &str = "Untitled note editor";
-pub const DRAFT_STATUS: &str = "8,192 byte limit";
+pub const DRAFT_STATUS: &str = "131,072 byte limit";
 pub const COPY_NAME: &str = "Copy";
 pub fn file_title(name: &str, modified: bool) -> String {
     if modified {
@@ -133,8 +133,19 @@ pub mod file {
     pub const SOURCE_PATH: &str = "Source path";
     pub const DETAILS: &str = "File details";
     pub const BACK: &str = "Back";
-    pub const NEW: &str = "New note";
-    pub const OPEN: &str = "Open for editing…";
+    pub const NEW: &str = NEW_NOTE;
+    pub const OPEN: &str = "Open…";
+    pub const OPEN_TABS: &str = "Open tabs";
+    pub const FILES: &str = "Files";
+    pub const RECENT: &str = "Recent";
+    pub const CLOSE_TAB: &str = "Close tab";
+    pub const NEW_NOTE: &str = "New note";
+    pub const RECOVER_DRAFTS: &str = "Recover drafts";
+    pub const OUTLINE: &str = "Outline";
+    pub const NO_HEADINGS: &str = "No headings";
+    pub const NO_RECENT: &str = "No recent files";
+    pub const NO_DRAFTS: &str = "No drafts";
+    pub const MORE_TABS: &str = "More tabs";
     pub const SAVE_CURRENT: &str = "Save";
     pub const SAVE: &str = "Save As…";
     pub const OPENING: &str = "Opening…";

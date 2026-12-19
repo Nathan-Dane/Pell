@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 pub use copy::{
     DISCARD_TITLE, DISMISS_FILES, DISMISS_OVERFLOW, EMPTY, FILES, OPEN_DOCUMENTS, RESET,
-    RESIZE_FILES, WORKSPACE, modified_parent, open_documents_title,
+    RESIZE_FILES, WORKSPACE, files_title, modified_parent, open_documents_title,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

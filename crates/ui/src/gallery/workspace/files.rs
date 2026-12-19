@@ -153,6 +153,7 @@ impl Scene<'_, '_> {
         let resize_space = if sheet { inset } else { px(SPLITTER_WIDTH) };
         let recipe = surfaces::recipe(self.p, SurfaceRole::Panel);
         let scroll = &self.scene.files.scroll;
+        let title = docs::files_title(view.rows().len());
         let dismiss = self
             .button(
                 Key::DismissFiles,
@@ -195,7 +196,7 @@ impl Scene<'_, '_> {
             } else {
                 Role::Complementary
             })
-            .aria_label(docs::FILES)
+            .aria_label(title.clone())
             .when(sheet, |panel| {
                 panel.a11y_synthetic_children(|builder| builder.parent_node().set_modal())
             })
@@ -224,7 +225,7 @@ impl Scene<'_, '_> {
                                     .role(Role::Heading)
                                     .aria_level(2)
                                     .px_2()
-                                    .child(docs::FILES),
+                                    .child(title),
                             )
                             .child(dismiss),
                     )
@@ -275,6 +276,7 @@ impl Scene<'_, '_> {
             .aria_max_numeric_value(f64::from(max_width))
             .aria_numeric_value_step(f64::from(WIDTH_STEP))
             .child(knob)
+            .capture_any_mouse_down(self.cx.listener(controls::clear_focus_cues))
             .on_mouse_down(
                 MouseButton::Left,
                 self.cx

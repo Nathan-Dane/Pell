@@ -17,6 +17,9 @@ pub mod documents {
     }
     pub const WORKSPACE: &str = "Workspace";
     pub const FILES: &str = "Files";
+    pub fn files_title(count: usize) -> String {
+        format!("{FILES} ({count})")
+    }
     pub const DISMISS_FILES: &str = "Close Files";
     pub const RESIZE_FILES: &str = "Files panel width";
     pub const DISMISS_OVERFLOW: &str = "Close open documents list";

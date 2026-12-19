@@ -1,4 +1,5 @@
 use super::{Action, Key, Press, Scene, Workspace};
+use crate::gallery::patterns::reveal_control;
 use crate::{Palette, controls, island, surfaces};
 use gpui::{
     Context, Div, FontWeight, KeyDownEvent, Pixels, Render, Role, Size, Stateful, Window, div,
@@ -432,27 +433,26 @@ impl Scene<'_, '_> {
         scroll: &gpui::ScrollHandle,
         files: bool,
     ) -> Div {
-        let mut rows = div()
+        div()
             .flex()
             .flex_col()
             .flex_none()
-            .gap(px(if files { 4. } else { 2. }));
-        for (index, row) in view.rows().iter().copied().enumerate() {
-            let keys = [
-                Key::Row(row.id),
-                Key::Earlier(row.id),
-                Key::Later(row.id),
-                Key::Close(row.id),
-            ];
-            if self.reveal.is_some_and(|key| keys.contains(&key)) {
-                rows = crate::gallery::patterns::reveal_control(rows, index, scroll);
-            }
-            rows = rows.child(self.collection_row(view, row, files));
-        }
-        rows
+            .gap(px(if files { 4. } else { 2. }))
+            .children(
+                view.rows()
+                    .iter()
+                    .copied()
+                    .map(|row| self.collection_row(view, row, scroll, files)),
+            )
     }
 
-    fn collection_row(&self, view: &View<'_>, row: Row, files: bool) -> Stateful<Div> {
+    fn collection_row(
+        &self,
+        view: &View<'_>,
+        row: Row,
+        scroll: &gpui::ScrollHandle,
+        files: bool,
+    ) -> Stateful<Div> {
         let active = Some(row.id) == view.active();
         let key = Key::Row(row.id);
         let focus = &self.scene.focus[&key];
@@ -461,6 +461,7 @@ impl Scene<'_, '_> {
         } else {
             controls::ButtonKind::Quiet
         };
+        let p = self.p;
         let select = controls::menu_row(
             self.keyboard,
             self.cx,
@@ -472,7 +473,12 @@ impl Scene<'_, '_> {
         )
         .aria_label(row.accessible_name())
         .aria_selected(active)
-        .when(files, |select| select.w_full().flex_none())
+        .when(files, |select| {
+            select
+                .w_full()
+                .flex_none()
+                .tooltip(move |_, cx| cx.new(|_| TabHint(row, p)).into())
+        })
         .when(!files, |select| select.flex_1())
         .justify_start()
         .whitespace_normal()
@@ -481,12 +487,21 @@ impl Scene<'_, '_> {
                 .min_w_0()
                 .flex()
                 .flex_col()
-                .child(div().child(row.title))
-                .child(div().text_color(rgb(self.p.quiet)).child(if row.modified {
-                    docs::modified_parent(row)
-                } else {
-                    row.parent.to_owned()
-                })),
+                .child(
+                    div()
+                        .when(files, |title| title.line_clamp(2))
+                        .child(row.title),
+                )
+                .child(
+                    div()
+                        .when(files, |meta| meta.truncate())
+                        .text_color(rgb(self.p.quiet))
+                        .child(if row.modified {
+                            docs::modified_parent(row)
+                        } else {
+                            row.parent.to_owned()
+                        }),
+                ),
         );
         let move_button = |key, label: String, glyph: &'static str, decision: Option<Decision>| {
             div()
@@ -525,11 +540,16 @@ impl Scene<'_, '_> {
                 view.close(row.id)
                     .map(|decision| self.close(Key::Close(row.id), row, decision)),
             );
+        let actions = match self.reveal.and_then(|key| action_slot(row.id, key)) {
+            Some(index) => reveal_control(actions, index, scroll),
+            None => actions,
+        };
+        // A card can be taller than the viewport even when each control fits.
+        // Reveal the selection face or an action, using its own layout bounds.
         div()
-            .id((
-                gpui::SharedString::from(format!("collection-row-{:?}", row.id)),
-                self.scene.epoch,
-            ))
+            .when(self.reveal == Some(key), |frame| {
+                reveal_control(frame, 0, scroll)
+            })
             .flex()
             .flex_none()
             .when(files, |row| {
@@ -544,7 +564,27 @@ impl Scene<'_, '_> {
                 Action::Switch(row.id, view.switch(row.id)),
             ))
             .child(actions)
+            .id((
+                gpui::SharedString::from(format!("collection-row-{:?}", row.id)),
+                self.scene.epoch,
+            ))
     }
+}
+
+fn action_slot(row: DocumentId, key: Key) -> Option<usize> {
+    [Key::Earlier(row), Key::Later(row), Key::Close(row)]
+        .iter()
+        .position(|&action| action == key)
+}
+
+#[test]
+fn collection_reveal_targets_action_slots_even_when_an_adjacent_move_is_unavailable() {
+    let id = DocumentId::HarborNotes;
+    assert_eq!(action_slot(id, Key::Row(id)), None);
+    assert_eq!(action_slot(id, Key::Earlier(id)), Some(0));
+    assert_eq!(action_slot(id, Key::Later(id)), Some(1));
+    assert_eq!(action_slot(id, Key::Close(id)), Some(2));
+    assert_eq!(action_slot(id, Key::Close(DocumentId::IslandNotes)), None);
 }
 
 struct TabHint(Row, Palette);

@@ -713,12 +713,15 @@ impl Scene<'_, '_> {
             .top(top)
             .bottom_0()
             .block_mouse_except_scroll()
-            .capture_any_mouse_down(self.cx.listener(move |host, _, window, cx| {
-                // Consume the press before a tab or its Close button can arm.
-                window.prevent_default();
-                cx.stop_propagation();
-                host.workspace_action(epoch, key, action.clone(), window, cx);
-            }))
+            .capture_any_mouse_down(self.cx.listener(
+                move |host, event: &gpui::MouseDownEvent, window, cx| {
+                    // Consume the press before a tab or its Close button can arm.
+                    controls::clear_focus_cues(host, event, window, cx);
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    host.workspace_action(epoch, key, action.clone(), window, cx);
+                },
+            ))
     }
 
     fn action(&self, element: Stateful<Div>, key: Key, action: Action) -> Stateful<Div> {

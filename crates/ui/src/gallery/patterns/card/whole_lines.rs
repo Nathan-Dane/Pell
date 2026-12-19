@@ -1,21 +1,29 @@
 use gpui::{
     App, Bounds, ContentMask, Element, ElementId, GlobalElementId, InspectorElementId, LayoutId,
-    Pixels, StyledText, Window, point, px, size,
+    Pixels, Window, accesskit, point, px, size,
 };
 
-/// Keep wrapped comparison text and its highlight on whole lines at scroll edges.
-pub(super) struct WholeLines(pub StyledText);
+/// Paint complete text lines at scroll edges while preserving layout and accessibility.
+pub(super) struct WholeLines<E>(pub E);
 
-impl Element for WholeLines {
-    type RequestLayoutState = ();
-    type PrepaintState = ();
+impl<E: Element> Element for WholeLines<E> {
+    type RequestLayoutState = E::RequestLayoutState;
+    type PrepaintState = E::PrepaintState;
 
     fn id(&self) -> Option<ElementId> {
-        None
+        self.0.id()
     }
 
     fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        None
+        self.0.source_location()
+    }
+
+    fn a11y_role(&self) -> Option<accesskit::Role> {
+        self.0.a11y_role()
+    }
+
+    fn write_a11y_info(&self, node: &mut accesskit::Node) {
+        self.0.write_a11y_info(node);
     }
 
     fn request_layout(
@@ -24,7 +32,7 @@ impl Element for WholeLines {
         inspector: Option<&InspectorElementId>,
         window: &mut Window,
         cx: &mut App,
-    ) -> (LayoutId, ()) {
+    ) -> (LayoutId, Self::RequestLayoutState) {
         self.0.request_layout(id, inspector, window, cx)
     }
 
@@ -33,11 +41,11 @@ impl Element for WholeLines {
         id: Option<&GlobalElementId>,
         inspector: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
-        layout: &mut (),
+        layout: &mut Self::RequestLayoutState,
         window: &mut Window,
         cx: &mut App,
-    ) {
-        self.0.prepaint(id, inspector, bounds, layout, window, cx);
+    ) -> Self::PrepaintState {
+        self.0.prepaint(id, inspector, bounds, layout, window, cx)
     }
 
     fn paint(
@@ -45,8 +53,8 @@ impl Element for WholeLines {
         id: Option<&GlobalElementId>,
         inspector: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
-        layout: &mut (),
-        prepaint: &mut (),
+        layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -63,6 +71,34 @@ impl Element for WholeLines {
             );
         }
     }
+}
+
+#[test]
+fn draft_clip_omits_a_line_cut_at_110_dpi() {
+    let bounds = |y, height| Bounds::new(point(px(0.), px(y)), size(px(100.), px(height)));
+    let clipped = 3. / (110. / 96.);
+    assert_eq!(
+        line_mask(bounds(10., 40.), bounds(0., 50. - clipped), px(20.)),
+        Some(bounds(10., 20.)),
+    );
+    assert_eq!(
+        line_mask(bounds(20., 18.), bounds(0., 38. - clipped), px(18.)),
+        None,
+    );
+    assert_eq!(
+        line_mask(bounds(10., 40.), bounds(0., 56.), px(20.)),
+        Some(bounds(10., 40.)),
+    );
+}
+
+#[test]
+fn draft_clip_preserves_the_accessible_text_value_and_identity() {
+    let label = WholeLines(gpui::text!(id = "metadata", "Never saved"));
+    assert_eq!(label.id(), Some("metadata".into()));
+    assert_eq!(label.a11y_role(), Some(accesskit::Role::Label));
+    let mut node = accesskit::Node::new(accesskit::Role::Label);
+    label.write_a11y_info(&mut node);
+    assert_eq!(node.value(), Some("Never saved"));
 }
 
 fn line_mask(

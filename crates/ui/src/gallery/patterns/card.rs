@@ -472,7 +472,10 @@ impl Card<'_, '_> {
                     .flex_none()
                     .font_weight(FontWeight::SEMIBOLD)
                     .line_height(px(20.))
-                    .child(gpui::text!(id = ("name", draft.id as usize), draft.name)),
+                    .child(WholeLines(gpui::text!(
+                        id = ("name", draft.id as usize),
+                        draft.name
+                    ))),
             )
             .child(
                 div()
@@ -480,10 +483,10 @@ impl Card<'_, '_> {
                     .text_size(px(pell_design::LABEL_SIZE))
                     .line_height(px(18.))
                     .text_color(rgb(self.p.quiet))
-                    .child(gpui::text!(
+                    .child(WholeLines(gpui::text!(
                         id = ("metadata", draft.id as usize),
                         format!("{} · {}", draft.origin, draft.modified)
-                    )),
+                    ))),
             )
     }
 

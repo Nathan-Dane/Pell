@@ -43,6 +43,22 @@ fn caption_mask(
     }
 }
 
+pub(super) fn passive_clearance(
+    caption: Option<Bounds<Pixels>>,
+    viewport: Bounds<Pixels>,
+    side: Pixels,
+    content_top: Pixels,
+) -> Pixels {
+    let Some(caption) = caption else {
+        return px(0.);
+    };
+    if viewport.left() + side >= caption.right() || viewport.right() - side <= caption.left() {
+        return px(0.);
+    }
+    let visible_top = content_top.max(viewport.top());
+    (caption.bottom() + px(4.) - visible_top).max(px(0.))
+}
+
 impl Host {
     pub(super) fn document_frame(
         &mut self,
@@ -98,16 +114,22 @@ impl Host {
             lower,
         );
         insets.clear_top(chrome.depth);
-        if self.dialog.is_some() {
+        if let Some(dialog) = &self.dialog {
+            let client = window.viewport_size();
+            let caption = caption_mask(self.caption, chrome, client.width);
             let body = if let Some(lines) = lines {
-                self.note_paint_only(p, lines, insets).into_any_element()
+                self.note_paint_only(
+                    p,
+                    lines,
+                    insets,
+                    caption,
+                    Bounds::new(point(px(0.), px(0.)), client),
+                    dialog.note_backdrop_offset.clone(),
+                )
+                .into_any_element()
             } else {
                 self.editor
-                    .paint_only(
-                        input.expect("current source"),
-                        insets,
-                        caption_mask(self.caption, chrome, window.viewport_size().width),
-                    )
+                    .paint_only(input.expect("current source"), insets, caption)
                     .into_any_element()
             };
             // Share the live frame's placement and clipping without mounting
@@ -246,6 +268,29 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn passive_clearance_translates_only_the_intersecting_content_column() {
+        let client = Bounds::new(point(px(0.), px(0.)), size(px(430.), px(390.)));
+        let caption = Some(Bounds::new(
+            point(px(300.), px(0.)),
+            size(px(130.), px(32.)),
+        ));
+        assert_eq!(
+            passive_clearance(caption, client, px(16.), px(25.5)),
+            px(10.5)
+        );
+        assert_eq!(passive_clearance(caption, client, px(16.), px(37.)), px(0.));
+        assert_eq!(
+            passive_clearance(caption, client, px(140.), px(25.5)),
+            px(0.)
+        );
+        assert_eq!(
+            passive_clearance(caption, client, px(16.), px(-20.5)),
+            px(36.)
+        );
+        assert_eq!(passive_clearance(None, client, px(16.), px(0.)), px(0.));
+    }
 
     #[test]
     fn caption_exclusions_leave_the_full_client_measure_intact() {

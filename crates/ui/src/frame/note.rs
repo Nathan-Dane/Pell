@@ -1,4 +1,4 @@
-use super::Insets;
+use super::{Insets, passive_clearance};
 use crate::{ControlId, Host, Palette, heading};
 use gpui::{
     Bounds, Context, Div, FontWeight, Pixels, ScrollHandle, Size, Stateful, Window, div,
@@ -6,6 +6,7 @@ use gpui::{
 };
 use pell_design::{NOTE_LINE_HEIGHT, NOTE_SIZE};
 use pell_views::presentation::{Line, State};
+use std::{cell::Cell, rc::Rc};
 
 const TASK_FOCUS_GAP: f32 = 4.;
 
@@ -47,6 +48,9 @@ impl Host {
         p: Palette,
         lines: Vec<Line>,
         insets: Insets,
+        caption: Option<Bounds<Pixels>>,
+        viewport: Bounds<Pixels>,
+        backdrop_offset: Rc<Cell<Option<Pixels>>>,
     ) -> Stateful<Div> {
         let rows = lines.into_iter().map(|line| match line {
             Line::Heading(title) => {
@@ -98,8 +102,28 @@ impl Host {
         // Overflow hidden retains the offset without registering scroll input.
         let scroll = ScrollHandle::new();
         scroll.set_offset(self.note_scroll.offset());
+        let shift_for = move |offset| {
+            passive_clearance(
+                caption,
+                viewport,
+                insets.side,
+                viewport.top() + insets.start + offset,
+            )
+        };
+        let shift = shift_for(backdrop_offset.get().unwrap_or_else(|| scroll.offset().y));
+        let measured = scroll.clone();
         div()
+            .on_children_prepainted(move |_, window, _| {
+                let offset = measured.offset().y;
+                backdrop_offset.set(Some(offset));
+                if shift_for(offset) != shift {
+                    window.request_animation_frame();
+                }
+            })
             .id("note-backdrop")
+            .absolute()
+            .left_0()
+            .top(shift)
             .track_scroll(&scroll)
             .size_full()
             .overflow_hidden()

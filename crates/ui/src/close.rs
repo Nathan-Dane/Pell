@@ -69,6 +69,7 @@ fn leave_save_feedback(phase: &FilePhase) -> Option<(String, bool)> {
 
 pub(super) struct Dialog {
     pub cancel: FocusHandle,
+    pub(super) note_backdrop_offset: Rc<Cell<Option<Pixels>>>,
     save: FocusHandle,
     discard: FocusHandle,
     previous: FocusHandle,
@@ -181,6 +182,7 @@ impl Host {
         self.file_lifecycle.set_decision(decision);
         let dialog = self.dialog.insert(Dialog {
             cancel: cx.focus_handle().tab_stop(true),
+            note_backdrop_offset: Rc::default(),
             save: cx.focus_handle().tab_stop(true),
             discard: cx.focus_handle().tab_stop(true),
             previous: window.focused(cx).unwrap_or_else(|| self.focus.clone()),
@@ -281,16 +283,23 @@ impl Host {
             .is_some_and(|(_, p)| p.details)
             && dialog.details.max_offset().y > px(0.);
         let can_save = self.leave_can_save(request);
+        let note_discard =
+            !can_save && matches!(&self.screen, Screen::Example(p) if p.source_input().is_none());
         let busy = self.leave_actions_locked();
         let feedback = leave_save_feedback(self.file_lifecycle.phase());
         let attempt = self.file_lifecycle.generation();
         let title = request.title(can_save);
-        let summary = request.summary(can_save);
+        let summary = if note_discard {
+            CloseRequest::FINAL_DISCARD_WARNING
+        } else {
+            request.summary(can_save)
+        };
         let details = dialog.details.clone();
         let wheel_remainder = dialog.wheel_remainder.clone();
         let answer_button = |id: &'static str, label: &'static str, answer| {
             let (kind, focus) = match answer {
                 CloseAnswer::Cancel => (ButtonKind::Normal, &dialog.cancel),
+                CloseAnswer::Discard if note_discard => (ButtonKind::Discard, &dialog.discard),
                 CloseAnswer::Discard => (ButtonKind::Destructive, &dialog.discard),
             };
             let el = super::controls::keyboard_cue(
@@ -305,6 +314,19 @@ impl Host {
             .font_weight(FontWeight::SEMIBOLD)
             .when(busy, |el| {
                 el.a11y_synthetic_children(|builder| builder.parent_node().set_disabled())
+            })
+            .when(kind == ButtonKind::Discard, |el| {
+                el.child(glyph(
+                    16.,
+                    surfaces::color(p.theme.control(kind).foreground),
+                    &[
+                        &[(3., 6.), (21., 6.)],
+                        &[(9., 6.), (9., 3.), (15., 3.), (15., 6.)],
+                        &[(5., 6.), (6., 20.), (18., 20.), (19., 6.)],
+                        &[(10., 10.), (10., 16.)],
+                        &[(14., 10.), (14., 16.)],
+                    ],
+                ))
             })
             .child(label);
             if busy {

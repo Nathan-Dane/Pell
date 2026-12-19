@@ -39,7 +39,10 @@ pub fn fit(
     let Some(&active_width) = widths.get(active) else {
         return Fit::OverflowOnly;
     };
-    let total = widths.iter().sum::<f32>() + gap * (widths.len() - 1) as f32;
+    let room = f64::from(room);
+    let gap = f64::from(gap);
+    let total =
+        widths.iter().copied().map(f64::from).sum::<f64>() + gap * (widths.len() - 1) as f64;
     if total <= room {
         return Fit::Visible {
             tabs: 0..widths.len(),
@@ -48,20 +51,31 @@ pub fn fit(
         };
     }
 
-    let tab_room = room - overflow_budget;
-    if tab_room < min_active_width {
+    let tab_room = room - f64::from(overflow_budget);
+    if tab_room < f64::from(min_active_width) {
         return Fit::OverflowOnly;
     }
+    if tab_room < f64::from(active_width) {
+        let mut shortened = tab_room as f32;
+        if f64::from(shortened) > tab_room {
+            shortened = shortened.next_down();
+        }
+        return Fit::Visible {
+            tabs: active..active + 1,
+            active_width: shortened,
+            overflow: true,
+        };
+    }
 
-    let mut remaining = tab_room - active_width;
+    let mut remaining = tab_room - f64::from(active_width);
     let mut start = active;
     let mut end = active + 1;
     loop {
-        if start > 0 && widths[start - 1] + gap <= remaining {
+        if start > 0 && f64::from(widths[start - 1]) + gap <= remaining {
             start -= 1;
-            remaining -= widths[start] + gap;
-        } else if end < widths.len() && widths[end] + gap <= remaining {
-            remaining -= widths[end] + gap;
+            remaining -= f64::from(widths[start]) + gap;
+        } else if end < widths.len() && f64::from(widths[end]) + gap <= remaining {
+            remaining -= f64::from(widths[end]) + gap;
             end += 1;
         } else {
             break;
@@ -69,7 +83,7 @@ pub fn fit(
     }
     Fit::Visible {
         tabs: start..end,
-        active_width: active_width.min(tab_room),
+        active_width,
         overflow: true,
     }
 }
@@ -115,6 +129,32 @@ mod tests {
             Fit::Visible {
                 tabs: 1..3,
                 active_width: 40.,
+                overflow: true,
+            }
+        );
+    }
+
+    #[test]
+    fn fractional_excess_still_requires_overflow() {
+        let widths = [32., f32::from_bits(32.0_f32.to_bits() + 1)];
+        assert_eq!(
+            fit(&widths, 0, 24., 68., 4., 27.),
+            Fit::Visible {
+                tabs: 0..1,
+                active_width: 32.,
+                overflow: true,
+            }
+        );
+    }
+
+    #[test]
+    fn shortened_active_width_rounds_down_to_fit() {
+        let overflow_budget = 27.0_f32.next_up();
+        assert_eq!(
+            fit(&[60., 40.], 0, 24., 68., 4., overflow_budget),
+            Fit::Visible {
+                tabs: 0..1,
+                active_width: 41.0_f32.next_down(),
                 overflow: true,
             }
         );

@@ -1,16 +1,11 @@
-use super::{Host, Palette, frame, icon::Icon};
+use super::{Host, Palette, frame, icon::Icon, surfaces};
 use gpui::{Context, Div, FontWeight, Role, Stateful, Toggled, Window, div, prelude::*, px, rgb};
 use pell_views::presentation::{Control, State};
 
+pub(super) use pell_design::appearance::ControlRole as ButtonKind;
+
 pub(super) const BUTTON_PADDING: f32 = 9.;
 pub(super) const BUTTON_GAP: f32 = 2.;
-
-pub(super) enum ButtonKind {
-    Normal,
-    Selected,
-    Destructive,
-    Disabled,
-}
 
 // Buttons block pointer hits on the surface, so both share this capture hook.
 pub(super) fn pointer_focus(element: Stateful<Div>, cx: &Context<Host>) -> Stateful<Div> {
@@ -42,6 +37,7 @@ pub(super) fn button(
     label: &'static str,
     kind: ButtonKind,
 ) -> Stateful<Div> {
+    let face = p.theme.control(kind);
     let base = div()
         .id(id)
         .block_mouse_except_scroll()
@@ -53,42 +49,79 @@ pub(super) fn button(
         .gap(px(7.))
         .min_h(px(pell_design::CONTROL_HEIGHT))
         .min_w(px(pell_design::CONTROL_HEIGHT))
-        .rounded(px(pell_design::CONTROL_RADIUS))
+        // The layout already reserves this border for keyboard focus.
         .border_2()
         .border_color(gpui::transparent_black())
         .px(px(BUTTON_PADDING))
         .text_size(px(pell_design::LABEL_SIZE));
-    let base = pointer_focus(base, cx);
-    let enabled = match kind {
-        ButtonKind::Disabled => {
-            return base
-                .capture_any_mouse_down(|_, window, _| window.prevent_default())
-                .text_color(rgb(p.disabled))
-                .aria_description(pell_views::presentation::UNAVAILABLE)
-                .a11y_synthetic_children(|builder| builder.parent_node().set_disabled());
+    let base = pointer_focus(surfaces::paint_control(base, face), cx);
+    if kind == ButtonKind::Disabled {
+        return base
+            .capture_any_mouse_down(|_, window, _| window.prevent_default())
+            .aria_description(pell_views::presentation::UNAVAILABLE)
+            .a11y_synthetic_children(|builder| builder.parent_node().set_disabled());
+    }
+    base.when(kind == ButtonKind::Selected, |el| {
+        el.font_weight(FontWeight::SEMIBOLD)
+    })
+    .capture_key_down(|event, window, _| {
+        if repeated_activation(event) {
+            window.prevent_default();
         }
-        ButtonKind::Normal => base.text_color(rgb(p.ink)),
-        ButtonKind::Selected => base
-            .bg(rgb(p.selected))
-            .text_color(rgb(p.accent))
-            .font_weight(FontWeight::SEMIBOLD)
-            .shadow_sm(),
-        ButtonKind::Destructive => base.text_color(rgb(p.danger)),
+    })
+    .focusable()
+    .tab_stop(true)
+    .cursor_pointer()
+    .when_some(face.focus.filter(|_| tab_navigation), |el, focus| {
+        el.focus(|style| style.border_color(surfaces::color(focus.color)))
+    })
+    .hover(|style| style.bg(surfaces::color(face.hover)))
+    .active(|style| style.bg(surfaces::color(face.pressed)))
+}
+
+fn control_kind(item: &Control, icon: Option<Icon>) -> ButtonKind {
+    let Some(intent) = item.activation else {
+        return ButtonKind::Disabled;
     };
-    enabled
-        .capture_key_down(|event, window, _| {
-            if repeated_activation(event) {
-                window.prevent_default();
-            }
+    match item.state {
+        State::Checked(_) => ButtonKind::Checkbox,
+        State::Selected(true) => ButtonKind::Selected,
+        // The New icon is also the File menu trigger. Inspection's stable
+        // control ID distinguishes Edit a Copy from paging intents.
+        _ if icon.is_none()
+            && (intent.is_new() || (intent.is_inspection() && item.id == ("edit-copy", 0))) =>
+        {
+            ButtonKind::Affirmative
+        }
+        _ => ButtonKind::Normal,
+    }
+}
+
+#[test]
+fn copy_appearance_follows_the_projected_action_and_availability() {
+    use pell_views::presentation::{Inspection, SourcePage, SourceSpan};
+
+    let mut inspection = Inspection::new(|_| {
+        Ok(SourcePage {
+            offset: 0,
+            spans: vec![SourceSpan::Text("note".into())],
+            editable: Some((b"", "note".into())),
+            more: false,
         })
-        .focusable()
-        .tab_stop(true)
-        .cursor_pointer()
-        .when(tab_navigation, |el| {
-            el.focus(|style| style.border_color(rgb(p.focus)))
-        })
-        .hover(|style| style.bg(rgb(p.hover)))
-        .active(|style| style.bg(rgb(p.pressed)))
+    });
+    let mut new = inspection.new_note();
+    assert_eq!(control_kind(&new, None), ButtonKind::Affirmative);
+    assert_eq!(control_kind(&new, Some(Icon::New)), ButtonKind::Normal);
+    new.activation = None;
+    assert_eq!(control_kind(&new, None), ButtonKind::Disabled);
+
+    let page = inspection.take_read().expect("initial read").execute();
+    assert!(inspection.deliver(page));
+    let (mut copy, _) = inspection.present().edit_copy.expect("admitted copy");
+    copy.label = "Localized action";
+    assert_eq!(control_kind(&copy, None), ButtonKind::Affirmative);
+    copy.activation = None;
+    assert_eq!(control_kind(&copy, None), ButtonKind::Disabled);
 }
 
 pub(super) fn control(
@@ -107,19 +140,13 @@ pub(super) fn control_face(
     icon: Option<Icon>,
     cx: &Context<Host>,
 ) -> Stateful<Div> {
+    let kind = control_kind(&item, icon);
     let Control {
         id,
         label,
         state,
         activation,
     } = item;
-    let kind = if activation.is_none() {
-        ButtonKind::Disabled
-    } else if matches!(state, State::Selected(true)) {
-        ButtonKind::Selected
-    } else {
-        ButtonKind::Normal
-    };
     let button =
         button(tab_navigation, cx, p, id, label, kind).when_some(activation, |el, intent| {
             if intent.is_document() {

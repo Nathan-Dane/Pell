@@ -199,7 +199,7 @@ impl Host {
                                         p,
                                         id,
                                         label,
-                                        ButtonKind::Normal,
+                                        ButtonKind::Affirmative,
                                     )
                                     .child(label);
                                     row.child(self.modal_action(

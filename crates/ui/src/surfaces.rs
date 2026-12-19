@@ -1,7 +1,7 @@
 //! Paint portable surface recipes onto existing GPUI elements.
 use super::Palette;
 use gpui::{BoxShadow, Hsla, Styled, px, rgb};
-use pell_design::appearance::{Color, Material, SurfaceRecipe, SurfaceRole};
+use pell_design::appearance::{Color, ControlRecipe, Material, Stroke, SurfaceRecipe, SurfaceRole};
 use pell_platform::{Backdrop, Surface};
 
 pub(crate) fn recipe(p: Palette, role: SurfaceRole) -> SurfaceRecipe {
@@ -16,10 +16,25 @@ pub(crate) fn recipe(p: Palette, role: SurfaceRole) -> SurfaceRecipe {
     theme.surface(role)
 }
 
-fn color(value: Color) -> Hsla {
+pub(super) fn color(value: Color) -> Hsla {
     let mut rgba = rgb(value.rgb);
     rgba.a = value.alpha;
     rgba.into()
+}
+
+fn contour(stroke: Stroke) -> BoxShadow {
+    // Paint the edge without reserving layout space.
+    BoxShadow::new(px(0.), px(0.), color(stroke.color))
+        .spread_radius(px(stroke.width))
+        .inset()
+}
+
+pub(super) fn paint_control<E: Styled>(element: E, recipe: ControlRecipe) -> E {
+    element
+        .bg(color(recipe.fill))
+        .text_color(color(recipe.foreground))
+        .rounded(px(recipe.radius))
+        .shadow(recipe.border.into_iter().map(contour).collect())
 }
 
 pub(crate) fn paint<E: Styled>(element: E, recipe: SurfaceRecipe) -> E {
@@ -32,12 +47,7 @@ pub(crate) fn paint<E: Styled>(element: E, recipe: SurfaceRecipe) -> E {
         );
     }
     if let Some(stroke) = recipe.border {
-        // An inset shadow paints the contour without reserving layout space.
-        shadows.push(
-            BoxShadow::new(px(0.), px(0.), color(stroke.color))
-                .spread_radius(px(stroke.width))
-                .inset(),
-        );
+        shadows.push(contour(stroke));
     }
     element
         .bg(color(recipe.fill))
@@ -50,8 +60,25 @@ mod tests {
     use super::*;
     use gpui::div;
     use pell_design::appearance::{
-        BorderPolicy, ColorScheme, ElevationPolicy, ShapeProfile, Theme, Underlay,
+        BorderPolicy, ColorScheme, ControlRole, ElevationPolicy, ShapeProfile, Theme, Underlay,
     };
+
+    #[test]
+    fn control_contour_preserves_the_reserved_focus_border_and_padding() {
+        let theme = Theme {
+            borders: BorderPolicy::HighContrast,
+            ..Theme::default()
+        };
+        let face = theme.control(ControlRole::Affirmative);
+        let base = || div().border_2().px_2();
+        let mut baseline = base();
+        let mut painted = paint_control(base(), face);
+        let style = painted.style();
+        assert_eq!(style.border_widths, baseline.style().border_widths);
+        assert_eq!(style.padding, baseline.style().padding);
+        let shadows = style.box_shadow.as_deref().expect("control paint list");
+        assert!(matches!(shadows, [edge] if edge.inset && edge.spread_radius == px(1.)));
+    }
 
     #[test]
     fn surface_roles_paint_their_recipes_in_both_themes() {

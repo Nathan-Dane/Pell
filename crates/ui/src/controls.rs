@@ -3,7 +3,9 @@ use gpui::{
     Context, Div, FocusHandle, FontWeight, Role, Stateful, Toggled, Window, div, prelude::*, px,
     rgb,
 };
-use pell_design::appearance::{ControlRecipe, MENU_ROW_HEIGHT, MENU_ROW_PADDING};
+use pell_design::appearance::{
+    COARSE_MENU_ROW_HEIGHT, ControlRecipe, MENU_ROW_HEIGHT, MENU_ROW_PADDING,
+};
 use pell_views::presentation::{Control, State};
 
 pub(super) use pell_design::appearance::ControlRole as ButtonKind;
@@ -12,6 +14,33 @@ const BUTTON_BORDER: f32 = 2.;
 pub(super) const BUTTON_PADDING: f32 = 9.;
 pub(super) const BUTTON_HORIZONTAL_INSET: f32 = 2. * (BUTTON_BORDER + BUTTON_PADDING);
 pub(super) const BUTTON_GAP: f32 = 2.;
+
+const MENU_LINE_HEIGHT: f32 = 20.;
+
+#[derive(Clone, Copy)]
+pub(super) struct MenuStyle {
+    pub palette: Palette,
+    pub row_height: gpui::Pixels,
+    pub file_line_height: gpui::Pixels,
+}
+
+impl MenuStyle {
+    pub(super) fn new(palette: Palette, pointer: pell_platform::PrimaryPointer) -> Self {
+        use pell_platform::PrimaryPointer::{Coarse, Unknown};
+        let (height, file_line_height) = match pointer {
+            Coarse => (COARSE_MENU_ROW_HEIGHT, MENU_LINE_HEIGHT),
+            Unknown => (
+                MENU_ROW_HEIGHT,
+                pell_design::appearance::type_size::CONTROL * 1.28,
+            ),
+        };
+        Self {
+            palette,
+            row_height: px(height),
+            file_line_height: px(file_line_height),
+        }
+    }
+}
 
 fn checkbox_glyph_radius(control_radius: f32) -> gpui::Pixels {
     px(control_radius * (5. / pell_design::CONTROL_RADIUS))
@@ -120,30 +149,55 @@ pub(super) fn menu_row(
     kind: ButtonKind,
     focus: &FocusHandle,
 ) -> Stateful<Div> {
-    const VERTICAL_INSET: f32 = 4.;
-    const LINE_HEIGHT: f32 = MENU_ROW_HEIGHT - 2. * VERTICAL_INSET;
-    const { assert!(MENU_ROW_HEIGHT == 28. && LINE_HEIGHT == 20.) };
+    styled_menu_row(
+        tab_navigation,
+        cx,
+        MenuStyle::new(p, pell_platform::PrimaryPointer::Unknown),
+        id,
+        label,
+        kind,
+        focus,
+    )
+}
 
-    let face = p.theme.menu_row(kind);
-    button_with_face(false, cx, id, label, kind, face)
-        .w_full()
+pub(super) fn styled_menu_row(
+    tab_navigation: bool,
+    cx: &Context<Host>,
+    menu: MenuStyle,
+    id: &'static str,
+    label: &'static str,
+    kind: ButtonKind,
+    focus: &FocusHandle,
+) -> Stateful<Div> {
+    let face = menu.palette.theme.menu_row(kind);
+    menu_row_geometry(
+        button_with_face(false, cx, id, label, kind, face),
+        menu.row_height,
+    )
+    .when_some(face.focus.filter(|_| tab_navigation), |el, stroke| {
+        el.child(surfaces::menu_focus_cue(
+            focus,
+            face.radius,
+            stroke,
+            BUTTON_BORDER,
+        ))
+    })
+}
+
+pub(super) fn menu_row_geometry(row: Stateful<Div>, min_height: gpui::Pixels) -> Stateful<Div> {
+    const VERTICAL_INSET: f32 = 4.;
+
+    row.w_full()
         .min_w_0()
-        .min_h(px(MENU_ROW_HEIGHT))
+        .min_h(min_height)
         .flex_none()
         .justify_between()
         .gap(px(MENU_ROW_PADDING))
         // The reserved focus border is part of the row's label inset.
         .px(px(MENU_ROW_PADDING - BUTTON_BORDER))
         .py(px(VERTICAL_INSET - BUTTON_BORDER))
-        .line_height(px(LINE_HEIGHT))
-        .when_some(face.focus.filter(|_| tab_navigation), |el, stroke| {
-            el.child(surfaces::menu_focus_cue(
-                focus,
-                face.radius,
-                stroke,
-                BUTTON_BORDER,
-            ))
-        })
+        .whitespace_normal()
+        .line_height(px(MENU_LINE_HEIGHT))
 }
 
 pub(super) fn keyboard_cue(

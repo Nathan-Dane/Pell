@@ -79,6 +79,19 @@ pub fn backdrop(surface: Surface) -> Backdrop {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PrimaryPointer {
+    Unknown,
+    Coarse,
+}
+
+/// Report coarse only when the backend identifies the primary pointer as coarse.
+pub fn primary_pointer(_window: &Window) -> PrimaryPointer {
+    // GPUI reports input events, and the Windows caption adapter reports frame
+    // geometry. Neither supplies a classification for the primary pointer.
+    PrimaryPointer::Unknown
+}
+
 /// Native decorations remain in charge outside supported full-client backends.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Caption {

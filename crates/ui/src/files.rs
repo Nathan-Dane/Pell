@@ -3,7 +3,8 @@ mod placement;
 
 use super::{ButtonKind, Host, Palette, Screen, controls, surfaces};
 use gpui::{
-    Bounds, Context, Div, FocusHandle, Pixels, Role, Window, div, point, prelude::*, px, rgb, size,
+    Bounds, Context, Div, FocusHandle, Pixels, Role, ScrollHandle, Size, Window, div, point,
+    prelude::*, px, rgb, size,
 };
 use pell_design::appearance::{BorderRole, MENU_GROUP_GAP, MENU_ROW_PADDING};
 use pell_views::operations::{
@@ -14,6 +15,7 @@ use pell_views::presentation::{
     Intent,
     files::{Opened, labels as text},
 };
+use std::cell::Cell;
 
 pub(super) struct Panel {
     pub focus: FocusHandle,
@@ -21,6 +23,38 @@ pub(super) struct Panel {
     actions: [FocusHandle; 3],
     menu: FileMenu,
     previous_was_file: bool,
+    reading: FocusHandle,
+    scroll: ScrollHandle,
+    revealed: Cell<Option<ActionReveal>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ActionReveal {
+    item: usize,
+    viewport: Size<Pixels>,
+    generation: u64,
+}
+
+fn reveal_action(
+    previous: &Cell<Option<ActionReveal>>,
+    focused: Option<ActionReveal>,
+    pressing: bool,
+) -> Option<usize> {
+    let before = previous.replace(focused);
+    focused
+        .filter(|&action| before != Some(action) && !pressing)
+        .map(|action| action.item)
+}
+
+fn reading_offset(key: &str, offset: Pixels, page: Pixels, limit: Pixels) -> Option<Pixels> {
+    let next = match key {
+        "pageup" => offset + page,
+        "pagedown" => offset - page,
+        "home" => px(0.),
+        "end" => -limit,
+        _ => return None,
+    };
+    Some(next.clamp(-limit, px(0.)))
 }
 
 pub(super) const FILE_BUTTON: super::ControlId = ("file-state", 0);
@@ -111,6 +145,9 @@ impl Host {
             menu,
             previous_was_file: self.file_button_focused(window),
             previous: window.focused(cx).unwrap_or_else(|| self.focus.clone()),
+            reading: cx.focus_handle().tab_stop(false),
+            scroll: ScrollHandle::new(),
+            revealed: Cell::new(None),
         });
         window.focus(&focus, cx);
         cx.notify();
@@ -351,8 +388,24 @@ impl Host {
             } else {
                 1
             };
+            // A one-row menu can cycle back to the same action after scrolling.
+            panel.revealed.set(None);
             window.focus(handles[(current + step) % handles.len()], cx);
             self.tab_navigation = true;
+            cx.notify();
+        } else if !key.modifiers.modified()
+            && panel.scroll.max_offset().y > px(0.)
+            && let Some(y) = reading_offset(
+                &key.key,
+                panel.scroll.offset().y,
+                panel.scroll.bounds().size.height,
+                panel.scroll.max_offset().y,
+            )
+        {
+            // Reading moves focus off the action so Enter cannot activate a row
+            // that has scrolled out of view. Tab returns to the action loop.
+            window.focus(&panel.reading, cx);
+            panel.scroll.set_offset(point(px(0.), y));
             cx.notify();
         } else {
             return;
@@ -418,6 +471,26 @@ impl Host {
             _ => None,
         };
         let client = window.viewport_size();
+        let commands = self.panel_commands(menu, target).collect::<Vec<_>>();
+        let focused = if phase.is_busy() {
+            None
+        } else {
+            commands
+                .iter()
+                .map(|command| &panel.actions[command.index()])
+                .chain(std::iter::once(&panel.focus))
+                .position(|handle| handle.is_focused(window))
+                .map(|index| ActionReveal {
+                    item: usize::from(details.is_some()) + index,
+                    viewport: client,
+                    generation: id,
+                })
+        };
+        if let Some(item) = reveal_action(&panel.revealed, focused, self.modal_press.is_some()) {
+            // GPUI measures the current children and scrolls to the requested
+            // row in prepaint, before it registers the row's pointer targets.
+            panel.scroll.scroll_to_item(item);
+        }
         let chrome = self.chrome(window);
         let fit = placement::Fit::new(
             client,
@@ -425,15 +498,14 @@ impl Host {
             trailing,
             caption_bounds(self.caption, chrome, client.width),
         );
-        let message = feedback(
-            phase,
-            self.panel_commands(menu, target)
-                .any(|item| item == FileCommand::SaveAs),
-        );
+        let message = feedback(phase, commands.contains(&FileCommand::SaveAs));
         let failed = matches!(phase, FilePhase::Failed { .. });
         let divider = p.theme.border(BorderRole::Divider);
         let card = super::modal::menu_card(("file", id), p)
+            .track_scroll(&panel.scroll)
+            .track_focus(&panel.reading)
             .role(Role::Dialog)
+            .aria_keyshortcuts("PageUp PageDown Home End")
             .aria_label(if trailing || self.dialog.is_some() {
                 text::TITLE
             } else if details.is_some() {
@@ -489,7 +561,8 @@ impl Host {
             })
             .when(!phase.is_busy(), |el| {
                 el.children(
-                    self.panel_commands(menu, target)
+                    commands
+                        .into_iter()
                         .map(|command| action(command.id(), command.label(), Some(command))),
                 )
                 .child(action("cancel", text::CANCEL, None))
@@ -553,6 +626,52 @@ impl Panel {
             self.menu
         }
     }
+}
+
+#[test]
+fn file_card_reveals_cancel_on_open_and_follows_focus_and_resize() {
+    let previous = Cell::new(None);
+    // Details are the first child, followed by Save As and Cancel.
+    let cancel = ActionReveal {
+        item: 2,
+        viewport: size(px(430.), px(390.)),
+        generation: 1,
+    };
+    let save = ActionReveal { item: 1, ..cancel };
+    assert_eq!(reveal_action(&previous, Some(cancel), false), Some(2));
+    assert_eq!(reveal_action(&previous, Some(save), false), Some(1));
+    assert_eq!(reveal_action(&previous, Some(cancel), false), Some(2));
+    assert_eq!(reveal_action(&previous, Some(cancel), false), None);
+
+    let resized = ActionReveal {
+        viewport: size(px(630.), px(430.)),
+        ..cancel
+    };
+    assert_eq!(reveal_action(&previous, Some(resized), false), Some(2));
+    assert_eq!(reveal_action(&previous, None, false), None);
+    assert_eq!(reveal_action(&previous, Some(resized), false), Some(2));
+    assert_eq!(reveal_action(&previous, Some(save), true), None);
+    assert_eq!(reveal_action(&previous, Some(save), false), None);
+}
+
+#[test]
+fn keyboard_can_page_through_a_destination_taller_than_the_menu() {
+    let page = px(320.);
+    let limit = px(1150.);
+    for (key, offset, expected) in [
+        ("pageup", -1100., -780.),
+        ("pageup", -100., 0.),
+        ("pagedown", -100., -420.),
+        ("pagedown", -1000., -1150.),
+        ("home", -1150., 0.),
+        ("end", 0., -1150.),
+    ] {
+        assert_eq!(
+            reading_offset(key, px(offset), page, limit),
+            Some(px(expected))
+        );
+    }
+    assert_eq!(reading_offset("enter", px(0.), page, limit), None);
 }
 
 fn file_row_kind(command: Option<FileCommand>) -> ButtonKind {

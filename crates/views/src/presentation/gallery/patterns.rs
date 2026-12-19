@@ -3,6 +3,7 @@ use crate::{en, presentation::field};
 use std::{borrow::Cow, sync::Arc};
 
 mod conflict;
+mod recovery;
 pub use conflict::{COPY_NAME_BYTES, COPY_NAME_EMPTY, COPY_NAME_ERROR, COPY_NAME_LABEL};
 
 /// Alternate labels of the same control, for reserving space across retries.
@@ -36,6 +37,7 @@ pub enum DraftId {
     Harbor,
     Island,
     Untitled,
+    Lighthouse,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,6 +85,7 @@ pub enum Action {
     RequestDiscard(DraftId),
     ConfirmDiscard(DraftId),
     RetryRead,
+    RetryCheckpoint,
     Done,
 }
 
@@ -110,6 +113,7 @@ pub struct View {
     pub title: &'static str,
     pub message: &'static str,
     pub error: Option<&'static str>,
+    pub notice: Option<&'static str>,
     pub file_name: Option<&'static str>,
     pub versions: Cow<'static, [conflict::Version]>,
     pub proposed_copy_name: Option<&'static str>,
@@ -120,12 +124,57 @@ pub struct View {
 }
 
 impl View {
+    pub fn heading_summary(&self) -> &'static str {
+        match self.state {
+            State::Conflict => conflict::SUMMARY,
+            State::SaveFailed => conflict::SAVE_FAILED_SUMMARY,
+            _ => self.message,
+        }
+    }
+
+    pub fn error_summary(&self) -> Option<&'static str> {
+        self.error.map(|error| {
+            if self.state == State::SaveFailed {
+                conflict::READ_ONLY_FOLDER
+            } else {
+                error
+            }
+        })
+    }
+
+    pub fn keep_both_hint(&self) -> Option<&'static str> {
+        matches!(self.state, State::Comparison { save_failed: false })
+            .then_some(conflict::KEEP_BOTH)
+    }
+
+    pub fn scroll_hint(&self, above: bool, below: bool) -> Option<&'static str> {
+        match (above, below) {
+            (true, true) => Some(recovery::MORE_BOTH_WAYS),
+            (true, false) => Some(recovery::MORE_ABOVE),
+            (false, true) => Some(self.version_scroll_hint(false)),
+            (false, false) => None,
+        }
+    }
+
+    pub fn is_recovery_list(&self) -> bool {
+        matches!(self.state, State::Recovery | State::Unreadable)
+    }
+
     pub fn version_scroll_hint(&self, stacked_comparison: bool) -> &'static str {
         if stacked_comparison {
             conflict::SCROLL_FOR_EDITS
         } else {
             conflict::SCROLL_HINT
         }
+    }
+
+    pub fn comparison_resolution(&self) -> Option<(&'static str, &'static str)> {
+        (matches!(self.state, State::Comparison { .. })
+            && self
+                .choices
+                .iter()
+                .any(|choice| choice.decision.id() == Action::UseDisk))
+        .then_some((conflict::KEEP_ONE_TITLE, conflict::KEEP_ONE_MESSAGE))
     }
 
     fn add_loss_choices(&mut self, generation: &Arc<()>) {
@@ -165,6 +214,9 @@ pub struct Example {
     sample: Sample,
     state: Option<State>,
     drafts: Vec<RecoveryDraft>,
+    read_failed: bool,
+    checkpoint_failed: bool,
+    checkpoint_retried: bool,
     saved_copy_name: Option<String>,
     generation: Arc<()>,
 }
@@ -179,6 +231,9 @@ impl Example {
             sample,
             state: None,
             drafts,
+            read_failed: sample == Sample::Unreadable,
+            checkpoint_failed: sample == Sample::Recovery,
+            checkpoint_retried: false,
             saved_copy_name: None,
             generation: Arc::new(()),
         };
@@ -190,13 +245,14 @@ impl Example {
         match self.sample {
             Sample::Conflict => State::Conflict,
             Sample::SaveFailed => State::SaveFailed,
-            Sample::Unreadable => State::Unreadable,
-            Sample::Recovery if !self.drafts.is_empty() => State::Recovery,
-            Sample::Recovery | Sample::Empty => State::Empty,
+            Sample::Unreadable if self.read_failed => State::Unreadable,
+            Sample::Recovery | Sample::Unreadable if !self.drafts.is_empty() => State::Recovery,
+            Sample::Recovery | Sample::Unreadable | Sample::Empty => State::Empty,
         }
     }
 
     pub fn reopen(&mut self) {
+        self.checkpoint_retried = false;
         self.saved_copy_name = None;
         self.generation = Arc::new(());
         self.state = Some(self.initial());
@@ -213,7 +269,7 @@ impl Example {
         let state = self.state?;
         let (title, message, preferred_focus) = match state {
             State::Conflict => (conflict::TITLE, copy::UNSAVED, Cancel),
-            State::SaveFailed => (copy::NAME, copy::UNSAVED, SaveAs),
+            State::SaveFailed => (conflict::SAVE_FAILED_TITLE, copy::UNSAVED, SaveAs),
             State::Comparison { .. } => (conflict::COMPARE_TITLE, conflict::COMPARE_SUMMARY, Back),
             State::KeepOne => (conflict::KEEP_ONE_TITLE, conflict::KEEP_ONE_MESSAGE, Back),
             State::ConfirmUseDisk { .. } => {
@@ -230,8 +286,7 @@ impl Example {
                 conflict::REPLACED_DISK_MESSAGE,
                 Done,
             ),
-            State::Recovery => (copy::RECOVERY, copy::DRAFTS_NOTICE, Close),
-            State::Unreadable => (copy::RECOVERY, copy::DRAFTS_NOTICE, RetryRead),
+            State::Recovery | State::Unreadable => (copy::RECOVERY, copy::DRAFTS_NOTICE, Close),
             State::Empty => (copy::RECOVERY, copy::EMPTY, Done),
             State::ConfirmDiscard(_) => (copy::DISCARD_TITLE, copy::DISCARD_WARNING, Cancel),
             State::Restored(_) => (copy::RESTORED, copy::COPY_NOTICE, Done),
@@ -242,6 +297,9 @@ impl Example {
             message,
             preferred_focus,
             error: None,
+            notice: self
+                .checkpoint_retried
+                .then_some(recovery::CHECKPOINT_SUCCEEDED),
             file_name: None,
             versions: Cow::Borrowed(&[]),
             proposed_copy_name: None,
@@ -252,6 +310,7 @@ impl Example {
         if matches!(
             state,
             State::Conflict
+                | State::SaveFailed
                 | State::Comparison { .. }
                 | State::KeepOne
                 | State::ConfirmUseDisk { .. }
@@ -315,14 +374,28 @@ impl Example {
                 };
                 view.add(generation, Done, copy::DONE, copy::DONE);
             }
-            State::Recovery | State::Unreadable => {
-                view.add(generation, Close, copy::CLOSE, copy::CLOSE);
+            State::Recovery | State::Unreadable | State::Empty => {
+                if state == State::Empty {
+                    view.add(generation, Done, copy::DONE, copy::DONE);
+                } else {
+                    view.add(generation, Close, copy::CLOSE, copy::CLOSE);
+                }
                 if state == State::Unreadable {
-                    view.error = Some(copy::UNREADABLE);
+                    view.error = Some(recovery::PARTIAL_READ);
                     if self.drafts.is_empty() {
+                        view.error = Some(copy::UNREADABLE);
+                        view.title = recovery::UNREADABLE_TITLE;
                         view.message = copy::NONE_READABLE;
                     }
                     view.add(generation, RetryRead, copy::RETRY, copy::RETRY_READ);
+                } else if self.checkpoint_failed {
+                    view.error = Some(recovery::CHECKPOINT_FAILED);
+                    view.add(
+                        generation,
+                        RetryCheckpoint,
+                        recovery::RETRY_CHECKPOINT,
+                        recovery::RETRY_CHECKPOINT,
+                    );
                 }
                 for &draft in &self.drafts {
                     view.drafts.push(draft);
@@ -348,18 +421,20 @@ impl Example {
                     .expect("displayed draft");
                 view.drafts.push(draft);
                 if state == State::ConfirmDiscard(id) {
+                    if id == DraftId::Untitled {
+                        view.message = recovery::DISCARDED_UNSAVED_WARNING;
+                    }
                     view.add(generation, Cancel, en::CANCEL, en::CANCEL);
                     view.add(
                         generation,
                         ConfirmDiscard(id),
-                        en::DISCARD,
-                        copy::draft_action(en::DISCARD, draft),
+                        recovery::DISCARD_DRAFT,
+                        copy::draft_action(recovery::DISCARD_DRAFT, draft),
                     );
                 } else {
                     view.add(generation, Done, copy::DONE, copy::DONE);
                 }
             }
-            State::Empty => view.add(generation, Done, copy::DONE, copy::DONE),
         }
         Some(view)
     }
@@ -376,6 +451,7 @@ impl Example {
             return false;
         }
         self.generation = Arc::new(());
+        self.checkpoint_retried = decision.action == Action::RetryCheckpoint;
         self.state = match decision.action {
             Action::Cancel if matches!(self.state, Some(State::ConfirmDiscard(_))) => {
                 Some(self.initial())
@@ -424,7 +500,15 @@ impl Example {
             Action::ConfirmUseDisk => Some(State::KeptDisk),
             Action::ConfirmReplaceDisk => Some(State::KeptEdits),
             Action::SaveCopy => unreachable!("copy requires a filename"),
-            Action::RetryRead => Some(State::Unreadable),
+            Action::RetryRead => {
+                self.read_failed = false;
+                self.drafts.push(recovery::LIGHTHOUSE);
+                Some(self.initial())
+            }
+            Action::RetryCheckpoint => {
+                self.checkpoint_failed = false;
+                Some(self.initial())
+            }
             Action::RestoreCopy(id) => Some(State::Restored(id)),
             Action::RequestDiscard(id) => Some(State::ConfirmDiscard(id)),
             Action::ConfirmDiscard(id) => {

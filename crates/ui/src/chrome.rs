@@ -1,9 +1,11 @@
 //! Platform controls occupy overlay space only. The client always fills the window.
 use super::{
+    Palette,
     frame::{GROUP, IDENTITY, TOP},
-    window_palette,
+    surfaces,
 };
-use gpui::{Div, MouseButton, Pixels, Stateful, Window, div, prelude::*, px, rgb};
+use gpui::{Div, MouseButton, Pixels, Stateful, Window, div, prelude::*, px};
+use pell_design::appearance::SurfaceRole;
 use pell_design::placement;
 use pell_platform::Caption;
 
@@ -131,6 +133,7 @@ pub(super) fn window(
     window: &Window,
     caption: Caption,
     islands: Islands,
+    p: Palette,
 ) -> Div {
     let mut root = div()
         .relative()
@@ -169,29 +172,26 @@ pub(super) fn window(
                 }),
         );
     }
+    let mask = surfaces::paint(div(), surfaces::recipe(p, SurfaceRole::Window));
     if let Caption::Overlay { right, height } = caption {
         return root.child(
-            div()
-                .absolute()
+            mask.absolute()
                 .top_0()
                 .right_0()
                 .w(right)
                 .h(height)
-                .bg(rgb(window_palette(window).paper))
                 .rounded_bl(px(10.))
                 .block_mouse_except_scroll(),
         );
     }
     root.child(
-        div()
-            .absolute()
+        mask.absolute()
             .top_0()
             .left_0()
             .block_mouse_except_scroll()
             .on_any_mouse_down(|_, window, _| window.prevent_default())
             .w(layout.leading)
             .h(layout.depth)
-            .bg(rgb(window_palette(window).paper))
             .rounded_br(px(10.)),
     )
 }

@@ -1,6 +1,5 @@
-use super::{Host, frame, icon::Icon};
+use super::{Host, Palette, frame, icon::Icon};
 use gpui::{Context, Div, FontWeight, Role, Stateful, Toggled, Window, div, prelude::*, px, rgb};
-use pell_design::Palette;
 use pell_views::presentation::{Control, State};
 
 pub(super) const BUTTON_PADDING: f32 = 9.;

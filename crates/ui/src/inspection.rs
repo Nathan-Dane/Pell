@@ -1,5 +1,6 @@
-use super::{Host, Palette, Screen, application, control, island, viewport};
+use super::{Host, Palette, Screen, application, control, island, surfaces, viewport};
 use gpui::{Context, Div, Role, Stateful, div, prelude::*, px, rgb};
+use pell_design::appearance::SurfaceRole;
 use pell_design::placement::INSPECTION;
 use pell_views::presentation::{Inspection, InspectionView, Intent, SourceSpan};
 use std::fmt::Write;
@@ -73,9 +74,7 @@ impl Host {
             .gap_2()
             .items_center()
             .justify_between();
-        let badge = div()
-            .rounded(px(pell_design::ISLAND_RADIUS))
-            .bg(rgb(p.card))
+        let badge = surfaces::paint(div(), surfaces::recipe(p, SurfaceRole::Card))
             .px_3()
             .py_2()
             .text_size(px(pell_design::LABEL_SIZE));

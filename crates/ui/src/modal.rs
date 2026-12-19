@@ -1,10 +1,11 @@
 //! Shared modal surfaces and action guards across redraws and focus changes.
-use super::{Host, Palette};
+use super::{Host, Palette, surfaces};
 use crate::gallery::patterns::Key;
 use gpui::{
     ClickEvent, Context, Div, FocusHandle, KeyDownEvent, KeyboardButton, MouseButton, Stateful,
-    Window, div, prelude::*, px, rgb,
+    Window, div, prelude::*,
 };
+use pell_design::appearance::SurfaceRole;
 use pell_views::operations::FileScope;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,14 +26,18 @@ impl Escape {
 
 /// Callers bound the scroll height and place dialog semantics on the appropriate node.
 pub(super) fn elevated_card(id: impl Into<gpui::ElementId>, p: Palette) -> Stateful<Div> {
-    div()
-        .id(id)
+    scrollable_card(id, p, SurfaceRole::Menu)
+}
+
+pub(super) fn decision_card(id: impl Into<gpui::ElementId>, p: Palette) -> Stateful<Div> {
+    scrollable_card(id, p, SurfaceRole::Dialog)
+}
+
+fn scrollable_card(id: impl Into<gpui::ElementId>, p: Palette, role: SurfaceRole) -> Stateful<Div> {
+    surfaces::paint(div().id(id), surfaces::recipe(p, role))
         .overflow_y_scroll()
         .flex()
         .flex_col()
-        .bg(rgb(p.card))
-        .rounded(px(pell_design::ISLAND_RADIUS))
-        .shadow_md()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

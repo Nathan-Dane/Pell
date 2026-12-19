@@ -56,7 +56,7 @@ pub const DARK: Palette = Palette {
     line: 0x3c4b62,
     accent: 0xabcaff,
     on_accent: 0x142444,
-    focus: 0x91baff,
+    focus: 0xa5c7ff,
     hover: 0x2d394e,
     pressed: 0x354563,
     selected: 0x303f58,

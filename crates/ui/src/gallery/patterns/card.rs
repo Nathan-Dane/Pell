@@ -102,6 +102,9 @@ impl Host {
         let role = match view.state {
             State::Conflict
             | State::SaveFailed
+            | State::Missing
+            | State::StaleCopy
+            | State::ConfirmCopyReplacement
             | State::ConfirmDiscard(_)
             | State::ConfirmUseDisk { .. }
             | State::ConfirmReplaceDisk { .. } => Role::AlertDialog,
@@ -159,7 +162,7 @@ impl Host {
 fn dialog_width(state: State) -> Pixels {
     px(match state {
         State::Recovery | State::Unreadable => 470.,
-        State::Conflict | State::SaveFailed => 458.,
+        State::Conflict | State::SaveFailed | State::Missing => 458.,
         State::Comparison { .. } => 710.,
         _ => 418.,
     })
@@ -186,26 +189,56 @@ fn gallery_shell_uses_the_study_widths() {
     );
 }
 
+fn attention_mark(state: State, has_error: bool, p: Palette) -> (&'static str, u32) {
+    use State::*;
+    match state {
+        Recovery | Empty if !has_error => ("\u{21b6}", p.accent),
+        Restored(_) => ("\u{21b6}", p.accent),
+        Comparison { .. } => ("\u{21c4}", p.accent),
+        CopyName { .. } | KeptBoth | KeptDisk | KeptEdits => ("\u{25a4}", p.accent),
+        SavedCopy | LeaveCompleted(_) => ("\u{2713}", p.accent),
+        ConfirmDiscard(_)
+        | ConfirmUseDisk { .. }
+        | ConfirmReplaceDisk { .. }
+        | ConfirmCopyReplacement
+        | SaveFailed
+        | Missing
+        | StaleCopy
+        | ModifiedAfterSave => ("!", p.danger),
+        _ => ("!", p.quiet),
+    }
+}
+
+#[test]
+fn gallery_file_states_use_semantic_marks_in_both_schemes() {
+    use pell_design::appearance::ColorScheme;
+    for scheme in [ColorScheme::Light, ColorScheme::Dark] {
+        let p = Palette::for_scheme(scheme);
+        assert_eq!(
+            attention_mark(State::SavedCopy, false, p),
+            ("\u{2713}", p.accent)
+        );
+        for state in [
+            State::SaveFailed,
+            State::Missing,
+            State::StaleCopy,
+            State::ModifiedAfterSave,
+        ] {
+            assert_eq!(attention_mark(state, false, p), ("!", p.danger));
+        }
+    }
+}
+
 impl Card<'_, '_> {
     fn title(&self) -> Div {
-        use State::*;
-        let (symbol, ink) = match self.view.state {
-            Recovery | Empty if self.view.error.is_none() => ("\u{21b6}", self.p.accent),
-            Restored(_) => ("\u{21b6}", self.p.accent),
-            Comparison { .. } => ("\u{21c4}", self.p.accent),
-            CopyName { .. } | KeptBoth | KeptDisk | KeptEdits => ("\u{25a4}", self.p.accent),
-            ConfirmDiscard(_) | ConfirmUseDisk { .. } | ConfirmReplaceDisk { .. } => {
-                ("!", self.p.danger)
-            }
-            _ => ("!", self.p.quiet),
-        };
+        let (symbol, ink) = attention_mark(self.view.state, self.view.error.is_some(), self.p);
         decision::attention_heading(
             self.p,
             self.view.title,
             self.view.heading_summary(),
             self.view
                 .file_name
-                .filter(|_| matches!(self.view.state, Comparison { .. })),
+                .filter(|_| matches!(self.view.state, State::Comparison { .. })),
             div()
                 .text_size(px(24.))
                 .text_color(rgb(ink))
@@ -217,11 +250,12 @@ impl Card<'_, '_> {
         let list = self.view.is_recovery_list();
         let versions = !self.view.versions.is_empty();
         let mut elements = Vec::new();
-        if let Some(name) = self
-            .view
-            .file_name
-            .filter(|_| !matches!(self.view.state, State::Comparison { .. }))
-        {
+        if let Some(name) = self.view.destination.clone().or_else(|| {
+            self.view
+                .file_name
+                .filter(|_| !matches!(self.view.state, State::Comparison { .. }))
+                .map(str::to_owned)
+        }) {
             elements.push(
                 self.object_card()
                     .flex_none()
@@ -230,12 +264,21 @@ impl Card<'_, '_> {
                     .into_any_element(),
             );
         }
+        if let Some(action) = self.view.pending_action {
+            elements.push(
+                div()
+                    .flex_none()
+                    .text_color(rgb(self.p.quiet))
+                    .child(gpui::text!(id = "pending-action", action))
+                    .into_any_element(),
+            );
+        }
         if let Some(field) = &self.gallery.copy_name {
-            use pell_views::presentation::COPY_NAME_LABEL;
+            let label = self.view.copy_name_label;
             let face = crate::field::TextField::element(
                 field,
                 "proposed-copy-name",
-                COPY_NAME_LABEL,
+                label,
                 self.p,
                 self.host.tab_navigation,
                 self.cx,
@@ -245,7 +288,7 @@ impl Card<'_, '_> {
                 .flex_none()
                 .flex_col()
                 .gap(px(4.))
-                .child(gpui::Text::new_inaccessible(COPY_NAME_LABEL.into()));
+                .child(gpui::Text::new_inaccessible(label.into()));
             field_row = field_row.child(face);
             if self.reveal == Some(Key::CopyName) {
                 field_row = reveal_child(field_row, 1, &self.gallery.scroll);
@@ -306,6 +349,14 @@ impl Card<'_, '_> {
                     })
                     .into_any_element(),
             );
+        }
+        if self
+            .view
+            .choices
+            .iter()
+            .any(|choice| file_state_body_action(choice.decision.id()))
+        {
+            elements.push(self.body_actions(None).into_any_element());
         }
         let draft_start = elements.len();
         for draft in &self.view.drafts {
@@ -523,6 +574,7 @@ impl Card<'_, '_> {
             action != Action::RetryRead
                 && draft_action(action).is_none()
                 && !self.is_comparison_resolution(action)
+                && !file_state_body_action(action)
         });
         let (slot, exit) = actions.next().expect("safe exit");
         decision::footer(
@@ -574,7 +626,10 @@ impl Card<'_, '_> {
             .enumerate()
             .filter(|(_, c)| match draft {
                 Some(id) => draft_action(c.decision.id()) == Some(id),
-                None => self.is_comparison_resolution(c.decision.id()),
+                None => {
+                    self.is_comparison_resolution(c.decision.id())
+                        || file_state_body_action(c.decision.id())
+                }
             })
             .enumerate()
         {
@@ -647,6 +702,10 @@ impl Card<'_, '_> {
     }
 }
 
+fn file_state_body_action(action: Action) -> bool {
+    matches!(action, Action::AlternateLocation | Action::SimulateEdit)
+}
+
 fn draft_action(action: Action) -> Option<DraftId> {
     match action {
         Action::RestoreCopy(id) | Action::RequestDiscard(id) => Some(id),
@@ -668,7 +727,8 @@ impl ActionIcon {
             Action::RequestDiscard(_)
             | Action::ConfirmDiscard(_)
             | Action::ConfirmUseDisk
-            | Action::ConfirmReplaceDisk => Some(Self::Trash),
+            | Action::ConfirmReplaceDisk
+            | Action::ConfirmCopyReplacement => Some(Self::Trash),
             Action::SaveAs => Some(Self::Copy),
             _ => None,
         }
@@ -770,12 +830,13 @@ fn scroll_body(scroll: &ScrollHandle, key: &gpui::Keystroke) -> bool {
 
 fn choice_kind(action: Action) -> ButtonKind {
     match action {
-        Action::SaveAs | Action::SaveCopy => ButtonKind::Affirmative,
+        Action::SaveAs | Action::SaveCopy | Action::ContinueLeave => ButtonKind::Affirmative,
         Action::RestoreCopy(_) => ButtonKind::InlineAffirmative,
-        Action::RequestDiscard(_) => ButtonKind::Quiet,
-        Action::ConfirmDiscard(_) | Action::ConfirmUseDisk | Action::ConfirmReplaceDisk => {
-            ButtonKind::Discard
-        }
+        Action::RequestDiscard(_) | Action::SimulateEdit => ButtonKind::Quiet,
+        Action::ConfirmDiscard(_)
+        | Action::ConfirmUseDisk
+        | Action::ConfirmReplaceDisk
+        | Action::ConfirmCopyReplacement => ButtonKind::Discard,
         Action::Cancel
         | Action::Compare
         | Action::Back
@@ -785,6 +846,8 @@ fn choice_kind(action: Action) -> ButtonKind {
         | Action::Close
         | Action::RetryRead
         | Action::RetryCheckpoint
+        | Action::RequestLeave(_)
+        | Action::AlternateLocation
         | Action::Done => ButtonKind::Normal,
     }
 }
@@ -816,6 +879,8 @@ fn gallery_copy_actions_keep_their_intent_across_save_retry() {
     );
     assert_eq!(choice_kind(Action::Cancel), ButtonKind::Normal);
     assert_eq!(choice_kind(Action::SaveCopy), ButtonKind::Affirmative);
+    assert_eq!(choice_kind(Action::SimulateEdit), ButtonKind::Quiet);
+    assert_eq!(choice_kind(Action::AlternateLocation), ButtonKind::Normal);
     for action in [Action::UseDisk, Action::ReplaceDisk, Action::Back] {
         assert_eq!(choice_kind(action), ButtonKind::Normal);
     }

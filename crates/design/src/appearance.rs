@@ -261,21 +261,22 @@ impl Theme {
         use BorderPolicy::*;
         use BorderRole::*;
 
-        let alpha = match (self.borders, role) {
-            (Subtle, Surface | Entity) => 0.08,
-            (Subtle, Overlay | Control | Divider) => 0.14,
-            (Subtle | Minimal, Field) => 0.51,
-            (Defined, Surface | Entity | Divider) => 0.30,
-            (Defined, Control) => 0.40,
-            (Defined, Overlay | Field) => 0.52,
+        let palette = self.palette();
+        let ink = |alpha| Color::new(palette.ink, alpha);
+        let color = match (self.borders, role) {
+            // Opaque field boundaries preserve contrast in both sRGB and
+            // linear-light compositing.
+            (Subtle | Minimal, Field) => Color::opaque(palette.quiet),
+            (Defined, Field) | (HighContrast, _) => Color::opaque(palette.ink),
+            (Subtle, Surface | Entity) => ink(0.08),
+            (Subtle, Overlay | Control | Divider) => ink(0.14),
+            (Defined, Surface | Entity | Divider) => ink(0.30),
+            (Defined, Control) => ink(0.40),
+            (Defined, Overlay) => ink(0.52),
             (Minimal, Surface | Control | Entity) => return None,
-            (Minimal, Overlay | Divider) => 0.14,
-            (HighContrast, _) => 1.,
+            (Minimal, Overlay | Divider) => ink(0.14),
         };
-        Some(Stroke {
-            color: Color::new(self.palette().ink, alpha),
-            width: 1.,
-        })
+        Some(Stroke { color, width: 1. })
     }
 
     /// The adapter decides when keyboard focus should be shown.

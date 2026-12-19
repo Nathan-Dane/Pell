@@ -191,7 +191,8 @@ fn field_boundary_has_contrast_in_every_border_policy() {
             };
             let field = theme.surface(SurfaceRole::Field);
             let stroke = field.border.expect("field boundary");
-            contrast(composite(stroke.color, field.fill.rgb), field.fill.rgb, 3.);
+            assert_eq!(stroke.color.alpha, 1.);
+            contrast(stroke.color.rgb, field.fill.rgb, 3.);
         }
     }
 }

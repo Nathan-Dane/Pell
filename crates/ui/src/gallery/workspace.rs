@@ -1,6 +1,8 @@
 //! Native gallery binding for one synthetic document collection.
 mod files;
+mod finder;
 mod glyph;
+mod reading;
 mod strip;
 
 use super::super::{
@@ -8,12 +10,13 @@ use super::super::{
     chrome::{Chrome, WorkspaceIslands},
     controls, heading, island, modal, viewport,
 };
-use files::{Files, FilesMode};
+use files::{Panel, PanelMode, Resize};
+use finder::{Control as FindControl, Search};
 use gpui::{
     ClickEvent, Context, Div, FocusHandle, FontWeight, KeyDownEvent, KeyboardButton, MouseButton,
     Pixels, Role, ScrollHandle, Size, Stateful, Window, div, prelude::*, px,
 };
-use pell_design::placement::{GROUP, TOP, workspace};
+use pell_design::placement::{GROUP, TOP, panels, workspace};
 use pell_platform::Caption;
 use pell_views::presentation::gallery_documents::{
     self as docs, Collection, Decision, DocumentId, Focus, Row, Sample, View,
@@ -38,6 +41,7 @@ enum Key {
     DismissFiles,
     FilesReset,
     Splitter,
+    Find(FindControl),
 }
 
 #[derive(Clone)]
@@ -51,12 +55,13 @@ enum Action {
     OpenFiles,
     DismissFiles,
     RevealFileClose(DocumentId),
+    Find(finder::copy::Intent),
 }
 
-fn header_dismissal(overflow: bool, files: FilesMode) -> Option<(Key, Action)> {
+fn header_dismissal(overflow: bool, files: PanelMode) -> Option<(Key, Action)> {
     if overflow {
         Some((Key::Dismiss, Action::DismissOverflow))
-    } else if files == FilesMode::Sheet {
+    } else if files == PanelMode::Sheet {
         Some((Key::DismissFiles, Action::DismissFiles))
     } else {
         None
@@ -68,6 +73,7 @@ enum Destination {
     AfterOverflow,
     Files,
     AfterFiles,
+    Find(FindControl),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -89,7 +95,7 @@ fn update_reveal(last: &mut Option<Reveal>, next: Option<Reveal>) -> Option<Key>
 fn surface_accepts(
     confirming: bool,
     overflow: bool,
-    files: FilesMode,
+    files: PanelMode,
     empty: bool,
     key: Key,
 ) -> bool {
@@ -100,13 +106,13 @@ fn surface_accepts(
         return matches!(key, Key::Dismiss | Key::Row(_));
     }
     if collection_row(key) || key == Key::DismissFiles {
-        return files != FilesMode::Closed;
+        return files != PanelMode::Closed;
     }
     match key {
         Key::Cancel | Key::Discard | Key::Dismiss => false,
-        Key::Splitter => files == FilesMode::Dock,
-        Key::FilesReset => files != FilesMode::Closed && empty,
-        _ => files != FilesMode::Sheet,
+        Key::Splitter => files == PanelMode::Dock,
+        Key::FilesReset => files != PanelMode::Closed && empty,
+        _ => files != PanelMode::Sheet,
     }
 }
 
@@ -160,7 +166,12 @@ struct Press {
 
 pub(crate) struct Workspace {
     documents: Collection,
-    files: Files,
+    files: Panel,
+    files_open: bool,
+    panel_resize: Option<Resize>,
+    search: Search,
+    editor_bounds: Option<panels::Bounds>,
+    editor_min: f32,
     sample: Sample,
     overflow: bool,
     epoch: usize,
@@ -204,13 +215,19 @@ impl Workspace {
                 Key::DismissFiles,
                 Key::FilesReset,
                 Key::Splitter,
-            ]);
+            ])
+            .chain(finder::controls());
         let focus = keys
             .map(|key| (key, cx.focus_handle().tab_stop(true)))
             .collect();
         Self {
             documents: Collection::new(Sample::Single),
-            files: Files::new(),
+            files: Panel::for_side(panels::Side::Leading),
+            files_open: false,
+            panel_resize: None,
+            search: Search::new(),
+            editor_bounds: None,
+            editor_min: panels::MIN_EDITOR_WIDTH,
             sample: Sample::Single,
             overflow: false,
             epoch: 0,
@@ -233,12 +250,13 @@ impl Workspace {
 
     #[cfg(windows)]
     pub(crate) fn has_control_focus(&self, window: &Window) -> bool {
-        self.focus.values().any(|focus| focus.is_focused(window))
+        self.focused_key(window)
+            .is_some_and(|key| !matches!(key, Key::Find(FindControl::Query | FindControl::Reading)))
     }
 
     pub(crate) fn interrupt_drag(&mut self, window: &mut Window, cx: &mut Context<Host>) {
         self.clear_press();
-        self.files.resize = None;
+        self.panel_resize = None;
         self.drag_epoch += 1;
         cx.stop_active_drag(window);
     }
@@ -258,6 +276,18 @@ impl Workspace {
             return false;
         }
         let view = self.documents.view();
+        if let Key::Find(control) = key {
+            return !self.overflow
+                && view.close_confirmation().is_none()
+                && self.files.mode != PanelMode::Sheet
+                && self.search.accepts(control);
+        }
+        if self.search.panel.mode == PanelMode::Sheet
+            && !self.overflow
+            && view.close_confirmation().is_none()
+        {
+            return false;
+        }
         surface_accepts(
             view.close_confirmation().is_some(),
             self.overflow,
@@ -277,9 +307,14 @@ impl Workspace {
         if view.close_confirmation().is_some() {
             return false;
         }
+        if !self.overflow && self.search.panel.mode == PanelMode::Sheet {
+            let key = self.search.sheet_focus(self.focused_key(window), reverse);
+            window.focus(&self.focus[&key], cx);
+            return true;
+        }
         let dismiss = if self.overflow {
             Key::Dismiss
-        } else if self.files.mode == FilesMode::Sheet {
+        } else if self.files.mode == PanelMode::Sheet {
             Key::DismissFiles
         } else {
             return false;
@@ -348,16 +383,27 @@ impl Workspace {
                 self.pending = Some(Destination::AfterOverflow);
             }
             Action::OpenFiles => {
-                self.files.open = true;
+                self.search.active_side = panels::Side::Leading;
+                self.search.suspend_files_sheet = false;
+                self.files_open = true;
                 self.pending = Some(Destination::Files);
             }
             Action::DismissFiles => {
-                self.files.open = false;
-                self.pending = Some(Destination::AfterFiles);
+                self.files_open = false;
+                self.pending = Some(
+                    if self.files.mode == PanelMode::Sheet
+                        && self.search.finder.view().surface() == finder::copy::Surface::Quick
+                    {
+                        Destination::Find(FindControl::Query)
+                    } else {
+                        Destination::AfterFiles
+                    },
+                );
             }
             Action::RevealFileClose(id) => {
                 self.pending = Some(Destination::Document(Focus::Row(id), origin));
             }
+            Action::Find(_) => unreachable!("Find actions have their own focus effects"),
         }
         self.epoch += 1;
         true
@@ -374,20 +420,41 @@ impl Workspace {
         if let Some(target) = self.pending.take() {
             let (target, origin) = match target {
                 Destination::Document(target, origin) => (target, origin),
+                Destination::Find(key) => {
+                    if self.files.mode == PanelMode::Sheet {
+                        return Some(files_focus(&view));
+                    }
+                    return Some(key.into());
+                }
                 Destination::AfterOverflow => {
-                    if self.files.mode == FilesMode::Sheet {
+                    if self.search.panel.mode == PanelMode::Sheet {
+                        return Some(FindControl::Query.into());
+                    }
+                    if self.files.mode == PanelMode::Sheet {
                         return Some(files_focus(&view));
                     }
                     return overflow_return(&view, &strip.fit);
                 }
-                Destination::AfterFiles => return Some(Key::Files),
+                Destination::AfterFiles => {
+                    return Some(if self.search.panel.mode == PanelMode::Sheet {
+                        FindControl::Query.into()
+                    } else {
+                        Key::Files
+                    });
+                }
                 Destination::Files => return Some(files_focus(&view)),
             };
+            if self.search.panel.mode == PanelMode::Sheet
+                && view.close_confirmation().is_none()
+                && !self.overflow
+            {
+                return Some(FindControl::Query.into());
+            }
             return Some(match target {
                 Focus::CancelClose => Key::Cancel,
                 Focus::Empty => {
                     self.overflow = false;
-                    if self.files.open {
+                    if self.files_open {
                         Key::FilesReset
                     } else {
                         Key::Reset
@@ -412,7 +479,31 @@ impl Workspace {
                 _ => view.active().map(Key::Row),
             };
         }
-        if self.files.mode == FilesMode::Sheet
+        if self.search.panel.mode == PanelMode::Sheet {
+            return (!matches!(self.focused_key(window), Some(Key::Find(control)) if self.search.accepts(control)))
+                .then_some(FindControl::Query.into());
+        }
+        if self.search.results()
+            && self.search.panel.mode == PanelMode::Closed
+            && matches!(self.focused_key(window), Some(Key::Find(control)) if control != FindControl::Open && control != FindControl::Reading && control != FindControl::Back)
+        {
+            return Some(FindControl::Open.into());
+        }
+        if self.files.mode == PanelMode::Closed
+            && matches!(
+                self.focused_key(window),
+                Some(
+                    Key::Row(_)
+                        | Key::Close(_)
+                        | Key::DismissFiles
+                        | Key::FilesReset
+                        | Key::Splitter
+                )
+            )
+        {
+            return Some(Key::Files);
+        }
+        if self.files.mode == PanelMode::Sheet
             && !self
                 .focused_key(window)
                 .is_some_and(|key| self.accepts(self.epoch, key))
@@ -444,7 +535,7 @@ fn resolve_document_row(
     view: &View<'_>,
     id: DocumentId,
     origin: Key,
-    files: FilesMode,
+    files: PanelMode,
     overflow: &mut bool,
     tab_visible: bool,
 ) -> Key {
@@ -453,8 +544,8 @@ fn resolve_document_row(
         *overflow = false;
     }
     if !*overflow
-        && (files == FilesMode::Sheet
-            || (files == FilesMode::Dock && (collection_row(origin) || origin == Key::FilesReset)))
+        && (files == PanelMode::Sheet
+            || (files == PanelMode::Dock && (collection_row(origin) || origin == Key::FilesReset)))
     {
         return match origin {
             Key::Close(target) if target == id => origin,
@@ -464,7 +555,7 @@ fn resolve_document_row(
     if single {
         return Key::SingleClose(id);
     }
-    if !tab_visible && files != FilesMode::Sheet {
+    if !tab_visible && files != PanelMode::Sheet {
         *overflow = true;
     }
     if *overflow {
@@ -511,9 +602,21 @@ impl Host {
         else {
             return;
         };
+        if let Action::Find(intent) = action {
+            let Some(effect) = scene.activate_find(origin, intent) else {
+                return;
+            };
+            scene.finish_find(effect, window, cx);
+            scene.epoch += 1;
+            scene.interrupt_drag(window, cx);
+            cx.notify();
+            return;
+        }
+        let reset = matches!(&action, Action::Sample(_) | Action::Reset);
         if !scene.change(action, origin) {
             return;
         }
+        scene.bind_finder(reset, window, cx);
         scene.interrupt_drag(window, cx);
         // Pending document destinations are resolved against the next tab fit.
         if scene.pending.is_none() {
@@ -539,10 +642,41 @@ impl Host {
         let client_start = client_start(caption, chrome);
         let top = px(TOP);
         let scene = self.workspace.as_mut().expect("workspace scene");
-        let layout = scene.files.layout(client_width);
+        scene.bind_finder(false, window, cx);
+        scene.editor_min = chrome.workspace_editor_minimum(
+            caption,
+            client_width,
+            files::trigger_inset(p),
+            Strip::overflow_width(client_width),
+        );
+        if scene.pending.is_none()
+            && scene
+                .geometry
+                .is_some_and(|(size, _, _)| size.width != client_width)
+            && scene.files.mode == PanelMode::Dock
+            && scene.search.panel.mode == PanelMode::Dock
+            && let Some(side) = scene.search.focused_panel(scene.focused_key(window))
+        {
+            scene.search.active_side = side;
+        }
+        let layout = scene.search.layout(
+            client_width,
+            scene.editor_min,
+            scene.files_open.then_some(scene.files.preferred),
+        );
+        let reflow = scene.editor_bounds.replace(layout.editor) != Some(layout.editor);
+        let reading = workspace::reading(client_width.into(), layout.editor.width());
+        let quick = scene.search.finder.view().surface() == finder::copy::Surface::Quick;
+        let menu_top = px(TOP + GROUP + 2.);
+        let guide = px(reading.top);
+        let results_mode_changed = scene.search.panel.update_mode(&layout);
+        let files_mode_changed = scene.files.update_mode(&layout);
         let geometry = Some((window.viewport_size(), window.scale_factor(), caption));
         let changed_geometry = std::mem::replace(&mut scene.geometry, geometry) != geometry;
-        if scene.files.update_mode(&layout) || changed_geometry {
+        if reflow || changed_geometry {
+            scene.search.reflow();
+        }
+        if files_mode_changed || results_mode_changed || changed_geometry {
             scene.epoch += 1;
             scene.interrupt_drag(window, cx);
         }
@@ -563,23 +697,49 @@ impl Host {
             window.focus(scene.default_focus(), cx);
         }
         let bottom = px(60.);
-        let menu_top = px(TOP + GROUP + 2.);
         let height = (window.viewport_size().height - menu_top - bottom).max(px(0.));
         let popup_left = editor_left + edge;
         let popup_room = (px(layout.editor.width()) - 2. * edge).max(px(0.));
         let width = popup_room.min(px(220.));
-        let files_bounds = layout.leading.or(layout.sheet.map(|sheet| sheet.bounds));
-        let header_dismiss = header_dismissal(scene.overflow, scene.files.mode);
+        let sheet = |side| {
+            layout
+                .sheet
+                .filter(|sheet| sheet.side == side)
+                .map(|sheet| sheet.bounds)
+        };
+        let files_bounds = layout.leading.or_else(|| sheet(panels::Side::Leading));
+        let results_bounds = layout.trailing.or_else(|| sheet(panels::Side::Trailing));
+        let results_sheet = scene.search.panel.mode == PanelMode::Sheet;
+        let header_dismiss = header_dismissal(scene.overflow, scene.files.mode).or_else(|| {
+            results_sheet.then(|| {
+                (
+                    FindControl::Escape.into(),
+                    Action::Find(
+                        scene
+                            .search
+                            .finder
+                            .view()
+                            .escape()
+                            .expect("Results is open"),
+                    ),
+                )
+            })
+        });
         let contained = header_dismiss.is_some();
         let revealed = scene
             .focused_key(window)
-            .filter(|key| collection_row(*key))
+            .filter(|key| collection_row(*key) || matches!(key, Key::Find(FindControl::Hit(_))))
             .map(|key| Reveal {
                 key,
                 width: if scene.overflow {
                     width
                 } else {
-                    files_bounds.map_or(px(0.), |bounds| px(bounds.width()))
+                    let bounds = if matches!(key, Key::Find(_)) {
+                        results_bounds
+                    } else {
+                        files_bounds
+                    };
+                    bounds.map_or(px(0.), |bounds| px(bounds.width()))
                 },
                 height,
                 scale: window.scale_factor(),
@@ -599,7 +759,9 @@ impl Host {
         if let Some(confirmation) = scene.documents.view().close_confirmation() {
             return ui.confirmation(root, confirmation, client_start);
         }
-        let header = WorkspaceIslands::from(lane.islands(strip.width().into()));
+        let mut header = WorkspaceIslands::from(lane.islands(strip.width().into()));
+        header.results_cover_caption = !scene.overflow
+            && results_bounds.is_some_and(|bounds| px(bounds.start) <= header.native_edge);
         self.islands.workspace = Some(header);
         let view = scene.documents.view();
         let active = view
@@ -607,7 +769,9 @@ impl Host {
             .iter()
             .copied()
             .find(|row| Some(row.id) == view.active());
-        let reading = workspace::reading(client_width.into(), layout.editor.width());
+        let end_clearance = reading::end_clearance(window.viewport_size().height, guide);
+        let mut paragraphs = Vec::new();
+        let document = ui.document(active, &view, &reading, &mut paragraphs);
         let page = div()
             .id("workspace-reading")
             .absolute()
@@ -618,6 +782,21 @@ impl Host {
             .flex()
             .flex_col()
             .overflow_y_scroll()
+            .track_scroll(&scene.search.reading.scroll)
+            .when(active.is_some() && !contained, |page| {
+                page.track_focus(&scene.focus[&FindControl::Reading.into()])
+                    .role(Role::Group)
+                    .aria_label(finder::copy::READING)
+                    .when(ui.keyboard, |page| {
+                        controls::keyboard_cue(
+                            page,
+                            true,
+                            p,
+                            ButtonKind::Quiet,
+                            &scene.focus[&FindControl::Reading.into()],
+                        )
+                    })
+            })
             .when(contained, |page| {
                 page.role(Role::Group)
                     .a11y_synthetic_children(|builder| builder.parent_node().set_hidden())
@@ -628,12 +807,21 @@ impl Host {
                     .ml(px(reading.left))
                     .flex_none()
                     .pt(px(reading.top))
-                    .pb(px(reading.end))
-                    .child(ui.document(active, &view, &reading)),
-            );
-        let root = viewport::mount(root, page).capture_key_down(cx.listener(
-            |host, event: &KeyDownEvent, window, cx| {
+                    .child(document),
+            )
+            .child(div().h(end_clearance).flex_none());
+        let root = viewport::mount(root, page)
+            .child(
+                scene
+                    .search
+                    .reading
+                    .observe(paragraphs, guide)
+                    .absolute()
+                    .size(px(0.)),
+            )
+            .capture_key_down(cx.listener(|host, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key != "escape" {
+                    host.find_key(event, window, cx);
                     return;
                 }
                 let dragging = cx.has_active_drag();
@@ -649,18 +837,54 @@ impl Host {
                 if dragging {
                     window.prevent_default();
                     cx.stop_propagation();
+                } else {
+                    host.find_key(event, window, cx);
                 }
-            },
-        ));
+            }));
         let root = root.when(!contained, |root| {
             root.child(
                 div()
                     .id("workspace-samples")
                     .absolute()
                     .bottom(px(12.))
-                    .right(edge)
+                    .right(editor_right + edge)
                     .child(ui.samples()),
             )
+            .when(active.is_some(), |root| {
+                let clearance = edge.max(px(10.));
+                let room = (px(layout.editor.width()) - 2. * clearance).max(px(0.));
+                root.child(
+                    div()
+                        .absolute()
+                        .left(editor_left + clearance)
+                        .bottom(px(12.))
+                        .flex()
+                        .flex_col()
+                        .items_start()
+                        .gap(px(6.))
+                        .when(quick, |stack| stack.child(ui.quick_find(room)))
+                        .child(island(p).child(ui.find_trigger()).children(ui.back())),
+                )
+            })
+            .when(active.is_some(), |root| {
+                root.child(
+                    ui.position_markers()
+                        .absolute()
+                        .right(editor_right + px(15.))
+                        .top(px(reading.top))
+                        .bottom(px(90.))
+                        .w(px(6.)),
+                )
+            })
+        });
+        let root = root.when(results_sheet && !scene.overflow, |root| {
+            let (key, action) = header_dismiss.as_ref().expect("Results sheet dismissal");
+            root.child(ui.popup_backdrop(client_start, *key, action.clone()))
+        });
+        let root = root.when(!scene.overflow, |root| {
+            root.when_some(results_bounds, |root, bounds| {
+                root.child(ui.results_panel(bounds, client_start, menu_top, window))
+            })
         });
         let root = if scene.overflow {
             // While the trigger is hidden at a wider size, retain its last edge.
@@ -673,7 +897,7 @@ impl Host {
                 Action::DismissOverflow,
             )
         } else if let Some(bounds) = files_bounds {
-            let sheet = scene.files.mode == FilesMode::Sheet;
+            let sheet = scene.files.mode == PanelMode::Sheet;
             let root = root.when(sheet, |root| {
                 root.child(ui.popup_backdrop(client_start, Key::DismissFiles, Action::DismissFiles))
             });
@@ -681,16 +905,12 @@ impl Host {
             if sheet {
                 ui.with_escape(root.child(panel), Key::DismissFiles, Action::DismissFiles)
             } else {
-                ui.track_resize(root.child(ui.with_escape(
-                    panel,
-                    Key::DismissFiles,
-                    Action::DismissFiles,
-                )))
+                root.child(ui.with_escape(panel, Key::DismissFiles, Action::DismissFiles))
             }
         } else {
             root
         };
-        root.child(
+        ui.track_resize(root).child(
             div()
                 .id("workspace-header")
                 .absolute()
@@ -947,7 +1167,13 @@ impl Scene<'_, '_> {
         }))
     }
 
-    fn document(&self, row: Option<Row>, view: &View<'_>, reading: &workspace::Reading) -> Div {
+    fn document(
+        &self,
+        row: Option<Row>,
+        view: &View<'_>,
+        reading: &workspace::Reading,
+        paragraphs: &mut Vec<reading::Paragraph>,
+    ) -> Div {
         let Some(row) = row else {
             return div()
                 .flex()
@@ -961,8 +1187,16 @@ impl Scene<'_, '_> {
                 );
         };
         let (title, body) = reading_content(row);
+        let heading_name = title;
+        let (title, layout) = self.search_text(row.body(), title);
+        paragraphs.push(layout);
         let mut identity = div().flex().items_start().justify_between().gap_2().child(
-            heading(title)
+            div()
+                .id("workspace-document-heading")
+                .role(Role::Heading)
+                .aria_level(1)
+                .aria_label(heading_name)
+                .child(title)
                 .min_w_0()
                 .font_weight(FontWeight::MEDIUM)
                 .text_size(px(reading.title))
@@ -1006,7 +1240,11 @@ impl Scene<'_, '_> {
                     .text_size(px(reading.text))
                     .line_height(px(1.57 * reading.text))
                     .gap(px(1.02 * reading.text))
-                    .children(body.map(|paragraph| div().child(paragraph))),
+                    .children(body.map(|fragment| {
+                        let (text, layout) = self.search_text(row.body(), fragment);
+                        paragraphs.push(layout);
+                        div().child(text)
+                    })),
             )
     }
 
@@ -1094,7 +1332,6 @@ impl Scene<'_, '_> {
 
 fn reading_content(row: Row) -> (&'static str, impl Iterator<Item = &'static str>) {
     let (title, body) = row.body().split_once('\n').unwrap_or((row.body(), ""));
-    let title = if title.is_empty() { row.title } else { title };
     (
         title,
         body.trim_start_matches('\n')
@@ -1194,7 +1431,7 @@ fn overflow_backdrop_starts_after_the_native_caption_and_drag_band() {
 #[test]
 fn covered_header_close_dismisses_the_foreground_without_arming() {
     let active = DocumentId::HarborNotes;
-    for (overflow, mode) in [(true, FilesMode::Sheet), (false, FilesMode::Sheet)] {
+    for (overflow, mode) in [(true, PanelMode::Sheet), (false, PanelMode::Sheet)] {
         let (key, action) = header_dismissal(overflow, mode).expect("foreground dismiss");
         assert!(surface_accepts(false, overflow, mode, false, key));
         assert!(!surface_accepts(
@@ -1211,7 +1448,7 @@ fn covered_header_close_dismisses_the_foreground_without_arming() {
             assert!(matches!(action, Action::DismissFiles));
         }
     }
-    assert!(header_dismissal(false, FilesMode::Dock).is_none());
+    assert!(header_dismissal(false, PanelMode::Dock).is_none());
 }
 
 #[test]
@@ -1287,17 +1524,17 @@ fn workspace_popup_button_activation_stays_available_on_the_foreground_surface()
             expected
         );
     };
-    assert_buttons(false, FilesMode::Closed, [true, false, true, false]);
-    assert_buttons(false, FilesMode::Dock, [true, false, true, true]);
-    assert_buttons(false, FilesMode::Sheet, [false, false, false, true]);
-    assert_buttons(true, FilesMode::Dock, [false, true, false, false]);
+    assert_buttons(false, PanelMode::Closed, [true, false, true, false]);
+    assert_buttons(false, PanelMode::Dock, [true, false, true, true]);
+    assert_buttons(false, PanelMode::Sheet, [false, false, false, true]);
+    assert_buttons(true, PanelMode::Dock, [false, true, false, false]);
 }
 
 #[test]
 fn overflow_and_dirty_confirmation_accept_only_their_own_actions() {
     let id = DocumentId::IslandNotes;
     let accepts = |confirming, overflow, key| {
-        surface_accepts(confirming, overflow, FilesMode::Closed, false, key)
+        surface_accepts(confirming, overflow, PanelMode::Closed, false, key)
     };
     for key in [
         Key::Tab(id),
@@ -1325,8 +1562,8 @@ fn files_sheet_contains_actions_but_the_dock_coexists_with_the_strip() {
     let row = Key::Row(DocumentId::IslandNotes);
     let tab = Key::Tab(DocumentId::IslandNotes);
     for (mode, tab_available, splitter_available) in [
-        (FilesMode::Dock, true, true),
-        (FilesMode::Sheet, false, false),
+        (PanelMode::Dock, true, true),
+        (PanelMode::Sheet, false, false),
     ] {
         assert!(surface_accepts(false, false, mode, false, row));
         assert_eq!(
@@ -1362,14 +1599,14 @@ fn the_empty_files_sheet_keeps_reset_in_both_tab_directions() {
     assert!(surface_accepts(
         false,
         false,
-        FilesMode::Sheet,
+        PanelMode::Sheet,
         true,
         Key::FilesReset
     ));
     assert!(!surface_accepts(
         false,
         false,
-        FilesMode::Sheet,
+        PanelMode::Sheet,
         true,
         Key::Reset
     ));
@@ -1422,7 +1659,7 @@ fn files_focus_tracks_the_document_through_reorder_and_dirty_close() {
             &documents.view(),
             IslandNotes,
             close_key,
-            FilesMode::Dock,
+            PanelMode::Dock,
             &mut false,
             false
         ),
@@ -1445,7 +1682,7 @@ fn files_focus_tracks_the_document_through_reorder_and_dirty_close() {
             &documents.view(),
             HarborNotes,
             close_key,
-            FilesMode::Dock,
+            PanelMode::Dock,
             &mut false,
             false
         ),
@@ -1476,8 +1713,8 @@ fn closing_to_one_document_from_overflow_focuses_the_surviving_sheet_row() {
     );
     let view = documents.view();
     for (mode, expected) in [
-        (FilesMode::Sheet, Key::Row(survivor)),
-        (FilesMode::Closed, Key::SingleClose(survivor)),
+        (PanelMode::Sheet, Key::Row(survivor)),
+        (PanelMode::Closed, Key::SingleClose(survivor)),
     ] {
         let mut overflow = true;
         let key = resolve_document_row(

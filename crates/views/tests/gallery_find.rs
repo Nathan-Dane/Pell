@@ -3,6 +3,54 @@ use pell_views::presentation::gallery_find::{
 };
 
 #[test]
+fn result_excerpts_keep_whole_context_words_and_mark_the_normalized_match() {
+    let text = "Harbor walk · December 12\n\nThe wind eased before sunrise. Fifteen gulls gathered on the outer breakwater and moved into the  harbor as the tide turned.\n\nOn the next walk.";
+    let mut finder = Finder::new(Document { text, outline: &[] });
+    let open = finder.view().open_from_reading();
+    finder.activate(open).expect("open");
+    let target = finder.view().target();
+    assert!(finder.set_query(&target, "harbor"));
+
+    let excerpts: Vec<_> = finder.view().hits().map(|hit| hit.excerpt()).collect();
+    let [heading, body] = excerpts.as_slice() else {
+        panic!("one target per actual hit");
+    };
+    assert_eq!(heading.text, "Harbor walk · December 12");
+    assert_eq!(body.text, "… and moved into the harbor as the tide turned.");
+    assert_eq!(&heading.text[heading.matched.clone()], "Harbor");
+    assert_eq!(&body.text[body.matched.clone()], "harbor");
+}
+
+#[test]
+fn results_dismissal_preserves_the_exact_back_offset_and_retires_old_rows() {
+    let mut finder = Finder::new(HARBOR_NOTES);
+    let open = finder.view().open_from_reading();
+    finder.activate(open).expect("open");
+    let target = finder.view().target();
+    assert!(finder.set_query(&target, "tide"));
+    let report = finder.begin_viewport_report();
+    assert!(finder.record_anchor(&report, 29));
+    let results = finder.view().results().expect("results");
+    finder.activate(results).expect("show results");
+    let row = finder.view().hits().next().expect("result");
+    let stale = row.select.clone();
+    assert_eq!(
+        finder.activate(row.select).expect("jump").reveal,
+        Some(row.range.start)
+    );
+    let escape = finder.view().escape().expect("dismiss results");
+    finder.activate(escape).expect("return to Quick");
+    assert!(finder.activate(stale).is_none());
+    assert_eq!(finder.view().query(), "tide");
+    assert!(finder.view().hits().next().expect("active hit").current);
+    let escape = finder.view().escape().expect("dismiss Quick");
+    finder.activate(escape).expect("return to reading");
+    let back = finder.view().back().expect("back");
+    assert_eq!(finder.activate(back).expect("exact Back").reveal, Some(29));
+    assert!(finder.view().back().is_none());
+}
+
+#[test]
 fn quick_find_and_results_share_selection_and_focus_handoff() {
     let mut find = Finder::new(HARBOR_NOTES);
     let open = find.view().open_from_more();

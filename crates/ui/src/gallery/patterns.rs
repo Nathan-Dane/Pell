@@ -202,12 +202,12 @@ impl Host {
                 _
             ))
         );
-        gallery.announce = announce_transition(previous.map(|(action, _)| action));
         if !retry_slot && !matches!(previous, Some((Action::AdvanceEdit, _))) {
             gallery.scroll = ScrollHandle::new();
         }
         gallery.comparison_roomy = roomy_comparison(window.viewport_size());
         let key = if let Some(view) = gallery.comparison_view(gallery.comparison_roomy) {
+            gallery.announce = announce_transition(previous.map(|(action, _)| action), view.state);
             // Register both comparison layouts so a resize can preserve or transfer focus
             // before the next tree is built.
             let other_layout = matches!(view.state, State::Comparison { .. })
@@ -275,6 +275,7 @@ impl Host {
                 Key::Choice(next_focus(&view, previous, gallery.discard_row))
             }
         } else {
+            gallery.announce = false;
             Key::Launcher(gallery.active.take().expect("dismissed example"))
         };
         window.focus(&gallery.handles[&key], cx);
@@ -373,7 +374,10 @@ fn comparison_requires_room_in_both_dimensions_for_direct_alternatives() {
     assert!(!roomy_comparison(gpui::size(px(700.), px(540.))));
 }
 
-fn announce_transition(action: Option<Action>) -> bool {
+fn announce_transition(action: Option<Action>, state: State) -> bool {
+    if state == State::SavingCopy {
+        return action == Some(Action::AdvanceEdit);
+    }
     matches!(
         action,
         None | Some(
@@ -474,13 +478,18 @@ fn staged_leave_completion_announces_and_cancel_restores_the_invoking_control() 
             assert!(example.activate(decision));
         }
         let after = example.view().expect("next state");
+        let announce = announce_transition(Some(action), after.state);
         let has_feedback = after.save_result.is_some() || after.error.is_some();
-        assert_eq!(
-            has_feedback && announce_transition(Some(action)),
-            action == Action::FinishSave
-        );
+        assert_eq!(has_feedback && announce, action == Action::FinishSave);
+        if after.state == State::SavingCopy {
+            assert_eq!(announce, action == Action::AdvanceEdit);
+            assert!(after.pending_action.is_some());
+        }
         let focus = next_focus(&after, Some((action, before.state)), 0);
         assert!(after.choices.iter().any(|c| c.decision.id() == focus));
+        if action == Action::AdvanceEdit {
+            assert_eq!(focus, Action::AdvanceEdit);
+        }
         if after.state == State::ReviewNewerEdits(leave) {
             assert_eq!(focus, Action::Cancel);
         }

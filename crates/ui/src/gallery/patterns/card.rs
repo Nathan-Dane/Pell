@@ -299,7 +299,10 @@ impl Card<'_, '_> {
                 div()
                     .flex_none()
                     .text_color(rgb(self.p.quiet))
-                    .child(gpui::text!(id = "pending-action", action))
+                    .child(pending_action_line(
+                        action,
+                        self.view.state == State::SavingCopy && self.gallery.announce,
+                    ))
                     .into_any_element(),
             );
         }
@@ -1008,6 +1011,16 @@ fn failure_line(error: &'static str, announce: bool) -> Stateful<Div> {
     feedback_line(error, error, announce)
 }
 
+fn pending_action_line(action: &'static str, announce: bool) -> Stateful<Div> {
+    if announce {
+        feedback_line(action, action, true)
+    } else {
+        div()
+            .id("pending-action")
+            .child(gpui::text!(id = "label", action))
+    }
+}
+
 fn feedback_line(
     text: impl Into<gpui::SharedString>,
     detail: impl Into<gpui::SharedString>,
@@ -1027,6 +1040,20 @@ fn feedback_line(
     } else {
         line.child(gpui::text!(id = "error", text))
     }
+}
+
+#[test]
+fn gallery_paused_label_is_the_status_and_next_is_plain_text() {
+    use gpui::{Element, accesskit::Node};
+
+    let paused = "Newer edits pending · Close paused";
+    let line = pending_action_line(paused, true);
+    assert_eq!(line.a11y_role(), Some(Role::Status));
+    let mut status = Node::new(Role::Status);
+    line.write_a11y_info(&mut status);
+    assert_eq!(status.label(), Some(paused));
+    assert_eq!(status.value(), Some(paused));
+    assert_eq!(pending_action_line("Next · Close", false).a11y_role(), None);
 }
 
 #[test]

@@ -77,10 +77,13 @@ impl Summary {
     }
 }
 
-/// Keep this token with the displayed controls. Query input and viewport
-/// reports may reuse it until the Find surface or the document changes.
+/// Keep this token with the query input until the Find surface or document changes.
 #[derive(Clone, Debug)]
 pub struct Target(Arc<()>);
+
+/// Capture this token when scheduling a viewport report. Reveals retire it.
+#[derive(Clone, Debug)]
+pub struct ViewportTarget(Arc<()>);
 
 #[derive(Clone, Debug)]
 pub struct Intent {
@@ -115,6 +118,7 @@ pub struct OutlineEntry {
 pub struct Finder {
     document: Document,
     target: Target,
+    viewport: ViewportTarget,
     generation: Arc<()>,
     surface: Surface,
     return_focus: Focus,
@@ -133,6 +137,7 @@ impl Finder {
         Self {
             document,
             target: Target(Arc::new(())),
+            viewport: ViewportTarget(Arc::new(())),
             generation: Arc::new(()),
             surface: Surface::Closed,
             return_focus: Focus::Reading,
@@ -156,8 +161,9 @@ impl Finder {
 
     /// Record the reading position before a jump or reflow. The kit owns
     /// scrolling and selection and should map the viewport to a source offset.
-    pub fn record_anchor(&mut self, target: &Target, offset: usize) -> bool {
-        if !Arc::ptr_eq(&target.0, &self.target.0) || !self.document.text.is_char_boundary(offset) {
+    pub fn record_anchor(&mut self, target: &ViewportTarget, offset: usize) -> bool {
+        if !Arc::ptr_eq(&target.0, &self.viewport.0) || !self.document.text.is_char_boundary(offset)
+        {
             return false;
         }
         self.anchor = offset;
@@ -205,7 +211,11 @@ impl Finder {
                 self.show(Surface::Quick);
                 effect.focus = Some(Focus::QuickQuery);
             }
-            Action::Escape | Action::Close => {
+            Action::Escape => {
+                self.show(Surface::Closed);
+                effect.focus = Some(Focus::Reading);
+            }
+            Action::Close => {
                 self.show(Surface::Closed);
                 effect.focus = Some(self.return_focus);
             }
@@ -226,10 +236,9 @@ impl Finder {
                 effect.focus = Some(Focus::Reading);
             }
             Action::Back => {
-                self.anchor = self.back.take()?;
-                effect.reveal = Some(self.anchor);
+                let offset = self.back.take()?;
+                self.reveal(offset, &mut effect);
                 effect.focus = Some(Focus::Reading);
-                self.refresh();
             }
         }
         Some(effect)
@@ -253,8 +262,13 @@ impl Finder {
     fn jump(&mut self, offset: usize, effect: &mut Effect) {
         if self.anchor != offset {
             self.back = Some(self.anchor);
-            self.anchor = offset;
         }
+        self.reveal(offset, effect);
+    }
+
+    fn reveal(&mut self, offset: usize, effect: &mut Effect) {
+        self.anchor = offset;
+        self.viewport = ViewportTarget(Arc::new(()));
         effect.reveal = Some(offset);
         self.refresh();
     }
@@ -267,6 +281,10 @@ impl<'a> View<'a> {
 
     pub fn target(&self) -> Target {
         self.0.target.clone()
+    }
+
+    pub fn viewport_target(&self) -> ViewportTarget {
+        self.0.viewport.clone()
     }
 
     pub fn text(&self) -> &'static str {

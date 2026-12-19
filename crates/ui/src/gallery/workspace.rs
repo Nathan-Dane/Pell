@@ -377,15 +377,15 @@ impl Host {
     }
 }
 
-struct Scene<'a> {
+struct Scene<'a, 'b> {
     scene: &'a Workspace,
     p: Palette,
     keyboard: bool,
-    cx: &'a Context<Host>,
+    cx: &'a Context<'b, Host>,
     reveal: Option<Key>,
 }
 
-impl Scene<'_> {
+impl Scene<'_, '_> {
     fn action(&self, element: Stateful<Div>, key: Key, action: Action) -> Stateful<Div> {
         let epoch = self.scene.epoch;
         let focus = &self.scene.focus[&key];

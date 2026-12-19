@@ -79,7 +79,7 @@ impl Strip {
         )
     }
 
-    pub(super) fn render(&self, ui: &Scene<'_>, view: &View<'_>, window: &Window) -> Div {
+    pub(super) fn render(&self, ui: &Scene<'_, '_>, view: &View<'_>, window: &Window) -> Div {
         if self.fit == tabs::Fit::Hidden {
             return div();
         }
@@ -127,7 +127,7 @@ impl Strip {
     }
 }
 
-impl Scene<'_> {
+impl Scene<'_, '_> {
     fn tab(&self, view: &View<'_>, index: usize, row: Row, width: f32, window: &Window) -> Div {
         let selected = view.active() == Some(row.id);
         let kind = if selected {

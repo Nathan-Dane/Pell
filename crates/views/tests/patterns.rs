@@ -44,11 +44,139 @@ fn launchers_offer_named_choices_and_reachable_focus() {
 }
 
 #[test]
+fn draft_backup_preserves_conflict_and_retires_the_previous_choices() {
+    use Action::*;
+    let mut example = Example::new(Sample::Conflict);
+    let before = example.view().expect("conflict");
+    choose(&mut example, SimulateCheckpoint);
+    let backed_up = example.view().expect("backed-up conflict");
+    assert_eq!(backed_up.state, State::Conflict);
+    assert_eq!(backed_up.title, before.title);
+    assert_eq!(backed_up.message, before.message);
+    assert_eq!(backed_up.notice, Some("Draft backed up locally"));
+    assert_eq!(ids(&backed_up), [Cancel, Compare, SaveAs]);
+    assert!(!example.activate(decision(&before, SaveAs)));
+    choose(&mut example, Compare);
+    assert_eq!(example.view().expect("comparison").notice, backed_up.notice);
+    choose(&mut example, Back);
+    assert_eq!(example.view().expect("conflict").notice, backed_up.notice);
+    example.reopen();
+    assert_eq!(example.view().expect("reopened conflict").notice, None);
+}
+
+#[test]
+fn disk_change_retires_old_choices_and_refresh_binds_every_outcome_to_the_latest_disk() {
+    use Action::*;
+    for resolution in [UseDisk, ReplaceDisk, SaveAs] {
+        let mut example = Example::new(Sample::Conflict);
+        choose(&mut example, SimulateCheckpoint);
+        choose(&mut example, Compare);
+        choose(&mut example, KeepOne);
+        choose(&mut example, UseDisk);
+        let old_use_disk = example.view().expect("original disk confirmation");
+        choose(&mut example, Back);
+        choose(&mut example, ReplaceDisk);
+        let old_replace_disk = example.view().expect("original replacement confirmation");
+        choose(&mut example, Back);
+        choose(&mut example, Back);
+        choose(&mut example, SaveAs);
+        let old_naming = example.view().expect("original copy naming");
+        choose(&mut example, Back);
+        let old_compact = example.view().expect("original compact comparison");
+        let old_roomy = example
+            .view_with_comparison_space(true)
+            .expect("original roomy comparison");
+        choose(&mut example, SimulateDiskChange);
+        let stale = example.view().expect("stale comparison");
+        assert_eq!(stale.state, State::StaleComparison);
+        assert_eq!(stale.title, "Comparison out of date");
+        assert_eq!(stale.notice, Some("Draft backed up locally"));
+        assert_eq!(stale.preferred_focus, Back);
+        assert_eq!(stale.versions[0].label, "Previous disk version");
+        assert_eq!(stale.versions[0].detail, "09:40");
+        assert!(
+            stale.versions[0]
+                .accessible_changes()
+                .starts_with("Previous disk version · 09:40.")
+        );
+        assert_eq!(stale.versions[0].text, old_compact.versions[0].text);
+        for roomy in [false, true] {
+            let view = example
+                .view_with_comparison_space(roomy)
+                .expect("stale comparison");
+            assert_eq!(ids(&view), [Back, RefreshComparison]);
+        }
+        for choice in old_compact.choices.iter().chain(&old_roomy.choices) {
+            assert!(!example.activate(&choice.decision));
+        }
+        assert!(!example.submit_copy(decision(&old_naming, SaveCopy), "Field notes copy.md"));
+
+        choose(&mut example, RefreshComparison);
+        let fresh = example
+            .view_with_comparison_space(true)
+            .expect("refreshed comparison");
+        assert_eq!(fresh.preferred_focus, Back);
+        assert_eq!(fresh.versions[0].label, "On disk");
+        assert_eq!(fresh.versions[0].detail, "Modified 09:44");
+        assert!(fresh.versions[0].text.starts_with("Twenty"));
+        assert_eq!(
+            fresh.versions[0].accessible_changes(),
+            "On disk · Modified 09:44. Changed text: Twenty, outer, dusk"
+        );
+        assert_eq!(fresh.versions[1].text, old_compact.versions[1].text);
+        assert!(!example.activate(decision(&stale, RefreshComparison)));
+        assert!(!example.activate(decision(&old_roomy, resolution)));
+        assert!(example.activate(decision(&fresh, resolution)));
+        match resolution {
+            UseDisk => {
+                assert_eq!(example.view().expect("discard edits prompt").notice, None);
+                assert!(!example.activate(decision(&old_use_disk, ConfirmUseDisk)));
+                choose(&mut example, ConfirmUseDisk);
+            }
+            ReplaceDisk => {
+                assert!(!example.activate(decision(&old_replace_disk, ConfirmReplaceDisk)));
+                choose(&mut example, ConfirmReplaceDisk);
+            }
+            SaveAs => {
+                assert!(
+                    !example.submit_copy(decision(&old_naming, SaveCopy), "Field notes copy.md")
+                );
+                name_copy(&mut example, "Field notes copy.md");
+            }
+            _ => unreachable!(),
+        }
+        let resolved = example.view().expect("resolved comparison");
+        match resolution {
+            ReplaceDisk => {
+                assert_eq!(resolved.state, State::KeptEdits);
+                assert_eq!(resolved.versions[0].text, fresh.versions[1].text);
+            }
+            UseDisk | SaveAs => {
+                assert_eq!(
+                    resolved.state,
+                    if resolution == UseDisk {
+                        State::KeptDisk
+                    } else {
+                        State::KeptBoth
+                    }
+                );
+                assert_eq!(resolved.versions[0].text, fresh.versions[0].text);
+                assert_eq!(resolved.versions[0].detail, "On disk · 09:44");
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
 fn conflict_compares_two_labelled_versions_with_separate_changed_ranges() {
     use Action::*;
     let mut example = Example::new(Sample::Conflict);
     let conflict = example.view().expect("conflict");
-    assert_eq!(ids(&conflict), [Cancel, Compare, SaveAs]);
+    assert_eq!(
+        ids(&conflict),
+        [Cancel, Compare, SaveAs, SimulateCheckpoint]
+    );
     assert_eq!(conflict.preferred_focus, Cancel);
     assert!(conflict.message.contains("disk") && conflict.message.contains("unsaved"));
     assert!(conflict.error.is_none());
@@ -60,7 +188,10 @@ fn conflict_compares_two_labelled_versions_with_separate_changed_ranges() {
     choose(&mut example, Compare);
     let comparison = example.view().expect("comparison");
     assert_eq!(comparison.file_name, conflict.file_name);
-    assert_eq!(ids(&comparison), [Back, KeepOne, SaveAs]);
+    assert_eq!(
+        ids(&comparison),
+        [Back, KeepOne, SaveAs, SimulateDiskChange]
+    );
     assert!(comparison.comparison_resolution().is_none());
     assert_eq!(comparison.preferred_focus, Back);
     assert_eq!(comparison.choices[2].label, SAVE_LABELS[0]);
@@ -80,7 +211,7 @@ fn conflict_compares_two_labelled_versions_with_separate_changed_ranges() {
         (
             disk,
             "On disk",
-            "Newer file · 09:40",
+            "Modified 09:40",
             &["Twelve", "west", "dawn"][..],
         ),
         (
@@ -251,7 +382,10 @@ fn roomy_comparison_offers_both_loss_choices_directly() {
         let comparison = example
             .view_with_comparison_space(true)
             .expect("roomy comparison");
-        assert_eq!(ids(&comparison), [Back, UseDisk, ReplaceDisk, SaveAs]);
+        assert_eq!(
+            ids(&comparison),
+            [Back, UseDisk, ReplaceDisk, SaveAs, SimulateDiskChange]
+        );
         assert_eq!(comparison.preferred_focus, Back);
         assert!(example.activate(decision(&comparison, request)));
 
@@ -260,7 +394,7 @@ fn roomy_comparison_offers_both_loss_choices_directly() {
         assert_eq!(confirmation.preferred_focus, Back);
         choose(&mut example, Back);
         let compact = example.view().expect("comparison after resize");
-        assert_eq!(ids(&compact), [Back, KeepOne, SaveAs]);
+        assert_eq!(ids(&compact), [Back, KeepOne, SaveAs, SimulateDiskChange]);
         assert!(!example.activate(decision(&confirmation, confirm)));
         assert!(!example.activate(decision(&comparison, request)));
     }
@@ -406,13 +540,22 @@ fn interrupted_leave_keeps_its_request_through_backout_retry_and_stale_refusal()
         })
         .collect();
     assert_eq!(requests.len(), 3);
-    for (leave, (after_saving, paused)) in requests.into_iter().zip([
-        ("After saving · New note", "Opening a new note is paused"),
+    for (leave, (after_saving, next, paused)) in requests.into_iter().zip([
+        (
+            "After saving · New note",
+            "Next · New note",
+            "Opening a new note is paused",
+        ),
         (
             "After saving · Open Tide log.md",
+            "Next · Open Tide log.md",
             "Opening Tide log.md is paused",
         ),
-        ("After saving · Close note", "Closing the note is paused"),
+        (
+            "After saving · Close note",
+            "Next · Close note",
+            "Closing the note is paused",
+        ),
     ]) {
         example.reopen();
         choose(&mut example, RequestLeave(leave));
@@ -462,7 +605,7 @@ fn interrupted_leave_keeps_its_request_through_backout_retry_and_stale_refusal()
         let saved = example.view().expect("receipt before leave");
         assert_eq!(saved.state, State::SavedCopy);
         assert_eq!(saved.destination, stale.destination);
-        assert_eq!(saved.pending_action, Some(after_saving));
+        assert_eq!(saved.pending_action, Some(next));
         choose(&mut example, ContinueLeave);
         assert_eq!(
             example.view().expect("left").state,

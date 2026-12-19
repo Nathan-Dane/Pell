@@ -40,7 +40,7 @@ impl Host {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let gallery = self.patterns.as_mut().expect("gallery decision");
-        let comparing = matches!(view.state, State::Comparison { .. });
+        let comparing = view.state.is_comparison();
         let wide = window.viewport_size().width >= px(541.);
         let roomy = roomy_comparison(window.viewport_size());
         let view = if comparing && roomy {
@@ -101,6 +101,7 @@ impl Host {
         let scroll = gallery.scroll.clone();
         let role = match view.state {
             State::Conflict
+            | State::StaleComparison
             | State::SaveFailed
             | State::Missing
             | State::StaleCopy
@@ -154,6 +155,18 @@ impl Host {
                     .a11y_synthetic_children(|b| b.parent_node().set_modal())
                     .child(content.title())
                     .children(content.body(comparing && wide))
+                    .children(
+                        view.choices
+                            .iter()
+                            .enumerate()
+                            .find(|(_, choice)| conflict_simulation(choice.decision.id()))
+                            .map(|(slot, choice)| {
+                                div()
+                                    .flex()
+                                    .flex_none()
+                                    .child(content.action(slot, choice, available, false))
+                            }),
+                    )
                     .child(content.footer()),
             )
     }
@@ -163,7 +176,7 @@ fn dialog_width(state: State) -> Pixels {
     px(match state {
         State::Recovery | State::Unreadable => 470.,
         State::Conflict | State::SaveFailed | State::Missing => 458.,
-        State::Comparison { .. } => 710.,
+        State::Comparison { .. } | State::StaleComparison => 710.,
         _ => 418.,
     })
 }
@@ -181,6 +194,7 @@ fn gallery_shell_uses_the_study_widths() {
         dialog_width(State::Comparison { save_failed: false }),
         px(710.),
     );
+    assert_eq!(dialog_width(State::StaleComparison), px(710.));
     assert_eq!(
         dialog_width(State::CopyName {
             from_comparison: true
@@ -204,6 +218,7 @@ fn attention_mark(state: State, has_error: bool, p: Palette) -> (&'static str, u
         | SaveFailed
         | Missing
         | StaleCopy
+        | StaleComparison
         | ModifiedAfterSave => ("!", p.danger),
         _ => ("!", p.quiet),
     }
@@ -222,6 +237,7 @@ fn gallery_file_states_use_semantic_marks_in_both_schemes() {
             State::SaveFailed,
             State::Missing,
             State::StaleCopy,
+            State::StaleComparison,
             State::ModifiedAfterSave,
         ] {
             assert_eq!(attention_mark(state, false, p), ("!", p.danger));
@@ -238,7 +254,7 @@ impl Card<'_, '_> {
             self.view.heading_summary(),
             self.view
                 .file_name
-                .filter(|_| matches!(self.view.state, State::Comparison { .. })),
+                .filter(|_| self.view.state.is_comparison()),
             div()
                 .text_size(px(24.))
                 .text_color(rgb(ink))
@@ -253,7 +269,7 @@ impl Card<'_, '_> {
         if let Some(name) = self.view.destination.clone().or_else(|| {
             self.view
                 .file_name
-                .filter(|_| !matches!(self.view.state, State::Comparison { .. }))
+                .filter(|_| !self.view.state.is_comparison())
                 .map(str::to_owned)
         }) {
             elements.push(
@@ -331,7 +347,7 @@ impl Card<'_, '_> {
             );
         }
         let recovery = list || self.view.state == State::Empty;
-        if !recovery && (self.view.error.is_some() || self.view.state == State::Conflict) {
+        if !recovery && self.view.error.is_some() {
             elements.push(
                 div()
                     .flex_none()
@@ -371,7 +387,7 @@ impl Card<'_, '_> {
                 card.into_any_element()
             });
         }
-        let status = recovery.then(|| self.recovery_status()).flatten();
+        let status = self.status(recovery);
         if elements.is_empty() {
             return status;
         }
@@ -436,8 +452,12 @@ impl Card<'_, '_> {
         )
     }
 
-    fn recovery_status(&self) -> Option<Div> {
-        let text = self.view.error.or(self.view.notice)?;
+    fn status(&self, recovery: bool) -> Option<Div> {
+        let text = if recovery {
+            self.view.error.or(self.view.notice)
+        } else {
+            self.view.notice
+        }?;
         let retry = self
             .view
             .choices
@@ -473,7 +493,7 @@ impl Card<'_, '_> {
     }
 
     fn versions(&self, wide: bool) -> Div {
-        let comparing = matches!(self.view.state, State::Comparison { .. });
+        let comparing = self.view.state.is_comparison();
         div()
             .flex()
             .when(!wide, |versions| versions.flex_col())
@@ -575,6 +595,7 @@ impl Card<'_, '_> {
                 && draft_action(action).is_none()
                 && !self.is_comparison_resolution(action)
                 && !file_state_body_action(action)
+                && !conflict_simulation(action)
         });
         let (slot, exit) = actions.next().expect("safe exit");
         decision::footer(
@@ -706,6 +727,13 @@ fn file_state_body_action(action: Action) -> bool {
     matches!(action, Action::AlternateLocation | Action::SimulateEdit)
 }
 
+fn conflict_simulation(action: Action) -> bool {
+    matches!(
+        action,
+        Action::SimulateCheckpoint | Action::SimulateDiskChange
+    )
+}
+
 fn draft_action(action: Action) -> Option<DraftId> {
     match action {
         Action::RestoreCopy(id) | Action::RequestDiscard(id) => Some(id),
@@ -832,13 +860,17 @@ fn choice_kind(action: Action) -> ButtonKind {
     match action {
         Action::SaveAs | Action::SaveCopy | Action::ContinueLeave => ButtonKind::Affirmative,
         Action::RestoreCopy(_) => ButtonKind::InlineAffirmative,
-        Action::RequestDiscard(_) | Action::SimulateEdit => ButtonKind::Quiet,
+        Action::RequestDiscard(_) => ButtonKind::Quiet,
         Action::ConfirmDiscard(_)
         | Action::ConfirmUseDisk
         | Action::ConfirmReplaceDisk
         | Action::ConfirmCopyReplacement => ButtonKind::Discard,
         Action::Cancel
         | Action::Compare
+        | Action::RefreshComparison
+        | Action::SimulateCheckpoint
+        | Action::SimulateDiskChange
+        | Action::SimulateEdit
         | Action::Back
         | Action::KeepOne
         | Action::UseDisk
@@ -879,7 +911,7 @@ fn gallery_copy_actions_keep_their_intent_across_save_retry() {
     );
     assert_eq!(choice_kind(Action::Cancel), ButtonKind::Normal);
     assert_eq!(choice_kind(Action::SaveCopy), ButtonKind::Affirmative);
-    assert_eq!(choice_kind(Action::SimulateEdit), ButtonKind::Quiet);
+    assert_eq!(choice_kind(Action::SimulateEdit), ButtonKind::Normal);
     assert_eq!(choice_kind(Action::AlternateLocation), ButtonKind::Normal);
     for action in [Action::UseDisk, Action::ReplaceDisk, Action::Back] {
         assert_eq!(choice_kind(action), ButtonKind::Normal);

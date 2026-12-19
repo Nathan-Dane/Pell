@@ -10,6 +10,13 @@ pub const READ_ONLY_FOLDER: &str = "The folder is read-only.";
 pub const KEEP_BOTH: &str = "Keep both";
 pub const COMPARE_TITLE: &str = "Compare versions";
 pub const COMPARE_SUMMARY: &str = "4 text differences";
+pub const STALE_TITLE: &str = "Comparison out of date";
+pub const STALE_SUMMARY: &str =
+    "The file changed again on disk. Your edits are still here. Refresh to see the latest version.";
+pub const REFRESH: &str = "Refresh comparison";
+pub const SIMULATE_CHECKPOINT: &str = "Simulate a draft backup";
+pub const SIMULATE_DISK_CHANGE: &str = "Simulate a disk change";
+pub const CHECKPOINT_SUCCEEDED: &str = "Draft backed up locally";
 pub const SCROLL_HINT: &str = "Scroll to see more";
 pub const SCROLL_FOR_EDITS: &str = "Scroll for your edits";
 pub const KEEP_ONE: &str = "Keep one…";
@@ -86,7 +93,15 @@ const EDITED_VERSION: Version = Version {
     changed: &[0..7, 21..25, 57..61, 63..85],
 };
 
+const UPDATED_DISK_VERSION: Version = Version {
+    detail: "Newer file · 09:44",
+    text: "Twenty gulls by the outer pier. Meet at the boathouse at dusk.",
+    changed: &[0..6, 20..25, 57..61],
+    ..DISK_VERSION
+};
+
 pub static VERSIONS: [Version; 2] = [DISK_VERSION, EDITED_VERSION];
+pub static UPDATED_VERSIONS: [Version; 2] = [UPDATED_DISK_VERSION, EDITED_VERSION];
 
 const ORIGINAL: Version = Version {
     label: Cow::Borrowed(copy::NAME),
@@ -96,9 +111,15 @@ const ORIGINAL: Version = Version {
     text: DISK_TEXT,
 };
 pub static OPENED_DISK_VERSIONS: [Version; 1] = [ORIGINAL];
-pub fn saved_copy_versions(name: &str) -> Vec<Version> {
+pub static UPDATED_OPENED_DISK_VERSIONS: [Version; 1] = [Version {
+    detail: "On disk · 09:44",
+    text: UPDATED_DISK_VERSION.text,
+    ..ORIGINAL
+}];
+
+pub fn saved_copy_versions(name: &str, disk: &Version) -> Vec<Version> {
     vec![
-        ORIGINAL,
+        disk.clone(),
         Version {
             label: Cow::Owned(name.to_owned()),
             detail: "Saved copy",

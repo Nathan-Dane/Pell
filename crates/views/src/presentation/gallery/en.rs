@@ -169,6 +169,21 @@ pub mod documents {
 }
 
 pub mod patterns {
+    pub const STAGE_SAVES: &str = "Stage saves";
+    pub const IMMEDIATE_SAVES: &str = "Use immediate saves";
+    pub const SAVING_COPY: &str = "Saving copy…";
+    pub const ADVANCE_EDIT: &str = "Advance edit";
+    pub const FINISH_SAVE: &str = "Finish save";
+    pub const GALLERY_SIMULATION: &str = "Gallery simulation";
+
+    pub fn copy_saved(name: &str) -> String {
+        format!("Copy saved as {name}.")
+    }
+
+    pub fn copy_saved_with_newer_edits(name: &str) -> String {
+        format!("Copy saved as {name}. Newer edits are unsaved.")
+    }
+
     use super::super::patterns::{DraftId, RecoveryDraft, Sample};
 
     pub fn launcher(sample: Sample) -> &'static str {

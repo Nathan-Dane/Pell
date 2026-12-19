@@ -101,6 +101,8 @@ pub enum State {
     LeavePending(Leave),
     ConfirmCopyReplacement,
     StaleCopy,
+    SavingCopy,
+    ReviewNewerEdits(Leave),
     SavedCopy,
     ModifiedAfterSave,
     LeaveCompleted(Leave),
@@ -140,6 +142,9 @@ pub enum Action {
     SimulateDiskChange,
     RefreshComparison,
     ContinueLeave,
+    ToggleStagedSaves,
+    AdvanceEdit,
+    FinishSave,
 }
 
 /// Capture this from the displayed choice, including for keyboard activation.
@@ -167,6 +172,7 @@ pub struct View {
     pub message: &'static str,
     pub error: Option<&'static str>,
     pub notice: Option<&'static str>,
+    pub save_result: Option<String>,
     pub file_name: Option<&'static str>,
     pub versions: Cow<'static, [conflict::Version]>,
     pub proposed_copy_name: Option<String>,
@@ -180,6 +186,10 @@ pub struct View {
 }
 
 impl View {
+    pub fn simulation_group_label(&self) -> Option<&'static str> {
+        (self.state == State::SavingCopy).then_some(copy::GALLERY_SIMULATION)
+    }
+
     pub fn heading_summary(&self) -> &'static str {
         match self.state {
             State::Conflict => conflict::SUMMARY,
@@ -276,6 +286,7 @@ pub struct Example {
     conflict_checkpoint_saved: bool,
     disk_changed_again: bool,
     copy: CopyWorkflow,
+    staged_saves: bool,
     // Keep occupied paths across pending actions within one launcher run.
     saved_destinations: BTreeSet<(Location, String)>,
     generation: Arc<()>,
@@ -312,6 +323,7 @@ impl Example {
             conflict_checkpoint_saved: false,
             disk_changed_again: false,
             copy: CopyWorkflow::new(State::SaveFailed),
+            staged_saves: false,
             saved_destinations: BTreeSet::new(),
             generation: Arc::new(()),
         };
@@ -339,6 +351,7 @@ impl Example {
         self.conflict_checkpoint_saved = false;
         self.disk_changed_again = false;
         self.copy = CopyWorkflow::new(State::SaveFailed);
+        self.staged_saves = false;
         self.saved_destinations.clear();
         self.generation = Arc::new(());
         self.state = Some(self.initial());
@@ -393,6 +406,8 @@ impl Example {
                 file_states::LEAVE_PENDING_MESSAGE,
                 Cancel,
             ),
+            State::SavingCopy => (copy::SAVING_COPY, "", Cancel),
+            State::ReviewNewerEdits(_) => (file_states::LEAVE_PENDING_TITLE, "", Cancel),
             State::ConfirmCopyReplacement => (
                 file_states::OCCUPIED_TITLE,
                 file_states::OCCUPIED_MESSAGE,
@@ -421,6 +436,7 @@ impl Example {
             message,
             preferred_focus,
             error: None,
+            save_result: None,
             notice: self
                 .checkpoint_retried
                 .then_some(recovery::CHECKPOINT_SUCCEEDED),
@@ -448,6 +464,7 @@ impl Example {
                 | State::ConfirmReplaceDisk { .. }
                 | State::Missing
                 | State::LeavePending(_)
+                | State::ReviewNewerEdits(_)
         ) {
             view.file_name = Some(copy::NAME);
         }
@@ -480,6 +497,8 @@ impl Example {
             | State::LeavePending(_)
             | State::ConfirmCopyReplacement
             | State::StaleCopy
+            | State::SavingCopy
+            | State::ReviewNewerEdits(_)
             | State::SavedCopy
             | State::ModifiedAfterSave
             | State::LeaveCompleted(_) => self.project_file_state(&mut view),
@@ -643,9 +662,15 @@ impl Example {
         let current = self.state.expect("current decision has a visible state");
         self.state = match decision.action {
             Action::Cancel if matches!(current, State::ConfirmDiscard(_)) => Some(self.initial()),
-            Action::Cancel if matches!(current, State::LeavePending(_)) => {
+            Action::Cancel
+                if matches!(current, State::LeavePending(_) | State::ReviewNewerEdits(_)) =>
+            {
                 self.copy.leave = None;
                 Some(State::LeaveStart)
+            }
+            Action::Cancel if current == State::SavingCopy => {
+                self.copy.flight = None;
+                self.copy.leave.map(State::LeavePending)
             }
             Action::Cancel | Action::Close | Action::Done => None,
             Action::Compare => Some(State::Comparison {
@@ -705,13 +730,17 @@ impl Example {
                 Some(file_states::naming(current))
             }
             Action::RequestLeave(leave) => {
+                let revision = self.copy.revision;
                 self.copy = CopyWorkflow::new(current);
+                if self.staged_saves {
+                    self.copy.revision = revision;
+                }
                 self.copy.leave = Some(leave);
                 Some(State::LeavePending(leave))
             }
             Action::ConfirmCopyReplacement => {
                 Some(if self.copy.pending_revision == Some(self.copy.revision) {
-                    self.record_copy()
+                    self.write_copy()
                 } else {
                     State::StaleCopy
                 })
@@ -725,6 +754,15 @@ impl Example {
                 })
             }
             Action::ContinueLeave => self.copy.ready_to_leave().map(State::LeaveCompleted),
+            Action::ToggleStagedSaves => {
+                self.staged_saves = !self.staged_saves;
+                Some(current)
+            }
+            Action::AdvanceEdit => {
+                self.copy.revision += 1;
+                Some(current)
+            }
+            Action::FinishSave => Some(self.finish_copy()),
             Action::KeepOne => Some(State::KeepOne),
             Action::UseDisk => Some(State::ConfirmUseDisk {
                 from_comparison: matches!(self.state, Some(State::Comparison { .. })),

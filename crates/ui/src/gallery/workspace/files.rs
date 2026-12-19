@@ -14,7 +14,6 @@ use pell_design::{
 };
 use pell_views::presentation::gallery_documents::View;
 
-const NO_REVIEW_RESULTS: &str = "No results for this document";
 const SPLITTER_WIDTH: f32 = 8.;
 const WIDTH_STEP: f32 = 16.;
 const SIDE: panels::Side = panels::Side::Leading;
@@ -471,7 +470,7 @@ impl Scene<'_, '_> {
                                 .px(px(6.))
                                 .text_size(px(13.))
                                 .text_color(rgb(self.p.quiet))
-                                .child(NO_REVIEW_RESULTS),
+                                .child(en::NO_REVIEW_RESULTS),
                         )
                     }),
             )

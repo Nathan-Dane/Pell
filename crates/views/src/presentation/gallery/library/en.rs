@@ -5,6 +5,7 @@ pub const NO_OPEN_TABS: &str = "No open tabs";
 pub const NO_PINNED: &str = "No pinned files";
 pub const NO_AVAILABLE: &str = "No available files";
 pub const NO_MATCHES: &str = "No matching files";
+pub const NO_REVIEW_RESULTS: &str = "No results for this document";
 pub const OPEN: &str = "Open";
 pub const SWITCH: &str = "Switch to tab";
 pub const PIN: &str = "Pin";

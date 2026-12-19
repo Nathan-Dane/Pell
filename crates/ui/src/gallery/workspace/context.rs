@@ -1169,7 +1169,7 @@ mod tests {
     #[test]
     fn minimum_window_row_menu_fits_above_its_row_alongside_the_header() {
         // Logical sizes for the minimum capture at 110 DPI.
-        let physical = |value| px(value * 96. / 110.);
+        let physical = |value: f32| px(value * 96. / 110.);
         let y = menu_top(
             physical(290.),
             Some(physical(251.)),

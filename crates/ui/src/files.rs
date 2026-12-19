@@ -1194,12 +1194,6 @@ impl Host {
         let label = command.label();
         let kind = file_row_kind(command);
         let focus = &panel.actions[command.index()];
-        let glyph = match command {
-            FileCommand::New => Glyph::New,
-            FileCommand::Open => Glyph::Folder,
-            FileCommand::Save => Glyph::Note,
-            FileCommand::SaveAs => Glyph::Duplicate,
-        };
         let shortcut = command.shortcut_labels()[0];
         let ink = style.palette.theme.menu_row(kind).foreground.rgb;
         let row =
@@ -1208,7 +1202,7 @@ impl Host {
                 .line_height(style.file_line_height)
                 .font_weight(FontWeight::MEDIUM)
                 .aria_keyshortcuts(command.accessible_shortcuts())
-                .child(glyph.element(ICON_SIZES[0], ink))
+                .child(command_icon(command, ink))
                 .child(
                     div()
                         .min_w_0()
@@ -1880,4 +1874,14 @@ fn popup_tracks_its_invoker_and_stays_inside_the_client() {
             assert!(plus.right() < identity.left());
         }
     }
+}
+
+pub(super) fn command_icon(command: FileCommand, ink: u32) -> impl gpui::IntoElement {
+    let glyph = match command {
+        FileCommand::New => Glyph::New,
+        FileCommand::Open => Glyph::Folder,
+        FileCommand::Save => Glyph::Note,
+        FileCommand::SaveAs => Glyph::Duplicate,
+    };
+    glyph.element(ICON_SIZES[0], ink)
 }

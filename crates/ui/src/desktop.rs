@@ -100,7 +100,9 @@ impl Host {
         self.remember_current();
         match self.screen {
             Screen::Example(_) => self.focus_editor(window, cx),
-            Screen::Inspection(_) => window.focus(&self.focus, cx),
+            Screen::Inspection(_) => {
+                window.focus(self.button_focus(super::inspection::LISTING, cx), cx)
+            }
         }
         cx.notify();
     }
@@ -521,9 +523,16 @@ impl Host {
             .children(menu.rows.iter().enumerate().map(|(i,(label,action,focus))|{
                 let selected=matches!(action,Action::Switch(slot) if *slot==self.tabs.active)||matches!(action,Action::Page(page) if *page==menu.page);
                 let kind=if selected{ButtonKind::Selected}else{ButtonKind::Quiet};
+                let command = match action { Action::Command(cmd)=>Some(*cmd), _=>None };
                 let row=button(self.tab_navigation,cx,p,("nav-row",i),text::FILES,kind)
                     .role(Role::MenuItem).aria_label(label.clone()).justify_start().flex_none().w_full()
-                    .child(div().truncate().flex_1().min_w_0().child(gpui::Text::new_inaccessible(label.clone().into())));
+                    .when_some(command, |el,cmd| {
+                        el.aria_keyshortcuts(cmd.accessible_shortcuts()).child(super::files::command_icon(cmd,p.ink))
+                    })
+                    .child(div().truncate().flex_1().min_w_0().child(gpui::Text::new_inaccessible(label.clone().into())))
+                    .when_some(command, |el,cmd| {
+                        el.child(div().flex_none().text_size(px(12.)).text_color(gpui::rgb(p.quiet)).child(gpui::Text::new_inaccessible(cmd.shortcut_labels()[0].into())))
+                    });
                 let action=action.clone();
                 self.guarded_action(row,modal::Target::Desktop(epoch,i),focus,cx,move |h,w,cx|h.activate_desktop(action.clone(),w,cx))
             }));
@@ -584,7 +593,7 @@ impl Host {
                 self.tab_navigation,
                 cx,
                 p,
-                ("desktop", id),
+                gpui::SharedString::from(format!("desktop-{epoch}-{id}")),
                 text::FILES,
                 kind,
             )
@@ -605,7 +614,8 @@ impl Host {
         let files = control(0, text::FILES.into(), Action::Page(Page::Tabs), false)
             .w(chrome.button)
             .child(super::files::folder_icon(p.ink));
-        let folder_width = chrome.button + px(2. * pell_design::ISLAND_INSET);
+        let folder_width =
+            chrome.button.max(px(pell_design::CONTROL_HEIGHT)) + px(2. * pell_design::ISLAND_INSET);
         let left = start + folder_width + px(6.);
         let available = f32::from(end - left).max(0.);
         let mut header = div()

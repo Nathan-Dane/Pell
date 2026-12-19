@@ -11,6 +11,9 @@ pub const DISCARD: &str = "Discard example changes";
 pub mod documents {
     use super::super::documents::{DocumentId, Row};
 
+    pub const DISCARD_WARNING: &str = "This example document has unsaved changes.";
+    pub const DISCARD_AND_CLOSE: &str = "Discard example changes and close";
+
     const NOTES: &str = "Field notes.md";
     const HARBOR: &str = "Harbor station";
     const ISLAND: &str = "Island station";
@@ -96,8 +99,7 @@ pub mod patterns {
     pub const COMPARE: &str = "Compare";
     pub const DISK: &str = "On disk · Modified December 8, 09:40 · Twelve gulls";
     pub const NOTE: &str = "Unsaved note · Edited December 8, 09:42 · Fifteen gulls";
-    pub const SAVE_AS: &str = "Save As";
-    pub const SAVE_COPY: &str = "Save As a new copy";
+    pub const SAVE_COPY: &str = "Save a copy…";
     pub const SAVE_FAILED: &str =
         "Could not save a copy. The folder is read-only. Your edits are still here.";
     pub const RETRY: &str = "Retry";

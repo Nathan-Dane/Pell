@@ -3,7 +3,7 @@ use crate::en;
 use std::sync::Arc;
 
 /// Alternate labels of the same control, for reserving space across retries.
-pub const SAVE_LABELS: [&str; 2] = [copy::SAVE_AS, copy::RETRY];
+pub const SAVE_LABELS: [&str; 2] = [copy::SAVE_COPY, copy::RETRY];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Sample {
@@ -55,7 +55,7 @@ pub enum State {
     Restored(DraftId),
 }
 
-/// Stable control identity. Save As keeps its slot when its label changes to Retry.
+/// Stable control identity. Save a copy keeps its slot when its label changes to Retry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Action {
     Cancel,
@@ -189,10 +189,13 @@ impl Example {
                     view.error = Some(copy::SAVE_FAILED);
                     view.add(generation, SaveAs, copy::RETRY, copy::RETRY_SAVE);
                 } else {
-                    view.add(generation, SaveAs, copy::SAVE_AS, copy::SAVE_COPY);
+                    view.add(generation, SaveAs, copy::SAVE_COPY, copy::SAVE_COPY);
                 }
             }
-            State::Comparison { .. } => view.add(generation, Back, copy::BACK, copy::BACK),
+            State::Comparison { .. } => {
+                view.add(generation, Back, copy::BACK, copy::BACK);
+                view.add(generation, SaveAs, copy::SAVE_COPY, copy::SAVE_COPY);
+            }
             State::Recovery | State::Unreadable => {
                 view.add(generation, Close, copy::CLOSE, copy::CLOSE);
                 if state == State::Unreadable {

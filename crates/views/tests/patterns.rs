@@ -56,8 +56,16 @@ fn conflict_compares_two_labelled_versions_with_separate_changed_ranges() {
     let comparison = example.view().expect("comparison");
     assert_eq!(comparison.file_name, conflict.file_name);
     assert_eq!(ids(&comparison), [Back, KeepOne, SaveAs]);
+    assert!(comparison.comparison_resolution().is_none());
     assert_eq!(comparison.preferred_focus, Back);
     assert_eq!(comparison.choices[2].label, SAVE_LABELS[0]);
+    assert!(
+        example
+            .view_with_comparison_space(true)
+            .expect("roomy comparison")
+            .comparison_resolution()
+            .is_some()
+    );
 
     let [disk, edited] = comparison.versions.as_ref() else {
         panic!("expected two versions");
@@ -303,6 +311,14 @@ fn duplicate_titles_are_distinct_and_only_fresh_confirmation_removes_one() {
     assert_ne!(first.origin, second.origin);
     assert_ne!(first.modified, second.modified);
     assert!(!ids(&list).contains(&ConfirmDiscard(second.id)));
+    assert_eq!(
+        list.choices
+            .iter()
+            .find(|choice| choice.decision.id() == RequestDiscard(second.id))
+            .expect("discard disclosure")
+            .label,
+        "Discard…"
+    );
     for draft in [first, second] {
         let choice = list
             .choices
@@ -317,6 +333,7 @@ fn duplicate_titles_are_distinct_and_only_fresh_confirmation_removes_one() {
     let prompt = example.view().expect("confirm");
     assert_eq!(prompt.preferred_focus, Cancel);
     assert_eq!(ids(&prompt), [Cancel, ConfirmDiscard(second.id)]);
+    assert_eq!(prompt.choices[1].label, "Discard draft");
     assert_eq!(prompt.drafts, [second]);
     assert!(!example.activate(decision(&list, RestoreCopy(first.id))));
     choose(&mut example, Cancel);
@@ -338,23 +355,36 @@ fn duplicate_titles_are_distinct_and_only_fresh_confirmation_removes_one() {
     assert!(empty.drafts.is_empty() && empty.error.is_none());
     choose(&mut example, Done);
     assert!(example.view().is_none());
+    example.reopen();
+    assert_eq!(example.view().expect("reopened").state, State::Empty);
 }
 
 #[test]
-fn unreadable_retry_close_and_copy_keep_readable_siblings() {
+fn partial_recovery_retry_adds_only_the_unreadable_draft() {
     use Action::*;
+    use pell_views::patterns::DraftId;
     let mut example = Example::new(Sample::Unreadable);
-    let before = example.view().expect("unreadable");
+    let before = example.view().expect("partial recovery");
     assert!(before.error.is_some());
+    assert_eq!(before.preferred_focus, Close);
+    assert!(!ids(&before).contains(&RestoreCopy(DraftId::Lighthouse)));
     choose(&mut example, RetryRead);
-    let retry = example.view().expect("still unreadable");
-    assert_eq!(retry.error, before.error);
-    assert_eq!(retry.drafts, before.drafts);
-    assert_eq!(retry.preferred_focus, RetryRead);
+    let retry = example.view().expect("complete recovery list");
+    assert_eq!(retry.state, State::Recovery);
+    assert!(retry.error.is_none());
+    assert!(retry.drafts.starts_with(&before.drafts));
+    assert_eq!(retry.drafts.len(), before.drafts.len() + 1);
+    assert_eq!(
+        retry.drafts.last().expect("retried draft").id,
+        DraftId::Lighthouse
+    );
+    assert!(!ids(&retry).contains(&RetryRead));
+    assert!(!example.activate(decision(&before, RetryRead)));
     choose(&mut example, Close);
     assert!(example.view().is_none());
     example.reopen();
-    let draft = before.drafts[0];
+    assert_eq!(example.view().expect("reopened").drafts, retry.drafts);
+    let draft = retry.drafts[0];
     assert!(!example.activate(decision(&retry, RestoreCopy(draft.id))));
     choose(&mut example, RestoreCopy(draft.id));
     let restored = example.view().expect("copy");
@@ -363,7 +393,15 @@ fn unreadable_retry_close_and_copy_keep_readable_siblings() {
     assert!(restored.title.contains("unsaved copy"));
     choose(&mut example, Done);
     example.reopen();
-    assert_eq!(example.view().expect("list").drafts, before.drafts);
+    assert_eq!(example.view().expect("list").drafts, retry.drafts);
+}
+
+#[test]
+fn unreadable_only_is_distinct_from_empty_and_retries_to_one_draft() {
+    use Action::*;
+    use pell_views::patterns::DraftId;
+    let mut example = Example::new(Sample::Unreadable);
+    let before = example.view().expect("partial list");
     for draft in before.drafts {
         choose(&mut example, RequestDiscard(draft.id));
         choose(&mut example, ConfirmDiscard(draft.id));
@@ -372,4 +410,36 @@ fn unreadable_retry_close_and_copy_keep_readable_siblings() {
     assert_eq!(unreadable.state, State::Unreadable);
     assert_eq!(unreadable.error, before.error);
     assert_eq!(ids(&unreadable), [Close, RetryRead]);
+    choose(&mut example, RetryRead);
+    let single = example.view().expect("single draft");
+    assert_eq!(single.state, State::Recovery);
+    assert_eq!(single.drafts.len(), 1);
+    assert_eq!(single.drafts[0].id, DraftId::Lighthouse);
+    choose(&mut example, RequestDiscard(DraftId::Lighthouse));
+    choose(&mut example, ConfirmDiscard(DraftId::Lighthouse));
+    let empty = example.view().expect("empty recovery");
+    assert_eq!(empty.state, State::Empty);
+    assert!(empty.error.is_none());
+    assert_eq!(ids(&empty), [Done]);
+}
+
+#[test]
+fn checkpoint_failure_survives_dismissal_and_retry_preserves_every_draft() {
+    use Action::*;
+    let mut example = Example::new(Sample::Recovery);
+    let failed = example.view().expect("checkpoint failure");
+    let warning = failed.error.expect("checkpoint warning");
+    assert!(warning.contains("sample checkpoint failed"));
+    assert_eq!(failed.preferred_focus, Close);
+    assert!(!ids(&failed).contains(&RetryRead));
+    choose(&mut example, Close);
+    example.reopen();
+    assert_eq!(example.view().expect("dismissed").error, Some(warning));
+    assert!(!example.activate(decision(&failed, RetryCheckpoint)));
+    choose(&mut example, RetryCheckpoint);
+    let recovered = example.view().expect("checkpoint retried");
+    assert_eq!(recovered.state, State::Recovery);
+    assert!(recovered.error.is_none());
+    assert_eq!(recovered.drafts, failed.drafts);
+    assert!(!ids(&recovered).contains(&RetryCheckpoint));
 }

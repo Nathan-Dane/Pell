@@ -3,6 +3,7 @@ use crate::{en, presentation::field};
 use std::{borrow::Cow, sync::Arc};
 
 mod conflict;
+mod recovery;
 pub use conflict::{COPY_NAME_BYTES, COPY_NAME_EMPTY, COPY_NAME_ERROR, COPY_NAME_LABEL};
 
 /// Alternate labels of the same control, for reserving space across retries.
@@ -36,6 +37,7 @@ pub enum DraftId {
     Harbor,
     Island,
     Untitled,
+    Lighthouse,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,6 +85,7 @@ pub enum Action {
     RequestDiscard(DraftId),
     ConfirmDiscard(DraftId),
     RetryRead,
+    RetryCheckpoint,
     Done,
 }
 
@@ -120,12 +123,25 @@ pub struct View {
 }
 
 impl View {
+    pub fn is_recovery_list(&self) -> bool {
+        matches!(self.state, State::Recovery | State::Unreadable)
+    }
+
     pub fn version_scroll_hint(&self, stacked_comparison: bool) -> &'static str {
         if stacked_comparison {
             conflict::SCROLL_FOR_EDITS
         } else {
             conflict::SCROLL_HINT
         }
+    }
+
+    pub fn comparison_resolution(&self) -> Option<(&'static str, &'static str)> {
+        (matches!(self.state, State::Comparison { .. })
+            && self
+                .choices
+                .iter()
+                .any(|choice| choice.decision.id() == Action::UseDisk))
+        .then_some((conflict::KEEP_ONE_TITLE, conflict::KEEP_ONE_MESSAGE))
     }
 
     fn add_loss_choices(&mut self, generation: &Arc<()>) {
@@ -165,6 +181,8 @@ pub struct Example {
     sample: Sample,
     state: Option<State>,
     drafts: Vec<RecoveryDraft>,
+    read_failed: bool,
+    checkpoint_failed: bool,
     saved_copy_name: Option<String>,
     generation: Arc<()>,
 }
@@ -179,6 +197,8 @@ impl Example {
             sample,
             state: None,
             drafts,
+            read_failed: sample == Sample::Unreadable,
+            checkpoint_failed: sample == Sample::Recovery,
             saved_copy_name: None,
             generation: Arc::new(()),
         };
@@ -190,9 +210,9 @@ impl Example {
         match self.sample {
             Sample::Conflict => State::Conflict,
             Sample::SaveFailed => State::SaveFailed,
-            Sample::Unreadable => State::Unreadable,
-            Sample::Recovery if !self.drafts.is_empty() => State::Recovery,
-            Sample::Recovery | Sample::Empty => State::Empty,
+            Sample::Unreadable if self.read_failed => State::Unreadable,
+            Sample::Recovery | Sample::Unreadable if !self.drafts.is_empty() => State::Recovery,
+            Sample::Recovery | Sample::Unreadable | Sample::Empty => State::Empty,
         }
     }
 
@@ -213,7 +233,7 @@ impl Example {
         let state = self.state?;
         let (title, message, preferred_focus) = match state {
             State::Conflict => (conflict::TITLE, copy::UNSAVED, Cancel),
-            State::SaveFailed => (copy::NAME, copy::UNSAVED, SaveAs),
+            State::SaveFailed => (conflict::SAVE_FAILED_TITLE, copy::UNSAVED, SaveAs),
             State::Comparison { .. } => (conflict::COMPARE_TITLE, conflict::COMPARE_SUMMARY, Back),
             State::KeepOne => (conflict::KEEP_ONE_TITLE, conflict::KEEP_ONE_MESSAGE, Back),
             State::ConfirmUseDisk { .. } => {
@@ -230,8 +250,7 @@ impl Example {
                 conflict::REPLACED_DISK_MESSAGE,
                 Done,
             ),
-            State::Recovery => (copy::RECOVERY, copy::DRAFTS_NOTICE, Close),
-            State::Unreadable => (copy::RECOVERY, copy::DRAFTS_NOTICE, RetryRead),
+            State::Recovery | State::Unreadable => (copy::RECOVERY, copy::DRAFTS_NOTICE, Close),
             State::Empty => (copy::RECOVERY, copy::EMPTY, Done),
             State::ConfirmDiscard(_) => (copy::DISCARD_TITLE, copy::DISCARD_WARNING, Cancel),
             State::Restored(_) => (copy::RESTORED, copy::COPY_NOTICE, Done),
@@ -252,6 +271,7 @@ impl Example {
         if matches!(
             state,
             State::Conflict
+                | State::SaveFailed
                 | State::Comparison { .. }
                 | State::KeepOne
                 | State::ConfirmUseDisk { .. }
@@ -320,9 +340,18 @@ impl Example {
                 if state == State::Unreadable {
                     view.error = Some(copy::UNREADABLE);
                     if self.drafts.is_empty() {
+                        view.title = recovery::UNREADABLE_TITLE;
                         view.message = copy::NONE_READABLE;
                     }
                     view.add(generation, RetryRead, copy::RETRY, copy::RETRY_READ);
+                } else if self.checkpoint_failed {
+                    view.error = Some(recovery::CHECKPOINT_FAILED);
+                    view.add(
+                        generation,
+                        RetryCheckpoint,
+                        recovery::RETRY_CHECKPOINT,
+                        recovery::RETRY_CHECKPOINT,
+                    );
                 }
                 for &draft in &self.drafts {
                     view.drafts.push(draft);
@@ -348,12 +377,15 @@ impl Example {
                     .expect("displayed draft");
                 view.drafts.push(draft);
                 if state == State::ConfirmDiscard(id) {
+                    if id == DraftId::Untitled {
+                        view.message = recovery::DISCARDED_UNSAVED_WARNING;
+                    }
                     view.add(generation, Cancel, en::CANCEL, en::CANCEL);
                     view.add(
                         generation,
                         ConfirmDiscard(id),
-                        en::DISCARD,
-                        copy::draft_action(en::DISCARD, draft),
+                        recovery::DISCARD_DRAFT,
+                        copy::draft_action(recovery::DISCARD_DRAFT, draft),
                     );
                 } else {
                     view.add(generation, Done, copy::DONE, copy::DONE);
@@ -424,7 +456,15 @@ impl Example {
             Action::ConfirmUseDisk => Some(State::KeptDisk),
             Action::ConfirmReplaceDisk => Some(State::KeptEdits),
             Action::SaveCopy => unreachable!("copy requires a filename"),
-            Action::RetryRead => Some(State::Unreadable),
+            Action::RetryRead => {
+                self.read_failed = false;
+                self.drafts.push(recovery::LIGHTHOUSE);
+                Some(self.initial())
+            }
+            Action::RetryCheckpoint => {
+                self.checkpoint_failed = false;
+                Some(self.initial())
+            }
             Action::RestoreCopy(id) => Some(State::Restored(id)),
             Action::RequestDiscard(id) => Some(State::ConfirmDiscard(id)),
             Action::ConfirmDiscard(id) => {

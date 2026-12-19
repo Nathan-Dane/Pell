@@ -1,16 +1,19 @@
+mod whole_lines;
+
 use super::{Gallery, Key, reveal_child, roomy_comparison};
-use crate::{
-    BUTTON_PADDING, ButtonKind, Host, Palette, application, button, heading, modal, surfaces,
-};
+use crate::{ButtonKind, Host, Palette, application, button, modal, modal::decision, surfaces};
 use gpui::{
     Context, Div, FontWeight, HighlightStyle, Pixels, Role, ScrollHandle, Stateful, StyledText,
     Window, div, prelude::*, px, rgb,
 };
-use pell_design::appearance::{HighlightRecipe, HighlightTone, SurfaceRole};
+use pell_design::appearance::{
+    COMPACT_DIALOG_INSET, COMPACT_DIALOG_MAX_WIDTH, HighlightRecipe, HighlightTone, SurfaceRole,
+};
 use pell_views::patterns::{Action, Draft, DraftId, SAVE_LABELS, State, View};
+use whole_lines::WholeLines;
 
-const PAD: f32 = 16.;
-const GAP: f32 = 12.;
+const WINDOW_GUTTER: f32 = 14.;
+const OBJECT_PAD: f32 = 12.;
 
 struct Card<'a, 'b> {
     host: &'a Host,
@@ -70,24 +73,28 @@ impl Host {
             }
         }
         let gallery = self.patterns.as_ref().expect("gallery decision");
-        let has_versions = !view.versions.is_empty();
-        let width = px(if comparing && wide { 640. } else { 400. })
-            .min(window.viewport_size().width - px(2. * PAD));
+        let width = dialog_width(view.state);
+        let viewport = window.viewport_size().width;
+        let inset = if viewport <= px(COMPACT_DIALOG_MAX_WIDTH) {
+            COMPACT_DIALOG_INSET
+        } else {
+            surfaces::recipe(p, SurfaceRole::Dialog).geometry.inset
+        };
+        let available = width.min(viewport - px(2. * WINDOW_GUTTER)) - px(2. * inset);
         let content = Card {
             host: self,
             gallery,
             view: &view,
             p,
-            reveal: reveal.filter(|_| !has_versions),
-            width: width - px(2. * PAD),
+            reveal,
+            width: available,
             window,
             cx,
         };
         // The first projected choice is always the non-destructive exit, including
         // Back from comparison or confirmation and Cancel from discard confirmation.
         let escape = view.choices[0].decision.clone();
-        let preview_scroll = has_versions.then(|| gallery.scroll.clone());
-        let more = has_versions && more_versions_below(&gallery.scroll);
+        let scroll = gallery.scroll.clone();
         let role = match view.state {
             State::Conflict
             | State::SaveFailed
@@ -101,8 +108,9 @@ impl Host {
             .flex()
             .items_center()
             .justify_center()
-            .pt(px(52.))
-            .pb(px(PAD))
+            .relative()
+            .p(px(WINDOW_GUTTER))
+            .child(decision::scrim(p))
             .on_key_down(
                 cx.listener(move |host, event: &gpui::KeyDownEvent, window, cx| {
                     if event.keystroke.key == "escape" {
@@ -117,9 +125,8 @@ impl Host {
                             host.tab_navigation = true;
                             host.choose(&escape, window, cx);
                         }
-                    } else if preview_scroll
-                        .as_ref()
-                        .is_some_and(|scroll| scroll_versions(scroll, &event.keystroke))
+                    } else if !host.pattern_field_focused(window)
+                        && scroll_body(&scroll, &event.keystroke)
                     {
                         window.prevent_default();
                         cx.stop_propagation();
@@ -128,53 +135,85 @@ impl Host {
                 }),
             )
             .child(
-                modal::decision_card("decision", p)
-                    .when(has_versions, |card| card.overflow_hidden())
-                    .when(!has_versions, |card| card.track_scroll(&gallery.scroll))
+                gallery
+                    .decision_layout
+                    .as_ref()
+                    .expect("launched decision")
+                    .shell("decision", p)
+                    .max_w(width)
                     .role(role)
                     .aria_label(view.title)
                     .aria_description(view.message)
                     .a11y_synthetic_children(|b| b.parent_node().set_modal())
-                    .w(width)
-                    .max_h_full()
-                    .p(px(PAD))
-                    .gap(px(GAP))
-                    .child(
-                        heading(view.title)
-                            .flex_none()
-                            .text_size(px(20.))
-                            .line_height(px(25.))
-                            .font_weight(FontWeight::SEMIBOLD),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .when(has_versions, |row| {
-                                row.flex().flex_wrap().justify_between().gap(px(4.))
-                            })
-                            .line_height(px(21.))
-                            .child(gpui::text!(id = "message", view.message))
-                            .when(more, |row| {
-                                row.child(
-                                    div()
-                                        .text_size(px(pell_design::LABEL_SIZE))
-                                        .text_color(rgb(p.quiet))
-                                        .child(gpui::text!(
-                                            id = "more-versions",
-                                            view.version_scroll_hint(comparing && !wide)
-                                        )),
-                                )
-                            }),
-                    )
-                    .children(content.body(comparing && wide, more)),
+                    .child(content.title())
+                    .children(content.body(comparing && wide))
+                    .child(content.footer()),
             )
     }
 }
 
+fn dialog_width(state: State) -> Pixels {
+    px(match state {
+        State::Recovery | State::Unreadable => 470.,
+        State::Conflict => 458.,
+        State::Comparison { .. } => 710.,
+        _ => 418.,
+    })
+}
+
+#[test]
+fn gallery_shell_uses_the_study_widths() {
+    assert_eq!(dialog_width(State::Recovery), px(470.));
+    assert_eq!(dialog_width(State::Unreadable), px(470.));
+    assert_eq!(dialog_width(State::Conflict), px(458.));
+    assert_eq!(
+        dialog_width(State::Comparison { save_failed: false }),
+        px(710.),
+    );
+    assert_eq!(
+        dialog_width(State::CopyName {
+            from_comparison: true
+        }),
+        px(418.),
+    );
+}
+
 impl Card<'_, '_> {
-    fn body(&self, side_by_side: bool, more: bool) -> Vec<gpui::AnyElement> {
+    fn title(&self) -> Div {
+        use State::*;
+        let (symbol, ink) = match self.view.state {
+            Recovery if self.view.error.is_none() => ("\u{21b6}", self.p.accent),
+            Empty | Restored(_) => ("\u{21b6}", self.p.accent),
+            Comparison { .. } => ("\u{21c4}", self.p.accent),
+            CopyName { .. } | KeptBoth | KeptDisk | KeptEdits => ("\u{25a4}", self.p.accent),
+            ConfirmDiscard(_) | ConfirmUseDisk { .. } | ConfirmReplaceDisk { .. } => {
+                ("!", self.p.danger)
+            }
+            _ => ("!", self.p.quiet),
+        };
+        decision::attention_heading(
+            self.p,
+            self.view.title,
+            self.view.message,
+            self.view
+                .file_name
+                .filter(|_| matches!(self.view.state, Comparison { .. })),
+            div()
+                .text_size(px(24.))
+                .text_color(rgb(ink))
+                .child(gpui::Text::new_inaccessible(symbol.into())),
+        )
+    }
+
+    fn body(&self, side_by_side: bool) -> Option<Div> {
+        let list = self.view.is_recovery_list();
+        let versions = !self.view.versions.is_empty();
         let mut elements = Vec::new();
-        if let Some(name) = self.view.file_name {
+        if let Some(name) = self
+            .view
+            .file_name
+            .filter(|_| !matches!(self.view.state, State::Comparison { .. }))
+        {
             elements.push(
                 self.object_card()
                     .flex_none()
@@ -215,36 +254,37 @@ impl Card<'_, '_> {
             );
             elements.push(field_row.into_any_element());
         }
-        if !self.view.versions.is_empty() {
-            let scroll = self.gallery.scroll.clone();
+        if versions {
+            elements.push(self.versions(side_by_side).into_any_element());
+        }
+        if let Some((title, message)) = self.view.comparison_resolution() {
             elements.push(
                 div()
-                    .on_children_prepainted(move |_, window, _| {
-                        if more_versions_below(&scroll) != more {
-                            window.request_animation_frame();
-                        }
-                    })
-                    .id("version-scroll")
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.gallery.scroll)
-                    .child(self.versions(side_by_side))
+                    .flex()
+                    .flex_none()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(gpui::text!(id = "resolution-title", title)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(pell_design::LABEL_SIZE))
+                            .text_color(rgb(self.p.quiet))
+                            .child(gpui::text!(id = "resolution-summary", message)),
+                    )
+                    .child(self.body_actions(None))
                     .into_any_element(),
             );
         }
-        let list = matches!(self.view.state, State::Recovery | State::Unreadable);
-        if !list {
-            for draft in &self.view.drafts {
-                elements.push(self.draft(draft).into_any_element());
-            }
-        }
-        elements.push(self.actions(None).into_any_element());
         if self.view.error.is_some() || self.view.state == State::Conflict {
             elements.push(
                 div()
                     .flex_none()
-                    // Leave room for both lines to round up at fractional scale.
-                    .min_h(px(38.))
+                    // Preserve vertical positions when the retry label and failure appear.
+                    .when(!list, |line| line.min_h(px(38.)))
                     .line_height(px(18.))
                     .text_size(px(pell_design::LABEL_SIZE))
                     .text_color(rgb(self.p.danger))
@@ -254,20 +294,61 @@ impl Card<'_, '_> {
                     .into_any_element(),
             );
         }
-        if list {
-            for draft in &self.view.drafts {
-                elements.push(
-                    self.draft(draft)
-                        .child(self.actions(Some(draft.id)))
-                        .into_any_element(),
-                );
-            }
+        for draft in &self.view.drafts {
+            elements.push(
+                self.draft(draft)
+                    .when(list, |item| item.child(self.body_actions(Some(draft.id))))
+                    .into_any_element(),
+            );
         }
-        elements
+        if elements.is_empty() {
+            return None;
+        }
+        let scroll = self.gallery.scroll.clone();
+        let overflow = scroll.max_offset().y > px(1.);
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .min_h_0()
+                .child(
+                    div()
+                        .on_children_prepainted(move |_, window, _| {
+                            if (scroll.max_offset().y > px(1.)) != overflow {
+                                window.request_animation_frame();
+                            }
+                        })
+                        .id("decision-content")
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.gallery.scroll)
+                        .child(div().flex().flex_col().gap(px(8.)).children(elements)),
+                )
+                // Reserve the cue's height before measuring the collections.
+                .when(
+                    (list && !self.view.drafts.is_empty()) || versions || overflow,
+                    |body| {
+                        body.child(
+                            div()
+                                .flex_none()
+                                .h(px(18.))
+                                .line_height(px(18.))
+                                .text_size(px(pell_design::LABEL_SIZE))
+                                .text_color(rgb(self.p.quiet))
+                                .when(overflow, |cue| {
+                                    cue.child(gpui::text!(
+                                        id = "content-continuation",
+                                        self.view.version_scroll_hint(false)
+                                    ))
+                                }),
+                        )
+                    },
+                ),
+        )
     }
 
     fn object_card(&self) -> Div {
-        surfaces::paint(div(), surfaces::recipe(self.p, SurfaceRole::Card)).p(px(12.))
+        surfaces::paint(div(), surfaces::recipe(self.p, SurfaceRole::Card)).p(px(OBJECT_PAD))
     }
 
     fn versions(&self, wide: bool) -> Div {
@@ -288,7 +369,7 @@ impl Card<'_, '_> {
                             HighlightTone::Cool
                         };
                         let highlight = version_highlight(self.p.theme.highlight(tone));
-                        let text = div().line_height(px(21.)).child(
+                        let text = div().line_height(px(21.)).child(WholeLines(
                             StyledText::new(version.text).with_highlights(
                                 version
                                     .changed
@@ -297,7 +378,7 @@ impl Card<'_, '_> {
                                     .cloned()
                                     .map(|range| (range, highlight)),
                             ),
-                        );
+                        ));
                         self.object_card()
                             .id(("version", index))
                             .role(Role::Group)
@@ -310,17 +391,11 @@ impl Card<'_, '_> {
                             .flex()
                             .flex_col()
                             .gap(px(4.))
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .when(
-                                        self.view.state == State::KeptBoth && index == 1,
-                                        |name| name.min_w_0().truncate(),
-                                    )
-                                    .child(gpui::Text::new_inaccessible(
-                                        version.label.as_ref().to_owned().into(),
-                                    )),
-                            )
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child(
+                                gpui::Text::new_inaccessible(
+                                    version.label.as_ref().to_owned().into(),
+                                ),
+                            ))
                             .child(
                                 div()
                                     .text_size(px(pell_design::LABEL_SIZE))
@@ -333,14 +408,11 @@ impl Card<'_, '_> {
     }
 
     fn draft(&self, draft: &Draft) -> Div {
-        div()
+        self.object_card()
             .flex()
             .flex_col()
             .flex_none()
             .gap(px(4.))
-            .pt(px(GAP))
-            .border_t_1()
-            .border_color(rgb(self.p.line))
             .child(
                 div()
                     .flex_none()
@@ -369,7 +441,9 @@ impl Card<'_, '_> {
     }
 
     fn label_width(&self, label: &'static str) -> Pixels {
-        let run = self.window.text_style().to_run(label.len());
+        let mut style = self.window.text_style();
+        style.font_weight = FontWeight::SEMIBOLD;
+        let run = style.to_run(label.len());
         self.window
             .text_system()
             .shape_line(label.into(), px(pell_design::LABEL_SIZE), &[run], None)
@@ -377,69 +451,101 @@ impl Card<'_, '_> {
             .ceil()
     }
 
-    fn actions(&self, draft: Option<DraftId>) -> Div {
-        let mut row = div().flex().flex_none().gap(px(GAP));
-        let mut total = px(0.);
-        let choices = self.view.choices.iter().enumerate().filter(|(_, c)| {
-            let owner = match c.decision.id() {
-                Action::RestoreCopy(id) | Action::RequestDiscard(id) => Some(id),
-                _ => None,
-            };
-            owner == draft
-        });
-        for (index, (slot, choice)) in choices.enumerate() {
-            let action = choice.decision.id();
-            let key = Key::Choice(action);
-            let label = if action == Action::SaveAs {
-                SAVE_LABELS
-                    .map(|label| self.label_width(label))
-                    .into_iter()
-                    .max()
-                    .expect("save labels")
-            } else {
-                self.label_width(choice.label)
-            };
-            let width =
-                (label + px(2. * (BUTTON_PADDING + 2.))).max(px(pell_design::CONTROL_HEIGHT));
-            if index > 0 {
-                total += px(GAP);
-            }
-            total += width;
-            let decision = choice.decision.clone();
-            let focus = &self.gallery.handles[&key];
-            let kind = choice_kind(action);
-            let face = crate::controls::keyboard_cue(
-                button(false, self.cx, self.p, ("choice", slot), choice.label, kind),
-                self.host.tab_navigation,
-                self.p,
-                kind,
-                focus,
-            )
-            .flex_none()
-            .w(width.min(self.width))
-            .aria_label(choice.accessible_name.clone())
-            .child(choice.label);
-            row = row.child(self.host.pattern_action(
-                face,
-                modal::Target::Gallery(self.gallery.serial, key),
-                focus,
-                self.cx,
-                move |host, window, cx| host.choose(&decision, window, cx),
-            ));
-            if self.reveal == Some(key) {
+    fn footer(&self) -> Div {
+        let mut actions = self
+            .view
+            .choices
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| {
+                let action = c.decision.id();
+                draft_action(action).is_none() && !self.is_comparison_resolution(action)
+            })
+            .map(|(slot, choice)| self.action(slot, choice, self.width, false));
+        let exit = actions.next().expect("safe exit");
+        decision::footer(exit, actions)
+    }
+
+    fn is_comparison_resolution(&self, action: Action) -> bool {
+        matches!(self.view.state, State::Comparison { .. })
+            && matches!(action, Action::UseDisk | Action::ReplaceDisk)
+    }
+
+    fn body_actions(&self, draft: Option<DraftId>) -> Div {
+        let available = self.width - px(if draft.is_some() { 2. * OBJECT_PAD } else { 0. });
+        let mut row = div().flex().flex_none().flex_wrap().gap(px(7.));
+        if draft.is_some() {
+            row = row.justify_between();
+        }
+        for (index, (slot, choice)) in self
+            .view
+            .choices
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| match draft {
+                Some(id) => draft_action(c.decision.id()) == Some(id),
+                None => self.is_comparison_resolution(c.decision.id()),
+            })
+            .enumerate()
+        {
+            row = row.child(self.action(slot, choice, available, draft.is_some()));
+            if self.reveal == Some(Key::Choice(choice.decision.id())) {
                 row = reveal_child(row, index, &self.gallery.scroll);
             }
         }
-        if matches!(self.view.state, State::Comparison { .. } | State::KeepOne) {
-            row.flex_wrap()
-        } else {
-            row.when(total > self.width, |row| row.flex_col())
-        }
+        row
+    }
+
+    fn action(
+        &self,
+        slot: usize,
+        choice: &pell_views::patterns::Choice,
+        available: Pixels,
+        inline: bool,
+    ) -> Stateful<Div> {
+        let action = choice.decision.id();
+        let key = Key::Choice(action);
+        let decision = choice.decision.clone();
+        let focus = &self.gallery.handles[&key];
+        let kind = choice_kind(action);
+        let face = crate::controls::keyboard_cue(
+            button(false, self.cx, self.p, ("choice", slot), choice.label, kind),
+            self.host.tab_navigation,
+            self.p,
+            kind,
+            focus,
+        )
+        .flex_none()
+        .max_w(available)
+        .when(!inline, |face| face.px_3())
+        .when(kind == ButtonKind::Affirmative, |face| {
+            face.min_w(px(88.)).font_weight(FontWeight::SEMIBOLD)
+        })
+        .when(action == Action::SaveAs, |face| {
+            let label = SAVE_LABELS
+                .into_iter()
+                .map(|label| self.label_width(label))
+                .max()
+                .expect("save labels");
+            face.min_w((label + px(2. * (12. + 2.))).max(px(88.)))
+        })
+        .aria_label(choice.accessible_name.clone())
+        .child(choice.label);
+        self.host.pattern_action(
+            face,
+            modal::Target::Gallery(self.gallery.serial, key),
+            focus,
+            self.cx,
+            move |host, window, cx| host.choose(&decision, window, cx),
+        )
     }
 }
 
-fn more_versions_below(scroll: &ScrollHandle) -> bool {
-    scroll.max_offset().y + scroll.offset().y > px(1.)
+fn draft_action(action: Action) -> Option<DraftId> {
+    match action {
+        Action::RestoreCopy(id) | Action::RequestDiscard(id) => Some(id),
+        _ => None,
+    }
 }
 
 fn version_highlight(recipe: HighlightRecipe) -> HighlightStyle {
@@ -451,7 +557,10 @@ fn version_highlight(recipe: HighlightRecipe) -> HighlightStyle {
     }
 }
 
-fn scroll_versions(scroll: &ScrollHandle, key: &gpui::Keystroke) -> bool {
+fn scroll_body(scroll: &ScrollHandle, key: &gpui::Keystroke) -> bool {
+    if scroll.max_offset().y <= px(1.) {
+        return false;
+    }
     let mods = key.modifiers;
     if mods.alt || mods.control || mods.platform || mods.shift {
         return false;
@@ -477,10 +586,10 @@ fn choice_kind(action: Action) -> ButtonKind {
     match action {
         Action::SaveAs | Action::SaveCopy => ButtonKind::Affirmative,
         Action::RestoreCopy(_) => ButtonKind::InlineAffirmative,
-        Action::ConfirmDiscard(_)
-        | Action::RequestDiscard(_)
-        | Action::ConfirmUseDisk
-        | Action::ConfirmReplaceDisk => ButtonKind::Destructive,
+        Action::RequestDiscard(_) => ButtonKind::Quiet,
+        Action::ConfirmDiscard(_) | Action::ConfirmUseDisk | Action::ConfirmReplaceDisk => {
+            ButtonKind::Destructive
+        }
         Action::Cancel
         | Action::Compare
         | Action::Back
@@ -489,6 +598,7 @@ fn choice_kind(action: Action) -> ButtonKind {
         | Action::ReplaceDisk
         | Action::Close
         | Action::RetryRead
+        | Action::RetryCheckpoint
         | Action::Done => ButtonKind::Normal,
     }
 }
@@ -513,6 +623,10 @@ fn gallery_copy_actions_keep_their_intent_across_save_retry() {
     assert_eq!(
         choice_kind(Action::ConfirmDiscard(DraftId::Harbor)),
         ButtonKind::Destructive
+    );
+    assert_eq!(
+        choice_kind(Action::RequestDiscard(DraftId::Harbor)),
+        ButtonKind::Quiet
     );
     assert_eq!(choice_kind(Action::Cancel), ButtonKind::Normal);
     assert_eq!(choice_kind(Action::SaveCopy), ButtonKind::Affirmative);
@@ -544,7 +658,7 @@ fn gallery_failure_status_only_when_announcing() {
     use gpui::{Element, accesskit::Node};
     use pell_views::patterns::{Example, Sample};
 
-    for sample in [Sample::SaveFailed, Sample::Unreadable] {
+    for sample in [Sample::SaveFailed, Sample::Unreadable, Sample::Recovery] {
         let error = Example::new(sample)
             .view()
             .and_then(|view| view.error)

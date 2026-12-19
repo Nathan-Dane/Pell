@@ -10,7 +10,7 @@ use gpui::{
     Bounds, Context, Div, Entity, FocusHandle, KeyDownEvent, Pixels, ScrollHandle, Size, Stateful,
     Window, div, prelude::*, px,
 };
-use pell_views::patterns::{Action, Decision, Example, Sample, State, View};
+use pell_views::patterns::{Action, Decision, DraftId, Example, Sample, State, View};
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -31,6 +31,7 @@ pub(crate) struct Gallery {
     announce: bool,
     pub(super) launch_scroll: ScrollHandle,
     scroll: ScrollHandle,
+    decision_layout: Option<modal::decision::DecisionLayout>,
     comparison_roomy: bool,
     copy_name: Option<Entity<TextField>>,
     copy_name_error: Option<&'static str>,
@@ -50,6 +51,7 @@ impl Gallery {
             announce: false,
             launch_scroll: ScrollHandle::new(),
             scroll: ScrollHandle::new(),
+            decision_layout: None,
             comparison_roomy: false,
             copy_name: None,
             copy_name_error: None,
@@ -125,6 +127,7 @@ impl Host {
         let gallery = self.patterns.as_mut().expect("gallery launcher");
         gallery.examples[index].reopen();
         gallery.active = Some(index);
+        gallery.decision_layout = Some(modal::decision::DecisionLayout::new(window));
         self.show_pattern(None, window, cx);
     }
 
@@ -190,7 +193,13 @@ impl Host {
         gallery.copy_name_error = None;
         self.modal_press = None;
         gallery.last_focus = None;
-        let retry_slot = matches!(previous, Some((Action::SaveAs | Action::RetryRead, _)));
+        let retry_slot = matches!(
+            previous,
+            Some((
+                Action::SaveAs | Action::RetryRead | Action::RetryCheckpoint,
+                _
+            ))
+        );
         gallery.announce = previous.is_none() || retry_slot;
         if !retry_slot {
             gallery.scroll = ScrollHandle::new();
@@ -369,16 +378,14 @@ fn next_focus(view: &View, previous: Option<(Action, State)>, row: usize) -> Act
         Some((Action::Back, State::ConfirmReplaceDisk { .. })) => {
             loss_return_focus(view, Action::ReplaceDisk)
         }
+        Some((Action::Cancel, State::ConfirmDiscard(id))) => Action::RequestDiscard(id),
         Some((Action::ConfirmDiscard(_), _)) => view
             .drafts
             .get(row)
+            .or_else(|| view.drafts.last())
             .map(|draft| Action::RestoreCopy(draft.id))
-            .or_else(|| {
-                view.drafts
-                    .last()
-                    .map(|draft| Action::RequestDiscard(draft.id))
-            })
             .unwrap_or(view.preferred_focus),
+        Some((Action::RetryRead, _)) => Action::RestoreCopy(DraftId::Lighthouse),
         _ => view.preferred_focus,
     }
 }
@@ -424,7 +431,7 @@ fn gallery_focus_after_discard_follows_the_nearest_surviving_choice() {
     let mut example = Example::new(Sample::Recovery);
     for (row, id, expected) in [
         (1, Island, Action::RestoreCopy(Untitled)),
-        (1, Untitled, Action::RequestDiscard(Harbor)),
+        (1, Untitled, Action::RestoreCopy(Harbor)),
         (0, Harbor, Action::Done),
     ] {
         let confirm = Action::ConfirmDiscard(id);
@@ -442,6 +449,33 @@ fn gallery_focus_after_discard_follows_the_nearest_surviving_choice() {
         assert_eq!(
             next_focus(&view, Some((confirm, State::ConfirmDiscard(id))), row),
             expected
+        );
+    }
+}
+
+#[test]
+fn gallery_recovery_cancel_and_retry_reveal_the_relevant_draft_actions() {
+    let mut example = Example::new(Sample::Unreadable);
+    let id = DraftId::Island;
+    for (action, expected) in [
+        (Action::RequestDiscard(id), Action::Cancel),
+        (Action::Cancel, Action::RequestDiscard(id)),
+        (Action::RetryRead, Action::RestoreCopy(DraftId::Lighthouse)),
+    ] {
+        let previous = example.view().expect("open example");
+        let choice = previous
+            .choices
+            .iter()
+            .find(|choice| choice.decision.id() == action)
+            .expect("available action");
+        assert!(example.activate(&choice.decision));
+        let view = example.view().expect("next state");
+        let focus = next_focus(&view, Some((action, previous.state)), 1);
+        assert_eq!(focus, expected);
+        assert!(
+            view.choices
+                .iter()
+                .any(|choice| choice.decision.id() == focus)
         );
     }
 }

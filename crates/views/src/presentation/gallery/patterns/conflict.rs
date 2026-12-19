@@ -3,6 +3,7 @@ use std::{borrow::Cow, ops::Range};
 use super::copy;
 
 pub const TITLE: &str = "This file changed on disk";
+pub const SAVE_FAILED_TITLE: &str = "Could not save a copy";
 pub const COMPARE_TITLE: &str = "Compare versions";
 pub const COMPARE_SUMMARY: &str = "4 text differences";
 pub const SCROLL_HINT: &str = "Scroll to see more";

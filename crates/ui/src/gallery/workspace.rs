@@ -41,6 +41,11 @@ enum Action {
     Reset,
 }
 
+enum Destination {
+    Document(Focus),
+    AfterOverflow,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Press {
     epoch: usize,
@@ -57,8 +62,9 @@ pub(crate) struct Workspace {
     drag_epoch: usize,
     focus: HashMap<Key, FocusHandle>,
     preferred: Key,
-    pending: Option<Focus>,
+    pending: Option<Destination>,
     scroll: ScrollHandle,
+    overflow_anchor: Option<gpui::Pixels>,
     invoking: Option<Key>,
     press: Option<Press>,
     last_reveal: Option<Key>,
@@ -103,6 +109,7 @@ impl Workspace {
             preferred: Key::Sample(Sample::Single),
             pending: None,
             scroll: ScrollHandle::new(),
+            overflow_anchor: None,
             invoking: None,
             press: None,
             last_reveal: None,
@@ -137,16 +144,16 @@ impl Workspace {
                 if focus == Focus::CancelClose {
                     self.invoking = Some(origin);
                 }
-                self.pending = Some(focus);
+                self.pending = Some(Destination::Document(focus));
             }
             Action::Switch(id, decision) => {
                 if let Some(decision) = decision {
                     let Some(focus) = self.documents.activate_with_focus(decision) else {
                         return false;
                     };
-                    self.pending = Some(focus);
+                    self.pending = Some(Destination::Document(focus));
                 } else {
-                    self.pending = Some(Focus::Row(id));
+                    self.pending = Some(Destination::Document(Focus::Row(id)));
                 }
                 self.overflow = false;
             }
@@ -157,16 +164,24 @@ impl Workspace {
             }
             Action::Reset => {
                 self.reset();
-                self.pending = self.documents.view().active().map(Focus::Row);
+                self.pending = self
+                    .documents
+                    .view()
+                    .active()
+                    .map(|id| Destination::Document(Focus::Row(id)));
             }
             Action::OpenOverflow => {
                 self.overflow = true;
                 self.scroll.set_offset(gpui::point(px(0.), px(0.)));
-                self.pending = self.documents.view().active().map(Focus::Row);
+                self.pending = self
+                    .documents
+                    .view()
+                    .active()
+                    .map(|id| Destination::Document(Focus::Row(id)));
             }
             Action::DismissOverflow => {
                 self.overflow = false;
-                self.preferred = Key::Overflow;
+                self.pending = Some(Destination::AfterOverflow);
             }
         }
         self.epoch += 1;
@@ -183,6 +198,9 @@ impl Workspace {
         let view = self.documents.view();
         let single = view.rows().len() == 1;
         if let Some(target) = self.pending.take() {
+            let Destination::Document(target) = target else {
+                return overflow_return(&view, &strip.fit);
+            };
             return Some(match target {
                 Focus::CancelClose => Key::Cancel,
                 Focus::Empty => {
@@ -204,8 +222,15 @@ impl Workspace {
                     } else {
                         (Key::Tab(id), Key::TabClose(id))
                     };
-                    self.invoking.take()
-                        .filter(|key| matches!(*key, Key::Close(target) | Key::TabClose(target) if target == id))
+                    self.invoking
+                        .take()
+                        .filter(|key| match *key {
+                            Key::Close(target) => self.overflow && target == id,
+                            Key::TabClose(target) => {
+                                target == id && (self.overflow || view.active() == Some(id))
+                            }
+                            _ => false,
+                        })
                         .map_or(row, |_| close)
                 }
             });
@@ -236,6 +261,17 @@ impl Workspace {
         }
         None
     }
+}
+
+fn overflow_return(view: &View<'_>, fit: &pell_design::placement::tabs::Fit) -> Option<Key> {
+    use pell_design::placement::tabs::Fit;
+    Some(match fit {
+        Fit::Hidden => view.active().map_or(Key::Reset, Key::Close),
+        Fit::OverflowOnly | Fit::Visible { overflow: true, .. } => Key::Overflow,
+        Fit::Visible {
+            overflow: false, ..
+        } => Key::Tab(view.active()?),
+    })
 }
 
 impl Host {
@@ -279,6 +315,9 @@ impl Host {
         let room = (window.viewport_size().width - 2. * edge).max(px(0.));
         let scene = self.workspace.as_mut().expect("workspace scene");
         let strip = Strip::measure(&scene.documents.view(), p, room, window);
+        if let Some(trailing) = strip.overflow_trailing(edge, room) {
+            scene.overflow_anchor = Some(trailing);
+        }
         if let Some(key) = scene.resolve_focus(&strip, window) {
             scene.preferred = key;
             window.focus(scene.default_focus(), cx);
@@ -322,10 +361,14 @@ impl Host {
             .id("workspace-reading")
             .size_full()
             .overflow_y_scroll()
-            .px(edge)
-            .pt(strip_bottom + px(20.))
-            .pb(bottom)
-            .child(ui.document(active, &view));
+            .child(
+                div()
+                    .w_full()
+                    .px(edge.max(px(24.)))
+                    .pt(strip_bottom + px(24.))
+                    .pb(bottom + px(12.))
+                    .child(ui.document(active, &view)),
+            );
         let root = viewport::mount(root, page).capture_key_down(cx.listener(
             |host, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key != "escape" {
@@ -366,8 +409,12 @@ impl Host {
         if scene.overflow {
             let menu_top = strip_bottom + px(6.);
             let available = (window.viewport_size().height - menu_top - bottom).max(px(0.));
+            let width = room.min(px(530.));
+            // While the trigger is hidden at a wider size, retain its last edge.
+            let trailing = scene.overflow_anchor.unwrap_or(edge + room);
+            let left = (trailing - width).clamp(edge, edge + (room - width));
             ui.with_escape(
-                root.child(ui.overflow(&view, edge, menu_top, room, available)),
+                root.child(ui.overflow(&view, left, menu_top, width, available)),
                 Key::Dismiss,
                 Action::DismissOverflow,
             )
@@ -567,7 +614,8 @@ impl Scene<'_, '_> {
         }
         div()
             .mx_auto()
-            .max_w(px(660.))
+            .w_full()
+            .max_w(px(596.))
             .flex()
             .flex_col()
             .gap_5()
@@ -666,4 +714,20 @@ impl Scene<'_, '_> {
             }
         }))
     }
+}
+
+#[test]
+fn overflow_dismissal_uses_the_fit_after_widening() {
+    use pell_design::placement::tabs::fit;
+
+    let mut collection = Collection::new(Sample::Many);
+    let active = DocumentId::Survey;
+    let switch = collection.view().switch(active).expect("switch to survey");
+    assert!(collection.activate(switch));
+    let view = collection.view();
+    let widths = [120.; 6];
+    let narrow = fit(&widths, 2, 84., 280., 4., 36.);
+    assert_eq!(overflow_return(&view, &narrow), Some(Key::Overflow));
+    let wide = fit(&widths, 2, 84., 900., 4., 36.);
+    assert_eq!(overflow_return(&view, &wide), Some(Key::Tab(active)));
 }

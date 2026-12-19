@@ -18,9 +18,10 @@ const LABEL_INSETS: f32 = 2. * (controls::BUTTON_PADDING + 2.);
 const MODIFIED_WIDTH: f32 = 14.;
 
 pub(super) struct Strip {
-    fit: tabs::Fit,
+    pub(super) fit: tabs::Fit,
     widths: Vec<f32>,
     inset: f32,
+    active: usize,
 }
 
 impl Strip {
@@ -28,10 +29,16 @@ impl Strip {
         let inset = crate::surfaces::recipe(p, SurfaceRole::Island)
             .geometry
             .inset;
+        let active = view
+            .rows()
+            .iter()
+            .position(|row| Some(row.id) == view.active())
+            .unwrap_or(view.rows().len());
         let widths = view
             .rows()
             .iter()
-            .map(|row| {
+            .enumerate()
+            .map(|(index, row)| {
                 let label = row.title;
                 let mut run = window.text_style().to_run(label.len());
                 run.font.weight = FontWeight::NORMAL;
@@ -41,23 +48,28 @@ impl Strip {
                     .width
                     .ceil();
                 let modified = if row.modified { MODIFIED_WIDTH } else { 0. };
-                (f32::from(width) + LABEL_INSETS + modified).clamp(MIN_LABEL, MAX_LABEL)
-                    + CONTROL_HEIGHT
+                let label = (f32::from(width) + LABEL_INSETS + modified).max(MIN_LABEL);
+                if index == active {
+                    label + CONTROL_HEIGHT
+                } else {
+                    label
+                }
             })
             .collect::<Vec<_>>();
-        let active = view
-            .rows()
-            .iter()
-            .position(|row| Some(row.id) == view.active());
         let fit = tabs::fit(
             &widths,
-            active.unwrap_or(widths.len()),
+            active,
             MIN_LABEL + CONTROL_HEIGHT,
             f32::from(room) - 2. * inset,
             GAP,
             CONTROL_HEIGHT + GAP,
         );
-        Self { fit, widths, inset }
+        Self {
+            fit,
+            widths,
+            inset,
+            active,
+        }
     }
 
     pub(super) fn height(&self) -> Pixels {
@@ -79,6 +91,40 @@ impl Strip {
         )
     }
 
+    fn tab_width(&self, index: usize, active_width: f32) -> f32 {
+        if index == self.active {
+            active_width
+        } else {
+            self.widths[index]
+        }
+    }
+
+    fn width(&self) -> Pixels {
+        let inner = match &self.fit {
+            tabs::Fit::Hidden => return px(0.),
+            tabs::Fit::OverflowOnly => CONTROL_HEIGHT,
+            tabs::Fit::Visible {
+                tabs,
+                active_width,
+                overflow,
+            } => {
+                let tabs_width = tabs
+                    .clone()
+                    .map(|index| self.tab_width(index, *active_width))
+                    .sum::<f32>();
+                tabs_width
+                    + GAP * (tabs.len() - 1) as f32
+                    + if *overflow { CONTROL_HEIGHT + GAP } else { 0. }
+            }
+        };
+        px(inner + 2. * self.inset)
+    }
+
+    pub(super) fn overflow_trailing(&self, edge: Pixels, room: Pixels) -> Option<Pixels> {
+        self.overflow()
+            .then(|| edge + 0.5 * (room + self.width()) - px(self.inset))
+    }
+
     pub(super) fn render(&self, ui: &Scene<'_, '_>, view: &View<'_>, window: &Window) -> Div {
         if self.fit == tabs::Fit::Hidden {
             return div();
@@ -90,11 +136,7 @@ impl Strip {
         {
             for index in tabs.clone() {
                 let item = view.rows()[index];
-                let width = if Some(item.id) == view.active() {
-                    *active_width
-                } else {
-                    self.widths[index]
-                };
+                let width = self.tab_width(index, *active_width);
                 row = row.child(ui.tab(view, index, item, width, window));
             }
         }
@@ -117,14 +159,32 @@ impl Strip {
                 .child("…"),
             );
         }
-        div().flex().child(
+        div().flex().justify_center().child(
             div()
                 .id("document-tabs")
+                .w(self.width())
+                .flex_none()
                 .role(Role::TabList)
                 .aria_label(docs::OPEN_DOCUMENTS)
                 .child(row),
         )
     }
+}
+
+#[test]
+fn overflow_anchor_is_the_centered_strip_edge_inside_its_inset() {
+    let strip = Strip {
+        fit: tabs::Fit::Visible {
+            tabs: 0..2,
+            active_width: 120.,
+            overflow: true,
+        },
+        widths: vec![120., 90., 240.],
+        inset: 4.,
+        active: 0,
+    };
+    assert_eq!(strip.width(), px(258.));
+    assert_eq!(strip.overflow_trailing(px(16.), px(400.)), Some(px(341.)));
 }
 
 impl Scene<'_, '_> {
@@ -156,10 +216,16 @@ impl Scene<'_, '_> {
             .font_weight(FontWeight::NORMAL)
             .min_w_0()
             .flex_none()
-            .w(px(width - CONTROL_HEIGHT))
+            .w(px(width - if selected { CONTROL_HEIGHT } else { 0. }))
             .justify_start()
             .gap_0()
-            .child(div().min_w_0().truncate().child(row.title))
+            .child(
+                div()
+                    .min_w_0()
+                    .whitespace_nowrap()
+                    .when(selected, |label| label.truncate())
+                    .child(row.title),
+            )
             .when(row.modified, |label| {
                 label.child(
                     div()
@@ -260,13 +326,17 @@ impl Scene<'_, '_> {
             .flex_none()
             .w(px(width))
             .child(select)
-            .children(close.map(|decision| self.close(Key::TabClose(row.id), row, decision)))
+            .children(
+                close
+                    .filter(|_| selected)
+                    .map(|decision| self.close(Key::TabClose(row.id), row, decision)),
+            )
     }
 
     pub(super) fn overflow(
         &self,
         view: &View<'_>,
-        edge: Pixels,
+        left: Pixels,
         top: Pixels,
         width: Pixels,
         height: Pixels,
@@ -297,9 +367,9 @@ impl Scene<'_, '_> {
         }
         modal::menu_card("workspace-overflow", self.p)
             .absolute()
-            .left(edge)
+            .left(left)
             .top(top)
-            .w(width.min(px(530.)))
+            .w(width)
             .max_h(height)
             .role(Role::Dialog)
             .aria_label(docs::OPEN_DOCUMENTS)

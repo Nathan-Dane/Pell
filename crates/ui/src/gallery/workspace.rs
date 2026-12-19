@@ -3,13 +3,13 @@ mod files;
 mod strip;
 
 use super::super::{
-    ButtonKind, Host, Palette, application, button, chrome::Chrome, controls, heading, island,
-    modal, viewport,
+    ButtonKind, Host, Palette, application, button, chrome::Chrome, controls, frame, heading,
+    island, modal, viewport,
 };
 use files::{Files, FilesMode};
 use gpui::{
-    ClickEvent, Context, Div, FocusHandle, KeyDownEvent, KeyboardButton, MouseButton, Pixels, Role,
-    ScrollHandle, Size, Stateful, Window, div, prelude::*, px, rgb,
+    ClickEvent, Context, Div, FocusHandle, FontWeight, KeyDownEvent, KeyboardButton, MouseButton,
+    Pixels, Role, ScrollHandle, Size, Stateful, Window, div, prelude::*, px, rgb,
 };
 use pell_design::placement::{GROUP, TOP};
 use pell_platform::Caption;
@@ -48,6 +48,16 @@ enum Action {
     Reset,
     OpenFiles,
     DismissFiles,
+}
+
+fn header_dismissal(overflow: bool, files: FilesMode) -> Option<(Key, Action)> {
+    if overflow {
+        Some((Key::Dismiss, Action::DismissOverflow))
+    } else if files == FilesMode::Sheet {
+        Some((Key::DismissFiles, Action::DismissFiles))
+    } else {
+        None
+    }
 }
 
 enum Destination {
@@ -163,7 +173,7 @@ pub(crate) struct Workspace {
     invoking: Option<Key>,
     press: Option<Press>,
     last_reveal: Option<Reveal>,
-    geometry: Option<(Size<Pixels>, f32)>,
+    geometry: Option<(Size<Pixels>, f32, Caption)>,
 }
 
 impl Workspace {
@@ -514,38 +524,35 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let chrome = self.chrome(window);
-        let edge = chrome.edge;
-        // The shared chrome owns the native drag band. Keep the synthetic
-        // controls below it until that band has space reserved for tabs.
-        let client_start = client_start(self.caption, chrome);
-        let header_top = px(31.) - 0.5 * files::trigger_height(p);
-        let top = if self.caption == Caption::System {
-            header_top
+        let caption = if window.is_fullscreen() {
+            Caption::System
         } else {
-            client_start + px(6.)
+            self.caption
         };
         let client_width = window.viewport_size().width;
+        let chrome = Chrome::layout(caption, client_width);
+        let edge = chrome.edge;
+        let client_start = client_start(caption, chrome);
+        let top = px(TOP);
         let scene = self.workspace.as_mut().expect("workspace scene");
         let layout = scene.files.layout(client_width);
-        let geometry = Some((window.viewport_size(), window.scale_factor()));
+        let geometry = Some((window.viewport_size(), window.scale_factor(), caption));
         let changed_geometry = std::mem::replace(&mut scene.geometry, geometry) != geometry;
         if scene.files.update_mode(&layout) || changed_geometry {
             scene.epoch += 1;
             scene.interrupt_drag(window, cx);
         }
-        let trigger_space = if layout.leading.is_some() {
-            px(0.)
-        } else {
-            files::trigger_space()
-        };
         let editor_left = px(layout.editor.start);
         let editor_right = client_width - px(layout.editor.end);
-        let tab_left = editor_left + edge + trigger_space;
-        let tab_right = editor_right + edge + trigger_space;
-        let room = (client_width - tab_left - tab_right).max(px(0.));
-        let strip = Strip::measure(&scene.documents.view(), p, room, window);
-        if let Some(trailing) = strip.overflow_trailing(tab_left, room) {
+        let lane = chrome.workspace_lane(
+            caption,
+            client_width,
+            editor_left,
+            px(layout.editor.end),
+            files::trigger_inset(p),
+        );
+        let strip = Strip::measure(&scene.documents.view(), p, lane.tab_room, window);
+        if let Some(trailing) = strip.overflow_trailing(lane.tab_left, lane.tab_room) {
             scene.overflow_anchor = Some(trailing);
         }
         if let Some(key) = scene.resolve_focus(&strip, window) {
@@ -553,14 +560,14 @@ impl Host {
             window.focus(scene.default_focus(), cx);
         }
         let bottom = px(60.);
-        let strip_bottom = top + strip.height().max(files::trigger_height(p));
-        let menu_top = strip_bottom + px(2.);
+        let menu_top = px(TOP + GROUP + 2.);
         let height = (window.viewport_size().height - menu_top - bottom).max(px(0.));
         let popup_left = editor_left + edge;
         let popup_room = (px(layout.editor.width()) - 2. * edge).max(px(0.));
         let width = popup_room.min(px(220.));
         let files_bounds = layout.leading.or(layout.sheet.map(|sheet| sheet.bounds));
-        let contained = scene.overflow || scene.files.mode == FilesMode::Sheet;
+        let header_dismiss = header_dismissal(scene.overflow, scene.files.mode);
+        let contained = header_dismiss.is_some();
         let revealed = scene
             .focused_key(window)
             .filter(|key| collection_row(*key))
@@ -586,14 +593,17 @@ impl Host {
             reveal,
         };
         if let Some(confirmation) = scene.documents.view().close_confirmation() {
-            return ui.confirmation(root, confirmation, top);
+            return ui.confirmation(root, confirmation, client_start);
         }
+        let header = lane.islands(strip.width());
+        self.islands.workspace = Some(header);
         let view = scene.documents.view();
         let active = view
             .rows()
             .iter()
             .copied()
             .find(|row| Some(row.id) == view.active());
+        let reading = frame::workspace_reading(client_width, px(layout.editor.width()));
         let page = div()
             .id("workspace-reading")
             .absolute()
@@ -610,12 +620,12 @@ impl Host {
             })
             .child(
                 div()
-                    .w_full()
+                    .w(reading.width)
+                    .mx_auto()
                     .flex_none()
-                    .px(edge.max(px(24.)))
-                    .pt(strip_bottom + px(24.))
-                    .pb(bottom + px(12.))
-                    .child(ui.document(active, &view)),
+                    .pt(reading.top)
+                    .pb(reading.end)
+                    .child(ui.document(active, &view, &reading)),
             );
         let root = viewport::mount(root, page).capture_key_down(cx.listener(
             |host, event: &KeyDownEvent, window, cx| {
@@ -638,38 +648,20 @@ impl Host {
                 }
             },
         ));
-        let root = root
-            .child(
-                div()
-                    .id("workspace-tab-layer")
-                    .absolute()
-                    .left(tab_left)
-                    .top(top)
-                    .right(tab_right)
-                    .when(contained, |layer| {
-                        layer
-                            .role(Role::Group)
-                            .a11y_synthetic_children(|builder| builder.parent_node().set_hidden())
-                    })
-                    .child(strip.render(&ui, &view, window)),
-            )
-            .when(!contained && layout.leading.is_none(), |root| {
-                root.child(ui.files_trigger(edge, top))
-            })
-            .child(
-                div()
-                    .id("workspace-samples")
-                    .absolute()
-                    .bottom(px(12.))
-                    .right(edge)
-                    .when(contained, |layer| {
-                        layer
-                            .role(Role::Group)
-                            .a11y_synthetic_children(|builder| builder.parent_node().set_hidden())
-                    })
-                    .child(ui.samples()),
-            );
-        if scene.overflow {
+        let root = root.child(
+            div()
+                .id("workspace-samples")
+                .absolute()
+                .bottom(px(12.))
+                .right(edge)
+                .when(contained, |layer| {
+                    layer
+                        .role(Role::Group)
+                        .a11y_synthetic_children(|builder| builder.parent_node().set_hidden())
+                })
+                .child(ui.samples()),
+        );
+        let root = if scene.overflow {
             // While the trigger is hidden at a wider size, retain its last edge.
             let trailing = scene.overflow_anchor.unwrap_or(popup_left + popup_room);
             let left = (trailing - width).clamp(popup_left, popup_left + (popup_room - width));
@@ -688,14 +680,47 @@ impl Host {
             if sheet {
                 ui.with_escape(root.child(panel), Key::DismissFiles, Action::DismissFiles)
             } else {
-                ui.track_resize(
-                    root.child(ui.with_escape(panel, Key::DismissFiles, Action::DismissFiles))
-                        .child(ui.files_trigger(edge, top)),
-                )
+                ui.track_resize(root.child(ui.with_escape(
+                    panel,
+                    Key::DismissFiles,
+                    Action::DismissFiles,
+                )))
             }
         } else {
             root
-        }
+        };
+        root.child(
+            div()
+                .id("workspace-header")
+                .absolute()
+                .top(top)
+                .left_0()
+                .right_0()
+                .h(px(GROUP))
+                .when(contained, |layer| {
+                    layer
+                        .role(Role::Group)
+                        .a11y_synthetic_children(|builder| builder.parent_node().set_hidden())
+                })
+                .child(ui.files_trigger(lane.files_left, px(0.), chrome.button))
+                .when_some(header.tabs, |layer, (left, right)| {
+                    layer.child(
+                        div()
+                            .absolute()
+                            .left(left)
+                            .top_0()
+                            .w(right - left)
+                            .child(strip.render(&ui, &view, window)),
+                    )
+                })
+                .when_some(header_dismiss, |layer, (key, action)| {
+                    layer
+                        .child(ui.header_shield(header.files, key, action.clone()))
+                        .when_some(header.tabs, |layer, tabs| {
+                            layer.child(ui.header_shield(tabs, key, action))
+                        })
+                }),
+        )
     }
 }
 
@@ -708,24 +733,38 @@ struct Scene<'a, 'b> {
 }
 
 impl Scene<'_, '_> {
+    fn header_shield(&self, (left, right): (Pixels, Pixels), key: Key, action: Action) -> Div {
+        self.dismiss_on_press(
+            div()
+                .absolute()
+                .left(left)
+                .top_0()
+                .w(right - left)
+                .h(px(GROUP)),
+            key,
+            action,
+        )
+    }
+
     fn popup_backdrop(&self, top: Pixels, key: Key, action: Action) -> Div {
+        self.dismiss_on_press(
+            div().absolute().left_0().right_0().top(top).bottom_0(),
+            key,
+            action,
+        )
+    }
+
+    fn dismiss_on_press(&self, barrier: Div, key: Key, action: Action) -> Div {
         let epoch = self.scene.epoch;
-        div()
-            .absolute()
-            .left_0()
-            .right_0()
-            .top(top)
-            .bottom_0()
-            .occlude()
-            .capture_any_mouse_down(self.cx.listener(
-                move |host, event: &gpui::MouseDownEvent, window, cx| {
-                    // Consume the press before a tab or its Close button can arm.
-                    controls::clear_focus_cues(host, event, window, cx);
-                    window.prevent_default();
-                    cx.stop_propagation();
-                    host.workspace_action(epoch, key, action.clone(), window, cx);
-                },
-            ))
+        barrier.occlude().capture_any_mouse_down(self.cx.listener(
+            move |host, event: &gpui::MouseDownEvent, window, cx| {
+                // Consume the press before a tab or its Close button can arm.
+                controls::clear_focus_cues(host, event, window, cx);
+                window.prevent_default();
+                cx.stop_propagation();
+                host.workspace_action(epoch, key, action.clone(), window, cx);
+            },
+        ))
     }
 
     fn action(&self, element: Stateful<Div>, key: Key, action: Action) -> Stateful<Div> {
@@ -889,7 +928,12 @@ impl Scene<'_, '_> {
         }))
     }
 
-    fn document(&self, row: Option<Row>, view: &View<'_>) -> Div {
+    fn document(
+        &self,
+        row: Option<Row>,
+        view: &View<'_>,
+        reading: &frame::WorkspaceReading,
+    ) -> Div {
         let Some(row) = row else {
             return div()
                 .flex()
@@ -908,12 +952,23 @@ impl Scene<'_, '_> {
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child(heading(row.title).text_size(px(19.)))
-                .child(div().text_color(rgb(self.p.quiet)).child(if row.modified {
-                    docs::modified_parent(row)
-                } else {
-                    row.parent.to_owned()
-                })),
+                .child(
+                    heading(row.title)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(reading.title)
+                        .line_height(1.14 * reading.title),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .line_height(px(18.))
+                        .text_color(rgb(self.p.quiet))
+                        .child(if row.modified {
+                            docs::modified_parent(row)
+                        } else {
+                            row.parent.to_owned()
+                        }),
+                ),
         );
         if view.rows().len() == 1
             && let Some(decision) = view.close(row.id)
@@ -921,9 +976,8 @@ impl Scene<'_, '_> {
             identity = identity.child(self.close(Key::SingleClose(row.id), row, decision));
         }
         div()
-            .mx_auto()
             .w_full()
-            .max_w(px(596.))
+            .font_family("Georgia")
             .flex()
             .flex_col()
             .gap_5()
@@ -932,8 +986,8 @@ impl Scene<'_, '_> {
                 div()
                     .flex()
                     .flex_col()
-                    .gap_1()
-                    .line_height(px(22.))
+                    .text_size(reading.text)
+                    .line_height(1.57 * reading.text)
                     .children(
                         row.body()
                             .lines()
@@ -1066,6 +1120,29 @@ fn overflow_backdrop_starts_after_the_native_caption_and_drag_band() {
             expected
         );
     }
+}
+
+#[test]
+fn covered_header_close_dismisses_the_foreground_without_arming() {
+    let active = DocumentId::HarborNotes;
+    for (overflow, mode) in [(true, FilesMode::Sheet), (false, FilesMode::Sheet)] {
+        let (key, action) = header_dismissal(overflow, mode).expect("foreground dismiss");
+        assert!(surface_accepts(false, overflow, mode, false, key));
+        assert!(!surface_accepts(
+            false,
+            overflow,
+            mode,
+            false,
+            Key::TabClose(active)
+        ));
+        assert!(!surface_accepts(false, overflow, mode, false, Key::Files));
+        if overflow {
+            assert!(matches!(action, Action::DismissOverflow));
+        } else {
+            assert!(matches!(action, Action::DismissFiles));
+        }
+    }
+    assert!(header_dismissal(false, FilesMode::Dock).is_none());
 }
 
 #[test]

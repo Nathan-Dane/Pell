@@ -17,6 +17,33 @@ pub(super) struct Islands {
     pub new_note: bool,
     pub identity: bool,
     pub view: bool,
+    pub workspace: Option<WorkspaceIslands>,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(super) struct WorkspaceIslands {
+    pub files: (Pixels, Pixels),
+    pub tabs: Option<(Pixels, Pixels)>,
+    pub native_edge: Pixels,
+}
+
+pub(super) struct WorkspaceLane {
+    pub files_left: Pixels,
+    pub files_width: Pixels,
+    pub tab_left: Pixels,
+    pub tab_room: Pixels,
+    native_edge: Pixels,
+}
+
+impl WorkspaceLane {
+    pub fn islands(&self, tab_width: Pixels) -> WorkspaceIslands {
+        let start = self.tab_left + 0.5 * (self.tab_room - tab_width);
+        WorkspaceIslands {
+            files: (self.files_left, self.files_left + self.files_width),
+            tabs: (tab_width > px(0.)).then_some((start, start + tab_width)),
+            native_edge: self.native_edge,
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -38,9 +65,50 @@ impl Chrome {
         (self.leading + self.gap).max(self.edge)
     }
 
+    pub(super) fn workspace_lane(
+        self,
+        caption: Caption,
+        width: Pixels,
+        editor_start: Pixels,
+        editor_end: Pixels,
+        files_inset: Pixels,
+    ) -> WorkspaceLane {
+        let native_right = match caption {
+            Caption::Overlay { right, .. } => right,
+            _ => px(0.),
+        };
+        let native_edge = width - native_right;
+        let files_left = self.new_left();
+        let files_width = self.button + 2. * files_inset;
+        let drag_gap = px(16.);
+        let tab_left = (editor_start + self.edge).max(files_left + files_width + drag_gap);
+        let tab_end = (editor_end - self.edge).min(native_edge - drag_gap);
+        WorkspaceLane {
+            files_left,
+            files_width,
+            tab_left,
+            tab_room: (tab_end - tab_left).max(px(0.)),
+            native_edge,
+        }
+    }
+
     // Exclude the complete island including its inset and disabled controls.
     // Trailing offsets are relative to the inner edge of the native buttons.
     fn drag(self, islands: Islands) -> pell_platform::DragBand {
+        if let Some(workspace) = islands.workspace {
+            let (trailing_start, trailing_end) =
+                workspace.tabs.map_or((px(0.), px(0.)), |(left, right)| {
+                    (workspace.native_edge - right, workspace.native_edge - left)
+                });
+            return pell_platform::DragBand {
+                top: px(TOP),
+                bottom: px(TOP + GROUP),
+                leading_start: workspace.files.0,
+                leading_end: workspace.files.1,
+                trailing_start,
+                trailing_end,
+            };
+        }
         let single = self.button + px(2. * pell_design::ISLAND_INSET);
         let leading = if islands.new_note {
             self.new_left()
@@ -249,6 +317,7 @@ impl super::Host {
             return;
         }
         let host = cx.weak_entity();
+        let measuring_workspace = self.caption == Caption::System && key.4.workspace.is_some();
         // Changes to the nonclient area can synchronously resize this window.
         // Leave the render pass and release the entity before calling the OS.
         window.defer(cx, move |window, cx| {
@@ -256,7 +325,23 @@ impl super::Host {
                 return;
             }
             let width = window.viewport_size().width;
-            let band = Chrome::layout(Caption::System, width).drag(key.4);
+            // Until AppWindow reports its native edge, use the unadorned
+            // band. The returned metrics refit and register both holes.
+            if key.4.workspace.is_some()
+                && (window.viewport_size() != key.0
+                    || window.scale_factor() != key.1
+                    || !host
+                        .upgrade()
+                        .is_some_and(|host| host.read(cx).caption_key == Some(key)))
+            {
+                return;
+            }
+            let islands = if measuring_workspace {
+                Islands::default()
+            } else {
+                key.4
+            };
+            let band = Chrome::layout(Caption::System, width).drag(islands);
             let caption = pell_platform::extend_caption(window, band);
             // The OS can resize synchronously while GPUI is updating this
             // window. Reconcile any missed bounds notification before paint.
@@ -266,6 +351,9 @@ impl super::Host {
             let _ = host.update(cx, |host, cx| {
                 if host.caption_key == Some(key) && host.caption != caption {
                     host.caption = caption;
+                    if measuring_workspace {
+                        host.caption_key = None;
+                    }
                     cx.notify();
                 }
             });
@@ -316,6 +404,7 @@ fn drag_clears_whole_islands_and_reclaims_absent_controls() {
                     new_note: true,
                     identity,
                     view: !identity,
+                    workspace: None,
                 });
                 assert_eq!(band.top, px(11.));
                 assert_eq!(band.bottom, px(51.));
@@ -353,6 +442,7 @@ fn empty_space_above_and_beside_islands_drags_without_covering_controls() {
                         new_note: true,
                         identity: true,
                         view: false,
+                        workspace: None,
                     },
                 )
                 .any(|(l, t, r, b)| l <= x && x < r && t <= px(y) && px(y) < b)
@@ -372,5 +462,44 @@ fn empty_space_above_and_beside_islands_drags_without_covering_controls() {
         assert!(drag(buttons, 49.));
         assert!(drag(px(175.), 31.));
         assert!(!drag(px(175.), 51.));
+    }
+}
+
+#[test]
+fn workspace_caption_preserves_two_measured_controls_and_drag_gaps_at_y31() {
+    for (width, editor_start) in [(430., 0.), (735., 252.), (1600., 252.)] {
+        let width = px(width);
+        for caption in [
+            Caption::System,
+            Caption::TrafficLights,
+            Caption::Overlay {
+                right: px(139.25),
+                height: px(32.),
+            },
+        ] {
+            let frame = Chrome::layout(caption, width);
+            let lane = frame.workspace_lane(caption, width, px(editor_start), width, px(4.));
+            let tab_width = lane.tab_room.min(px(190.));
+            let workspace = lane.islands(tab_width);
+            let (left, right) = workspace.tabs.expect("tabs fit in the minimum client");
+            let islands = Islands {
+                workspace: Some(workspace),
+                ..Islands::default()
+            };
+            let band = frame.drag(islands);
+            assert_eq!(0.5 * (band.top + band.bottom), px(31.));
+            assert!(workspace.files.0 >= frame.leading);
+            assert_eq!(band.leading_end, workspace.files.1);
+            assert_eq!(workspace.native_edge - band.trailing_end, left);
+            assert_eq!(workspace.native_edge - band.trailing_start, right);
+            assert!(left - workspace.files.1 >= px(16.));
+            assert!(workspace.native_edge - right >= px(16.));
+            let regions = frame.regions(width, width - workspace.native_edge, islands);
+            let row = regions.filter(|(_, t, _, b)| *t <= px(31.) && px(31.) < *b);
+            for (l, _, r, _) in row {
+                assert!(r <= workspace.files.0 || l >= workspace.files.1);
+                assert!(r <= left || l >= right);
+            }
+        }
     }
 }

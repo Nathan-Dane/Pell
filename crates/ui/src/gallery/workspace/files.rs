@@ -1,24 +1,18 @@
 use super::{Action, Key, Scene, docs};
 use crate::{ButtonKind, Host, Palette, controls, island, surfaces};
 use gpui::{
-    Context, Div, DragMoveEvent, KeyDownEvent, MouseButton, Pixels, Render, Role, ScrollHandle,
-    Size, Stateful, Window, accesskit, div, prelude::*, px, rgb,
+    Context, Div, DragMoveEvent, KeyDownEvent, MouseButton, PathBuilder, Pixels, Render, Role,
+    ScrollHandle, Size, Stateful, Window, accesskit, canvas, div, point, prelude::*, px, rgb,
 };
-use pell_design::{CONTROL_HEIGHT, appearance::SurfaceRole, placement::panels};
+use pell_design::{appearance::SurfaceRole, placement::panels};
 use pell_views::presentation::gallery_documents::View;
 
-const TRIGGER_WIDTH: f32 = 58.;
 const SPLITTER_WIDTH: f32 = 8.;
 const WIDTH_STEP: f32 = 16.;
 const SIDE: panels::Side = panels::Side::Leading;
 
-pub(super) fn trigger_space() -> Pixels {
-    px(TRIGGER_WIDTH + 14.)
-}
-
-pub(super) fn trigger_height(p: Palette) -> Pixels {
-    let inset = surfaces::recipe(p, SurfaceRole::Island).geometry.inset;
-    px(CONTROL_HEIGHT + 2. * inset)
+pub(super) fn trigger_inset(p: Palette) -> Pixels {
+    px(surfaces::recipe(p, SurfaceRole::Island).geometry.inset)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -114,9 +108,29 @@ impl Render for ResizePreview {
 }
 
 impl Scene<'_, '_> {
-    pub(super) fn files_trigger(&self, edge: Pixels, top: Pixels) -> Div {
+    pub(super) fn files_trigger(&self, left: Pixels, top: Pixels, button: Pixels) -> Div {
         let open = self.scene.files.open;
-        div().absolute().left(edge).top(top).child(
+        let palette = self.p;
+        let glyph = canvas(
+            |_, _, _| (),
+            move |bounds, (), window, _| {
+                let at = |x, y| bounds.origin + point(px(x), px(y));
+                let mut path = PathBuilder::stroke(px(1.25));
+                path.move_to(at(1.5, 3.));
+                path.line_to(at(14.5, 3.));
+                path.line_to(at(14.5, 13.));
+                path.line_to(at(1.5, 13.));
+                path.close();
+                path.move_to(at(6., 3.));
+                path.line_to(at(6., 13.));
+                if let Ok(path) = path.build() {
+                    window.paint_path(path, rgb(if open { palette.accent } else { palette.ink }));
+                }
+            },
+        )
+        .size(px(16.))
+        .flex_none();
+        div().absolute().left(left).top(top).child(
             island(self.p).child(
                 self.button(
                     Key::Files,
@@ -132,9 +146,11 @@ impl Scene<'_, '_> {
                         Action::OpenFiles
                     },
                 )
-                .w(px(TRIGGER_WIDTH))
+                .w(button)
+                .min_w(button)
+                .px_0()
                 .aria_expanded(open)
-                .child(docs::FILES),
+                .child(glyph),
             ),
         )
     }

@@ -84,14 +84,19 @@ impl Strip {
                 }
             })
             .collect::<Vec<_>>();
-        let fit = tabs::fit(
-            &widths,
-            active,
-            MIN_LABEL + TAB_CLOSE_BUDGET,
-            f32::from(room) - 2. * inset,
-            gap,
-            overflow_width + overflow_gap,
-        );
+        let inner_room = f32::from(room) - 2. * inset;
+        let fit = if inner_room < overflow_width {
+            tabs::Fit::Hidden
+        } else {
+            tabs::fit(
+                &widths,
+                active,
+                MIN_LABEL + TAB_CLOSE_BUDGET,
+                inner_room,
+                gap,
+                overflow_width + overflow_gap,
+            )
+        };
         Self {
             fit,
             widths,
@@ -100,14 +105,6 @@ impl Strip {
             gap,
             overflow_width,
             overflow_gap,
-        }
-    }
-
-    pub(super) fn height(&self) -> Pixels {
-        if self.fit == tabs::Fit::Hidden {
-            px(0.)
-        } else {
-            px(CONTROL_HEIGHT + 2. * self.inset)
         }
     }
 
@@ -130,7 +127,7 @@ impl Strip {
         }
     }
 
-    fn width(&self) -> Pixels {
+    pub(super) fn width(&self) -> Pixels {
         let inner = match &self.fit {
             tabs::Fit::Hidden => return px(0.),
             tabs::Fit::OverflowOnly => self.overflow_width,
@@ -291,12 +288,7 @@ impl Scene<'_, '_> {
             .text_size(px(TAB_LABEL_SIZE))
             .justify_start()
             .gap_0()
-            .when(selected, |label| {
-                label
-                    .text_color(rgb(self.p.accent))
-                    .hover(|style| style.bg(gpui::transparent_black()))
-                    .active(|style| style.bg(gpui::transparent_black()))
-            })
+            .when(selected, |label| label.text_color(rgb(self.p.accent)))
             .child(div().min_w_0().flex_1().truncate().child(row.title))
             .when(row.modified, |label| {
                 label.child(
@@ -307,7 +299,7 @@ impl Scene<'_, '_> {
                         .child("•"),
                 )
             });
-        if self.scene.overflow {
+        if !self.scene.accepts(epoch, key) {
             return self.tab_frame(row, width, select, close.filter(|_| selected));
         }
         let p = self.p;

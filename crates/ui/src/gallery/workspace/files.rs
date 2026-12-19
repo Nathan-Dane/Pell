@@ -19,50 +19,39 @@ pub(super) fn trigger_inset(p: Palette) -> Pixels {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum FilesMode {
+pub(super) enum PanelMode {
     Closed,
     Dock,
     Sheet,
 }
 
-pub(super) struct Files {
-    pub(super) open: bool,
-    pub(super) mode: FilesMode,
-    pub(super) resize: Option<Resize>,
-    preferred: f32,
-    scroll: ScrollHandle,
+pub(super) struct Panel {
+    pub(super) mode: PanelMode,
+    pub(super) preferred: f32,
+    pub(super) scroll: ScrollHandle,
+    side: panels::Side,
 }
 
-impl Files {
-    pub(super) fn new() -> Self {
+impl Panel {
+    pub(super) fn for_side(side: panels::Side) -> Self {
         Self {
-            open: false,
-            mode: FilesMode::Closed,
+            side,
+            mode: PanelMode::Closed,
             preferred: panels::PREFERRED_WIDTH,
-            resize: None,
             scroll: ScrollHandle::new(),
         }
     }
 
-    pub(super) fn layout(&self, width: Pixels) -> panels::Layout {
-        // The workspace strip can fit its compact overflow control within
-        // the reading floor. The trailing slot is reserved for Results.
-        panels::fit(
-            width.into(),
-            panels::MIN_EDITOR_WIDTH,
-            self.open.then_some(self.preferred),
-            None,
-            SIDE,
-        )
-    }
-
     pub(super) fn update_mode(&mut self, layout: &panels::Layout) -> bool {
-        let next = if layout.sheet.is_some_and(|sheet| sheet.side == SIDE) {
-            FilesMode::Sheet
-        } else if layout.leading.is_some() {
-            FilesMode::Dock
+        let next = if layout.sheet.is_some_and(|sheet| sheet.side == self.side) {
+            PanelMode::Sheet
+        } else if match self.side {
+            panels::Side::Leading => layout.leading.is_some(),
+            panels::Side::Trailing => layout.trailing.is_some(),
+        } {
+            PanelMode::Dock
         } else {
-            FilesMode::Closed
+            PanelMode::Closed
         };
         std::mem::replace(&mut self.mode, next) != next
     }
@@ -75,6 +64,8 @@ impl Files {
 
 #[derive(Clone, Copy)]
 pub(super) struct Resize {
+    side: panels::Side,
+    max_width: f32,
     x: Pixels,
     width: f32,
     preferred: f32,
@@ -85,11 +76,11 @@ pub(super) struct Resize {
 
 impl Resize {
     fn width_at(self, x: Pixels) -> f32 {
-        let delta = match SIDE {
+        let delta = match self.side {
             panels::Side::Leading => f32::from(x - self.x),
             panels::Side::Trailing => f32::from(self.x - x),
         };
-        let width = dock_width(self.width + delta, self.viewport.width);
+        let width = dock_width(self.width + delta, self.max_width);
         if width == self.width {
             self.preferred
         } else {
@@ -98,8 +89,15 @@ impl Resize {
     }
 }
 
-fn dock_width(requested: f32, client: Pixels) -> f32 {
-    panels::resize_width(requested).min(f32::from(client) - panels::MIN_EDITOR_WIDTH)
+fn dock_width(requested: f32, max_width: f32) -> f32 {
+    panels::resize_width(requested).min(max_width)
+}
+
+fn splitter_key(side: panels::Side) -> Key {
+    match side {
+        panels::Side::Leading => Key::Splitter,
+        panels::Side::Trailing => Key::Find(super::finder::Control::Splitter),
+    }
 }
 
 struct ResizePreview;
@@ -110,9 +108,16 @@ impl Render for ResizePreview {
     }
 }
 
+pub(super) struct PanelFrame {
+    pub(super) side: panels::Side,
+    pub(super) bounds: panels::Bounds,
+    pub(super) client_start: Pixels,
+    pub(super) content_top: Pixels,
+}
+
 impl Scene<'_, '_> {
     pub(super) fn files_trigger(&self, left: Pixels, top: Pixels, button: Pixels) -> Div {
-        let open = self.scene.files.open;
+        let open = self.scene.files.mode != PanelMode::Closed;
         let palette = self.p;
         let glyph = canvas(
             |_, _, _| (),
@@ -171,16 +176,6 @@ impl Scene<'_, '_> {
         content_top: Pixels,
         window: &Window,
     ) -> Stateful<Div> {
-        let sheet = self.scene.files.mode == FilesMode::Sheet;
-        let recipe = surfaces::recipe(
-            self.p,
-            if sheet {
-                SurfaceRole::Sheet
-            } else {
-                SurfaceRole::Dock(DockSide::Left)
-            },
-        );
-        let gutter = px(recipe.geometry.inset);
         let scroll = &self.scene.files.scroll;
         let title = docs::files_title(view.rows().len());
         let dismiss = self
@@ -215,8 +210,60 @@ impl Scene<'_, '_> {
         } else {
             self.collection_rows(view, scroll, true)
         };
+        let content = div()
+            .id("workspace-files-rows")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(scroll)
+            .child(div().px(px(2.)).pt(px(2.)).pb(px(20.)).child(content));
+        self.panel(
+            PanelFrame {
+                side: SIDE,
+                bounds,
+                client_start,
+                content_top,
+            },
+            title,
+            dismiss,
+            content,
+            window,
+        )
+    }
+
+    pub(super) fn panel(
+        &self,
+        frame: PanelFrame,
+        title: String,
+        dismiss: Stateful<Div>,
+        content: impl gpui::IntoElement,
+        window: &Window,
+    ) -> Stateful<Div> {
+        let PanelFrame {
+            side,
+            bounds,
+            client_start,
+            content_top,
+        } = frame;
+        let sheet = self.scene.panel(side).mode == PanelMode::Sheet;
+        let id = match side {
+            panels::Side::Leading => "workspace-files",
+            panels::Side::Trailing => "workspace-results",
+        };
+        let recipe = surfaces::recipe(
+            self.p,
+            if sheet {
+                SurfaceRole::Sheet
+            } else {
+                SurfaceRole::Dock(match side {
+                    panels::Side::Leading => DockSide::Left,
+                    panels::Side::Trailing => DockSide::Right,
+                })
+            },
+        );
+        let gutter = px(recipe.geometry.inset);
         surfaces::paint(div(), recipe)
-            .id("workspace-files")
+            .id(id)
             .absolute()
             .left(px(bounds.start))
             .top_0()
@@ -264,7 +311,7 @@ impl Scene<'_, '_> {
                             .mb(gutter)
                             .child(
                                 div()
-                                    .id("files-title")
+                                    .id("panel-title")
                                     .role(Role::Heading)
                                     .aria_level(2)
                                     .pl(px(6.))
@@ -275,33 +322,43 @@ impl Scene<'_, '_> {
                             )
                             .child(dismiss),
                     )
-                    .child(
-                        div()
-                            .id("workspace-files-rows")
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .track_scroll(scroll)
-                            .child(div().px(px(2.)).pt(px(2.)).pb(px(20.)).child(content)),
-                    ),
+                    .child(content),
             )
             .when(!sheet, |panel| {
                 panel.child(
-                    self.splitter(bounds.width(), window)
+                    self.splitter(side, bounds.width(), window)
                         .absolute()
-                        .right(px(-SPLITTER_WIDTH / 2.))
+                        .when(side == SIDE, |splitter| {
+                            splitter.right(px(-SPLITTER_WIDTH / 2.))
+                        })
+                        .when(side != SIDE, |splitter| {
+                            splitter.left(px(-SPLITTER_WIDTH / 2.))
+                        })
                         .top(content_top.max(px(62.)))
                         .bottom_0(),
                 )
             })
     }
 
-    fn splitter(&self, width: f32, window: &Window) -> Stateful<Div> {
+    fn splitter(&self, side: panels::Side, width: f32, window: &Window) -> Stateful<Div> {
         let epoch = self.scene.epoch;
         let viewport = window.viewport_size();
         let scale = window.scale_factor();
-        let max_width = dock_width(panels::MAX_WIDTH, viewport.width);
-        let focus = &self.scene.focus[&Key::Splitter];
+        let other = match side {
+            panels::Side::Leading => panels::Side::Trailing,
+            panels::Side::Trailing => panels::Side::Leading,
+        };
+        let reserve = if self.scene.panel(other).mode == PanelMode::Dock {
+            panels::MIN_WIDTH
+        } else {
+            0.
+        };
+        let max_width = dock_width(
+            panels::MAX_WIDTH,
+            f32::from(viewport.width) - self.scene.editor_min - reserve,
+        );
+        let key = splitter_key(side);
+        let focus = &self.scene.focus[&key];
         let label_focus = focus.clone();
         let host = self.cx.weak_entity();
         let knob = div()
@@ -310,7 +367,7 @@ impl Scene<'_, '_> {
             .rounded_full()
             .bg(rgb(self.p.quiet));
         let base = div()
-            .id(("files-splitter", epoch))
+            .id(("panel-splitter", epoch))
             .relative()
             .w(px(SPLITTER_WIDTH))
             .flex_none()
@@ -321,7 +378,11 @@ impl Scene<'_, '_> {
             .track_focus(focus)
             .role(Role::Splitter)
             .aria_orientation(accesskit::Orientation::Vertical)
-            .aria_label(docs::RESIZE_FILES)
+            .aria_label(if side == SIDE {
+                docs::RESIZE_FILES
+            } else {
+                super::finder::copy::RESIZE_RESULTS
+            })
             .aria_keyshortcuts("ArrowLeft ArrowRight Home End Enter")
             .aria_numeric_value(f64::from(width))
             .aria_min_numeric_value(f64::from(panels::MIN_WIDTH))
@@ -334,21 +395,23 @@ impl Scene<'_, '_> {
                 self.cx
                     .listener(move |host, event: &gpui::MouseDownEvent, window, cx| {
                         if let Some(scene) = host.workspace.as_mut()
-                            && scene.accepts(epoch, Key::Splitter)
+                            && scene.accepts(epoch, key)
                             && window.viewport_size() == viewport
                             && window.scale_factor() == scale
                             && window.is_window_active()
                         {
                             scene.clear_press();
-                            scene.files.resize = Some(Resize {
+                            scene.panel_resize = Some(Resize {
+                                side,
+                                max_width,
                                 x: event.position.x,
                                 width,
-                                preferred: scene.files.preferred,
+                                preferred: scene.panel(side).preferred,
                                 viewport,
                                 scale,
                                 epoch,
                             });
-                            window.focus(&scene.focus[&Key::Splitter], cx);
+                            window.focus(&scene.focus[&key], cx);
                         }
                     }),
             )
@@ -359,9 +422,10 @@ impl Scene<'_, '_> {
                         if event.keystroke.modifiers.modified() {
                             return;
                         }
+                        let direction = if side == SIDE { 1. } else { -1. };
                         let requested = match event.keystroke.key.as_str() {
-                            "left" => dock_width(width - WIDTH_STEP, viewport.width),
-                            "right" => dock_width(width + WIDTH_STEP, viewport.width),
+                            "left" => dock_width(width - direction * WIDTH_STEP, max_width),
+                            "right" => dock_width(width + direction * WIDTH_STEP, max_width),
                             "home" => panels::MIN_WIDTH,
                             "end" => max_width,
                             "enter" => panels::PREFERRED_WIDTH,
@@ -370,7 +434,7 @@ impl Scene<'_, '_> {
                         window.prevent_default();
                         cx.stop_propagation();
                         if requested != width || event.keystroke.key == "enter" {
-                            host.resize_files(epoch, requested, window, cx);
+                            host.resize_panel(side, epoch, requested, window, cx);
                         }
                     }),
             )
@@ -379,7 +443,7 @@ impl Scene<'_, '_> {
                     if host
                         .workspace
                         .as_ref()
-                        .is_some_and(|scene| scene.accepts(epoch, Key::Splitter))
+                        .is_some_and(|scene| scene.accepts(epoch, key))
                     {
                         host.tab_navigation = true;
                         window.focus(&label_focus, cx);
@@ -395,10 +459,10 @@ impl Scene<'_, '_> {
         .fold(base, |base, (action, delta)| {
             let host = self.cx.weak_entity();
             base.on_a11y_action(action, move |_, window, cx| {
-                let requested = dock_width(width + delta, viewport.width);
+                let requested = dock_width(width + delta, max_width);
                 if requested != width {
                     let _ = host.update(cx, |host, cx| {
-                        host.resize_files(epoch, requested, window, cx)
+                        host.resize_panel(side, epoch, requested, window, cx)
                     });
                 }
             })
@@ -412,27 +476,28 @@ impl Scene<'_, '_> {
                 let Some(scene) = &mut host.workspace else {
                     return;
                 };
-                let Some(resize) = scene.files.resize else {
+                let Some(resize) = scene.panel_resize else {
                     return;
                 };
                 if event.event.pressed_button != Some(MouseButton::Left)
-                    || !scene.accepts(resize.epoch, Key::Splitter)
+                    || !scene.accepts(resize.epoch, splitter_key(resize.side))
                     || resize.viewport != window.viewport_size()
                     || resize.scale != window.scale_factor()
                     || !window.is_window_active()
                 {
                     scene.interrupt_drag(window, cx);
                 } else if scene
-                    .files
+                    .panel_mut(resize.side)
                     .save_width(resize.width_at(event.event.position.x))
                 {
+                    scene.search.active_side = resize.side;
                     cx.notify();
                 }
             },
         ))
         .capture_any_mouse_up(self.cx.listener(|host, _, window, cx| {
             if let Some(scene) = &mut host.workspace
-                && scene.files.resize.is_some()
+                && scene.panel_resize.is_some()
             {
                 scene.interrupt_drag(window, cx);
                 cx.notify();
@@ -442,18 +507,20 @@ impl Scene<'_, '_> {
 }
 
 impl Host {
-    fn resize_files(
+    fn resize_panel(
         &mut self,
+        side: panels::Side,
         epoch: usize,
         width: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(scene) = self.workspace.as_mut()
-            && scene.accepts(epoch, Key::Splitter)
+            && scene.accepts(epoch, splitter_key(side))
             && window.is_window_active()
-            && scene.files.save_width(width)
+            && scene.panel_mut(side).save_width(width)
         {
+            scene.search.active_side = side;
             scene.interrupt_drag(window, cx);
             self.tab_navigation = true;
             cx.notify();
@@ -463,25 +530,28 @@ impl Host {
 
 #[test]
 fn files_reflow_restores_the_explicit_width_and_the_editor_keeps_its_floor() {
-    let mut files = Files::new();
-    assert!(files.layout(px(930.)).leading.is_none());
-    files.open = true;
+    let mut files = Panel::for_side(panels::Side::Leading);
+    let layout = |width, preferred| {
+        panels::fit(width, panels::MIN_EDITOR_WIDTH, Some(preferred), None, SIDE)
+    };
     assert!(files.save_width(380.));
-    let dock = files.layout(px(735.));
+    let dock = layout(735., files.preferred);
     assert!(files.update_mode(&dock));
-    assert!(files.mode == FilesMode::Dock);
+    assert!(files.mode == PanelMode::Dock);
     assert_eq!(dock.editor.width(), 430.);
     assert_eq!(dock.leading.map(panels::Bounds::width), Some(305.));
-    let sheet = files.layout(px(734.75));
+    let sheet = layout(734.75, files.preferred);
     assert!(files.update_mode(&sheet));
-    assert!(files.mode == FilesMode::Sheet);
+    assert!(files.mode == PanelMode::Sheet);
     assert_eq!(
         sheet.sheet.map(|sheet| sheet.side),
         Some(panels::Side::Leading)
     );
     assert_eq!(sheet.editor.width(), 734.75);
     assert_eq!(
-        files.layout(px(930.)).leading.map(panels::Bounds::width),
+        layout(930., files.preferred)
+            .leading
+            .map(panels::Bounds::width),
         Some(380.)
     );
     assert!(files.save_width(1000.));
@@ -491,6 +561,8 @@ fn files_reflow_restores_the_explicit_width_and_the_editor_keeps_its_floor() {
 #[test]
 fn dragging_a_constrained_splitter_keeps_the_saved_width_until_the_edge_moves() {
     let resize = Resize {
+        side: SIDE,
+        max_width: 305.,
         x: px(300.),
         width: 305.,
         preferred: 380.,

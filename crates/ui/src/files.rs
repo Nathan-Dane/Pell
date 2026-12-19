@@ -421,10 +421,21 @@ impl Host {
         cx.spawn_in(window, async move |host, cx| {
             let selected = picker.await;
             let _ = host.update_in(cx, |host, window, cx| {
+                let was_picking = matches!(host.file_lifecycle.phase(), FilePhase::Picking(_));
+                let canceled = matches!(&selected, Ok(None));
                 let Some(picked) =
                     host.file_lifecycle
                         .picked(request, host.screen.file_source(), selected)
                 else {
+                    // A current cancellation unlocks the underlying decision.
+                    // A superseded callback leaves the phase and focus alone.
+                    if was_picking && matches!(host.file_lifecycle.phase(), FilePhase::Idle) {
+                        if canceled && panel.is_none() && host.dialog.is_some() {
+                            host.focus_leave_save(window, cx);
+                        } else {
+                            cx.notify();
+                        }
+                    }
                     return;
                 };
                 host.press = None;

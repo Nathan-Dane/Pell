@@ -145,6 +145,7 @@ impl CloseRequest {
 
     pub const CANCEL: &str = en::CANCEL;
     pub const DISCARD: &str = en::DISCARD;
+    pub const FINAL_DISCARD_WARNING: &str = en::FINAL_DISCARD_WARNING;
     pub const SCROLL_DETAILS: &str = en::SCROLL_LEAVE_DETAILS;
 }
 

@@ -980,6 +980,35 @@ mod lifecycle {
     }
 
     #[test]
+    fn only_the_current_child_picker_cancellation_unlocks_the_leave_decision() {
+        let mut p = note("original");
+        let decision = open(&mut p);
+        let request = decision.request();
+        let mut flow = FileLifecycle::default();
+        flow.set_decision(decision);
+        let source = Document(&p);
+        flow.open_menu();
+        let stale = flow
+            .start_picker(FileKind::SaveAs, source)
+            .expect("old picker");
+        flow.open_menu();
+        let current = flow
+            .start_picker(FileKind::SaveAs, source)
+            .expect("current picker");
+
+        assert!(flow.picked(stale, source, Ok::<_, ()>(None)).is_none());
+        assert!(matches!(flow.phase(), FilePhase::Picking(FileKind::SaveAs)));
+        assert!(flow.picked(current, source, Ok::<_, ()>(None)).is_none());
+        assert!(matches!(flow.phase(), FilePhase::Idle));
+        assert!(flow.scope() == Confirmation(request));
+        assert!(
+            source
+                .target(flow.scope())
+                .allows(SaveAs, source, flow.scope())
+        );
+    }
+
+    #[test]
     fn child_cancel_and_failure_keep_open_until_exact_retry() {
         let mut p = note("original");
         let decision = open(&mut p);

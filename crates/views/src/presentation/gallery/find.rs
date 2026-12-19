@@ -12,11 +12,12 @@ pub mod progress;
 
 pub const QUERY_BYTES: usize = 256;
 const SEARCH_BYTES: usize = 32 * 1024;
-const MATCH_LIMIT: usize = 80;
+pub const MATCH_LIMIT: usize = 80;
 
 pub use en::{
-    ALL_RESULTS, BACK, CLOSE, FIND, FIND_INPUT, FIND_PROMPT, NEXT, NEXT_KEY, OPEN_KEY, OUTLINE,
-    PREVIOUS, PREVIOUS_KEY, RESULTS, RETURN_KEY, WRAPPED,
+    ALL_RESULTS, BACK, BACK_SHORT, CLOSE, CLOSE_RESULTS, FIND, FIND_INPUT, FIND_PROMPT, NEXT,
+    NEXT_KEY, OPEN_KEY, OUTLINE, PREVIOUS, PREVIOUS_KEY, READING, RESIZE_RESULTS, RESULTS,
+    RETURN_KEY, WRAPPED, open_hint, outline_name, result_name, wrapped_summary,
 };
 
 #[derive(Clone, Copy)]
@@ -107,9 +108,21 @@ enum Action {
 
 pub struct Hit {
     pub range: Range<usize>,
-    pub excerpt: &'static str,
     pub current: bool,
     pub select: Intent,
+    text: &'static str,
+}
+
+pub struct Excerpt {
+    pub text: String,
+    /// UTF-8 bytes in the normalized excerpt, including any leading ellipsis.
+    pub matched: Range<usize>,
+}
+
+impl Hit {
+    pub fn excerpt(&self) -> Excerpt {
+        excerpt(self.text, &self.range)
+    }
 }
 
 pub struct OutlineEntry {
@@ -130,6 +143,7 @@ pub struct Finder {
     current: Option<usize>,
     anchor: usize,
     back: Option<usize>,
+    origin: Option<(usize, Option<usize>)>,
 }
 
 pub struct View<'a>(&'a Finder);
@@ -149,6 +163,7 @@ impl Finder {
             current: None,
             anchor: 0,
             back: None,
+            origin: None,
         }
     }
 
@@ -159,6 +174,18 @@ impl Finder {
 
     pub fn view(&self) -> View<'_> {
         View(self)
+    }
+
+    /// Cancel navigation after closing the Find surface. A committed result
+    /// keeps its reading position and does not use this restoration.
+    pub fn restore_reading_origin(&mut self, effect: &mut Effect) {
+        if self.surface == Surface::Closed
+            && let Some((anchor, back)) = self.origin.take()
+        {
+            self.back = back;
+            self.current = None;
+            self.reveal(anchor, effect);
+        }
     }
 
     pub fn begin_viewport_report(&mut self) -> ViewportTarget {
@@ -221,6 +248,7 @@ impl Finder {
             Action::Open(origin) => {
                 if self.surface == Surface::Closed {
                     self.return_focus = origin;
+                    self.origin = Some((self.anchor, self.back));
                     self.show(Surface::Quick);
                 }
                 effect.focus = Some(match self.surface {
@@ -337,22 +365,21 @@ impl<'a> View<'a> {
         }
     }
 
-    pub fn hits(&self) -> impl Iterator<Item = Hit> + '_ {
-        let matches = if self.0.surface == Surface::Closed {
+    pub fn hits(&self) -> impl Iterator<Item = Hit> + use<'a> {
+        let finder = self.0;
+        let matches = if finder.surface == Surface::Closed {
             &[]
         } else {
-            self.0.matches.as_slice()
+            finder.matches.as_slice()
         };
-        matches.iter().enumerate().map(|(index, range)| {
-            let text = self.text();
-            let start = text.ceil_char_boundary(range.start.saturating_sub(26));
-            let end = text.floor_char_boundary(range.end.saturating_add(40));
-            Hit {
-                range: range.clone(),
-                excerpt: text[start..end].trim(),
-                current: self.0.current == Some(index),
-                select: self.intent(Action::Hit(index)),
-            }
+        matches.iter().enumerate().map(move |(index, range)| Hit {
+            range: range.clone(),
+            current: finder.current == Some(index),
+            select: Intent {
+                generation: finder.generation.clone(),
+                action: Action::Hit(index),
+            },
+            text: finder.document.text,
         })
     }
 
@@ -432,6 +459,59 @@ impl<'a> View<'a> {
     }
 }
 
+fn excerpt(text: &str, hit: &Range<usize>) -> Excerpt {
+    let mut start = text.ceil_char_boundary(hit.start.saturating_sub(26));
+    let mut end = text.floor_char_boundary(hit.end.saturating_add(40).min(text.len()));
+
+    // Keep context on the matched line and omit words cut by the byte budget.
+    if let Some(line_break) = text[start..hit.start].rfind(['\r', '\n']) {
+        start += line_break + 1;
+    } else if start != 0 && !text[..start].ends_with(char::is_whitespace) {
+        start += text[start..hit.start]
+            .find(char::is_whitespace)
+            .unwrap_or(hit.start - start);
+    }
+    if let Some(line_break) = text[hit.end..end].find(['\r', '\n']) {
+        end = hit.end + line_break;
+    } else if end != text.len() && !text[end..].starts_with(char::is_whitespace) {
+        end = text[hit.end..end]
+            .rfind(char::is_whitespace)
+            .map_or(hit.end, |space| hit.end + space);
+    }
+
+    let mut excerpt = String::new();
+    if start != 0 && !text[..start].ends_with(['\r', '\n']) {
+        excerpt.push_str("… ");
+    }
+    let mut matched = 0..0;
+    let mut whitespace = false;
+    for (index, ch) in text[start..end].char_indices() {
+        if ch.is_whitespace() {
+            whitespace = true;
+            continue;
+        }
+        if whitespace && !excerpt.is_empty() && !excerpt.ends_with(' ') {
+            excerpt.push(' ');
+        }
+        whitespace = false;
+        let source = start + index;
+        if source == hit.start {
+            matched.start = excerpt.len();
+        }
+        excerpt.push(ch);
+        if source + ch.len_utf8() == hit.end {
+            matched.end = excerpt.len();
+        }
+    }
+    if end != text.len() && !text[end..].starts_with(['\r', '\n']) {
+        excerpt.push_str(" …");
+    }
+    Excerpt {
+        text: excerpt,
+        matched,
+    }
+}
+
 fn search(text: &str, query: &str) -> (Vec<Range<usize>>, bool) {
     if query.is_empty() {
         return (Vec::new(), false);
@@ -501,7 +581,11 @@ mod en {
     pub const PREVIOUS: &str = "Previous match";
     pub const NEXT: &str = "Next match";
     pub const CLOSE: &str = "Close Find";
+    pub const CLOSE_RESULTS: &str = "Close Results";
     pub const BACK: &str = "Back to previous reading position";
+    pub const BACK_SHORT: &str = "Back";
+    pub const READING: &str = "Reading";
+    pub const RESIZE_RESULTS: &str = "Results panel width";
     pub const OUTLINE: &str = "Outline";
     /// Pair with the platform's primary shortcut modifier.
     pub const OPEN_KEY: &str = "F";
@@ -509,6 +593,27 @@ mod en {
     pub const PREVIOUS_KEY: &str = "Shift+Enter";
     pub const RETURN_KEY: &str = "Esc";
     pub const WRAPPED: &str = "Wrapped through available matches";
+
+    pub fn open_hint(mac: bool) -> String {
+        let modifier = if mac { "⌘" } else { "Ctrl+" };
+        format!("{FIND} · {modifier}{OPEN_KEY}")
+    }
+
+    pub fn outline_name(heading: &str) -> String {
+        format!("{OUTLINE} · {heading}")
+    }
+
+    pub fn result_name(index: usize, excerpt: &str, current: bool) -> String {
+        if current {
+            format!("Match {index}, current: {excerpt}")
+        } else {
+            format!("Match {index}: {excerpt}")
+        }
+    }
+
+    pub fn wrapped_summary(summary: &str) -> String {
+        format!("{summary} · {WRAPPED}")
+    }
     pub const HARBOR_TITLE: &str = "Harbor Notes";
     pub const HARBOR_TEXT: &str = concat!(
         "Harbor Notes\n\n",

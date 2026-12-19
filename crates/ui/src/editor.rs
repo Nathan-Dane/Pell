@@ -202,7 +202,7 @@ impl Editor {
             canvas(
                 move |bounds, window, _| {
                     Layout::with_viewport(&input, bounds, insets, offset, metrics, None, window)
-                        .omit_rows_under(caption_mask)
+                        .clear_passive_caption(caption_mask)
                 },
                 |_, layout, window, cx| layout.paint_text(window, cx),
             )

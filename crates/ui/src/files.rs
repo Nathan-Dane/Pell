@@ -338,19 +338,26 @@ impl Host {
                       command: Option<FileCommand>,
                       index: Option<usize>| {
             let handle = index.map_or(&panel.focus, |i| &panel.actions[i]);
-            let row = button(self.tab_navigation, cx, p, key, label, ButtonKind::Normal)
-                .w_full()
-                .flex_none()
-                .justify_between()
-                .child(label)
-                .when_some(index, |row, i| {
-                    row.child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(rgb(p.quiet))
-                            .child(text::KEYS[i]),
-                    )
-                });
+            let kind = file_row_kind(command);
+            let row = super::controls::keyboard_cue(
+                button(false, cx, p, key, label, kind),
+                self.tab_navigation,
+                p,
+                kind,
+                handle,
+            )
+            .w_full()
+            .flex_none()
+            .justify_between()
+            .child(label)
+            .when_some(index, |row, i| {
+                row.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(p.quiet))
+                        .child(text::KEYS[i]),
+                )
+            });
             self.modal_action(row, key, handle, cx, move |host, window, cx| {
                 if let Some(command) = command {
                     host.run_file(target, command, window, cx);
@@ -434,6 +441,42 @@ impl Host {
                     })),
             )
             .child(fit.place(card))
+    }
+}
+
+fn file_row_kind(command: Option<FileCommand>) -> ButtonKind {
+    match command {
+        Some(FileCommand::New | FileCommand::SaveAs) => ButtonKind::InlineAffirmative,
+        Some(FileCommand::Open) | None => ButtonKind::Quiet,
+    }
+}
+
+#[test]
+fn file_commands_keep_menu_faces_in_every_border_policy() {
+    use pell_design::appearance::{BorderPolicy, Theme};
+
+    for borders in [
+        BorderPolicy::Subtle,
+        BorderPolicy::Defined,
+        BorderPolicy::Minimal,
+        BorderPolicy::HighContrast,
+    ] {
+        let theme = Theme {
+            borders,
+            ..Theme::default()
+        };
+        for (command, ink) in [
+            (Some(FileCommand::New), theme.palette().accent),
+            (Some(FileCommand::SaveAs), theme.palette().accent),
+            (Some(FileCommand::Open), theme.palette().ink),
+            (None, theme.palette().ink),
+        ] {
+            let face = theme.control(file_row_kind(command));
+            assert_eq!(face.foreground.rgb, ink);
+            assert_eq!(face.fill.alpha, 0.);
+            assert_eq!(face.border, None);
+            assert_eq!(face.focus, Some(theme.focus_ring().stroke));
+        }
     }
 }
 

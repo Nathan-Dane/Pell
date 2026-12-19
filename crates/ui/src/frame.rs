@@ -109,8 +109,9 @@ impl Host {
             .when_some(
                 view.identity.filter(|_| chrome.show_identity),
                 |root, file| {
+                    let island_face = surfaces::recipe(p, SurfaceRole::Island);
                     let button = super::button(
-                        self.tab_navigation,
+                        false,
                         cx,
                         p,
                         ("file-state", self.file_lifecycle.generation()),
@@ -126,7 +127,15 @@ impl Host {
                     .right(chrome.trailing)
                     .aria_description(file.title)
                     .when_some(menu, |button, intent| {
+                        let tab_navigation = self.tab_navigation;
                         let focus = self.button_focus(file_id, cx);
+                        let button = button.when(tab_navigation, |button| {
+                            button.child(surfaces::focus_cue(
+                                focus,
+                                island_face.geometry.radius,
+                                p.theme.focus_ring().stroke,
+                            ))
+                        });
                         let button = AccessibleFocus::Button(intent).track(button, focus, cx);
                         document_button(button, file_id, intent, cx)
                     })
@@ -144,10 +153,7 @@ impl Host {
                             .when(file.modified, |dot| dot.bg(rgb(p.accent))),
                     )
                     .child(div().min_w_0().truncate().child(file.name));
-                    root.child(surfaces::paint(
-                        button,
-                        surfaces::recipe(p, SurfaceRole::Island),
-                    ))
+                    root.child(surfaces::paint(button, island_face))
                 },
             )
             .when_some(destination, |root, item| {

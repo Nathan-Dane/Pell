@@ -170,10 +170,7 @@ fn close_resolves_first_last_and_overflow_rows_from_the_shared_order() {
 
     // A row omitted from the strip uses the same identity and close path.
     let close = many.view().close(TideLog).expect("close overflow row");
-    assert_eq!(
-        many.activate_with_focus(close),
-        Some(Focus::Row(IslandNotes))
-    );
+    assert_eq!(many.activate_with_focus(close), Some(Focus::Row(Checklist)));
     assert_eq!(many.view().active(), Some(IslandNotes));
 
     let switch = many.view().switch(Inventory).expect("switch to last row");
@@ -253,7 +250,7 @@ fn dirty_close_defaults_to_cancel_and_requires_a_current_confirmation() {
         .discard;
     assert_eq!(
         many.activate_with_focus(discard.clone()),
-        Some(Focus::Row(HarborNotes))
+        Some(Focus::Row(TideLog))
     );
     assert!(!many.activate(discard));
     assert_eq!(

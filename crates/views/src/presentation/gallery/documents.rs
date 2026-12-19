@@ -136,14 +136,15 @@ impl Collection {
 
     fn remove(&mut self, index: usize) -> Focus {
         let closed = self.rows.remove(index);
+        let neighbor = self
+            .rows
+            .get(index)
+            .or_else(|| self.rows.last())
+            .map(|row| row.id);
         if self.active == Some(closed.id) {
-            self.active = self
-                .rows
-                .get(index)
-                .or_else(|| self.rows.last())
-                .map(|row| row.id);
+            self.active = neighbor;
         }
-        self.active.map_or(Focus::Empty, Focus::Row)
+        neighbor.map_or(Focus::Empty, Focus::Row)
     }
 }
 

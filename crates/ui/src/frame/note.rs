@@ -42,6 +42,18 @@ fn title_style<E: Styled>(heading: E) -> E {
         .font_weight(FontWeight::SEMIBOLD)
 }
 
+fn passive_task_row() -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .gap(px(10.))
+        .min_h(px(pell_design::CONTROL_HEIGHT))
+        .pl(px(TASK_FOCUS_GAP))
+        .border_2()
+        .border_color(gpui::transparent_black())
+        .ml(px(-2. - TASK_FOCUS_GAP))
+}
+
 impl Host {
     pub(super) fn note_paint_only(
         &self,
@@ -61,14 +73,7 @@ impl Host {
                 .child(gpui::Text::new_inaccessible(text.into())),
             Line::Task(item) => {
                 let done = matches!(item.state, State::Checked(true));
-                div()
-                    .flex()
-                    .flex_none()
-                    .gap(px(10.))
-                    .pl(px(TASK_FOCUS_GAP))
-                    .border_2()
-                    .border_color(gpui::transparent_black())
-                    .ml(px(-2. - TASK_FOCUS_GAP))
+                passive_task_row()
                     .child(
                         div()
                             .flex()
@@ -200,6 +205,18 @@ mod tests {
     use super::super::{document_insets, status};
     use super::*;
     use gpui::size;
+
+    #[test]
+    fn passive_task_keeps_the_live_row_height_and_focus_inset() {
+        let mut row = passive_task_row();
+        let style = row.style();
+        assert_eq!(
+            style.min_size.height,
+            Some(px(pell_design::CONTROL_HEIGHT).into())
+        );
+        assert_eq!(style.padding.left, Some(px(TASK_FOCUS_GAP).into()));
+        assert_eq!(style.margin.left, Some(px(-2. - TASK_FOCUS_GAP).into()));
+    }
 
     #[test]
     fn note_task_reveal_clears_both_islands() {

@@ -451,7 +451,7 @@ impl Scene<'_, '_> {
                 false,
                 self.cx,
                 self.p,
-                ("unavailable-find", label),
+                gpui::SharedString::from(format!("unavailable-find-{control:?}")),
                 label,
                 ButtonKind::Disabled,
             );

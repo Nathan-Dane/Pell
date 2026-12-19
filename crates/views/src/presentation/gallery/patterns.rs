@@ -118,8 +118,8 @@ pub struct View {
 }
 
 impl View {
-    pub fn comparison_scroll_hint(&self, stacked: bool) -> &'static str {
-        if stacked {
+    pub fn version_scroll_hint(&self, stacked_comparison: bool) -> &'static str {
+        if stacked_comparison {
             conflict::SCROLL_FOR_EDITS
         } else {
             conflict::SCROLL_HINT
@@ -250,8 +250,6 @@ impl Example {
                 | State::KeepOne
                 | State::ConfirmUseDisk { .. }
                 | State::ConfirmReplaceDisk { .. }
-                | State::KeptDisk
-                | State::KeptEdits
         ) {
             view.file_name = Some(copy::NAME);
         }
@@ -301,10 +299,7 @@ impl Example {
             }
             State::KeptBoth | State::KeptDisk | State::KeptEdits => {
                 view.versions = match state {
-                    State::KeptBoth => {
-                        view.file_name = Some(conflict::COPY_NAME);
-                        &conflict::SAVED_COPY_VERSIONS
-                    }
+                    State::KeptBoth => &conflict::SAVED_COPY_VERSIONS,
                     State::KeptDisk => &conflict::OPENED_DISK_VERSIONS,
                     _ => &conflict::REPLACED_DISK_VERSIONS,
                 };

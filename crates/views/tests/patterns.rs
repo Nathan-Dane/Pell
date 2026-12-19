@@ -122,7 +122,9 @@ fn save_a_copy_keeps_both_versions_only_after_submission() {
         choose(&mut example, SaveCopy);
         let result = example.view().expect("both versions kept");
         assert_eq!(result.state, State::KeptBoth);
-        assert_eq!(result.file_name, naming.file_name);
+        assert_eq!(result.file_name, None);
+        assert_eq!(result.preferred_focus, Done);
+        assert_eq!(ids(&result), [Done]);
         let [disk, edited] = result.versions else {
             panic!("expected both versions in the outcome");
         };
@@ -184,6 +186,9 @@ fn keep_one_requires_fresh_confirmation_and_returns_one_step_at_a_time() {
         choose(&mut example, confirm);
         let resolved = example.view().expect("resolved");
         assert_eq!(resolved.state, result);
+        assert_eq!(resolved.file_name, None);
+        assert_eq!(resolved.preferred_focus, Done);
+        assert_eq!(ids(&resolved), [Done]);
         let [version] = resolved.versions else {
             panic!("expected one persisted version");
         };

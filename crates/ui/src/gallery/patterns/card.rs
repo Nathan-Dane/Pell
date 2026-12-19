@@ -70,6 +70,7 @@ impl Host {
             }
         }
         let gallery = self.patterns.as_ref().expect("gallery decision");
+        let has_versions = !view.versions.is_empty();
         let width = px(if comparing && wide { 640. } else { 400. })
             .min(window.viewport_size().width - px(2. * PAD));
         let content = Card {
@@ -77,7 +78,7 @@ impl Host {
             gallery,
             view: &view,
             p,
-            reveal: reveal.filter(|_| !comparing),
+            reveal: reveal.filter(|_| !has_versions),
             width: width - px(2. * PAD),
             window,
             cx,
@@ -85,8 +86,8 @@ impl Host {
         // The first projected choice is always the non-destructive exit, including
         // Back from comparison or confirmation and Cancel from discard confirmation.
         let escape = view.choices[0].decision.clone();
-        let preview_scroll = comparing.then(|| gallery.scroll.clone());
-        let more = comparing && more_versions_below(&gallery.scroll);
+        let preview_scroll = has_versions.then(|| gallery.scroll.clone());
+        let more = has_versions && more_versions_below(&gallery.scroll);
         let role = match view.state {
             State::Conflict
             | State::SaveFailed
@@ -113,7 +114,7 @@ impl Host {
                         }
                     } else if preview_scroll
                         .as_ref()
-                        .is_some_and(|scroll| scroll_comparison(scroll, &event.keystroke))
+                        .is_some_and(|scroll| scroll_versions(scroll, &event.keystroke))
                     {
                         window.prevent_default();
                         cx.stop_propagation();
@@ -123,8 +124,8 @@ impl Host {
             )
             .child(
                 modal::decision_card("decision", p)
-                    .when(comparing, |card| card.overflow_hidden())
-                    .when(!comparing, |card| card.track_scroll(&gallery.scroll))
+                    .when(has_versions, |card| card.overflow_hidden())
+                    .when(!has_versions, |card| card.track_scroll(&gallery.scroll))
                     .role(role)
                     .aria_label(view.title)
                     .aria_description(view.message)
@@ -143,7 +144,7 @@ impl Host {
                     .child(
                         div()
                             .flex_none()
-                            .when(comparing, |row| {
+                            .when(has_versions, |row| {
                                 row.flex().flex_wrap().justify_between().gap(px(4.))
                             })
                             .line_height(px(21.))
@@ -155,18 +156,18 @@ impl Host {
                                         .text_color(rgb(p.quiet))
                                         .child(gpui::text!(
                                             id = "more-versions",
-                                            view.comparison_scroll_hint(!wide)
+                                            view.version_scroll_hint(comparing && !wide)
                                         )),
                                 )
                             }),
                     )
-                    .children(content.body(comparing, wide, more)),
+                    .children(content.body(comparing && wide, more)),
             )
     }
 }
 
 impl Card<'_, '_> {
-    fn body(&self, comparing: bool, wide: bool, more: bool) -> Vec<gpui::AnyElement> {
+    fn body(&self, side_by_side: bool, more: bool) -> Vec<gpui::AnyElement> {
         let mut elements = Vec::new();
         if let Some(name) = self.view.file_name {
             elements.push(
@@ -177,7 +178,7 @@ impl Card<'_, '_> {
                     .into_any_element(),
             );
         }
-        if comparing {
+        if !self.view.versions.is_empty() {
             let scroll = self.gallery.scroll.clone();
             elements.push(
                 div()
@@ -190,11 +191,9 @@ impl Card<'_, '_> {
                     .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&self.gallery.scroll)
-                    .child(self.versions(wide))
+                    .child(self.versions(side_by_side))
                     .into_any_element(),
             );
-        } else if !self.view.versions.is_empty() {
-            elements.push(self.versions(false).flex_none().into_any_element());
         }
         let list = matches!(self.view.state, State::Recovery | State::Unreadable);
         if !list {
@@ -409,7 +408,7 @@ fn version_highlight(recipe: HighlightRecipe) -> HighlightStyle {
     }
 }
 
-fn scroll_comparison(scroll: &ScrollHandle, key: &gpui::Keystroke) -> bool {
+fn scroll_versions(scroll: &ScrollHandle, key: &gpui::Keystroke) -> bool {
     let mods = key.modifiers;
     if mods.alt || mods.control || mods.platform || mods.shift {
         return false;

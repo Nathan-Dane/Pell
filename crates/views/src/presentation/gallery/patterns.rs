@@ -2,6 +2,8 @@ use super::en::patterns as copy;
 use crate::en;
 use std::sync::Arc;
 
+mod conflict;
+
 /// Alternate labels of the same control, for reserving space across retries.
 pub const SAVE_LABELS: [&str; 2] = [copy::SAVE_COPY, copy::RETRY];
 
@@ -48,6 +50,13 @@ pub enum State {
     Conflict,
     SaveFailed,
     Comparison { save_failed: bool },
+    KeepOne,
+    ConfirmUseDisk,
+    ConfirmReplaceDisk,
+    CopyName { from_comparison: bool },
+    KeptBoth,
+    KeptDisk,
+    KeptEdits,
     Recovery,
     Empty,
     Unreadable,
@@ -62,6 +71,12 @@ pub enum Action {
     Compare,
     SaveAs,
     Back,
+    KeepOne,
+    UseDisk,
+    ReplaceDisk,
+    ConfirmUseDisk,
+    ConfirmReplaceDisk,
+    SaveCopy,
     Close,
     RestoreCopy(DraftId),
     RequestDiscard(DraftId),
@@ -94,6 +109,8 @@ pub struct View {
     pub title: &'static str,
     pub message: &'static str,
     pub error: Option<&'static str>,
+    pub file_name: Option<&'static str>,
+    pub versions: &'static [conflict::Version],
     pub drafts: Vec<RecoveryDraft>,
     /// Only available choices, in keyboard order.
     pub choices: Vec<Choice>,
@@ -162,9 +179,20 @@ impl Example {
         use Action::*;
         let state = self.state?;
         let (title, message, preferred_focus) = match state {
-            State::Conflict => (copy::NAME, copy::UNSAVED, Cancel),
+            State::Conflict => (conflict::TITLE, copy::UNSAVED, Cancel),
             State::SaveFailed => (copy::NAME, copy::UNSAVED, SaveAs),
-            State::Comparison { .. } => (copy::DISK, copy::NOTE, Back),
+            State::Comparison { .. } => (conflict::COMPARE_TITLE, conflict::COMPARE_SUMMARY, Back),
+            State::KeepOne => (conflict::KEEP_ONE_TITLE, conflict::KEEP_ONE_MESSAGE, Back),
+            State::ConfirmUseDisk => (conflict::DISCARD_TITLE, conflict::DISCARD_MESSAGE, Back),
+            State::ConfirmReplaceDisk => (conflict::REPLACE_TITLE, conflict::REPLACE_MESSAGE, Back),
+            State::CopyName { .. } => (conflict::COPY_TITLE, conflict::COPY_MESSAGE, Back),
+            State::KeptBoth => (conflict::COPIED, conflict::COPIED_MESSAGE, Done),
+            State::KeptDisk => (conflict::OPENED_DISK, conflict::OPENED_DISK_MESSAGE, Done),
+            State::KeptEdits => (
+                conflict::REPLACED_DISK,
+                conflict::REPLACED_DISK_MESSAGE,
+                Done,
+            ),
             State::Recovery => (copy::RECOVERY, copy::DRAFTS_NOTICE, Close),
             State::Unreadable => (copy::RECOVERY, copy::DRAFTS_NOTICE, RetryRead),
             State::Empty => (copy::RECOVERY, copy::EMPTY, Done),
@@ -177,10 +205,24 @@ impl Example {
             message,
             preferred_focus,
             error: None,
+            file_name: None,
+            versions: &[],
             drafts: Vec::new(),
             choices: Vec::new(),
         };
         let generation = &self.generation;
+        if matches!(
+            state,
+            State::Conflict
+                | State::Comparison { .. }
+                | State::KeepOne
+                | State::ConfirmUseDisk
+                | State::ConfirmReplaceDisk
+                | State::KeptDisk
+                | State::KeptEdits
+        ) {
+            view.file_name = Some(copy::NAME);
+        }
         match state {
             State::Conflict | State::SaveFailed => {
                 view.add(generation, Cancel, en::CANCEL, copy::KEEP_EDITING);
@@ -192,9 +234,53 @@ impl Example {
                     view.add(generation, SaveAs, copy::SAVE_COPY, copy::SAVE_COPY);
                 }
             }
-            State::Comparison { .. } => {
+            State::Comparison { save_failed } => {
+                view.versions = &conflict::VERSIONS;
                 view.add(generation, Back, copy::BACK, copy::BACK);
+                if !save_failed {
+                    view.add(
+                        generation,
+                        KeepOne,
+                        conflict::KEEP_ONE,
+                        conflict::KEEP_ONE_TITLE,
+                    );
+                }
                 view.add(generation, SaveAs, copy::SAVE_COPY, copy::SAVE_COPY);
+            }
+            State::KeepOne => {
+                view.add(generation, Back, copy::BACK, copy::BACK);
+                view.add(generation, UseDisk, conflict::USE_DISK, conflict::USE_DISK);
+                view.add(
+                    generation,
+                    ReplaceDisk,
+                    conflict::REPLACE_DISK,
+                    conflict::REPLACE_DISK,
+                );
+            }
+            State::ConfirmUseDisk | State::ConfirmReplaceDisk => {
+                let (action, label) = if state == State::ConfirmUseDisk {
+                    (ConfirmUseDisk, conflict::DISCARD_EDITS)
+                } else {
+                    (ConfirmReplaceDisk, conflict::REPLACE_FILE)
+                };
+                view.add(generation, Back, copy::BACK, copy::BACK);
+                view.add(generation, action, label, label);
+            }
+            State::CopyName { .. } => {
+                view.file_name = Some(conflict::COPY_NAME);
+                view.add(generation, Back, copy::BACK, copy::BACK);
+                view.add(generation, SaveCopy, conflict::SAVE, conflict::SAVE);
+            }
+            State::KeptBoth | State::KeptDisk | State::KeptEdits => {
+                view.versions = match state {
+                    State::KeptBoth => {
+                        view.file_name = Some(conflict::COPY_NAME);
+                        &conflict::VERSIONS
+                    }
+                    State::KeptDisk => &conflict::VERSIONS[..1],
+                    _ => &conflict::VERSIONS[1..],
+                };
+                view.add(generation, Done, copy::DONE, copy::DONE);
             }
             State::Recovery | State::Unreadable => {
                 view.add(generation, Close, copy::CLOSE, copy::CLOSE);
@@ -261,11 +347,29 @@ impl Example {
             Action::Compare => Some(State::Comparison {
                 save_failed: self.state == Some(State::SaveFailed),
             }),
-            Action::Back if self.state == Some(State::Comparison { save_failed: true }) => {
-                Some(State::SaveFailed)
-            }
-            Action::Back => Some(self.initial()),
-            Action::SaveAs => Some(State::SaveFailed),
+            Action::Back => Some(match self.state {
+                Some(State::ConfirmUseDisk | State::ConfirmReplaceDisk) => State::KeepOne,
+                Some(
+                    State::KeepOne
+                    | State::CopyName {
+                        from_comparison: true,
+                    },
+                ) => State::Comparison { save_failed: false },
+                _ => self.initial(),
+            }),
+            Action::SaveAs => Some(if self.sample == Sample::SaveFailed {
+                State::SaveFailed
+            } else {
+                State::CopyName {
+                    from_comparison: matches!(self.state, Some(State::Comparison { .. })),
+                }
+            }),
+            Action::KeepOne => Some(State::KeepOne),
+            Action::UseDisk => Some(State::ConfirmUseDisk),
+            Action::ReplaceDisk => Some(State::ConfirmReplaceDisk),
+            Action::ConfirmUseDisk => Some(State::KeptDisk),
+            Action::ConfirmReplaceDisk => Some(State::KeptEdits),
+            Action::SaveCopy => Some(State::KeptBoth),
             Action::RetryRead => Some(State::Unreadable),
             Action::RestoreCopy(id) => Some(State::Restored(id)),
             Action::RequestDiscard(id) => Some(State::ConfirmDiscard(id)),

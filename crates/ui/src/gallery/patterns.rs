@@ -147,20 +147,21 @@ impl Host {
         let mut row = island(p).flex_none();
         for (index, sample) in Sample::ALL.into_iter().enumerate() {
             let key = Key::Launcher(index);
-            let face = button(
+            let focus = &gallery.handles[&key];
+            let kind = ButtonKind::Normal;
+            let face = crate::controls::keyboard_cue(
+                button(false, cx, p, ("sample", index), sample.label(), kind),
                 self.tab_navigation,
-                cx,
                 p,
-                ("sample", index),
-                sample.label(),
-                ButtonKind::Normal,
+                kind,
+                focus,
             )
             .flex_none()
             .child(sample.label());
             row = row.child(self.guarded_action(
                 face,
                 modal::Target::Gallery(gallery.serial, key),
-                &gallery.handles[&key],
+                focus,
                 cx,
                 move |host, window, cx| host.launch_pattern(index, window, cx),
             ));

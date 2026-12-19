@@ -141,7 +141,14 @@ impl Host {
                 CloseAnswer::Cancel => (ButtonKind::Normal, &dialog.cancel),
                 CloseAnswer::Discard => (ButtonKind::Destructive, &dialog.discard),
             };
-            let el = button(self.tab_navigation, cx, p, id, label, kind).child(label);
+            let el = super::controls::keyboard_cue(
+                button(false, cx, p, id, label, kind),
+                self.tab_navigation,
+                p,
+                kind,
+                focus,
+            )
+            .child(label);
             self.modal_action(el, id, focus, cx, move |host, window, cx| {
                 host.answer_close(&request, answer, window, cx);
             })
@@ -193,13 +200,13 @@ impl Host {
                                 .when(self.files.is_some(), |row| {
                                     let id = "save-before-close";
                                     let label = pell_views::presentation::files::labels::SAVE;
-                                    let el = button(
+                                    let kind = ButtonKind::Affirmative;
+                                    let el = super::controls::keyboard_cue(
+                                        button(false, cx, p, id, label, kind),
                                         self.tab_navigation,
-                                        cx,
                                         p,
-                                        id,
-                                        label,
-                                        ButtonKind::Normal,
+                                        kind,
+                                        &dialog.save,
                                     )
                                     .child(label);
                                     row.child(self.modal_action(

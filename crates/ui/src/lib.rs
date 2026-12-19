@@ -498,10 +498,16 @@ impl Host {
         }
         let id = item.id;
         let activation = item.activation;
-        control_face(self.tab_navigation, p, item, icon, cx).when_some(
+        let kind = controls::control_kind(&item, icon);
+        let tab_navigation = self.tab_navigation;
+        // The contour-free checkbox row keeps its edge cue clear of the glyph.
+        let edge_focus = kind == ButtonKind::Checkbox;
+        control_face(tab_navigation && edge_focus, p, item, icon, cx).when_some(
             activation,
             |button, intent| {
                 let focus = self.button_focus(id, cx);
+                let button =
+                    controls::keyboard_cue(button, tab_navigation && !edge_focus, p, kind, focus);
                 if intent.is_document() {
                     frame::AccessibleFocus::Button(intent).track(button, focus, cx)
                 } else {

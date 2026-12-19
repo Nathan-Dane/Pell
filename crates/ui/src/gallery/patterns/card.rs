@@ -182,10 +182,6 @@ impl Card<'_, '_> {
         for (index, (slot, choice)) in choices.enumerate() {
             let action = choice.decision.id();
             let key = Key::Choice(action);
-            let ink = match action {
-                Action::ConfirmDiscard(_) | Action::RequestDiscard(_) => ButtonKind::Destructive,
-                _ => ButtonKind::Normal,
-            };
             let label = if action == Action::SaveAs {
                 SAVE_LABELS
                     .map(|label| self.label_width(label))
@@ -202,13 +198,14 @@ impl Card<'_, '_> {
             }
             total += width;
             let decision = choice.decision.clone();
-            let face = button(
+            let focus = &self.gallery.handles[&key];
+            let kind = choice_kind(action);
+            let face = crate::controls::keyboard_cue(
+                button(false, self.cx, self.p, ("choice", slot), choice.label, kind),
                 self.host.tab_navigation,
-                self.cx,
                 self.p,
-                ("choice", slot),
-                choice.label,
-                ink,
+                kind,
+                focus,
             )
             .flex_none()
             .w(width.min(self.width))
@@ -217,7 +214,7 @@ impl Card<'_, '_> {
             row = row.child(self.host.guarded_action(
                 face,
                 modal::Target::Gallery(self.gallery.serial, key),
-                &self.gallery.handles[&key],
+                focus,
                 self.cx,
                 move |host, window, cx| host.choose(&decision, window, cx),
             ));
@@ -227,6 +224,44 @@ impl Card<'_, '_> {
         }
         row.when(total > self.width, |row| row.flex_col())
     }
+}
+
+fn choice_kind(action: Action) -> ButtonKind {
+    match action {
+        Action::SaveAs => ButtonKind::Affirmative,
+        Action::RestoreCopy(_) => ButtonKind::InlineAffirmative,
+        Action::ConfirmDiscard(_) | Action::RequestDiscard(_) => ButtonKind::Destructive,
+        Action::Cancel
+        | Action::Compare
+        | Action::Back
+        | Action::Close
+        | Action::RetryRead
+        | Action::Done => ButtonKind::Normal,
+    }
+}
+
+#[test]
+fn gallery_copy_actions_keep_their_intent_across_save_retry() {
+    use pell_views::patterns::{Example, Sample};
+
+    let failed = Example::new(Sample::SaveFailed)
+        .view()
+        .expect("save failure");
+    let save = failed
+        .choices
+        .iter()
+        .find(|choice| choice.decision.id() == Action::SaveAs)
+        .expect("retry save");
+    assert_eq!(choice_kind(save.decision.id()), ButtonKind::Affirmative);
+    assert_eq!(
+        choice_kind(Action::RestoreCopy(DraftId::Harbor)),
+        ButtonKind::InlineAffirmative
+    );
+    assert_eq!(
+        choice_kind(Action::ConfirmDiscard(DraftId::Harbor)),
+        ButtonKind::Destructive
+    );
+    assert_eq!(choice_kind(Action::Cancel), ButtonKind::Normal);
 }
 
 fn failure_line(error: &'static str, announce: bool) -> Stateful<Div> {

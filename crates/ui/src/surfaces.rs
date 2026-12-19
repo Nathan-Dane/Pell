@@ -1,7 +1,10 @@
 //! Paint portable surface recipes onto existing GPUI elements.
 use super::Palette;
-use gpui::{BoxShadow, Hsla, Styled, px, rgb};
-use pell_design::appearance::{Color, Material, SurfaceRecipe, SurfaceRole};
+use gpui::{
+    BorderStyle, Bounds, BoxShadow, Canvas, FocusHandle, Hsla, PaintQuad, Pixels, Styled, canvas,
+    px, quad, rgb, transparent_black,
+};
+use pell_design::appearance::{Color, ControlRecipe, Material, Stroke, SurfaceRecipe, SurfaceRole};
 use pell_platform::{Backdrop, Surface};
 
 pub(crate) fn recipe(p: Palette, role: SurfaceRole) -> SurfaceRecipe {
@@ -16,10 +19,52 @@ pub(crate) fn recipe(p: Palette, role: SurfaceRole) -> SurfaceRecipe {
     theme.surface(role)
 }
 
-fn color(value: Color) -> Hsla {
+pub(super) fn color(value: Color) -> Hsla {
     let mut rgba = rgb(value.rgb);
     rgba.a = value.alpha;
     rgba.into()
+}
+
+fn contour(stroke: Stroke) -> BoxShadow {
+    // Paint the edge without reserving layout space.
+    BoxShadow::new(px(0.), px(0.), color(stroke.color))
+        .spread_radius(px(stroke.width))
+        .inset()
+}
+
+pub(super) fn focus_cue(focus: &FocusHandle, radius: f32, stroke: Stroke) -> Canvas<()> {
+    let focus = focus.clone();
+    canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            if focus.is_focused(window) {
+                window.paint_quad(focus_quad(bounds, radius, stroke));
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
+fn focus_quad(bounds: Bounds<Pixels>, radius: f32, stroke: Stroke) -> PaintQuad {
+    // The absolute canvas spans the padding box, already inset by the
+    // reserved two-pixel border. The one-pixel face contour stops before it.
+    quad(
+        bounds,
+        px((radius - 2.).max(0.)),
+        transparent_black(),
+        px(stroke.width),
+        color(stroke.color),
+        BorderStyle::default(),
+    )
+}
+
+pub(super) fn paint_control<E: Styled>(element: E, recipe: ControlRecipe) -> E {
+    element
+        .bg(color(recipe.fill))
+        .text_color(color(recipe.foreground))
+        .rounded(px(recipe.radius))
+        .shadow(recipe.border.into_iter().map(contour).collect())
 }
 
 pub(crate) fn paint<E: Styled>(element: E, recipe: SurfaceRecipe) -> E {
@@ -32,12 +77,7 @@ pub(crate) fn paint<E: Styled>(element: E, recipe: SurfaceRecipe) -> E {
         );
     }
     if let Some(stroke) = recipe.border {
-        // An inset shadow paints the contour without reserving layout space.
-        shadows.push(
-            BoxShadow::new(px(0.), px(0.), color(stroke.color))
-                .spread_radius(px(stroke.width))
-                .inset(),
-        );
+        shadows.push(contour(stroke));
     }
     element
         .bg(color(recipe.fill))
@@ -50,8 +90,51 @@ mod tests {
     use super::*;
     use gpui::div;
     use pell_design::appearance::{
-        BorderPolicy, ColorScheme, ElevationPolicy, ShapeProfile, Theme, Underlay,
+        BorderPolicy, ColorScheme, ControlRole, ElevationPolicy, ShapeProfile, Theme, Underlay,
     };
+
+    #[test]
+    fn focus_quad_leaves_the_contour_and_interaction_fill_visible() {
+        let outer = Bounds::new(gpui::point(px(10.), px(20.)), gpui::size(px(80.), px(32.)));
+        let padding_box = outer.dilate(px(-2.));
+        for borders in [
+            BorderPolicy::Subtle,
+            BorderPolicy::Defined,
+            BorderPolicy::Minimal,
+            BorderPolicy::HighContrast,
+        ] {
+            let theme = Theme {
+                borders,
+                ..Theme::default()
+            };
+            let face = theme.control(ControlRole::Affirmative);
+            let mut baseline = div().border_2().px_2();
+            let mut painted = paint_control(div().border_2().px_2(), face);
+            let style = painted.style();
+            assert_eq!(style.border_widths, baseline.style().border_widths);
+            assert_eq!(style.padding, baseline.style().padding);
+            let shadows = style.box_shadow.as_deref().expect("control paint list");
+            let stroke = face.focus.expect("affirmative focus");
+            let cue = focus_quad(padding_box, face.radius, stroke);
+            assert_eq!(cue.bounds, outer.dilate(px(-2.)));
+            assert_eq!(cue.border_widths, gpui::Edges::from(px(2.)));
+            assert_eq!(cue.corner_radii, gpui::Corners::from(px(face.radius - 2.)));
+            assert_eq!(cue.background, gpui::Background::from(transparent_black()));
+            assert_eq!(cue.border_color, color(stroke.color));
+            if borders == BorderPolicy::Minimal {
+                assert!(shadows.is_empty());
+            } else {
+                let [edge] = shadows else {
+                    panic!("expected one inset contour");
+                };
+                assert!(edge.inset);
+                assert_eq!(
+                    cue.bounds.origin.x - outer.origin.x - edge.spread_radius,
+                    px(1.)
+                );
+            }
+        }
+    }
 
     #[test]
     fn surface_roles_paint_their_recipes_in_both_themes() {

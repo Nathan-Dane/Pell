@@ -195,6 +195,20 @@ fn gallery_retry_rejects_the_previous_press_in_the_same_slot() {
     let click = ClickEvent::Mouse(Default::default());
     assert!(!retry.accepts(&mut pending, &click, true));
     assert!(retry.accepts(&mut Some(retry.pointer()), &click, true));
+
+    let press = KeyDownEvent {
+        keystroke: gpui::Keystroke::parse("enter").expect("enter"),
+        is_held: false,
+        prefer_character_input: false,
+    };
+    let release = ClickEvent::Keyboard(gpui::KeyboardClickEvent {
+        button: KeyboardButton::Enter,
+        ..Default::default()
+    });
+    Target::Gallery(1, key).key_down(&mut pending, &press, true);
+    assert!(!retry.accepts(&mut pending, &release, true));
+    retry.key_down(&mut pending, &press, true);
+    assert!(retry.accepts(&mut pending, &release, true));
 }
 
 #[test]

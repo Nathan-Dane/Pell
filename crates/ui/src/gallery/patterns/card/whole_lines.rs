@@ -196,3 +196,24 @@ fn comparison_clip_omits_partial_lines_at_both_edges() {
         Some(bounds(4., 84.)),
     );
 }
+
+#[test]
+fn comparison_header_rows_paint_only_when_complete() {
+    let bounds = |y, height| Bounds::new(point(px(0.), px(y)), size(px(100.), px(height)));
+    let heading = bounds(100., super::CARD_TITLE_LINE);
+    let metadata = bounds(124., 18.);
+    assert_eq!(
+        line_mask(heading, bounds(0., 112.), px(super::CARD_TITLE_LINE)),
+        None
+    );
+    let visible = bounds(0., 134.);
+    assert_eq!(
+        line_mask(heading, visible, px(super::CARD_TITLE_LINE)),
+        Some(heading)
+    );
+    assert_eq!(line_mask(metadata, visible, px(18.)), None);
+    assert_eq!(
+        line_mask(metadata, bounds(0., 142.), px(18.)),
+        Some(metadata)
+    );
+}

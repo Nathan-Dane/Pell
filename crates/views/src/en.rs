@@ -69,7 +69,7 @@ pub fn range(start: u64, end: u64, hint: Option<&str>) -> String {
 }
 
 pub const NEW: &str = "New or open a note";
-pub const SAVED_NOTICE: &str = "No automatic recovery";
+pub const SAVED_NOTICE: &str = "No recovery";
 pub const SAVED_EDITOR: &str = "Note editor";
 pub const UNTITLED_NAME: &str = "Untitled";
 pub const UNTITLED: &str = "Untitled — Pell";

@@ -3,7 +3,7 @@ use gpui::{
     App, Bounds, ContentMask, Pixels, Point, ShapedLine, TextAlign, TextStyle, Window, fill, point,
     px, rgb, size,
 };
-use pell_views::presentation::{Selection, field::Projection};
+use pell_views::presentation::field::Projection;
 use std::ops::Range;
 
 const FONT_SIZE: Pixels = px(14.);
@@ -94,37 +94,5 @@ impl Layout {
                 }
             },
         );
-    }
-}
-
-/// AccessKit text positions are scalar indices within the committed run.
-pub(super) fn selection_info(
-    value: &str,
-    selection: Selection,
-    committed: bool,
-) -> impl Fn(&mut gpui::A11ySubtreeBuilder) + use<> {
-    use gpui::accesskit::{Node, Role, TextPosition, TextSelection};
-
-    let value = value.to_owned();
-    move |builder| {
-        let mut node = Node::new(Role::TextRun);
-        node.set_value(value.clone());
-        node.set_character_lengths(
-            value
-                .chars()
-                .map(|ch| ch.len_utf8() as u8)
-                .collect::<Vec<_>>(),
-        );
-        let id = builder.synthetic_node_id(0);
-        if builder.push_child(id, node) && committed {
-            let position = |byte| TextPosition {
-                node: id,
-                character_index: value[..byte].chars().count(),
-            };
-            builder.parent_node().set_text_selection(TextSelection {
-                anchor: position(selection.anchor.byte),
-                focus: position(selection.head.byte),
-            });
-        }
     }
 }

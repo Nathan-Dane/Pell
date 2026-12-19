@@ -112,8 +112,12 @@ impl Field {
         self.target.clone()
     }
 
+    pub fn is_current(&self, target: &Target) -> bool {
+        Arc::ptr_eq(&self.target.0, &target.0)
+    }
+
     fn check(&self, target: &Target) -> Result<(), Rejection> {
-        if Arc::ptr_eq(&self.target.0, &target.0) {
+        if self.is_current(target) {
             Ok(())
         } else {
             Err(Rejection::Stale)

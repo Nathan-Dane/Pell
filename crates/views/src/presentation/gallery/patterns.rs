@@ -3,7 +3,7 @@ use crate::{en, presentation::field};
 use std::{borrow::Cow, sync::Arc};
 
 mod conflict;
-pub use conflict::{COPY_NAME_BYTES, COPY_NAME_ERROR, COPY_NAME_LABEL};
+pub use conflict::{COPY_NAME_BYTES, COPY_NAME_EMPTY, COPY_NAME_ERROR, COPY_NAME_LABEL};
 
 /// Alternate labels of the same control, for reserving space across retries.
 pub const SAVE_LABELS: [&str; 2] = [copy::SAVE_COPY, copy::RETRY];

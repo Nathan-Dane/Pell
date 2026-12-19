@@ -20,7 +20,7 @@ pub use gallery::Gallery;
 pub use gallery::appearance as gallery_appearance;
 pub use gallery::documents as gallery_documents;
 pub use gallery::find as gallery_find;
-pub use gallery::patterns::{COPY_NAME_BYTES, COPY_NAME_ERROR, COPY_NAME_LABEL};
+pub use gallery::patterns::{COPY_NAME_BYTES, COPY_NAME_EMPTY, COPY_NAME_ERROR, COPY_NAME_LABEL};
 pub use input::{SourceCommand, SourceInput};
 pub use inspection::{
     Delivery, Inspection, InspectionView, ReadEffect, ReadError, SourcePage, SourceSpan,

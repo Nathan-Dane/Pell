@@ -33,7 +33,7 @@ pub(crate) struct Gallery {
     scroll: ScrollHandle,
     comparison_roomy: bool,
     copy_name: Option<Entity<TextField>>,
-    copy_name_error: bool,
+    copy_name_error: Option<&'static str>,
 }
 
 impl Gallery {
@@ -52,7 +52,7 @@ impl Gallery {
             scroll: ScrollHandle::new(),
             comparison_roomy: false,
             copy_name: None,
-            copy_name_error: false,
+            copy_name_error: None,
         }
     }
 
@@ -155,8 +155,13 @@ impl Host {
             else {
                 return;
             };
+            let error = if name.trim().is_empty() {
+                pell_views::presentation::COPY_NAME_EMPTY
+            } else {
+                pell_views::presentation::COPY_NAME_ERROR
+            };
             if !gallery.examples[index].submit_copy(decision, name) {
-                gallery.copy_name_error = true;
+                gallery.copy_name_error = Some(error);
                 cx.notify();
                 return;
             }
@@ -182,7 +187,7 @@ impl Host {
             field.update(cx, |field, cx| field.retire(window, cx));
             gallery.handles.remove(&Key::CopyName);
         }
-        gallery.copy_name_error = false;
+        gallery.copy_name_error = None;
         self.modal_press = None;
         gallery.last_focus = None;
         let retry_slot = matches!(previous, Some((Action::SaveAs | Action::RetryRead, _)));
@@ -230,10 +235,10 @@ impl Host {
                     };
                     match event {
                         FieldEvent::Change(value) => {
-                            if gallery.copy_name_error
+                            if gallery.copy_name_error.is_some()
                                 && emitter.read(cx).submittable() == Some(value.as_str())
                             {
-                                gallery.copy_name_error = false;
+                                gallery.copy_name_error = None;
                                 cx.notify();
                             }
                         }
@@ -274,6 +279,24 @@ impl Host {
         activate: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> Stateful<Div> {
         let keyboard = focus.clone();
+        let face = face.when(
+            matches!(target, modal::Target::Gallery(_, Key::Choice(Action::SaveCopy))),
+            |face| {
+                face.capture_any_mouse_down(cx.listener(move |host, event: &gpui::MouseDownEvent, window, cx| {
+                    if event.button != gpui::MouseButton::Left { return; }
+                    let ready = host.patterns.as_ref().is_some_and(|gallery| {
+                        matches!(target, modal::Target::Gallery(serial, _) if serial == gallery.serial)
+                            && gallery.copy_name.as_ref().and_then(|field| field.read(cx).submittable()).is_some()
+                    });
+                    if !ready {
+                        // Reject before GPUI's bubble-phase focus transfer can retire IME or paste.
+                        host.modal_press = None;
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                }))
+            },
+        );
         let face =
             face.capture_key_down(cx.listener(move |host, event: &KeyDownEvent, window, cx| {
                 if !host.tab_navigation

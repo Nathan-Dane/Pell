@@ -184,7 +184,7 @@ impl Card<'_, '_> {
             );
         }
         if let Some(field) = &self.gallery.copy_name {
-            use pell_views::presentation::{COPY_NAME_ERROR, COPY_NAME_LABEL};
+            use pell_views::presentation::COPY_NAME_LABEL;
             let face = crate::field::TextField::element(
                 field,
                 "proposed-copy-name",
@@ -203,10 +203,16 @@ impl Card<'_, '_> {
             if self.reveal == Some(Key::CopyName) {
                 field_row = reveal_child(field_row, 1, &self.gallery.scroll);
             }
-            if self.gallery.copy_name_error {
-                field_row = field_row
-                    .child(failure_line(COPY_NAME_ERROR, true).text_color(rgb(self.p.danger)));
-            }
+            field_row = field_row.child(
+                div()
+                    .min_h(px(18.))
+                    .line_height(px(18.))
+                    .text_size(px(pell_design::LABEL_SIZE))
+                    .text_color(rgb(self.p.danger))
+                    .when_some(self.gallery.copy_name_error, |line, error| {
+                        line.child(failure_line(error, true))
+                    }),
+            );
             elements.push(field_row.into_any_element());
         }
         if !self.view.versions.is_empty() {

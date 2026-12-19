@@ -11,6 +11,7 @@ use pell_views::presentation::{
     field::{Command, Field, Target},
 };
 
+mod accessibility;
 mod layout;
 mod native;
 use layout::Layout;
@@ -25,7 +26,7 @@ pub(crate) struct TextField {
     offset: Pixels,
     dragging: bool,
     composing: bool,
-    clipboard: Option<(std::sync::Arc<()>, gpui::Task<()>)>,
+    clipboard: Option<(ClipboardCommand, std::sync::Arc<()>, gpui::Task<()>)>,
     retired: bool,
 }
 
@@ -74,11 +75,15 @@ impl TextField {
     }
 
     pub(crate) fn submittable(&self) -> Option<&str> {
-        if self.retired || self.composing {
-            None
-        } else {
-            self.model.submittable()
-        }
+        submission_value(
+            &self.model,
+            self.retired || self.composing,
+            self.clipboard.as_ref().map(|(command, ..)| *command),
+        )
+    }
+
+    fn accepts_edits(&self) -> bool {
+        !self.retired && !self.composing && self.model.submittable().is_some()
     }
 
     pub(crate) fn retire(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -178,15 +183,14 @@ impl TextField {
         window.focus(&self.focus, cx);
         self.refresh_registration(window, cx);
         window.request_virtual_keyboard();
-        if self.submittable().is_some() {
+        if self.accepts_edits() {
             self.point_selection(event.position, event.modifiers.shift, window, cx);
             self.dragging = true;
         }
     }
 
     fn drag(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dragging && self.active(window) && event.dragging() && self.submittable().is_some()
-        {
+        if self.dragging && self.active(window) && event.dragging() && self.accepts_edits() {
             self.point_selection(event.position, true, window, cx);
         }
     }
@@ -239,7 +243,7 @@ impl TextField {
         if !terminal && command.is_none() && clipboard.is_none() {
             return;
         }
-        if self.submittable().is_none() {
+        if !self.accepts_edits() {
             // The native service can handle its keys. The card guards Escape
             // separately while this field has focus.
             return;
@@ -250,7 +254,11 @@ impl TextField {
             self.edit(window, cx, |model, target| model.command(target, command));
         } else if !event.is_held {
             match key {
-                "enter" => cx.emit(Event::Submit(self.model.value().to_owned())),
+                "enter" => {
+                    if let Some(value) = self.submittable() {
+                        cx.emit(Event::Submit(value.to_owned()));
+                    }
+                }
                 "escape" => cx.emit(Event::Escape),
                 _ => {
                     if let Some(command) = clipboard {
@@ -322,7 +330,7 @@ impl TextField {
                 }
             });
         });
-        self.clipboard = Some((pending, task));
+        self.clipboard = Some((command, pending, task));
     }
 
     pub(crate) fn element(
@@ -394,16 +402,11 @@ impl TextField {
         .size_full();
         let press = entity.clone();
         let key = entity;
-        surfaces::paint(div().id(id), recipe)
+        accessibility::actions(surfaces::paint(div().id(id), recipe), &key, field)
             .track_focus(&focus)
             .role(Role::TextInput)
             .aria_label(label)
             .aria_value(field.model.value().to_owned())
-            .a11y_synthetic_children(layout::selection_info(
-                field.model.value(),
-                field.model.projection().selection,
-                field.model.submittable().is_some(),
-            ))
             .relative()
             .flex_none()
             .w_full()
@@ -427,5 +430,60 @@ impl TextField {
             .on_key_down(move |event, window, cx| {
                 key.update(cx, |field, cx| field.key(event, window, cx))
             })
+    }
+}
+
+fn submission_value(
+    model: &Field,
+    inactive: bool,
+    clipboard: Option<ClipboardCommand>,
+) -> Option<&str> {
+    if inactive
+        || matches!(
+            clipboard,
+            Some(ClipboardCommand::Paste | ClipboardCommand::Cut)
+        )
+    {
+        return None;
+    }
+    model.submittable()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_press_during_composition_must_be_refused_before_blur() {
+        let mut model = Field::new("copy.md", 24).expect("filename");
+        model
+            .mark(&model.target(), None, "字", None)
+            .expect("preedit");
+        // Even if blur makes the committed name available again, this press
+        // must never reach the focus transfer or arm a button click.
+        assert_eq!(submission_value(&model, false, None), None);
+        model.cancel();
+        assert_eq!(submission_value(&model, false, None), Some("copy.md"));
+        assert_eq!(submission_value(&model, true, None), None);
+    }
+
+    #[test]
+    fn immediate_enter_waits_for_text_changing_clipboard_work() {
+        let mut model = Field::new("copy.md", 24).expect("filename");
+        let target = model.target();
+        assert_eq!(
+            submission_value(&model, false, Some(ClipboardCommand::Paste)),
+            None
+        );
+        assert_eq!(
+            submission_value(&model, false, Some(ClipboardCommand::Cut)),
+            None
+        );
+        assert_eq!(
+            submission_value(&model, false, Some(ClipboardCommand::Copy)),
+            Some("copy.md")
+        );
+        assert_eq!(model.replace(&target, Some(0..7), "new.md"), Ok(true));
+        assert_eq!(submission_value(&model, false, None), Some("new.md"));
     }
 }

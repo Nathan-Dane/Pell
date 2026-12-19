@@ -115,7 +115,7 @@ impl EntityInputHandler for Native {
         };
         let Some(limit) = self
             .field(window, cx)
-            .filter(|field| field.submittable().is_some())
+            .filter(|field| field.accepts_edits())
             .and_then(|field| field.model.paste_budget())
         else {
             return;

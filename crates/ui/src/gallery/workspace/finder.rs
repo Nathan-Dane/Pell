@@ -22,11 +22,13 @@ use pell_design::{
 };
 pub(super) use pell_views::presentation::gallery_find as copy;
 use pell_views::presentation::{field::Field, gallery_documents::DocumentId};
-use std::ops::Range;
+use pell_views::source::{Affinity, Anchor, Selection, Zoom};
+use std::{collections::HashMap, ops::Range};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) enum Control {
     Reading,
+    Marker,
     Open,
     Query,
     Previous,
@@ -74,7 +76,10 @@ pub(super) struct Search {
     pub(super) active_side: Side,
     pub(super) reading: super::reading::Reading,
     pub(super) id: Option<DocumentId>,
+    saved: HashMap<DocumentId, (copy::reading::State, bool)>,
+    pub(super) wrap: bool,
     field: Option<Entity<TextField>>,
+    field_target: Option<copy::Target>,
     reverse: Option<bool>,
     pub(super) suspend_files_sheet: bool,
     pub(super) wrapped: bool,
@@ -188,7 +193,10 @@ impl Search {
             active_side: Side::Leading,
             reading: super::reading::Reading::new(),
             id: None,
+            saved: HashMap::new(),
+            wrap: true,
             field: None,
+            field_target: None,
             reverse: Some(false),
             suspend_files_sheet: false,
             wrapped: false,
@@ -208,6 +216,7 @@ impl Search {
         let sheet = self.panel.mode == PanelMode::Sheet;
         match control {
             Control::Open | Control::Reading => !sheet,
+            Control::Marker => !sheet && view.hits().next().is_some(),
             Control::Back => view.back().is_some(),
             Control::SearchProgress => {
                 view.surface() != Surface::Closed
@@ -257,10 +266,112 @@ impl Search {
                 }
                 Some(_) => {}
                 None => {
-                    let target = self.finder.begin_viewport_report();
-                    self.finder.record_anchor(&target, offset);
+                    let state = self.view().reading_state();
+                    self.record_reading(offset, state.selection(), state.zoom());
                 }
             }
+        }
+    }
+
+    fn record_reading(&mut self, offset: usize, selection: Option<Selection>, zoom: Zoom) {
+        let target = self.finder.begin_viewport_report();
+        self.finder.record_reading(&target, offset, selection, zoom);
+    }
+
+    pub(super) fn change_reading(&mut self, command: super::reading::Command) -> Option<Effect> {
+        use super::reading::Command;
+        self.report_viewport();
+        let view = self.finder.view();
+        let state = view.reading_state();
+        let mut anchor = state.anchor();
+        let mut selection = state.selection();
+        let mut zoom = state.zoom();
+        match command {
+            Command::Edit(target) => {
+                let effect = self.finder.simulate_edit(&target)?;
+                self.committed = None;
+                self.panel.scroll.set_offset(gpui::point(px(0.), px(0.)));
+                return Some(effect);
+            }
+            Command::SelectPassage => {
+                if selection.is_some() {
+                    selection = None;
+                } else {
+                    let text = view.text();
+                    anchor = text.rfind("\n\n").map_or(0, |offset| offset + 2);
+                    selection = Some(Selection {
+                        anchor: Anchor {
+                            byte: anchor,
+                            affinity: Affinity::After,
+                        },
+                        head: Anchor {
+                            byte: text.len(),
+                            affinity: Affinity::Before,
+                        },
+                    });
+                }
+            }
+            Command::Wrap => self.wrap = !self.wrap,
+            Command::ZoomIn => zoom = zoom.larger(),
+            Command::ZoomOut => zoom = zoom.smaller(),
+            Command::ResetZoom => zoom = Zoom::default(),
+        }
+        self.record_reading(anchor, selection, zoom);
+        Some(Effect {
+            reveal: Some(anchor),
+            wrapped: self.wrapped,
+            ..Effect::default()
+        })
+    }
+
+    fn bind_document(&mut self, view: &super::View<'_>, reset: bool) {
+        if reset {
+            self.saved.clear();
+        } else {
+            self.report_viewport();
+            if self.large.is_none()
+                && let Some(id) = self.id
+            {
+                self.saved
+                    .insert(id, (self.view().reading_state(), self.wrap));
+            }
+        }
+        self.retain_tabs(view);
+        self.id = view.active();
+        let document = view
+            .rows()
+            .iter()
+            .find(|row| Some(row.id) == self.id)
+            .map_or(
+                Document {
+                    text: "",
+                    outline: &[],
+                },
+                |row| row.find_document(),
+            );
+        let saved = self.id.and_then(|id| self.saved.remove(&id));
+        self.wrap = saved.is_none_or(|(_, wrap)| wrap);
+        let effect = self
+            .finder
+            .bind_reading(document, saved.map(|(state, _)| state));
+        self.reading = super::reading::Reading::new();
+        self.apply_effect(effect);
+        self.panel.scroll = gpui::ScrollHandle::new();
+        self.committed = None;
+    }
+
+    fn retain_tabs(&mut self, view: &super::View<'_>) {
+        self.saved
+            .retain(|id, _| view.rows().iter().any(|row| row.id == *id));
+    }
+
+    pub(super) fn document_text(&self, row: super::Row) -> &'static str {
+        if self.id == Some(row.id) {
+            self.view().text()
+        } else {
+            self.saved
+                .get(&row.id)
+                .map_or_else(|| row.body(), |(state, _)| state.text())
         }
     }
 
@@ -330,31 +441,21 @@ impl Workspace {
     pub(super) fn bind_finder(&mut self, force: bool, window: &mut Window, cx: &mut Context<Host>) {
         let view = self.documents.view();
         let active = view.active();
+        self.search.retain_tabs(&view);
         if view.close_confirmation().is_some() || (!force && self.search.id == active) {
             return;
         }
+        self.retire_find_field(window, cx);
+        self.search.bind_document(&self.documents.view(), force);
+        self.search.large = self.sample.is_none().then(Large::default);
+    }
+
+    pub(super) fn retire_find_field(&mut self, window: &mut Window, cx: &mut Context<Host>) {
+        self.search.field_target = None;
         if let Some(field) = self.search.field.take() {
             field.update(cx, |field, cx| field.retire(window, cx));
         }
         self.focus.remove(&Control::Query.into());
-        self.search.id = active;
-        let document = view
-            .rows()
-            .iter()
-            .find(|row| Some(row.id) == active)
-            .map_or(
-                Document {
-                    text: "",
-                    outline: &[],
-                },
-                |row| row.find_document(),
-            );
-        self.search.finder.bind(document);
-        self.search.large = self.sample.is_none().then(Large::default);
-        self.search.reading = super::reading::Reading::new();
-        self.search.panel.scroll = gpui::ScrollHandle::new();
-        self.search.wrapped = false;
-        self.search.committed = None;
     }
 
     pub(super) fn finish_find(
@@ -364,25 +465,25 @@ impl Workspace {
         cx: &mut Context<Host>,
     ) {
         if self.search.view().surface() == Surface::Closed {
-            if let Some(field) = self.search.field.take() {
-                field.update(cx, |field, cx| field.retire(window, cx));
-            }
-            self.focus.remove(&Control::Query.into());
+            self.retire_find_field(window, cx);
         }
         let Some(key) = self.search.apply_effect(effect) else {
             return;
         };
-        if key == Control::Query && self.search.field.is_none() {
-            let value = self.search.view().query().to_owned();
-            let model = Field::new(&value, copy::QUERY_BYTES).expect("bounded Find query");
-            let field = cx.new(|cx| TextField::new(model, window, cx));
-            cx.subscribe_in(&field, window, |host, emitter, event, window, cx| {
-                host.find_field_event(emitter, event, window, cx);
-            })
-            .detach();
-            self.focus
-                .insert(key.into(), field.read(cx).focus().clone());
-            self.search.field = Some(field);
+        if key == Control::Query {
+            self.search.field_target = Some(self.search.view().target());
+            if self.search.field.is_none() {
+                let value = self.search.view().query().to_owned();
+                let model = Field::new(&value, copy::QUERY_BYTES).expect("bounded Find query");
+                let field = cx.new(|cx| TextField::new(model, window, cx));
+                cx.subscribe_in(&field, window, |host, emitter, event, window, cx| {
+                    host.find_field_event(emitter, event, window, cx);
+                })
+                .detach();
+                self.focus
+                    .insert(key.into(), field.read(cx).focus().clone());
+                self.search.field = Some(field);
+            }
         }
         self.pending = Some(super::Destination::Find(key));
     }
@@ -434,10 +535,12 @@ impl Host {
         let intent = match event {
             Event::Change(value) => {
                 if emitter.read(cx).submittable() == Some(value.as_str()) {
-                    let target = scene.search.view().target();
+                    let Some(target) = scene.search.field_target.as_ref() else {
+                        return;
+                    };
                     let accepted = match &mut scene.search.large {
-                        Some(large) => large.example.set_query(&target, value),
-                        None => scene.search.finder.set_query(&target, value),
+                        Some(large) => large.example.set_query(target, value),
+                        None => scene.search.finder.set_query(target, value),
                     };
                     if accepted {
                         scene.search.update_large_task(window, cx);
@@ -900,6 +1003,67 @@ impl Render for FindHint {
             .text_color(rgb(self.0.ink))
             .child(copy::open_hint(cfg!(target_os = "macos")))
     }
+}
+
+#[test]
+fn reading_state_returns_with_the_tab_and_is_dropped_when_the_tab_closes() {
+    use super::reading::Command;
+    use super::{Collection, Sample};
+    use DocumentId::{HarborNotes, IslandNotes};
+
+    let mut documents = Collection::new(Sample::Many);
+    let original = documents.view().rows()[0].body();
+    let mut search = Search::new();
+    search.bind_document(&documents.view(), false);
+    let edit = search.view().revision_target().expect("Harbor revision");
+    assert!(search.change_reading(Command::Edit(edit)).is_some());
+    documents.mark_harbor_modified();
+    let edited = search.view().text();
+    assert_ne!(original, edited);
+    search
+        .change_reading(Command::SelectPassage)
+        .expect("sample selection");
+    search.change_reading(Command::Wrap).expect("unwrap");
+    search.change_reading(Command::ZoomIn).expect("zoom");
+    let saved = search.view().reading_state();
+
+    let switch = documents.view().switch(IslandNotes).expect("other tab");
+    assert!(documents.activate(switch));
+    search.bind_document(&documents.view(), false);
+    assert!(search.wrap);
+    assert_eq!(search.view().reading_state().zoom(), Zoom::default());
+    let switch = documents.view().switch(HarborNotes).expect("Harbor tab");
+    assert!(documents.activate(switch));
+    search.bind_document(&documents.view(), false);
+    assert_eq!(search.view().text(), edited);
+    assert!(!search.wrap);
+    assert_eq!(search.view().reading_state().zoom(), saved.zoom());
+    assert_eq!(search.view().reading_state().selection(), saved.selection());
+    assert_eq!(search.view().anchor(), saved.anchor());
+    search
+        .change_reading(Command::ResetZoom)
+        .expect("reset zoom");
+    assert_eq!(search.view().reading_state().zoom(), Zoom::default());
+    assert_eq!(search.view().anchor(), saved.anchor());
+
+    let switch = documents.view().switch(IslandNotes).expect("other tab");
+    assert!(documents.activate(switch));
+    search.bind_document(&documents.view(), false);
+    let close = documents.view().close(HarborNotes).expect("Harbor tab");
+    assert!(documents.activate(close));
+    let discard = documents
+        .view()
+        .close_confirmation()
+        .expect("modified Harbor")
+        .discard;
+    assert!(documents.activate(discard));
+    search.retain_tabs(&documents.view());
+    assert!(documents.open_sample(HarborNotes, true));
+    search.bind_document(&documents.view(), false);
+    assert_eq!(search.view().text(), original);
+    assert_eq!(search.view().anchor(), 0);
+    assert!(search.view().reading_state().selection().is_none());
+    assert!(search.wrap);
 }
 
 #[test]

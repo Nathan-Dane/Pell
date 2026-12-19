@@ -8,6 +8,53 @@ pub const CHECKBOX: &str = "Task";
 pub const TASK: &str = "Bring the film camera";
 pub const DISCARD: &str = "Discard example changes";
 
+pub mod documents {
+    use super::super::documents::{DocumentId, Row};
+
+    const NOTES: &str = "Field notes.md";
+    const HARBOR: &str = "Harbor station";
+    const ISLAND: &str = "Island station";
+
+    pub const ROWS: [Row; 6] = [
+        Row {
+            id: DocumentId::HarborNotes,
+            title: NOTES,
+            parent: HARBOR,
+            modified: false,
+        },
+        Row {
+            id: DocumentId::IslandNotes,
+            title: NOTES,
+            parent: ISLAND,
+            modified: true,
+        },
+        Row {
+            id: DocumentId::Survey,
+            title: "North shore field notes and observations from the winter seabird survey.md",
+            parent: ISLAND,
+            modified: false,
+        },
+        Row {
+            id: DocumentId::TideLog,
+            title: "December tide log.csv",
+            parent: HARBOR,
+            modified: false,
+        },
+        Row {
+            id: DocumentId::Checklist,
+            title: "Equipment checklist.md",
+            parent: HARBOR,
+            modified: true,
+        },
+        Row {
+            id: DocumentId::Inventory,
+            title: "Island station winter equipment and supplies inventory.tsv",
+            parent: ISLAND,
+            modified: false,
+        },
+    ];
+}
+
 pub mod patterns {
     use super::super::patterns::{DraftId, RecoveryDraft, Sample};
 

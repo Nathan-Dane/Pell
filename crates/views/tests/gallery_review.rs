@@ -224,3 +224,34 @@ fn consent_after_a_local_undo_rejects_the_stale_document_revision() {
     assert_eq!(example.document(TIDE).text, original);
     assert!(example.document(TIDE).undo.is_none());
 }
+
+#[test]
+fn disk_refusal_preserves_the_edit_grant_preview_and_history() {
+    let mut example = Example::default();
+    example.request(HARBOR);
+    let retired = approve(&example);
+    assert_eq!(example.activate(HARBOR, &retired).kind, ResultKind::Applied);
+    let applied = example.document(HARBOR).text;
+
+    example.request(HARBOR);
+    let current = approve(&example);
+    let refusal = example.request_disk(HARBOR);
+    assert_eq!(refusal.kind, ResultKind::DiskRefused);
+    assert_eq!(refusal.scope.operation, Operation::DiskAccess);
+    assert_eq!(refusal.scope.target, HARBOR);
+    assert_eq!(example.result(), Some(refusal));
+    assert!(example.is_current(&current));
+    assert!(!example.is_current(&retired));
+    assert_eq!(example.activate(HARBOR, &retired).kind, ResultKind::Stale);
+    assert_eq!(
+        example.activate(TIDE, &current).kind,
+        ResultKind::WrongTarget
+    );
+    assert_eq!(example.document(HARBOR).text, applied);
+    assert!(example.document(HARBOR).revoke.is_some());
+    assert!(example.document(HARBOR).undo.is_some());
+    assert_eq!(
+        example.activate(HARBOR, &current).kind,
+        ResultKind::NoChange
+    );
+}

@@ -1,6 +1,7 @@
 //! The original Controls gallery and its sample reset behavior.
 pub(crate) mod appearance;
 pub(super) mod patterns;
+pub(super) mod review;
 pub(super) mod workspace;
 
 use super::{

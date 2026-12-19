@@ -20,6 +20,10 @@ impl Target {
         copy::target(self)
     }
 
+    pub fn request_label(self) -> &'static str {
+        copy::request_name(self)
+    }
+
     fn index(self) -> usize {
         match self {
             Self::HarborNotes => 0,
@@ -31,6 +35,7 @@ impl Target {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Operation {
     ReplaceText,
+    DiskAccess,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +59,7 @@ impl Scope {
     pub fn operation_label(self) -> &'static str {
         match self.operation {
             Operation::ReplaceText => copy::REPLACE_TEXT,
+            Operation::DiskAccess => copy::DISK_OPERATION,
         }
     }
 }
@@ -123,6 +129,7 @@ pub enum ResultKind {
     Stale,
     WrongTarget,
     InvalidPreview,
+    DiskRefused,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -186,6 +193,16 @@ impl Default for Example {
 }
 
 impl Example {
+    pub const PREVIEW_LIMIT: usize = PREVIEW_LIMIT;
+    pub const SAMPLE_ONLY: &'static str = copy::SAMPLE_ONLY;
+    pub const NO_REQUEST: &'static str = copy::NO_REQUEST;
+    pub const SETUP: &'static str = copy::SETUP;
+    pub const DOCUMENTS: &'static str = copy::DOCUMENTS;
+    pub const EMPTY_GRANTS: &'static str = copy::EMPTY_GRANTS;
+    pub const WRONG_RECIPIENT: &'static str = copy::WRONG_RECIPIENT;
+    pub const REPLAY: &'static str = copy::REPLAY;
+    pub const TRY_DISK: &'static str = copy::TRY_DISK;
+
     /// Start or refresh a synthetic request. A refresh always needs a new decision.
     pub fn request(&mut self, target: Target) {
         let document = &self.documents[target.index()];
@@ -233,6 +250,25 @@ impl Example {
 
     pub fn result(&self) -> Option<Report> {
         self.result
+    }
+
+    /// Check whether an action still belongs to the displayed projection.
+    /// Activation also validates the recipient and the underlying snapshot.
+    pub fn is_current(&self, decision: &Decision) -> bool {
+        Arc::ptr_eq(&self.generation, &decision.generation)
+    }
+
+    /// Simulate a disk request even when this document has an active edit grant.
+    pub fn request_disk(&mut self, target: Target) -> Report {
+        let report = Report {
+            scope: Scope {
+                target,
+                operation: Operation::DiskAccess,
+            },
+            kind: ResultKind::DiskRefused,
+        };
+        self.result = Some(report);
+        report
     }
 
     /// Submit committed field text. Reproject after success to capture fresh choices.
@@ -374,6 +410,15 @@ mod copy {
     pub const AFTER: &str = "After (editable)";
     pub const ACTIVE_GRANTS: &str = "Active edit grants";
     pub const DISK_ACCESS: &str = "Disk access is unavailable in this example.";
+    pub const SAMPLE_ONLY: &str = "Sample documents and permissions";
+    pub const NO_REQUEST: &str = "Choose a sample document to review an edit.";
+    pub const SETUP: &str = "Sample setup";
+    pub const DOCUMENTS: &str = "Sample documents";
+    pub const EMPTY_GRANTS: &str = "No active grants";
+    pub const WRONG_RECIPIENT: &str = "Try another recipient";
+    pub const REPLAY: &str = "Replay retired decision";
+    pub const TRY_DISK: &str = "Try disk access for Harbor notes";
+    pub const DISK_OPERATION: &str = "Access disk";
     pub const REQUESTER: &str = "Sample assistant";
     pub const REPLACE_TEXT: &str = "Replace document text";
 
@@ -381,6 +426,13 @@ mod copy {
         match target {
             Target::HarborNotes => "Harbor notes",
             Target::TideLog => "Tide log",
+        }
+    }
+
+    pub fn request_name(target: Target) -> &'static str {
+        match target {
+            Target::HarborNotes => "Request edit to Harbor notes",
+            Target::TideLog => "Request edit to Tide log",
         }
     }
 
@@ -422,6 +474,7 @@ mod copy {
             ResultKind::Stale => format!("The review for {target} is out of date."),
             ResultKind::WrongTarget => format!("This decision is scoped to {target}."),
             ResultKind::InvalidPreview => format!("The edited preview for {target} is invalid."),
+            ResultKind::DiskRefused => format!("Disk access refused for {target}. {DISK_ACCESS}"),
         }
     }
 }

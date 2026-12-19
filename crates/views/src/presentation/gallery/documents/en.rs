@@ -1,13 +1,20 @@
-pub const QUIT_SAMPLE: &str = "Quit sample";
-pub const QUIT_TITLE: &str = "Review modified document before quitting";
-pub const FAIL_CHECKPOINT: &str = "Simulate checkpoint failure";
-pub const CHECKPOINT_WARNING: &str = "Pell could not back up the example drafts locally.";
-pub const RETRY_CHECKPOINT: &str = "Retry checkpoint";
+use super::Sample;
 
-pub fn remaining_modified(count: usize) -> String {
-    if count == 1 {
-        "1 modified document remaining".to_owned()
-    } else {
-        format!("{count} modified documents remaining")
+pub const QUIT_SAMPLE: &str = "Quit sample";
+pub const SAMPLE_COMMANDS: &str = "Sample commands";
+pub const QUIT_TITLE: &str = "Discard changes before quitting?";
+pub const DISCARD_AND_QUIT: &str = "Discard and quit";
+pub const DISCARD_AND_CONTINUE: &str = "Discard and continue";
+pub const FAIL_CHECKPOINT: &str = "Simulate checkpoint failure";
+pub const CHECKPOINT_WARNING: &str = "Local backup service failed.";
+pub const RETRY_CHECKPOINT: &str = "Retry backup";
+
+pub fn quit_progress(position: usize, total: usize) -> String {
+    format!("Document {position} of {total}")
+}
+pub fn compact_sample_label(sample: Sample) -> &'static str {
+    match sample {
+        Sample::Single => "One",
+        Sample::Many => "Many",
     }
 }

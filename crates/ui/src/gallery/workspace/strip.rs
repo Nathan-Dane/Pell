@@ -475,7 +475,7 @@ impl Scene<'_, '_> {
         width: Pixels,
         height: Pixels,
     ) -> Stateful<Div> {
-        let scroll = &self.scene.scroll;
+        let scroll = &super::display_scroll(&self.scene.scroll, self.passive);
         let rows = self.collection_rows(view, scroll, false);
         let recipe = surfaces::recipe(self.p, SurfaceRole::Menu);
         let inset = recipe.geometry.inset;
@@ -607,11 +607,13 @@ impl Scene<'_, '_> {
         .text_color(surfaces::color(p.theme.file_row_foreground(active)))
         .when(active, |select| select.font_weight(FontWeight::SEMIBOLD))
         .when(self.keyboard, |select| {
-            select.child(surfaces::focus_cue(
-                focus,
-                recipe.geometry.radius,
-                p.theme.focus_ring().stroke,
-            ))
+            let radius = recipe.geometry.radius;
+            let stroke = p.theme.focus_ring().stroke;
+            select.child(if files {
+                surfaces::menu_focus_cue(focus, radius, stroke, 2.)
+            } else {
+                surfaces::focus_cue(focus, radius, stroke)
+            })
         })
         .tooltip(move |_, cx| cx.new(|_| TabHint(row, p)).into())
         .child(Glyph::document(row.id).element())

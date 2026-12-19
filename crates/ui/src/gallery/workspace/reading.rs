@@ -11,9 +11,9 @@ pub(super) struct Reading {
     state: Rc<RefCell<Viewport>>,
 }
 
-pub(super) fn end_clearance(viewport: Pixels, guide: Pixels) -> Pixels {
-    // At full scroll, the final line ends at the reading guide.
-    (viewport - guide).max(px(0.))
+pub(super) fn end_clearance(viewport: Pixels, bottom: Pixels) -> Pixels {
+    // At full scroll, the final line ends at the lower edge of the reading area.
+    (viewport - bottom).max(px(0.))
 }
 
 #[derive(Default)]
@@ -192,7 +192,7 @@ impl Scene<'_, '_> {
     }
 
     pub(super) fn position_markers(&self) -> Canvas<()> {
-        let view = self.scene.search.finder.view();
+        let view = self.scene.search.view();
         let length = view.text().len().max(1) as f32;
         let hits: Vec<_> = self.scene.search.highlights().collect();
         let palette = self.p;

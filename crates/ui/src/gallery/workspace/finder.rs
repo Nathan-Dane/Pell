@@ -802,6 +802,7 @@ impl Scene<'_, '_> {
         if !self.shows_document_find() {
             return self.panel(frame, copy::RESULTS.to_owned(), dismiss, div(), window);
         }
+        let scroll = super::display_scroll(&self.scene.search.panel.scroll, self.passive);
         let hits = view.hits().enumerate().map(|(index, hit)| {
             let kind = if hit.current {
                 ButtonKind::Selected
@@ -843,7 +844,7 @@ impl Scene<'_, '_> {
                 );
             let holder = div().child(row);
             let holder = if self.reveal == Some(Control::Hit(index).into()) {
-                crate::gallery::patterns::reveal_control(holder, 0, &self.scene.search.panel.scroll)
+                crate::gallery::patterns::reveal_control(holder, 0, &scroll)
             } else {
                 holder
             };
@@ -883,7 +884,7 @@ impl Scene<'_, '_> {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .track_scroll(&self.scene.search.panel.scroll)
+                    .track_scroll(&scroll)
                     .children(hits)
                     .when(whole_rows, |rows| rows.child(div().h(px(4.)))),
             );

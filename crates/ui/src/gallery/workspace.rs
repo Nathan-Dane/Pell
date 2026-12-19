@@ -204,12 +204,23 @@ pub(crate) struct Workspace {
     sample_commands: bool,
     press: Option<Press>,
     last_reveal: Option<Reveal>,
+    warning_result_reveal: Option<Key>,
     geometry: Option<(Size<Pixels>, f32, Caption)>,
 }
 
 impl Workspace {
     fn shows_document_find(&self, passive: bool) -> bool {
         !passive || self.search.id == self.documents.view().active()
+    }
+
+    fn reveal_row(&mut self, focused: Option<Key>, results_visible: bool) -> Option<Key> {
+        let warning_match = self.warning_result_reveal.take();
+        if self.documents.view().close_confirmation().is_some() {
+            return None;
+        }
+        focused
+            .filter(|key| collection_row(*key) || matches!(key, Key::Find(FindControl::Hit(_))))
+            .or(warning_match.filter(|_| results_visible))
     }
 
     pub(crate) fn new(cx: &Context<Host>) -> Self {
@@ -275,6 +286,7 @@ impl Workspace {
             sample_commands: false,
             press: None,
             last_reveal: None,
+            warning_result_reveal: None,
             geometry: None,
         }
     }
@@ -419,9 +431,15 @@ impl Workspace {
                     return false;
                 };
                 if origin == Key::FailCheckpoint
-                    && let Some(hit) = self.search.view().hits().find(|hit| hit.current)
+                    && let Some((index, hit)) = self
+                        .search
+                        .view()
+                        .hits()
+                        .enumerate()
+                        .find(|(_, hit)| hit.current)
                 {
                     self.search.reading.reveal(hit.range.end);
+                    self.warning_result_reveal = Some(FindControl::Hit(index).into());
                 }
                 self.sample_commands = false;
                 self.pending = Some(match focus {
@@ -517,6 +535,7 @@ impl Workspace {
         self.overflow = false;
         self.invoking = None;
         self.sample_commands = false;
+        self.warning_result_reveal = None;
     }
 
     fn resolve_focus(&mut self, strip: &Strip, window: &Window) -> Option<Key> {
@@ -712,6 +731,17 @@ fn client_start(caption: Caption, chrome: Chrome) -> Pixels {
 
 fn workspace_content() -> Stateful<Div> {
     div().id("workspace-content").size_full()
+}
+
+fn display_scroll(live: &ScrollHandle, passive: bool) -> ScrollHandle {
+    if passive {
+        // Layout can clamp the preview without moving the live scroller.
+        let preview = ScrollHandle::new();
+        preview.set_offset(live.offset());
+        preview
+    } else {
+        live.clone()
+    }
 }
 
 fn footer_width(
@@ -944,16 +974,8 @@ impl Host {
             })
         });
         let contained = header_dismiss.is_some();
-        let focused_row = scene
-            .focused_key(window)
-            .filter(|key| collection_row(*key) || matches!(key, Key::Find(FindControl::Hit(_))));
-        let revealed = focused_row
-            .or_else(|| {
-                (warning_band > px(0.) && results_bounds.is_some())
-                    .then(|| scene.search.view().hits().position(|hit| hit.current))
-                    .flatten()
-                    .map(|index| FindControl::Hit(index).into())
-            })
+        let revealed = scene
+            .reveal_row(scene.focused_key(window), results_bounds.is_some())
             .map(|key| Reveal {
                 key,
                 width: if scene.overflow {
@@ -1093,7 +1115,7 @@ impl Host {
             .flex_col()
             .overflow_y_scroll()
             .when(show_find, |page| {
-                page.track_scroll(&scene.search.reading.scroll)
+                page.track_scroll(&display_scroll(&scene.search.reading.scroll, passive))
             })
             .when(
                 active.is_some() && !contained && confirmation.is_none(),
@@ -2114,6 +2136,87 @@ fn closing_to_one_document_from_overflow_focuses_the_surviving_sheet_row() {
         assert!(!overflow);
         assert_eq!(key, expected);
         assert!(surface_accepts(false, overflow, mode, false, key));
+    }
+}
+
+#[test]
+fn checkpoint_result_reveal_does_not_repeat_during_quit_or_cancel() {
+    for (original, shows_passive_results) in [
+        (DocumentId::IslandNotes, true),
+        (DocumentId::HarborNotes, false),
+    ] {
+        let mut scene = Workspace::with_focus(HashMap::new());
+        scene.documents = Collection::new(Sample::Many);
+        scene.sample = Some(Sample::Many);
+        if let Some(switch) = scene.documents.view().switch(original) {
+            assert!(scene.documents.activate(switch));
+        }
+        let row = scene
+            .documents
+            .view()
+            .rows()
+            .iter()
+            .find(|row| row.id == original)
+            .copied()
+            .expect("document with search results");
+        scene.search.id = Some(original);
+        scene.search.finder.bind(row.find_document());
+        let open = scene.search.view().open_from_reading();
+        scene.search.finder.activate(open).expect("open Find");
+        let target = scene.search.view().target();
+        let term = row.body().split_whitespace().next().expect("search term");
+        assert!(scene.search.finder.set_query(&target, term));
+        let next = scene
+            .search
+            .view()
+            .next()
+            .expect("match in original document");
+        scene.search.finder.activate(next).expect("select a match");
+        let results = scene.search.view().results().expect("Results command");
+        scene.search.finder.activate(results).expect("open Results");
+
+        let fail = scene
+            .documents
+            .view()
+            .fail_checkpoint()
+            .expect("fail backup");
+        assert!(scene.change(Action::Checkpoint(fail), Key::FailCheckpoint));
+        let hit = Key::Find(FindControl::Hit(0));
+        assert_eq!(scene.reveal_row(None, true), Some(hit));
+        assert_eq!(scene.reveal_row(None, true), None);
+
+        let manual = gpui::point(px(0.), px(-70.));
+        scene.search.panel.scroll.set_offset(manual);
+        let quit = scene
+            .documents
+            .view()
+            .quit_sample()
+            .expect("quit Many sample");
+        assert!(scene.change(Action::Decide(quit), Key::QuitSample));
+        assert_eq!(scene.shows_document_find(true), shows_passive_results);
+        assert_eq!(scene.reveal_row(Some(hit), true), None);
+        let preview = display_scroll(&scene.search.panel.scroll, true);
+        assert_eq!(preview.offset(), manual);
+        preview.set_offset(gpui::point(px(0.), px(0.)));
+        assert_eq!(scene.search.panel.scroll.offset(), manual);
+
+        let cancel = scene
+            .documents
+            .view()
+            .close_confirmation()
+            .expect("quit confirmation")
+            .cancel;
+        assert!(scene.change(Action::Decide(cancel), Key::Cancel));
+        assert_eq!(scene.documents.view().active(), Some(original));
+        assert_eq!(
+            scene.reveal_row(Some(FindControl::Query.into()), true),
+            None
+        );
+        assert_eq!(
+            display_scroll(&scene.search.panel.scroll, false).offset(),
+            manual
+        );
+        assert_eq!(scene.reveal_row(Some(hit), true), Some(hit));
     }
 }
 

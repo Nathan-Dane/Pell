@@ -176,7 +176,7 @@ impl Scene<'_, '_> {
         content_top: Pixels,
         window: &Window,
     ) -> Stateful<Div> {
-        let scroll = &self.scene.files.scroll;
+        let scroll = &super::display_scroll(&self.scene.files.scroll, self.passive);
         let title = docs::files_title(view.rows().len());
         let dismiss = self
             .button(

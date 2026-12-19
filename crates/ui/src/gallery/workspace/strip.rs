@@ -475,7 +475,7 @@ impl Scene<'_, '_> {
         width: Pixels,
         height: Pixels,
     ) -> Stateful<Div> {
-        let scroll = &self.scene.scroll;
+        let scroll = &super::display_scroll(&self.scene.scroll, self.passive);
         let rows = self.collection_rows(view, scroll, false);
         let recipe = surfaces::recipe(self.p, SurfaceRole::Menu);
         let inset = recipe.geometry.inset;

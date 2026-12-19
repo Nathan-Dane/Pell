@@ -1,8 +1,11 @@
 use super::Insets;
 use crate::{ControlId, Host, Palette, heading};
-use gpui::{Bounds, Context, Div, FontWeight, Pixels, Size, Stateful, Window, div, prelude::*, px};
+use gpui::{
+    Bounds, Context, Div, FontWeight, Pixels, ScrollHandle, Size, Stateful, Window, div,
+    prelude::*, px, rgb,
+};
 use pell_design::{NOTE_LINE_HEIGHT, NOTE_SIZE};
-use pell_views::presentation::Line;
+use pell_views::presentation::{Line, State};
 
 const TASK_FOCUS_GAP: f32 = 4.;
 
@@ -19,7 +22,90 @@ fn reveal_task(task: Bounds<Pixels>, client: Bounds<Pixels>, insets: Insets) -> 
     task.top().clamp(top, last_top.max(top)) - task.top()
 }
 
+fn note_page(insets: Insets) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .text_size(px(NOTE_SIZE))
+        .line_height(px(NOTE_LINE_HEIGHT))
+        .px(insets.side)
+        .pt(insets.start)
+        .pb(insets.end)
+}
+
+fn title_style<E: Styled>(heading: E) -> E {
+    heading
+        .mb_3()
+        .line_height(px(40.))
+        .text_size(px(32.))
+        .font_weight(FontWeight::SEMIBOLD)
+}
+
 impl Host {
+    pub(super) fn note_paint_only(
+        &self,
+        p: Palette,
+        lines: Vec<Line>,
+        insets: Insets,
+    ) -> Stateful<Div> {
+        let rows = lines.into_iter().map(|line| match line {
+            Line::Heading(title) => {
+                title_style(div()).child(gpui::Text::new_inaccessible(title.into()))
+            }
+            Line::Paragraph(_, text) => div()
+                .mb_3()
+                .child(gpui::Text::new_inaccessible(text.into())),
+            Line::Task(item) => {
+                let done = matches!(item.state, State::Checked(true));
+                div()
+                    .flex()
+                    .flex_none()
+                    .gap(px(10.))
+                    .pl(px(TASK_FOCUS_GAP))
+                    .border_2()
+                    .border_color(gpui::transparent_black())
+                    .ml(px(-2. - TASK_FOCUS_GAP))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .size(px(16.))
+                            .mt(px((NOTE_LINE_HEIGHT - 16.) / 2.))
+                            .text_size(px(12.))
+                            .line_height(px(14.))
+                            .rounded(px(
+                                p.theme.shape.control_radius * (5. / pell_design::CONTROL_RADIUS)
+                            ))
+                            .border_1()
+                            .border_color(rgb(p.accent))
+                            .when(done, |el| {
+                                el.bg(rgb(p.accent))
+                                    .text_color(rgb(p.on_accent))
+                                    .child(gpui::Text::new_inaccessible("✓".into()))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .when(done, |el| el.text_color(rgb(p.quiet)).line_through())
+                            .child(gpui::Text::new_inaccessible(item.label.into())),
+                    )
+            }
+        });
+        // GPUI clamps this private offset against the newly laid-out rows.
+        // Overflow hidden retains the offset without registering scroll input.
+        let scroll = ScrollHandle::new();
+        scroll.set_offset(self.note_scroll.offset());
+        div()
+            .id("note-backdrop")
+            .track_scroll(&scroll)
+            .size_full()
+            .overflow_hidden()
+            .child(note_page(insets).children(rows))
+    }
+
     pub(super) fn note(
         &mut self,
         p: Palette,
@@ -28,24 +114,11 @@ impl Host {
         window: &Window,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let mut page = div()
-            .flex()
-            .flex_col()
-            .text_size(px(NOTE_SIZE))
-            .line_height(px(NOTE_LINE_HEIGHT))
-            .px(insets.side)
-            .pt(insets.start)
-            .pb(insets.end);
+        let mut page = note_page(insets);
         let mut focused = None;
         for (index, line) in lines.into_iter().enumerate() {
             page = match line {
-                Line::Heading(title) => page.child(
-                    heading(title)
-                        .mb_3()
-                        .line_height(px(40.))
-                        .text_size(px(32.))
-                        .font_weight(FontWeight::SEMIBOLD),
-                ),
+                Line::Heading(title) => page.child(title_style(heading(title))),
                 Line::Task(item) => {
                     if item.activation.is_some()
                         && self.button_focus(item.id, cx).is_focused(window)

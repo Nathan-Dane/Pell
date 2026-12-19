@@ -12,7 +12,7 @@ use gpui::{
 };
 use pell_design::appearance::SurfaceRole;
 use pell_views::operations::{
-    Continuation, Decision, FileCommand, FileKind, FilePhase, Transition,
+    Continuation, Decision, FileCommand, FileKind, FilePhase, FileScope, Transition,
 };
 use pell_views::presentation::{CloseAnswer, CloseRequest, files::labels};
 use std::{
@@ -82,6 +82,12 @@ impl Host {
     pub(super) fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.panel.is_some() {
             self.cancel_panel(window, cx);
+            return;
+        }
+        if self.dialog.is_some() {
+            if !self.file_lifecycle.phase().is_busy() {
+                self.request_leave(Continuation::Close, None, window, cx);
+            }
             return;
         }
         self.file_lifecycle.dismiss();
@@ -172,7 +178,7 @@ impl Host {
         let Screen::Example(presenter) = &mut self.screen else {
             return;
         };
-        if self.panel.is_some() {
+        if self.panel.is_some() || self.file_lifecycle.phase().is_busy() {
             return;
         }
         let Some(dialog) = self.dialog.take() else {
@@ -205,6 +211,29 @@ impl Host {
         }
     }
 
+    pub(super) fn focus_leave_save(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dialog) = &self.dialog else { return };
+        let Some(decision) = self.file_lifecycle.decision() else {
+            return;
+        };
+        let focus = if self.leave_can_save(decision.request()) {
+            &dialog.save
+        } else {
+            &dialog.cancel
+        };
+        window.focus(focus, cx);
+        cx.notify();
+    }
+
+    fn leave_can_save(&self, request: CloseRequest) -> bool {
+        let source = self.screen.file_source();
+        let confirmation = FileScope::Confirmation(request);
+        self.files.is_some()
+            && source
+                .target(confirmation)
+                .allows(FileCommand::SaveAs, source, confirmation)
+    }
+
     // Replace the entire interactive and accessibility tree while deciding.
     pub(super) fn confirm_close(
         &self,
@@ -220,12 +249,16 @@ impl Host {
             .as_ref()
             .is_some_and(|(_, p)| p.details)
             && dialog.details.max_offset().y > px(0.);
-        let source = self.screen.file_source();
-        let scope = self.file_scope();
-        let can_save = self.files.is_some()
-            && source
-                .target(scope)
-                .allows(FileCommand::SaveAs, source, scope);
+        let can_save = self.leave_can_save(request);
+        let busy = self.file_lifecycle.phase().is_busy();
+        let inline_error = match self.file_lifecycle.phase() {
+            FilePhase::Failed {
+                kind: FileKind::SaveAs,
+                error,
+                ..
+            } => Some(error.message()),
+            _ => None,
+        };
         let title = request.title(can_save);
         let summary = request.summary(can_save);
         let details = dialog.details.clone();
@@ -245,6 +278,9 @@ impl Host {
             .min_h(px(32.))
             .px_3()
             .font_weight(FontWeight::SEMIBOLD)
+            .when(busy, |el| {
+                el.a11y_synthetic_children(|builder| builder.parent_node().set_disabled())
+            })
             .child(label);
             self.modal_action(el, id, focus, cx, move |host, window, cx| {
                 host.answer_close(&request, answer, window, cx);
@@ -264,18 +300,13 @@ impl Host {
             .min_w(px(88.))
             .px_3()
             .font_weight(FontWeight::SEMIBOLD)
+            .when(busy, |el| {
+                el.a11y_synthetic_children(|builder| builder.parent_node().set_disabled())
+            })
             .child(labels::SAVE);
             self.modal_action(el, id, &dialog.save, cx, |host, window, cx| {
                 host.tab_navigation = window.last_input_was_keyboard();
                 host.pick_file(true, window, cx);
-                // A cancelled picker reveals the same confirmation.
-                if matches!(
-                    host.file_lifecycle.phase(),
-                    FilePhase::Picking(FileKind::SaveAs)
-                ) && let Some(dialog) = &host.dialog
-                {
-                    window.focus(&dialog.save, cx);
-                }
             })
         });
         let footer = decision::footer(
@@ -352,7 +383,30 @@ impl Host {
                             ],
                         ),
                     ))
-                    .child(affected_item(p, dialog, details_overflow))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(affected_item(p, dialog, details_overflow))
+                            .when_some(inline_error, |body, message| {
+                                body.child(
+                                    div()
+                                        .id("leave-save-error")
+                                        .role(Role::Alert)
+                                        .aria_label(message)
+                                        .a11y_synthetic_children(|builder| {
+                                            builder
+                                                .parent_node()
+                                                .set_live(gpui::accesskit::Live::Assertive);
+                                        })
+                                        .text_size(px(13.))
+                                        .line_height(px(18.))
+                                        .text_color(rgb(p.danger))
+                                        .child(gpui::Text::new_inaccessible(message.into())),
+                                )
+                            }),
+                    )
                     .child(footer),
             )
     }

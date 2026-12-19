@@ -1025,7 +1025,26 @@ mod lifecycle {
                 ..
             }
         ));
-        flow.dismiss();
+        let source = Document(&p);
+        assert!(
+            source
+                .target(flow.scope())
+                .allows(SaveAs, source, flow.scope())
+        );
+        assert_eq!(
+            p.draft().expect("failed save leaves the draft").text(),
+            "original"
+        );
+        assert!(flow.decision().expect("pending Open").request() == request);
+
+        flow.open_menu();
+        let retry = flow
+            .start_picker(FileKind::SaveAs, Document(&p))
+            .expect("retry picker");
+        assert!(
+            flow.picked(retry, Document(&p), Ok::<_, ()>(None))
+                .is_none()
+        );
         assert!(flow.scope() == Confirmation(request));
         flow.open_menu();
         let retry = select(&mut flow, Document(&p), FileKind::SaveAs, "fresh");

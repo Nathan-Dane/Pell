@@ -79,6 +79,25 @@ impl Host {
             lower,
         );
         insets.clear_top(chrome.depth);
+        if self.dialog.is_some() {
+            let body = if let Some(lines) = lines {
+                self.note_paint_only(p, lines, insets).into_any_element()
+            } else {
+                self.editor
+                    .paint_only(input.expect("current source"), insets)
+                    .into_any_element()
+            };
+            // Share the live frame's placement and clipping without mounting
+            // focus handles, status nodes or commands beneath the decision.
+            let root = surfaces::paint(
+                div().id("document-backdrop"),
+                surfaces::recipe(p, SurfaceRole::Window),
+            )
+            .size_full()
+            .text_color(rgb(p.ink))
+            .text_size(px(pell_design::BODY_SIZE));
+            return mount(root, body);
+        }
         let body = if let Some(lines) = lines {
             self.note(p, lines, insets, window, cx)
         } else {

@@ -3,24 +3,61 @@ mod placement;
 
 use super::{ButtonKind, Host, Palette, Screen, controls, surfaces};
 use gpui::{
-    Bounds, Context, Div, FocusHandle, Pixels, Role, Window, div, point, prelude::*, px, rgb, size,
+    Bounds, Context, Div, FocusHandle, Pixels, Role, ScrollHandle, Size, Window, div, point,
+    prelude::*, px, rgb, size,
 };
 use pell_design::appearance::{BorderRole, MENU_GROUP_GAP, MENU_ROW_PADDING};
 use pell_views::operations::{
-    Continuation, FileCommand, FileCompletion, FileDelivery, FileKind, FilePhase, FileScope,
-    FileSource, FileTarget, PickerCompletion,
+    Continuation, FileCommand, FileCompletion, FileDelivery, FileKind, FileMenu, FilePhase,
+    FileScope, FileSource, FileTarget, PickerCompletion,
 };
 use pell_views::presentation::{
     Intent,
     files::{Opened, labels as text},
 };
+use std::cell::Cell;
 
 pub(super) struct Panel {
     pub focus: FocusHandle,
     previous: FocusHandle,
     actions: [FocusHandle; 3],
-    trailing: bool,
+    menu: FileMenu,
+    previous_was_file: bool,
+    reading: FocusHandle,
+    scroll: ScrollHandle,
+    revealed: Cell<Option<ActionReveal>>,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ActionReveal {
+    item: usize,
+    viewport: Size<Pixels>,
+    generation: u64,
+}
+
+fn reveal_action(
+    previous: &Cell<Option<ActionReveal>>,
+    focused: Option<ActionReveal>,
+    pressing: bool,
+) -> Option<usize> {
+    let before = previous.replace(focused);
+    focused
+        .filter(|&action| before != Some(action) && !pressing)
+        .map(|action| action.item)
+}
+
+fn reading_offset(key: &str, offset: Pixels, page: Pixels, limit: Pixels) -> Option<Pixels> {
+    let next = match key {
+        "pageup" => offset + page,
+        "pagedown" => offset - page,
+        "home" => px(0.),
+        "end" => -limit,
+        _ => return None,
+    };
+    Some(next.clamp(-limit, px(0.)))
+}
+
+pub(super) const FILE_BUTTON: super::ControlId = ("file-state", 0);
 
 fn feedback(phase: &FilePhase, can_save: bool) -> Option<&'static str> {
     match phase {
@@ -58,11 +95,21 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // The + and File controls share New's displayed source, but only open the menu.
-        if self.files.is_some()
-            && self.retire_for_file(FileTarget::displayed(intent), FileCommand::New, window, cx)
-        {
-            self.begin_panel(window, cx);
+        let target = FileTarget::displayed(intent);
+        let file_visible = self.chrome(window).show_identity;
+        let menu = if file_visible && self.file_button_focused(window) {
+            FileMenu::File
+        } else {
+            FileMenu::leading(file_visible)
+        };
+        let Some(command) = menu
+            .commands(target, self.screen.file_source(), self.file_scope())
+            .next()
+        else {
+            return;
+        };
+        if self.files.is_some() && self.retire_for_file(target, command, window, cx) {
+            self.begin_panel(menu, window, cx);
         }
     }
 
@@ -81,22 +128,40 @@ impl Host {
         self.allows_file(target, command)
     }
 
-    fn begin_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.tab_navigation = false;
+    fn file_button_focused(&self, window: &Window) -> bool {
+        self.buttons
+            .get(&FILE_BUTTON)
+            .is_some_and(|handle| handle.is_focused(window))
+    }
+
+    fn begin_panel(&mut self, menu: FileMenu, window: &mut Window, cx: &mut Context<Self>) {
+        // The window's input handlers own focus cues across the panel and its
+        // invoker. Pointer presses clear them before opening or dismissing it.
         self.modal_press = None;
         self.file_lifecycle.open_menu();
         let focus = cx.focus_handle().tab_stop(true);
         self.panel = Some(Panel {
             focus: focus.clone(),
             actions: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
-            trailing: self
-                .buttons
-                .get(&("file-state", 0))
-                .is_some_and(|handle| handle.is_focused(window)),
+            menu,
+            previous_was_file: self.file_button_focused(window),
             previous: window.focused(cx).unwrap_or_else(|| self.focus.clone()),
+            reading: cx.focus_handle().tab_stop(false),
+            scroll: ScrollHandle::new(),
+            revealed: Cell::new(None),
         });
         window.focus(&focus, cx);
         cx.notify();
+    }
+
+    fn panel_return_focus<'a>(&'a self, panel: &'a Panel, window: &Window) -> &'a FocusHandle {
+        if let Some(dialog) = &self.dialog {
+            &dialog.cancel
+        } else if panel.previous_was_file && !self.chrome(window).show_identity {
+            self.buttons.get(&("new-note", 0)).unwrap_or(&self.focus)
+        } else {
+            &panel.previous
+        }
     }
 
     pub(super) fn cancel_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -105,7 +170,7 @@ impl Host {
         }
         if let Some(panel) = self.panel.take() {
             self.file_lifecycle.dismiss();
-            let focus = self.dialog.as_ref().map_or(&panel.previous, |d| &d.cancel);
+            let focus = self.panel_return_focus(&panel, window);
             self.focus_control(focus, window, cx);
             cx.notify();
         }
@@ -128,11 +193,21 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(panel) = &self.panel
+            && !self
+                .panel_commands(panel.menu(window, self), target)
+                .any(|item| item == command)
+        {
+            return;
+        }
         if matches!(command, FileCommand::New) {
             if self.retire_for_file(target, command, window, cx) {
                 self.file_lifecycle.dismiss();
-                self.panel = None;
-                self.request_leave(Continuation::New, None, window, cx);
+                let previous = self
+                    .panel
+                    .take()
+                    .map(|panel| self.panel_return_focus(&panel, window).clone());
+                self.request_leave(Continuation::New, previous, window, cx);
             }
             return;
         }
@@ -141,9 +216,13 @@ impl Host {
             if !self.retire_for_file(target, command, window, cx) {
                 return;
             }
-            self.begin_panel(window, cx);
-        } else if !self.allows_file(target, command) {
-            return;
+            let file_visible = self.chrome(window).show_identity;
+            let menu = match command {
+                FileCommand::SaveAs if file_visible && self.dialog.is_none() => FileMenu::File,
+                FileCommand::SaveAs => FileMenu::LeadingFallback,
+                _ => FileMenu::leading(file_visible),
+            };
+            self.begin_panel(menu, window, cx);
         }
         let save = matches!(command, FileCommand::SaveAs);
         let kind = if save {
@@ -161,7 +240,7 @@ impl Host {
         let panel = self.panel.take().expect("active picker");
         // The native dialog owns modality. Restore the underlying tree before
         // presenting it. Its completion may arrive after the next key event.
-        let focus = self.dialog.as_ref().map_or(&panel.previous, |d| &d.cancel);
+        let focus = self.panel_return_focus(&panel, window);
         self.focus_control(focus, window, cx);
         cx.notify();
         let picker = pell_platform::pick_file(cx, save);
@@ -215,11 +294,8 @@ impl Host {
                 window.focus(&panel.focus, cx);
             }
             FileCompletion::Opened(next) => {
-                let previous = self
-                    .panel
-                    .take()
-                    .expect("accepted delivery has a panel")
-                    .previous;
+                let panel = self.panel.take().expect("accepted delivery has a panel");
+                let previous = self.panel_return_focus(&panel, window).clone();
                 self.request_leave(Continuation::Open(next), Some(previous), window, cx);
             }
             FileCompletion::Saved => {
@@ -250,6 +326,10 @@ impl Host {
                 self.focus_editor(window, cx);
             }
             Opened::ReadOnly(i) => {
+                self.islands = super::chrome::Islands {
+                    new_note: true,
+                    ..Default::default()
+                };
                 self.last_title = i.present().title.into();
                 window.set_window_title(&self.last_title);
                 self.screen = Screen::Inspection(i);
@@ -286,11 +366,19 @@ impl Host {
         if !super::repeated_activation(event) {
             self.modal_press = None;
         }
+        let target = self.screen.file_source().target(self.file_scope());
+        if let Some(command) = super::new_note::file_shortcut(event) {
+            if !event.is_held {
+                self.run_file(target, command, window, cx);
+            }
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         if super::is_traversal(key) {
             let mut handles = vec![&panel.focus];
-            let target = self.screen.file_source().target(self.file_scope());
-            for (index, _, _, _) in self.panel_commands(target) {
-                handles.push(&panel.actions[index]);
+            for command in self.panel_commands(panel.menu(window, self), target) {
+                handles.push(&panel.actions[command.index()]);
             }
             let current = handles
                 .iter()
@@ -301,8 +389,24 @@ impl Host {
             } else {
                 1
             };
+            // A one-row menu can cycle back to the same action after scrolling.
+            panel.revealed.set(None);
             window.focus(handles[(current + step) % handles.len()], cx);
             self.tab_navigation = true;
+            cx.notify();
+        } else if !key.modifiers.modified()
+            && panel.scroll.max_offset().y > px(0.)
+            && let Some(y) = reading_offset(
+                &key.key,
+                panel.scroll.offset().y,
+                panel.scroll.bounds().size.height,
+                panel.scroll.max_offset().y,
+            )
+        {
+            // Reading moves focus off the action so Enter cannot activate a row
+            // that has scrolled out of view. Tab returns to the action loop.
+            window.focus(&panel.reading, cx);
+            panel.scroll.set_offset(point(px(0.), y));
             cx.notify();
         } else {
             return;
@@ -313,15 +417,10 @@ impl Host {
 
     fn panel_commands(
         &self,
+        menu: FileMenu,
         target: FileTarget,
-    ) -> impl Iterator<Item = (usize, &'static str, &'static str, FileCommand)> {
-        [
-            (0, "new", text::NEW, FileCommand::New),
-            (1, "open", text::OPEN, FileCommand::Open),
-            (2, "save", text::SAVE, FileCommand::SaveAs),
-        ]
-        .into_iter()
-        .filter(move |&(_, _, _, command)| self.allows_file(target, command))
+    ) -> impl Iterator<Item = FileCommand> {
+        menu.commands(target, self.screen.file_source(), self.file_scope())
     }
 
     pub(super) fn file_panel(
@@ -334,21 +433,29 @@ impl Host {
         let id = self.file_lifecycle.generation();
         let phase = self.file_lifecycle.phase();
         let target = self.screen.file_source().target(self.file_scope());
-        let action = |key: &'static str,
-                      label: &'static str,
-                      command: Option<FileCommand>,
-                      index: Option<usize>| {
-            let handle = index.map_or(&panel.focus, |i| &panel.actions[i]);
+        let menu = panel.menu(window, self);
+        let trailing = menu == FileMenu::File;
+        let action = |key: &'static str, label: &'static str, command: Option<FileCommand>| {
+            let handle = command.map_or(&panel.focus, |item| &panel.actions[item.index()]);
             let kind = file_row_kind(command);
             let row = controls::menu_row(self.tab_navigation, cx, p, key, label, kind, handle)
                 .child(div().min_w_0().child(label))
-                .when_some(index, |row, i| {
-                    row.child(
+                .when_some(command, |row, item| {
+                    row.aria_keyshortcuts(item.accessible_shortcuts()).child(
                         div()
                             .flex_none()
+                            .flex()
+                            .flex_col()
+                            .items_end()
                             .text_size(px(12.))
+                            .when(item == FileCommand::SaveAs, |el| el.line_height(px(14.)))
                             .text_color(rgb(p.quiet))
-                            .child(text::KEYS[i]),
+                            .children(
+                                item.shortcut_labels()
+                                    .iter()
+                                    .copied()
+                                    .map(|label| div().child(label)),
+                            ),
                     )
                 });
             self.modal_action(row, key, handle, cx, move |host, window, cx| {
@@ -359,24 +466,54 @@ impl Host {
                 }
             })
         };
-        let path = phase.path().or_else(|| match &self.screen {
-            Screen::Example(p) => p.destination(),
+        let path = phase.path();
+        let details = match &self.screen {
+            Screen::Example(p) if menu != FileMenu::Leading => p.file_details(),
             _ => None,
-        });
+        };
         let client = window.viewport_size();
+        let commands = self.panel_commands(menu, target).collect::<Vec<_>>();
+        let focused = if phase.is_busy() {
+            None
+        } else {
+            commands
+                .iter()
+                .map(|command| &panel.actions[command.index()])
+                .chain(std::iter::once(&panel.focus))
+                .position(|handle| handle.is_focused(window))
+                .map(|index| ActionReveal {
+                    item: usize::from(details.is_some()) + index,
+                    viewport: client,
+                    generation: id,
+                })
+        };
+        if let Some(item) = reveal_action(&panel.revealed, focused, self.modal_press.is_some()) {
+            // GPUI measures the current children and scrolls to the requested
+            // row in prepaint, before it registers the row's pointer targets.
+            panel.scroll.scroll_to_item(item);
+        }
         let chrome = self.chrome(window);
         let fit = placement::Fit::new(
             client,
-            menu_trigger(chrome, client.width, panel.trailing),
-            panel.trailing,
+            menu_trigger(chrome, client.width, trailing),
+            trailing,
             caption_bounds(self.caption, chrome, client.width),
         );
-        let message = feedback(phase, self.allows_file(target, FileCommand::SaveAs));
+        let message = feedback(phase, commands.contains(&FileCommand::SaveAs));
         let failed = matches!(phase, FilePhase::Failed { .. });
         let divider = p.theme.border(BorderRole::Divider);
         let card = super::modal::menu_card(("file", id), p)
+            .track_scroll(&panel.scroll)
+            .track_focus(&panel.reading)
             .role(Role::Dialog)
-            .aria_label(text::TITLE)
+            .aria_keyshortcuts("PageUp PageDown Home End")
+            .aria_label(if trailing || self.dialog.is_some() {
+                text::TITLE
+            } else if details.is_some() {
+                text::START_WITH_SAVE
+            } else {
+                text::START
+            })
             .a11y_synthetic_children(|b| b.parent_node().set_modal())
             .absolute()
             .top_0()
@@ -386,14 +523,50 @@ impl Host {
             .occlude()
             .text_size(px(pell_design::LABEL_SIZE))
             .text_color(rgb(p.ink))
+            .when_some(details, |el, details| {
+                let state = details.state();
+                let destination = details.destination_label();
+                let name = details.identity.name;
+                el.child(
+                    div()
+                        .id("file-details")
+                        .px(px(MENU_ROW_PADDING))
+                        .py_1()
+                        .flex_none()
+                        .flex()
+                        .flex_col()
+                        .line_height(px(16.))
+                        .role(Role::Group)
+                        .aria_label(name.clone())
+                        .aria_description(state)
+                        .child(
+                            div()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .child(gpui::Text::new_inaccessible(name.into())),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .text_size(px(12.))
+                                .text_color(rgb(p.quiet))
+                                .child(gpui::Text::new_inaccessible(state.into()))
+                                .child(
+                                    div()
+                                        .max_w_full()
+                                        .whitespace_normal()
+                                        .child(gpui::text!(id = "file-destination", destination)),
+                                ),
+                        ),
+                )
+            })
             .when(!phase.is_busy(), |el| {
                 el.children(
-                    self.panel_commands(target)
-                        .map(|(index, key, label, command)| {
-                            action(key, label, Some(command), Some(index))
-                        }),
+                    commands
+                        .into_iter()
+                        .map(|command| action(command.id(), command.label(), Some(command))),
                 )
-                .child(action("cancel", text::CANCEL, None, None))
+                .child(action("cancel", text::CANCEL, None))
                 .when_some(
                     divider.filter(|_| message.is_some() || path.is_some()),
                     |el, stroke| {
@@ -444,6 +617,62 @@ impl Host {
             )
             .child(fit.place(card))
     }
+}
+
+impl Panel {
+    fn menu(&self, window: &Window, host: &Host) -> FileMenu {
+        if self.menu == FileMenu::File && !host.chrome(window).show_identity {
+            FileMenu::LeadingFallback
+        } else {
+            self.menu
+        }
+    }
+}
+
+#[test]
+fn file_card_reveals_cancel_on_open_and_follows_focus_and_resize() {
+    let previous = Cell::new(None);
+    // Details are the first child, followed by Save As and Cancel.
+    let cancel = ActionReveal {
+        item: 2,
+        viewport: size(px(430.), px(390.)),
+        generation: 1,
+    };
+    let save = ActionReveal { item: 1, ..cancel };
+    assert_eq!(reveal_action(&previous, Some(cancel), false), Some(2));
+    assert_eq!(reveal_action(&previous, Some(save), false), Some(1));
+    assert_eq!(reveal_action(&previous, Some(cancel), false), Some(2));
+    assert_eq!(reveal_action(&previous, Some(cancel), false), None);
+
+    let resized = ActionReveal {
+        viewport: size(px(630.), px(430.)),
+        ..cancel
+    };
+    assert_eq!(reveal_action(&previous, Some(resized), false), Some(2));
+    assert_eq!(reveal_action(&previous, None, false), None);
+    assert_eq!(reveal_action(&previous, Some(resized), false), Some(2));
+    assert_eq!(reveal_action(&previous, Some(save), true), None);
+    assert_eq!(reveal_action(&previous, Some(save), false), None);
+}
+
+#[test]
+fn keyboard_can_page_through_a_destination_taller_than_the_menu() {
+    let page = px(320.);
+    let limit = px(1150.);
+    for (key, offset, expected) in [
+        ("pageup", -1100., -780.),
+        ("pageup", -100., 0.),
+        ("pagedown", -100., -420.),
+        ("pagedown", -1000., -1150.),
+        ("home", -1150., 0.),
+        ("end", 0., -1150.),
+    ] {
+        assert_eq!(
+            reading_offset(key, px(offset), page, limit),
+            Some(px(expected))
+        );
+    }
+    assert_eq!(reading_offset("enter", px(0.), page, limit), None);
 }
 
 fn file_row_kind(command: Option<FileCommand>) -> ButtonKind {
@@ -630,7 +859,7 @@ fn file_feedback_identical_retry_creates_a_fresh_status() {
 #[test]
 fn popup_tracks_its_invoker_and_stays_inside_the_client() {
     use pell_platform::Caption;
-    for width in [430.5, 740.25, 4300.75] {
+    for width in [430., 430.5, 629.75, 630., 930., 930.25, 4300.75] {
         for native in [
             Caption::System,
             Caption::TrafficLights,

@@ -2,6 +2,8 @@ use super::en::patterns as copy;
 use crate::en;
 use std::sync::Arc;
 
+mod conflict;
+
 /// Alternate labels of the same control, for reserving space across retries.
 pub const SAVE_LABELS: [&str; 2] = [copy::SAVE_COPY, copy::RETRY];
 
@@ -48,6 +50,13 @@ pub enum State {
     Conflict,
     SaveFailed,
     Comparison { save_failed: bool },
+    KeepOne,
+    ConfirmUseDisk { from_comparison: bool },
+    ConfirmReplaceDisk { from_comparison: bool },
+    CopyName { from_comparison: bool },
+    KeptBoth,
+    KeptDisk,
+    KeptEdits,
     Recovery,
     Empty,
     Unreadable,
@@ -62,6 +71,12 @@ pub enum Action {
     Compare,
     SaveAs,
     Back,
+    KeepOne,
+    UseDisk,
+    ReplaceDisk,
+    ConfirmUseDisk,
+    ConfirmReplaceDisk,
+    SaveCopy,
     Close,
     RestoreCopy(DraftId),
     RequestDiscard(DraftId),
@@ -94,6 +109,8 @@ pub struct View {
     pub title: &'static str,
     pub message: &'static str,
     pub error: Option<&'static str>,
+    pub file_name: Option<&'static str>,
+    pub versions: &'static [conflict::Version],
     pub drafts: Vec<RecoveryDraft>,
     /// Only available choices, in keyboard order.
     pub choices: Vec<Choice>,
@@ -101,6 +118,29 @@ pub struct View {
 }
 
 impl View {
+    pub fn version_scroll_hint(&self, stacked_comparison: bool) -> &'static str {
+        if stacked_comparison {
+            conflict::SCROLL_FOR_EDITS
+        } else {
+            conflict::SCROLL_HINT
+        }
+    }
+
+    fn add_loss_choices(&mut self, generation: &Arc<()>) {
+        self.add(
+            generation,
+            Action::UseDisk,
+            conflict::USE_DISK,
+            conflict::USE_DISK,
+        );
+        self.add(
+            generation,
+            Action::ReplaceDisk,
+            conflict::REPLACE_DISK,
+            conflict::REPLACE_DISK,
+        );
+    }
+
     fn add(
         &mut self,
         generation: &Arc<()>,
@@ -159,12 +199,32 @@ impl Example {
 
     /// None means the example was dismissed. Repainting preserves pending decisions.
     pub fn view(&self) -> Option<View> {
+        self.view_with_comparison_space(false)
+    }
+
+    /// A roomy comparison presents the loss choices directly below the versions.
+    pub fn view_with_comparison_space(&self, roomy: bool) -> Option<View> {
         use Action::*;
         let state = self.state?;
         let (title, message, preferred_focus) = match state {
-            State::Conflict => (copy::NAME, copy::UNSAVED, Cancel),
+            State::Conflict => (conflict::TITLE, copy::UNSAVED, Cancel),
             State::SaveFailed => (copy::NAME, copy::UNSAVED, SaveAs),
-            State::Comparison { .. } => (copy::DISK, copy::NOTE, Back),
+            State::Comparison { .. } => (conflict::COMPARE_TITLE, conflict::COMPARE_SUMMARY, Back),
+            State::KeepOne => (conflict::KEEP_ONE_TITLE, conflict::KEEP_ONE_MESSAGE, Back),
+            State::ConfirmUseDisk { .. } => {
+                (conflict::DISCARD_TITLE, conflict::DISCARD_MESSAGE, Back)
+            }
+            State::ConfirmReplaceDisk { .. } => {
+                (conflict::REPLACE_TITLE, conflict::REPLACE_MESSAGE, Back)
+            }
+            State::CopyName { .. } => (conflict::COPY_TITLE, conflict::COPY_MESSAGE, Back),
+            State::KeptBoth => (conflict::COPIED, conflict::COPIED_MESSAGE, Done),
+            State::KeptDisk => (conflict::OPENED_DISK, conflict::OPENED_DISK_MESSAGE, Done),
+            State::KeptEdits => (
+                conflict::REPLACED_DISK,
+                conflict::REPLACED_DISK_MESSAGE,
+                Done,
+            ),
             State::Recovery => (copy::RECOVERY, copy::DRAFTS_NOTICE, Close),
             State::Unreadable => (copy::RECOVERY, copy::DRAFTS_NOTICE, RetryRead),
             State::Empty => (copy::RECOVERY, copy::EMPTY, Done),
@@ -177,10 +237,22 @@ impl Example {
             message,
             preferred_focus,
             error: None,
+            file_name: None,
+            versions: &[],
             drafts: Vec::new(),
             choices: Vec::new(),
         };
         let generation = &self.generation;
+        if matches!(
+            state,
+            State::Conflict
+                | State::Comparison { .. }
+                | State::KeepOne
+                | State::ConfirmUseDisk { .. }
+                | State::ConfirmReplaceDisk { .. }
+        ) {
+            view.file_name = Some(copy::NAME);
+        }
         match state {
             State::Conflict | State::SaveFailed => {
                 view.add(generation, Cancel, en::CANCEL, copy::KEEP_EDITING);
@@ -192,9 +264,46 @@ impl Example {
                     view.add(generation, SaveAs, copy::SAVE_COPY, copy::SAVE_COPY);
                 }
             }
-            State::Comparison { .. } => {
+            State::Comparison { save_failed } => {
+                view.versions = &conflict::VERSIONS;
                 view.add(generation, Back, copy::BACK, copy::BACK);
+                if !save_failed && roomy {
+                    view.add_loss_choices(generation);
+                } else if !save_failed {
+                    view.add(
+                        generation,
+                        KeepOne,
+                        conflict::KEEP_ONE,
+                        conflict::KEEP_ONE_TITLE,
+                    );
+                }
                 view.add(generation, SaveAs, copy::SAVE_COPY, copy::SAVE_COPY);
+            }
+            State::KeepOne => {
+                view.add(generation, Back, copy::BACK, copy::BACK);
+                view.add_loss_choices(generation);
+            }
+            State::ConfirmUseDisk { .. } | State::ConfirmReplaceDisk { .. } => {
+                let (action, label) = if matches!(state, State::ConfirmUseDisk { .. }) {
+                    (ConfirmUseDisk, conflict::DISCARD_EDITS)
+                } else {
+                    (ConfirmReplaceDisk, conflict::REPLACE_FILE)
+                };
+                view.add(generation, Back, copy::BACK, copy::BACK);
+                view.add(generation, action, label, label);
+            }
+            State::CopyName { .. } => {
+                view.file_name = Some(conflict::COPY_NAME);
+                view.add(generation, Back, copy::BACK, copy::BACK);
+                view.add(generation, SaveCopy, conflict::SAVE, conflict::SAVE);
+            }
+            State::KeptBoth | State::KeptDisk | State::KeptEdits => {
+                view.versions = match state {
+                    State::KeptBoth => &conflict::SAVED_COPY_VERSIONS,
+                    State::KeptDisk => &conflict::OPENED_DISK_VERSIONS,
+                    _ => &conflict::REPLACED_DISK_VERSIONS,
+                };
+                view.add(generation, Done, copy::DONE, copy::DONE);
             }
             State::Recovery | State::Unreadable => {
                 view.add(generation, Close, copy::CLOSE, copy::CLOSE);
@@ -261,11 +370,46 @@ impl Example {
             Action::Compare => Some(State::Comparison {
                 save_failed: self.state == Some(State::SaveFailed),
             }),
-            Action::Back if self.state == Some(State::Comparison { save_failed: true }) => {
-                Some(State::SaveFailed)
-            }
-            Action::Back => Some(self.initial()),
-            Action::SaveAs => Some(State::SaveFailed),
+            Action::Back => Some(match self.state {
+                Some(
+                    State::ConfirmUseDisk {
+                        from_comparison: false,
+                    }
+                    | State::ConfirmReplaceDisk {
+                        from_comparison: false,
+                    },
+                ) => State::KeepOne,
+                Some(
+                    State::KeepOne
+                    | State::ConfirmUseDisk {
+                        from_comparison: true,
+                    }
+                    | State::ConfirmReplaceDisk {
+                        from_comparison: true,
+                    }
+                    | State::CopyName {
+                        from_comparison: true,
+                    },
+                ) => State::Comparison { save_failed: false },
+                _ => self.initial(),
+            }),
+            Action::SaveAs => Some(if self.sample == Sample::SaveFailed {
+                State::SaveFailed
+            } else {
+                State::CopyName {
+                    from_comparison: matches!(self.state, Some(State::Comparison { .. })),
+                }
+            }),
+            Action::KeepOne => Some(State::KeepOne),
+            Action::UseDisk => Some(State::ConfirmUseDisk {
+                from_comparison: matches!(self.state, Some(State::Comparison { .. })),
+            }),
+            Action::ReplaceDisk => Some(State::ConfirmReplaceDisk {
+                from_comparison: matches!(self.state, Some(State::Comparison { .. })),
+            }),
+            Action::ConfirmUseDisk => Some(State::KeptDisk),
+            Action::ConfirmReplaceDisk => Some(State::KeptEdits),
+            Action::SaveCopy => Some(State::KeptBoth),
             Action::RetryRead => Some(State::Unreadable),
             Action::RestoreCopy(id) => Some(State::Restored(id)),
             Action::RequestDiscard(id) => Some(State::ConfirmDiscard(id)),

@@ -15,10 +15,13 @@ fn tab_and_overflow_names_preserve_full_title_origin_and_modified_state() {
     let [harbor, island, survey, ..] = view.rows() else {
         panic!("missing document fixtures");
     };
-    assert_eq!(harbor.accessible_name(), "Field notes.md, Harbor station");
+    assert_eq!(
+        harbor.accessible_name(),
+        "Field notes and observations from the December coastal survey.md, Harbor station"
+    );
     assert_eq!(
         island.accessible_name(),
-        "Field notes.md, Island station, modified"
+        "Field notes and observations from the December coastal survey.md, Island station, modified"
     );
     assert_eq!(
         survey.accessible_name(),
@@ -38,8 +41,14 @@ fn action_labels_identify_the_target_among_duplicate_titles() {
     let view = many.view();
     let rows = view.rows();
     for (row, target) in [
-        (rows[0], "Field notes.md, Harbor station"),
-        (rows[1], "Field notes.md, Island station"),
+        (
+            rows[0],
+            "Field notes and observations from the December coastal survey.md, Harbor station",
+        ),
+        (
+            rows[1],
+            "Field notes and observations from the December coastal survey.md, Island station",
+        ),
         (
             rows[2],
             "North shore field notes and observations from the winter seabird survey.md, Island station",
@@ -81,6 +90,7 @@ fn fixtures_share_one_order_and_distinguish_duplicate_titles() {
     let view = many.view();
     let rows = view.rows();
     assert_eq!(rows[0].title, rows[1].title);
+    assert!(rows[0].title.len() > 60);
     assert_ne!(rows[0].parent, rows[1].parent);
     assert!(!rows[0].modified);
     assert!(rows[1].modified);

@@ -636,6 +636,7 @@ impl Scene<'_, '_> {
         let key = Key::Row(row.id);
         let focus = &self.scene.focus[&key];
         let p = self.p;
+        let recovered = row.recovery().is_some();
         let duplicate = if files {
             self.scene.file_state.library.has_duplicate(view, row)
         } else {
@@ -672,7 +673,7 @@ impl Scene<'_, '_> {
         .min_w_0()
         .min_h(px(if files { 30. } else { 28. }))
         .border_2()
-        .when(files && duplicate, |label| label.py(px(2.)))
+        .when((files && duplicate) || recovered, |label| label.py(px(2.)))
         .border_color(gpui::transparent_black())
         .px(px(if files { 5. } else { 6. }))
         .gap(px(if files { 9. } else { 8. }))
@@ -698,15 +699,23 @@ impl Scene<'_, '_> {
                 .flex_1()
                 .flex()
                 .flex_col()
-                .child(filename(row.title).when(duplicate, |name| name.line_height(px(14.))))
-                .when(duplicate, |identity| {
+                .child(
+                    filename(row.title)
+                        .when(duplicate || recovered, |name| name.line_height(px(14.))),
+                )
+                .when(duplicate || recovered, |identity| {
                     identity.child(
                         div()
                             .text_size(px(11.))
                             .line_height(px(12.))
                             .text_color(rgb(p.quiet))
-                            .truncate()
-                            .child(row.parent),
+                            .when(recovered, |detail| detail.whitespace_normal())
+                            .when(!recovered, |detail| detail.truncate())
+                            .child(if recovered {
+                                row.details()
+                            } else {
+                                row.parent.to_owned()
+                            }),
                     )
                 }),
         )

@@ -15,6 +15,7 @@ use std::{
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) enum Control {
     Edit,
+    Undo,
     SelectPassage,
     Wrap,
     ZoomIn,
@@ -23,8 +24,9 @@ pub(super) enum Control {
 }
 
 impl Control {
-    pub(super) const ALL: [Self; 6] = [
+    pub(super) const ALL: [Self; 7] = [
         Self::Edit,
+        Self::Undo,
         Self::SelectPassage,
         Self::Wrap,
         Self::ZoomIn,
@@ -37,9 +39,18 @@ impl Control {
         let state = view.reading_state();
         Some(match self {
             Self::Edit => (
-                docs::SIMULATE_EDIT,
+                if matches!(search.id, Some(super::DocumentId::Recovered(_))) {
+                    docs::SIMULATE_RECOVERED_EDIT
+                } else {
+                    docs::SIMULATE_EDIT
+                },
                 false,
                 Command::Edit(view.revision_target()?),
+            ),
+            Self::Undo => (
+                super::library::en::UNDO_RECOVERED_EDIT,
+                false,
+                Command::Undo(view.undo_target()?),
             ),
             Self::SelectPassage => (
                 if state.selection().is_some() {
@@ -68,6 +79,7 @@ impl Control {
 #[derive(Clone)]
 pub(super) enum Command {
     Edit(super::finder::copy::reading::RevisionTarget),
+    Undo(super::finder::copy::reading::RevisionTarget),
     SelectPassage,
     Wrap,
     ZoomIn,

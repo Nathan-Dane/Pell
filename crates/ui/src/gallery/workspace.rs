@@ -25,6 +25,7 @@ use gpui::{
 };
 use pell_design::placement::{GROUP, TOP, panels, workspace};
 use pell_platform::Caption;
+use pell_views::patterns::{Action as RecoveryAction, Decision as RecoveryDecision, Example};
 use pell_views::presentation::gallery_documents::{
     self as docs, Collection, Decision, DocumentId, Focus, Row, Sample, View,
 };
@@ -158,6 +159,23 @@ fn collection_row(key: Key) -> bool {
     matches!(key, Key::Row(_) | Key::Close(_))
 }
 
+fn files_panel_key(key: Key) -> bool {
+    matches!(
+        key,
+        Key::Row(_)
+            | Key::Close(_)
+            | Key::DismissFiles
+            | Key::FilesReset
+            | Key::FilesFilter
+            | Key::FilesSection(_)
+            | Key::FilePin(_)
+            | Key::FileRetry(_)
+            | Key::FilesRetry
+            | Key::Splitter
+            | Key::Recovery
+    )
+}
+
 fn overflow_focus(view: &View<'_>, focused: Option<Key>, reverse: bool) -> Key {
     let keys = std::iter::once(Key::Dismiss)
         .chain(view.rows().iter().map(|row| Key::Row(row.id)))
@@ -211,6 +229,8 @@ pub(crate) struct Workspace {
     geometry: Option<(Size<Pixels>, f32, Caption)>,
     recovery_open: bool,
     controls_return: bool,
+    // Each copy remembers the launcher that still holds its draft.
+    retained_draft_sources: HashMap<DocumentId, usize>,
 }
 
 fn row_keys(id: DocumentId) -> [Key; 7] {
@@ -338,6 +358,7 @@ impl Workspace {
             geometry: None,
             recovery_open: false,
             controls_return: false,
+            retained_draft_sources: HashMap::new(),
         }
     }
 
@@ -352,10 +373,14 @@ impl Workspace {
 
     pub(super) fn restore_draft(
         &mut self,
-        example: &mut pell_views::patterns::Example,
-        decision: &pell_views::patterns::Decision,
+        source: usize,
+        example: &mut Example,
+        decision: &RecoveryDecision,
     ) -> Option<Focus> {
         let focus = self.documents.restore_copy(example, decision)?;
+        if let Focus::Row(id) = focus {
+            self.retained_draft_sources.insert(id, source);
+        }
         let done = example
             .view()
             .expect("restored decision")
@@ -369,6 +394,43 @@ impl Workspace {
         );
         self.invalidate_file_targets();
         Some(focus)
+    }
+
+    pub(super) fn activate_recovery_choice(
+        &mut self,
+        source: usize,
+        example: &mut Example,
+        decision: &RecoveryDecision,
+    ) -> bool {
+        if !example.activate(decision) {
+            return false;
+        }
+        if let RecoveryAction::ConfirmDiscard(draft) = decision.id() {
+            for row in self.documents.view().rows() {
+                if self.retained_draft_sources.get(&row.id) == Some(&source)
+                    && row.recovery().is_some_and(|origin| origin.id == draft)
+                {
+                    self.retained_draft_sources.remove(&row.id);
+                }
+            }
+        }
+        true
+    }
+
+    fn restore_notice(&self, id: DocumentId) -> &'static str {
+        if self.retained_draft_sources.contains_key(&id) {
+            docs::RESTORE_NOTICE
+        } else {
+            library::en::UNSAVED_COPY
+        }
+    }
+
+    fn focused_panel(&self, key: Key) -> Option<panels::Side> {
+        if files_panel_key(key) {
+            Some(panels::Side::Leading)
+        } else {
+            self.search.focused_panel(Some(key))
+        }
     }
 
     fn begin_recovery(&mut self) {
@@ -711,6 +773,9 @@ impl Workspace {
             }
         }
         if changes_collection {
+            let view = self.documents.view();
+            self.retained_draft_sources
+                .retain(|id, _| view.rows().iter().any(|row| row.id == *id));
             self.invalidate_file_targets();
         }
         if !retains_open_intent {
@@ -722,6 +787,7 @@ impl Workspace {
     }
 
     fn reset(&mut self) {
+        self.retained_draft_sources.clear();
         self.documents.reset(self.sample.unwrap_or(Sample::Single));
         self.file_state.reset_library();
         self.invalidate_file_targets();
@@ -833,21 +899,7 @@ impl Workspace {
             return Some(FindControl::Query.into());
         }
         if self.files.mode == PanelMode::Closed
-            && matches!(
-                self.focused_key(window),
-                Some(
-                    Key::Row(_)
-                        | Key::Close(_)
-                        | Key::DismissFiles
-                        | Key::FilesReset
-                        | Key::FilesFilter
-                        | Key::FilesSection(_)
-                        | Key::FilePin(_)
-                        | Key::FileRetry(_)
-                        | Key::FilesRetry
-                        | Key::Splitter
-                )
-            )
+            && self.focused_key(window).is_some_and(files_panel_key)
         {
             return Some(Key::Files);
         }
@@ -1221,20 +1273,9 @@ impl Host {
                 .is_some_and(|(size, _, _)| size.width != client_width)
             && scene.files.mode == PanelMode::Dock
             && scene.search.panel.mode == PanelMode::Dock
-            && let Some(side) = scene.focused_key(window).and_then(|key| {
-                if matches!(
-                    key,
-                    Key::FilesFilter
-                        | Key::FilesSection(_)
-                        | Key::FilePin(_)
-                        | Key::FileRetry(_)
-                        | Key::FilesRetry
-                ) {
-                    Some(panels::Side::Leading)
-                } else {
-                    scene.search.focused_panel(Some(key))
-                }
-            })
+            && let Some(side) = scene
+                .focused_key(window)
+                .and_then(|key| scene.focused_panel(key))
         {
             scene.search.active_side = side;
         }
@@ -2100,12 +2141,13 @@ impl Scene<'_, '_> {
             .gap(px(0.45 * reading.title))
             .child(identity)
             .when(row.recovery().is_some(), |document| {
+                let restore_notice = self.scene.restore_notice(row.id);
                 document.child(
                     div()
                         .id("workspace-restore-notice")
                         .role(Role::Status)
-                        .aria_label(docs::RESTORE_NOTICE)
-                        .aria_value(docs::RESTORE_NOTICE)
+                        .aria_label(restore_notice)
+                        .aria_value(restore_notice)
                         .a11y_synthetic_children(|builder| {
                             builder
                                 .parent_node()
@@ -2115,7 +2157,7 @@ impl Scene<'_, '_> {
                         .text_size(px(13.))
                         .line_height(px(17.))
                         .whitespace_normal()
-                        .child(gpui::Text::new_inaccessible(docs::RESTORE_NOTICE.into())),
+                        .child(gpui::Text::new_inaccessible(restore_notice.into())),
                 )
             })
             .when(single, |document| {

@@ -461,9 +461,6 @@ impl Search {
 
     pub(super) fn focused_panel(&self, key: Option<Key>) -> Option<Side> {
         match key {
-            Some(
-                Key::Row(_) | Key::Close(_) | Key::DismissFiles | Key::FilesReset | Key::Splitter,
-            ) => Some(Side::Leading),
             Some(Key::Find(
                 Control::Query
                 | Control::Previous

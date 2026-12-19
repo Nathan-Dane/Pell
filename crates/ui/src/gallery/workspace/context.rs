@@ -1015,7 +1015,7 @@ mod tests {
             .find(|choice| choice.decision.id() == RecoveryAction::RestoreCopy(DraftId::Harbor))
             .expect("Harbor restore choice")
             .decision;
-        let Some(super::super::Focus::Row(copy)) = scene.restore_draft(&mut example, &restore)
+        let Some(super::super::Focus::Row(copy)) = scene.restore_draft(0, &mut example, &restore)
         else {
             panic!("restored copy");
         };

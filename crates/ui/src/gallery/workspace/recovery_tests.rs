@@ -27,12 +27,12 @@ fn restored_copy_keeps_its_identity_and_independent_edit_across_recovery_and_tab
         .menu(&scene.documents.view(), DocumentId::Survey)
         .expect("original Survey row")
         .target;
-    let Some(Focus::Row(copy)) = scene.restore_draft(&mut example, &restore) else {
+    let Some(Focus::Row(copy)) = scene.restore_draft(0, &mut example, &restore) else {
         panic!("restored focus");
     };
     scene.end_recovery(Some(copy));
     assert!(example.view().is_none());
-    assert!(scene.restore_draft(&mut example, &restore).is_none());
+    assert!(scene.restore_draft(0, &mut example, &restore).is_none());
     assert!(
         matches!(scene.pending, Some(Destination::Document(Focus::Row(id), Key::Tab(tab))) if id == copy && tab == copy)
     );
@@ -109,6 +109,8 @@ fn restored_copy_keeps_its_identity_and_independent_edit_across_recovery_and_tab
 
     scene.files.mode = PanelMode::Sheet;
     scene.files_open = true;
+    let files_offset = gpui::point(px(0.), px(-90.));
+    scene.files.scroll.set_offset(files_offset);
     let before_recovery = scene.epoch;
     assert!(scene.accepts(before_recovery, Key::Recovery));
     scene.begin_recovery();
@@ -116,7 +118,7 @@ fn restored_copy_keeps_its_identity_and_independent_edit_across_recovery_and_tab
     assert!(!scene.accepts(scene.epoch, Key::Row(copy)));
     assert!(!scene.accepts(scene.epoch, Key::ReturnToControls));
     example.reopen();
-    assert!(scene.restore_draft(&mut example, &restore).is_none());
+    assert!(scene.restore_draft(0, &mut example, &restore).is_none());
     assert!(example.is_current(&choice(
         &example,
         RecoveryAction::RestoreCopy(DraftId::Harbor)
@@ -126,8 +128,9 @@ fn restored_copy_keeps_its_identity_and_independent_edit_across_recovery_and_tab
         RecoveryAction::RequestDiscard(DraftId::Island)
     )));
     let discard = choice(&example, RecoveryAction::ConfirmDiscard(DraftId::Island));
-    assert!(example.activate(&discard));
-    assert!(!example.activate(&discard));
+    assert!(scene.activate_recovery_choice(0, &mut example, &discard));
+    assert!(!scene.activate_recovery_choice(0, &mut example, &discard));
+    assert_eq!(scene.restore_notice(copy), docs::RESTORE_NOTICE);
     assert!(
         !example
             .view()
@@ -145,6 +148,7 @@ fn restored_copy_keeps_its_identity_and_independent_edit_across_recovery_and_tab
     assert!(!scene.accepts(before_recovery, Key::Recovery));
     assert!(scene.accepts(scene.epoch, Key::Recovery));
     assert!(scene.files_sheet_keys().contains(&Key::Recovery));
+    assert_eq!(scene.files.scroll.offset(), files_offset);
     assert_eq!(scene.search.view().text(), edited);
     assert!(
         scene
@@ -226,4 +230,77 @@ fn restored_copy_keeps_its_identity_and_independent_edit_across_recovery_and_tab
             .drafts
             .contains(&draft)
     );
+}
+
+#[test]
+fn confirmed_original_discard_updates_the_notice_without_changing_copy_history() {
+    use pell_views::patterns::Sample as RecoverySample;
+
+    let mut scene = Workspace::with_focus(HashMap::new());
+    let mut example = Example::new(RecoverySample::Recovery);
+    let restore = choice(&example, RecoveryAction::RestoreCopy(DraftId::Harbor));
+    let Some(Focus::Row(copy)) = scene.restore_draft(0, &mut example, &restore) else {
+        panic!("restored focus");
+    };
+    scene.search.bind_document(&scene.documents.view(), false);
+    let initial_text = scene.search.view().text();
+    let (_, _, edit) = reading::Control::Edit
+        .project(&scene.search)
+        .expect("copy edit");
+    assert!(scene.search.change_reading(edit).is_some());
+    let edited = scene.search.view().text();
+    let (_, _, undo) = reading::Control::Undo
+        .project(&scene.search)
+        .expect("copy Undo");
+
+    // Reopening through Controls has no Files recovery modal to return to.
+    example.reopen();
+    let request = choice(&example, RecoveryAction::RequestDiscard(DraftId::Harbor));
+    assert!(scene.activate_recovery_choice(0, &mut example, &request));
+    let old_confirm = choice(&example, RecoveryAction::ConfirmDiscard(DraftId::Harbor));
+    let cancel = choice(&example, RecoveryAction::Cancel);
+    assert!(scene.activate_recovery_choice(0, &mut example, &cancel));
+    assert!(!scene.activate_recovery_choice(0, &mut example, &old_confirm));
+    assert_eq!(scene.restore_notice(copy), docs::RESTORE_NOTICE);
+
+    let request = choice(&example, RecoveryAction::RequestDiscard(DraftId::Harbor));
+    assert!(scene.activate_recovery_choice(0, &mut example, &request));
+    let confirm = choice(&example, RecoveryAction::ConfirmDiscard(DraftId::Harbor));
+    assert!(scene.activate_recovery_choice(0, &mut example, &confirm));
+    assert_eq!(scene.restore_notice(copy), library::en::UNSAVED_COPY);
+    assert_eq!(scene.documents.view().active(), Some(copy));
+    assert!(
+        scene
+            .documents
+            .view()
+            .rows()
+            .iter()
+            .any(|row| row.id == copy && row.modified)
+    );
+    assert_eq!(scene.search.view().text(), edited);
+    assert!(scene.search.change_reading(undo).is_some());
+    assert_eq!(scene.search.view().text(), initial_text);
+}
+
+#[test]
+fn recovery_focus_keeps_files_when_two_docks_shrink_to_one() {
+    let scene = Workspace::with_focus(HashMap::new());
+    let fit = |width, active| {
+        panels::fit(
+            width,
+            panels::MIN_EDITOR_WIDTH,
+            Some(panels::PREFERRED_WIDTH),
+            Some(panels::PREFERRED_WIDTH),
+            active,
+        )
+    };
+    let roomy = fit(934., panels::Side::Trailing);
+    assert!(roomy.leading.is_some() && roomy.trailing.is_some());
+    let active = scene
+        .focused_panel(Key::Recovery)
+        .expect("Recovery belongs to Files");
+    let compact = fit(800., active);
+    assert!(compact.leading.is_some());
+    assert_eq!(compact.collapsed, Some(panels::Side::Trailing));
+    assert!(files_panel_key(Key::Recovery));
 }

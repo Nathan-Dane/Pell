@@ -201,7 +201,8 @@ impl Host {
             Some(scene) => scene,
             None => initial.insert(super::workspace::Workspace::for_recovery(cx)),
         };
-        let Some(Focus::Row(id)) = scene.restore_draft(&mut gallery.examples[index], decision)
+        let Some(Focus::Row(id)) =
+            scene.restore_draft(index, &mut gallery.examples[index], decision)
         else {
             return;
         };
@@ -263,8 +264,16 @@ impl Host {
                 cx.notify();
                 return;
             }
-        } else if !gallery.examples[index].activate(decision) {
-            return;
+        } else {
+            let example = &mut gallery.examples[index];
+            let accepted = if let Some(scene) = &mut self.workspace {
+                scene.activate_recovery_choice(index, example, decision)
+            } else {
+                example.activate(decision)
+            };
+            if !accepted {
+                return;
+            }
         }
         if let Some(row) = row {
             gallery.discard_row = row;

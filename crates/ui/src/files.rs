@@ -118,9 +118,8 @@ fn destination_body(
     scroll: &ScrollHandle,
     card_height: Pixels,
 ) -> Div {
-    let inset = super::surfaces::recipe(style.palette, SurfaceRole::Menu)
-        .geometry
-        .inset;
+    let p = style.palette;
+    let inset = super::surfaces::recipe(p, SurfaceRole::Menu).geometry.inset;
     let cue_scroll = scroll.clone();
     div().py(px(DETAILS_PADDING)).flex_none().child(
         div()
@@ -953,17 +952,18 @@ impl Host {
         };
         let kind = ButtonKind::Quiet;
         let ink = style.palette.theme.menu_row(kind).foreground.rgb;
-        let row = controls::menu_row(self.tab_navigation, cx, style, key, label, kind, focus)
-            .role(role)
-            .line_height(style.file_line_height)
-            .font_weight(FontWeight::MEDIUM)
-            .child(glyph.element(ICON_SIZES[0], ink))
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .child(gpui::Text::new_inaccessible(label.into())),
-            );
+        let row =
+            controls::styled_menu_row(self.tab_navigation, cx, style, key, label, kind, focus)
+                .role(role)
+                .line_height(style.file_line_height)
+                .font_weight(FontWeight::MEDIUM)
+                .child(glyph.element(ICON_SIZES[0], ink))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .child(gpui::Text::new_inaccessible(label.into())),
+                );
         self.file_menu_action(row, menu, key, focus, cx, move |host, window, cx| {
             if back {
                 host.close_destination(window, cx);
@@ -1008,25 +1008,26 @@ impl Host {
         let shortcut = command.shortcut_labels()
             [usize::from(command == FileCommand::SaveAs && has_destination)];
         let ink = style.palette.theme.menu_row(kind).foreground.rgb;
-        let row = controls::menu_row(self.tab_navigation, cx, style, key, label, kind, focus)
-            .role(Role::MenuItem)
-            .line_height(style.file_line_height)
-            .font_weight(FontWeight::MEDIUM)
-            .aria_keyshortcuts(command.accessible_shortcuts())
-            .child(glyph.element(ICON_SIZES[0], ink))
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .child(gpui::Text::new_inaccessible(label.into())),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .text_size(px(type_size::DETAIL))
-                    .text_color(rgb(p.quiet))
-                    .child(gpui::Text::new_inaccessible(shortcut.into())),
-            );
+        let row =
+            controls::styled_menu_row(self.tab_navigation, cx, style, key, label, kind, focus)
+                .role(Role::MenuItem)
+                .line_height(style.file_line_height)
+                .font_weight(FontWeight::MEDIUM)
+                .aria_keyshortcuts(command.accessible_shortcuts())
+                .child(glyph.element(ICON_SIZES[0], ink))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .child(gpui::Text::new_inaccessible(label.into())),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(type_size::DETAIL))
+                        .text_color(rgb(style.palette.quiet))
+                        .child(gpui::Text::new_inaccessible(shortcut.into())),
+                );
         self.file_menu_action(row, menu, key, focus, cx, move |host, window, cx| {
             if host
                 .panel

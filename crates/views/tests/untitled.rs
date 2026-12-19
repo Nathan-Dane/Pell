@@ -16,6 +16,7 @@ use support::{job, receipt};
 const FILES: Files = Files {
     inspect: |_| panic!("Save As should not inspect"),
     save_new: |_, _| Ok(()),
+    checked: None,
 };
 
 fn save(p: &mut Presenter) {
@@ -189,6 +190,9 @@ fn pending_close_requires_a_receipt_for_its_exact_decision_and_revision() {
             .is_none()
     );
 
+    assert!(receipt(old, 3, "before-edit.txt", &p).record(&mut p));
+    assert!(p.file_identity().expect("saved identity").modified);
+
     let first = p.request_new().expect("dirty New");
     let picker = Picker::start(4, Document(&p), true).expect("New picker");
     let stale = job(5, Document(&p), true, "from-new.txt").execute(FILES);
@@ -203,12 +207,6 @@ fn pending_close_requires_a_receipt_for_its_exact_decision_and_revision() {
             .is_none()
     );
 
-    let old = receipt(old, 3, "before-edit.txt", &p);
-    let Transition::Confirm(close) = close.written(&mut p, old) else {
-        panic!("earlier revision cannot complete Close");
-    };
-    assert!(p.pending_close() == Some(request));
-    assert!(p.file_identity().expect("saved identity").modified);
     let stale = receipt(stale, 5, "from-new.txt", &p);
     let Transition::Confirm(close) = close.written(&mut p, stale) else {
         panic!("canceled New cannot complete Close");

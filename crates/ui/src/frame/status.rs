@@ -1,8 +1,8 @@
 use super::{GROUP, HISTORY_WIDTH, Palette};
 use crate::surfaces;
 use gpui::{
-    Div, FontFeatures, FontWeight, PathBuilder, Pixels, Role, SharedString, TextRun, TextStyle,
-    Window, canvas, div, point, prelude::*, px, rgb,
+    Div, FontFeatures, FontWeight, PathBuilder, Pixels, Role, SharedString, Stateful, TextRun,
+    TextStyle, Window, canvas, div, point, prelude::*, px, rgb,
 };
 use pell_design::ISLAND_INSET;
 use pell_design::appearance::SurfaceRole;
@@ -516,6 +516,37 @@ fn selection_glyph(p: Palette) -> Div {
         )
         .size_full(),
     )
+}
+
+pub(super) fn file_notice(
+    window: &Window,
+    p: Palette,
+    id: &'static str,
+    message: &'static str,
+    top: Pixels,
+) -> (Pixels, Stateful<Div>) {
+    let run = window.text_style().to_run(message.len());
+    let available = (window.viewport_size().width.as_f32() - 2. * CLEAR).max(1.);
+    let width =
+        (label_width(window, message.into(), run.clone()) + 2. * ROW_PAD + 3.).min(available);
+    let height = label_height(window, message.into(), run, (width - 2. * ROW_PAD).max(1.));
+    let padding = px(2. * ROW_PAD);
+    let warning = status_shell(p)
+        .id(id)
+        .absolute()
+        .top(top)
+        .right(px(CLEAR))
+        .w(px(width))
+        .px(px(ROW_PAD))
+        .py(px(ROW_PAD))
+        .text_size(px(LABEL_SIZE))
+        .line_height(px(LINE_HEIGHT))
+        .whitespace_normal()
+        .role(Role::Status)
+        .aria_label(message)
+        .a11y_synthetic_children(|b| b.parent_node().set_live(gpui::accesskit::Live::Polite))
+        .child(gpui::Text::new_inaccessible(message.into()));
+    (top + height + padding, warning)
 }
 
 fn status_shell(p: Palette) -> Div {

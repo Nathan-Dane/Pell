@@ -135,25 +135,37 @@ pub mod file {
     pub const DETAILS: &str = "File details";
     pub const BACK: &str = "Back";
     pub const NEW: &str = "New note";
-    pub const OPEN: &str = "Open…";
+    pub const OPEN: &str = "Open for editing…";
+    pub const SAVE_CURRENT: &str = "Save";
     pub const SAVE: &str = "Save As…";
     pub const OPENING: &str = "Opening…";
     pub const SAVING: &str = "Saving…";
     pub const ERROR: &str = "Could not open this file. Check access and try again.";
     pub const WRITE: &str = "Could not save. Choose a different location and try again.";
-    pub const EXISTS: &str = "This name is taken. Save As requires a new name.";
+    pub const EXISTS: &str =
+        "A file already exists at this location. Review it before replacing it.";
+    pub const CONFLICT: &str =
+        "The destination changed on disk. Compare the files or choose another location.";
+    pub const DISK_CHANGED: &str = "Changed on disk";
+    pub const COMPARE: &str = "Compare";
+    pub const DISK_VERSION: &str = "On disk";
+    pub const PROPOSED_VERSION: &str = "Proposed";
+    pub const DISK_UNAVAILABLE: &str = "The disk version is unavailable.";
+    pub const REPLACE_TITLE: &str = "Replace this file?";
+    pub const REPLACE_MESSAGE: &str = "Review the disk version and your proposed text.";
+    pub const REPLACE_FILE: &str = "Replace File";
     pub const INVALID: &str = "Remove unsupported control characters before saving.";
     pub const STALE: &str = "The document changed. Check the destination before trying again.";
     pub const REPLACE: &str = super::CLOSE_WARNING;
-    pub const HINT: &str = "Save As creates a new file. Existing files are never replaced.";
+    pub const HINT: &str = "Save As creates a file or asks before replacing an existing file.";
     pub const OPEN_FAILED: &str = "Open failed · Check access";
     pub const SAVE_FAILED: &str = "Save failed · Try another location";
     pub const NAME_TAKEN: &str = "Name taken · Choose a new name";
     pub const UNSUPPORTED_CHARACTERS: &str = "Unsupported control characters";
     pub const DOCUMENT_CHANGED: &str = "Document changed · Check destination";
-    pub const KEYS: [&[&str]; 3] = if cfg!(target_os = "macos") {
-        [&["⌘N"], &["⌘O"], &["⌘S", "⇧⌘S"]]
+    pub const KEYS: [&[&str]; 4] = if cfg!(target_os = "macos") {
+        [&["⌘N"], &["⌘O"], &["⌘S"], &["⇧⌘S"]]
     } else {
-        [&["Ctrl+N"], &["Ctrl+O"], &["Ctrl+S", "Ctrl+Shift+S"]]
+        [&["Ctrl+N"], &["Ctrl+O"], &["Ctrl+S"], &["Ctrl+Shift+S"]]
     };
 }

@@ -1,6 +1,30 @@
 use pell_storage::inspection::{Failure, Reader, Span};
+use pell_storage::save;
+use pell_views::presentation::files::{CheckedFiles, DiskVersion, Files};
 use pell_views::presentation::{Inspection, ReadError, SourcePage, SourceSpan};
 use std::path::PathBuf;
+
+fn version(snapshot: save::Version) -> DiskVersion {
+    DiskVersion::new(snapshot.text().to_owned(), snapshot)
+}
+
+pub fn files() -> Files {
+    Files {
+        inspect,
+        save_new: save::save_new,
+        checked: Some(CheckedFiles {
+            same_destination: save::same_destination,
+            probe: |path| save::probe(path).map(version),
+            create: |path, text| save::create(path, text).map(version),
+            replace: |path, expected, text| {
+                let snapshot = expected
+                    .token::<save::Version>()
+                    .ok_or(std::io::ErrorKind::InvalidInput)?;
+                save::replace(path, snapshot, text).map(version)
+            },
+        }),
+    }
+}
 
 pub fn inspect(path: PathBuf) -> Inspection {
     let hint = pell_format_core::extension_hint(
@@ -62,12 +86,11 @@ mod tests {
 
     #[test]
     fn picker_round_trip_and_failed_replacement() -> io::Result<()> {
-        use pell_views::presentation::files::{Files, Opened};
-        let files = Files {
-            inspect,
-            save_new: pell_storage::save::save_new,
-        };
-        let path = std::env::temp_dir().join(format!("pell-new-{}", std::process::id()));
+        use pell_views::presentation::files::Opened;
+        let files = files();
+        let path = std::env::temp_dir()
+            .canonicalize()?
+            .join(format!("pell-new-{}", std::process::id()));
         assert!(files.open(path.clone()).is_none());
         let limit = "🌱".repeat(2048);
         for text in ["", "\u{feff}日本\r\næ\rc\nz", &limit] {
@@ -91,6 +114,130 @@ mod tests {
             fs::remove_file(&path)?;
         }
         Ok(())
+    }
+
+    #[test]
+    fn checked_save_records_only_the_written_revision_and_refuses_external_edits() -> io::Result<()>
+    {
+        use pell_views::operations::{FileCompletion, FileLifecycle, FileSource};
+        use pell_views::presentation::SourceCommand;
+        use pell_views::presentation::files::Opened;
+
+        let files = files();
+        let path = std::env::temp_dir()
+            .canonicalize()?
+            .join(format!("pell-update-{}", std::process::id()));
+        let original = "\u{feff}港\r\n🌱\re\u{301}\n";
+        fs::File::create_new(&path)?.write_all(original.as_bytes())?;
+        let Some(Opened::Editable(mut editor)) = files.open(path.clone()) else {
+            panic!("expected editable file")
+        };
+        let mut lifecycle = FileLifecycle::default();
+        let input = editor.source_input().expect("loaded");
+        editor
+            .source_command(&input, SourceCommand::Newline)
+            .expect("edit");
+        lifecycle.open_menu();
+        let save = lifecycle
+            .start_save(FileSource::Document(&editor))
+            .expect("save");
+        let input = editor.source_input().expect("saving");
+        editor
+            .source_command(&input, SourceCommand::Newline)
+            .expect("later edit");
+        let delivery = save.execute(files);
+        assert!(matches!(
+            lifecycle.deliver_document(delivery, &mut editor),
+            Some(FileCompletion::Saved)
+        ));
+        assert_eq!(
+            fs::read_to_string(&path)?,
+            format!("\u{feff}\r\n{}", &original[3..])
+        );
+        assert!(editor.file_identity().expect("identity").modified);
+        editor.activate(editor.present().undo.activation.expect("undo"));
+        assert!(!editor.file_identity().expect("saved").modified);
+        editor.activate(editor.present().redo.activation.expect("redo"));
+        lifecycle.open_menu();
+        let save = lifecycle
+            .start_save(FileSource::Document(&editor))
+            .expect("second save");
+        fs::write(&path, "outside change")?;
+        assert!(matches!(
+            lifecycle.deliver_document(save.execute(files), &mut editor),
+            Some(FileCompletion::Failed)
+        ));
+        let review = lifecycle.review().expect("compare");
+        assert_eq!(review.disk(), Some("outside change"));
+        assert!(!review.can_replace());
+        lifecycle.dismiss();
+        assert!(editor.disk_warning().is_some());
+        assert_eq!(fs::read_to_string(&path)?, "outside change");
+        fs::remove_file(path)
+    }
+
+    #[test]
+    fn save_as_requires_a_fresh_choice_for_each_occupied_version() -> io::Result<()> {
+        use pell_views::operations::{
+            FileCompletion, FileKind, FileLifecycle, FileSource::Document, PickerCompletion,
+        };
+        use pell_views::presentation::{Presenter, SourceCommand};
+
+        let files = files();
+        let path = std::env::temp_dir()
+            .canonicalize()?
+            .join(format!("pell-occupied-{}", std::process::id()));
+        fs::File::create_new(&path)?.write_all(b"first")?;
+        let mut editor = Presenter::untitled();
+        let input = editor.source_input().expect("new note");
+        editor
+            .source_command(&input, SourceCommand::Newline)
+            .expect("edit");
+        let proposed = editor.draft().expect("draft").text().to_owned();
+        let mut lifecycle = FileLifecycle::default();
+        for expected in ["first", "second"] {
+            lifecycle.open_menu();
+            let picker = lifecycle
+                .start_picker(FileKind::SaveAs, Document(&editor))
+                .expect("Save As");
+            let PickerCompletion::Job(job) = lifecycle
+                .picked(picker, Document(&editor), Ok::<_, ()>(Some(path.clone())))
+                .expect("picker result")
+            else {
+                panic!("expected create attempt");
+            };
+            assert!(matches!(
+                lifecycle.deliver_document(job.execute(files), &mut editor),
+                Some(FileCompletion::Failed)
+            ));
+            let review = lifecycle.review().expect("replacement choice");
+            assert!(review.can_replace());
+            assert_eq!(review.disk(), Some(expected));
+            assert_eq!(review.proposed(), proposed);
+            assert_eq!(fs::read_to_string(&path)?, expected);
+            let replace = lifecycle
+                .confirm_replace(Document(&editor))
+                .expect("confirmed replacement");
+            if expected == "first" {
+                fs::write(&path, "second")?;
+                assert!(matches!(
+                    lifecycle.deliver_document(replace.execute(files), &mut editor),
+                    Some(FileCompletion::Failed)
+                ));
+                assert_eq!(fs::read_to_string(&path)?, "second");
+                assert!(editor.destination().is_none());
+                lifecycle.dismiss();
+            } else {
+                assert!(matches!(
+                    lifecycle.deliver_document(replace.execute(files), &mut editor),
+                    Some(FileCompletion::Saved)
+                ));
+                assert_eq!(editor.destination(), Some(path.as_path()));
+                assert!(editor.can_save());
+                assert_eq!(fs::read_to_string(&path)?, proposed);
+            }
+        }
+        fs::remove_file(path)
     }
 
     fn load(session: &mut Inspection) {

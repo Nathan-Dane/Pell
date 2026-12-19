@@ -52,14 +52,14 @@ fn wheel_offset(offset: Pixels, total: f32, limit: Pixels) -> (Pixels, f32) {
 fn leave_save_feedback(phase: &FilePhase) -> Option<(String, bool)> {
     match phase {
         FilePhase::Working {
-            kind: FileKind::SaveAs,
+            kind: FileKind::Save | FileKind::SaveAs,
             path,
         } => {
             let basename = CloseRequest::native_label(path.file_name().unwrap_or(path.as_os_str()));
             Some((format!("{} · {basename}", labels::SAVING), false))
         }
         FilePhase::Failed {
-            kind: FileKind::SaveAs,
+            kind: FileKind::Save | FileKind::SaveAs,
             error,
             ..
         } => Some((error.message().into(), true)),
@@ -104,14 +104,15 @@ fn glyph(size: f32, ink: Hsla, strokes: &'static [&'static [(f32, f32)]]) -> imp
 
 impl Host {
     pub(super) fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.file_in_flight() {
+            return;
+        }
         if self.panel.is_some() {
             self.cancel_panel(window, cx);
             return;
         }
         if self.dialog.is_some() {
-            if !self.leave_actions_locked() {
-                self.request_leave(Continuation::Close, None, window, cx);
-            }
+            self.request_leave(Continuation::Close, None, window, cx);
             return;
         }
         self.file_lifecycle.dismiss();
@@ -248,7 +249,7 @@ impl Host {
         let Some(decision) = self.file_lifecycle.decision() else {
             return;
         };
-        let focus = if self.leave_can_save(decision.request()) {
+        let focus = if self.leave_save_command(decision.request()).is_some() {
             &dialog.save
         } else {
             &dialog.cancel
@@ -257,13 +258,31 @@ impl Host {
         cx.notify();
     }
 
-    fn leave_can_save(&self, request: CloseRequest) -> bool {
+    fn leave_save_command(&self, request: CloseRequest) -> Option<FileCommand> {
+        self.files?;
         let source = self.screen.file_source();
         let confirmation = FileScope::Confirmation(request);
-        self.files.is_some()
-            && source
-                .target(confirmation)
-                .allows(FileCommand::SaveAs, source, confirmation)
+        let target = source.target(confirmation);
+        [FileCommand::Save, FileCommand::SaveAs]
+            .into_iter()
+            .find(|&command| {
+                (command != FileCommand::Save || self.disk_warning().is_none())
+                    && target.allows(command, source, confirmation)
+            })
+    }
+
+    fn save_before_leave(
+        &mut self,
+        request: CloseRequest,
+        command: FileCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.file_lifecycle.decision().map(Decision::request) != Some(request) {
+            return;
+        }
+        let target = self.screen.file_source().target(self.file_scope());
+        self.run_file(target, command, window, cx);
     }
 
     // The paint-only document and native caption masks sit below this overlay.
@@ -282,7 +301,8 @@ impl Host {
             .as_ref()
             .is_some_and(|(_, p)| p.details)
             && dialog.details.max_offset().y > px(0.);
-        let can_save = self.leave_can_save(request);
+        let save_command = self.leave_save_command(request);
+        let can_save = save_command.is_some();
         let note_discard =
             !can_save && matches!(&self.screen, Screen::Example(p) if p.source_input().is_none());
         let busy = self.leave_actions_locked();
@@ -337,11 +357,12 @@ impl Host {
                 })
             }
         };
-        let save = can_save.then(|| {
-            let id = "save-before-close";
+        let save = save_command.map(|command| {
+            let id = command.id();
+            let label = command.label();
             let kind = ButtonKind::Affirmative;
             let el = super::controls::keyboard_cue(
-                button(false, cx, p, id, labels::SAVE, kind),
+                button(false, cx, p, id, label, kind),
                 self.tab_navigation,
                 p,
                 kind,
@@ -354,13 +375,13 @@ impl Host {
             .when(busy, |el| {
                 el.a11y_synthetic_children(|builder| builder.parent_node().set_disabled())
             })
-            .child(labels::SAVE);
+            .child(label);
             if busy {
                 el.track_focus(&dialog.save)
             } else {
-                self.modal_action(el, id, &dialog.save, cx, |host, window, cx| {
+                self.modal_action(el, id, &dialog.save, cx, move |host, window, cx| {
                     host.tab_navigation = window.last_input_was_keyboard();
-                    host.pick_file(true, window, cx);
+                    host.save_before_leave(request, command, window, cx);
                 })
             }
         });
@@ -403,6 +424,21 @@ impl Host {
                         if escape == super::modal::Escape::Fresh {
                             host.answer_close(&request, CloseAnswer::Cancel, window, cx);
                         }
+                    } else if let Some(command) = super::new_note::file_shortcut(event)
+                        && matches!(command, FileCommand::Save | FileCommand::SaveAs)
+                    {
+                        if !event.is_held
+                            && let Some(primary) = save_command
+                        {
+                            let command = if command == FileCommand::Save {
+                                primary
+                            } else {
+                                command
+                            };
+                            host.save_before_leave(request, command, window, cx);
+                        }
+                        window.prevent_default();
+                        cx.stop_propagation();
                     } else if details_overflow && !event.keystroke.modifiers.modified() {
                         let limit = details.max_offset().y;
                         if limit == px(0.) {
@@ -697,13 +733,15 @@ fn inline_save_feedback_announces_only_the_chosen_basename_and_retains_errors() 
     use std::path::Path;
 
     let path = Path::new("destination").join("export.md");
-    assert_eq!(
-        leave_save_feedback(&FilePhase::Working {
-            kind: FileKind::SaveAs,
-            path: path.clone(),
-        }),
-        Some(("Saving… · export.md".into(), false)),
-    );
+    for kind in [FileKind::Save, FileKind::SaveAs] {
+        assert_eq!(
+            leave_save_feedback(&FilePhase::Working {
+                kind,
+                path: path.clone(),
+            }),
+            Some(("Saving… · export.md".into(), false)),
+        );
+    }
     assert_eq!(
         leave_save_feedback(&FilePhase::Failed {
             kind: FileKind::SaveAs,

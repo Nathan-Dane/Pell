@@ -26,10 +26,13 @@ cargo run --locked -p pell-desktop -- formats/adapters/csv/fixtures/sample.csv
 cargo run --locked -p pell-gallery
 ```
 
-With no argument, type into an untitled note. Use the + menu for New, Open
-and Save As. Save to a fresh name and reopen it. Existing files must remain
-untouched even if the native picker offers replacement. Check cancellation
-with a dirty note and use the gallery for the Note and Source sample.
+With no argument, type into an untitled note. Try Save (Ctrl+S or ⌘S)
+with a new name. Choose Open for editing, type and save again. Edit
+the file separately on disk and try Save. Compare the versions, cancel
+and check that the external edit and your draft both survive. Use Save As
+(Ctrl+Shift+S or ⇧⌘S) to choose a different, disposable file. Cancel
+replacement in Pell, verify the file is unchanged, then repeat and confirm.
+Use temporary examples for these checks.
 
 Pass one path to inspect a regular file read-only. Tab to the source and use
 arrow keys to scroll, including across long lines. On a file larger than 8 KiB,

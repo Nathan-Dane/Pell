@@ -130,6 +130,7 @@ fn canceling_a_picker_preserves_the_decision_and_undo_invalidates_it() -> Result
         .expect("write selected")
         .execute(Files {
             inspect: |_| panic!("Save As should not inspect"),
+            checked: None,
             save_new: |_, text| {
                 assert_eq!(text, "ab");
                 Ok(())

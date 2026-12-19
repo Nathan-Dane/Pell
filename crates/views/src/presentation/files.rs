@@ -1,19 +1,68 @@
-//! A Save As captures one committed revision without granting overwrite rights.
+//! File authority and saved baselines belong to the editing session.
 use super::{CloseRequest, Inspection, Model, NoteIdentity, Presenter, Snapshot, en};
 pub use crate::en::file as labels;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::{
+    any::Any,
+    io,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
+};
 
 #[derive(Clone, Copy)]
 pub struct Files {
     pub inspect: fn(PathBuf) -> Inspection,
-    pub save_new: fn(&Path, &str) -> std::io::Result<()>,
+    pub save_new: fn(&Path, &str) -> io::Result<()>,
+    pub checked: Option<CheckedFiles>,
+}
+
+/// The host owns disk identity and must enforce the expected version on replace.
+#[derive(Clone, Copy)]
+pub struct CheckedFiles {
+    /// Determine whether another spelling identifies the bound destination.
+    pub same_destination: fn(&Path, &Path) -> io::Result<bool>,
+    pub probe: fn(&Path) -> io::Result<DiskVersion>,
+    pub create: fn(&Path, &str) -> io::Result<DiskVersion>,
+    pub replace: fn(&Path, &DiskVersion, &str) -> io::Result<DiskVersion>,
+}
+
+/// Exact UTF-8 bytes (including any BOM) and a host-owned identity token.
+#[derive(Clone)]
+pub struct DiskVersion(Arc<DiskContents>);
+
+struct DiskContents {
+    text: String,
+    token: Box<dyn Any + Send + Sync>,
+}
+
+impl DiskVersion {
+    pub fn new(text: String, token: impl Any + Send + Sync) -> Self {
+        Self(Arc::new(DiskContents {
+            text,
+            token: Box::new(token),
+        }))
+    }
+
+    pub fn text(&self) -> &str {
+        &self.0.text
+    }
+
+    pub(crate) fn same_capture(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    pub fn token<T: Any>(&self) -> Option<&T> {
+        self.0.token.downcast_ref()
+    }
 }
 
 pub struct FileDetails<'a> {
     pub identity: NoteIdentity,
     destination: Option<&'a Path>,
     read_only: bool,
+    disk_warning: Option<&'static str>,
 }
 
 impl FileDetails<'_> {
@@ -26,6 +75,8 @@ impl FileDetails<'_> {
     pub fn state(&self) -> &'static str {
         if self.read_only {
             en::READ_ONLY
+        } else if let Some(warning) = self.disk_warning {
+            warning
         } else if self.identity.modified {
             labels::UNSAVED_EDITS
         } else if self.destination.is_none() {
@@ -64,6 +115,7 @@ impl FileDetails<'_> {
             },
             destination: Some(path),
             read_only: true,
+            disk_warning: None,
         }
     }
 }
@@ -71,20 +123,36 @@ impl FileDetails<'_> {
 pub(super) struct Saved {
     pub path: PathBuf,
     pub body: String,
-    sequence: Option<CreateSequence>,
+    version: Option<DiskVersion>,
 }
 
-/// Window-local picker IDs restart when a presenter moves to a new host.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct CreateSequence(u64);
+/// Each saved baseline has one nonblocking write gate. Retiring it invalidates
+/// all queued jobs captured against that baseline, even before they execute.
+#[derive(Default)]
+pub(super) struct WriteGate(AtomicU8);
 
-impl CreateSequence {
-    pub(crate) fn next() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        Self(
-            NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-                .expect("create sequence exhausted"),
-        )
+impl WriteGate {
+    const AVAILABLE: u8 = 0;
+    const HELD: u8 = 1;
+    const RETIRED: u8 = 2;
+
+    fn retire(&self) {
+        self.0.store(Self::RETIRED, Ordering::Release);
+    }
+}
+
+pub(crate) struct WriteLease {
+    gate: Arc<WriteGate>,
+}
+
+impl Drop for WriteLease {
+    fn drop(&mut self) {
+        let _ = self.gate.0.compare_exchange(
+            WriteGate::HELD,
+            WriteGate::AVAILABLE,
+            Ordering::Release,
+            Ordering::Relaxed,
+        );
     }
 }
 
@@ -92,11 +160,37 @@ pub struct Draft {
     snapshot: Snapshot,
     decision: Option<CloseRequest>,
     bytes: String,
+    prior: Option<Arc<Saved>>,
+    gate: Arc<WriteGate>,
+    pub(crate) disk_changed: bool,
 }
 
 impl Draft {
     pub fn text(&self) -> &str {
         &self.bytes
+    }
+
+    pub(crate) fn try_write(&self) -> Option<WriteLease> {
+        self.gate
+            .0
+            .compare_exchange(
+                WriteGate::AVAILABLE,
+                WriteGate::HELD,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            )
+            .ok()?;
+        Some(WriteLease {
+            gate: self.gate.clone(),
+        })
+    }
+
+    pub(crate) fn destination(&self) -> Option<&Path> {
+        self.prior.as_ref().map(|saved| saved.path.as_path())
+    }
+
+    pub(crate) fn version(&self) -> Option<&DiskVersion> {
+        self.prior.as_ref()?.version.as_ref()
     }
 }
 
@@ -129,6 +223,9 @@ impl Presenter {
             snapshot: e.session.actions.snapshot(),
             decision: e.close,
             bytes: format!("{}{}", e.session.prefix(), e.session.text()),
+            prior: e.session.saved.clone(),
+            gate: e.session.write_gate.clone(),
+            disk_changed: e.session.disk_changed,
         })
     }
 
@@ -137,12 +234,18 @@ impl Presenter {
             if draft.snapshot.same_session(e.session.actions.snapshot()))
     }
 
+    pub(crate) fn owns_baseline(&self, draft: &Draft) -> bool {
+        matches!(&self.0, Model::Editor(e)
+            if self.owns_draft(draft) && Arc::ptr_eq(&e.session.write_gate, &draft.gate))
+    }
+
     /// Recheck before starting I/O and before resuming a continuation.
     pub fn accepts_draft(&self, draft: &Draft) -> bool {
         let Model::Editor(e) = &self.0 else {
             return false;
         };
-        draft.snapshot == e.session.actions.snapshot()
+        self.owns_baseline(draft)
+            && draft.snapshot == e.session.actions.snapshot()
             && draft.decision == e.close
             && draft
                 .decision
@@ -150,46 +253,41 @@ impl Presenter {
             && e.pane.composition.is_none()
     }
 
-    fn initialize_opened_baseline(&mut self, path: PathBuf) {
+    fn initialize_opened_baseline(&mut self, path: PathBuf, version: DiskVersion) {
         let Model::Editor(e) = &mut self.0 else {
             unreachable!("inspection promotion creates an editor");
         };
-        e.session.saved = Some(Saved {
+        e.session.saved = Some(Arc::new(Saved {
             path,
             body: e.session.text(),
-            sequence: None,
-        });
+            version: Some(version),
+        }));
     }
 
-    pub(crate) fn record_create(
+    pub(crate) fn record_save(
         &mut self,
         draft: Draft,
         path: PathBuf,
-        sequence: CreateSequence,
+        version: Option<DiskVersion>,
         complete_decision: bool,
     ) -> bool {
-        if !self.owns_draft(&draft) {
+        if !self.owns_baseline(&draft) {
             return false;
         }
         let exact = self.accepts_draft(&draft);
         let Model::Editor(e) = &mut self.0 else {
             return false;
         };
-        if e.session
-            .saved
-            .as_ref()
-            .and_then(|s| s.sequence)
-            .is_some_and(|recorded| recorded >= sequence)
-        {
-            return false;
-        }
         let mut body = draft.bytes;
         body.drain(..e.session.prefix().len());
-        e.session.saved = Some(Saved {
+        e.session.saved = Some(Arc::new(Saved {
             path,
             body,
-            sequence: Some(sequence),
-        });
+            version,
+        }));
+        e.session.write_gate.retire();
+        e.session.write_gate = Arc::default();
+        e.session.disk_changed = false;
         if exact {
             e.pane.message = None;
             if complete_decision {
@@ -197,6 +295,42 @@ impl Presenter {
             }
         }
         true
+    }
+
+    pub fn can_save(&self) -> bool {
+        matches!(&self.0, Model::Editor(e)
+            if e.session.saved.as_ref().is_some_and(|saved| saved.version.is_some()))
+    }
+
+    pub(crate) fn note_disk_conflict(&mut self, draft: &Draft) {
+        if self.owns_baseline(draft)
+            && let Model::Editor(e) = &mut self.0
+        {
+            e.session.write_gate.retire();
+            e.session.write_gate = Arc::default();
+            e.session.disk_changed = true;
+        }
+    }
+
+    pub fn disk_warning(&self) -> Option<&'static str> {
+        matches!(&self.0, Model::Editor(e) if e.session.disk_changed)
+            .then_some(labels::DISK_CHANGED)
+    }
+
+    pub fn save_status(&self) -> &'static str {
+        if let Some(warning) = self.disk_warning() {
+            warning
+        } else if let Model::Editor(e) = &self.0 {
+            if e.session.modified() {
+                labels::MODIFIED
+            } else if e.session.saved.is_some() {
+                labels::CLEAN
+            } else {
+                labels::DRAFT
+            }
+        } else {
+            en::READ_ONLY
+        }
     }
 
     pub fn destination(&self) -> Option<&Path> {
@@ -211,6 +345,7 @@ impl Presenter {
             identity: self.file_identity()?,
             destination: self.destination(),
             read_only: false,
+            disk_warning: self.disk_warning(),
         })
     }
 
@@ -261,8 +396,15 @@ impl Files {
         let Some((control, _)) = i.present().edit_copy else {
             return Some(Opened::ReadOnly(i.with_path(path)));
         };
+        let Some(version) = self
+            .checked
+            .and_then(|checked| (checked.probe)(&path).ok())
+            .filter(|version| i.editable_matches(version.text()))
+        else {
+            return Some(Opened::ReadOnly(i.with_path(path)));
+        };
         let mut p = i.promote(control.activation?)?;
-        p.initialize_opened_baseline(path);
+        p.initialize_opened_baseline(path, version);
         Some(Opened::Editable(p))
     }
 }

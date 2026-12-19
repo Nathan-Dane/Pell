@@ -106,6 +106,11 @@ impl Host {
             .on_key_down(
                 cx.listener(move |host, event: &gpui::KeyDownEvent, window, cx| {
                     if event.keystroke.key == "escape" {
+                        // The focused field owns Escape. A composing field
+                        // leaves the key available to the native service.
+                        if host.pattern_field_focused(window) {
+                            return;
+                        }
                         window.prevent_default();
                         cx.stop_propagation();
                         if !event.is_held {
@@ -177,6 +182,38 @@ impl Card<'_, '_> {
                     .child(gpui::text!(id = "affected-file", name))
                     .into_any_element(),
             );
+        }
+        if let Some(field) = &self.gallery.copy_name {
+            use pell_views::presentation::COPY_NAME_LABEL;
+            let face = crate::field::TextField::element(
+                field,
+                "proposed-copy-name",
+                COPY_NAME_LABEL,
+                self.p,
+                self.host.tab_navigation,
+                self.cx,
+            );
+            let mut field_row = div()
+                .flex()
+                .flex_none()
+                .flex_col()
+                .gap(px(4.))
+                .child(gpui::Text::new_inaccessible(COPY_NAME_LABEL.into()));
+            field_row = field_row.child(face);
+            if self.reveal == Some(Key::CopyName) {
+                field_row = reveal_child(field_row, 1, &self.gallery.scroll);
+            }
+            field_row = field_row.child(
+                div()
+                    .min_h(px(18.))
+                    .line_height(px(18.))
+                    .text_size(px(pell_design::LABEL_SIZE))
+                    .text_color(rgb(self.p.danger))
+                    .when_some(self.gallery.copy_name_error, |line, error| {
+                        line.child(failure_line(error, true))
+                    }),
+            );
+            elements.push(field_row.into_any_element());
         }
         if !self.view.versions.is_empty() {
             let scroll = self.gallery.scroll.clone();
@@ -276,7 +313,13 @@ impl Card<'_, '_> {
                             .child(
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child(gpui::Text::new_inaccessible(version.label.into())),
+                                    .when(
+                                        self.view.state == State::KeptBoth && index == 1,
+                                        |name| name.min_w_0().truncate(),
+                                    )
+                                    .child(gpui::Text::new_inaccessible(
+                                        version.label.as_ref().to_owned().into(),
+                                    )),
                             )
                             .child(
                                 div()

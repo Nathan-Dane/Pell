@@ -12,6 +12,7 @@ use pell_design::appearance::SurfaceRole;
 use pell_design::placement;
 pub(super) use pell_design::placement::{GROUP, TOP};
 use pell_design::{CONTROL_HEIGHT, ISLAND_INSET};
+use pell_views::operations::{FileMenu, FileTarget};
 use pell_views::presentation::{Content, Presentation, SourceInput};
 
 pub(super) const IDENTITY: f32 = 96.;
@@ -33,9 +34,10 @@ impl Host {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let destination = view.view_destination();
+        let chrome = self.chrome(window);
         self.islands = super::chrome::Islands {
             new_note: view.new_note.is_some(),
-            identity: view.identity.is_some(),
+            identity: view.identity.is_some() && chrome.show_identity,
             view: destination.is_some(),
         };
         let notice = view.notice.expect("editable document disclosure");
@@ -70,7 +72,6 @@ impl Host {
             lines.is_none(),
             sheet_open,
         );
-        let chrome = self.chrome(window);
         let mut insets = document_insets(
             window.viewport_size().width.into(),
             view.new_note.is_some() || destination.is_some(),
@@ -100,8 +101,19 @@ impl Host {
             .new_note
             .as_ref()
             .and_then(|item| item.activation)
-            .filter(|_| self.files.is_some() && self.panel.is_none());
-        let file_id = ("file-state", 0);
+            .filter(|&intent| {
+                self.files.is_some()
+                    && self.panel.is_none()
+                    && FileMenu::File
+                        .commands(
+                            FileTarget::displayed(intent),
+                            self.screen.file_source(),
+                            self.file_scope(),
+                        )
+                        .next()
+                        .is_some()
+            });
+        let file_id = super::files::FILE_BUTTON;
         mount(root, body)
             .when_some(view.new_note, |root, new| {
                 root.child(self.new_button(p, new, window, cx))

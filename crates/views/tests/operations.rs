@@ -4,7 +4,7 @@ use pell_views::{
     operations::{
         Continuation, Decision,
         FileCommand::{New, Open, SaveAs},
-        FileError, FileOutcome,
+        FileError, FileMenu, FileOutcome,
         FileScope::{Background, Busy, Confirmation, Panel},
         FileSource::{self, Document},
         FileTarget, Picker, Transition,
@@ -106,6 +106,75 @@ fn menu_and_shortcuts_keep_the_displayed_session_and_revision() {
         assert!(!shortcut.allows(command, edited, Background));
         assert!(edited.target(panel).allows(command, edited, panel));
     }
+}
+
+#[test]
+fn desktop_file_triggers_group_commands_and_keep_save_as_reachable() {
+    let p = note("original");
+    let source = Document(&p);
+    let shown = FileTarget::displayed(p.present().new_note.unwrap().activation.unwrap());
+    let scope = Panel(1, None);
+    for (menu, expected) in [
+        (FileMenu::leading(true), &[New, Open][..]),
+        (FileMenu::File, &[SaveAs][..]),
+        (FileMenu::leading(false), &[New, Open, SaveAs][..]),
+    ] {
+        assert_eq!(
+            menu.commands(shown, source, Background).collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(
+            menu.commands(source.target(scope), source, scope)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert!(menu.commands(shown, source, scope).next().is_none());
+    }
+
+    let inspection = (FILES.inspect)("first".into());
+    let source = FileSource::Inspection(&inspection);
+    for visible in [true, false] {
+        assert_eq!(
+            FileMenu::leading(visible)
+                .commands(source.target(scope), source, scope)
+                .collect::<Vec<_>>(),
+            [New, Open]
+        );
+    }
+    assert!(
+        FileMenu::File
+            .commands(source.target(scope), source, scope)
+            .next()
+            .is_none()
+    );
+}
+
+#[test]
+fn file_details_expose_saved_destination_and_modified_state() {
+    let mut p = note("original");
+    let untitled = p.file_details().expect("untitled identity");
+    assert!(untitled.identity.modified);
+    assert_eq!(untitled.state(), labels::MODIFIED);
+    assert_eq!(untitled.destination_label(), labels::NO_DESTINATION);
+
+    let path = "folder/a name longer than the header.txt";
+    let files = Files {
+        save_new: |_, _| Ok(()),
+        ..FILES
+    };
+    let delivery = job(1, Document(&p), true, path).execute(files);
+    assert!(receipt(delivery, 1, path, &p).record(&mut p));
+    let saved = p.file_details().expect("saved identity");
+    assert_eq!(saved.identity.name, "a name longer than the header.txt");
+    assert_eq!(saved.destination_label(), path);
+    assert_eq!(saved.state(), labels::CLEAN);
+
+    p.insert_source(&p.source_input().expect("input"), None, "!")
+        .expect("edit");
+    let modified = p.file_details().expect("modified identity");
+    assert_eq!(modified.destination_label(), path);
+    assert_eq!(modified.state(), labels::MODIFIED);
+    assert!(modified.identity.title.contains(labels::MODIFIED));
 }
 
 #[test]
@@ -610,6 +679,62 @@ mod lifecycle {
             panic!("current selection")
         };
         job
+    }
+
+    #[test]
+    fn save_as_refuses_occupied_destination_and_retries_from_both_menu_routes() {
+        for menu in [FileMenu::File, FileMenu::leading(false)] {
+            let mut p = note("original");
+            let mut flow = FileLifecycle::default();
+            flow.open_menu();
+            let source = Document(&p);
+            let scope = flow.scope();
+            let target = source.target(scope);
+            assert!(
+                menu.commands(target, source, scope)
+                    .any(|command| command == SaveAs)
+            );
+
+            let taken = select(&mut flow, source, FileKind::SaveAs, "taken").execute(FILES);
+            assert!(matches!(
+                flow.deliver_document(taken, &mut p),
+                Some(FileCompletion::Failed)
+            ));
+            assert!(matches!(
+                flow.phase(),
+                FilePhase::Failed {
+                    error: FileError::Exists,
+                    ..
+                }
+            ));
+            assert_eq!(p.destination(), None);
+            assert!(
+                p.file_details()
+                    .expect("unsaved identity")
+                    .identity
+                    .modified
+            );
+            assert_eq!(p.draft().expect("unchanged draft").text(), "original");
+
+            let source = Document(&p);
+            let scope = flow.scope();
+            assert!(
+                !menu
+                    .commands(target, source, scope)
+                    .any(|command| command == SaveAs)
+            );
+            let retry = source.target(scope);
+            assert!(
+                menu.commands(retry, source, scope)
+                    .any(|command| command == SaveAs)
+            );
+            let fresh = select(&mut flow, source, FileKind::SaveAs, "fresh").execute(FILES);
+            assert!(matches!(
+                flow.deliver_document(fresh, &mut p),
+                Some(FileCompletion::Saved)
+            ));
+            assert_eq!(p.destination(), Some(Path::new("fresh")));
+        }
     }
 
     #[test]

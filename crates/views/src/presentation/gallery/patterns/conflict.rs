@@ -1,4 +1,4 @@
-use std::ops::Range;
+use std::{borrow::Cow, ops::Range};
 
 use super::copy;
 
@@ -23,16 +23,21 @@ pub const REPLACE_FILE: &str = "Replace file";
 pub const COPY_TITLE: &str = "Save a copy";
 pub const COPY_MESSAGE: &str = "Save your edits as a separate sample file to keep both versions.";
 pub const COPY_NAME: &str = "North shore field notes — copy.md";
+pub const COPY_NAME_LABEL: &str = "Copy filename";
+pub const COPY_NAME_EMPTY: &str = "Enter a filename.";
+pub const COPY_NAME_ERROR: &str = "Enter a different filename without path separators.";
+pub const COPY_NAME_BYTES: usize = 255;
 pub const SAVE: &str = "Save copy";
 pub const COPIED: &str = "Both versions kept";
-pub const COPIED_MESSAGE: &str = "Your edits were saved as a separate copy in this example.";
+pub const COPIED_MESSAGE: &str = "Your edits are in a separate copy.";
 pub const OPENED_DISK: &str = "Disk version opened";
 pub const OPENED_DISK_MESSAGE: &str = "The unsaved edits were discarded in this example.";
 pub const REPLACED_DISK: &str = "Disk version replaced";
 pub const REPLACED_DISK_MESSAGE: &str = "Your edits replaced the newer file in this example.";
 
+#[derive(Clone)]
 pub struct Version {
-    pub label: &'static str,
+    pub label: Cow<'static, str>,
     pub detail: &'static str,
     accessible_version: &'static str,
     pub text: &'static str,
@@ -57,44 +62,51 @@ impl Version {
 
 // Byte ranges authored against the two short, visible-text fixtures. No document diff
 // is needed for this isolated example.
+const DISK_TEXT: &str = "Twelve gulls by the west pier. Meet at the boathouse at dawn.";
+const EDITED_TEXT: &str =
+    "Fifteen gulls by the east pier. Meet at the boathouse at noon. Bring the field guide.";
+
 const DISK_VERSION: Version = Version {
-    label: "On disk",
+    label: Cow::Borrowed("On disk"),
     detail: "Newer file · 09:40",
     accessible_version: copy::DISK,
-    text: "Twelve gulls by the west pier. Meet at the boathouse at dawn.",
+    text: DISK_TEXT,
     changed: &[0..6, 20..24, 56..60],
 };
 const EDITED_VERSION: Version = Version {
-    label: "Your edits",
+    label: Cow::Borrowed("Your edits"),
     detail: "This window · Unsaved · 09:42",
     accessible_version: copy::NOTE,
-    text: "Fifteen gulls by the east pier. Meet at the boathouse at noon. Bring the field guide.",
+    text: EDITED_TEXT,
     changed: &[0..7, 21..25, 57..61, 63..85],
 };
 
 pub static VERSIONS: [Version; 2] = [DISK_VERSION, EDITED_VERSION];
 
 const ORIGINAL: Version = Version {
-    label: copy::NAME,
+    label: Cow::Borrowed(copy::NAME),
     detail: "On disk · 09:40",
     changed: &[],
-    ..DISK_VERSION
+    accessible_version: copy::DISK,
+    text: DISK_TEXT,
 };
 pub static OPENED_DISK_VERSIONS: [Version; 1] = [ORIGINAL];
-pub static SAVED_COPY_VERSIONS: [Version; 2] = [
-    ORIGINAL,
-    Version {
-        label: COPY_NAME,
-        detail: "Saved copy",
-        accessible_version: "Saved copy",
-        changed: &[],
-        ..EDITED_VERSION
-    },
-];
+pub fn saved_copy_versions(name: &str) -> Vec<Version> {
+    vec![
+        ORIGINAL,
+        Version {
+            label: Cow::Owned(name.to_owned()),
+            detail: "Saved copy",
+            accessible_version: "Saved copy",
+            changed: &[],
+            text: EDITED_TEXT,
+        },
+    ]
+}
 pub static REPLACED_DISK_VERSIONS: [Version; 1] = [Version {
-    label: copy::NAME,
+    label: Cow::Borrowed(copy::NAME),
     detail: "Saved to the original file",
     accessible_version: "Saved to the original file",
     changed: &[],
-    ..EDITED_VERSION
+    text: EDITED_TEXT,
 }];

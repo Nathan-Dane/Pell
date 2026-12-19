@@ -20,6 +20,7 @@ mod chrome;
 mod close;
 mod controls;
 mod editor;
+mod field;
 mod files;
 mod frame;
 mod gallery;
@@ -326,7 +327,7 @@ impl Render for Host {
                             .as_ref()
                             .is_some_and(|scene| scene.has_control_focus(window))
                         || host.dialog.is_some()
-                        || host.showing_pattern()
+                        || (host.showing_pattern() && !host.pattern_field_focused(window))
                         || host
                             .buttons
                             .values()
@@ -344,6 +345,7 @@ impl Render for Host {
                 if !is_traversal(key) {
                     return;
                 }
+                host.leave_pattern_field(window, cx);
                 host.modal_press = None;
                 if let Some(scene) = &mut host.workspace {
                     scene.clear_press();

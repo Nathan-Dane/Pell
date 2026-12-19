@@ -1,0 +1,489 @@
+use crate::{Palette, surfaces};
+use gpui::{
+    AppContext, Bounds, Context, CursorStyle, Div, ElementId, ElementInputHandler, Entity,
+    EventEmitter, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Point, Role, Stateful, TextStyle, Window, canvas, div, prelude::*, px,
+    transparent_black,
+};
+use pell_design::appearance::SurfaceRole;
+use pell_views::presentation::{
+    ClipboardCommand, Direction, Rejection,
+    field::{Command, Field, Target},
+};
+
+mod accessibility;
+mod layout;
+mod native;
+use layout::Layout;
+
+/// Use one entity per mounted input session. Keep it across repaints and moves
+/// between presentations. Retire it when its semantic target changes.
+pub(crate) struct TextField {
+    model: Field,
+    focus: FocusHandle,
+    handler: Option<Entity<native::Native>>,
+    viewport: Option<(Bounds<Pixels>, TextStyle)>,
+    offset: Pixels,
+    dragging: bool,
+    composing: bool,
+    clipboard: Option<(ClipboardCommand, std::sync::Arc<()>, gpui::Task<()>)>,
+    retired: bool,
+}
+
+pub(crate) enum Event {
+    Change(String),
+    Submit(String),
+    Escape,
+}
+
+impl EventEmitter<Event> for TextField {}
+
+impl TextField {
+    /// A Find host can seed this with Finder's current query and QUERY_BYTES.
+    /// On Change, call set_query with the current input session's Finder
+    /// target. On Submit and Escape, obtain the corresponding fresh Finder
+    /// intent. Preserve the field entity when moving between inline and
+    /// panel Find, and replace it when binding another document.
+    pub(crate) fn new(model: Field, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus = cx.focus_handle().tab_stop(true);
+        cx.on_blur(&focus, window, Self::end_input).detach();
+        cx.observe_window_activation(window, |field, window, cx| {
+            if window.is_window_active() {
+                field.refresh_registration(window, cx);
+            } else {
+                field.end_input(window, cx);
+            }
+        })
+        .detach();
+        cx.on_focus(&focus, window, Self::refresh_registration)
+            .detach();
+        Self {
+            model,
+            focus,
+            handler: None,
+            viewport: None,
+            offset: px(0.),
+            dragging: false,
+            composing: false,
+            clipboard: None,
+            retired: false,
+        }
+    }
+
+    pub(crate) fn focus(&self) -> &FocusHandle {
+        &self.focus
+    }
+
+    pub(crate) fn submittable(&self) -> Option<&str> {
+        submission_value(
+            &self.model,
+            self.retired || self.composing,
+            self.clipboard.as_ref().map(|(command, ..)| *command),
+        )
+    }
+
+    fn accepts_edits(&self) -> bool {
+        !self.retired && !self.composing && self.model.submittable().is_some()
+    }
+
+    pub(crate) fn retire(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.retired = true;
+        self.end_input(window, cx);
+    }
+
+    fn active(&self, window: &Window) -> bool {
+        !self.retired && window.is_window_active() && self.focus.is_focused(window)
+    }
+
+    fn refresh_registration(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active(window) {
+            cx.notify();
+            #[cfg(windows)]
+            if self.handler.is_none() {
+                let field = cx.weak_entity();
+                window.defer(cx, move |window, cx| {
+                    if field
+                        .upgrade()
+                        .is_some_and(|field| field.read(cx).active(window))
+                    {
+                        window.draw(cx).clear(cx);
+                    }
+                });
+            }
+        }
+    }
+
+    pub(crate) fn end_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.handler = None;
+        self.dragging = false;
+        self.composing = false;
+        self.clipboard = None;
+        self.model.cancel();
+        window.notify_text_input_changed(&self.focus);
+        cx.notify();
+    }
+
+    fn edit(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        edit: impl FnOnce(&mut Field, &Target) -> Result<bool, Rejection>,
+    ) {
+        let before = self.model.projection();
+        self.clipboard = None;
+        let target = self.model.target();
+        if edit(&mut self.model, &target) == Ok(true) {
+            cx.emit(Event::Change(self.model.value().to_owned()));
+        }
+        let after = self.model.projection();
+        if before.text != after.text || before.marked != after.marked {
+            window.notify_text_input_changed(&self.focus);
+        } else if before.selection != after.selection {
+            window.notify_text_selection_changed(&self.focus);
+        }
+        cx.notify();
+    }
+
+    fn layout(&self, window: &Window, bounds: Option<Bounds<Pixels>>) -> Option<Layout> {
+        let (last_bounds, style) = self.viewport.as_ref()?;
+        Some(Layout::new(
+            &self.model.projection(),
+            bounds.unwrap_or(*last_bounds),
+            self.offset,
+            style,
+            window,
+        ))
+    }
+
+    fn point_selection(
+        &mut self,
+        position: Point<Pixels>,
+        extend: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(layout) = self.layout(window, None) else {
+            return;
+        };
+        let byte = layout.hit(position);
+        let start = if extend {
+            self.model.projection().selection.anchor.byte
+        } else {
+            byte
+        };
+        self.edit(window, cx, |model, target| {
+            model.select(target, start, byte).map(|()| false)
+        });
+    }
+
+    fn press(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.retired {
+            return;
+        }
+        window.focus(&self.focus, cx);
+        self.refresh_registration(window, cx);
+        window.request_virtual_keyboard();
+        if self.accepts_edits() {
+            self.point_selection(event.position, event.modifiers.shift, window, cx);
+            self.dragging = true;
+        }
+    }
+
+    fn drag(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dragging && self.active(window) && event.dragging() && self.accepts_edits() {
+            self.point_selection(event.position, true, window, cx);
+        }
+    }
+
+    fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.active(window) {
+            return;
+        }
+        let stroke = &event.keystroke;
+        let key = stroke.key.as_str();
+        let m = stroke.modifiers;
+        let primary = if cfg!(target_os = "macos") {
+            m.platform && !m.control
+        } else {
+            m.control && !m.platform
+        };
+        let command = match key {
+            "a" if primary && !m.alt => Some(Command::SelectAll),
+            "left" if !m.alt && !m.control => Some(if m.platform {
+                Command::Edge(Direction::Previous, m.shift)
+            } else {
+                Command::Move(Direction::Previous, m.shift)
+            }),
+            "right" if !m.alt && !m.control => Some(if m.platform {
+                Command::Edge(Direction::Next, m.shift)
+            } else {
+                Command::Move(Direction::Next, m.shift)
+            }),
+            "home" if !m.alt => Some(Command::Edge(Direction::Previous, m.shift)),
+            "end" if !m.alt => Some(Command::Edge(Direction::Next, m.shift)),
+            "backspace" if !m.alt && !m.control && !m.platform => {
+                Some(Command::Delete(Direction::Previous))
+            }
+            "delete" if !m.alt && !m.control && !m.platform => {
+                Some(Command::Delete(Direction::Next))
+            }
+            _ => None,
+        };
+        let clipboard = if primary && !m.alt && !m.shift {
+            match key {
+                "c" => Some(ClipboardCommand::Copy),
+                "x" => Some(ClipboardCommand::Cut),
+                "v" => Some(ClipboardCommand::Paste),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let terminal = matches!(key, "enter" | "escape");
+        if !terminal && command.is_none() && clipboard.is_none() {
+            return;
+        }
+        if !self.accepts_edits() {
+            // The native service can handle its keys. The card guards Escape
+            // separately while this field has focus.
+            return;
+        }
+        window.prevent_default();
+        cx.stop_propagation();
+        if let Some(command) = command {
+            self.edit(window, cx, |model, target| model.command(target, command));
+        } else if !event.is_held {
+            match key {
+                "enter" => {
+                    if let Some(value) = self.submittable() {
+                        cx.emit(Event::Submit(value.to_owned()));
+                    }
+                }
+                "escape" => cx.emit(Event::Escape),
+                _ => {
+                    if let Some(command) = clipboard {
+                        self.exchange_clipboard(command, window, cx);
+                    }
+                }
+            }
+        }
+    }
+
+    fn exchange_clipboard(
+        &mut self,
+        command: ClipboardCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use ClipboardCommand::{Copy, Cut, Paste};
+        use std::sync::{Arc, Mutex};
+
+        let Some(clipboard) = pell_platform::Clipboard::for_window(window) else {
+            return;
+        };
+        if self.clipboard.is_some() {
+            return;
+        }
+        let (write, limit) = match command {
+            Paste => {
+                let Some(limit) = self.model.paste_budget() else {
+                    return;
+                };
+                (None, limit)
+            }
+            Copy | Cut => {
+                let input = self.model.projection();
+                let selected = input.selected();
+                if selected.is_empty() {
+                    return;
+                }
+                (
+                    Some(input.text[selected.clone()].to_owned()),
+                    selected.len(),
+                )
+            }
+        };
+        let target = self.model.target();
+        let pending = Arc::new(());
+        let ticket = Arc::downgrade(&pending);
+        let queued = ticket.clone();
+        let job = cx.background_spawn(async move {
+            static SLOT: Mutex<()> = Mutex::new(());
+            let _slot = SLOT.try_lock().ok()?;
+            queued.upgrade()?;
+            let result = clipboard.exchange(write.as_deref(), limit).ok()?;
+            match command {
+                Paste => Some(result),
+                Cut if write.as_deref() == Some(result.as_str()) => Some(String::new()),
+                Copy | Cut => None,
+            }
+        });
+        let task = cx.spawn_in(window, async move |field, cx| {
+            let text = job.await;
+            let _ = field.update_in(cx, |field, window, cx| {
+                if ticket.upgrade().is_none() {
+                    return;
+                }
+                field.clipboard = None;
+                if let Some(text) = text.filter(|_| field.active(window)) {
+                    field.edit(window, cx, |model, _| model.replace(&target, None, &text));
+                }
+            });
+        });
+        self.clipboard = Some((command, pending, task));
+    }
+
+    pub(crate) fn element(
+        entity: &Entity<Self>,
+        id: impl Into<ElementId>,
+        label: &'static str,
+        p: Palette,
+        keyboard_focus: bool,
+        cx: &gpui::App,
+    ) -> Stateful<Div> {
+        let field = entity.read(cx);
+        let focus = field.focus.clone();
+        let projection = field.model.projection();
+        let painted = entity.clone();
+        let entity = entity.clone();
+        let recipe = surfaces::recipe(p, SurfaceRole::Field);
+        let content = canvas(
+            move |bounds, window, cx| {
+                let style = window.text_style();
+                let layout =
+                    Layout::new(&projection, bounds, painted.read(cx).offset, &style, window);
+                (painted, projection, style, layout)
+            },
+            move |bounds, (entity, projection, style, layout), window, cx| {
+                let active = entity.read(cx).active(window);
+                if active {
+                    let handler = entity.update(cx, |field, cx| {
+                        field
+                            .handler
+                            .get_or_insert_with(|| cx.new(|_| native::Native(entity.downgrade())))
+                            .clone()
+                    });
+                    window.handle_input(
+                        &entity.read(cx).focus,
+                        ElementInputHandler::new(bounds, handler),
+                        cx,
+                    );
+                    let field = entity.read(cx);
+                    if field.viewport.as_ref().map(|(bounds, _)| *bounds) != Some(bounds)
+                        || field.offset != layout.offset
+                    {
+                        window.invalidate_character_coordinates();
+                    }
+                }
+                layout.paint(&projection, active, p, window, cx);
+                if active {
+                    let drag = entity.clone();
+                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                        if phase.capture() && drag.read(cx).dragging {
+                            drag.update(cx, |field, cx| field.drag(event, window, cx));
+                        }
+                    });
+                    let release = entity.clone();
+                    window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                        if phase.capture()
+                            && event.button == MouseButton::Left
+                            && release.read(cx).dragging
+                        {
+                            release.update(cx, |field, _| field.dragging = false);
+                        }
+                    });
+                }
+                entity.update(cx, |field, _| {
+                    field.viewport = Some((bounds, style));
+                    field.offset = layout.offset;
+                });
+            },
+        )
+        .size_full();
+        let press = entity.clone();
+        let key = entity;
+        accessibility::actions(surfaces::paint(div().id(id), recipe), &key, field)
+            .track_focus(&focus)
+            .role(Role::TextInput)
+            .aria_label(label)
+            .aria_value(field.model.value().to_owned())
+            .relative()
+            .flex_none()
+            .w_full()
+            .h(px(pell_design::CONTROL_HEIGHT))
+            .border_2()
+            .border_color(transparent_black())
+            .px(px(8.))
+            .text_color(gpui::rgb(p.ink))
+            .cursor(CursorStyle::IBeam)
+            .child(content)
+            .when(keyboard_focus, |face| {
+                face.child(surfaces::focus_cue(
+                    &focus,
+                    recipe.geometry.radius,
+                    p.theme.focus_ring().stroke,
+                ))
+            })
+            .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                press.update(cx, |field, cx| field.press(event, window, cx))
+            })
+            .on_key_down(move |event, window, cx| {
+                key.update(cx, |field, cx| field.key(event, window, cx))
+            })
+    }
+}
+
+fn submission_value(
+    model: &Field,
+    inactive: bool,
+    clipboard: Option<ClipboardCommand>,
+) -> Option<&str> {
+    if inactive
+        || matches!(
+            clipboard,
+            Some(ClipboardCommand::Paste | ClipboardCommand::Cut)
+        )
+    {
+        return None;
+    }
+    model.submittable()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_press_during_composition_must_be_refused_before_blur() {
+        let mut model = Field::new("copy.md", 24).expect("filename");
+        model
+            .mark(&model.target(), None, "字", None)
+            .expect("preedit");
+        // Even if blur makes the committed name available again, this press
+        // must never reach the focus transfer or arm a button click.
+        assert_eq!(submission_value(&model, false, None), None);
+        model.cancel();
+        assert_eq!(submission_value(&model, false, None), Some("copy.md"));
+        assert_eq!(submission_value(&model, true, None), None);
+    }
+
+    #[test]
+    fn immediate_enter_waits_for_text_changing_clipboard_work() {
+        let mut model = Field::new("copy.md", 24).expect("filename");
+        let target = model.target();
+        assert_eq!(
+            submission_value(&model, false, Some(ClipboardCommand::Paste)),
+            None
+        );
+        assert_eq!(
+            submission_value(&model, false, Some(ClipboardCommand::Cut)),
+            None
+        );
+        assert_eq!(
+            submission_value(&model, false, Some(ClipboardCommand::Copy)),
+            Some("copy.md")
+        );
+        assert_eq!(model.replace(&target, Some(0..7), "new.md"), Ok(true));
+        assert_eq!(submission_value(&model, false, None), Some("new.md"));
+    }
+}

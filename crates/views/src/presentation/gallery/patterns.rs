@@ -1,8 +1,9 @@
 use super::en::patterns as copy;
-use crate::en;
-use std::sync::Arc;
+use crate::{en, presentation::field};
+use std::{borrow::Cow, sync::Arc};
 
 mod conflict;
+pub use conflict::{COPY_NAME_BYTES, COPY_NAME_EMPTY, COPY_NAME_ERROR, COPY_NAME_LABEL};
 
 /// Alternate labels of the same control, for reserving space across retries.
 pub const SAVE_LABELS: [&str; 2] = [copy::SAVE_COPY, copy::RETRY];
@@ -110,7 +111,8 @@ pub struct View {
     pub message: &'static str,
     pub error: Option<&'static str>,
     pub file_name: Option<&'static str>,
-    pub versions: &'static [conflict::Version],
+    pub versions: Cow<'static, [conflict::Version]>,
+    pub proposed_copy_name: Option<&'static str>,
     pub drafts: Vec<RecoveryDraft>,
     /// Only available choices, in keyboard order.
     pub choices: Vec<Choice>,
@@ -163,6 +165,7 @@ pub struct Example {
     sample: Sample,
     state: Option<State>,
     drafts: Vec<RecoveryDraft>,
+    saved_copy_name: Option<String>,
     generation: Arc<()>,
 }
 
@@ -176,6 +179,7 @@ impl Example {
             sample,
             state: None,
             drafts,
+            saved_copy_name: None,
             generation: Arc::new(()),
         };
         example.state = Some(example.initial());
@@ -193,6 +197,7 @@ impl Example {
     }
 
     pub fn reopen(&mut self) {
+        self.saved_copy_name = None;
         self.generation = Arc::new(());
         self.state = Some(self.initial());
     }
@@ -238,7 +243,8 @@ impl Example {
             preferred_focus,
             error: None,
             file_name: None,
-            versions: &[],
+            versions: Cow::Borrowed(&[]),
+            proposed_copy_name: None,
             drafts: Vec::new(),
             choices: Vec::new(),
         };
@@ -265,7 +271,7 @@ impl Example {
                 }
             }
             State::Comparison { save_failed } => {
-                view.versions = &conflict::VERSIONS;
+                view.versions = Cow::Borrowed(&conflict::VERSIONS);
                 view.add(generation, Back, copy::BACK, copy::BACK);
                 if !save_failed && roomy {
                     view.add_loss_choices(generation);
@@ -293,15 +299,19 @@ impl Example {
                 view.add(generation, action, label, label);
             }
             State::CopyName { .. } => {
-                view.file_name = Some(conflict::COPY_NAME);
+                view.proposed_copy_name = Some(conflict::COPY_NAME);
                 view.add(generation, Back, copy::BACK, copy::BACK);
                 view.add(generation, SaveCopy, conflict::SAVE, conflict::SAVE);
             }
             State::KeptBoth | State::KeptDisk | State::KeptEdits => {
                 view.versions = match state {
-                    State::KeptBoth => &conflict::SAVED_COPY_VERSIONS,
-                    State::KeptDisk => &conflict::OPENED_DISK_VERSIONS,
-                    _ => &conflict::REPLACED_DISK_VERSIONS,
+                    State::KeptBoth => Cow::Owned(conflict::saved_copy_versions(
+                        self.saved_copy_name
+                            .as_deref()
+                            .expect("submitted copy name"),
+                    )),
+                    State::KeptDisk => Cow::Borrowed(&conflict::OPENED_DISK_VERSIONS),
+                    _ => Cow::Borrowed(&conflict::REPLACED_DISK_VERSIONS),
                 };
                 view.add(generation, Done, copy::DONE, copy::DONE);
             }
@@ -354,11 +364,15 @@ impl Example {
         Some(view)
     }
 
+    pub fn is_current(&self, decision: &Decision) -> bool {
+        Arc::ptr_eq(&self.generation, &decision.generation)
+    }
+
     /// Only this generation's projected choices can be returned. Even an identical
     /// retry error consumes the old decision and all its siblings.
     #[must_use]
     pub fn activate(&mut self, decision: &Decision) -> bool {
-        if !Arc::ptr_eq(&self.generation, &decision.generation) {
+        if decision.action == Action::SaveCopy || !self.is_current(decision) {
             return false;
         }
         self.generation = Arc::new(());
@@ -409,7 +423,7 @@ impl Example {
             }),
             Action::ConfirmUseDisk => Some(State::KeptDisk),
             Action::ConfirmReplaceDisk => Some(State::KeptEdits),
-            Action::SaveCopy => Some(State::KeptBoth),
+            Action::SaveCopy => unreachable!("copy requires a filename"),
             Action::RetryRead => Some(State::Unreadable),
             Action::RestoreCopy(id) => Some(State::Restored(id)),
             Action::RequestDiscard(id) => Some(State::ConfirmDiscard(id)),
@@ -418,6 +432,25 @@ impl Example {
                 Some(self.initial())
             }
         };
+        true
+    }
+
+    /// Simulate saving the current edits under the submitted single filename.
+    #[must_use]
+    pub fn submit_copy(&mut self, decision: &Decision, name: &str) -> bool {
+        if decision.action != Action::SaveCopy
+            || !self.is_current(decision)
+            || !matches!(self.state, Some(State::CopyName { .. }))
+            || field::validate(name, COPY_NAME_BYTES).is_err()
+            || matches!(name.trim(), "" | "." | "..")
+            || name.contains(['/', '\\'])
+            || name.trim().eq_ignore_ascii_case(copy::NAME)
+        {
+            return false;
+        }
+        self.saved_copy_name = Some(name.to_owned());
+        self.generation = Arc::new(());
+        self.state = Some(State::KeptBoth);
         true
     }
 }

@@ -108,7 +108,13 @@ impl Host {
                 if scene.example.preview().is_none() {
                     scene.retire_field(window, cx);
                 }
-                focus
+                if report.kind == ResultKind::Undone
+                    && scene.example.refresh_target() == Some(target)
+                {
+                    Some(actions::REFRESH_ID)
+                } else {
+                    focus
+                }
             }
             Command::Replay(decision) => {
                 scene.example.activate(decision.scope().target, decision);
@@ -153,10 +159,15 @@ impl Host {
                 Event::Change(line) if emitter.read(cx).submittable() == Some(line.as_str()) => {
                     let mut after = line.clone();
                     after.push('\n');
-                    let _ = scene
+                    let rejected = scene
                         .example
-                        .edit_preview(target, &preview.edit_target, &after);
-                    scene.advance();
+                        .edit_preview(target, &preview.edit_target, &after)
+                        .is_err();
+                    if rejected && scene.example.refresh_target().is_some() {
+                        scene.retire_field(window, cx);
+                        window.focus(host.button_focus(actions::REFRESH_ID, cx), cx);
+                    }
+                    host.review.as_mut().expect("review scene").advance();
                     cx.notify();
                 }
                 Event::Escape => {
@@ -189,6 +200,7 @@ impl Host {
         scene.last_focus = focus;
         let scene = self.review.as_ref().expect("review scene");
         let preview = scene.example.preview();
+        let refresh = scene.example.refresh_target();
         let scroll = scene.scroll.clone();
         let report = scene.example.result();
         let result_color = report
@@ -218,7 +230,7 @@ impl Host {
             .min_h_0()
             .overflow_y_scroll()
             .track_scroll(&scroll);
-        let body = stack().when(preview.is_none(), |body| {
+        let body = stack().when(preview.is_none() && refresh.is_none(), |body| {
             body.child(div().child(Example::NO_REQUEST))
         });
         let scope = preview.as_ref().map(|preview| preview.scope);
@@ -278,6 +290,22 @@ impl Host {
                             .children(scope.map(|scope| review_scope(scope, p)))
                             .child(scroller.child(body.child(setup).child(documents)))
                             .child(result)
+                            .when_some(refresh, |card, target| {
+                                card.child(
+                                    stack()
+                                        .flex_none()
+                                        .child(quiet(p, Example::REFRESH_REQUIRED))
+                                        .child(row().child(self.review_button(
+                                            Control::setup(
+                                                actions::REFRESH_ID.0,
+                                                Example::REFRESH,
+                                                Some(Command::Request(target)),
+                                            ),
+                                            p,
+                                            cx,
+                                        ))),
+                                )
+                            })
                             .when_some(footer, |card, [deny, allow]| {
                                 card.child(
                                     row()
@@ -340,11 +368,16 @@ impl Host {
             Command::Decide(other, allow)
         });
         let replay = scene.retired.clone().map(Command::Replay);
-        let controls = Target::ALL.map(Control::request).into_iter().chain([
-            Control::setup("wrong-recipient", Example::WRONG_RECIPIENT, wrong),
-            Control::setup("replay", Example::REPLAY, replay),
-            Control::setup("disk-access", Example::TRY_DISK, Some(Command::Disk)),
-        ]);
+        let refresh = scene.example.refresh_target();
+        let controls = Target::ALL
+            .into_iter()
+            .filter(|target| Some(*target) != refresh)
+            .map(Control::request)
+            .chain([
+                Control::setup("wrong-recipient", Example::WRONG_RECIPIENT, wrong),
+                Control::setup("replay", Example::REPLAY, replay),
+                Control::setup("disk-access", Example::TRY_DISK, Some(Command::Disk)),
+            ]);
         stack()
             .child(section(p, "review-setup", Example::SETUP))
             .child(row().children(controls.map(|control| self.review_body_button(control, p, cx))))

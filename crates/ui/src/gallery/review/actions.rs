@@ -65,6 +65,8 @@ pub(super) fn request_id(target: Target) -> ControlId {
     ("review-request", target as usize)
 }
 
+pub(super) const REFRESH_ID: ControlId = ("review-refresh", 0);
+
 pub(super) fn decision_id(action: Action, target: Target) -> ControlId {
     let key = match action {
         Action::Deny => "review-deny",

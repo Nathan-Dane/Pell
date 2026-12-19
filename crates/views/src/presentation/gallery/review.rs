@@ -202,6 +202,9 @@ impl Example {
     pub const WRONG_RECIPIENT: &'static str = copy::WRONG_RECIPIENT;
     pub const REPLAY: &'static str = copy::REPLAY;
     pub const TRY_DISK: &'static str = copy::TRY_DISK;
+    pub const REFRESH: &'static str = "Refresh preview";
+    pub const REFRESH_REQUIRED: &'static str =
+        "The document changed. Refresh the preview to review the edit again.";
 
     /// Start or refresh a synthetic request. A refresh always needs a new decision.
     pub fn request(&mut self, target: Target) {
@@ -218,6 +221,9 @@ impl Example {
 
     pub fn preview(&self) -> Option<Preview<'_>> {
         let request = self.pending.as_ref()?;
+        if self.refresh_target().is_some() {
+            return None;
+        }
         Some(Preview {
             scope: request.scope,
             before: &request.before,
@@ -229,6 +235,13 @@ impl Example {
             choices: [Action::Deny, Action::Approve]
                 .map(|action| self.decision(request.scope, action)),
         })
+    }
+
+    /// A changed document requires a new request before it can expose consent.
+    pub fn refresh_target(&self) -> Option<Target> {
+        let request = self.pending.as_ref()?;
+        let target = request.scope.target;
+        (request.snapshot != self.documents[target.index()].session.snapshot()).then_some(target)
     }
 
     pub fn document(&self, target: Target) -> DocumentView {

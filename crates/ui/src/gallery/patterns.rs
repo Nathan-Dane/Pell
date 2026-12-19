@@ -202,20 +202,12 @@ impl Host {
                 _
             ))
         );
-        gallery.announce = previous.is_none()
-            || retry_slot
-            || matches!(
-                previous,
-                Some((
-                    Action::SaveCopy | Action::ConfirmCopyReplacement | Action::SimulateCheckpoint,
-                    _
-                ))
-            );
-        if !retry_slot {
+        if !retry_slot && !matches!(previous, Some((Action::AdvanceEdit, _))) {
             gallery.scroll = ScrollHandle::new();
         }
         gallery.comparison_roomy = roomy_comparison(window.viewport_size());
         let key = if let Some(view) = gallery.comparison_view(gallery.comparison_roomy) {
+            gallery.announce = announce_transition(previous.map(|(action, _)| action), view.state);
             // Register both comparison layouts so a resize can preserve or transfer focus
             // before the next tree is built.
             let other_layout = matches!(view.state, State::Comparison { .. })
@@ -283,6 +275,7 @@ impl Host {
                 Key::Choice(next_focus(&view, previous, gallery.discard_row))
             }
         } else {
+            gallery.announce = false;
             Key::Launcher(gallery.active.take().expect("dismissed example"))
         };
         window.focus(&gallery.handles[&key], cx);
@@ -381,6 +374,24 @@ fn comparison_requires_room_in_both_dimensions_for_direct_alternatives() {
     assert!(!roomy_comparison(gpui::size(px(700.), px(540.))));
 }
 
+fn announce_transition(action: Option<Action>, state: State) -> bool {
+    if state == State::SavingCopy {
+        return action == Some(Action::AdvanceEdit);
+    }
+    matches!(
+        action,
+        None | Some(
+            Action::SaveAs
+                | Action::RetryRead
+                | Action::RetryCheckpoint
+                | Action::SaveCopy
+                | Action::ConfirmCopyReplacement
+                | Action::SimulateCheckpoint
+                | Action::FinishSave
+        )
+    )
+}
+
 fn next_focus(view: &View, previous: Option<(Action, State)>, row: usize) -> Action {
     match previous {
         Some((Action::Back, State::CopyName { .. })) if view.state == State::SaveFailed => {
@@ -397,7 +408,10 @@ fn next_focus(view: &View, previous: Option<(Action, State)>, row: usize) -> Act
         | Some((Action::SimulateCheckpoint, State::Conflict)) => {
             loss_return_focus(view, Action::Compare)
         }
-        Some((Action::Cancel, State::LeavePending(leave))) => Action::RequestLeave(leave),
+        Some((Action::Cancel, State::LeavePending(leave) | State::ReviewNewerEdits(leave))) => {
+            Action::RequestLeave(leave)
+        }
+        Some((action @ (Action::AdvanceEdit | Action::ToggleStagedSaves), _)) => action,
         Some((Action::Back, State::ConfirmUseDisk { .. })) => {
             loss_return_focus(view, Action::UseDisk)
         }
@@ -418,6 +432,70 @@ fn next_focus(view: &View, previous: Option<(Action, State)>, row: usize) -> Act
             .map(|draft| Action::RestoreCopy(draft.id))
             .unwrap_or(view.preferred_focus),
         _ => view.preferred_focus,
+    }
+}
+
+#[test]
+fn staged_leave_completion_announces_and_cancel_restores_the_invoking_control() {
+    let mut example = Example::launchers()
+        .into_iter()
+        .find(|e| e.view().is_some_and(|v| v.state == State::LeaveStart))
+        .expect("Interrupted leave");
+    let request = example
+        .view()
+        .expect("leave launcher")
+        .choices
+        .into_iter()
+        .find(|c| c.label == "Close note")
+        .expect("close choice")
+        .decision
+        .id();
+    let Action::RequestLeave(leave) = request else {
+        panic!("close must request leave");
+    };
+    for action in [
+        Action::ToggleStagedSaves,
+        request,
+        Action::SaveAs,
+        Action::SaveCopy,
+        Action::FinishSave,
+        Action::AlternateLocation,
+        Action::SaveCopy,
+        Action::AdvanceEdit,
+        Action::FinishSave,
+        Action::Cancel,
+    ] {
+        let before = example.view().expect("visible pattern");
+        let decision = &before
+            .choices
+            .iter()
+            .find(|c| c.decision.id() == action)
+            .expect("available choice")
+            .decision;
+        if action == Action::SaveCopy {
+            assert!(example.submit_copy(decision, "North pier.md"));
+        } else {
+            assert!(example.activate(decision));
+        }
+        let after = example.view().expect("next state");
+        let announce = announce_transition(Some(action), after.state);
+        let has_feedback = after.save_result.is_some() || after.error.is_some();
+        assert_eq!(has_feedback && announce, action == Action::FinishSave);
+        if after.state == State::SavingCopy {
+            assert_eq!(announce, action == Action::AdvanceEdit);
+            assert!(after.pending_action.is_some());
+        }
+        let focus = next_focus(&after, Some((action, before.state)), 0);
+        assert!(after.choices.iter().any(|c| c.decision.id() == focus));
+        if action == Action::AdvanceEdit {
+            assert_eq!(focus, Action::AdvanceEdit);
+        }
+        if after.state == State::ReviewNewerEdits(leave) {
+            assert_eq!(focus, Action::Cancel);
+        }
+        if action == Action::Cancel {
+            assert_eq!(focus, request);
+        }
     }
 }
 

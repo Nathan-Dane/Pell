@@ -111,6 +111,45 @@ impl Host {
             | State::ConfirmReplaceDisk { .. } => Role::AlertDialog,
             _ => Role::Dialog,
         };
+        let simulation_label = view.simulation_group_label();
+        let shell = gallery
+            .decision_layout
+            .as_ref()
+            .expect("launched decision")
+            .shell("decision", p)
+            .max_w(width)
+            .when(simulation_label.is_some(), |shell| shell.min_h_0())
+            .when(simulation_label.is_none(), |shell| {
+                shell
+                    .role(role)
+                    .aria_label(view.title)
+                    .when(!view.message.is_empty(), |shell| {
+                        shell.aria_description(view.message)
+                    })
+                    .a11y_synthetic_children(|b| b.parent_node().set_modal())
+            })
+            .child(content.title())
+            .children(content.body(comparing && wide))
+            .children(content.simulations(false))
+            .child(content.footer());
+        let decision_group = if let Some(label) = simulation_label {
+            div()
+                .id("decision-group")
+                .flex()
+                .flex_col()
+                .w_full()
+                .max_w(width)
+                .max_h_full()
+                .min_h_0()
+                .gap(px(8.))
+                .role(role)
+                .aria_label(view.title)
+                .a11y_synthetic_children(|b| b.parent_node().set_modal())
+                .child(shell)
+                .child(content.simulation_group(label))
+        } else {
+            shell
+        };
         // Replace the entire Controls tree so it has no pointer, tab or accessibility targets.
         application(("pattern", gallery.serial), p)
             .flex()
@@ -142,33 +181,7 @@ impl Host {
                     }
                 }),
             )
-            .child(
-                gallery
-                    .decision_layout
-                    .as_ref()
-                    .expect("launched decision")
-                    .shell("decision", p)
-                    .max_w(width)
-                    .role(role)
-                    .aria_label(view.title)
-                    .aria_description(view.message)
-                    .a11y_synthetic_children(|b| b.parent_node().set_modal())
-                    .child(content.title())
-                    .children(content.body(comparing && wide))
-                    .children(
-                        view.choices
-                            .iter()
-                            .enumerate()
-                            .find(|(_, choice)| conflict_simulation(choice.decision.id()))
-                            .map(|(slot, choice)| {
-                                div()
-                                    .flex()
-                                    .flex_none()
-                                    .child(content.action(slot, choice, available, false))
-                            }),
-                    )
-                    .child(content.footer()),
-            )
+            .child(decision_group)
     }
 }
 
@@ -209,7 +222,7 @@ fn attention_mark(state: State, has_error: bool, p: Palette) -> (&'static str, u
         Recovery | Empty if !has_error => ("\u{21b6}", p.accent),
         Restored(_) => ("\u{21b6}", p.accent),
         Comparison { .. } => ("\u{21c4}", p.accent),
-        CopyName { .. } | KeptBoth | KeptDisk | KeptEdits => ("\u{25a4}", p.accent),
+        CopyName { .. } | SavingCopy | KeptBoth | KeptDisk | KeptEdits => ("\u{25a4}", p.accent),
         SavedCopy | LeaveCompleted(_) => ("\u{2713}", p.accent),
         ConfirmDiscard(_)
         | ConfirmUseDisk { .. }
@@ -219,7 +232,8 @@ fn attention_mark(state: State, has_error: bool, p: Palette) -> (&'static str, u
         | Missing
         | StaleCopy
         | StaleComparison
-        | ModifiedAfterSave => ("!", p.danger),
+        | ModifiedAfterSave
+        | ReviewNewerEdits(_) => ("!", p.danger),
         _ => ("!", p.quiet),
     }
 }
@@ -285,7 +299,24 @@ impl Card<'_, '_> {
                 div()
                     .flex_none()
                     .text_color(rgb(self.p.quiet))
-                    .child(gpui::text!(id = "pending-action", action))
+                    .child(pending_action_line(
+                        action,
+                        self.view.state == State::SavingCopy && self.gallery.announce,
+                    ))
+                    .into_any_element(),
+            );
+        }
+        if let Some(result) = &self.view.save_result {
+            elements.push(
+                div()
+                    .flex_none()
+                    .text_size(px(pell_design::LABEL_SIZE))
+                    .text_color(rgb(self.p.quiet))
+                    .child(feedback_line(
+                        result.clone(),
+                        result.clone(),
+                        self.gallery.announce,
+                    ))
                     .into_any_element(),
             );
         }
@@ -594,6 +625,43 @@ impl Card<'_, '_> {
             .ceil()
     }
 
+    fn simulation_group(&self, label: &'static str) -> Stateful<Div> {
+        self.object_card()
+            .id("gallery-simulation")
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap(px(6.))
+            .role(Role::Group)
+            .aria_label(label)
+            .child(
+                div()
+                    .text_size(px(pell_design::LABEL_SIZE))
+                    .text_color(rgb(self.p.quiet))
+                    .child(gpui::Text::new_inaccessible(label.into())),
+            )
+            .children(self.simulations(true))
+    }
+
+    fn simulations(&self, outside_card: bool) -> Option<Div> {
+        let mut actions = self
+            .view
+            .choices
+            .iter()
+            .enumerate()
+            .filter(|(_, choice)| {
+                let action = choice.decision.id();
+                gallery_simulation(action) && save_simulation(action) == outside_card
+            })
+            .peekable();
+        actions.peek()?;
+        Some(
+            div().flex().flex_none().flex_wrap().gap(px(7.)).children(
+                actions.map(|(slot, choice)| self.action(slot, choice, self.width, false)),
+            ),
+        )
+    }
+
     fn footer(&self) -> Div {
         let mut actions = self.view.choices.iter().enumerate().filter(|(_, c)| {
             let action = c.decision.id();
@@ -601,7 +669,7 @@ impl Card<'_, '_> {
                 && draft_action(action).is_none()
                 && !self.is_comparison_resolution(action)
                 && !file_state_body_action(action)
-                && !conflict_simulation(action)
+                && !gallery_simulation(action)
         });
         let (slot, exit) = actions.next().expect("safe exit");
         decision::footer(
@@ -733,11 +801,15 @@ fn file_state_body_action(action: Action) -> bool {
     matches!(action, Action::AlternateLocation | Action::SimulateEdit)
 }
 
-fn conflict_simulation(action: Action) -> bool {
+fn gallery_simulation(action: Action) -> bool {
     matches!(
         action,
-        Action::SimulateCheckpoint | Action::SimulateDiskChange
-    )
+        Action::SimulateCheckpoint | Action::SimulateDiskChange | Action::ToggleStagedSaves
+    ) || save_simulation(action)
+}
+
+fn save_simulation(action: Action) -> bool {
+    matches!(action, Action::AdvanceEdit | Action::FinishSave)
 }
 
 fn draft_action(action: Action) -> Option<DraftId> {
@@ -877,6 +949,9 @@ fn choice_kind(action: Action) -> ButtonKind {
         | Action::SimulateCheckpoint
         | Action::SimulateDiskChange
         | Action::SimulateEdit
+        | Action::ToggleStagedSaves
+        | Action::AdvanceEdit
+        | Action::FinishSave
         | Action::Back
         | Action::KeepOne
         | Action::UseDisk
@@ -936,19 +1011,49 @@ fn failure_line(error: &'static str, announce: bool) -> Stateful<Div> {
     feedback_line(error, error, announce)
 }
 
-fn feedback_line(text: &'static str, detail: &'static str, announce: bool) -> Stateful<Div> {
-    let line = div().id("failure");
+fn pending_action_line(action: &'static str, announce: bool) -> Stateful<Div> {
     if announce {
+        feedback_line(action, action, true)
+    } else {
+        div()
+            .id("pending-action")
+            .child(gpui::text!(id = "label", action))
+    }
+}
+
+fn feedback_line(
+    text: impl Into<gpui::SharedString>,
+    detail: impl Into<gpui::SharedString>,
+    announce: bool,
+) -> Stateful<Div> {
+    let line = div().id("failure");
+    let text = text.into();
+    if announce {
+        let detail = detail.into();
         line.role(Role::Status)
-            .aria_label(detail)
+            .aria_label(detail.clone())
             .aria_value(detail)
             .a11y_synthetic_children(|b| {
                 b.parent_node().set_live(gpui::accesskit::Live::Polite);
             })
-            .child(gpui::Text::new_inaccessible(text.into()))
+            .child(gpui::Text::new_inaccessible(text))
     } else {
         line.child(gpui::text!(id = "error", text))
     }
+}
+
+#[test]
+fn gallery_paused_label_is_the_status_and_next_is_plain_text() {
+    use gpui::{Element, accesskit::Node};
+
+    let paused = "Newer edits pending · Close paused";
+    let line = pending_action_line(paused, true);
+    assert_eq!(line.a11y_role(), Some(Role::Status));
+    let mut status = Node::new(Role::Status);
+    line.write_a11y_info(&mut status);
+    assert_eq!(status.label(), Some(paused));
+    assert_eq!(status.value(), Some(paused));
+    assert_eq!(pending_action_line("Next · Close", false).a11y_role(), None);
 }
 
 #[test]

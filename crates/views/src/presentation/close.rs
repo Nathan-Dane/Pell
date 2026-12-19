@@ -11,6 +11,40 @@ enum Destination {
     Open,
 }
 
+fn escape_native_character(c: char) -> bool {
+    // Controls, Unicode format characters, line and paragraph separators,
+    // and default-ignorable characters outside the format category.
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{034F}'
+                | '\u{0600}'..='\u{0605}'
+                | '\u{061C}'
+                | '\u{06DD}'
+                | '\u{070F}'
+                | '\u{0890}'..='\u{0891}'
+                | '\u{08E2}'
+                | '\u{115F}'..='\u{1160}'
+                | '\u{17B4}'..='\u{17B5}'
+                | '\u{180B}'..='\u{180F}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{3164}'
+                | '\u{FE00}'..='\u{FE0F}'
+                | '\u{FEFF}'
+                | '\u{FFA0}'
+                | '\u{FFF0}'..='\u{FFFB}'
+                | '\u{110BD}'
+                | '\u{110CD}'
+                | '\u{13430}'..='\u{1343F}'
+                | '\u{1BCA0}'..='\u{1BCA3}'
+                | '\u{1D173}'..='\u{1D17A}'
+                | '\u{E0000}'..='\u{E0FFF}'
+        )
+}
+
 /// Keep the request from the displayed confirmation, including across redraws.
 /// A new request at the same snapshot has a different identity.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -79,7 +113,9 @@ impl CloseRequest {
     /// Display a native name or path without merging different byte sequences.
     pub fn native_label(value: &OsStr) -> String {
         const PREFIX: &str = r"\!";
-        if let Some(text) = value.to_str() {
+        if let Some(text) = value.to_str()
+            && !text.chars().any(escape_native_character)
+        {
             return if text.starts_with(PREFIX) {
                 format!("{PREFIX}{text}")
             } else {
@@ -91,7 +127,15 @@ impl CloseRequest {
         // payload are doubled, so the payload cannot start with that prefix.
         let mut label = PREFIX.to_owned();
         for chunk in value.as_encoded_bytes().utf8_chunks() {
-            label.push_str(&chunk.valid().replace('\\', r"\\"));
+            for c in chunk.valid().chars() {
+                if c == '\\' {
+                    label.push_str(r"\\");
+                } else if escape_native_character(c) {
+                    write!(label, r"\u{{{:X}}}", u32::from(c)).expect("writing to a String");
+                } else {
+                    label.push(c);
+                }
+            }
             for byte in chunk.invalid() {
                 write!(label, r"\x{byte:02X}").expect("writing to a String");
             }

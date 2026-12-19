@@ -257,6 +257,40 @@ fn leave_identity_distinguishes_invalid_native_bytes_from_each_other_and_literal
 }
 
 #[test]
+fn leave_identity_makes_invisible_formatting_and_controls_visible() {
+    use pell_views::presentation::CloseRequest;
+    use std::ffi::OsStr;
+
+    for (name, expected) in [
+        ("notes.md", "notes.md"),
+        ("no\u{200B}tes.md", r"\!no\u{200B}tes.md"),
+        (r"no\u{200B}tes.md", r"no\u{200B}tes.md"),
+        (r"\!no\u{200B}tes.md", r"\!\!no\u{200B}tes.md"),
+        (
+            "C:\\work\\no\u{202E}tes.md",
+            r"\!C:\\work\\no\u{202E}tes.md",
+        ),
+        (r"C:\work\notes.md", r"C:\work\notes.md"),
+        (
+            "\\\\server\\資料\\Cafe\u{0301}.md",
+            "\\\\server\\資料\\Cafe\u{0301}.md",
+        ),
+        ("notes\n\t\u{7F}.md", r"\!notes\u{A}\u{9}\u{7F}.md"),
+    ] {
+        assert_eq!(CloseRequest::native_label(OsStr::new(name)), expected);
+    }
+
+    let path = Path::new("notes").join("no\u{200B}tes.md");
+    let Some(Opened::Editable(mut p)) = FILES.open(path) else {
+        panic!("current document");
+    };
+    edit(&mut p);
+    let request = p.request_close().expect("dirty document");
+    let (name, _, _) = p.close_item(&request).expect("current identity");
+    assert_eq!(name, r"\!no\u{200B}tes.md");
+}
+
+#[test]
 fn editable_leave_without_save_asks_about_discard() {
     let mut p = Presenter::untitled();
     edit(&mut p);

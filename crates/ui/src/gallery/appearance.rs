@@ -1,7 +1,7 @@
 //! Bind the portable appearance controls to native buttons and surface recipes.
 use super::patterns::{self, Key};
 use crate::{ButtonKind, Host, Palette, Screen, button, modal};
-use gpui::{Context, Div, Role, ScrollHandle, div, prelude::*, px, rgb};
+use gpui::{Context, Div, ElementId, Role, ScrollHandle, Stateful, div, prelude::*, px, rgb};
 use pell_design::appearance::{BorderPolicy, ColorScheme, ElevationPolicy, ShapeProfile, Theme};
 use pell_platform::{Backdrop, Surface};
 use pell_views::presentation::gallery_appearance::{
@@ -129,9 +129,11 @@ impl Host {
         reveal: Option<Key>,
         scroll: &ScrollHandle,
         cx: &Context<Self>,
-    ) -> Div {
+    ) -> Stateful<Div> {
+        let id = (ElementId::from("appearance-group"), group.controls[0].id.0);
         let row = self.gallery_control_group(p, group.controls, reveal, scroll, cx);
         div()
+            .id(id)
             .role(Role::Group)
             .aria_label(group.label)
             .flex()

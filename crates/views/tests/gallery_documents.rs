@@ -11,7 +11,7 @@ fn order(collection: &Collection) -> Vec<DocumentId> {
 #[test]
 fn opening_a_closed_sample_inserts_a_clean_row_and_keeps_background_focus() {
     let mut collection = Collection::new(Sample::Many);
-    collection.mark_harbor_modified();
+    collection.update_harbor_modified("Edited Harbor");
     let close = collection.view().close(HarborNotes).expect("Harbor row");
     assert!(collection.activate(close));
     let discard = collection

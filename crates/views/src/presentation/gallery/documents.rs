@@ -203,8 +203,8 @@ impl Collection {
         true
     }
 
-    /// Record a synthetic edit on the currently displayed Harbor tab.
-    pub fn mark_harbor_modified(&mut self) {
+    /// Compare the accepted synthetic revision with the original Harbor text.
+    pub fn update_harbor_modified(&mut self, text: &str) {
         if self.pending_close.is_none()
             && self.active == Some(DocumentId::HarborNotes)
             && let Some(row) = self
@@ -212,7 +212,7 @@ impl Collection {
                 .iter_mut()
                 .find(|row| row.id == DocumentId::HarborNotes)
         {
-            row.modified = true;
+            row.modified = row.body() != text;
             self.generation = Arc::new(());
         }
     }

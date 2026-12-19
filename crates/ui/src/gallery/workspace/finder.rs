@@ -1006,6 +1006,33 @@ impl Render for FindHint {
 }
 
 #[test]
+fn second_harbor_edit_restores_clean_close() {
+    use super::{Collection, Sample, reading::Command};
+
+    let mut documents = Collection::new(Sample::Single);
+    let mut search = Search::new();
+    search.bind_document(&documents.view(), false);
+    for modified in [true, false] {
+        let target = search
+            .view()
+            .revision_target()
+            .expect("displayed Harbor revision");
+        search
+            .change_reading(Command::Edit(target))
+            .expect("accepted edit");
+        documents.update_harbor_modified(search.view().text());
+        assert_eq!(documents.view().rows()[0].modified, modified);
+    }
+    let close = documents
+        .view()
+        .close(DocumentId::HarborNotes)
+        .expect("clean Harbor close");
+    assert!(documents.activate(close));
+    assert!(documents.view().close_confirmation().is_none());
+    assert!(documents.view().rows().is_empty());
+}
+
+#[test]
 fn reading_state_returns_with_the_tab_and_is_dropped_when_the_tab_closes() {
     use super::reading::Command;
     use super::{Collection, Sample};
@@ -1017,7 +1044,7 @@ fn reading_state_returns_with_the_tab_and_is_dropped_when_the_tab_closes() {
     search.bind_document(&documents.view(), false);
     let edit = search.view().revision_target().expect("Harbor revision");
     assert!(search.change_reading(Command::Edit(edit)).is_some());
-    documents.mark_harbor_modified();
+    documents.update_harbor_modified(search.view().text());
     let edited = search.view().text();
     assert_ne!(original, edited);
     search

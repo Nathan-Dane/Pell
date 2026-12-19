@@ -1,7 +1,8 @@
 use super::{Action, FindControl, Scene, docs};
 use gpui::{
-    Bounds, Canvas, ClickEvent, Div, HighlightStyle, MouseButton, Pixels, ScrollHandle, Stateful,
-    StyledText, TextLayout, UnderlineStyle, canvas, div, fill, point, prelude::*, px, rgb,
+    Bounds, Canvas, ClickEvent, Div, HighlightStyle, MouseButton, Pixels, Point, ScrollHandle,
+    Stateful, StyledText, TextLayout, UnderlineStyle, canvas, div, fill, point, prelude::*, px,
+    rgb,
 };
 use pell_design::appearance::HighlightTone;
 use std::{
@@ -118,14 +119,14 @@ fn compact_warning_reveal_keeps_a_whole_match_line_above_quick_find() {
 #[derive(Default)]
 struct Viewport {
     rendered: Option<Rendered>,
-    last_reported_y: Pixels,
+    last_reported: Point<Pixels>,
     pending: Option<usize>,
     reveal_generation: usize,
 }
 
 struct Rendered {
     paragraphs: Vec<Paragraph>,
-    y: Pixels,
+    position: Point<Pixels>,
     guide: Pixels,
 }
 
@@ -153,6 +154,9 @@ impl Reading {
         let current = self.scroll.offset();
         let horizontal = self.scroll.max_offset().x;
         if horizontal > px(0.) && matches!(key, "left" | "right") {
+            let mut state = self.state.borrow_mut();
+            state.pending = None;
+            state.reveal_generation += 1;
             let step = if key == "left" { px(24.) } else { px(-24.) };
             self.scroll.set_offset(point(
                 (current.x + step).clamp(-horizontal, px(0.)),
@@ -181,15 +185,10 @@ impl Reading {
 
     pub(super) fn take_position(&self) -> Option<usize> {
         let mut state = self.state.borrow_mut();
-        let scroll_y = self.scroll.offset().y;
-        if state.pending.is_some() || scroll_y == state.last_reported_y {
-            return None;
-        }
-        let rendered = state.rendered.as_ref()?;
-        let visible_top = self.scroll.bounds().top() + rendered.guide - (scroll_y - rendered.y);
-        let offset = rendered.position_at(visible_top);
-        state.last_reported_y = scroll_y;
-        offset
+        let position = self.scroll.offset();
+        let offset = state.unreported_position(position, self.scroll.bounds())?;
+        state.last_reported = position;
+        Some(offset)
     }
 
     /// Sibling of the scroller so its paint can use the completed text layouts.
@@ -197,8 +196,9 @@ impl Reading {
         &self,
         paragraphs: Vec<Paragraph>,
         guide: Pixels,
-        match_line: Option<Pixels>,
+        complete_line: bool,
         horizontal: bool,
+        current_match: Option<Range<usize>>,
     ) -> Canvas<()> {
         let scroll = self.scroll.clone();
         let viewport = self.state.clone();
@@ -218,23 +218,46 @@ impl Reading {
                             .position_for_index(offset.saturating_sub(paragraph.source.start))
                     {
                         let bounds = scroll.bounds();
+                        let hit = current_match.as_ref().filter(|hit| {
+                            (offset == hit.start || offset == hit.end)
+                                && paragraph.source.start <= hit.start
+                                && hit.end <= paragraph.source.end
+                        });
+                        let line_height = paragraph.layout.line_height();
+                        let line_y = hit
+                            .and_then(|hit| {
+                                // At a wrap boundary, the byte at the start of the hit can
+                                // map to the trailing edge of the preceding line.
+                                paragraph
+                                    .layout
+                                    .position_for_index(hit.start + 1 - paragraph.source.start)
+                            })
+                            .map_or(at.y, |start| start.y);
                         let target_y = if offset == 0 {
                             px(0.)
                         } else {
                             let delta = reveal_delta(
-                                at.y,
+                                line_y,
                                 bounds.top() + guide,
                                 bounds.bottom(),
-                                match_line,
+                                complete_line.then_some(line_height),
                             );
                             (y + delta).clamp(-scroll.max_offset().y, px(0.))
                         };
                         let target_x = if horizontal {
-                            let x = at.x.clamp(
-                                bounds.left(),
-                                (bounds.right() - px(24.)).max(bounds.left()),
-                            );
-                            (position.x + x - at.x).clamp(-scroll.max_offset().x, px(0.))
+                            let delta = if let Some(hit) = hit
+                                && let Some(start) = paragraph
+                                    .layout
+                                    .position_for_index(hit.start - paragraph.source.start)
+                                && let Some(end) = paragraph
+                                    .layout
+                                    .position_for_index(hit.end - paragraph.source.start)
+                            {
+                                reveal_span_delta(start.x, end.x, bounds.left(), bounds.right())
+                            } else {
+                                bounds.left() - at.x
+                            };
+                            (position.x + delta).clamp(-scroll.max_offset().x, px(0.))
                         } else {
                             position.x
                         };
@@ -251,17 +274,17 @@ impl Reading {
                                     && state.reveal_generation == generation
                                 {
                                     scroll.set_offset(target);
-                                    state.last_reported_y = target_y;
+                                    state.last_reported = target;
                                     window.refresh();
                                 }
                             });
                         }
                     }
-                    state.last_reported_y = y;
+                    state.last_reported = position;
                 }
                 state.rendered = Some(Rendered {
                     paragraphs: paragraphs.clone(),
-                    y,
+                    position,
                     guide,
                 });
             },
@@ -269,19 +292,40 @@ impl Reading {
     }
 }
 
+impl Viewport {
+    fn unreported_position(
+        &self,
+        position: Point<Pixels>,
+        bounds: Bounds<Pixels>,
+    ) -> Option<usize> {
+        let (rendered, at) = self.unreported_point(position, bounds)?;
+        rendered.position_at(at)
+    }
+
+    fn unreported_point(
+        &self,
+        position: Point<Pixels>,
+        bounds: Bounds<Pixels>,
+    ) -> Option<(&Rendered, Point<Pixels>)> {
+        if self.pending.is_some() || position == self.last_reported {
+            return None;
+        }
+        let rendered = self.rendered.as_ref()?;
+        let at = bounds.origin + point(px(0.), rendered.guide) - (position - rendered.position);
+        Some((rendered, at))
+    }
+}
+
 impl Rendered {
-    fn position_at(&self, y: Pixels) -> Option<usize> {
+    fn position_at(&self, at: Point<Pixels>) -> Option<usize> {
         self.paragraphs
             .iter()
             .find_map(|paragraph| {
                 let bounds = paragraph.layout.bounds();
-                if y >= bounds.bottom() {
+                if at.y >= bounds.bottom() {
                     return None;
                 }
-                if y <= bounds.top() {
-                    return Some(paragraph.source.start);
-                }
-                let at = point(bounds.left(), y);
+                let at = point(at.x.max(bounds.left()), at.y.max(bounds.top()));
                 let within = paragraph
                     .layout
                     .index_for_position(at)
@@ -360,20 +404,9 @@ impl Scene<'_, '_> {
             move |bounds, (), window, _| {
                 paint_rail.set(Some(bounds));
                 let state = viewport.borrow();
-                let y = scroll.offset().y;
-                let anchor = if y == state.last_reported_y || state.pending.is_some() {
-                    anchor
-                } else {
-                    state
-                        .rendered
-                        .as_ref()
-                        .and_then(|rendered| {
-                            rendered.position_at(
-                                scroll.bounds().top() + rendered.guide - (y - rendered.y),
-                            )
-                        })
-                        .unwrap_or(anchor)
-                };
+                let anchor = state
+                    .unreported_position(scroll.offset(), scroll.bounds())
+                    .unwrap_or(anchor);
                 let at = |offset| point(bounds.left() + px(10.), marker_y(bounds, length, offset));
                 for hit in painted_hits.iter() {
                     let tone = if hit.current {
@@ -388,7 +421,10 @@ impl Scene<'_, '_> {
                     ));
                 }
                 window.paint_quad(fill(
-                    gpui::Bounds::new(at(anchor), gpui::size(px(5.), px(2.))),
+                    gpui::Bounds::new(
+                        at(anchor) - point(px(7.), px(0.)),
+                        gpui::size(px(5.), px(2.)),
+                    ),
                     rgb(palette.accent),
                 ));
             },
@@ -420,6 +456,11 @@ impl Scene<'_, '_> {
                 }))
             })
     }
+}
+
+fn reveal_span_delta(start: Pixels, end: Pixels, left: Pixels, right: Pixels) -> Pixels {
+    let (start, end) = (start.min(end), start.max(end));
+    left.max(start - (end - right).max(px(0.))) - start
 }
 
 fn marker_y(bounds: Bounds<Pixels>, length: f32, offset: usize) -> Pixels {
@@ -512,8 +553,29 @@ fn marker_click_picks_the_displayed_hit_and_back_restores_the_live_anchor() {
     find.activate(open).expect("open Find");
     let target = find.view().target();
     assert!(find.set_query(&target, "tide"));
+    let pane = Bounds::new(point(px(54.), px(89.)), gpui::size(px(300.), px(180.)));
+    let state = Viewport {
+        rendered: Some(Rendered {
+            paragraphs: Vec::new(),
+            position: point(px(0.), px(0.)),
+            guide: px(0.),
+        }),
+        ..Viewport::default()
+    };
+    assert!(
+        state
+            .unreported_point(point(px(0.), px(0.)), pane)
+            .is_none()
+    );
+    let (_, point_at) = state
+        .unreported_point(point(px(-40.), px(0.)), pane)
+        .expect("horizontal-only pan reported");
+    // Fixed-width ASCII geometry isolates the scroll translation from font shaping.
+    let panned_byte = (f32::from(point_at.x - pane.left()) / 10.) as usize;
+    assert_eq!(point_at.y, pane.top());
+    assert_eq!(panned_byte, 4);
     let viewport = find.begin_viewport_report();
-    assert!(find.record_reading(&viewport, 4, None, Default::default()));
+    assert!(find.record_reading(&viewport, panned_byte, None, Default::default()));
 
     let bounds = Bounds::new(point(px(0.), px(90.)), gpui::size(px(16.), px(250.)));
     let length = find.view().text().len() as f32;
@@ -532,7 +594,29 @@ fn marker_click_picks_the_displayed_hit_and_back_restores_the_live_anchor() {
         Some(second)
     );
     let back = find.view().back().expect("Back to live viewport");
-    assert_eq!(find.activate(back).expect("Back").reveal, Some(4));
+    assert_eq!(find.activate(back).expect("Back").reveal, Some(panned_byte));
+}
+
+#[test]
+fn article_reveal_keeps_visible_lines_still_and_clears_the_popup() {
+    let top = px(97.);
+    let line = px(30.);
+    for bottom in [px(285.), px(530.)] {
+        assert_eq!(reveal_delta(top + px(20.), top, bottom, Some(line)), px(0.));
+        assert_eq!(
+            reveal_delta(bottom - line + px(10.), top, bottom, Some(line)),
+            px(-10.)
+        );
+        assert_eq!(reveal_delta(top - px(8.), top, bottom, Some(line)), px(8.));
+    }
+    for right in [px(285.), px(520.)] {
+        assert_eq!(reveal_span_delta(px(80.), px(110.), px(54.), right), px(0.));
+        assert_eq!(
+            reveal_span_delta(right - px(10.), right + px(20.), px(54.), right),
+            px(-20.)
+        );
+        assert_eq!(reveal_span_delta(px(34.), px(78.), px(54.), right), px(20.));
+    }
 }
 
 #[test]

@@ -860,7 +860,9 @@ impl Host {
                 };
                 scene.sample_commands = false;
                 if editing {
-                    scene.documents.mark_harbor_modified();
+                    scene
+                        .documents
+                        .update_harbor_modified(scene.search.view().text());
                     scene.warning_result_reveal = None;
                     scene.retire_find_field(window, cx);
                     effect.focus = match scene.search.view().surface() {
@@ -1102,7 +1104,8 @@ impl Host {
             && quick
             && !contained
             && px(layout.editor.width()) <= px(pell_design::placement::COMPACT_WIDTH);
-        let reading_bottom = if scene.search.large.is_some() || warning_quick {
+        let large_reading = scene.search.large.is_some();
+        let reading_bottom = {
             let quick_layout = (quick && !contained).then(|| {
                 (
                     crate::surfaces::recipe(p, pell_design::appearance::SurfaceRole::Menu)
@@ -1112,27 +1115,51 @@ impl Host {
                 )
             });
             large::reading_bottom(height, quick_layout)
-        } else {
-            guide
         };
-        let reveal_guide = if warning_quick {
+        let reveal_guide = if !large_reading {
+            px(0.)
+        } else if warning_quick {
             reading::quick_find_reveal_guide(guide, reading_bottom, px(1.57 * reading.text))
         } else {
             guide
         };
-        let reading_height = if warning_quick {
+        let reading_height = if !large_reading || warning_quick {
             reading_bottom.max(px(0.))
         } else {
             height
         };
-        let end_clearance = reading::end_clearance(
-            reading_height,
-            if warning_quick {
-                reveal_guide
-            } else {
-                reading_bottom
-            },
-        );
+        let end_clearance = if large_reading {
+            reading::end_clearance(
+                reading_height,
+                if warning_quick {
+                    reveal_guide
+                } else {
+                    reading_bottom
+                },
+            )
+        } else {
+            px(0.)
+        };
+        let reading_top = if large_reading {
+            px(0.)
+        } else {
+            guide.max(client_start + px(8.))
+        };
+        let unwrapped = !scene.search.wrap;
+        let pane_left = editor_left + if unwrapped { px(reading.left) } else { px(0.) };
+        let pane_right = if unwrapped {
+            (client_width - pane_left - px(reading.width)).max(editor_right)
+        } else {
+            editor_right
+        };
+        let current_match = (!large_reading)
+            .then(|| {
+                scene
+                    .search
+                    .highlights()
+                    .find_map(|(range, current)| current.then_some(range))
+            })
+            .flatten();
         let raw = scene
             .search
             .large
@@ -1149,10 +1176,10 @@ impl Host {
         let page = div()
             .id("workspace-reading")
             .absolute()
-            .left(editor_left)
-            .right(editor_right)
-            .top_0()
-            .bottom(window.viewport_size().height - reading_height)
+            .left(pane_left)
+            .right(pane_right)
+            .top(reading_top)
+            .bottom(window.viewport_size().height - reading_height.max(reading_top))
             .flex()
             .flex_col()
             .overflow_y_scroll()
@@ -1187,9 +1214,11 @@ impl Host {
                 div()
                     .min_w(px(reading.width))
                     .when(scene.search.wrap, |content| content.w(px(reading.width)))
-                    .ml(px(reading.left))
+                    .ml(if unwrapped { px(0.) } else { px(reading.left) })
                     .flex_none()
-                    .pt(raw.as_ref().map_or(guide, |raw| raw.top))
+                    .pt(raw
+                        .as_ref()
+                        .map_or(if large_reading { guide } else { px(0.) }, |raw| raw.top))
                     .child(document),
             )
             .child(div().h(end_clearance).flex_none());
@@ -1202,8 +1231,9 @@ impl Host {
                         .observe(
                             paragraphs,
                             reveal_guide,
-                            warning_quick.then_some(px(1.57 * reading.text)),
-                            !scene.search.wrap,
+                            !large_reading || warning_quick,
+                            unwrapped,
+                            current_match,
                         )
                         .absolute()
                         .size(px(0.)),

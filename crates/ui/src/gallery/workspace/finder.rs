@@ -311,12 +311,7 @@ impl Search {
                     });
                 }
             }
-            Command::Wrap => {
-                self.wrap = !self.wrap;
-                if let Some((hit, _)) = self.highlights().find(|(_, current)| *current) {
-                    anchor = hit.start;
-                }
-            }
+            Command::Wrap => self.wrap = !self.wrap,
             Command::ZoomIn => zoom = zoom.larger(),
             Command::ZoomOut => zoom = zoom.smaller(),
             Command::ResetZoom => zoom = Zoom::default(),
@@ -1011,7 +1006,7 @@ impl Render for FindHint {
 }
 
 #[test]
-fn unwrap_reveals_the_current_hit_after_selecting_a_different_passage() {
+fn wrap_preserves_the_live_anchor_and_current_hit() {
     use super::{Collection, Sample, reading::Command};
 
     let documents = Collection::new(Sample::Single);
@@ -1022,17 +1017,45 @@ fn unwrap_reveals_the_current_hit_after_selecting_a_different_passage() {
     let field = search.view().target();
     assert!(search.finder.set_query(&field, "tide"));
     let hit = search.view().hits().next().expect("Harbor hit");
-    let match_start = hit.range.start;
+    let match_range = hit.range;
     search.activate(hit.select, false).expect("select tide");
+    let wrap_at = |search: &mut Search, anchor| {
+        for expected_wrap in [false, true] {
+            assert_eq!(
+                search
+                    .change_reading(Command::Wrap)
+                    .expect("toggle wrap")
+                    .reveal,
+                Some(anchor)
+            );
+            assert_eq!(search.wrap, expected_wrap);
+            assert_eq!(search.view().anchor(), anchor);
+            assert_eq!(
+                search
+                    .highlights()
+                    .find(|(_, current)| *current)
+                    .map(|(range, _)| range),
+                Some(match_range.clone())
+            );
+        }
+    };
+    wrap_at(&mut search, match_range.start);
+
     search
         .change_reading(Command::SelectPassage)
         .expect("select final paragraph");
-    assert_ne!(search.view().anchor(), match_start);
+    let selected = search.view().reading_state();
+    assert_ne!(selected.anchor(), match_range.start);
+    wrap_at(&mut search, selected.anchor());
     assert_eq!(
-        search.change_reading(Command::Wrap).expect("unwrap").reveal,
-        Some(match_start)
+        search.view().reading_state().selection(),
+        selected.selection()
     );
-    assert!(search.view().reading_state().selection().is_some());
+
+    // A scroll report changes the viewport independently of the selection and hit.
+    search.record_reading(0, selected.selection(), selected.zoom());
+    assert_ne!(search.view().anchor(), selected.anchor());
+    wrap_at(&mut search, 0);
 }
 
 #[test]

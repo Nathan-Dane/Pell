@@ -239,10 +239,23 @@ impl Scene<'_, '_> {
                         .text_center()
                         .child("•"),
                 )
-            })
+            });
+        if self.scene.overflow {
+            return self.tab_frame(row, width, select, close.filter(|_| selected));
+        }
+        let p = self.p;
+        let select = select
+            .tooltip(move |_, cx| cx.new(|_| TabHint(row, p)).into())
             .on_key_down(
                 self.cx
                     .listener(move |host, event: &KeyDownEvent, window, cx| {
+                        if !host
+                            .workspace
+                            .as_ref()
+                            .is_some_and(|scene| scene.accepts(epoch, key))
+                        {
+                            return;
+                        }
                         let stroke = &event.keystroke;
                         let mods = stroke.modifiers;
                         let alt_only = mods.alt
@@ -326,16 +339,22 @@ impl Scene<'_, '_> {
                     host.workspace_action(epoch, key, Action::Decide(decision), window, cx);
                 }
             }));
+        self.tab_frame(row, width, select, close.filter(|_| selected))
+    }
+
+    fn tab_frame(
+        &self,
+        row: Row,
+        width: f32,
+        select: Stateful<Div>,
+        close: Option<Decision>,
+    ) -> Div {
         div()
             .flex()
             .flex_none()
             .w(px(width))
             .child(select)
-            .children(
-                close
-                    .filter(|_| selected)
-                    .map(|decision| self.close(Key::TabClose(row.id), row, decision)),
-            )
+            .children(close.map(|decision| self.close(Key::TabClose(row.id), row, decision)))
     }
 
     pub(super) fn overflow(
@@ -372,6 +391,7 @@ impl Scene<'_, '_> {
         }
         let recipe = surfaces::recipe(self.p, SurfaceRole::Menu);
         let inset = recipe.geometry.inset;
+        let title = docs::open_documents_title(view.rows().len());
         surfaces::paint(div().id("workspace-overflow"), recipe)
             .absolute()
             .left(left)
@@ -379,7 +399,8 @@ impl Scene<'_, '_> {
             .w(width)
             .max_h(height)
             .role(Role::Dialog)
-            .aria_label(docs::OPEN_DOCUMENTS)
+            .aria_label(title.clone())
+            .a11y_synthetic_children(|builder| builder.parent_node().set_modal())
             .block_mouse_except_scroll()
             .overflow_hidden()
             .flex()
@@ -394,7 +415,14 @@ impl Scene<'_, '_> {
                     .gap_2()
                     .h(px(CONTROL_HEIGHT))
                     .flex_none()
-                    .child(crate::heading(docs::OPEN_DOCUMENTS).px_2())
+                    .child(
+                        div()
+                            .id("overflow-title")
+                            .role(Role::Heading)
+                            .aria_level(1)
+                            .px_2()
+                            .child(title),
+                    )
                     .child(dismiss),
             )
             // Keep Dismiss in the fixed header when focus returns from a
@@ -446,18 +474,21 @@ impl Scene<'_, '_> {
                 })),
         );
         let move_button = |key, label: String, glyph: &'static str, decision: Option<Decision>| {
-            decision.map(|decision| {
-                self.button(
-                    key,
-                    docs::OPEN_DOCUMENTS,
-                    controls::ButtonKind::Quiet,
-                    Action::Decide(decision),
-                )
-                .aria_label(label)
+            div()
                 .w(px(CONTROL_HEIGHT))
                 .flex_none()
-                .child(glyph)
-            })
+                .children(decision.map(|decision| {
+                    self.button(
+                        key,
+                        docs::OPEN_DOCUMENTS,
+                        controls::ButtonKind::Quiet,
+                        Action::Decide(decision),
+                    )
+                    .aria_label(label)
+                    .w(px(CONTROL_HEIGHT))
+                    .flex_none()
+                    .child(glyph)
+                }))
         };
         div()
             .id((
@@ -468,13 +499,13 @@ impl Scene<'_, '_> {
             .flex_none()
             .items_center()
             .child(self.action(select, key, Action::Switch(row.id, view.switch(row.id))))
-            .children(move_button(
+            .child(move_button(
                 Key::Earlier(row.id),
                 row.move_earlier_label(),
                 "↑",
                 view.move_earlier(row.id),
             ))
-            .children(move_button(
+            .child(move_button(
                 Key::Later(row.id),
                 row.move_later_label(),
                 "↓",
@@ -484,6 +515,22 @@ impl Scene<'_, '_> {
                 view.close(row.id)
                     .map(|decision| self.close(Key::Close(row.id), row, decision)),
             )
+    }
+}
+
+struct TabHint(Row, Palette);
+
+impl Render for TabHint {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .bg(rgb(self.1.ink))
+            .text_color(rgb(self.1.paper))
+            .text_size(px(LABEL_SIZE))
+            .rounded(px(pell_design::CONTROL_RADIUS))
+            .max_w(px(280.))
+            .px_2()
+            .py_1()
+            .child(self.0.accessible_name())
     }
 }
 

@@ -23,6 +23,7 @@ enum Key {
     TabClose(DocumentId),
     Row(DocumentId),
     Close(DocumentId),
+    SingleClose(DocumentId),
     Earlier(DocumentId),
     Later(DocumentId),
     Sample(Sample),
@@ -48,6 +49,64 @@ enum Destination {
     AfterOverflow,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct Reveal {
+    key: Key,
+    width: Pixels,
+    height: Pixels,
+    scale: f32,
+    epoch: usize,
+}
+
+fn update_reveal(last: &mut Option<Reveal>, next: Option<Reveal>) -> Option<Key> {
+    (std::mem::replace(last, next) != next)
+        .then_some(next)
+        .flatten()
+        .map(|reveal| reveal.key)
+}
+
+fn surface_accepts(confirming: bool, overflow: bool, key: Key) -> bool {
+    if confirming {
+        return matches!(key, Key::Cancel | Key::Discard);
+    }
+    let panel_key = matches!(
+        key,
+        Key::Dismiss | Key::Row(_) | Key::Close(_) | Key::Earlier(_) | Key::Later(_)
+    );
+    if overflow {
+        panel_key
+    } else {
+        !panel_key && !matches!(key, Key::Cancel | Key::Discard)
+    }
+}
+
+fn overflow_focus_keys<'a>(view: &'a View<'_>) -> impl Iterator<Item = Key> + 'a {
+    std::iter::once(Key::Dismiss).chain(view.rows().iter().flat_map(move |row| {
+        let id = row.id;
+        [
+            Some(Key::Row(id)),
+            view.move_earlier(id).map(|_| Key::Earlier(id)),
+            view.move_later(id).map(|_| Key::Later(id)),
+            view.close(id).map(|_| Key::Close(id)),
+        ]
+        .into_iter()
+        .flatten()
+    }))
+}
+
+fn next_overflow_focus(view: &View<'_>, focused: Option<Key>, reverse: bool) -> Key {
+    let keys = overflow_focus_keys(view).collect::<Vec<_>>();
+    let current = keys.iter().position(|key| Some(*key) == focused);
+    let index = if reverse {
+        current
+            .and_then(|i| i.checked_sub(1))
+            .unwrap_or(keys.len() - 1)
+    } else {
+        current.map_or(0, |i| (i + 1) % keys.len())
+    };
+    keys[index]
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Press {
     epoch: usize,
@@ -69,7 +128,7 @@ pub(crate) struct Workspace {
     overflow_anchor: Option<gpui::Pixels>,
     invoking: Option<Key>,
     press: Option<Press>,
-    last_reveal: Option<Key>,
+    last_reveal: Option<Reveal>,
 }
 
 impl Workspace {
@@ -85,6 +144,7 @@ impl Workspace {
                     Key::TabClose(row.id),
                     Key::Row(row.id),
                     Key::Close(row.id),
+                    Key::SingleClose(row.id),
                     Key::Earlier(row.id),
                     Key::Later(row.id),
                 ]
@@ -135,6 +195,36 @@ impl Workspace {
 
     pub(crate) fn clear_press(&mut self) {
         self.press = None;
+    }
+
+    fn focused_key(&self, window: &Window) -> Option<Key> {
+        self.focus
+            .iter()
+            .find_map(|(&key, focus)| focus.is_focused(window).then_some(key))
+    }
+
+    fn accepts(&self, epoch: usize, key: Key) -> bool {
+        epoch == self.epoch
+            && surface_accepts(
+                self.documents.view().close_confirmation().is_some(),
+                self.overflow,
+                key,
+            )
+    }
+
+    pub(crate) fn traverse_overflow(
+        &self,
+        reverse: bool,
+        window: &mut Window,
+        cx: &mut Context<Host>,
+    ) -> bool {
+        let view = self.documents.view();
+        if !self.overflow || view.close_confirmation().is_some() {
+            return false;
+        }
+        let key = next_overflow_focus(&view, self.focused_key(window), reverse);
+        window.focus(&self.focus[&key], cx);
+        true
     }
 
     fn change(&mut self, action: Action, origin: Key) -> bool {
@@ -213,7 +303,7 @@ impl Workspace {
                 Focus::Row(id) if single => {
                     self.invoking = None;
                     self.overflow = false;
-                    Key::Close(id)
+                    Key::SingleClose(id)
                 }
                 Focus::Row(id) => {
                     if !strip.contains(view.rows(), id) {
@@ -240,23 +330,21 @@ impl Workspace {
         if view.close_confirmation().is_some() {
             return None;
         }
+        if self.overflow {
+            return (!self
+                .focused_key(window)
+                .is_some_and(|key| surface_accepts(false, true, key)))
+            .then_some(Key::Dismiss);
+        }
         // A resize can retire the currently focused tab or the overflow trigger.
         let active = view.active()?;
-        if let Some(key) = self
-            .focus
-            .iter()
-            .find_map(|(&key, focus)| focus.is_focused(window).then_some(key))
-        {
+        if let Some(key) = self.focused_key(window) {
             match key {
                 Key::Tab(id) | Key::TabClose(id) if !strip.contains(view.rows(), id) => {
                     return Some(Key::Overflow);
                 }
                 Key::Overflow if !strip.overflow() => {
-                    return Some(if self.overflow {
-                        Key::Dismiss
-                    } else {
-                        Key::Tab(active)
-                    });
+                    return Some(Key::Tab(active));
                 }
                 _ => {}
             }
@@ -268,7 +356,7 @@ impl Workspace {
 fn overflow_return(view: &View<'_>, fit: &pell_design::placement::tabs::Fit) -> Option<Key> {
     use pell_design::placement::tabs::Fit;
     Some(match fit {
-        Fit::Hidden => view.active().map_or(Key::Reset, Key::Close),
+        Fit::Hidden => view.active().map_or(Key::Reset, Key::SingleClose),
         Fit::OverflowOnly | Fit::Visible { overflow: true, .. } => Key::Overflow,
         Fit::Visible {
             overflow: false, ..
@@ -293,7 +381,11 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(scene) = self.workspace.as_mut().filter(|scene| scene.epoch == epoch) else {
+        let Some(scene) = self
+            .workspace
+            .as_mut()
+            .filter(|scene| scene.accepts(epoch, origin))
+        else {
             return;
         };
         if !scene.change(action, origin) {
@@ -333,21 +425,22 @@ impl Host {
             scene.preferred = key;
             window.focus(scene.default_focus(), cx);
         }
+        let bottom = px(60.);
+        let strip_bottom = top + strip.height();
+        let menu_top = strip_bottom + px(6.);
+        let height = (window.viewport_size().height - menu_top - bottom).max(px(0.));
+        let width = room.min(px(530.));
         let revealed = scene
-            .overflow
-            .then(|| {
-                scene
-                    .focus
-                    .iter()
-                    .find_map(|(&key, focus)| focus.is_focused(window).then_some(key))
-            })
-            .flatten();
-        let reveal = if revealed == scene.last_reveal {
-            None
-        } else {
-            revealed
-        };
-        scene.last_reveal = revealed;
+            .focused_key(window)
+            .filter(|_| scene.overflow)
+            .map(|key| Reveal {
+                key,
+                width,
+                height,
+                scale: window.scale_factor(),
+                epoch: scene.epoch,
+            });
+        let reveal = update_reveal(&mut scene.last_reveal, revealed);
         let scene = self.workspace.as_ref().expect("workspace scene");
         let root = application("workspace", p).track_focus(&self.focus);
         let ui = Scene {
@@ -366,15 +459,20 @@ impl Host {
             .iter()
             .copied()
             .find(|row| Some(row.id) == view.active());
-        let bottom = px(60.);
-        let strip_bottom = top + strip.height();
         let page = div()
             .id("workspace-reading")
             .size_full()
+            .flex()
+            .flex_col()
             .overflow_y_scroll()
+            .when(scene.overflow, |page| {
+                page.role(Role::Group)
+                    .a11y_synthetic_children(|builder| builder.parent_node().set_hidden())
+            })
             .child(
                 div()
                     .w_full()
+                    .flex_none()
                     .px(edge.max(px(24.)))
                     .pt(strip_bottom + px(24.))
                     .pb(bottom + px(12.))
@@ -404,29 +502,38 @@ impl Host {
         let root = root
             .child(
                 div()
+                    .id("workspace-tab-layer")
                     .absolute()
                     .left(edge)
                     .top(top)
                     .right(edge)
+                    .when(scene.overflow, |layer| {
+                        layer
+                            .role(Role::Group)
+                            .a11y_synthetic_children(|builder| builder.parent_node().set_hidden())
+                    })
                     .child(strip.render(&ui, &view, window)),
             )
             .child(
                 div()
+                    .id("workspace-samples")
                     .absolute()
                     .bottom(px(12.))
                     .right(edge)
+                    .when(scene.overflow, |layer| {
+                        layer
+                            .role(Role::Group)
+                            .a11y_synthetic_children(|builder| builder.parent_node().set_hidden())
+                    })
                     .child(ui.samples()),
             );
         if scene.overflow {
-            let menu_top = strip_bottom + px(6.);
-            let available = (window.viewport_size().height - menu_top - bottom).max(px(0.));
-            let width = room.min(px(530.));
             // While the trigger is hidden at a wider size, retain its last edge.
             let trailing = scene.overflow_anchor.unwrap_or(edge + room);
             let left = (trailing - width).clamp(edge, edge + (room - width));
             ui.with_escape(
                 root.child(ui.overflow_backdrop(client_start))
-                    .child(ui.overflow(&view, left, menu_top, width, available)),
+                    .child(ui.overflow(&view, left, menu_top, width, height)),
                 Key::Dismiss,
                 Action::DismissOverflow,
             )
@@ -464,6 +571,12 @@ impl Scene<'_, '_> {
 
     fn action(&self, element: Stateful<Div>, key: Key, action: Action) -> Stateful<Div> {
         let epoch = self.scene.epoch;
+        if !self.scene.accepts(epoch, key) {
+            return element
+                .tab_stop(false)
+                .on_a11y_action(gpui::accesskit::Action::Focus, |_, _, _| {})
+                .on_a11y_action(gpui::accesskit::Action::Click, |_, _, _| {});
+        }
         let focus = &self.scene.focus[&key];
         let destination = focus.clone();
         let keyboard_focus = focus.clone();
@@ -476,13 +589,14 @@ impl Scene<'_, '_> {
             .capture_any_mouse_down(self.cx.listener(
                 move |host, event: &gpui::MouseDownEvent, window, _| {
                     if let Some(scene) = &mut host.workspace {
-                        scene.press = (scene.epoch == epoch && event.button == MouseButton::Left)
+                        scene.press = (scene.accepts(epoch, key)
+                            && event.button == MouseButton::Left)
                             .then_some(Press {
                                 epoch,
                                 key,
                                 button: None,
                             });
-                        if scene.epoch != epoch {
+                        if !scene.accepts(epoch, key) {
                             window.prevent_default();
                         }
                     }
@@ -502,7 +616,7 @@ impl Scene<'_, '_> {
                             };
                             scene.press = button
                                 .filter(|_| {
-                                    scene.epoch == epoch
+                                    scene.accepts(epoch, key)
                                         && window.is_window_active()
                                         && !event.keystroke.modifiers.modified()
                                 })
@@ -519,7 +633,7 @@ impl Scene<'_, '_> {
                     if host
                         .workspace
                         .as_ref()
-                        .is_some_and(|scene| scene.epoch == epoch)
+                        .is_some_and(|scene| scene.accepts(epoch, key))
                     {
                         host.workspace.as_mut().expect("workspace scene").press = None;
                         host.tab_navigation = true;
@@ -530,8 +644,14 @@ impl Scene<'_, '_> {
             })
             .on_a11y_action(gpui::accesskit::Action::Click, move |_, window, cx| {
                 let _ = accessible_host.update(cx, |host, cx| {
-                    host.tab_navigation = true;
-                    host.workspace_action(epoch, key, accessible_action.clone(), window, cx);
+                    if host
+                        .workspace
+                        .as_ref()
+                        .is_some_and(|scene| scene.accepts(epoch, key))
+                    {
+                        host.tab_navigation = true;
+                        host.workspace_action(epoch, key, accessible_action.clone(), window, cx);
+                    }
                 });
             })
             .on_click(
@@ -639,7 +759,7 @@ impl Scene<'_, '_> {
         if view.rows().len() == 1
             && let Some(decision) = view.close(row.id)
         {
-            identity = identity.child(self.close(Key::Close(row.id), row, decision));
+            identity = identity.child(self.close(Key::SingleClose(row.id), row, decision));
         }
         div()
             .mx_auto()
@@ -787,4 +907,101 @@ fn overflow_backdrop_starts_after_the_native_caption_and_drag_band() {
             expected
         );
     }
+}
+
+#[test]
+fn overflow_reveals_the_same_row_after_geometry_or_order_changes() {
+    let key = Key::Row(DocumentId::Survey);
+    let initial = Reveal {
+        key,
+        width: px(420.),
+        height: px(260.),
+        scale: 1.,
+        epoch: 4,
+    };
+    let mut previous = None;
+    assert_eq!(update_reveal(&mut previous, Some(initial)), Some(key));
+    assert_eq!(update_reveal(&mut previous, Some(initial)), None);
+    for changed in [
+        Reveal {
+            height: px(130.),
+            ..initial
+        },
+        Reveal {
+            width: px(310.),
+            ..initial
+        },
+        Reveal {
+            scale: 1.25,
+            ..initial
+        },
+        Reveal {
+            epoch: 5,
+            ..initial
+        },
+    ] {
+        assert_eq!(update_reveal(&mut previous, Some(changed)), Some(key));
+        assert_eq!(update_reveal(&mut previous, Some(changed)), None);
+    }
+}
+
+#[test]
+fn overflow_tab_order_wraps_inside_the_panel_and_skips_empty_move_slots() {
+    let collection = Collection::new(Sample::Many);
+    let view = collection.view();
+    let first = DocumentId::HarborNotes;
+    let last = DocumentId::Inventory;
+    assert_eq!(
+        next_overflow_focus(&view, Some(Key::Dismiss), false),
+        Key::Row(first)
+    );
+    assert_eq!(
+        next_overflow_focus(&view, Some(Key::Dismiss), true),
+        Key::Close(last)
+    );
+    assert_eq!(
+        next_overflow_focus(&view, Some(Key::Close(last)), false),
+        Key::Dismiss
+    );
+    assert_eq!(
+        next_overflow_focus(&view, Some(Key::Row(first)), false),
+        Key::Later(first)
+    );
+    assert_eq!(
+        next_overflow_focus(&view, Some(Key::Earlier(last)), false),
+        Key::Close(last)
+    );
+    assert_eq!(
+        next_overflow_focus(&view, Some(Key::Tab(first)), false),
+        Key::Dismiss
+    );
+}
+
+#[test]
+fn overflow_and_dirty_confirmation_accept_only_their_own_actions() {
+    let id = DocumentId::IslandNotes;
+    for key in [
+        Key::Tab(id),
+        Key::TabClose(id),
+        Key::SingleClose(id),
+        Key::Sample(Sample::Single),
+        Key::Overflow,
+    ] {
+        assert!(surface_accepts(false, false, key));
+        assert!(!surface_accepts(false, true, key));
+        assert!(!surface_accepts(true, true, key));
+    }
+    for key in [
+        Key::Row(id),
+        Key::Earlier(id),
+        Key::Later(id),
+        Key::Close(id),
+        Key::Dismiss,
+    ] {
+        assert!(surface_accepts(false, true, key));
+        assert!(!surface_accepts(true, true, key));
+    }
+    assert!(surface_accepts(true, true, Key::Cancel));
+    assert!(surface_accepts(true, true, Key::Discard));
+    assert!(!surface_accepts(false, true, Key::Discard));
 }

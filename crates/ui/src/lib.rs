@@ -349,10 +349,17 @@ impl Render for Host {
                     scene.clear_press();
                 }
                 host.tab_navigation = true;
-                if key.modifiers.shift {
-                    window.focus_prev(cx);
-                } else {
-                    window.focus_next(cx);
+                let reverse = key.modifiers.shift;
+                if !host
+                    .workspace
+                    .as_ref()
+                    .is_some_and(|scene| scene.traverse_overflow(reverse, window, cx))
+                {
+                    if reverse {
+                        window.focus_prev(cx);
+                    } else {
+                        window.focus_next(cx);
+                    }
                 }
                 cx.notify();
                 cx.stop_propagation();

@@ -12,6 +12,9 @@ pub mod documents {
     use super::super::documents::{DocumentId, Row, Sample};
 
     pub const OPEN_DOCUMENTS: &str = "Open documents";
+    pub fn open_documents_title(count: usize) -> String {
+        format!("{OPEN_DOCUMENTS} ({count})")
+    }
     pub const WORKSPACE: &str = "Workspace";
     pub const DISMISS_OVERFLOW: &str = "Close open documents list";
     pub const RESET: &str = "Reset documents";

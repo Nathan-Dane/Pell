@@ -3,6 +3,8 @@
 use super::en::documents as copy;
 use std::sync::Arc;
 
+pub use copy::{EMPTY, OPEN_DOCUMENTS};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DocumentId {
     HarborNotes,
@@ -21,10 +23,35 @@ pub struct Row {
     pub modified: bool,
 }
 
+impl Row {
+    /// Full name shared by the tab strip and the overflow list.
+    pub fn accessible_name(self) -> String {
+        copy::row_name(self)
+    }
+
+    pub fn close_label(self) -> String {
+        copy::close_label(self)
+    }
+
+    pub fn move_earlier_label(self) -> String {
+        copy::move_earlier_label(self)
+    }
+
+    pub fn move_later_label(self) -> String {
+        copy::move_later_label(self)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sample {
     Single,
     Many,
+}
+
+impl Sample {
+    pub fn label(self) -> &'static str {
+        copy::sample_label(self)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -2,6 +2,7 @@ pub mod appearance;
 pub mod documents;
 mod en;
 pub mod find;
+pub mod library;
 pub(crate) mod patterns;
 pub(crate) mod review;
 

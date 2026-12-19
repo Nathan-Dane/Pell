@@ -2,6 +2,8 @@
 //! insets constrain overlays, while editor insets govern scrolling and reveal.
 use crate::{CONTROL_HEIGHT, ISLAND_INSET};
 
+pub mod menu;
+
 pub const EDGE: f32 = 14.;
 pub const TOP: f32 = 11.;
 pub const GROUP: f32 = CONTROL_HEIGHT + 2. * ISLAND_INSET;

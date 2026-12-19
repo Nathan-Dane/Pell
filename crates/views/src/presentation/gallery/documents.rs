@@ -4,8 +4,8 @@ use super::en::documents as copy;
 use std::sync::Arc;
 
 pub use copy::{
-    DISCARD_TITLE, DISMISS_OVERFLOW, EMPTY, OPEN_DOCUMENTS, RESET, WORKSPACE, modified_parent,
-    open_documents_title,
+    DISCARD_TITLE, DISMISS_FILES, DISMISS_OVERFLOW, EMPTY, FILES, OPEN_DOCUMENTS, RESET,
+    RESIZE_FILES, WORKSPACE, modified_parent, open_documents_title,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -31,7 +31,7 @@ impl Row {
         copy::body(self.id)
     }
 
-    /// Full name shared by the tab strip and the overflow list.
+    /// Full name shared by the tab strip, overflow list and Files.
     pub fn accessible_name(self) -> String {
         copy::row_name(self)
     }

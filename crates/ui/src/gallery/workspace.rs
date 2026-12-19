@@ -1,13 +1,15 @@
 //! Native gallery binding for one synthetic document collection.
+mod files;
 mod strip;
 
 use super::super::{
     ButtonKind, Host, Palette, application, button, chrome::Chrome, controls, heading, island,
     modal, viewport,
 };
+use files::{Files, FilesMode};
 use gpui::{
     ClickEvent, Context, Div, FocusHandle, KeyDownEvent, KeyboardButton, MouseButton, Pixels, Role,
-    ScrollHandle, Stateful, Window, div, prelude::*, px, rgb,
+    ScrollHandle, Size, Stateful, Window, div, prelude::*, px, rgb,
 };
 use pell_design::placement::{GROUP, TOP};
 use pell_platform::Caption;
@@ -32,6 +34,10 @@ enum Key {
     Reset,
     Cancel,
     Discard,
+    Files,
+    DismissFiles,
+    FilesReset,
+    Splitter,
 }
 
 #[derive(Clone)]
@@ -42,11 +48,15 @@ enum Action {
     OpenOverflow,
     DismissOverflow,
     Reset,
+    OpenFiles,
+    DismissFiles,
 }
 
 enum Destination {
-    Document(Focus),
+    Document(Focus, Key),
     AfterOverflow,
+    Files,
+    AfterFiles,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -65,23 +75,39 @@ fn update_reveal(last: &mut Option<Reveal>, next: Option<Reveal>) -> Option<Key>
         .map(|reveal| reveal.key)
 }
 
-fn surface_accepts(confirming: bool, overflow: bool, key: Key) -> bool {
+fn surface_accepts(
+    confirming: bool,
+    overflow: bool,
+    files: FilesMode,
+    empty: bool,
+    key: Key,
+) -> bool {
     if confirming {
         return matches!(key, Key::Cancel | Key::Discard);
     }
-    let panel_key = matches!(
-        key,
-        Key::Dismiss | Key::Row(_) | Key::Close(_) | Key::Earlier(_) | Key::Later(_)
-    );
     if overflow {
-        panel_key
-    } else {
-        !panel_key && !matches!(key, Key::Cancel | Key::Discard)
+        return key == Key::Dismiss || collection_row(key);
+    }
+    if collection_row(key) || key == Key::DismissFiles {
+        return files != FilesMode::Closed;
+    }
+    match key {
+        Key::Cancel | Key::Discard | Key::Dismiss => false,
+        Key::Splitter => files == FilesMode::Dock,
+        Key::FilesReset => files != FilesMode::Closed && empty,
+        _ => files != FilesMode::Sheet,
     }
 }
 
-fn overflow_focus_keys<'a>(view: &'a View<'_>) -> impl Iterator<Item = Key> + 'a {
-    std::iter::once(Key::Dismiss).chain(view.rows().iter().flat_map(move |row| {
+fn collection_row(key: Key) -> bool {
+    matches!(
+        key,
+        Key::Row(_) | Key::Close(_) | Key::Earlier(_) | Key::Later(_)
+    )
+}
+
+fn collection_focus_keys<'a>(view: &'a View<'_>, dismiss: Key) -> impl Iterator<Item = Key> + 'a {
+    std::iter::once(dismiss).chain(view.rows().iter().flat_map(move |row| {
         let id = row.id;
         [
             Some(Key::Row(id)),
@@ -94,8 +120,16 @@ fn overflow_focus_keys<'a>(view: &'a View<'_>) -> impl Iterator<Item = Key> + 'a
     }))
 }
 
-fn next_overflow_focus(view: &View<'_>, focused: Option<Key>, reverse: bool) -> Key {
-    let keys = overflow_focus_keys(view).collect::<Vec<_>>();
+fn next_collection_focus(
+    view: &View<'_>,
+    dismiss: Key,
+    focused: Option<Key>,
+    reverse: bool,
+) -> Key {
+    let mut keys = collection_focus_keys(view, dismiss).collect::<Vec<_>>();
+    if dismiss == Key::DismissFiles && view.rows().is_empty() {
+        keys.push(Key::FilesReset);
+    }
     let current = keys.iter().position(|key| Some(*key) == focused);
     let index = if reverse {
         current
@@ -115,8 +149,8 @@ struct Press {
 }
 
 pub(crate) struct Workspace {
-    // Files, Find and commands can project this same collection when added.
     documents: Collection,
+    files: Files,
     sample: Sample,
     overflow: bool,
     epoch: usize,
@@ -129,6 +163,7 @@ pub(crate) struct Workspace {
     invoking: Option<Key>,
     press: Option<Press>,
     last_reveal: Option<Reveal>,
+    geometry: Option<(Size<Pixels>, f32)>,
 }
 
 impl Workspace {
@@ -157,12 +192,17 @@ impl Workspace {
                 Key::Reset,
                 Key::Cancel,
                 Key::Discard,
+                Key::Files,
+                Key::DismissFiles,
+                Key::FilesReset,
+                Key::Splitter,
             ]);
         let focus = keys
             .map(|key| (key, cx.focus_handle().tab_stop(true)))
             .collect();
         Self {
             documents: Collection::new(Sample::Single),
+            files: Files::new(),
             sample: Sample::Single,
             overflow: false,
             epoch: 0,
@@ -175,6 +215,7 @@ impl Workspace {
             invoking: None,
             press: None,
             last_reveal: None,
+            geometry: None,
         }
     }
 
@@ -189,6 +230,7 @@ impl Workspace {
 
     pub(crate) fn interrupt_drag(&mut self, window: &mut Window, cx: &mut Context<Host>) {
         self.clear_press();
+        self.files.resize = None;
         self.drag_epoch += 1;
         cx.stop_active_drag(window);
     }
@@ -204,12 +246,17 @@ impl Workspace {
     }
 
     fn accepts(&self, epoch: usize, key: Key) -> bool {
-        epoch == self.epoch
-            && surface_accepts(
-                self.documents.view().close_confirmation().is_some(),
-                self.overflow,
-                key,
-            )
+        if epoch != self.epoch {
+            return false;
+        }
+        let view = self.documents.view();
+        surface_accepts(
+            view.close_confirmation().is_some(),
+            self.overflow,
+            self.files.mode,
+            view.rows().is_empty(),
+            key,
+        )
     }
 
     pub(crate) fn traverse_overflow(
@@ -219,10 +266,17 @@ impl Workspace {
         cx: &mut Context<Host>,
     ) -> bool {
         let view = self.documents.view();
-        if !self.overflow || view.close_confirmation().is_some() {
+        if view.close_confirmation().is_some() {
             return false;
         }
-        let key = next_overflow_focus(&view, self.focused_key(window), reverse);
+        let dismiss = if self.overflow {
+            Key::Dismiss
+        } else if self.files.mode == FilesMode::Sheet {
+            Key::DismissFiles
+        } else {
+            return false;
+        };
+        let key = next_collection_focus(&view, dismiss, self.focused_key(window), reverse);
         window.focus(&self.focus[&key], cx);
         true
     }
@@ -236,17 +290,24 @@ impl Workspace {
                 if focus == Focus::CancelClose {
                     self.invoking = Some(origin);
                 }
-                self.pending = Some(Destination::Document(focus));
+                let origin = if matches!(origin, Key::Cancel | Key::Discard) {
+                    self.invoking.take().unwrap_or(origin)
+                } else {
+                    origin
+                };
+                self.pending = Some(Destination::Document(focus, origin));
             }
             Action::Switch(id, decision) => {
-                if let Some(decision) = decision {
+                let focus = if let Some(decision) = decision {
                     let Some(focus) = self.documents.activate_with_focus(decision) else {
                         return false;
                     };
-                    self.pending = Some(Destination::Document(focus));
+                    focus
                 } else {
-                    self.pending = Some(Destination::Document(Focus::Row(id)));
-                }
+                    Focus::Row(id)
+                };
+                let origin = if self.overflow { Key::Overflow } else { origin };
+                self.pending = Some(Destination::Document(focus, origin));
                 self.overflow = false;
             }
             Action::Sample(sample) => {
@@ -260,7 +321,7 @@ impl Workspace {
                     .documents
                     .view()
                     .active()
-                    .map(|id| Destination::Document(Focus::Row(id)));
+                    .map(|id| Destination::Document(Focus::Row(id), origin));
             }
             Action::OpenOverflow => {
                 self.overflow = true;
@@ -269,11 +330,19 @@ impl Workspace {
                     .documents
                     .view()
                     .active()
-                    .map(|id| Destination::Document(Focus::Row(id)));
+                    .map(|id| Destination::Document(Focus::Row(id), Key::Dismiss));
             }
             Action::DismissOverflow => {
                 self.overflow = false;
                 self.pending = Some(Destination::AfterOverflow);
+            }
+            Action::OpenFiles => {
+                self.files.open = true;
+                self.pending = Some(Destination::Files);
+            }
+            Action::DismissFiles => {
+                self.files.open = false;
+                self.pending = Some(Destination::AfterFiles);
             }
         }
         self.epoch += 1;
@@ -290,23 +359,42 @@ impl Workspace {
         let view = self.documents.view();
         let single = view.rows().len() == 1;
         if let Some(target) = self.pending.take() {
-            let Destination::Document(target) = target else {
-                return overflow_return(&view, &strip.fit);
+            let (target, origin) = match target {
+                Destination::Document(target, origin) => (target, origin),
+                Destination::AfterOverflow => {
+                    if self.files.mode == FilesMode::Sheet {
+                        return Some(files_focus(&view));
+                    }
+                    return overflow_return(&view, &strip.fit);
+                }
+                Destination::AfterFiles => return Some(Key::Files),
+                Destination::Files => return Some(files_focus(&view)),
             };
             return Some(match target {
                 Focus::CancelClose => Key::Cancel,
                 Focus::Empty => {
-                    self.invoking = None;
                     self.overflow = false;
-                    Key::Reset
+                    if self.files.open {
+                        Key::FilesReset
+                    } else {
+                        Key::Reset
+                    }
+                }
+                Focus::Row(id)
+                    if self.files.open
+                        && !self.overflow
+                        && (collection_row(origin)
+                            || origin == Key::FilesReset
+                            || self.files.mode == FilesMode::Sheet) =>
+                {
+                    files_row_focus(&view, id, origin)
                 }
                 Focus::Row(id) if single => {
-                    self.invoking = None;
                     self.overflow = false;
                     Key::SingleClose(id)
                 }
                 Focus::Row(id) => {
-                    if !strip.contains(view.rows(), id) {
+                    if !strip.contains(view.rows(), id) && self.files.mode != FilesMode::Sheet {
                         self.overflow = true;
                     }
                     let (row, close) = if self.overflow {
@@ -314,16 +402,15 @@ impl Workspace {
                     } else {
                         (Key::Tab(id), Key::TabClose(id))
                     };
-                    self.invoking
-                        .take()
-                        .filter(|key| match *key {
-                            Key::Close(target) => self.overflow && target == id,
-                            Key::TabClose(target) => {
-                                target == id && (self.overflow || view.active() == Some(id))
-                            }
-                            _ => false,
-                        })
-                        .map_or(row, |_| close)
+                    match origin {
+                        Key::Close(target) if self.overflow && target == id => close,
+                        Key::TabClose(target)
+                            if target == id && (self.overflow || view.active() == Some(id)) =>
+                        {
+                            close
+                        }
+                        _ => row,
+                    }
                 }
             });
         }
@@ -333,8 +420,15 @@ impl Workspace {
         if self.overflow {
             return (!self
                 .focused_key(window)
-                .is_some_and(|key| surface_accepts(false, true, key)))
+                .is_some_and(|key| self.accepts(self.epoch, key)))
             .then_some(Key::Dismiss);
+        }
+        if self.files.mode == FilesMode::Sheet
+            && !self
+                .focused_key(window)
+                .is_some_and(|key| self.accepts(self.epoch, key))
+        {
+            return Some(files_focus(&view));
         }
         // A resize can retire the currently focused tab or the overflow trigger.
         let active = view.active()?;
@@ -350,6 +444,19 @@ impl Workspace {
             }
         }
         None
+    }
+}
+
+fn files_focus(view: &View<'_>) -> Key {
+    view.active().map_or(Key::FilesReset, Key::Row)
+}
+
+fn files_row_focus(view: &View<'_>, id: DocumentId, origin: Key) -> Key {
+    match origin {
+        Key::Earlier(target) if target == id && view.move_earlier(id).is_some() => origin,
+        Key::Later(target) if target == id && view.move_later(id).is_some() => origin,
+        Key::Close(target) if target == id => origin,
+        _ => Key::Row(id),
     }
 }
 
@@ -415,10 +522,27 @@ impl Host {
         } else {
             client_start + px(6.)
         };
-        let room = (window.viewport_size().width - 2. * edge).max(px(0.));
+        let client_width = window.viewport_size().width;
         let scene = self.workspace.as_mut().expect("workspace scene");
+        let layout = scene.files.layout(client_width);
+        let geometry = Some((window.viewport_size(), window.scale_factor()));
+        let changed_geometry = std::mem::replace(&mut scene.geometry, geometry) != geometry;
+        if scene.files.update_mode(&layout) || changed_geometry {
+            scene.epoch += 1;
+            scene.interrupt_drag(window, cx);
+        }
+        let trigger_space = if layout.leading.is_some() {
+            px(0.)
+        } else {
+            files::trigger_space()
+        };
+        let editor_left = px(layout.editor.start);
+        let editor_right = client_width - px(layout.editor.end);
+        let tab_left = editor_left + edge + trigger_space;
+        let tab_right = editor_right + edge + trigger_space;
+        let room = (client_width - tab_left - tab_right).max(px(0.));
         let strip = Strip::measure(&scene.documents.view(), p, room, window);
-        if let Some(trailing) = strip.overflow_trailing(edge, room) {
+        if let Some(trailing) = strip.overflow_trailing(tab_left, room) {
             scene.overflow_anchor = Some(trailing);
         }
         if let Some(key) = scene.resolve_focus(&strip, window) {
@@ -426,16 +550,24 @@ impl Host {
             window.focus(scene.default_focus(), cx);
         }
         let bottom = px(60.);
-        let strip_bottom = top + strip.height();
+        let strip_bottom = top + strip.height().max(files::trigger_height(p));
         let menu_top = strip_bottom + px(6.);
         let height = (window.viewport_size().height - menu_top - bottom).max(px(0.));
-        let width = room.min(px(530.));
+        let popup_left = editor_left + edge;
+        let popup_room = (px(layout.editor.width()) - 2. * edge).max(px(0.));
+        let width = popup_room.min(px(530.));
+        let files_bounds = layout.leading.or(layout.sheet.map(|sheet| sheet.bounds));
+        let contained = scene.overflow || scene.files.mode == FilesMode::Sheet;
         let revealed = scene
             .focused_key(window)
-            .filter(|_| scene.overflow)
+            .filter(|key| collection_row(*key))
             .map(|key| Reveal {
                 key,
-                width,
+                width: if scene.overflow {
+                    width
+                } else {
+                    files_bounds.map_or(px(0.), |bounds| px(bounds.width()))
+                },
                 height,
                 scale: window.scale_factor(),
                 epoch: scene.epoch,
@@ -461,11 +593,15 @@ impl Host {
             .find(|row| Some(row.id) == view.active());
         let page = div()
             .id("workspace-reading")
-            .size_full()
+            .absolute()
+            .left(editor_left)
+            .right(editor_right)
+            .top_0()
+            .bottom_0()
             .flex()
             .flex_col()
             .overflow_y_scroll()
-            .when(scene.overflow, |page| {
+            .when(contained, |page| {
                 page.role(Role::Group)
                     .a11y_synthetic_children(|builder| builder.parent_node().set_hidden())
             })
@@ -504,23 +640,24 @@ impl Host {
                 div()
                     .id("workspace-tab-layer")
                     .absolute()
-                    .left(edge)
+                    .left(tab_left)
                     .top(top)
-                    .right(edge)
-                    .when(scene.overflow, |layer| {
+                    .right(tab_right)
+                    .when(contained, |layer| {
                         layer
                             .role(Role::Group)
                             .a11y_synthetic_children(|builder| builder.parent_node().set_hidden())
                     })
                     .child(strip.render(&ui, &view, window)),
             )
+            .when(!contained, |root| root.child(ui.files_trigger(edge, top)))
             .child(
                 div()
                     .id("workspace-samples")
                     .absolute()
                     .bottom(px(12.))
                     .right(edge)
-                    .when(scene.overflow, |layer| {
+                    .when(contained, |layer| {
                         layer
                             .role(Role::Group)
                             .a11y_synthetic_children(|builder| builder.parent_node().set_hidden())
@@ -529,14 +666,29 @@ impl Host {
             );
         if scene.overflow {
             // While the trigger is hidden at a wider size, retain its last edge.
-            let trailing = scene.overflow_anchor.unwrap_or(edge + room);
-            let left = (trailing - width).clamp(edge, edge + (room - width));
+            let trailing = scene.overflow_anchor.unwrap_or(popup_left + popup_room);
+            let left = (trailing - width).clamp(popup_left, popup_left + (popup_room - width));
             ui.with_escape(
-                root.child(ui.overflow_backdrop(client_start))
+                root.child(ui.popup_backdrop(client_start, Key::Dismiss, Action::DismissOverflow))
                     .child(ui.overflow(&view, left, menu_top, width, height)),
                 Key::Dismiss,
                 Action::DismissOverflow,
             )
+        } else if let Some(bounds) = files_bounds {
+            let sheet = scene.files.mode == FilesMode::Sheet;
+            let root = root.when(sheet, |root| {
+                root.child(ui.popup_backdrop(client_start, Key::DismissFiles, Action::DismissFiles))
+            });
+            let panel = ui.files_panel(&view, bounds, menu_top, height, edge, window);
+            if sheet {
+                ui.with_escape(root.child(panel), Key::DismissFiles, Action::DismissFiles)
+            } else {
+                ui.track_resize(root.child(ui.with_escape(
+                    panel,
+                    Key::DismissFiles,
+                    Action::DismissFiles,
+                )))
+            }
         } else {
             root
         }
@@ -552,7 +704,7 @@ struct Scene<'a, 'b> {
 }
 
 impl Scene<'_, '_> {
-    fn overflow_backdrop(&self, top: Pixels) -> Div {
+    fn popup_backdrop(&self, top: Pixels, key: Key, action: Action) -> Div {
         let epoch = self.scene.epoch;
         div()
             .absolute()
@@ -565,7 +717,7 @@ impl Scene<'_, '_> {
                 // Consume the press before a tab or its Close button can arm.
                 window.prevent_default();
                 cx.stop_propagation();
-                host.workspace_action(epoch, Key::Dismiss, Action::DismissOverflow, window, cx);
+                host.workspace_action(epoch, key, action.clone(), window, cx);
             }))
     }
 
@@ -952,27 +1104,27 @@ fn overflow_tab_order_wraps_inside_the_panel_and_skips_empty_move_slots() {
     let first = DocumentId::HarborNotes;
     let last = DocumentId::Inventory;
     assert_eq!(
-        next_overflow_focus(&view, Some(Key::Dismiss), false),
+        next_collection_focus(&view, Key::Dismiss, Some(Key::Dismiss), false),
         Key::Row(first)
     );
     assert_eq!(
-        next_overflow_focus(&view, Some(Key::Dismiss), true),
+        next_collection_focus(&view, Key::Dismiss, Some(Key::Dismiss), true),
         Key::Close(last)
     );
     assert_eq!(
-        next_overflow_focus(&view, Some(Key::Close(last)), false),
+        next_collection_focus(&view, Key::Dismiss, Some(Key::Close(last)), false),
         Key::Dismiss
     );
     assert_eq!(
-        next_overflow_focus(&view, Some(Key::Row(first)), false),
+        next_collection_focus(&view, Key::Dismiss, Some(Key::Row(first)), false),
         Key::Later(first)
     );
     assert_eq!(
-        next_overflow_focus(&view, Some(Key::Earlier(last)), false),
+        next_collection_focus(&view, Key::Dismiss, Some(Key::Earlier(last)), false),
         Key::Close(last)
     );
     assert_eq!(
-        next_overflow_focus(&view, Some(Key::Tab(first)), false),
+        next_collection_focus(&view, Key::Dismiss, Some(Key::Tab(first)), false),
         Key::Dismiss
     );
 }
@@ -980,6 +1132,9 @@ fn overflow_tab_order_wraps_inside_the_panel_and_skips_empty_move_slots() {
 #[test]
 fn overflow_and_dirty_confirmation_accept_only_their_own_actions() {
     let id = DocumentId::IslandNotes;
+    let accepts = |confirming, overflow, key| {
+        surface_accepts(confirming, overflow, FilesMode::Closed, false, key)
+    };
     for key in [
         Key::Tab(id),
         Key::TabClose(id),
@@ -987,9 +1142,9 @@ fn overflow_and_dirty_confirmation_accept_only_their_own_actions() {
         Key::Sample(Sample::Single),
         Key::Overflow,
     ] {
-        assert!(surface_accepts(false, false, key));
-        assert!(!surface_accepts(false, true, key));
-        assert!(!surface_accepts(true, true, key));
+        assert!(accepts(false, false, key));
+        assert!(!accepts(false, true, key));
+        assert!(!accepts(true, true, key));
     }
     for key in [
         Key::Row(id),
@@ -998,10 +1153,133 @@ fn overflow_and_dirty_confirmation_accept_only_their_own_actions() {
         Key::Close(id),
         Key::Dismiss,
     ] {
-        assert!(surface_accepts(false, true, key));
-        assert!(!surface_accepts(true, true, key));
+        assert!(accepts(false, true, key));
+        assert!(!accepts(true, true, key));
     }
-    assert!(surface_accepts(true, true, Key::Cancel));
-    assert!(surface_accepts(true, true, Key::Discard));
-    assert!(!surface_accepts(false, true, Key::Discard));
+    assert!(accepts(true, true, Key::Cancel));
+    assert!(accepts(true, true, Key::Discard));
+    assert!(!accepts(false, true, Key::Discard));
+}
+
+#[test]
+fn files_sheet_contains_actions_but_the_dock_coexists_with_the_strip() {
+    let row = Key::Row(DocumentId::IslandNotes);
+    let tab = Key::Tab(DocumentId::IslandNotes);
+    for (mode, tab_available, splitter_available) in [
+        (FilesMode::Dock, true, true),
+        (FilesMode::Sheet, false, false),
+    ] {
+        assert!(surface_accepts(false, false, mode, false, row));
+        assert_eq!(
+            surface_accepts(false, false, mode, false, tab),
+            tab_available
+        );
+        assert_eq!(
+            surface_accepts(false, false, mode, false, Key::Splitter),
+            splitter_available
+        );
+        assert!(!surface_accepts(false, false, mode, false, Key::FilesReset));
+        assert!(!surface_accepts(
+            false,
+            true,
+            mode,
+            false,
+            Key::DismissFiles
+        ));
+        assert!(!surface_accepts(true, false, mode, false, row));
+    }
+}
+
+#[test]
+fn the_empty_files_sheet_keeps_reset_in_both_tab_directions() {
+    let mut documents = Collection::new(Sample::Single);
+    let close = documents
+        .view()
+        .close(DocumentId::HarborNotes)
+        .expect("single document");
+    assert!(documents.activate(close));
+    let view = documents.view();
+    assert_eq!(files_focus(&view), Key::FilesReset);
+    assert!(surface_accepts(
+        false,
+        false,
+        FilesMode::Sheet,
+        true,
+        Key::FilesReset
+    ));
+    assert!(!surface_accepts(
+        false,
+        false,
+        FilesMode::Sheet,
+        true,
+        Key::Reset
+    ));
+    for reverse in [false, true] {
+        assert_eq!(
+            next_collection_focus(&view, Key::DismissFiles, Some(Key::FilesReset), reverse),
+            Key::DismissFiles
+        );
+        assert_eq!(
+            next_collection_focus(&view, Key::DismissFiles, Some(Key::DismissFiles), reverse),
+            Key::FilesReset
+        );
+    }
+}
+
+#[test]
+fn files_focus_tracks_the_document_through_reorder_and_dirty_close() {
+    use DocumentId::{HarborNotes, IslandNotes};
+
+    let mut documents = Collection::new(Sample::Many);
+    let move_up = documents
+        .view()
+        .move_earlier(IslandNotes)
+        .expect("adjacent duplicate");
+    assert_eq!(
+        documents.activate_with_focus(move_up),
+        Some(Focus::Row(IslandNotes))
+    );
+    assert_eq!(
+        files_row_focus(&documents.view(), IslandNotes, Key::Earlier(IslandNotes)),
+        Key::Row(IslandNotes)
+    );
+    assert_eq!(documents.view().active(), Some(HarborNotes));
+
+    let close_key = Key::Close(IslandNotes);
+    let close = documents
+        .view()
+        .close(IslandNotes)
+        .expect("dirty duplicate");
+    assert_eq!(
+        documents.activate_with_focus(close.clone()),
+        Some(Focus::CancelClose)
+    );
+    let confirmation = documents
+        .view()
+        .close_confirmation()
+        .expect("pending close");
+    assert_eq!(
+        documents.activate_with_focus(confirmation.cancel),
+        Some(Focus::Row(IslandNotes))
+    );
+    assert_eq!(
+        files_row_focus(&documents.view(), IslandNotes, close_key),
+        close_key
+    );
+    assert!(!documents.activate(close));
+
+    let close = documents.view().close(IslandNotes).expect("fresh close");
+    assert!(documents.activate(close));
+    let confirmation = documents
+        .view()
+        .close_confirmation()
+        .expect("pending close");
+    assert_eq!(
+        documents.activate_with_focus(confirmation.discard),
+        Some(Focus::Row(HarborNotes))
+    );
+    assert_eq!(
+        files_row_focus(&documents.view(), HarborNotes, close_key),
+        Key::Row(HarborNotes)
+    );
 }

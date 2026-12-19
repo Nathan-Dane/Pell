@@ -376,19 +376,7 @@ impl Scene<'_, '_> {
             .flex_none()
             .child("×");
         let scroll = &self.scene.scroll;
-        let mut rows = div().flex().flex_col().flex_none().gap(px(2.));
-        for (index, row) in view.rows().iter().copied().enumerate() {
-            let keys = [
-                Key::Row(row.id),
-                Key::Earlier(row.id),
-                Key::Later(row.id),
-                Key::Close(row.id),
-            ];
-            if self.reveal.is_some_and(|key| keys.contains(&key)) {
-                rows = crate::gallery::patterns::reveal_control(rows, index, scroll);
-            }
-            rows = rows.child(self.overflow_row(view, row));
-        }
+        let rows = self.collection_rows(view, scroll, false);
         let recipe = surfaces::recipe(self.p, SurfaceRole::Menu);
         let inset = recipe.geometry.inset;
         let title = docs::open_documents_title(view.rows().len());
@@ -438,7 +426,33 @@ impl Scene<'_, '_> {
             )
     }
 
-    fn overflow_row(&self, view: &View<'_>, row: Row) -> Stateful<Div> {
+    pub(super) fn collection_rows(
+        &self,
+        view: &View<'_>,
+        scroll: &gpui::ScrollHandle,
+        files: bool,
+    ) -> Div {
+        let mut rows = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap(px(if files { 4. } else { 2. }));
+        for (index, row) in view.rows().iter().copied().enumerate() {
+            let keys = [
+                Key::Row(row.id),
+                Key::Earlier(row.id),
+                Key::Later(row.id),
+                Key::Close(row.id),
+            ];
+            if self.reveal.is_some_and(|key| keys.contains(&key)) {
+                rows = crate::gallery::patterns::reveal_control(rows, index, scroll);
+            }
+            rows = rows.child(self.collection_row(view, row, files));
+        }
+        rows
+    }
+
+    fn collection_row(&self, view: &View<'_>, row: Row, files: bool) -> Stateful<Div> {
         let active = Some(row.id) == view.active();
         let key = Key::Row(row.id);
         let focus = &self.scene.focus[&key];
@@ -458,7 +472,8 @@ impl Scene<'_, '_> {
         )
         .aria_label(row.accessible_name())
         .aria_selected(active)
-        .flex_1()
+        .when(files, |select| select.w_full().flex_none())
+        .when(!files, |select| select.flex_1())
         .justify_start()
         .whitespace_normal()
         .child(
@@ -490,15 +505,10 @@ impl Scene<'_, '_> {
                     .child(glyph)
                 }))
         };
-        div()
-            .id((
-                gpui::SharedString::from(format!("overflow-row-{:?}", row.id)),
-                self.scene.epoch,
-            ))
+        let actions = div()
             .flex()
             .flex_none()
-            .items_center()
-            .child(self.action(select, key, Action::Switch(row.id, view.switch(row.id))))
+            .justify_end()
             .child(move_button(
                 Key::Earlier(row.id),
                 row.move_earlier_label(),
@@ -514,7 +524,26 @@ impl Scene<'_, '_> {
             .children(
                 view.close(row.id)
                     .map(|decision| self.close(Key::Close(row.id), row, decision)),
-            )
+            );
+        div()
+            .id((
+                gpui::SharedString::from(format!("collection-row-{:?}", row.id)),
+                self.scene.epoch,
+            ))
+            .flex()
+            .flex_none()
+            .when(files, |row| {
+                surfaces::paint(row, surfaces::recipe(self.p, SurfaceRole::Card))
+                    .flex_col()
+                    .p(px(2.))
+            })
+            .when(!files, |row| row.items_center())
+            .child(self.action(
+                select.min_w_0(),
+                key,
+                Action::Switch(row.id, view.switch(row.id)),
+            ))
+            .child(actions)
     }
 }
 

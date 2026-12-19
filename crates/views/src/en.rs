@@ -29,8 +29,13 @@ pub const SCROLL_LEAVE_DETAILS: &str = "Scroll file details · Page Up / Page Do
 pub const CANCEL: &str = "Cancel";
 pub const DISCARD: &str = "Discard";
 
-pub const READ_ONLY: &str = "Source · Read only";
-pub const EDIT_COPY: &str = "Edit a temporary copy";
+pub const READ_ONLY: &str = "Read-only";
+pub const EDIT_COPY: &str = "Edit a copy";
+pub const INSPECTION_COPY: &str = "Edits apply to a separate copy.";
+pub const INSPECTION_PAGED: &str = "Source exceeds the editable size limit.";
+pub const INSPECTION_RAW: &str = "Source contains raw bytes.";
+pub const INSPECTION_RESTRICTED: &str = "Source cannot be edited as text.";
+pub const INSPECTION_REASON: &str = "Inspecting the original source.";
 pub const COPY_NOTICE: &str = "Save As to keep a copy · No recovery";
 pub const COPY_TITLE: &str = "Source · Temporary copy";
 pub const COPY_EDITOR: &str = "Temporary copy source editor";
@@ -49,6 +54,10 @@ pub const NEXT: &str = "Next";
 pub const RAW: &str = "Raw bytes (hex)";
 pub const TEXT: &str = "Text";
 pub const MIXED: &str = "Source with raw bytes";
+
+pub fn inspection_title(name: &str) -> String {
+    format!("{name} · {READ_ONLY} — Pell")
+}
 
 pub fn range(start: u64, end: u64, hint: Option<&str>) -> String {
     match hint {
@@ -122,6 +131,7 @@ pub mod file {
     pub const DRAFT: &str = "Unsaved draft";
     pub const NO_DESTINATION: &str = "No saved destination";
     pub const DESTINATION: &str = "Saved destination";
+    pub const SOURCE_PATH: &str = "Source path";
     pub const DETAILS: &str = "File details";
     pub const BACK: &str = "Back";
     pub const NEW: &str = "New note";

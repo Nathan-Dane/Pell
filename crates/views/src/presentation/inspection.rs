@@ -1,4 +1,5 @@
-use super::{Action, Control, Intent, Presenter, State, en};
+use super::{Action, Control, Intent, Presenter, State, en, files::FileDetails};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -76,13 +77,16 @@ pub struct Inspection {
     read: Option<Read>,
     result: Option<Result<InspectedPage, ReadError>>,
     extension_hint: Option<&'static str>,
+    path: Option<PathBuf>,
 }
 
 pub struct InspectionView<'a> {
     pub edit_copy: Option<(Control, &'static str)>,
     pub title: &'static str,
+    pub reason: &'static str,
     pub navigation: [Control; 2],
     pub status: String,
+    pub failed: bool,
     pub spans: &'a [SourceSpan],
     pub text_label: &'static str,
     pub mixed_label: &'static str,
@@ -119,7 +123,17 @@ impl Inspection {
             read: Some(Box::new(read)),
             result: None,
             extension_hint: None,
+            path: None,
         }
+    }
+
+    pub fn with_path(mut self, path: PathBuf) -> Self {
+        self.path = Some(path);
+        self
+    }
+
+    pub fn file_details(&self) -> Option<FileDetails<'_>> {
+        self.path.as_deref().map(FileDetails::inspection)
     }
 
     pub fn with_extension_hint(mut self, hint: Option<&'static str>) -> Self {
@@ -172,6 +186,7 @@ impl Inspection {
         let presenter = copy.take()?;
         self.ticket = ticket();
         self.read = None;
+        self.path = None;
         Some(presenter)
     }
 
@@ -219,6 +234,20 @@ impl Inspection {
                 }),
             )
         };
+        let reason = match &self.result {
+            Some(Ok((_, Some(_)))) => en::INSPECTION_REASON,
+            Some(Ok((page, _))) if page.more || self.index > 0 => en::INSPECTION_PAGED,
+            Some(Ok((page, _)))
+                if page
+                    .spans
+                    .iter()
+                    .any(|span| matches!(span, SourceSpan::Raw(_))) =>
+            {
+                en::INSPECTION_RAW
+            }
+            Some(Ok(_)) => en::INSPECTION_RESTRICTED,
+            _ => en::INSPECTION_REASON,
+        };
         InspectionView {
             edit_copy: self.result.as_ref().and_then(|result| {
                 result.as_ref().ok()?.1.as_ref()?;
@@ -229,15 +258,17 @@ impl Inspection {
                         State::Normal,
                         Some(Action::EditCopy(self.ticket)),
                     ),
-                    en::COPY_NOTICE,
+                    en::INSPECTION_COPY,
                 ))
             }),
             title: en::READ_ONLY,
+            reason,
             navigation: [
                 button("previous", en::PREVIOUS, previous),
                 button("next", en::NEXT, next),
             ],
             status,
+            failed: matches!(self.result, Some(Err(_))),
             spans,
             text_label: en::TEXT,
             raw_label: en::RAW,
@@ -250,6 +281,38 @@ impl Inspection {
 mod tests {
     use super::*;
     use pell_actions::EDITABLE_LIMIT;
+
+    #[test]
+    fn named_inspection_retains_escaped_identity_through_read_failure() {
+        let parent = PathBuf::from("parent");
+        let path = parent.join("note\u{202E}.txt");
+        let mut inspection = Inspection::new(|_| Err(ReadError::Changed)).with_path(path.clone());
+        let loading = inspection.present();
+        assert_eq!(loading.status, en::LOADING);
+        assert!(!loading.failed);
+
+        let result = inspection.take_read().expect("initial read").execute();
+        assert!(inspection.deliver(result));
+        let view = inspection.present();
+        assert_eq!(view.title, en::READ_ONLY);
+        assert_eq!(view.status, en::CHANGED);
+        assert!(view.failed);
+        assert!(view.edit_copy.is_none());
+        assert!(
+            view.navigation
+                .iter()
+                .all(|action| action.activation.is_none())
+        );
+
+        let details = inspection.file_details().expect("source identity");
+        assert_eq!(details.identity.name, r"\!note\u{202E}.txt");
+        assert_eq!(details.origin().as_deref(), Some("parent"));
+        assert_eq!(details.state(), en::READ_ONLY);
+        assert_eq!(
+            details.destination_label(),
+            super::super::CloseRequest::native_label(path.as_os_str())
+        );
+    }
 
     #[test]
     fn matching_text_and_copy_payload_with_controls_stays_read_only() {

@@ -419,6 +419,11 @@ fn reverse_reads_keep_only_the_selected_destination_and_generation() {
         panic!("current read")
     };
     assert_eq!(i.present().spans, &[SourceSpan::Text("new".into())]);
+    let details = i.file_details().expect("selected source identity");
+    assert_eq!(details.identity.name, "new");
+    assert_eq!(details.destination_label(), "new");
+    assert_eq!(details.state(), "Read-only");
+    assert!(!details.identity.modified);
     assert!(old.execute(FILES).finish(2, path, source).is_none());
     assert!(matches!(
         job(3, source, false, "old")

@@ -110,9 +110,13 @@ pub(super) fn fit_metrics(required: f32, additions: [f32; 2], fits: impl Fn(f32)
 }
 
 fn label_width(window: &Window, text: SharedString, run: TextRun) -> f32 {
+    text_width(window, text, run, LABEL_SIZE)
+}
+
+fn text_width(window: &Window, text: SharedString, run: TextRun, size: f32) -> f32 {
     window
         .text_system()
-        .shape_line(text, px(LABEL_SIZE), &[run], None)
+        .shape_line(text, px(size), &[run], None)
         .width
         .ceil()
         .into()
@@ -126,6 +130,102 @@ fn label_height(window: &Window, text: SharedString, run: TextRun, width: f32) -
         .iter()
         .map(|line| line.size(px(LINE_HEIGHT)).height)
         .sum()
+}
+
+pub(crate) fn inspection_notice(
+    window: &Window,
+    p: Palette,
+    heading: String,
+    message: String,
+    failed: bool,
+    tools: impl Iterator<Item = &'static str>,
+) -> (LowerLayout, Div) {
+    let style = window.text_style();
+    let width_of =
+        |text: &SharedString| label_width(window, text.clone(), style.to_run(text.len()));
+    let tools_width = tools
+        .enumerate()
+        .map(|(index, label)| {
+            let label_width = text_width(
+                window,
+                label.into(),
+                style.to_run(label.len()),
+                pell_design::LABEL_SIZE,
+            );
+            let button = (label_width + crate::controls::BUTTON_HORIZONTAL_INSET)
+                .max(pell_design::CONTROL_HEIGHT);
+            button + if index == 0 { 0. } else { crate::BUTTON_GAP }
+        })
+        .sum::<f32>()
+        + 2. * ISLAND_INSET;
+    let labels: [SharedString; 2] = [heading.into(), message.into()];
+    let width = labels.iter().map(width_of).fold(0., f32::max);
+    let mut layout = inspection_lower(window.viewport_size().width.into(), tools_width, width);
+    let Some(status) = layout.status else {
+        return (layout, div());
+    };
+    let available = (status.document.width - 2. * ROW_PAD).max(1.);
+    let height: Pixels = labels
+        .iter()
+        .map(|text| label_height(window, text.clone(), style.to_run(text.len()), available))
+        .sum();
+    grow_document(&mut layout, height.into());
+    let status = layout.status.expect("visible inspection notice");
+    let [heading, message] = labels;
+    let announcement = format!("{heading} {message}");
+    let notice = status_shell(p)
+        .absolute()
+        .left(px(status.shell.left))
+        .bottom(px(status.shell.bottom))
+        .w(px(status.shell.width))
+        .h(px(status.shell.height))
+        .text_size(px(LABEL_SIZE))
+        .line_height(px(LINE_HEIGHT))
+        .child(
+            row(status.document, status.shell)
+                .id("inspection-status")
+                .role(Role::Status)
+                .aria_label(announcement)
+                .a11y_synthetic_children(|builder| {
+                    builder
+                        .parent_node()
+                        .set_live(gpui::accesskit::Live::Polite);
+                })
+                .flex()
+                .flex_col()
+                .items_end()
+                .text_right()
+                .child(
+                    div()
+                        .max_w_full()
+                        .text_color(rgb(p.ink))
+                        .child(gpui::Text::new_inaccessible(heading)),
+                )
+                .child(
+                    div()
+                        .max_w_full()
+                        .text_color(rgb(if failed { p.danger } else { p.quiet }))
+                        .child(gpui::Text::new_inaccessible(message)),
+                ),
+        );
+    (layout, notice)
+}
+
+fn inspection_lower(client_width: f32, tools_width: f32, notice_width: f32) -> LowerLayout {
+    placement::lower(LowerInput {
+        client_width,
+        left_inset: 0.,
+        right_inset: 0.,
+        tools_width,
+        tools_height: GROUP,
+        status: Some(StatusInput {
+            side: placement::StatusSide::Right,
+            document_width: notice_width + 2. * ROW_PAD,
+            selection_width: None,
+            selection_kind: Some(placement::SelectionKind::Text),
+        }),
+        sheet_open: false,
+    })
 }
 
 fn metric_labels(metrics: TextMetrics) -> [SharedString; 2] {
@@ -375,6 +475,29 @@ fn status_shell(p: Palette) -> Div {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inspection_notice_clears_the_last_row_beside_or_above_tools() {
+        for width in [430., 740.] {
+            let inline = inspection_lower(width, 130., 240.);
+            let tools = inline.tools.expect("navigation");
+            let notice = inline.status.expect("notice");
+            assert!(!notice.stacked);
+            assert_eq!(notice.shell.bottom, tools.bottom);
+            assert!(tools.left + tools.width + 10. <= notice.shell.left);
+        }
+
+        let mut stacked = inspection_lower(430., 169., 360.);
+        let tools = stacked.tools.expect("navigation");
+        assert!(stacked.status.expect("notice").stacked);
+        grow_document(&mut stacked, 112.);
+        let shell = stacked.status.expect("wrapped notice").shell;
+        assert!(shell.bottom > tools.bottom + tools.height);
+        let mut insets = placement::INSPECTION;
+        stacked.apply_clearance(&mut insets);
+        assert_eq!(insets.end, shell.bottom + shell.height + CLEAR);
+        assert_eq!(insets.below, insets.end);
+    }
 
     #[test]
     fn constrained_selection_keeps_both_counts_in_the_upper_row() {

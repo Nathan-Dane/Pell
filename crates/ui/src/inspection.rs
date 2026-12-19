@@ -1,14 +1,17 @@
-use super::{Host, Palette, Screen, application, control, controls, island, surfaces, viewport};
-use gpui::{Context, Div, Role, Stateful, div, prelude::*, px, rgb};
-use pell_design::appearance::SurfaceRole;
-use pell_design::placement::INSPECTION;
+use super::{Host, Palette, Screen, application, control, controls, frame, island, viewport};
+use gpui::{Context, Div, ElementId, Role, Stateful, div, prelude::*, px, rgb};
+use pell_design::placement::{INSPECTION, Insets};
 use pell_views::presentation::{Inspection, InspectionView, Intent, SourceSpan};
 use std::fmt::Write;
 
 pub(super) const LISTING: super::ControlId = ("inspection", 0);
 
-fn page_step(height: gpui::Pixels) -> gpui::Pixels {
-    px(INSPECTION.page_step(height.into(), pell_design::SOURCE_LINE_HEIGHT))
+pub(super) fn action_id(name: &'static str, page: u64, generation: u64) -> ElementId {
+    (ElementId::from((name, generation)), page.to_string()).into()
+}
+
+fn page_step(insets: Insets, height: gpui::Pixels) -> gpui::Pixels {
+    px(insets.page_step(height.into(), pell_design::SOURCE_LINE_HEIGHT))
 }
 
 pub(super) fn navigate(session: &mut Inspection, intent: Intent) -> bool {
@@ -45,6 +48,7 @@ impl Host {
         &self,
         p: Palette,
         mut view: InspectionView<'_>,
+        page: u64,
         window: &gpui::Window,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
@@ -56,34 +60,57 @@ impl Host {
                 action.activation = None;
             }
         }
-        let root = application(("inspection-window", self.file_lifecycle.generation()), p)
+        // Keep the live status node across redraws, page loads and file menus.
+        // The action island below has its own generation for held presses.
+        let root = application("inspection-window", p)
             .track_focus(&self.focus)
             .aria_label(view.title);
-        let action = |item: pell_views::presentation::Control| {
-            let focus = item.activation.and_then(|_| self.buttons.get(&item.id));
-            let kind = controls::control_kind(&item, None);
-            control(self.tab_navigation && focus.is_none(), p, item, cx).when_some(
-                focus,
-                |el, handle| {
-                    controls::keyboard_cue(el, self.tab_navigation, p, kind, handle)
-                        .track_focus(handle)
-                },
-            )
+        let action =
+            |(item, description): (pell_views::presentation::Control, Option<&'static str>)| {
+                let focus = item.activation.and_then(|_| self.buttons.get(&item.id));
+                let kind = controls::control_kind(&item, None);
+                control(self.tab_navigation && focus.is_none(), p, item, cx)
+                    .when_some(description, |el, description| {
+                        el.aria_description(description)
+                    })
+                    .when_some(focus, |el, handle| {
+                        controls::keyboard_cue(el, self.tab_navigation, p, kind, handle)
+                            .track_focus(handle)
+                    })
+            };
+        let actions = if let Some((edit, description)) = view.edit_copy {
+            vec![(edit, Some(description))]
+        } else {
+            view.navigation
+                .into_iter()
+                .map(|item| (item, None))
+                .collect()
         };
-        let mut tools = div()
-            .absolute()
-            .bottom(px(14.))
-            .left(px(14.))
-            .right(px(14.))
-            .flex()
-            .flex_wrap()
-            .gap_2()
-            .items_center()
-            .justify_between();
-        let badge = surfaces::paint(div(), surfaces::recipe(p, SurfaceRole::Card))
-            .px_3()
-            .py_2()
-            .text_size(px(pell_design::LABEL_SIZE));
+        let (lower, notice) = frame::status::inspection_notice(
+            window,
+            p,
+            format!("{} · {}", view.title, view.reason),
+            view.status,
+            view.failed,
+            actions.iter().map(|(action, _)| action.label),
+        );
+        let tools = lower.tools.map(|bounds| {
+            island(p)
+                .absolute()
+                .bottom(px(bounds.bottom))
+                .left(px(bounds.left))
+                .flex_nowrap()
+                .children(actions.into_iter().map(action))
+                .id(action_id(
+                    "inspection-tools",
+                    page,
+                    self.file_lifecycle.generation(),
+                ))
+        });
+        let mut insets = INSPECTION;
+        lower.apply_clearance(&mut insets);
+        let mount =
+            |listing: Stateful<Div>| viewport::mount(root, listing).child(notice).children(tools);
         let listing = div()
             .id("inspection")
             .role(Role::Group)
@@ -96,33 +123,13 @@ impl Host {
                 el.focus(|el| el.border_color(rgb(p.focus)))
             })
             .size_full();
-        let listing = if view.spans.is_empty() {
-            listing
-                .aria_label(view.title)
-                .aria_description(view.status.clone())
-        } else {
-            listing
-        };
-        if let Some((edit, notice)) = view.edit_copy {
-            tools = tools
-                .child(island(p).child(action(edit).aria_description(notice)))
-                .child(
-                    badge
-                        .child(gpui::text!(view.status))
-                        .child(gpui::text!(notice)),
-                );
-        } else {
-            tools = tools
-                .child(island(p).children(view.navigation.into_iter().map(action)))
-                .child(badge.child(gpui::text!(view.status)));
-        }
         if view.spans.is_empty() {
             // Keep the listing focus mounted across a slow read. Completion must
             // not steal focus if the user moved elsewhere while waiting.
             if self.panel.is_some() || !self.buttons[&LISTING].is_focused(window) {
-                return viewport::mount(root, div().size_full()).child(tools);
+                return mount(div().id("inspection-empty").size_full());
             }
-            return viewport::mount(root, listing).child(tools);
+            return mount(listing.aria_label(view.title));
         }
         let (label, text) = source_text(
             view.spans,
@@ -136,7 +143,7 @@ impl Host {
             .min_w(px(0.))
             .overflow_scroll()
             .track_scroll(&self.scroll)
-            .on_key_down(cx.listener(|host, event: &gpui::KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(move |host, event: &gpui::KeyDownEvent, _, cx| {
                 if host.panel.is_some() {
                     return;
                 }
@@ -146,7 +153,7 @@ impl Host {
                     return;
                 }
                 let mut pos = host.scroll.offset();
-                let height = page_step(host.scroll.bounds().size.height);
+                let height = page_step(insets, host.scroll.bounds().size.height);
                 match key.key.as_str() {
                     "up" => pos.y += px(pell_design::SOURCE_LINE_HEIGHT),
                     "down" => pos.y -= px(pell_design::SOURCE_LINE_HEIGHT),
@@ -165,7 +172,7 @@ impl Host {
             .flex()
             .flex_col()
             .items_start()
-            .child(div().flex_none().h(px(INSPECTION.start)))
+            .child(div().flex_none().h(px(insets.start)))
             .child(
                 div()
                     .flex_none()
@@ -177,14 +184,14 @@ impl Host {
             .child(
                 div()
                     .flex_none()
-                    .pl(px(INSPECTION.side))
-                    .pr(px(INSPECTION.side))
+                    .pl(px(insets.side))
+                    .pr(px(insets.side))
                     .whitespace_nowrap()
                     .line_height(px(pell_design::SOURCE_LINE_HEIGHT))
                     .child(gpui::text!(text)),
             )
-            .child(div().flex_none().h(px(INSPECTION.end)));
-        viewport::mount(root, listing).child(tools)
+            .child(div().flex_none().h(px(insets.end)));
+        mount(listing)
     }
 }
 
@@ -230,8 +237,8 @@ fn literal_escapes_and_labels_cannot_create_raw_rows() {
 
 #[test]
 fn inspection_pages_overlap_between_controls() {
-    assert_eq!(page_step(px(390.)), px(138.));
-    assert_eq!(page_step(px(200.)), px(24.));
+    assert_eq!(page_step(INSPECTION, px(390.)), px(138.));
+    assert_eq!(page_step(INSPECTION, px(200.)), px(24.));
 }
 
 #[test]

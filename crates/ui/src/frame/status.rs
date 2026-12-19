@@ -123,12 +123,22 @@ fn text_width(window: &Window, text: SharedString, run: TextRun, size: f32) -> f
 }
 
 fn label_height(window: &Window, text: SharedString, run: TextRun, width: f32) -> Pixels {
+    label_height_at(window, text, run, width, px(LINE_HEIGHT))
+}
+
+fn label_height_at(
+    window: &Window,
+    text: SharedString,
+    run: TextRun,
+    width: f32,
+    line_height: Pixels,
+) -> Pixels {
     window
         .text_system()
         .shape_text(text, px(LABEL_SIZE), &[run], Some(px(width)), None)
         .expect("shape status label")
         .iter()
-        .map(|line| line.size(px(LINE_HEIGHT)).height)
+        .map(|line| line.size(line_height).height)
         .sum()
 }
 
@@ -160,6 +170,8 @@ pub(crate) fn inspection_notice(
         + 2. * ISLAND_INSET;
     let labels: [SharedString; 2] = [heading.into(), message.into()];
     let width = labels.iter().map(width_of).fold(0., f32::max);
+    // GPUI snaps each line before laying out wrapped text.
+    let line_height = window.pixel_snap(px(LINE_HEIGHT));
     let layout = inspection_notice_layout(
         window.viewport_size().width.into(),
         tools_width,
@@ -169,7 +181,13 @@ pub(crate) fn inspection_notice(
             labels
                 .iter()
                 .map(|text| {
-                    label_height(window, text.clone(), style.to_run(text.len()), wrap_width)
+                    label_height_at(
+                        window,
+                        text.clone(),
+                        style.to_run(text.len()),
+                        wrap_width,
+                        line_height,
+                    )
                 })
                 .sum::<Pixels>()
                 .into()
@@ -521,6 +539,24 @@ mod tests {
                 });
             let status = layout.status.expect("range notice");
             assert!(status.document.height > expected_lines * LINE_HEIGHT);
+            assert_eq!(
+                layout.clearance,
+                status.shell.bottom + status.shell.height + CLEAR
+            );
+        }
+    }
+
+    #[test]
+    fn inspection_notice_reserves_each_snapped_line_at_the_half_pixel_boundary() {
+        for (scale, lines) in [(1.15625_f32, 4.), (1.1565, 5.)] {
+            let line_pixels = (LINE_HEIGHT * scale).round();
+            assert_eq!(line_pixels, 19.);
+            let snapped_height = line_pixels / scale;
+            let layout =
+                inspection_notice_layout(430., 134., 280., scale, |_| lines * snapped_height);
+            let status = layout.status.expect("wrapped inspection notice");
+            let height_pixels = status.document.height * scale;
+            assert!(height_pixels >= lines * line_pixels + 1. - 0.001);
             assert_eq!(
                 layout.clearance,
                 status.shell.bottom + status.shell.height + CLEAR

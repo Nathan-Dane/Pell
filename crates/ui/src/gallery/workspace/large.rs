@@ -7,12 +7,16 @@ use crate::{ButtonKind, Host, island};
 use gpui::{
     Context, Div, Pixels, Role, Stateful, Task, Text, Window, div, point, prelude::*, px, rgb,
 };
-use pell_design::{CONTROL_HEIGHT, appearance::HighlightTone, placement::GROUP};
+use pell_design::{
+    CONTROL_HEIGHT,
+    appearance::HighlightTone,
+    placement::{GROUP, TOP},
+};
 use pell_views::presentation::gallery_find::{
     Summary,
     progress::{self, Example, Phase, Presentation, Progress},
 };
-use std::time::Duration;
+use std::{ops::Range, time::Duration};
 
 pub(super) const HEADER_WIDTH: f32 = 152.;
 pub(super) const FOOTER_INSET: f32 = 12.;
@@ -67,20 +71,37 @@ pub(super) struct Large {
     pub(super) task: Option<Task<()>>,
 }
 
+pub(super) struct RawLayout {
+    pub(super) top: Pixels,
+    rows: Range<usize>,
+}
+
 impl Large {
     pub(super) fn is_raw(&self) -> bool {
         self.example.presentation() == Presentation::Raw
     }
 
-    pub(super) fn raw_target(&self, guide: Pixels, bottom: Pixels) -> Option<Pixels> {
+    pub(super) fn raw_layout(&self, guide: Pixels, bottom: Pixels) -> Option<RawLayout> {
         if !self.is_raw() {
             return None;
         }
         let (start, bytes) = self.example.raw_page();
         let within = (self.example.view().anchor() - start).min(bytes.len() - 1);
-        // Include the offset heading and keep as much preceding context as fits.
-        let row_bottom = guide + px((within / RAW_COLUMNS + 2) as f32 * RAW_LINE);
-        Some((bottom - row_bottom).min(px(0.)))
+        let rows = bytes.len().div_ceil(RAW_COLUMNS);
+        // Move the block toward the header when space is tight. The heading
+        // always takes the first line and the page retains its byte boundaries.
+        let header_bottom = px(TOP + GROUP + 4.);
+        let top = guide
+            .min(bottom - px((rows + 1) as f32 * RAW_LINE))
+            .max(header_bottom);
+        let capacity = ((f32::from(bottom - top) / RAW_LINE).floor() as usize)
+            .saturating_sub(1)
+            .clamp(1, rows);
+        let first = (within / RAW_COLUMNS + 1).saturating_sub(capacity);
+        Some(RawLayout {
+            top,
+            rows: first..first + capacity,
+        })
     }
 
     pub(super) fn can_toggle_search(&self) -> bool {
@@ -243,7 +264,11 @@ impl Scene<'_, '_> {
         )
     }
 
-    pub(super) fn large_document(&self, paragraphs: &mut Vec<Paragraph>) -> Div {
+    pub(super) fn large_document(
+        &self,
+        paragraphs: &mut Vec<Paragraph>,
+        raw: Option<&RawLayout>,
+    ) -> Div {
         let large = self.scene.search.large.as_ref().expect("Large sample");
         let view = large.example.view();
         let text = div()
@@ -252,7 +277,7 @@ impl Scene<'_, '_> {
             .font_family("monospace")
             .text_size(px(13.))
             .line_height(px(18.));
-        if large.is_raw() {
+        if let Some(raw) = raw {
             let (start, bytes) = large.example.raw_page();
             let anchor = view.anchor();
             let colors = self.p.theme.highlight(HighlightTone::Cool);
@@ -270,38 +295,46 @@ impl Scene<'_, '_> {
                         .text_color(rgb(self.p.quiet))
                         .child(Text::new_inaccessible(position.into())),
                 )
-                .children(bytes.chunks(RAW_COLUMNS).enumerate().map(|(index, bytes)| {
-                    let row_start = start + index * RAW_COLUMNS;
-                    let offset = format!("{row_start:04X}");
-                    let cells: Vec<_> = bytes.iter().map(|byte| format!("{byte:02X}")).collect();
-                    let row = format!("{offset} {}", cells.join(" "));
-                    div()
-                        .id(("workspace-raw-row", index))
-                        .role(Role::Label)
-                        .h(px(RAW_LINE))
-                        .flex_none()
-                        .aria_label(row.clone())
-                        .aria_value(row)
-                        .flex()
-                        .child(
+                .children(
+                    bytes
+                        .chunks(RAW_COLUMNS)
+                        .enumerate()
+                        .skip(raw.rows.start)
+                        .take(raw.rows.len())
+                        .map(|(index, bytes)| {
+                            let row_start = start + index * RAW_COLUMNS;
+                            let offset = format!("{row_start:04X}");
+                            let cells: Vec<_> =
+                                bytes.iter().map(|byte| format!("{byte:02X}")).collect();
+                            let row = format!("{offset} {}", cells.join(" "));
                             div()
-                                .w(px(52.))
+                                .id(("workspace-raw-row", index))
+                                .role(Role::Label)
+                                .h(px(RAW_LINE))
                                 .flex_none()
-                                .text_color(rgb(self.p.quiet))
-                                .child(Text::new_inaccessible(offset.into())),
-                        )
-                        .children(cells.into_iter().enumerate().map(|(index, cell)| {
-                            div()
-                                .w(px(23.))
-                                .flex_none()
-                                .text_center()
-                                .when(row_start + index == anchor, |cell| {
-                                    cell.text_color(rgb(colors.foreground.rgb))
-                                        .bg(rgb(colors.background.rgb))
-                                })
-                                .child(Text::new_inaccessible(cell.into()))
-                        }))
-                }));
+                                .aria_label(row.clone())
+                                .aria_value(row)
+                                .flex()
+                                .child(
+                                    div()
+                                        .w(px(52.))
+                                        .flex_none()
+                                        .text_color(rgb(self.p.quiet))
+                                        .child(Text::new_inaccessible(offset.into())),
+                                )
+                                .children(cells.into_iter().enumerate().map(|(index, cell)| {
+                                    div()
+                                        .w(px(23.))
+                                        .flex_none()
+                                        .text_center()
+                                        .when(row_start + index == anchor, |cell| {
+                                            cell.text_color(rgb(colors.foreground.rgb))
+                                                .bg(rgb(colors.background.rgb))
+                                        })
+                                        .child(Text::new_inaccessible(cell.into()))
+                                }))
+                        }),
+                );
         }
         let body = view.text();
         text.children(body.lines().map(|line| {
@@ -374,26 +407,33 @@ fn cancelled_quick_find_reveals_the_boundary_byte_on_entry_navigation_and_resize
     let guide = px(89.);
     let progress = Some((5., Some(large.example.progress())));
     let band_bottom = |height| reading_bottom(px(height), progress);
-    let row_bottom = guide + px(9. * RAW_LINE);
-    let expected = band_bottom(390.) - row_bottom;
-
-    assert_eq!(large.raw_target(guide, band_bottom(390.)), Some(expected));
-    assert_eq!(
-        large.raw_target(guide, band_bottom(430.)),
-        Some(expected + px(40.))
-    );
-    assert_eq!(large.raw_target(guide, band_bottom(540.)), Some(px(0.)));
+    for (height, expected) in [(390., 2..8), (420., 0..8), (420.65, 0..8), (540., 0..8)] {
+        let bottom = band_bottom(height);
+        let raw = large.raw_layout(guide, bottom).expect("raw layout");
+        assert_eq!(raw.rows, expected);
+        assert!(raw.top >= px(TOP + GROUP + 4.));
+        assert!(raw.top + px((raw.rows.len() + 1) as f32 * RAW_LINE) <= bottom);
+        assert_eq!(page_start + (raw.rows.end - 1) * RAW_COLUMNS, 0x0FF8);
+        assert!(raw.rows.contains(&((anchor - page_start) / RAW_COLUMNS)));
+    }
     let next = large.example.view().next().expect("wrap to first hit");
     large.example.activate(next).expect("select first hit");
     assert_eq!(large.example.raw_page().0, 0);
-    assert_eq!(large.raw_target(guide, band_bottom(390.)), Some(px(0.)));
+    let raw = large
+        .raw_layout(guide, band_bottom(390.))
+        .expect("raw layout");
+    assert_eq!(raw.rows, 0..6);
     let next = large.example.view().next().expect("boundary hit again");
     large
         .example
         .activate(next)
         .expect("select boundary hit again");
     assert_eq!(large.example.raw_page().0, page_start);
-    assert_eq!(large.raw_target(guide, band_bottom(390.)), Some(expected));
+    let raw = large
+        .raw_layout(guide, band_bottom(390.))
+        .expect("raw layout");
+    assert_eq!(raw.rows, 2..8);
+    assert_eq!(page_start + raw.rows.start * RAW_COLUMNS, 0x0FD0);
     assert_eq!(
         large.example.set_presentation(Presentation::Wrapped),
         anchor

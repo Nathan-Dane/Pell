@@ -135,7 +135,8 @@ impl Host {
     }
 
     fn begin_panel(&mut self, menu: FileMenu, window: &mut Window, cx: &mut Context<Self>) {
-        self.tab_navigation = false;
+        // The window's input handlers own focus cues across the panel and its
+        // invoker. Pointer presses clear them before opening or dismissing it.
         self.modal_press = None;
         self.file_lifecycle.open_menu();
         let focus = cx.focus_handle().tab_stop(true);

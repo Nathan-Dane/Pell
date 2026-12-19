@@ -6,14 +6,6 @@ use gpui::{
 /// Keep wrapped comparison text and its highlight on whole lines at scroll edges.
 pub(super) struct WholeLines(pub StyledText);
 
-impl gpui::IntoElement for WholeLines {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl Element for WholeLines {
     type RequestLayoutState = ();
     type PrepaintState = ();

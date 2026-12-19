@@ -335,8 +335,12 @@ impl Example {
                 };
                 view.add(generation, Done, copy::DONE, copy::DONE);
             }
-            State::Recovery | State::Unreadable => {
-                view.add(generation, Close, copy::CLOSE, copy::CLOSE);
+            State::Recovery | State::Unreadable | State::Empty => {
+                if state == State::Empty {
+                    view.add(generation, Done, copy::DONE, copy::DONE);
+                } else {
+                    view.add(generation, Close, copy::CLOSE, copy::CLOSE);
+                }
                 if state == State::Unreadable {
                     view.error = Some(copy::UNREADABLE);
                     if self.drafts.is_empty() {
@@ -391,7 +395,6 @@ impl Example {
                     view.add(generation, Done, copy::DONE, copy::DONE);
                 }
             }
-            State::Empty => view.add(generation, Done, copy::DONE, copy::DONE),
         }
         Some(view)
     }

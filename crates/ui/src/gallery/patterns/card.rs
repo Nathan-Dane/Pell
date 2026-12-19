@@ -182,8 +182,8 @@ impl Card<'_, '_> {
     fn title(&self) -> Div {
         use State::*;
         let (symbol, ink) = match self.view.state {
-            Recovery if self.view.error.is_none() => ("\u{21b6}", self.p.accent),
-            Empty | Restored(_) => ("\u{21b6}", self.p.accent),
+            Recovery | Empty if self.view.error.is_none() => ("\u{21b6}", self.p.accent),
+            Restored(_) => ("\u{21b6}", self.p.accent),
             Comparison { .. } => ("\u{21c4}", self.p.accent),
             CopyName { .. } | KeptBoth | KeptDisk | KeptEdits => ("\u{25a4}", self.p.accent),
             ConfirmDiscard(_) | ConfirmUseDisk { .. } | ConfirmReplaceDisk { .. } => {
@@ -508,6 +508,7 @@ impl Card<'_, '_> {
         let decision = choice.decision.clone();
         let focus = &self.gallery.handles[&key];
         let kind = choice_kind(action);
+        let padding = if inline { crate::BUTTON_PADDING } else { 12. };
         let face = crate::controls::keyboard_cue(
             button(false, self.cx, self.p, ("choice", slot), choice.label, kind),
             self.host.tab_navigation,
@@ -517,7 +518,7 @@ impl Card<'_, '_> {
         )
         .flex_none()
         .max_w(available)
-        .when(!inline, |face| face.px_3())
+        .px(px(padding))
         .when(kind == ButtonKind::Affirmative, |face| {
             face.min_w(px(88.)).font_weight(FontWeight::SEMIBOLD)
         })
@@ -527,7 +528,7 @@ impl Card<'_, '_> {
                 .map(|label| self.label_width(label))
                 .max()
                 .expect("save labels");
-            face.min_w((label + px(2. * (12. + 2.))).max(px(88.)))
+            face.min_w((label + px(2. * (padding + 2.))).max(px(88.)))
         })
         .aria_label(choice.accessible_name.clone())
         .child(choice.label);

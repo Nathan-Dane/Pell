@@ -345,6 +345,7 @@ fn duplicate_titles_are_distinct_and_only_fresh_confirmation_removes_one() {
     example.reopen();
     let remaining = example.view().expect("remaining");
     assert_eq!(remaining.drafts, [first, list.drafts[2]]);
+    choose(&mut example, RetryCheckpoint);
     for draft in remaining.drafts {
         choose(&mut example, RequestDiscard(draft.id));
         choose(&mut example, ConfirmDiscard(draft.id));
@@ -442,4 +443,42 @@ fn checkpoint_failure_survives_dismissal_and_retry_preserves_every_draft() {
     assert!(recovered.error.is_none());
     assert_eq!(recovered.drafts, failed.drafts);
     assert!(!ids(&recovered).contains(&RetryCheckpoint));
+}
+
+#[test]
+fn checkpoint_failure_survives_removing_the_last_draft_and_reopening() {
+    use Action::*;
+    let mut example = Example::new(Sample::Recovery);
+    let initial = example.view().expect("checkpoint failure");
+    for draft in initial.drafts {
+        choose(&mut example, RequestDiscard(draft.id));
+        choose(&mut example, ConfirmDiscard(draft.id));
+    }
+
+    let empty = example
+        .view()
+        .expect("empty recovery with a failed checkpoint");
+    assert_eq!(empty.state, State::Empty);
+    assert!(empty.drafts.is_empty());
+    assert_eq!(empty.error, initial.error);
+    assert!(empty.error.is_some());
+    assert_eq!(empty.preferred_focus, Done);
+    assert_eq!(ids(&empty), [Done, RetryCheckpoint]);
+
+    choose(&mut example, Done);
+    assert!(example.view().is_none());
+    example.reopen();
+    let reopened = example.view().expect("reopened with failed checkpoint");
+    assert_eq!(reopened.state, State::Empty);
+    assert_eq!(reopened.error, empty.error);
+    assert_eq!(reopened.preferred_focus, Done);
+    assert_eq!(ids(&reopened), [Done, RetryCheckpoint]);
+    assert!(!example.activate(decision(&empty, RetryCheckpoint)));
+
+    choose(&mut example, RetryCheckpoint);
+    let retried = example.view().expect("empty recovery after retry");
+    assert_eq!(retried.state, State::Empty);
+    assert!(retried.drafts.is_empty() && retried.error.is_none());
+    assert_eq!(retried.preferred_focus, Done);
+    assert_eq!(ids(&retried), [Done]);
 }

@@ -140,26 +140,6 @@ fn button_with_face(
     })
 }
 
-pub(super) fn menu_row(
-    tab_navigation: bool,
-    cx: &Context<Host>,
-    p: Palette,
-    id: &'static str,
-    label: &'static str,
-    kind: ButtonKind,
-    focus: &FocusHandle,
-) -> Stateful<Div> {
-    styled_menu_row(
-        tab_navigation,
-        cx,
-        MenuStyle::new(p, pell_platform::PrimaryPointer::Unknown),
-        id,
-        label,
-        kind,
-        focus,
-    )
-}
-
 pub(super) fn styled_menu_row(
     tab_navigation: bool,
     cx: &Context<Host>,

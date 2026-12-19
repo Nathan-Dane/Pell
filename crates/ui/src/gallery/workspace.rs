@@ -1,4 +1,5 @@
 //! Native gallery binding for one synthetic document collection.
+mod context;
 mod files;
 mod finder;
 mod glyph;
@@ -13,6 +14,7 @@ use super::super::{
     chrome::{Chrome, WorkspaceIslands},
     controls, heading, island, modal, viewport,
 };
+use context::{FilesCommand, FilesState};
 use files::{Panel, PanelMode, Resize};
 use finder::{Control as FindControl, Search};
 use gpui::{
@@ -24,6 +26,7 @@ use pell_platform::Caption;
 use pell_views::presentation::gallery_documents::{
     self as docs, Collection, Decision, DocumentId, Focus, Row, Sample, View,
 };
+use pell_views::presentation::gallery_library as library;
 use std::collections::HashMap;
 use strip::Strip;
 
@@ -45,6 +48,15 @@ enum Key {
     Files,
     DismissFiles,
     FilesReset,
+    FilesFilter,
+    FilesSection(library::Section),
+    FilePin(DocumentId),
+    FileRetry(DocumentId),
+    FilesRetry,
+    FilesScenario(bool),
+    Context(library::Command),
+    ContextDismiss,
+    FileClose,
     Splitter,
     SampleCommands,
     QuitSample,
@@ -67,6 +79,7 @@ enum Action {
     Reset,
     OpenFiles,
     DismissFiles,
+    Files(FilesCommand),
     RevealFileClose(DocumentId),
     Find(finder::copy::Intent),
     OpenSampleCommands,
@@ -139,29 +152,9 @@ fn collection_row(key: Key) -> bool {
     matches!(key, Key::Row(_) | Key::Close(_))
 }
 
-fn collection_focus_keys<'a>(view: &'a View<'_>, dismiss: Key) -> impl Iterator<Item = Key> + 'a {
-    let files = dismiss == Key::DismissFiles;
-    std::iter::once(dismiss).chain(view.rows().iter().flat_map(move |row| {
-        let id = row.id;
-        [
-            Some(Key::Row(id)),
-            view.close(id).filter(|_| files).map(|_| Key::Close(id)),
-        ]
-        .into_iter()
-        .flatten()
-    }))
-}
-
-fn next_collection_focus(
-    view: &View<'_>,
-    dismiss: Key,
-    focused: Option<Key>,
-    reverse: bool,
-    footer: impl IntoIterator<Item = Key>,
-) -> Key {
-    let keys = collection_focus_keys(view, dismiss)
-        .chain((dismiss == Key::DismissFiles && view.rows().is_empty()).then_some(Key::FilesReset))
-        .chain(footer)
+fn overflow_focus(view: &View<'_>, focused: Option<Key>, reverse: bool) -> Key {
+    let keys = std::iter::once(Key::Dismiss)
+        .chain(view.rows().iter().map(|row| Key::Row(row.id)))
         .collect::<Vec<_>>();
     cycle_focus(&keys, focused, reverse)
 }
@@ -189,6 +182,7 @@ pub(crate) struct Workspace {
     documents: Collection,
     files: Panel,
     files_open: bool,
+    file_state: FilesState,
     panel_resize: Option<Resize>,
     search: Search,
     editor_bounds: Option<panels::Bounds>,
@@ -222,7 +216,10 @@ impl Workspace {
             return None;
         }
         focused
-            .filter(|key| collection_row(*key) || matches!(key, Key::Find(FindControl::Hit(_))))
+            .filter(|key| {
+                collection_row(*key)
+                    || matches!(key, Key::FilePin(_) | Key::Find(FindControl::Hit(_)))
+            })
             .or(warning_match.filter(|_| results_visible))
     }
 
@@ -239,6 +236,8 @@ impl Workspace {
                     Key::Row(row.id),
                     Key::Close(row.id),
                     Key::SingleClose(row.id),
+                    Key::FilePin(row.id),
+                    Key::FileRetry(row.id),
                 ]
             })
             .chain([
@@ -254,12 +253,27 @@ impl Workspace {
                 Key::Files,
                 Key::DismissFiles,
                 Key::FilesReset,
+                Key::FilesRetry,
+                Key::FilesScenario(false),
+                Key::FilesScenario(true),
+                Key::ContextDismiss,
+                Key::FileClose,
                 Key::Splitter,
                 Key::SampleCommands,
                 Key::QuitSample,
                 Key::FailCheckpoint,
                 Key::RetryCheckpoint,
             ])
+            .chain(library::Section::ALL.map(Key::FilesSection))
+            .chain(
+                [
+                    library::Command::Open,
+                    library::Command::TogglePin,
+                    library::Command::FileOptions,
+                    library::Command::Close,
+                ]
+                .map(Key::Context),
+            )
             .chain(reading::Control::ALL.map(Key::ReadingCommand))
             .chain(finder::controls());
         let focus = keys
@@ -273,6 +287,7 @@ impl Workspace {
             documents: Collection::new(Sample::Single),
             files: Panel::for_side(panels::Side::Leading),
             files_open: false,
+            file_state: FilesState::default(),
             panel_resize: None,
             search: Search::new(),
             editor_bounds: None,
@@ -307,7 +322,7 @@ impl Workspace {
     }
 
     pub(crate) fn interrupt_drag(&mut self, window: &mut Window, cx: &mut Context<Host>) {
-        self.clear_press();
+        self.press = None;
         self.panel_resize = None;
         self.drag_epoch += 1;
         cx.stop_active_drag(window);
@@ -315,6 +330,8 @@ impl Workspace {
 
     pub(crate) fn clear_press(&mut self) {
         self.press = None;
+        // Tab traversal and other input supersede the delayed open's focus intent.
+        self.file_state.library.retain_focus();
     }
 
     fn focused_key(&self, window: &Window) -> Option<Key> {
@@ -329,6 +346,9 @@ impl Workspace {
         }
         let view = self.documents.view();
         let confirming = view.close_confirmation().is_some();
+        if self.file_state.popup.is_some() && !confirming {
+            return key == Key::ContextDismiss || self.file_popup_keys().contains(&key);
+        }
         if self.sample_commands {
             return self.sample_command_keys().any(|command| command == key);
         }
@@ -349,6 +369,16 @@ impl Workspace {
         }
         if self.search.panel.mode == PanelMode::Sheet && !self.overflow && !confirming {
             return false;
+        }
+        if matches!(
+            key,
+            Key::FilesFilter
+                | Key::FilesSection(_)
+                | Key::FilePin(_)
+                | Key::FileRetry(_)
+                | Key::FilesRetry
+        ) {
+            return !confirming && !self.overflow && self.files.mode != PanelMode::Closed;
         }
         surface_accepts(
             confirming,
@@ -373,6 +403,7 @@ impl Workspace {
             {
                 self.sample_scroll.scroll_to_item(index);
             }
+            self.scroll_file_popup(key);
             window.focus(&self.focus[&key], cx);
             return true;
         }
@@ -385,23 +416,13 @@ impl Workspace {
             window.focus(&self.focus[&key], cx);
             return true;
         }
-        let dismiss = if self.overflow {
-            Key::Dismiss
+        let key = if self.overflow {
+            overflow_focus(&view, self.focused_key(window), reverse)
         } else if self.files.mode == PanelMode::Sheet {
-            Key::DismissFiles
+            cycle_focus(&self.files_sheet_keys(), self.focused_key(window), reverse)
         } else {
             return false;
         };
-        let key = next_collection_focus(
-            &view,
-            dismiss,
-            self.focused_key(window),
-            reverse,
-            (dismiss == Key::DismissFiles)
-                .then(|| self.sheet_footer_keys())
-                .into_iter()
-                .flatten(),
-        );
         let Some(focus) = self.focus.get(&key) else {
             return false;
         };
@@ -410,7 +431,17 @@ impl Workspace {
     }
 
     fn change(&mut self, action: Action, origin: Key) -> bool {
+        let changes_collection = matches!(
+            &action,
+            Action::Decide(_) | Action::Checkpoint(_) | Action::Switch(_, Some(_))
+        );
+        let retains_open_intent = matches!(&action, Action::Files(_));
         match action {
+            Action::Files(command) => {
+                if !self.change_files(command, origin) {
+                    return false;
+                }
+            }
             Action::Decide(decision) => {
                 let invoker = self.invoking;
                 let Some(focus) = self.documents.activate_with_focus(decision) else {
@@ -432,6 +463,11 @@ impl Workspace {
                 };
                 if origin == Key::QuitSample && matches!(focus, Focus::Row(_)) {
                     self.pending = Some(Destination::Control(self.sample_return()));
+                } else if origin == Key::Files
+                    && matches!(focus, Focus::Row(_))
+                    && matches!(invoker, Some(Key::Files))
+                {
+                    self.pending = Some(Destination::Control(Key::Files));
                 } else {
                     self.pending = Some(Destination::Document(focus, origin));
                 }
@@ -540,12 +576,21 @@ impl Workspace {
                 unreachable!("Find and presentation actions have their own effects")
             }
         }
+        if changes_collection {
+            self.invalidate_file_targets();
+        }
+        if !retains_open_intent {
+            self.file_state.library.retain_focus();
+            self.file_state.library.retarget();
+        }
         self.epoch += 1;
         true
     }
 
     fn reset(&mut self) {
         self.documents.reset(self.sample.unwrap_or(Sample::Single));
+        self.file_state.reset_library();
+        self.invalidate_file_targets();
         self.overflow = false;
         self.invoking = None;
         self.sample_commands = false;
@@ -559,7 +604,7 @@ impl Workspace {
                 Destination::Document(target, origin) => (target, origin),
                 Destination::Find(key) => {
                     if self.files.mode == PanelMode::Sheet {
-                        return Some(files_focus(&view));
+                        return Some(Key::FilesFilter);
                     }
                     return Some(key.into());
                 }
@@ -568,7 +613,7 @@ impl Workspace {
                         return Some(FindControl::Query.into());
                     }
                     if self.files.mode == PanelMode::Sheet {
-                        return Some(files_focus(&view));
+                        return Some(Key::FilesFilter);
                     }
                     return overflow_return(&view, &strip.fit);
                 }
@@ -579,15 +624,22 @@ impl Workspace {
                         Key::Files
                     });
                 }
-                Destination::Files => return Some(files_focus(&view)),
+                Destination::Files => return Some(Key::FilesFilter),
                 Destination::Control(key) => {
-                    return Some(if self.accepts(self.epoch, key) {
-                        key
-                    } else if self.files.mode == PanelMode::Sheet {
-                        files_focus(&view)
-                    } else {
-                        Key::SampleCommands
-                    });
+                    if let Key::Tab(id) = key
+                        && !strip.contains(view.rows(), id)
+                    {
+                        return overflow_return(&view, &strip.fit);
+                    }
+                    return Some(
+                        if self.accepts(self.epoch, key) && self.file_key_visible(key) {
+                            key
+                        } else if self.files.mode != PanelMode::Closed {
+                            Key::FilesFilter
+                        } else {
+                            Key::SampleCommands
+                        },
+                    );
                 }
             };
             if self.search.panel.mode == PanelMode::Sheet
@@ -596,7 +648,7 @@ impl Workspace {
             {
                 return Some(FindControl::Query.into());
             }
-            return Some(match target {
+            let key = match target {
                 Focus::CancelClose => Key::Cancel,
                 Focus::Empty => {
                     self.overflow = false;
@@ -610,9 +662,17 @@ impl Workspace {
                     &mut self.overflow,
                     strip.contains(view.rows(), id),
                 ),
+            };
+            return Some(if self.file_key_visible(key) {
+                key
+            } else {
+                Key::FilesFilter
             });
         }
-        if view.close_confirmation().is_some() || self.sample_commands {
+        if view.close_confirmation().is_some()
+            || self.sample_commands
+            || self.file_state.popup.is_some()
+        {
             return None;
         }
         if self.overflow {
@@ -646,6 +706,11 @@ impl Workspace {
                         | Key::Close(_)
                         | Key::DismissFiles
                         | Key::FilesReset
+                        | Key::FilesFilter
+                        | Key::FilesSection(_)
+                        | Key::FilePin(_)
+                        | Key::FileRetry(_)
+                        | Key::FilesRetry
                         | Key::Splitter
                 )
             )
@@ -657,7 +722,7 @@ impl Workspace {
                 .focused_key(window)
                 .is_some_and(|key| self.accepts(self.epoch, key))
         {
-            return Some(files_focus(&view));
+            return Some(Key::FilesFilter);
         }
         // A resize can retire the currently focused tab or the overflow trigger.
         let active = view.active()?;
@@ -674,10 +739,6 @@ impl Workspace {
         }
         None
     }
-}
-
-fn files_focus(view: &View<'_>) -> Key {
-    view.active().map_or(Key::FilesReset, Key::Row)
 }
 
 fn empty_reset(files: PanelMode) -> Key {
@@ -883,6 +944,8 @@ impl Host {
             let Some(effect) = scene.activate_find(origin, intent) else {
                 return;
             };
+            scene.file_state.library.retain_focus();
+            scene.file_state.library.retarget();
             scene.finish_find(effect, window, cx);
             if origin == Key::Find(FindControl::Back)
                 && scene.search.large.is_none()
@@ -901,11 +964,13 @@ impl Host {
                 let Some(mut effect) = scene.search.change_reading(command) else {
                     return;
                 };
+                scene.file_state.library.retain_focus();
                 scene.sample_commands = false;
                 if editing {
                     scene
                         .documents
                         .update_harbor_modified(scene.search.view().text());
+                    scene.invalidate_file_targets();
                     scene.warning_result_reveal = None;
                     scene.retire_find_field(window, cx);
                     effect.focus = match scene.search.view().surface() {
@@ -946,6 +1011,7 @@ impl Host {
         if !scene.change(action, origin) {
             return;
         }
+        scene.resume_file_opens();
         let find = (quit_cancel && scene.search.id != scene.documents.view().active())
             .then(|| scene.search.open_query())
             .flatten();
@@ -955,6 +1021,8 @@ impl Host {
         {
             scene.finish_find(effect, window, cx);
         }
+        scene.sync_files_field(window, cx);
+        scene.schedule_files_work(window, cx);
         scene.interrupt_drag(window, cx);
         // Pending document destinations are resolved against the next tab fit.
         if scene.pending.is_none() {
@@ -993,7 +1061,20 @@ impl Host {
                 .is_some_and(|(size, _, _)| size.width != client_width)
             && scene.files.mode == PanelMode::Dock
             && scene.search.panel.mode == PanelMode::Dock
-            && let Some(side) = scene.search.focused_panel(scene.focused_key(window))
+            && let Some(side) = scene.focused_key(window).and_then(|key| {
+                if matches!(
+                    key,
+                    Key::FilesFilter
+                        | Key::FilesSection(_)
+                        | Key::FilePin(_)
+                        | Key::FileRetry(_)
+                        | Key::FilesRetry
+                ) {
+                    Some(panels::Side::Leading)
+                } else {
+                    scene.search.focused_panel(Some(key))
+                }
+            })
         {
             scene.search.active_side = side;
         }
@@ -1034,6 +1115,7 @@ impl Host {
             scene.overflow_anchor = Some(trailing);
         }
         if let Some(key) = scene.resolve_focus(&strip, window) {
+            scene.scroll_file_popup(key);
             scene.preferred = key;
             window.focus(scene.default_focus(), cx);
         }
@@ -1088,6 +1170,11 @@ impl Host {
             .relative()
             .overflow_hidden()
             .when(!passive, |root| root.track_focus(&self.focus))
+            .capture_any_mouse_down(cx.listener(|host, _: &gpui::MouseDownEvent, _, _| {
+                if let Some(scene) = &mut host.workspace {
+                    scene.file_state.library.retain_focus();
+                }
+            }))
             .when(passive, |root| {
                 root.a11y_synthetic_children(|builder| builder.parent_node().set_hidden())
             });
@@ -1099,10 +1186,12 @@ impl Host {
             cx,
             reveal,
             passive,
+            menu_style: controls::MenuStyle::new(p, pell_platform::primary_pointer(window)),
         };
         let root = workspace_content().when(
             confirmation.is_none()
                 && !scene.sample_commands
+                && scene.file_state.popup.is_none()
                 && warning_band > px(0.)
                 && (results_sheet || scene.files.mode == PanelMode::Sheet),
             |root| {
@@ -1305,6 +1394,13 @@ impl Host {
                 )
             })
             .capture_key_down(cx.listener(|host, event: &KeyDownEvent, window, cx| {
+                if host
+                    .workspace
+                    .as_ref()
+                    .is_some_and(|scene| scene.file_state.popup.is_some())
+                {
+                    return;
+                }
                 if event.keystroke.key != "escape" {
                     host.find_key(event, window, cx);
                     return;
@@ -1505,7 +1601,7 @@ impl Host {
             layout.sheet.map(|sheet| px(sheet.bounds.end)),
         );
         let root = application
-            .child(root)
+            .child(ui.file_popup(root, client_start, window))
             .when(passive, |root| root.child(passive_wheel_shield()));
         let decision = confirmation.map(|confirmation| {
             let ui = Scene {
@@ -1528,6 +1624,7 @@ struct Scene<'a, 'b> {
     cx: &'a Context<'b, Host>,
     reveal: Option<Key>,
     passive: bool,
+    menu_style: controls::MenuStyle,
 }
 
 impl Scene<'_, '_> {
@@ -2049,23 +2146,23 @@ fn overflow_tab_order_wraps_through_entity_buttons() {
     let first = DocumentId::HarborNotes;
     let last = DocumentId::Inventory;
     assert_eq!(
-        next_collection_focus(&view, Key::Dismiss, Some(Key::Dismiss), false, []),
+        overflow_focus(&view, Some(Key::Dismiss), false),
         Key::Row(first)
     );
     assert_eq!(
-        next_collection_focus(&view, Key::Dismiss, Some(Key::Dismiss), true, []),
+        overflow_focus(&view, Some(Key::Dismiss), true),
         Key::Row(last)
     );
     assert_eq!(
-        next_collection_focus(&view, Key::Dismiss, Some(Key::Row(first)), false, []),
+        overflow_focus(&view, Some(Key::Row(first)), false),
         Key::Row(DocumentId::IslandNotes)
     );
     assert_eq!(
-        next_collection_focus(&view, Key::Dismiss, Some(Key::Row(last)), false, []),
+        overflow_focus(&view, Some(Key::Row(last)), false),
         Key::Dismiss
     );
     assert_eq!(
-        next_collection_focus(&view, Key::Dismiss, Some(Key::Tab(first)), false, []),
+        overflow_focus(&view, Some(Key::Tab(first)), false),
         Key::Dismiss
     );
 }
@@ -2152,45 +2249,30 @@ fn empty_workspace_offers_one_reset_for_its_visible_surface() {
 }
 
 #[test]
-fn the_empty_files_sheet_keeps_reset_in_both_tab_directions() {
-    let mut documents = Collection::new(Sample::Single);
-    let close = documents
+fn the_empty_files_sheet_keeps_reset_and_filter_in_its_focus_order() {
+    let mut scene = Workspace::with_focus(HashMap::new());
+    scene.files.mode = PanelMode::Sheet;
+    let close = scene
+        .documents
         .view()
         .close(DocumentId::HarborNotes)
         .expect("single document");
-    assert!(documents.activate(close));
-    let view = documents.view();
-    assert_eq!(files_focus(&view), Key::FilesReset);
-    assert!(surface_accepts(
-        false,
-        false,
-        PanelMode::Sheet,
-        true,
+    assert!(scene.change(Action::Decide(close), Key::Row(DocumentId::HarborNotes)));
+    assert!(scene.accepts(scene.epoch, Key::FilesReset));
+    assert!(!scene.accepts(scene.epoch, Key::Reset));
+    let keys = scene.files_sheet_keys();
+    assert_eq!(
+        cycle_focus(&keys, Some(Key::FilesReset), false),
+        Key::DismissFiles
+    );
+    assert_eq!(
+        cycle_focus(&keys, Some(Key::DismissFiles), true),
         Key::FilesReset
-    ));
-    assert!(!surface_accepts(
-        false,
-        false,
-        PanelMode::Sheet,
-        true,
-        Key::Reset
-    ));
-    for reverse in [false, true] {
-        assert_eq!(
-            next_collection_focus(&view, Key::DismissFiles, Some(Key::FilesReset), reverse, []),
-            Key::DismissFiles
-        );
-        assert_eq!(
-            next_collection_focus(
-                &view,
-                Key::DismissFiles,
-                Some(Key::DismissFiles),
-                reverse,
-                []
-            ),
-            Key::FilesReset
-        );
-    }
+    );
+    assert_eq!(
+        cycle_focus(&keys, Some(Key::DismissFiles), false),
+        Key::FilesFilter
+    );
 }
 
 #[test]

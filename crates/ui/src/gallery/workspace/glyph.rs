@@ -12,6 +12,8 @@ pub(super) enum Glyph {
     Table,
     Leave,
     Trash,
+    Ribbon,
+    Folder,
 }
 
 pub(super) const DOCUMENT_WIDTH: f32 = 16.;
@@ -26,8 +28,10 @@ impl Glyph {
 
     fn size(self) -> f32 {
         match self {
-            Self::Close | Self::Chevron => 10.,
-            Self::Previous | Self::Next | Self::Panel | Self::Note | Self::Table => DOCUMENT_WIDTH,
+            Self::Close | Self::Chevron | Self::Ribbon => 10.,
+            Self::Previous | Self::Next | Self::Panel | Self::Note | Self::Table | Self::Folder => {
+                DOCUMENT_WIDTH
+            }
             Self::Leave => 24.,
             Self::Trash => 16.,
         }
@@ -45,6 +49,23 @@ impl Glyph {
                         path.line_to(at(8.8, 8.8));
                         path.move_to(at(1.2, 8.8));
                         path.line_to(at(8.8, 1.2));
+                    }
+                    Self::Folder => {
+                        path.move_to(at(1.5, 4.));
+                        path.line_to(at(6.5, 4.));
+                        path.line_to(at(8., 6.));
+                        path.line_to(at(14.5, 6.));
+                        path.line_to(at(14.5, 13.));
+                        path.line_to(at(1.5, 13.));
+                        path.close();
+                    }
+                    Self::Ribbon => {
+                        path.move_to(at(2., 1.));
+                        path.line_to(at(8., 1.));
+                        path.line_to(at(8., 9.));
+                        path.line_to(at(5., 7.));
+                        path.line_to(at(2., 9.));
+                        path.close();
                     }
                     Self::Chevron => {
                         path.move_to(at(2., 4.));

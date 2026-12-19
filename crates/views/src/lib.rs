@@ -11,8 +11,8 @@ pub mod operations;
 pub mod patterns {
     //! Synthetic gallery decisions. Keep one example per launcher to retain dismissed drafts.
     pub use crate::presentation::gallery::patterns::{
-        Action, Choice, Decision, DraftId, Example, RecoveryDraft as Draft, SAVE_LABELS, Sample,
-        State, View,
+        Action, Choice, Decision, DraftId, Example, RecoveryDraft as Draft, RestoredCopy,
+        SAVE_LABELS, Sample, State, View,
     };
 }
 pub mod presentation;

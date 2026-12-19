@@ -80,10 +80,13 @@ impl<E: Element> Element for ScrollPaint<E> {
     ) {
         let visible = window.content_mask().bounds;
         if let Some(first_line) = self.first_line {
-            if card_has_visible_content(bounds, visible, first_line) {
+            let mask = card_mask(bounds, visible, first_line);
+            // GPUI registers descendant tab stops during paint, even if the
+            // card has no visible pixels at the scroll edge.
+            window.with_content_mask(mask, |window| {
                 self.inner
                     .paint(id, inspector, bounds, layout, prepaint, window, cx);
-            }
+            });
             return;
         }
         if let Some(bounds_mask) = line_mask(bounds, visible, window.line_height()) {
@@ -100,35 +103,33 @@ impl<E: Element> Element for ScrollPaint<E> {
     }
 }
 
-fn card_has_visible_content(
+fn card_mask(
     card: Bounds<Pixels>,
     viewport: Bounds<Pixels>,
     first_line: Pixels,
-) -> bool {
-    // At the lower edge, hide the card face until its first title line can paint.
-    // The card's bounds stay in the scroll layout so focus reveal remains exact.
-    card.top() < viewport.top() || card.top() + first_line <= viewport.bottom()
+) -> Option<ContentMask<Pixels>> {
+    let sliver = card.top() >= viewport.top() && card.top() + first_line > viewport.bottom();
+    sliver.then(|| ContentMask {
+        bounds: Bounds::new(viewport.origin, size(px(0.), px(0.))),
+    })
 }
 
 #[test]
-fn recovery_card_face_appears_with_its_first_line() {
+fn recovery_card_has_an_empty_mask_until_keyboard_reveal() {
+    use super::super::reveal_with_margin;
+
     let bounds = |y, height| Bounds::new(point(px(0.), px(y)), size(px(100.), px(height)));
     let viewport = bounds(100., 200.);
-    assert!(!card_has_visible_content(
-        bounds(269., 110.),
-        viewport,
-        px(32.)
-    ));
-    assert!(card_has_visible_content(
-        bounds(268., 110.),
-        viewport,
-        px(32.)
-    ));
-    assert!(card_has_visible_content(
-        bounds(80., 110.),
-        viewport,
-        px(32.)
-    ));
+    let mut card = bounds(269., 110.);
+    let mask = card_mask(card, viewport, px(32.)).expect("mask the sliver during paint");
+    let clipped = mask.intersect(&ContentMask { bounds: viewport });
+    assert_eq!(clipped.bounds.size, size(px(0.), px(0.)));
+
+    card.origin.y += reveal_with_margin(card, viewport, px(6.));
+    assert_eq!(card.bottom(), viewport.bottom() - px(6.));
+    assert!(card_mask(card, viewport, px(32.)).is_none());
+    assert!(card_mask(bounds(268., 110.), viewport, px(32.)).is_none());
+    assert!(card_mask(bounds(80., 110.), viewport, px(32.)).is_none());
 }
 
 #[test]

@@ -155,7 +155,7 @@ impl Host {
                                         .text_color(rgb(p.quiet))
                                         .child(gpui::text!(
                                             id = "more-versions",
-                                            view.comparison_scroll_hint()
+                                            view.comparison_scroll_hint(!wide)
                                         )),
                                 )
                             }),

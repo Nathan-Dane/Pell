@@ -118,8 +118,12 @@ pub struct View {
 }
 
 impl View {
-    pub fn comparison_scroll_hint(&self) -> &'static str {
-        conflict::SCROLL_HINT
+    pub fn comparison_scroll_hint(&self, stacked: bool) -> &'static str {
+        if stacked {
+            conflict::SCROLL_FOR_EDITS
+        } else {
+            conflict::SCROLL_HINT
+        }
     }
 
     fn add_loss_choices(&mut self, generation: &Arc<()>) {
@@ -299,10 +303,10 @@ impl Example {
                 view.versions = match state {
                     State::KeptBoth => {
                         view.file_name = Some(conflict::COPY_NAME);
-                        &conflict::VERSIONS
+                        &conflict::SAVED_COPY_VERSIONS
                     }
-                    State::KeptDisk => &conflict::VERSIONS[..1],
-                    _ => &conflict::VERSIONS[1..],
+                    State::KeptDisk => &conflict::OPENED_DISK_VERSIONS,
+                    _ => &conflict::REPLACED_DISK_VERSIONS,
                 };
                 view.add(generation, Done, copy::DONE, copy::DONE);
             }

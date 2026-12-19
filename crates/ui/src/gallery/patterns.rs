@@ -119,12 +119,12 @@ impl Host {
         if let Some(row) = row {
             gallery.discard_row = row;
         }
-        self.show_pattern(Some(decision.id()), window, cx);
+        self.show_pattern(Some((decision.id(), view.state)), window, cx);
     }
 
     fn show_pattern(
         &mut self,
-        previous: Option<Action>,
+        previous: Option<(Action, State)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -133,22 +133,22 @@ impl Host {
         gallery.serial += 1;
         self.modal_press = None;
         gallery.last_focus = None;
-        let retry_slot = matches!(previous, Some(Action::SaveAs | Action::RetryRead));
+        let retry_slot = matches!(previous, Some((Action::SaveAs | Action::RetryRead, _)));
         gallery.announce = previous.is_none() || retry_slot;
         if !retry_slot {
             gallery.scroll = ScrollHandle::new();
         }
         gallery.comparison_roomy = roomy_comparison(window.viewport_size());
-        let key = if let Some(view) = gallery.view() {
+        let key = if let Some(view) = gallery.comparison_view(gallery.comparison_roomy) {
             // Register both comparison layouts so a resize can preserve or transfer focus
             // before the next tree is built.
-            let roomy = matches!(view.state, State::Comparison { .. })
-                .then(|| gallery.comparison_view(true))
+            let other_layout = matches!(view.state, State::Comparison { .. })
+                .then(|| gallery.comparison_view(!gallery.comparison_roomy))
                 .flatten();
             for choice in view
                 .choices
                 .iter()
-                .chain(roomy.iter().flat_map(|v| &v.choices))
+                .chain(other_layout.iter().flat_map(|v| &v.choices))
             {
                 gallery
                     .handles
@@ -236,9 +236,15 @@ fn comparison_requires_room_in_both_dimensions_for_direct_alternatives() {
     assert!(!roomy_comparison(gpui::size(px(700.), px(540.))));
 }
 
-fn next_focus(view: &View, previous: Option<Action>, row: usize) -> Action {
+fn next_focus(view: &View, previous: Option<(Action, State)>, row: usize) -> Action {
     match previous {
-        Some(Action::ConfirmDiscard(_)) => view
+        Some((Action::Back, State::ConfirmUseDisk { .. })) => {
+            loss_return_focus(view, Action::UseDisk)
+        }
+        Some((Action::Back, State::ConfirmReplaceDisk { .. })) => {
+            loss_return_focus(view, Action::ReplaceDisk)
+        }
+        Some((Action::ConfirmDiscard(_), _)) => view
             .drafts
             .get(row)
             .map(|draft| Action::RestoreCopy(draft.id))
@@ -250,6 +256,17 @@ fn next_focus(view: &View, previous: Option<Action>, row: usize) -> Action {
             .unwrap_or(view.preferred_focus),
         _ => view.preferred_focus,
     }
+}
+
+fn loss_return_focus(view: &View, invoking: Action) -> Action {
+    [invoking, Action::KeepOne]
+        .into_iter()
+        .find(|&action| {
+            view.choices
+                .iter()
+                .any(|choice| choice.decision.id() == action)
+        })
+        .unwrap_or(view.preferred_focus)
 }
 
 pub(super) fn reveal_control(row: Div, index: usize, scroll: &ScrollHandle) -> Div {
@@ -297,7 +314,54 @@ fn gallery_focus_after_discard_follows_the_nearest_surviving_choice() {
             assert!(example.activate(&choice.decision));
         }
         let view = example.view().expect("remaining drafts or empty");
-        assert_eq!(next_focus(&view, Some(confirm), row), expected);
+        assert_eq!(
+            next_focus(&view, Some((confirm, State::ConfirmDiscard(id))), row),
+            expected
+        );
+    }
+}
+
+#[test]
+fn loss_prompt_back_restores_the_invoking_choice_or_visible_disclosure() {
+    use Action::*;
+    for invoking in [UseDisk, ReplaceDisk] {
+        for (roomy_at_request, roomy_on_return) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let mut example = Example::new(Sample::Conflict);
+            let activate = |example: &mut Example, action| {
+                let view = example
+                    .view_with_comparison_space(roomy_at_request)
+                    .expect("open example");
+                let choice = view
+                    .choices
+                    .iter()
+                    .find(|c| c.decision.id() == action)
+                    .expect("available choice");
+                assert!(example.activate(&choice.decision));
+            };
+            activate(&mut example, Compare);
+            if !roomy_at_request {
+                activate(&mut example, KeepOne);
+            }
+            activate(&mut example, invoking);
+            let prompt = example.view().expect("loss prompt");
+            assert_eq!(prompt.preferred_focus, Back);
+            activate(&mut example, Back);
+
+            let returned = example
+                .view_with_comparison_space(roomy_on_return)
+                .expect("returned");
+            let expected = if roomy_at_request && !roomy_on_return {
+                KeepOne
+            } else {
+                invoking
+            };
+            assert_eq!(
+                next_focus(&returned, Some((Back, prompt.state)), 0),
+                expected
+            );
+        }
     }
 }
 

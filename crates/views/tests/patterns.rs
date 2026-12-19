@@ -126,12 +126,14 @@ fn save_a_copy_keeps_both_versions_only_after_submission() {
         let [disk, edited] = result.versions else {
             panic!("expected both versions in the outcome");
         };
-        assert!(disk.accessible_name().contains("Newer file · 09:40"));
-        assert!(
-            edited
-                .accessible_name()
-                .contains("This window · Unsaved · 09:42")
-        );
+        assert_eq!(Some(disk.label), origin.file_name);
+        assert_eq!(disk.detail, "On disk · 09:40");
+        assert!(disk.accessible_name().contains(disk.detail));
+        assert_eq!(Some(edited.label), naming.file_name);
+        assert_eq!(edited.detail, "Saved copy");
+        assert!(edited.accessible_name().starts_with(edited.label));
+        assert!(edited.accessible_name().contains(edited.detail));
+        assert!(!edited.accessible_name().contains("Unsaved"));
         choose(&mut example, Done);
         assert!(example.view().is_none());
     }
@@ -140,9 +142,21 @@ fn save_a_copy_keeps_both_versions_only_after_submission() {
 #[test]
 fn keep_one_requires_fresh_confirmation_and_returns_one_step_at_a_time() {
     use Action::*;
-    for (request, confirm, result, retained) in [
-        (UseDisk, ConfirmUseDisk, State::KeptDisk, 0),
-        (ReplaceDisk, ConfirmReplaceDisk, State::KeptEdits, 1),
+    for (request, confirm, result, retained, detail) in [
+        (
+            UseDisk,
+            ConfirmUseDisk,
+            State::KeptDisk,
+            0,
+            "On disk · 09:40",
+        ),
+        (
+            ReplaceDisk,
+            ConfirmReplaceDisk,
+            State::KeptEdits,
+            1,
+            "Saved to the original file",
+        ),
     ] {
         let mut example = Example::new(Sample::Conflict);
         choose(&mut example, Compare);
@@ -170,11 +184,15 @@ fn keep_one_requires_fresh_confirmation_and_returns_one_step_at_a_time() {
         choose(&mut example, confirm);
         let resolved = example.view().expect("resolved");
         assert_eq!(resolved.state, result);
-        assert_eq!(resolved.versions.len(), 1);
-        assert_eq!(
-            resolved.versions[0].text,
-            comparison.versions[retained].text
-        );
+        let [version] = resolved.versions else {
+            panic!("expected one persisted version");
+        };
+        assert_eq!(version.text, comparison.versions[retained].text);
+        assert_eq!(Some(version.label), comparison.file_name);
+        assert_eq!(version.detail, detail);
+        assert!(version.accessible_name().starts_with(version.label));
+        assert!(version.accessible_name().contains(detail));
+        assert!(!version.accessible_name().contains("Unsaved"));
         choose(&mut example, Done);
         example.reopen();
         assert!(!example.activate(decision(&prompt, confirm)));

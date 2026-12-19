@@ -1,6 +1,10 @@
 //! One modal operation per window. Keep the old screen until a replacement is ready.
+mod placement;
+
 use super::{ButtonKind, Host, Palette, Screen, button};
-use gpui::{Context, Div, FocusHandle, Role, Window, div, prelude::*, px, rgb};
+use gpui::{
+    Bounds, Context, Div, FocusHandle, Pixels, Role, Window, div, point, prelude::*, px, rgb, size,
+};
 use pell_views::operations::{
     Continuation, FileCommand, FileCompletion, FileDelivery, FileKind, FilePhase, FileScope,
     FileSource, FileTarget, PickerCompletion,
@@ -359,11 +363,14 @@ impl Host {
             Screen::Example(p) => p.destination(),
             _ => None,
         });
+        let client = window.viewport_size();
         let chrome = self.chrome(window);
-        let size = window.viewport_size();
-        let top = px(super::frame::TOP + super::frame::GROUP + 9.);
-        let width = px(226.).min(size.width - px(28.));
-        let left = menu_left(chrome, size.width, width, panel.trailing);
+        let fit = placement::Fit::new(
+            client,
+            menu_trigger(chrome, client.width, panel.trailing),
+            panel.trailing,
+            caption_bounds(self.caption, chrome, client.width),
+        );
         let message = feedback(phase, self.allows_file(target, FileCommand::SaveAs));
         let failed = matches!(phase, FilePhase::Failed { .. });
         let card = super::modal::elevated_card(("file", id), p)
@@ -371,10 +378,10 @@ impl Host {
             .aria_label(text::TITLE)
             .a11y_synthetic_children(|b| b.parent_node().set_modal())
             .absolute()
-            .top(top)
-            .left(left)
-            .w(width)
-            .max_h(size.height - top - px(14.))
+            .top_0()
+            .left_0()
+            .w(fit.width)
+            .max_h(fit.max_height())
             .occlude()
             .p(px(8.))
             .gap(px(2.))
@@ -426,7 +433,7 @@ impl Host {
                         cx.stop_propagation();
                     })),
             )
-            .child(card)
+            .child(fit.place(card))
     }
 }
 
@@ -459,18 +466,39 @@ fn feedback_line(
     }
 }
 
-fn menu_left(
+fn caption_bounds(
+    caption: pell_platform::Caption,
     chrome: super::chrome::Chrome,
-    client: gpui::Pixels,
-    width: gpui::Pixels,
-    trailing: bool,
-) -> gpui::Pixels {
-    let anchor = if trailing {
-        client - chrome.trailing - width
+    client: Pixels,
+) -> Option<Bounds<Pixels>> {
+    match caption {
+        pell_platform::Caption::System => None,
+        pell_platform::Caption::TrafficLights => Some(Bounds::new(
+            point(px(0.), px(0.)),
+            size(chrome.leading, chrome.depth),
+        )),
+        pell_platform::Caption::Overlay { right, height } => Some(Bounds::new(
+            point(client - right, px(0.)),
+            size(right, height),
+        )),
+    }
+}
+
+fn menu_trigger(chrome: super::chrome::Chrome, client: Pixels, trailing: bool) -> Bounds<Pixels> {
+    use super::frame::{GROUP, IDENTITY, TOP};
+    use pell_design::{CONTROL_HEIGHT, ISLAND_INSET};
+
+    if trailing {
+        Bounds::new(
+            point(client - chrome.trailing - px(IDENTITY), px(TOP)),
+            size(px(IDENTITY), px(GROUP)),
+        )
     } else {
-        chrome.new_left()
-    };
-    anchor.min(client - px(14.) - width).max(px(14.))
+        Bounds::new(
+            point(chrome.new_left() + px(ISLAND_INSET), px(TOP + ISLAND_INSET)),
+            size(chrome.button, px(CONTROL_HEIGHT)),
+        )
+    }
 }
 
 #[test]
@@ -549,21 +577,33 @@ fn file_feedback_identical_retry_creates_a_fresh_status() {
 #[test]
 fn popup_tracks_its_invoker_and_stays_inside_the_client() {
     use pell_platform::Caption;
-    let width = px(226.);
-    for client in [px(430.), px(740.), px(4300.)] {
+    for width in [430.5, 740.25, 4300.75] {
         for native in [
             Caption::TrafficLights,
             Caption::Overlay {
-                right: px(138.),
-                height: px(32.),
+                right: px(138.25),
+                height: px(68.5),
             },
         ] {
-            let frame = super::chrome::Chrome::layout(native, client);
-            let start = menu_left(frame, client, width, false);
-            let end = menu_left(frame, client, width, true) + width;
-            assert_eq!(start, frame.new_left().max(px(14.)));
-            assert_eq!(end, client - frame.trailing.max(px(14.)));
-            assert!(start + width <= client - px(14.) && end - width >= px(14.));
+            let client = size(px(width), px(380.));
+            let frame = super::chrome::Chrome::layout(native, client.width);
+            let plus = menu_trigger(frame, client.width, false);
+            let identity = menu_trigger(frame, client.width, true);
+            let caption = caption_bounds(native, frame, client.width);
+            let start = placement::Fit::new(client, plus, false, caption);
+            let end = placement::Fit::new(client, identity, true, caption);
+            assert_eq!(start.width, px(220.));
+            assert_eq!(
+                start.origin(px(180.)),
+                point((frame.new_left() + px(4.)).max(px(10.)), px(53.))
+            );
+            assert_eq!(
+                end.origin(px(180.)),
+                point(
+                    client.width - frame.trailing.max(px(10.)) - end.width,
+                    px(57.)
+                )
+            );
         }
     }
 }

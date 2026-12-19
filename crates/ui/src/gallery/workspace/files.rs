@@ -277,25 +277,26 @@ impl Scene<'_, '_> {
             .child(knob)
             .on_mouse_down(
                 MouseButton::Left,
-                self.cx.listener(move |host, event, window, cx| {
-                    if let Some(scene) = host.workspace.as_mut()
-                        && scene.accepts(epoch, Key::Splitter)
-                        && window.viewport_size() == viewport
-                        && window.scale_factor() == scale
-                        && window.is_window_active()
-                    {
-                        scene.clear_press();
-                        scene.files.resize = Some(Resize {
-                            x: event.position.x,
-                            width,
-                            preferred: scene.files.preferred,
-                            viewport,
-                            scale,
-                            epoch,
-                        });
-                        window.focus(&scene.focus[&Key::Splitter], cx);
-                    }
-                }),
+                self.cx
+                    .listener(move |host, event: &gpui::MouseDownEvent, window, cx| {
+                        if let Some(scene) = host.workspace.as_mut()
+                            && scene.accepts(epoch, Key::Splitter)
+                            && window.viewport_size() == viewport
+                            && window.scale_factor() == scale
+                            && window.is_window_active()
+                        {
+                            scene.clear_press();
+                            scene.files.resize = Some(Resize {
+                                x: event.position.x,
+                                width,
+                                preferred: scene.files.preferred,
+                                viewport,
+                                scale,
+                                epoch,
+                            });
+                            window.focus(&scene.focus[&Key::Splitter], cx);
+                        }
+                    }),
             )
             .on_drag(ResizePreview, |_, _, _, cx| cx.new(|_| ResizePreview))
             .on_key_down(

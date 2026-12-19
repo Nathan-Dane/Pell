@@ -83,7 +83,7 @@ pub struct Inspection {
 pub struct InspectionView<'a> {
     pub edit_copy: Option<(Control, &'static str)>,
     pub title: &'static str,
-    pub reason: &'static str,
+    pub reason: Option<&'static str>,
     pub navigation: [Control; 2],
     pub status: String,
     pub failed: bool,
@@ -235,18 +235,19 @@ impl Inspection {
             )
         };
         let reason = match &self.result {
-            Some(Ok((_, Some(_)))) => en::INSPECTION_REASON,
-            Some(Ok((page, _))) if page.more || self.index > 0 => en::INSPECTION_PAGED,
+            Some(Err(_)) => None,
+            Some(Ok((_, Some(_)))) => Some(en::INSPECTION_REASON),
+            Some(Ok((page, _))) if page.more || self.index > 0 => Some(en::INSPECTION_PAGED),
             Some(Ok((page, _)))
                 if page
                     .spans
                     .iter()
                     .any(|span| matches!(span, SourceSpan::Raw(_))) =>
             {
-                en::INSPECTION_RAW
+                Some(en::INSPECTION_RAW)
             }
-            Some(Ok(_)) => en::INSPECTION_RESTRICTED,
-            _ => en::INSPECTION_REASON,
+            Some(Ok(_)) => Some(en::INSPECTION_RESTRICTED),
+            None => Some(en::INSPECTION_REASON),
         };
         InspectionView {
             edit_copy: self.result.as_ref().and_then(|result| {
@@ -296,6 +297,7 @@ mod tests {
         let view = inspection.present();
         assert_eq!(view.title, en::READ_ONLY);
         assert_eq!(view.status, en::CHANGED);
+        assert_eq!(view.reason, None);
         assert!(view.failed);
         assert!(view.edit_copy.is_none());
         assert!(

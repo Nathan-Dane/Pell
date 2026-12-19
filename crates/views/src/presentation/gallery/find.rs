@@ -365,7 +365,7 @@ impl<'a> View<'a> {
         }
     }
 
-    pub fn hits(&self) -> impl Iterator<Item = Hit> + 'a {
+    pub fn hits(&self) -> impl Iterator<Item = Hit> + use<'a> {
         let finder = self.0;
         let matches = if finder.surface == Surface::Closed {
             &[]

@@ -137,14 +137,24 @@ fn page_offset(offset: Pixels, maximum: Pixels, from: usize, to: usize, height: 
 // character. AccessKit consumes physical bounds and run-relative advances.
 fn describe(
     node: &mut gpui::accesskit::Node,
-    origin: Point<Pixels>,
-    height: Pixels,
-    width: Pixels,
+    line: Bounds<Pixels>,
+    clip: Bounds<Pixels>,
     end: Pixels,
     scale: f32,
     glyphs: impl Iterator<Item = (usize, Pixels)>,
 ) {
     let physical = |p: Pixels| f32::from(p) * scale;
+    let left = line.left().clamp(clip.left(), clip.right());
+    let top = line.top().clamp(clip.top(), clip.bottom());
+    let bottom = line.bottom().clamp(clip.top(), clip.bottom());
+    // AccessKit stops traversing a range at a run with missing geometry.
+    // Keep hidden runs as zero-area rectangles and collapse hidden stops.
+    let right = if top == bottom {
+        left
+    } else {
+        (line.left() + end.max(px(2.))).clamp(clip.left(), clip.right())
+    };
+    let position = |x: Pixels| physical((line.left() + x).clamp(left, right) - left);
     let mut glyphs = glyphs.peekable();
     let mut positions = Vec::with_capacity(node.character_lengths().len());
     let mut byte = 0;
@@ -152,23 +162,23 @@ fn describe(
         while glyphs.peek().is_some_and(|(index, _)| *index < byte) {
             glyphs.next();
         }
-        let x = glyphs.peek().map_or(width, |(_, x)| *x);
-        positions.push(physical(x));
+        let x = glyphs.peek().map_or(line.size.width, |(_, x)| *x);
+        positions.push(position(x));
         byte += usize::from(*len);
     }
     let widths = positions
         .iter()
         .skip(1)
         .copied()
-        .chain([physical(end)])
+        .chain([position(end)])
         .zip(&positions)
         .map(|(next, x)| (next - x).max(0.))
         .collect::<Vec<_>>();
     node.set_bounds(gpui::accesskit::Rect {
-        x0: physical(origin.x).into(),
-        y0: physical(origin.y).into(),
-        x1: physical(origin.x + end.max(px(2.))).into(),
-        y1: physical(origin.y + height).into(),
+        x0: physical(left).into(),
+        y0: physical(top).into(),
+        x1: physical(right).into(),
+        y1: physical(bottom).into(),
     });
     node.set_text_direction(gpui::accesskit::TextDirection::LeftToRight);
     node.set_character_positions(positions);
@@ -512,9 +522,8 @@ impl Layout {
             };
         describe(
             node,
-            self.origin(index),
-            self.height,
-            row.line.width,
+            Bounds::new(self.origin(index), size(row.line.width, self.height)),
+            self.content_bounds(),
             end,
             scale,
             glyphs,
@@ -687,9 +696,8 @@ mod tests {
         node.set_character_lengths(vec![4, 1, 2]);
         describe(
             &mut node,
-            point(px(-8.), px(10.)),
-            px(48.),
-            px(38.),
+            Bounds::new(point(px(-8.), px(10.)), size(px(38.), px(48.))),
+            Bounds::new(point(px(-10.), px(0.)), size(px(100.), px(80.))),
             px(44.),
             1.5,
             [(0, px(0.)), (4, px(24.))].into_iter(),
@@ -700,6 +708,51 @@ mod tests {
         assert_eq!((b.x0, b.y0, b.x1, b.y1), (-12., 15., 54., 87.));
         assert_eq!(page_rows(px(249.), px(48.)), 4);
         assert_eq!(page_rows(px(1.), px(48.)), 1);
+    }
+
+    #[test]
+    fn text_run_ranges_clip_after_scroll_and_pan_without_losing_characters() {
+        use gpui::accesskit::{Node, Role};
+        let clip = Bounds::new(point(px(16.), px(64.)), size(px(16.), px(48.)));
+        let run = |y| {
+            let mut node = Node::new(Role::TextRun);
+            node.set_value("abcd\r\n");
+            node.set_character_lengths([1, 1, 1, 1, 2]);
+            describe(
+                &mut node,
+                Bounds::new(point(px(4.), px(y)), size(px(32.), px(24.))),
+                clip,
+                px(38.),
+                1.5,
+                [(0, px(0.)), (1, px(8.)), (2, px(16.)), (3, px(24.))].into_iter(),
+            );
+            assert_eq!(node.value(), Some("abcd\r\n"));
+            assert_eq!(node.character_lengths(), &[1, 1, 1, 1, 2]);
+            node
+        };
+        let visible = run(60.);
+        let bounds = visible.bounds().expect("clipped run");
+        assert_eq!(
+            (bounds.x0, bounds.y0, bounds.x1, bounds.y1),
+            (24., 96., 48., 126.)
+        );
+        assert_eq!(
+            visible.character_positions(),
+            Some([0., 0., 6., 18., 24.].as_slice())
+        );
+        assert_eq!(
+            visible.character_widths(),
+            Some([0., 6., 12., 6., 0.].as_slice())
+        );
+
+        let hidden = run(40.);
+        let bounds = hidden.bounds().expect("hidden run still has geometry");
+        assert_eq!(
+            (bounds.x0, bounds.y0, bounds.x1, bounds.y1),
+            (24., 96., 24., 96.)
+        );
+        assert_eq!(hidden.character_positions(), Some([0.; 5].as_slice()));
+        assert_eq!(hidden.character_widths(), Some([0.; 5].as_slice()));
     }
 
     #[test]

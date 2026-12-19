@@ -174,6 +174,7 @@ pub mod patterns {
     pub const SAVING_COPY: &str = "Saving copy…";
     pub const ADVANCE_EDIT: &str = "Advance edit";
     pub const FINISH_SAVE: &str = "Finish save";
+    pub const GALLERY_SIMULATION: &str = "Gallery simulation";
 
     pub fn copy_saved(name: &str) -> String {
         format!("Copy saved as {name}.")

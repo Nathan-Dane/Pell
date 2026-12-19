@@ -203,7 +203,7 @@ impl Host {
             ))
         );
         gallery.announce = announce_transition(previous.map(|(action, _)| action));
-        if !retry_slot {
+        if !retry_slot && !matches!(previous, Some((Action::AdvanceEdit, _))) {
             gallery.scroll = ScrollHandle::new();
         }
         gallery.comparison_roomy = roomy_comparison(window.viewport_size());

@@ -784,7 +784,11 @@ fn staged_leave_with_newer_edits_requires_a_fresh_decision() {
     choose(&mut example, AdvanceEdit);
     let advanced = example.view().expect("saving earlier revision");
     assert_eq!(advanced.destination, saving.destination);
-    assert_eq!(advanced.pending_action, saving.pending_action);
+    assert_eq!(
+        advanced.pending_action,
+        Some("Newer edits pending · Close paused")
+    );
+    assert_eq!(ids(&advanced), ids(&saving));
     assert!(!example.activate(decision(&saving, FinishSave)));
     choose(&mut example, FinishSave);
     let review = example.view().expect("fresh decision");
@@ -832,6 +836,26 @@ fn staged_leave_with_newer_edits_requires_a_fresh_decision() {
         example.view().expect("new intent").state,
         State::LeavePending(open)
     );
+}
+
+#[test]
+fn staged_open_and_new_pause_in_place_after_advancing_an_edit() {
+    for (label, next, paused) in [
+        ("New note", "Next · New", "Newer edits pending · New paused"),
+        (
+            "Open Tide log.md",
+            "Next · Open",
+            "Newer edits pending · Open paused",
+        ),
+    ] {
+        let (mut example, _) = staged_writable_copy(label);
+        assert_eq!(example.view().expect("saving").pending_action, Some(next));
+        choose(&mut example, Action::AdvanceEdit);
+        assert_eq!(
+            example.view().expect("advanced").pending_action,
+            Some(paused)
+        );
+    }
 }
 
 #[test]

@@ -78,11 +78,14 @@ impl Leave {
         }
     }
 
-    fn next_during_save(self) -> &'static str {
-        match self {
-            Self::New => "Next · New",
-            Self::Open => "Next · Open",
-            Self::Close => "Next · Close",
+    fn next_during_save(self, newer_edits: bool) -> &'static str {
+        match (self, newer_edits) {
+            (Self::New, false) => "Next · New",
+            (Self::Open, false) => "Next · Open",
+            (Self::Close, false) => "Next · Close",
+            (Self::New, true) => "Newer edits pending · New paused",
+            (Self::Open, true) => "Newer edits pending · Open paused",
+            (Self::Close, true) => "Newer edits pending · Close paused",
         }
     }
 }
@@ -156,7 +159,14 @@ impl CopyWorkflow {
         match state {
             State::LeaveStart | State::LeaveCompleted(_) => None,
             State::SavedCopy => Some(leave.next()),
-            State::SavingCopy => Some(leave.next_during_save()),
+            State::SavingCopy => {
+                let flight = self.flight.as_ref().expect("displayed save attempt");
+                Some(
+                    flight
+                        .leave
+                        .next_during_save(self.revision != flight.revision),
+                )
+            }
             State::StaleCopy | State::ModifiedAfterSave | State::ReviewNewerEdits(_) => {
                 Some(leave.paused())
             }

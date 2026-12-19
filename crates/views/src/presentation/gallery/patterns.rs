@@ -186,6 +186,10 @@ pub struct View {
 }
 
 impl View {
+    pub fn simulation_group_label(&self) -> Option<&'static str> {
+        (self.state == State::SavingCopy).then_some(copy::GALLERY_SIMULATION)
+    }
+
     pub fn heading_summary(&self) -> &'static str {
         match self.state {
             State::Conflict => conflict::SUMMARY,

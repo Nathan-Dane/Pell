@@ -111,6 +111,45 @@ impl Host {
             | State::ConfirmReplaceDisk { .. } => Role::AlertDialog,
             _ => Role::Dialog,
         };
+        let simulation_label = view.simulation_group_label();
+        let shell = gallery
+            .decision_layout
+            .as_ref()
+            .expect("launched decision")
+            .shell("decision", p)
+            .max_w(width)
+            .when(simulation_label.is_some(), |shell| shell.min_h_0())
+            .when(simulation_label.is_none(), |shell| {
+                shell
+                    .role(role)
+                    .aria_label(view.title)
+                    .when(!view.message.is_empty(), |shell| {
+                        shell.aria_description(view.message)
+                    })
+                    .a11y_synthetic_children(|b| b.parent_node().set_modal())
+            })
+            .child(content.title())
+            .children(content.body(comparing && wide))
+            .children(content.simulations(false))
+            .child(content.footer());
+        let decision_group = if let Some(label) = simulation_label {
+            div()
+                .id("decision-group")
+                .flex()
+                .flex_col()
+                .w_full()
+                .max_w(width)
+                .max_h_full()
+                .min_h_0()
+                .gap(px(8.))
+                .role(role)
+                .aria_label(view.title)
+                .a11y_synthetic_children(|b| b.parent_node().set_modal())
+                .child(shell)
+                .child(content.simulation_group(label))
+        } else {
+            shell
+        };
         // Replace the entire Controls tree so it has no pointer, tab or accessibility targets.
         application(("pattern", gallery.serial), p)
             .flex()
@@ -142,24 +181,7 @@ impl Host {
                     }
                 }),
             )
-            .child(
-                gallery
-                    .decision_layout
-                    .as_ref()
-                    .expect("launched decision")
-                    .shell("decision", p)
-                    .max_w(width)
-                    .role(role)
-                    .aria_label(view.title)
-                    .when(!view.message.is_empty(), |shell| {
-                        shell.aria_description(view.message)
-                    })
-                    .a11y_synthetic_children(|b| b.parent_node().set_modal())
-                    .child(content.title())
-                    .children(content.body(comparing && wide))
-                    .children(content.simulations())
-                    .child(content.footer()),
-            )
+            .child(decision_group)
     }
 }
 
@@ -600,13 +622,34 @@ impl Card<'_, '_> {
             .ceil()
     }
 
-    fn simulations(&self) -> Option<Div> {
+    fn simulation_group(&self, label: &'static str) -> Stateful<Div> {
+        self.object_card()
+            .id("gallery-simulation")
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap(px(6.))
+            .role(Role::Group)
+            .aria_label(label)
+            .child(
+                div()
+                    .text_size(px(pell_design::LABEL_SIZE))
+                    .text_color(rgb(self.p.quiet))
+                    .child(gpui::Text::new_inaccessible(label.into())),
+            )
+            .children(self.simulations(true))
+    }
+
+    fn simulations(&self, outside_card: bool) -> Option<Div> {
         let mut actions = self
             .view
             .choices
             .iter()
             .enumerate()
-            .filter(|(_, choice)| gallery_simulation(choice.decision.id()))
+            .filter(|(_, choice)| {
+                let action = choice.decision.id();
+                gallery_simulation(action) && save_simulation(action) == outside_card
+            })
             .peekable();
         actions.peek()?;
         Some(
@@ -758,12 +801,12 @@ fn file_state_body_action(action: Action) -> bool {
 fn gallery_simulation(action: Action) -> bool {
     matches!(
         action,
-        Action::SimulateCheckpoint
-            | Action::SimulateDiskChange
-            | Action::ToggleStagedSaves
-            | Action::AdvanceEdit
-            | Action::FinishSave
-    )
+        Action::SimulateCheckpoint | Action::SimulateDiskChange | Action::ToggleStagedSaves
+    ) || save_simulation(action)
+}
+
+fn save_simulation(action: Action) -> bool {
+    matches!(action, Action::AdvanceEdit | Action::FinishSave)
 }
 
 fn draft_action(action: Action) -> Option<DraftId> {

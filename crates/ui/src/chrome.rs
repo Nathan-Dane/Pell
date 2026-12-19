@@ -23,6 +23,7 @@ pub(super) struct Islands {
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub(super) struct WorkspaceIslands {
     pub files: (Pixels, Pixels),
+    pub gap: Option<(Pixels, Pixels)>,
     pub tabs: Option<(Pixels, Pixels)>,
     pub native_edge: Pixels,
     pub results_cover_caption: bool,
@@ -31,6 +32,7 @@ pub(super) struct WorkspaceIslands {
 impl From<placement::workspace::HeaderIslands> for WorkspaceIslands {
     fn from(islands: placement::workspace::HeaderIslands) -> Self {
         Self {
+            gap: None,
             files: (px(islands.files.start), px(islands.files.end)),
             tabs: islands
                 .tabs
@@ -119,6 +121,7 @@ impl Chrome {
                 bottom: px(TOP + GROUP),
                 leading_start: workspace.files.0,
                 leading_end: workspace.files.1,
+                gap: workspace.gap,
                 trailing_start,
                 trailing_end,
             };
@@ -142,6 +145,7 @@ impl Chrome {
             top: px(TOP),
             bottom: px(TOP + GROUP),
             leading_start: leading,
+            gap: None,
             leading_end: leading + if islands.new_note { single } else { px(0.) },
             trailing_start: trailing,
             trailing_end: trailing
@@ -164,7 +168,9 @@ impl Chrome {
         let band = self.drag(islands);
         let edge = width - native_right;
         let zero = px(0.);
+        let (gap_left, gap_right) = band.gap.unwrap_or_default();
         [
+            (gap_left, band.top, gap_right, band.bottom),
             (self.leading, zero, edge, band.top),
             (self.leading, band.top, band.leading_start, band.bottom),
             (
@@ -284,6 +290,29 @@ pub(super) fn window(
             .h(layout.depth)
             .rounded_br(px(10.)),
     )
+}
+
+#[test]
+fn centered_tabs_leave_drag_space_between_controls() {
+    let width = px(1400.);
+    let frame = Chrome::layout(Caption::TrafficLights, width);
+    let islands = Islands {
+        workspace: Some(WorkspaceIslands {
+            files: (px(100.), px(900.)),
+            gap: Some((px(190.), px(500.))),
+            tabs: Some((px(1200.), px(1390.))),
+            native_edge: width,
+            results_cover_caption: false,
+        }),
+        ..Default::default()
+    };
+    let draggable = |x| {
+        frame
+            .regions(width, px(0.), islands)
+            .any(|(l, t, r, b)| l <= px(x) && px(x) < r && t <= px(TOP + 1.) && px(TOP + 1.) < b)
+    };
+    assert!(draggable(345.));
+    assert!(!draggable(130.) && !draggable(512.) && !draggable(1300.));
 }
 
 #[test]

@@ -1,6 +1,6 @@
 //! File operations retain their source and destination across native callbacks.
 use crate::presentation::{
-    CloseAnswer, CloseRequest, Inspection, Intent, Presenter,
+    CloseAnswer, CloseRequest, Inspection, Intent, Presenter, ReadError,
     files::{CheckedFiles, DiskVersion, Draft, Files, Opened, WriteLease, labels},
 };
 use std::{
@@ -349,6 +349,8 @@ impl CreateReceipt {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum FileError {
+    UnsupportedFile,
+    ChangedWhileOpening,
     Read,
     Write,
     Exists,
@@ -369,6 +371,8 @@ impl FileError {
     pub fn message(&self) -> &'static str {
         match self {
             Self::Read => labels::ERROR,
+            Self::UnsupportedFile => crate::en::UNSUPPORTED,
+            Self::ChangedWhileOpening => crate::en::CHANGED,
             Self::Write => labels::WRITE,
             Self::Exists => labels::EXISTS,
             Self::Conflict => labels::CONFLICT,
@@ -471,9 +475,16 @@ impl FileJob {
         let result = match self.operation {
             JobOperation::Read(source) => match existing {
                 Some(slot) => Completed::Activate(source, slot),
-                None => {
-                    Completed::Read(source, files.open(self.path.clone()).ok_or(FileError::Read))
-                }
+                None => Completed::Read(
+                    source,
+                    files
+                        .open_checked(self.path.clone())
+                        .map_err(|error| match error {
+                            ReadError::Failed => FileError::Read,
+                            ReadError::Unsupported => FileError::UnsupportedFile,
+                            ReadError::Changed => FileError::ChangedWhileOpening,
+                        }),
+                ),
             },
             JobOperation::Write(job) => {
                 let lease = job.draft.try_write();

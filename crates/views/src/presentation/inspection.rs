@@ -195,8 +195,13 @@ impl Inspection {
             if presenter.draft().is_some_and(|draft| draft.text() == bytes))
     }
 
-    pub(super) fn loaded(&self) -> bool {
-        matches!(self.result, Some(Ok(_)))
+    pub(super) fn load_result(&self) -> Result<(), ReadError> {
+        match self.result {
+            Some(Ok(_)) => Ok(()),
+            Some(Err(ReadError::Unsupported)) => Err(ReadError::Unsupported),
+            Some(Err(ReadError::Changed)) => Err(ReadError::Changed),
+            _ => Err(ReadError::Failed),
+        }
     }
 
     pub fn present(&self) -> InspectionView<'_> {

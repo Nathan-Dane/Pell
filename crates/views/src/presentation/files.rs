@@ -1,5 +1,5 @@
 //! File authority and saved baselines belong to the editing session.
-use super::{CloseRequest, Inspection, Model, NoteIdentity, Presenter, Snapshot, en};
+use super::{CloseRequest, Inspection, Model, NoteIdentity, Presenter, ReadError, Snapshot, en};
 pub use crate::en::file as labels;
 use std::{
     any::Any,
@@ -392,23 +392,30 @@ pub enum Opened {
 impl Files {
     /// Run off the input thread. A failed read has no replacement to offer.
     pub fn open(self, path: PathBuf) -> Option<Opened> {
+        self.open_checked(path).ok()
+    }
+
+    pub(crate) fn open_checked(self, path: PathBuf) -> Result<Opened, ReadError> {
         let mut i = (self.inspect)(path.clone());
-        let read = i.take_read()?;
-        if !i.deliver(read.execute()) || !i.loaded() {
-            return None;
+        let read = i.take_read().ok_or(ReadError::Failed)?;
+        if !i.deliver(read.execute()) {
+            return Err(ReadError::Failed);
         }
+        i.load_result()?;
         let Some((control, _)) = i.present().edit_copy else {
-            return Some(Opened::ReadOnly(i.with_path(path)));
+            return Ok(Opened::ReadOnly(i.with_path(path)));
         };
         let Some(version) = self
             .checked
             .and_then(|checked| (checked.probe)(&path).ok())
             .filter(|version| i.editable_matches(version.text()))
         else {
-            return Some(Opened::ReadOnly(i.with_path(path)));
+            return Ok(Opened::ReadOnly(i.with_path(path)));
         };
-        let mut p = i.promote(control.activation?)?;
+        let mut p = i
+            .promote(control.activation.ok_or(ReadError::Failed)?)
+            .ok_or(ReadError::Failed)?;
         p.initialize_opened_baseline(path, version);
-        Some(Opened::Editable(p))
+        Ok(Opened::Editable(p))
     }
 }

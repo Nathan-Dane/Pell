@@ -24,6 +24,12 @@ use support::{job, receipt};
 const FILES: Files = Files {
     inspect: |path| {
         Inspection::new(move |_| {
+            if path == Path::new("directory") {
+                return Err(ReadError::Unsupported);
+            }
+            if path == Path::new("changed") {
+                return Err(ReadError::Changed);
+            }
             if path == Path::new("missing") {
                 return Err(ReadError::Failed);
             }
@@ -440,6 +446,14 @@ fn reverse_reads_keep_only_the_selected_destination_and_generation() {
             .finish(3, path, source),
         Some(Err(FileError::Stale))
     ));
+    for (name, expected) in [
+        ("directory", FileError::UnsupportedFile),
+        ("changed", FileError::ChangedWhileOpening),
+    ] {
+        assert!(
+            matches!(job(4, source, false, name).execute(FILES).finish(4,Some(Path::new(name)),source),Some(Err(e)) if e==expected)
+        );
+    }
     assert!(matches!(
         job(4, source, false, "missing").execute(FILES).finish(
             4,

@@ -627,6 +627,7 @@ impl Host {
             .gap(px(6.))
             .child(island(p).child(files));
         let mut used = start + folder_width;
+        let mut gap = None;
         if count > 1 && available >= 38. {
             let mut strip = island(p).flex_nowrap();
             let all = available >= count as f32 * 106. + 46.;
@@ -671,6 +672,7 @@ impl Host {
                 consumed += 34.;
             }
             let x = centered_strip(width, left, end, px(consumed));
+            gap = Some((used, x));
             used = x + px(consumed);
             header = header.child(strip.ml(x - left));
         }
@@ -680,6 +682,7 @@ impl Host {
         };
         self.islands.workspace = Some(super::chrome::WorkspaceIslands {
             files: (chrome.new_left(), used),
+            gap,
             tabs: chrome
                 .show_identity
                 .then_some((end + px(6.), width - chrome.trailing)),

@@ -249,7 +249,9 @@ fn feedback(phase: &FilePhase) -> Option<&'static str> {
             FileError::Exists => text::NAME_TAKEN,
             FileError::Invalid => text::UNSUPPORTED_CHARACTERS,
             FileError::Stale => text::DOCUMENT_CHANGED,
-            FileError::Conflict => error.message(),
+            FileError::Conflict | FileError::UnsupportedFile | FileError::ChangedWhileOpening => {
+                error.message()
+            }
         }),
         FilePhase::Idle | FilePhase::Menu | FilePhase::Picking(_) => None,
     }

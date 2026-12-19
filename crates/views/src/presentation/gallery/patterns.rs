@@ -416,11 +416,7 @@ impl Example {
                 COPY_NAME_LABEL
             },
             destination: None,
-            pending_action: self
-                .copy
-                .leave
-                .filter(|_| !matches!(state, State::LeaveStart | State::LeaveCompleted(_)))
-                .map(Leave::label),
+            pending_action: self.copy.pending_action(state),
             drafts: Vec::new(),
             choices: Vec::new(),
         };

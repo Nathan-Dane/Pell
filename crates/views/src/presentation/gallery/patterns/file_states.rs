@@ -16,7 +16,7 @@ pub const OCCUPIED_MESSAGE: &str =
     "A file already exists at this destination. Replacing it will remove its contents.";
 pub const SIMULATE_EDIT: &str = "Simulate a newer edit";
 pub const EDITED_TITLE: &str = "Newer edits are unsaved";
-pub const EDITED_MESSAGE: &str = "The receipt still applies to the earlier revision.";
+pub const EDITED_MESSAGE: &str = "Only the earlier edits were saved.";
 pub const STALE_TITLE: &str = "Save request expired";
 pub const NEWER_EDITS: &str = "The document changed. Review the destination again before saving.";
 pub const SAVED_TITLE: &str = "Edits saved";
@@ -51,6 +51,22 @@ impl Leave {
             Self::New => "New sample note opened.",
             Self::Open => "Tide log.md opened in the sample.",
             Self::Close => "Sample note closed.",
+        }
+    }
+
+    fn pending(self) -> &'static str {
+        match self {
+            Self::New => "After saving · New note",
+            Self::Open => "After saving · Open Tide log.md",
+            Self::Close => "After saving · Close note",
+        }
+    }
+
+    fn paused(self) -> &'static str {
+        match self {
+            Self::New => "Opening a new note is paused",
+            Self::Open => "Opening Tide log.md is paused",
+            Self::Close => "Closing the note is paused",
         }
     }
 }
@@ -106,6 +122,18 @@ impl CopyWorkflow {
     pub fn ready_to_leave(&self) -> Option<Leave> {
         self.leave
             .filter(|_| self.saved_revision == Some(self.revision))
+    }
+
+    pub fn pending_action(&self, state: State) -> Option<&'static str> {
+        let leave = self.leave?;
+        match state {
+            State::LeaveStart | State::LeaveCompleted(_) => None,
+            State::StaleCopy | State::ModifiedAfterSave => Some(leave.paused()),
+            State::ConfirmCopyReplacement if self.pending_revision != Some(self.revision) => {
+                Some(leave.paused())
+            }
+            _ => Some(leave.pending()),
+        }
     }
 
     fn target_key(&self) -> (Location, String) {

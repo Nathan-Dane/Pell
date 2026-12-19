@@ -406,12 +406,19 @@ fn interrupted_leave_keeps_its_request_through_backout_retry_and_stale_refusal()
         })
         .collect();
     assert_eq!(requests.len(), 3);
-    for leave in requests {
+    for (leave, (after_saving, paused)) in requests.into_iter().zip([
+        ("After saving · New note", "Opening a new note is paused"),
+        (
+            "After saving · Open Tide log.md",
+            "Opening Tide log.md is paused",
+        ),
+        ("After saving · Close note", "Closing the note is paused"),
+    ]) {
         example.reopen();
         choose(&mut example, RequestLeave(leave));
         let pending = example.view().expect("pending leave");
         assert_eq!(pending.state, State::LeavePending(leave));
-        assert!(pending.pending_action.is_some());
+        assert_eq!(pending.pending_action, Some(after_saving));
         choose(&mut example, SaveAs);
         choose(&mut example, Back);
         assert_eq!(example.view().expect("cancelled name").state, pending.state);
@@ -438,11 +445,15 @@ fn interrupted_leave_keeps_its_request_through_backout_retry_and_stale_refusal()
         assert!(!example.activate(decision(&old_prompt, ConfirmCopyReplacement)));
         let prompt = example.view().expect("fresh confirmation");
         choose(&mut example, SimulateEdit);
+        assert_eq!(
+            example.view().expect("paused confirmation").pending_action,
+            Some(paused)
+        );
         assert!(!example.activate(decision(&prompt, ConfirmCopyReplacement)));
         choose(&mut example, ConfirmCopyReplacement);
         let stale = example.view().expect("stale refusal");
         assert_eq!(stale.state, State::StaleCopy);
-        assert_eq!(stale.pending_action, pending.pending_action);
+        assert_eq!(stale.pending_action, Some(paused));
         assert_eq!(stale.destination, old_prompt.destination);
         assert_eq!(ids(&stale), [Back]);
         choose(&mut example, Back);
@@ -451,6 +462,7 @@ fn interrupted_leave_keeps_its_request_through_backout_retry_and_stale_refusal()
         let saved = example.view().expect("receipt before leave");
         assert_eq!(saved.state, State::SavedCopy);
         assert_eq!(saved.destination, stale.destination);
+        assert_eq!(saved.pending_action, Some(after_saving));
         choose(&mut example, ContinueLeave);
         assert_eq!(
             example.view().expect("left").state,
@@ -477,7 +489,11 @@ fn newer_edits_after_the_receipt_retire_continue_leave() {
     let modified = example.view().expect("newer edits");
     assert_eq!(modified.state, State::ModifiedAfterSave);
     assert_eq!(ids(&modified), [Back]);
-    assert_eq!(modified.pending_action, receipt.pending_action);
+    assert_eq!(
+        modified.pending_action,
+        Some("Opening a new note is paused")
+    );
+    assert_eq!(modified.message, "Only the earlier edits were saved.");
     choose(&mut example, Back);
     assert!(matches!(
         example.view().expect("pending").state,

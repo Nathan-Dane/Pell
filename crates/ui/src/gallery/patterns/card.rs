@@ -189,20 +189,49 @@ fn gallery_shell_uses_the_study_widths() {
     );
 }
 
+fn attention_mark(state: State, has_error: bool, p: Palette) -> (&'static str, u32) {
+    use State::*;
+    match state {
+        Recovery | Empty if !has_error => ("\u{21b6}", p.accent),
+        Restored(_) => ("\u{21b6}", p.accent),
+        Comparison { .. } => ("\u{21c4}", p.accent),
+        CopyName { .. } | KeptBoth | KeptDisk | KeptEdits => ("\u{25a4}", p.accent),
+        SavedCopy | LeaveCompleted(_) => ("\u{2713}", p.accent),
+        ConfirmDiscard(_)
+        | ConfirmUseDisk { .. }
+        | ConfirmReplaceDisk { .. }
+        | ConfirmCopyReplacement
+        | SaveFailed
+        | Missing
+        | StaleCopy
+        | ModifiedAfterSave => ("!", p.danger),
+        _ => ("!", p.quiet),
+    }
+}
+
+#[test]
+fn gallery_file_states_use_semantic_marks_in_both_schemes() {
+    use pell_design::appearance::ColorScheme;
+    for scheme in [ColorScheme::Light, ColorScheme::Dark] {
+        let p = Palette::for_scheme(scheme);
+        assert_eq!(
+            attention_mark(State::SavedCopy, false, p),
+            ("\u{2713}", p.accent)
+        );
+        for state in [
+            State::SaveFailed,
+            State::Missing,
+            State::StaleCopy,
+            State::ModifiedAfterSave,
+        ] {
+            assert_eq!(attention_mark(state, false, p), ("!", p.danger));
+        }
+    }
+}
+
 impl Card<'_, '_> {
     fn title(&self) -> Div {
-        use State::*;
-        let (symbol, ink) = match self.view.state {
-            Recovery | Empty if self.view.error.is_none() => ("\u{21b6}", self.p.accent),
-            Restored(_) => ("\u{21b6}", self.p.accent),
-            Comparison { .. } => ("\u{21c4}", self.p.accent),
-            CopyName { .. } | KeptBoth | KeptDisk | KeptEdits => ("\u{25a4}", self.p.accent),
-            ConfirmDiscard(_)
-            | ConfirmUseDisk { .. }
-            | ConfirmReplaceDisk { .. }
-            | ConfirmCopyReplacement => ("!", self.p.danger),
-            _ => ("!", self.p.quiet),
-        };
+        let (symbol, ink) = attention_mark(self.view.state, self.view.error.is_some(), self.p);
         decision::attention_heading(
             self.p,
             self.view.title,
@@ -803,7 +832,7 @@ fn choice_kind(action: Action) -> ButtonKind {
     match action {
         Action::SaveAs | Action::SaveCopy | Action::ContinueLeave => ButtonKind::Affirmative,
         Action::RestoreCopy(_) => ButtonKind::InlineAffirmative,
-        Action::RequestDiscard(_) => ButtonKind::Quiet,
+        Action::RequestDiscard(_) | Action::SimulateEdit => ButtonKind::Quiet,
         Action::ConfirmDiscard(_)
         | Action::ConfirmUseDisk
         | Action::ConfirmReplaceDisk
@@ -819,7 +848,6 @@ fn choice_kind(action: Action) -> ButtonKind {
         | Action::RetryCheckpoint
         | Action::RequestLeave(_)
         | Action::AlternateLocation
-        | Action::SimulateEdit
         | Action::Done => ButtonKind::Normal,
     }
 }
@@ -851,6 +879,8 @@ fn gallery_copy_actions_keep_their_intent_across_save_retry() {
     );
     assert_eq!(choice_kind(Action::Cancel), ButtonKind::Normal);
     assert_eq!(choice_kind(Action::SaveCopy), ButtonKind::Affirmative);
+    assert_eq!(choice_kind(Action::SimulateEdit), ButtonKind::Quiet);
+    assert_eq!(choice_kind(Action::AlternateLocation), ButtonKind::Normal);
     for action in [Action::UseDisk, Action::ReplaceDisk, Action::Back] {
         assert_eq!(choice_kind(action), ButtonKind::Normal);
     }

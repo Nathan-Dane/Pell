@@ -213,6 +213,49 @@ fn leave_identity_preserves_a_long_stem_tail_and_extension() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn leave_identity_distinguishes_invalid_native_bytes_from_each_other_and_literal_escapes() {
+    use pell_views::presentation::CloseRequest;
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    for (native_byte, escaped) in [(0xfe, "FE"), (0xff, "FF")] {
+        let parent = [b'd', native_byte];
+        let basename = [b'n', native_byte, b'.', b'm', b'd'];
+        let parent = OsStr::from_bytes(&parent);
+        let path = Path::new(parent).join(OsStr::from_bytes(&basename));
+        let Some(Opened::Editable(mut p)) = FILES.open(path.clone()) else {
+            panic!("current document");
+        };
+        edit(&mut p);
+        let request = p.request_close().expect("dirty document");
+        let (name, state, origin) = p.close_item(&request).expect("current identity");
+        let full = format!(r"\!d\x{escaped}/n\x{escaped}.md");
+        assert_eq!(name, format!(r"\!n\x{escaped}.md"));
+        assert_eq!(state, "Unsaved edits");
+        assert_eq!(
+            CloseRequest::native_label(parent),
+            format!(r"\!d\x{escaped}")
+        );
+        assert_eq!(
+            CloseRequest::native_label(
+                origin
+                    .expect("native path for the opened document")
+                    .as_os_str()
+            ),
+            full
+        );
+        assert_eq!(
+            CloseRequest::native_label(OsStr::new(&full)),
+            format!(r"\!{full}")
+        );
+    }
+
+    for normal in ["notes.md", "Øresund.md", r"n\xFE.md"] {
+        assert_eq!(CloseRequest::native_label(OsStr::new(normal)), normal);
+    }
+}
+
 #[test]
 fn editable_leave_without_save_asks_about_discard() {
     let mut p = Presenter::untitled();

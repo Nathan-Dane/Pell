@@ -1,4 +1,6 @@
 use super::{Model, Presenter, Snapshot, en};
+use std::ffi::OsStr;
+use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -73,6 +75,30 @@ impl CloseRequest {
             self.warning()
         }
     }
+
+    /// Display a native name or path without merging different byte sequences.
+    pub fn native_label(value: &OsStr) -> String {
+        const PREFIX: &str = r"\!";
+        if let Some(text) = value.to_str() {
+            return if text.starts_with(PREFIX) {
+                format!("{PREFIX}{text}")
+            } else {
+                text.to_owned()
+            };
+        }
+
+        // Reserve the prefix for escaped labels. Literal backslashes in the
+        // payload are doubled, so the payload cannot start with that prefix.
+        let mut label = PREFIX.to_owned();
+        for chunk in value.as_encoded_bytes().utf8_chunks() {
+            label.push_str(&chunk.valid().replace('\\', r"\\"));
+            for byte in chunk.invalid() {
+                write!(label, r"\x{byte:02X}").expect("writing to a String");
+            }
+        }
+        label
+    }
+
     pub const CANCEL: &str = en::CANCEL;
     pub const DISCARD: &str = en::DISCARD;
     pub const SCROLL_DETAILS: &str = en::SCROLL_LEAVE_DETAILS;
@@ -105,7 +131,7 @@ impl Presenter {
         if let Some(path) = self.destination() {
             let name = path.file_name().unwrap_or(path.as_os_str());
             return Some((
-                name.to_string_lossy().into_owned(),
+                CloseRequest::native_label(name),
                 en::UNSAVED_EDITS,
                 Some(path),
             ));

@@ -360,18 +360,20 @@ impl Host {
 
 fn affected_item(p: Palette, dialog: &Dialog, details_overflow: bool) -> Stateful<Div> {
     let (name, state, path) = &dialog.item;
-    let accessible_name = path
-        .as_ref()
-        .map_or_else(|| name.clone(), |path| path.display().to_string());
+    let accessible_name = path.as_ref().map_or_else(
+        || name.clone(),
+        |path| CloseRequest::native_label(path.as_os_str()),
+    );
     let parent = path
         .as_deref()
         .and_then(std::path::Path::parent)
         .filter(|path| !path.as_os_str().is_empty())
-        .map(|path| path.display().to_string());
+        .map(|path| CloseRequest::native_label(path.as_os_str()));
     let extension = path
         .as_ref()
         .and_then(|path| path.extension())
-        .map(|extension| extension.to_string_lossy().into_owned());
+        .and_then(|_| name.rsplit_once('.'))
+        .map(|(_, extension)| extension.to_owned());
     let preview = dialog.preview.borrow().as_ref().map_or_else(
         || {
             Preview::new(

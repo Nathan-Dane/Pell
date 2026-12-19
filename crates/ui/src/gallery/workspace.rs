@@ -852,6 +852,8 @@ impl Scene<'_, '_> {
                     }
                 });
             })
+            // The Windows adapter maps Click to Invoke. An expanded property
+            // would advertise Expand/Collapse, which uses separate actions.
             .on_a11y_action(gpui::accesskit::Action::Click, move |_, window, cx| {
                 let _ = accessible_host.update(cx, |host, cx| {
                     if host
@@ -1274,6 +1276,21 @@ fn overflow_tab_order_wraps_through_entity_buttons() {
         next_collection_focus(&view, Key::Dismiss, Some(Key::Tab(first)), false),
         Key::Dismiss
     );
+}
+
+#[test]
+fn workspace_popup_button_activation_stays_available_on_the_foreground_surface() {
+    let assert_buttons = |overflow, files, expected| {
+        let keys = [Key::Overflow, Key::Dismiss, Key::Files, Key::DismissFiles];
+        assert_eq!(
+            keys.map(|key| surface_accepts(false, overflow, files, false, key)),
+            expected
+        );
+    };
+    assert_buttons(false, FilesMode::Closed, [true, false, true, false]);
+    assert_buttons(false, FilesMode::Dock, [true, false, true, true]);
+    assert_buttons(false, FilesMode::Sheet, [false, false, false, true]);
+    assert_buttons(true, FilesMode::Dock, [false, true, false, false]);
 }
 
 #[test]

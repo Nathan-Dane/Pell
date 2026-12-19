@@ -208,7 +208,6 @@ impl Strip {
                     controls::ButtonKind::Quiet,
                     action,
                 )
-                .aria_expanded(ui.scene.overflow)
                 .w(px(self.overflow_width))
                 .min_w(px(self.overflow_width))
                 .px_0()
@@ -493,7 +492,6 @@ impl Scene<'_, '_> {
             .line_height(px(17.))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(rgb(self.p.quiet))
-            .aria_expanded(true)
             .aria_keyshortcuts("Escape")
             .flex_none()
             .child(title);

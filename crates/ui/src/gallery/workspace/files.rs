@@ -157,7 +157,7 @@ impl Scene<'_, '_> {
                 .w(button)
                 .min_w(button)
                 .px_0()
-                .aria_expanded(open)
+                .when(open, |button| button.aria_description(docs::DISMISS_FILES))
                 .child(glyph),
             ),
         )

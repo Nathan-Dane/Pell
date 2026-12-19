@@ -6,7 +6,7 @@ use gpui::{
     Context, Div, FontWeight, HighlightStyle, Pixels, Role, ScrollHandle, Stateful, StyledText,
     Window, div, prelude::*, px, rgb,
 };
-use pell_design::appearance::{ColorScheme, SurfaceRole};
+use pell_design::appearance::{HighlightRecipe, HighlightTone, SurfaceRole};
 use pell_views::patterns::{Action, Draft, DraftId, SAVE_LABELS, State, View};
 
 const PAD: f32 = 16.;
@@ -189,7 +189,12 @@ impl Card<'_, '_> {
                     .iter()
                     .enumerate()
                     .map(|(index, version)| {
-                        let highlight = version_highlight(self.p.theme.scheme, index == 0);
+                        let tone = if index == 0 {
+                            HighlightTone::Warm
+                        } else {
+                            HighlightTone::Cool
+                        };
+                        let highlight = version_highlight(self.p.theme.highlight(tone));
                         let text = div().line_height(px(21.)).child(
                             StyledText::new(version.text).with_highlights(
                                 version
@@ -334,16 +339,10 @@ impl Card<'_, '_> {
     }
 }
 
-fn version_highlight(scheme: ColorScheme, disk: bool) -> HighlightStyle {
-    let (background, foreground) = match (scheme, disk) {
-        (ColorScheme::Light, true) => (0xffdda8, 0x63370a),
-        (ColorScheme::Light, false) => (0xc9dcff, 0x203e80),
-        (ColorScheme::Dark, true) => (0x67451d, 0xffe6bb),
-        (ColorScheme::Dark, false) => (0x294f8a, 0xe3efff),
-    };
+fn version_highlight(recipe: HighlightRecipe) -> HighlightStyle {
     HighlightStyle {
-        background_color: Some(rgb(background).into()),
-        color: Some(rgb(foreground).into()),
+        background_color: Some(surfaces::color(recipe.background)),
+        color: Some(surfaces::color(recipe.foreground)),
         font_weight: Some(FontWeight::SEMIBOLD),
         ..Default::default()
     }

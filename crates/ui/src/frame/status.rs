@@ -4,7 +4,9 @@ use gpui::{
     Div, FontFeatures, FontWeight, PathBuilder, Pixels, Role, SharedString, TextRun, TextStyle,
     Window, canvas, div, point, prelude::*, px, rgb,
 };
-use pell_design::placement::{self, CLEAR, LowerBounds, LowerInput, LowerLayout, StatusInput};
+use pell_design::placement::{
+    self, CLEAR, LowerBounds, LowerInput, LowerLayout, StatusInput, StatusLayout,
+};
 use pell_design::{ISLAND_INSET, ISLAND_RADIUS};
 use pell_views::presentation::{StatusMetrics, TextMetrics};
 use std::sync::{Arc, LazyLock};
@@ -52,9 +54,50 @@ pub(super) fn grow_document(layout: &mut LowerLayout, measured_height: f32) {
     if let Some(selection) = &mut status.selection {
         selection.bottom += growth;
     }
-    layout.clearance = layout
-        .clearance
-        .max(status.shell.bottom + status.shell.height + CLEAR);
+    clear_status(layout);
+}
+
+fn grow_selection(status: &mut StatusLayout, measured_height: f32) {
+    if let Some(row) = &mut status.selection {
+        let growth = (measured_height - row.height).max(0.);
+        row.height += growth;
+        status.shell.height += growth;
+    }
+}
+
+fn clear_status(layout: &mut LowerLayout) {
+    if let Some(status) = layout.status {
+        layout.clearance = layout
+            .clearance
+            .max(status.shell.bottom + status.shell.height + CLEAR);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SelectionFit {
+    glyph: bool,
+    gap: f32,
+    wrap: bool,
+}
+
+impl SelectionFit {
+    fn preferred_width(text: f32) -> f32 {
+        text + SELECTION_GLYPH + 3. * LABEL_GAP
+    }
+
+    fn measure(available: f32, text: f32) -> Self {
+        let glyph = Self::preferred_width(text) <= available;
+        let gap = if !glyph && text + 2. * LABEL_GAP > available {
+            2.
+        } else {
+            LABEL_GAP
+        };
+        Self {
+            glyph,
+            gap,
+            wrap: !glyph && text + 2. * gap > available,
+        }
+    }
 }
 
 pub(super) fn fit_metrics(required: f32, additions: [f32; 2], fits: impl Fn(f32) -> bool) -> usize {
@@ -74,11 +117,11 @@ fn label_width(window: &Window, text: SharedString, run: TextRun) -> f32 {
         .into()
 }
 
-fn label_height(window: &Window, text: &'static str, run: TextRun, width: f32) -> Pixels {
+fn label_height(window: &Window, text: SharedString, run: TextRun, width: f32) -> Pixels {
     window
         .text_system()
-        .shape_text(text.into(), px(LABEL_SIZE), &[run], Some(px(width)), None)
-        .expect("shape document disclosure")
+        .shape_text(text, px(LABEL_SIZE), &[run], Some(px(width)), None)
+        .expect("shape status label")
         .iter()
         .map(|line| line.size(px(LINE_HEIGHT)).height)
         .sum()
@@ -143,8 +186,8 @@ pub(super) fn layout(
     } else {
         let text_width = (lane.document_width_limit - 2. * ROW_PAD).max(1.);
         let widest = feedback_width.max(notice_width).min(text_width);
-        let height = label_height(window, feedback, feedback_run, widest.max(1.))
-            + label_height(window, notice, notice_run, widest.max(1.));
+        let height = label_height(window, feedback.into(), feedback_run, widest.max(1.))
+            + label_height(window, notice.into(), notice_run, widest.max(1.));
         (
             (widest + 2. * ROW_PAD).min(lane.document_width_limit),
             height.into(),
@@ -155,17 +198,42 @@ pub(super) fn layout(
         .selection
         .filter(|_| source && !sheet_open)
         .map(metric_labels);
-    let selection_width = selection.as_ref().map(|labels| {
+    let selection_text_width = selection.as_ref().map(|labels| {
         metric_widths(window, &style, labels)
             .into_iter()
             .sum::<f32>()
             + separator
-            + SELECTION_GLYPH
             + 2. * ROW_PAD
-            + 3. * LABEL_GAP
     });
-    let mut layout = lower(width, document_width, selection_width, source, sheet_open);
+    let mut layout = lower(
+        width,
+        document_width,
+        selection_text_width.map(SelectionFit::preferred_width),
+        source,
+        sheet_open,
+    );
     grow_document(&mut layout, height);
+    let mut selection_fit = None;
+    if let Some((status, (labels, text_width))) = layout
+        .status
+        .as_mut()
+        .zip(selection.as_ref().zip(selection_text_width))
+        && let Some(row) = status.selection
+    {
+        let fit = SelectionFit::measure(row.width, text_width);
+        if fit.wrap {
+            let available = (row.width - 2. * ROW_PAD).max(1.);
+            let labels_height: Pixels = labels
+                .iter()
+                .map(|label| {
+                    label_height(window, label.clone(), style.to_run(label.len()), available)
+                })
+                .sum();
+            grow_selection(status, f32::from(labels_height) + 3.);
+        }
+        selection_fit = Some(fit);
+        clear_status(&mut layout);
+    }
     let Some(bounds) = layout.status else {
         return (layout, None);
     };
@@ -212,13 +280,8 @@ pub(super) fn layout(
         .line_height(px(LINE_HEIGHT))
         .font_features(TABULAR.clone())
         .when_some(
-            bounds.selection.zip(selection),
-            |el, (selection, [words, chars])| {
-                let gap = if selection_width.is_some_and(|width| width > selection.width) {
-                    LABEL_GAP / 2.
-                } else {
-                    LABEL_GAP
-                };
+            bounds.selection.zip(selection).zip(selection_fit),
+            |el, ((selection, [words, chars]), fit)| {
                 el.child(
                     row(selection, bounds.shell)
                         .id("selection-status")
@@ -228,16 +291,28 @@ pub(super) fn layout(
                                 .selection_accessible_label()
                                 .expect("visible selection"),
                         )
-                        .overflow_x_scroll()
-                        .whitespace_nowrap()
                         .flex()
-                        .items_center()
-                        .gap(px(gap))
+                        .when(!fit.wrap, |row| {
+                            row.whitespace_nowrap().items_center().gap(px(fit.gap))
+                        })
+                        .when(fit.wrap, |row| row.flex_col().justify_center())
                         .pb(px(3.))
-                        .child(selection_glyph(p))
-                        .child(div().flex_none().text_color(rgb(p.ink)).child(words))
-                        .child(sep().flex_none())
-                        .child(div().flex_none().text_color(rgb(p.quiet)).child(chars)),
+                        .when(fit.glyph, |row| row.child(selection_glyph(p)))
+                        .child(
+                            div()
+                                .max_w_full()
+                                .flex_none()
+                                .text_color(rgb(p.ink))
+                                .child(words),
+                        )
+                        .when(!fit.wrap, |row| row.child(sep().flex_none()))
+                        .child(
+                            div()
+                                .max_w_full()
+                                .flex_none()
+                                .text_color(rgb(p.quiet))
+                                .child(chars),
+                        ),
                 )
                 .child(
                     div()
@@ -295,4 +370,79 @@ fn status_shell(p: Palette) -> Div {
         .rounded(px(ISLAND_RADIUS))
         .bg(backdrop(p, Surface::Local))
         .shadow_sm()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn constrained_selection_keeps_both_counts_in_the_upper_row() {
+        let idle = lower(430., 140., None, true, false);
+        let metrics = TextMetrics {
+            words: 4096,
+            characters: 8192,
+        };
+        let [words, chars] = metric_labels(metrics);
+        assert_eq!(&*words, "4096 words");
+        assert_eq!(&*chars, "8192 characters");
+
+        // Rounded Segoe UI 12 px widths for both labels, separator, and padding.
+        let maximum_text_width = 62. + 84. + 3. + 2. * ROW_PAD;
+        let active = lower(
+            430.,
+            140.,
+            Some(SelectionFit::preferred_width(maximum_text_width)),
+            true,
+            false,
+        );
+        assert_eq!(active.tools, idle.tools);
+        let mut status = active.status.expect("selection has a status island");
+        assert_eq!(
+            status.document,
+            idle.status.expect("idle status is visible").document
+        );
+        let width = status.selection.expect("selection has an upper row").width;
+        assert_eq!(width, 146.);
+        assert_eq!(
+            SelectionFit::measure(width, 102.),
+            SelectionFit {
+                glyph: true,
+                gap: 6.,
+                wrap: false
+            }
+        );
+        assert_eq!(
+            SelectionFit::measure(width, 134.),
+            SelectionFit {
+                glyph: false,
+                gap: 6.,
+                wrap: false
+            }
+        );
+        assert_eq!(
+            SelectionFit::measure(width, 142.),
+            SelectionFit {
+                glyph: false,
+                gap: 2.,
+                wrap: false
+            }
+        );
+        assert_eq!(
+            SelectionFit::measure(width, maximum_text_width),
+            SelectionFit {
+                glyph: false,
+                gap: 2.,
+                wrap: true
+            }
+        );
+        let upper = status.selection.expect("selection has an upper row");
+        let document = status.document;
+        grow_selection(&mut status, 35.);
+        let wrapped = status.selection.expect("wrapped selection is visible");
+        assert_eq!(wrapped.height, 35.);
+        assert_eq!(wrapped.bottom, upper.bottom);
+        assert_eq!(status.document, document);
+        assert_eq!(status.shell.height, 68.);
+    }
 }

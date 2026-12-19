@@ -71,11 +71,26 @@ impl std::ops::Deref for Palette {
 }
 
 pub fn run(presenter: Presenter) {
-    launch(presenter.title(), Screen::Example(presenter), None);
+    launch(presenter.title(), Screen::Example(presenter), None, false);
+}
+
+pub fn run_workspace() {
+    let presenter = Presenter::gallery(Default::default());
+    launch(
+        pell_views::presentation::gallery_documents::WORKSPACE,
+        Screen::Example(presenter),
+        None,
+        true,
+    );
 }
 
 pub fn inspect(session: Inspection) {
-    launch(session.present().title, Screen::Inspection(session), None);
+    launch(
+        session.present().title,
+        Screen::Inspection(session),
+        None,
+        false,
+    );
 }
 
 enum Screen {
@@ -94,10 +109,10 @@ pub fn desktop(files: Files, initial: Option<Inspection>) {
         Screen::Example(p) => p.title(),
         Screen::Inspection(i) => i.present().title,
     };
-    launch(title, screen, Some(files));
+    launch(title, screen, Some(files), false);
 }
 
-fn launch(title: &'static str, screen: Screen, files: Option<Files>) {
+fn launch(title: &'static str, screen: Screen, files: Option<Files>, workspace: bool) {
     pell_platform::run(title, move |window, cx: &mut Context<Host>| {
         if files.is_some()
             || matches!(&screen, Screen::Example(presenter) if presenter.is_editable())
@@ -111,6 +126,15 @@ fn launch(title: &'static str, screen: Screen, files: Option<Files>) {
         cx.on_focus_lost(window, Host::restore_focus).detach();
         cx.observe_window_activation(window, Host::restore_focus)
             .detach();
+        if workspace {
+            cx.observe_window_bounds(window, |host, window, cx| {
+                if let Some(scene) = &mut host.workspace {
+                    scene.interrupt_drag(window, cx);
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
         let mut host = Host {
             #[cfg(target_os = "macos")]
             lights: None,
@@ -128,6 +152,7 @@ fn launch(title: &'static str, screen: Screen, files: Option<Files>) {
             press: None,
             modal_press: None,
             patterns: None,
+            workspace: workspace.then(|| Box::new(gallery::workspace::Workspace::new(cx))),
             note_focus: None,
             note_scroll: gpui::ScrollHandle::new(),
             focus,
@@ -169,6 +194,7 @@ struct Host {
     press: Option<frame::Press>,
     modal_press: Option<modal::Press>,
     patterns: Option<Box<gallery::patterns::Gallery>>,
+    workspace: Option<Box<gallery::workspace::Workspace>>,
     note_focus: Option<frame::NoteFocus>,
     note_scroll: gpui::ScrollHandle,
     focus: FocusHandle,
@@ -182,13 +208,18 @@ impl Host {
         if !window.is_window_active() {
             self.press = None;
             self.modal_press = None;
+            if let Some(workspace) = &mut self.workspace {
+                workspace.interrupt_drag(window, cx);
+            }
             return;
         }
         if window
             .focused(cx)
             .is_none_or(|handle| !handle.is_rendered(window))
         {
-            if let Some(focus) = self.patterns.as_ref().and_then(|g| g.default_focus()) {
+            if let Some(workspace) = &self.workspace {
+                window.focus(workspace.default_focus(), cx);
+            } else if let Some(focus) = self.patterns.as_ref().and_then(|g| g.default_focus()) {
                 self.modal_press = None;
                 window.focus(focus, cx);
             } else if let Some(panel) = &self.panel {
@@ -290,6 +321,10 @@ impl Render for Host {
                 #[cfg(windows)]
                 if is_button_space(key)
                     && (host.panel.is_some()
+                        || host
+                            .workspace
+                            .as_ref()
+                            .is_some_and(|scene| scene.has_control_focus(window))
                         || host.dialog.is_some()
                         || host.showing_pattern()
                         || host
@@ -300,18 +335,31 @@ impl Render for Host {
                     cx.stop_propagation();
                     return;
                 }
-                if host.patterns.is_none() && host.new_shortcut(event, window, cx) {
+                if host.workspace.is_none()
+                    && host.patterns.is_none()
+                    && host.new_shortcut(event, window, cx)
+                {
                     return;
                 }
                 if !is_traversal(key) {
                     return;
                 }
                 host.modal_press = None;
+                if let Some(scene) = &mut host.workspace {
+                    scene.clear_press();
+                }
                 host.tab_navigation = true;
-                if key.modifiers.shift {
-                    window.focus_prev(cx);
-                } else {
-                    window.focus_next(cx);
+                let reverse = key.modifiers.shift;
+                if !host
+                    .workspace
+                    .as_ref()
+                    .is_some_and(|scene| scene.traverse_overflow(reverse, window, cx))
+                {
+                    if reverse {
+                        window.focus_prev(cx);
+                    } else {
+                        window.focus_next(cx);
+                    }
                 }
                 cx.notify();
                 cx.stop_propagation();
@@ -325,6 +373,9 @@ impl Render for Host {
 impl Host {
     fn content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> (Stateful<Div>, Palette) {
         let p = window_palette(window);
+        if self.workspace.is_some() {
+            return (self.gallery_workspace(p, window, cx), p);
+        }
         let (body, p) = if self.panel.is_some() && self.dialog.is_some() {
             (application("waiting", p).track_focus(&self.focus), p)
         } else {

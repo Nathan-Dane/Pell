@@ -43,46 +43,209 @@ fn launchers_offer_named_choices_and_reachable_focus() {
 }
 
 #[test]
-fn conflict_preserves_slot_error_and_focus_through_retry_and_comparison() {
+fn conflict_compares_two_labelled_versions_with_separate_changed_ranges() {
     use Action::*;
     let mut example = Example::new(Sample::Conflict);
     let conflict = example.view().expect("conflict");
     assert_eq!(ids(&conflict), [Cancel, Compare, SaveAs]);
     assert_eq!(conflict.preferred_focus, Cancel);
     assert!(conflict.message.contains("disk") && conflict.message.contains("unsaved"));
-    let [save_copy_label, retry_label] = SAVE_LABELS;
-    assert_eq!(save_copy_label, "Save a copy…");
-    assert_eq!(retry_label, "Retry");
-    assert_eq!(conflict.choices[2].label, save_copy_label);
-    assert!(
-        conflict.choices[2]
-            .accessible_name
-            .contains(save_copy_label)
-    );
     assert!(conflict.error.is_none());
+
     choose(&mut example, Compare);
     let comparison = example.view().expect("comparison");
-    assert!(comparison.title.contains("On disk"));
-    assert!(comparison.message.contains("Unsaved note"));
-    assert_eq!(ids(&comparison), [Back, SaveAs]);
+    assert_eq!(comparison.file_name, conflict.file_name);
+    assert_eq!(ids(&comparison), [Back, KeepOne, SaveAs]);
     assert_eq!(comparison.preferred_focus, Back);
-    assert_eq!(comparison.choices[1].label, save_copy_label);
-    assert!(
-        comparison.choices[1]
-            .accessible_name
-            .contains(save_copy_label)
-    );
+    assert_eq!(comparison.choices[2].label, SAVE_LABELS[0]);
+
+    let [disk, edited] = comparison.versions else {
+        panic!("expected two versions");
+    };
+    for (version, label, detail, expected_changes) in [
+        (
+            disk,
+            "On disk",
+            "Newer file · 09:40",
+            &["Twelve", "west", "dawn"][..],
+        ),
+        (
+            edited,
+            "Your edits",
+            "This window · Unsaved · 09:42",
+            &["Fifteen", "east", "noon", "Bring the field guide."][..],
+        ),
+    ] {
+        assert_eq!(version.label, label);
+        assert!(
+            version
+                .changed
+                .windows(2)
+                .all(|pair| pair[0].end < pair[1].start)
+        );
+        let name = version.accessible_name();
+        assert!(name.starts_with(label));
+        assert!(name.contains(detail));
+        assert!(name.ends_with(version.text));
+        let changes: Vec<_> = version
+            .changed
+            .iter()
+            .map(|range| &version.text[range.clone()])
+            .collect();
+        assert_eq!(changes.as_slice(), expected_changes);
+    }
     choose(&mut example, Back);
     assert!(!example.activate(decision(&conflict, SaveAs)));
     assert!(!example.activate(decision(&comparison, SaveAs)));
-    choose(&mut example, SaveAs);
+}
+
+#[test]
+fn save_a_copy_keeps_both_versions_only_after_submission() {
+    use Action::*;
+    for from_comparison in [false, true] {
+        let mut example = Example::new(Sample::Conflict);
+        if from_comparison {
+            choose(&mut example, Compare);
+        }
+        let origin = example.view().expect("copy origin");
+        choose(&mut example, SaveAs);
+        let naming = example.view().expect("copy name");
+        assert_eq!(naming.state, State::CopyName { from_comparison });
+        assert_ne!(naming.file_name, origin.file_name);
+        assert_eq!(ids(&naming), [Back, SaveCopy]);
+        assert_eq!(naming.preferred_focus, Back);
+
+        choose(&mut example, Back);
+        assert_eq!(example.view().expect("returned").state, origin.state);
+        choose(&mut example, SaveAs);
+        assert!(!example.activate(decision(&naming, SaveCopy)));
+        choose(&mut example, SaveCopy);
+        let result = example.view().expect("both versions kept");
+        assert_eq!(result.state, State::KeptBoth);
+        assert_eq!(result.file_name, None);
+        assert_eq!(result.preferred_focus, Done);
+        assert_eq!(ids(&result), [Done]);
+        let [disk, edited] = result.versions else {
+            panic!("expected both versions in the outcome");
+        };
+        assert_eq!(Some(disk.label), origin.file_name);
+        assert_eq!(disk.detail, "On disk · 09:40");
+        assert!(disk.accessible_name().contains(disk.detail));
+        assert_eq!(Some(edited.label), naming.file_name);
+        assert_eq!(edited.detail, "Saved copy");
+        assert!(edited.accessible_name().starts_with(edited.label));
+        assert!(edited.accessible_name().contains(edited.detail));
+        assert!(!edited.accessible_name().contains("Unsaved"));
+        choose(&mut example, Done);
+        assert!(example.view().is_none());
+    }
+}
+
+#[test]
+fn keep_one_requires_fresh_confirmation_and_returns_one_step_at_a_time() {
+    use Action::*;
+    for (request, confirm, result, retained, detail) in [
+        (
+            UseDisk,
+            ConfirmUseDisk,
+            State::KeptDisk,
+            0,
+            "On disk · 09:40",
+        ),
+        (
+            ReplaceDisk,
+            ConfirmReplaceDisk,
+            State::KeptEdits,
+            1,
+            "Saved to the original file",
+        ),
+    ] {
+        let mut example = Example::new(Sample::Conflict);
+        choose(&mut example, Compare);
+        let comparison = example.view().expect("comparison");
+        choose(&mut example, KeepOne);
+        let alternatives = example.view().expect("keep one");
+        assert_eq!(ids(&alternatives), [Back, UseDisk, ReplaceDisk]);
+        assert_eq!(alternatives.preferred_focus, Back);
+
+        choose(&mut example, request);
+        let prompt = example.view().expect("confirm loss");
+        assert_eq!(prompt.file_name, comparison.file_name);
+        assert!(prompt.message.contains("lose"));
+        assert_eq!(ids(&prompt), [Back, confirm]);
+        assert_eq!(prompt.preferred_focus, Back);
+        choose(&mut example, Back);
+        assert_eq!(example.view().expect("alternatives").state, State::KeepOne);
+        choose(&mut example, Back);
+        assert_eq!(example.view().expect("comparison").state, comparison.state);
+
+        choose(&mut example, KeepOne);
+        choose(&mut example, request);
+        assert!(!example.activate(decision(&prompt, Back)));
+        assert!(!example.activate(decision(&prompt, confirm)));
+        choose(&mut example, confirm);
+        let resolved = example.view().expect("resolved");
+        assert_eq!(resolved.state, result);
+        assert_eq!(resolved.file_name, None);
+        assert_eq!(resolved.preferred_focus, Done);
+        assert_eq!(ids(&resolved), [Done]);
+        let [version] = resolved.versions else {
+            panic!("expected one persisted version");
+        };
+        assert_eq!(version.text, comparison.versions[retained].text);
+        assert_eq!(Some(version.label), comparison.file_name);
+        assert_eq!(version.detail, detail);
+        assert!(version.accessible_name().starts_with(version.label));
+        assert!(version.accessible_name().contains(detail));
+        assert!(!version.accessible_name().contains("Unsaved"));
+        choose(&mut example, Done);
+        example.reopen();
+        assert!(!example.activate(decision(&prompt, confirm)));
+        assert_eq!(
+            example.view().expect("fresh simulation").state,
+            State::Conflict
+        );
+    }
+}
+
+#[test]
+fn roomy_comparison_offers_both_loss_choices_directly() {
+    use Action::*;
+    for (request, confirm) in [(UseDisk, ConfirmUseDisk), (ReplaceDisk, ConfirmReplaceDisk)] {
+        let mut example = Example::new(Sample::Conflict);
+        choose(&mut example, Compare);
+        let comparison = example
+            .view_with_comparison_space(true)
+            .expect("roomy comparison");
+        assert_eq!(ids(&comparison), [Back, UseDisk, ReplaceDisk, SaveAs]);
+        assert_eq!(comparison.preferred_focus, Back);
+        assert!(example.activate(decision(&comparison, request)));
+
+        let confirmation = example.view().expect("confirmation");
+        assert_eq!(ids(&confirmation), [Back, confirm]);
+        assert_eq!(confirmation.preferred_focus, Back);
+        choose(&mut example, Back);
+        let compact = example.view().expect("comparison after resize");
+        assert_eq!(ids(&compact), [Back, KeepOne, SaveAs]);
+        assert!(!example.activate(decision(&confirmation, confirm)));
+        assert!(!example.activate(decision(&comparison, request)));
+    }
+}
+
+#[test]
+fn save_failure_preserves_slot_error_and_focus_through_retry_and_comparison() {
+    use Action::*;
+    let mut example = Example::new(Sample::SaveFailed);
     let failure = Example::new(Sample::SaveFailed).view().expect("failure");
     assert!(failure.error.is_some());
+    let [save_copy_label, retry_label] = SAVE_LABELS;
+    assert_eq!(save_copy_label, "Save a copy…");
+    assert_eq!(retry_label, "Retry");
     for _ in 0..2 {
         let retry = example.view().expect("retry");
         assert_eq!(retry.state, State::SaveFailed);
         assert_eq!(retry.error, failure.error);
-        assert_eq!(ids(&retry), ids(&conflict));
+        assert_eq!(ids(&retry), [Cancel, Compare, SaveAs]);
         assert_eq!(retry.preferred_focus, SaveAs);
         assert_eq!(retry.choices[2].label, retry_label);
         assert!(retry.choices[2].accessible_name.contains(retry_label));

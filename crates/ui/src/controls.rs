@@ -136,7 +136,12 @@ pub(super) fn menu_row(
         .py(px(VERTICAL_INSET - BUTTON_BORDER))
         .line_height(px(LINE_HEIGHT))
         .when_some(face.focus.filter(|_| tab_navigation), |el, stroke| {
-            el.child(surfaces::focus_cue(focus, face.radius, stroke))
+            el.child(surfaces::menu_focus_cue(
+                focus,
+                face.radius,
+                stroke,
+                BUTTON_BORDER,
+            ))
         })
 }
 

@@ -19,7 +19,22 @@ pub(crate) fn recipe(p: Palette, role: SurfaceRole) -> SurfaceRecipe {
     theme.material = match pell_platform::backdrop(surface) {
         Backdrop::Opaque => Material::Opaque,
     };
-    theme.surface(role)
+    rasterize_exterior(theme.surface(role), p.scale_factor)
+}
+
+fn rasterize_exterior(mut recipe: SurfaceRecipe, scale: f32) -> SurfaceRecipe {
+    if recipe.fill.alpha == 1.
+        && recipe.border_placement != BorderPlacement::Inset
+        && let Some(stroke) = recipe.border.as_mut()
+    {
+        // Taffy snaps border boxes to device pixels. GPUI floors and ceils
+        // translated or spread shadow bounds. Use the middle of the bin
+        // that covers the nearest whole number of device pixels, leaving
+        // room for floating-point error when converting back to pixels.
+        let device_width = (stroke.width * scale).round().max(1.);
+        stroke.width = (device_width - 0.5) / scale;
+    }
+    recipe
 }
 
 pub(super) fn color(value: Color) -> Hsla {
@@ -60,6 +75,27 @@ fn paint_shadow(shadow: Shadow) -> BoxShadow {
 }
 
 pub(super) fn focus_cue(focus: &FocusHandle, radius: f32, stroke: Stroke) -> Canvas<()> {
+    // The absolute canvas spans the padding box on a standard control.
+    focus_outline(focus, (radius - 2.).max(0.), stroke).inset_0()
+}
+
+pub(super) fn menu_focus_cue(
+    focus: &FocusHandle,
+    radius: f32,
+    stroke: Stroke,
+    reserved_border: f32,
+) -> Canvas<()> {
+    // Expand from the padding box to the full border box in layout, so the
+    // negative insets snap together with the row's reserved border.
+    let inset = px(-reserved_border);
+    focus_outline(focus, radius, stroke)
+        .top(inset)
+        .right(inset)
+        .bottom(inset)
+        .left(inset)
+}
+
+fn focus_outline(focus: &FocusHandle, radius: f32, stroke: Stroke) -> Canvas<()> {
     let focus = focus.clone();
     canvas(
         |_, _, _| (),
@@ -70,15 +106,12 @@ pub(super) fn focus_cue(focus: &FocusHandle, radius: f32, stroke: Stroke) -> Can
         },
     )
     .absolute()
-    .inset_0()
 }
 
 fn focus_quad(bounds: Bounds<Pixels>, radius: f32, stroke: Stroke) -> PaintQuad {
-    // The absolute canvas spans the padding box, already inset by the
-    // reserved two-pixel border. The one-pixel face contour stops before it.
     quad(
         bounds,
-        px((radius - 2.).max(0.)),
+        px(radius),
         transparent_black(),
         px(stroke.width),
         color(stroke.color),
@@ -152,7 +185,7 @@ mod tests {
             assert_eq!(style.padding, baseline.style().padding);
             let shadows = style.box_shadow.as_deref().expect("control paint list");
             let stroke = face.focus.expect("affirmative focus");
-            let cue = focus_quad(padding_box, face.radius, stroke);
+            let cue = focus_quad(padding_box, face.radius - 2., stroke);
             assert_eq!(cue.bounds, outer.dilate(px(-2.)));
             assert_eq!(cue.border_widths, gpui::Edges::from(px(2.)));
             assert_eq!(cue.corner_radii, gpui::Corners::from(px(face.radius - 2.)));
@@ -194,7 +227,13 @@ mod tests {
             ] {
                 let expected = theme.surface(role);
                 let recipe = recipe(Palette::for_scheme(scheme), role);
-                assert_eq!(recipe, expected);
+                assert_eq!(
+                    SurfaceRecipe {
+                        border: expected.border,
+                        ..recipe
+                    },
+                    expected
+                );
 
                 let mut baseline = div().rounded(px(radius)).px_2().border_2();
                 let mut painted = paint(div().px_2().border_2(), recipe);
@@ -227,7 +266,11 @@ mod tests {
                     assert_eq!(painted.color, color(shadow.color));
                     assert_eq!(painted.color.a, shadow.color.alpha);
                 }
-                if let Some(stroke) = expected.border {
+                assert_eq!(
+                    recipe.border.map(|stroke| stroke.color),
+                    expected.border.map(|stroke| stroke.color)
+                );
+                if let Some(stroke) = recipe.border {
                     let contour = &shadows[layer_count];
                     assert_eq!(
                         contour.inset,
@@ -240,6 +283,169 @@ mod tests {
                     assert_eq!(contour.color.a, stroke.color.alpha);
                 }
             }
+        }
+    }
+
+    const DEVICE_WIDTHS: [(f32, f32); 7] = [
+        (1., 1.),
+        (110. / 96., 1.),
+        (1.25, 1.),
+        (1.5, 2.),
+        (2., 2.),
+        (3., 3.),
+        (4., 4.),
+    ];
+
+    #[test]
+    fn menu_outline_uses_the_nearest_device_width_at_the_window_scale() {
+        for (scheme, rgb) in [
+            (ColorScheme::Light, 0x24364e),
+            (ColorScheme::Dark, 0xffffff),
+        ] {
+            let native = Palette::for_scheme(scheme);
+            let portable = native.theme.surface(SurfaceRole::Menu);
+            let border = portable.border.expect("portable menu outline");
+            assert_eq!(
+                border,
+                Stroke {
+                    width: 1.,
+                    color: Color {
+                        rgb,
+                        alpha: 26. / 255.
+                    }
+                }
+            );
+
+            for (scale_factor, pixels) in DEVICE_WIDTHS {
+                let p = Palette {
+                    scale_factor,
+                    ..native
+                };
+                let face = recipe(p, SurfaceRole::Menu);
+                assert_eq!(
+                    SurfaceRecipe {
+                        border: portable.border,
+                        ..face
+                    },
+                    portable
+                );
+                let mut element = paint(div(), face);
+                let shadows = element.style().box_shadow.as_deref().expect("menu paint");
+                let [shadow, edge] = shadows else {
+                    panic!("expected an elevation shadow and an exterior outline");
+                };
+                assert_eq!(
+                    *shadow,
+                    paint_shadow(portable.shadow.expect("menu elevation"))
+                );
+                assert_eq!(edge.color, color(border.color));
+                assert_eq!(edge.blur_radius, px(0.));
+                assert!(!edge.inset);
+
+                // Window::cover_bounds floors near edges and ceils far edges.
+                let spread = f32::from(edge.spread_radius);
+                let left = 11. / scale_factor;
+                let right = 263. / scale_factor;
+                assert_eq!(((left - spread) * scale_factor).floor(), 11. - pixels);
+                assert_eq!(((right + spread) * scale_factor).ceil(), 263. + pixels);
+            }
+        }
+    }
+
+    #[test]
+    fn opaque_dock_rules_snap_to_the_document_edge_at_each_scale() {
+        for (scale_factor, pixels) in DEVICE_WIDTHS {
+            let p = Palette {
+                scale_factor,
+                ..Palette::for_scheme(ColorScheme::Light)
+            };
+            for side in [DockSide::Left, DockSide::Right] {
+                let role = SurfaceRole::Dock(side);
+                let portable = p.theme.surface(role);
+                assert_eq!(portable.border.expect("portable dock rule").width, 1.);
+                let face = recipe(p, role);
+                assert_eq!(
+                    SurfaceRecipe {
+                        border: portable.border,
+                        ..face
+                    },
+                    portable
+                );
+                let mut element = paint(div(), face);
+                let Some([rule]) = element.style().box_shadow.as_deref() else {
+                    panic!("expected only a dock rule");
+                };
+                assert_eq!(rule.spread_radius, px(0.));
+                assert_eq!(rule.blur_radius, px(0.));
+                assert!(!rule.inset);
+
+                let left = 11. / scale_factor;
+                let right = 263. / scale_factor;
+                let offset = f32::from(rule.offset.x);
+                let painted_left = ((left + offset) * scale_factor).floor();
+                let painted_right = ((right + offset) * scale_factor).ceil();
+                match side {
+                    DockSide::Left => {
+                        assert!(painted_left >= 11.);
+                        assert_eq!(painted_right, 263. + pixels);
+                    }
+                    DockSide::Right => {
+                        assert_eq!(painted_left, 11. - pixels);
+                        assert!(painted_right <= 263.);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn inset_and_translucent_strokes_keep_their_logical_width() {
+        let p = Palette {
+            scale_factor: 4.,
+            ..Palette::for_scheme(ColorScheme::Dark)
+        };
+        let face = p.theme.surface(SurfaceRole::Card);
+        assert!(face.border.is_some());
+        assert_eq!(recipe(p, SurfaceRole::Card), face);
+        let field = p.theme.surface(SurfaceRole::Field);
+        assert_eq!(recipe(p, SurfaceRole::Field), field);
+        let translucent = Theme {
+            material: Material::Translucent(Underlay::Dark { max_channel: 64 }),
+            ..p.theme
+        };
+        for role in [
+            SurfaceRole::Menu,
+            SurfaceRole::Dock(DockSide::Left),
+            SurfaceRole::Dock(DockSide::Right),
+        ] {
+            let face = translucent.surface(role);
+            assert!(face.fill.alpha < 1.);
+            assert_eq!(rasterize_exterior(face, p.scale_factor), face);
+        }
+    }
+
+    #[test]
+    fn menu_focus_outline_uses_the_full_row_bounds_and_the_theme_stroke() {
+        let bounds = Bounds::new(gpui::point(px(10.), px(20.)), gpui::size(px(220.), px(28.)));
+        for (scheme, rgb) in [
+            (ColorScheme::Light, 0x315fc5),
+            (ColorScheme::Dark, 0xa5c7ff),
+        ] {
+            let face = Theme {
+                scheme,
+                ..Theme::default()
+            }
+            .menu_row(ControlRole::Quiet);
+            let stroke = face.focus.expect("enabled menu focus");
+            let outline = focus_quad(bounds, face.radius, stroke);
+            assert_eq!(outline.bounds, bounds);
+            assert_eq!(outline.corner_radii, gpui::Corners::from(px(7.)));
+            assert_eq!(outline.border_widths, gpui::Edges::from(px(2.)));
+            assert_eq!(outline.border_color, Hsla::from(gpui::rgb(rgb)));
+            assert_eq!(
+                outline.background,
+                gpui::Background::from(transparent_black())
+            );
         }
     }
 
@@ -397,7 +603,7 @@ mod tests {
                 ..requested
             };
             let recipe = recipe(Palette::new(requested), role);
-            assert_eq!(recipe, resolved.surface(role));
+            assert_eq!(recipe, rasterize_exterior(resolved.surface(role), 1.));
             assert_eq!(recipe.fill.alpha, 1.);
             assert_eq!(recipe.backdrop, None);
         }

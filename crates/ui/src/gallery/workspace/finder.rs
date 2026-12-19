@@ -62,6 +62,25 @@ pub(super) struct Search {
 }
 
 impl Search {
+    fn apply_effect(&mut self, effect: Effect) -> Option<Control> {
+        self.wrapped = effect.wrapped;
+        if let Some(offset) = effect.reveal {
+            self.reading.reveal(offset);
+        }
+        Some(match effect.focus? {
+            Focus::Reading if self.panel.mode == PanelMode::Sheet && self.results() => {
+                Control::Query
+            }
+            Focus::Reading => Control::Reading,
+            Focus::More => Control::Open,
+            Focus::QuickQuery => Control::Query,
+            Focus::ResultsQuery => {
+                self.active_side = Side::Trailing;
+                Control::Query
+            }
+        })
+    }
+
     pub(super) fn new() -> Self {
         Self {
             finder: Finder::new(Document {
@@ -244,23 +263,8 @@ impl Workspace {
             }
             self.focus.remove(&Control::Query.into());
         }
-        self.search.wrapped = effect.wrapped;
-        if let Some(offset) = effect.reveal {
-            self.search.reading.reveal(offset);
-        }
-        if self.search.results() {
-            self.search.active_side = Side::Trailing;
-        }
-        let Some(focus) = effect.focus else { return };
-        let key = match focus {
-            Focus::Reading
-                if self.search.panel.mode == PanelMode::Sheet && self.search.results() =>
-            {
-                Control::Query
-            }
-            Focus::Reading => Control::Reading,
-            Focus::More => Control::Open,
-            Focus::QuickQuery | Focus::ResultsQuery => Control::Query,
+        let Some(key) = self.search.apply_effect(effect) else {
+            return;
         };
         if key == Control::Query && self.search.field.is_none() {
             let value = self.search.finder.view().query().to_owned();
@@ -720,12 +724,15 @@ fn results_reflow_keeps_the_query_and_saved_widths_as_panels_take_turns() {
     search.finder.activate(open).expect("Quick Find");
     let target = search.finder.view().target();
     assert!(search.finder.set_query(&target, "tide"));
-    let next = search.finder.view().next().expect("next match");
-    search.finder.activate(next).expect("select a match");
+    let report = search.finder.begin_viewport_report();
+    assert!(search.finder.record_anchor(&report, 29));
     let results = search.finder.view().results().expect("Results");
-    search.finder.activate(results).expect("show Results");
+    let effect = search.finder.activate(results).expect("show Results");
+    assert_eq!(search.apply_effect(effect), Some(Control::Query));
+    let select = search.finder.view().hits().next().expect("result").select;
+    let effect = search.finder.activate(select).expect("select a result");
+    assert_eq!(search.apply_effect(effect), None);
     search.panel.preferred = 290.;
-    search.active_side = Side::Trailing;
     let both = search.layout(px(1000.), panels::MIN_EDITOR_WIDTH, Some(270.));
     assert_eq!(both.leading.map(panels::Bounds::width), Some(270.));
     assert_eq!(both.trailing.map(panels::Bounds::width), Some(290.));
@@ -748,4 +755,21 @@ fn results_reflow_keeps_the_query_and_saved_widths_as_panels_take_turns() {
     assert_eq!(search.finder.view().query(), "tide");
     assert!(search.finder.view().hits().next().expect("match").current);
     assert_eq!(search.panel.preferred, 290.);
+
+    let back = search
+        .finder
+        .view()
+        .back()
+        .expect("Back to reading position");
+    let effect = search
+        .finder
+        .activate(back)
+        .expect("restore reading position");
+    assert_eq!(effect.reveal, Some(29));
+    assert_eq!(search.apply_effect(effect), Some(Control::Reading));
+    assert_eq!(search.finder.view().anchor(), 29);
+    assert_eq!(
+        search.layout(px(780.), panels::MIN_EDITOR_WIDTH, Some(270.)),
+        leading
+    );
 }

@@ -22,6 +22,7 @@ pub mod large {
 pub mod documents {
     use super::super::documents::{DocumentId, Row, Sample};
     use super::super::find::Landmark;
+    use super::super::patterns::recovery;
 
     const HARBOR_HEADING: &str = "Harbor walk · December 12";
     const ISLAND_HEADING: &str = "Island station · December 12";
@@ -63,9 +64,16 @@ pub mod documents {
     pub const DISCARD_TITLE: &str = "Close modified document?";
     pub const DISCARD_WARNING: &str = "This example document has unsaved changes.";
     pub const DISCARD_AND_CLOSE: &str = "Discard example changes and close";
+    pub const RECOVERED: &str = "Recovered";
+    pub const RESTORE_NOTICE: &str = "Unsaved copy · Original draft retained";
+    pub const SIMULATE_RECOVERED_EDIT: &str = "Simulate edit to recovered copy";
 
     pub fn modified_parent(row: Row) -> String {
-        format!("{} · Modified", row.parent)
+        if let Some(draft) = row.recovery() {
+            format!("{RECOVERED} · {} · {}", draft.origin, draft.modified)
+        } else {
+            format!("{} · Modified", row.parent)
+        }
     }
 
     pub fn body(id: DocumentId) -> &'static str {
@@ -88,6 +96,7 @@ pub mod documents {
             DocumentId::Inventory => {
                 "Item\tCount\tLocation\nField radio\t2\tCharging shelf\nSpare batteries\t8\tDrawer B\nRain gauge\t1\tWeather cabinet"
             }
+            DocumentId::Recovered(id) => recovery::revision(id.draft(), false),
         }
     }
 
@@ -121,7 +130,11 @@ pub mod documents {
 
     fn target_name(row: Row) -> String {
         let Row { title, parent, .. } = row;
-        format!("{title}, {parent}")
+        if let Some(draft) = row.recovery() {
+            format!("{title}, {RECOVERED}, {}, {}", draft.origin, draft.modified)
+        } else {
+            format!("{title}, {parent}")
+        }
     }
 
     const NOTES: &str = "Field notes and observations from the December coastal survey.md";

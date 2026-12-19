@@ -4,10 +4,11 @@ use std::{borrow::Cow, collections::BTreeSet, sync::Arc};
 
 mod conflict;
 mod file_states;
-mod recovery;
+pub(super) mod recovery;
 pub use conflict::{COPY_NAME_BYTES, COPY_NAME_EMPTY, COPY_NAME_ERROR, COPY_NAME_LABEL};
 pub use file_states::Leave;
 use file_states::{CopyWorkflow, Location};
+pub use recovery::RestoredCopy;
 
 /// Alternate labels of the same control, for reserving space across retries.
 pub const SAVE_LABELS: [&str; 2] = [copy::SAVE_COPY, copy::RETRY];
@@ -654,6 +655,9 @@ impl Example {
     /// retry error consumes the old decision and all its siblings.
     #[must_use]
     pub fn activate(&mut self, decision: &Decision) -> bool {
+        if matches!(decision.action, Action::RestoreCopy(_)) {
+            return self.restore_copy(decision).is_some();
+        }
         if decision.action == Action::SaveCopy || !self.is_current(decision) {
             return false;
         }
@@ -782,7 +786,7 @@ impl Example {
                 self.checkpoint_failed = false;
                 Some(self.initial())
             }
-            Action::RestoreCopy(id) => Some(State::Restored(id)),
+            Action::RestoreCopy(_) => unreachable!("restore returns a draft payload"),
             Action::RequestDiscard(id) => Some(State::ConfirmDiscard(id)),
             Action::ConfirmDiscard(id) => {
                 self.drafts.retain(|draft| draft.id != id);

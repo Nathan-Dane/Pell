@@ -1,6 +1,6 @@
 use super::en::patterns as copy;
 use crate::{en, presentation::field};
-use std::{borrow::Cow, sync::Arc};
+use std::{borrow::Cow, collections::BTreeSet, sync::Arc};
 
 mod conflict;
 mod file_states;
@@ -264,6 +264,8 @@ pub struct Example {
     checkpoint_failed: bool,
     checkpoint_retried: bool,
     copy: CopyWorkflow,
+    // Keep occupied paths across pending actions within one launcher run.
+    saved_destinations: BTreeSet<(Location, String)>,
     generation: Arc<()>,
 }
 
@@ -296,6 +298,7 @@ impl Example {
             checkpoint_failed: sample == Existing(Sample::Recovery),
             checkpoint_retried: false,
             copy: CopyWorkflow::new(State::SaveFailed),
+            saved_destinations: BTreeSet::new(),
             generation: Arc::new(()),
         };
         example.state = Some(example.initial());
@@ -320,6 +323,7 @@ impl Example {
     pub fn reopen(&mut self) {
         self.checkpoint_retried = false;
         self.copy = CopyWorkflow::new(State::SaveFailed);
+        self.saved_destinations.clear();
         self.generation = Arc::new(());
         self.state = Some(self.initial());
     }

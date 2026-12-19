@@ -55,7 +55,7 @@ impl Leave {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Location {
     Original,
     Alternate,
@@ -81,14 +81,8 @@ pub(super) struct CopyWorkflow {
     pub failed_name: String,
     pub revision: u64,
     pub pending_revision: Option<u64>,
-    receipt: Option<Receipt>,
+    saved_revision: Option<u64>,
     pub leave: Option<Leave>,
-}
-
-struct Receipt {
-    location: Location,
-    name: String,
-    revision: u64,
 }
 
 impl CopyWorkflow {
@@ -100,7 +94,7 @@ impl CopyWorkflow {
             failed_name: conflict::COPY_NAME.to_owned(),
             revision: 1,
             pending_revision: None,
-            receipt: None,
+            saved_revision: None,
             leave: None,
         }
     }
@@ -110,27 +104,17 @@ impl CopyWorkflow {
     }
 
     pub fn ready_to_leave(&self) -> Option<Leave> {
-        self.leave.filter(|_| {
-            self.receipt
-                .as_ref()
-                .is_some_and(|receipt| receipt.revision == self.revision)
-        })
+        self.leave
+            .filter(|_| self.saved_revision == Some(self.revision))
     }
 
-    pub fn target_is_occupied(&self) -> bool {
-        self.location.is_occupied(&self.name)
-            || self.receipt.as_ref().is_some_and(|receipt| {
-                receipt.location == self.location && receipt.name.eq_ignore_ascii_case(&self.name)
-            })
+    fn target_key(&self) -> (Location, String) {
+        (self.location, self.name.to_ascii_lowercase())
     }
 
-    pub fn record_receipt(&mut self) {
+    fn record_receipt(&mut self) {
         self.pending_revision = None;
-        self.receipt = Some(Receipt {
-            location: self.location,
-            name: self.name.clone(),
-            revision: self.revision,
-        });
+        self.saved_revision = Some(self.revision);
     }
 }
 
@@ -165,7 +149,9 @@ impl Example {
         {
             self.copy.failed_name.clone_from(&self.copy.name);
             State::SaveFailed
-        } else if self.copy.target_is_occupied() {
+        } else if self.copy.location.is_occupied(&self.copy.name)
+            || self.saved_destinations.contains(&self.copy.target_key())
+        {
             self.copy.pending_revision = Some(self.copy.revision);
             State::ConfirmCopyReplacement
         } else {
@@ -174,6 +160,7 @@ impl Example {
     }
 
     pub(super) fn record_copy(&mut self) -> State {
+        self.saved_destinations.insert(self.copy.target_key());
         self.copy.record_receipt();
         if self.uses_save_as() {
             State::SavedCopy

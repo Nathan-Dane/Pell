@@ -492,6 +492,61 @@ fn newer_edits_after_the_receipt_retire_continue_leave() {
 }
 
 #[test]
+fn interrupted_leave_keeps_earlier_saved_destinations_occupied_after_back() {
+    use Action::*;
+    let mut example = launch(State::LeaveStart);
+    let start = example.view().expect("leave launcher");
+    let request = start
+        .choices
+        .iter()
+        .find(|choice| matches!(choice.decision.id(), RequestLeave(_)))
+        .expect("leave request");
+    choose(&mut example, request.decision.id());
+
+    choose(&mut example, SaveAs);
+    name_copy(&mut example, "Survey alpha.md");
+    choose(&mut example, AlternateLocation);
+    name_copy(&mut example, "Survey alpha.md");
+    let alpha = example.view().expect("first receipt");
+    assert_eq!(alpha.state, State::SavedCopy);
+    choose(&mut example, Back);
+
+    choose(&mut example, SaveAs);
+    name_copy(&mut example, "Survey bravo.md");
+    let bravo = example.view().expect("second receipt");
+    assert_eq!(bravo.state, State::SavedCopy);
+    assert_ne!(bravo.destination, alpha.destination);
+    choose(&mut example, Back);
+
+    choose(&mut example, SaveAs);
+    name_copy(&mut example, "SURVEY ALPHA.md");
+    let replacement = example
+        .view()
+        .expect("earlier destination needs confirmation");
+    assert_eq!(replacement.state, State::ConfirmCopyReplacement);
+    assert_eq!(
+        replacement.destination.as_deref(),
+        Some("Survey / Exports / SURVEY ALPHA.md")
+    );
+    choose(&mut example, Back);
+    assert!(!example.activate(decision(&replacement, ConfirmCopyReplacement)));
+    let naming = example.view().expect("returned to naming");
+    assert_eq!(
+        naming.proposed_copy_name.as_deref(),
+        Some("SURVEY ALPHA.md")
+    );
+    name_copy(&mut example, "SURVEY ALPHA.md");
+    let revisited = example.view().expect("fresh confirmation");
+    assert_eq!(revisited.state, State::ConfirmCopyReplacement);
+    assert_eq!(revisited.destination, replacement.destination);
+    choose(&mut example, ConfirmCopyReplacement);
+    assert_eq!(
+        example.view().expect("replacement receipt").state,
+        State::SavedCopy
+    );
+}
+
+#[test]
 fn duplicate_titles_are_distinct_and_only_fresh_confirmation_removes_one() {
     use Action::*;
     let mut example = Example::new(Sample::Recovery);

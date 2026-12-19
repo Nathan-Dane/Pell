@@ -1,0 +1,207 @@
+use pell_views::presentation::gallery_find::{
+    Document, Finder, Focus, HARBOR_NOTES, Landmark, QUERY_BYTES, Summary, Surface,
+};
+
+#[test]
+fn quick_find_and_results_share_selection_and_focus_handoff() {
+    let mut find = Finder::new(HARBOR_NOTES);
+    let open = find.view().open_from_more();
+    assert_eq!(
+        find.activate(open).expect("open").focus,
+        Some(Focus::QuickQuery)
+    );
+    let target = find.view().target();
+    assert!(find.set_query(&target, "  TIDE  "));
+    assert_eq!(
+        find.view().summary(),
+        Summary::Matches {
+            count: 3,
+            current: None
+        }
+    );
+
+    let previous = find.view().previous().expect("previous");
+    let last = find.activate(previous).expect("last");
+    assert!(!last.wrapped);
+    assert_eq!(
+        find.view().summary(),
+        Summary::Matches {
+            count: 3,
+            current: Some(3)
+        }
+    );
+    let next = find.view().next().expect("next");
+    assert!(find.activate(next).expect("wrap").wrapped);
+
+    let results = find.view().results().expect("results");
+    assert_eq!(
+        find.activate(results).expect("results").focus,
+        Some(Focus::ResultsQuery)
+    );
+    assert!(!find.set_query(&target, "late input"));
+    assert_eq!(find.view().query(), "  TIDE  ");
+    assert_eq!(
+        find.view().summary(),
+        Summary::Matches {
+            count: 3,
+            current: Some(1)
+        }
+    );
+    let hits: Vec<_> = find.view().hits().collect();
+    assert!(hits[0].current);
+    assert_eq!(&HARBOR_NOTES.text[hits[1].range.clone()], "tide");
+    let offset = hits[1].range.start;
+    let select = hits[1].select.clone();
+    assert_eq!(find.activate(select).expect("result").reveal, Some(offset));
+
+    let escape = find.view().escape().expect("escape results");
+    assert_eq!(
+        find.activate(escape).expect("quick").focus,
+        Some(Focus::QuickQuery)
+    );
+    let escape = find.view().escape().expect("escape quick");
+    assert_eq!(
+        find.activate(escape).expect("return").focus,
+        Some(Focus::More)
+    );
+    assert_eq!(find.view().surface(), Surface::Closed);
+    assert_eq!(find.view().hits().count(), 0);
+    assert_eq!(find.view().text(), HARBOR_NOTES.text);
+}
+
+#[test]
+fn unicode_queries_keep_source_ranges_and_bound_input() {
+    let mut find = Finder::new(Document {
+        text: "İ i maÑana 明日",
+        outline: &[],
+    });
+    let open = find.view().open_from_reading();
+    find.activate(open).expect("open");
+    let target = find.view().target();
+
+    assert!(find.set_query(&target, "i"));
+    let ranges: Vec<_> = find.view().hits().map(|hit| hit.range).collect();
+    assert_eq!(ranges, vec![3..4]);
+
+    assert!(find.set_query(&target, "i\u{307}"));
+    assert_eq!(
+        find.view().hits().next().expect("expanded mapping").range,
+        0..2
+    );
+
+    assert!(find.set_query(&target, "MAÑANA"));
+    assert_eq!(
+        find.view().hits().next().expect("accented match").range,
+        5..12
+    );
+    assert!(find.set_query(&target, "明日\nignored"));
+    assert_eq!(find.view().query(), "明日");
+    assert_eq!(
+        find.view().hits().next().expect("Japanese match").range,
+        13..19
+    );
+
+    let oversized = format!("{}明日", "x".repeat(QUERY_BYTES - 1));
+    assert!(find.set_query(&target, &oversized));
+    assert_eq!(find.view().query().len(), QUERY_BYTES - 1);
+    assert_eq!(find.view().summary(), Summary::NoMatches);
+    assert!(find.view().next().is_none());
+    assert!(find.view().previous().is_none());
+    assert!(find.set_query(&target, "  "));
+    assert_eq!(find.view().summary(), Summary::Empty);
+}
+
+#[test]
+fn reading_anchors_survive_find_and_retired_targets_cannot_jump() {
+    let mut find = Finder::new(HARBOR_NOTES);
+    let outline = find.view().outline().next().expect("heading");
+    assert_eq!(outline.landmark.offset, 0);
+    let target = find.view().target();
+    assert!(find.record_anchor(&target, 25));
+    assert!(!find.record_anchor(&target, HARBOR_NOTES.text.len() + 1));
+    assert_eq!(
+        find.activate(outline.jump).expect("heading jump").reveal,
+        Some(0)
+    );
+
+    let back = find.view().back().expect("back");
+    assert_eq!(find.activate(back).expect("return").reveal, Some(25));
+    let open = find.view().open_from_reading();
+    find.activate(open).expect("open");
+    assert_eq!(find.view().anchor(), 25);
+    let target = find.view().target();
+    assert!(find.set_query(&target, "harbor"));
+    let next = find.view().next().expect("match");
+    assert!(find.set_query(&target, "tide"));
+    assert!(find.activate(next).is_none());
+    let close = find.view().close().expect("close Find");
+    assert_eq!(
+        find.activate(close).expect("closed").focus,
+        Some(Focus::Reading)
+    );
+    assert_eq!(find.view().anchor(), 25);
+    let open = find.view().open_from_reading();
+    find.activate(open).expect("reopen");
+    let target = find.view().target();
+    let next = find.view().next().expect("retained query match");
+    find.bind(Document {
+        text: "海\nPlain text",
+        outline: &[Landmark {
+            offset: 1,
+            label: "Plain text",
+        }],
+    });
+    let open = find.view().open_from_reading();
+    find.activate(open).expect("open another document");
+    assert!(find.view().outline().next().is_none());
+    assert!(!find.record_anchor(&find.view().target(), 1));
+    assert!(!find.record_anchor(&target, 0));
+    assert!(find.activate(next).is_none());
+    assert_eq!(find.view().anchor(), 0);
+    assert_eq!(find.view().text(), "海\nPlain text");
+}
+
+#[test]
+fn partial_results_distinguish_hit_limits_from_no_matches() {
+    let mut find = Finder::new(Document {
+        text: concat!(
+            "aaaaaaaaaa",
+            "aaaaaaaaaa",
+            "aaaaaaaaaa",
+            "aaaaaaaaaa",
+            "aaaaaaaaaa",
+            "aaaaaaaaaa",
+            "aaaaaaaaaa",
+            "aaaaaaaaaa",
+            "a"
+        ),
+        outline: &[],
+    });
+    let open = find.view().open_from_reading();
+    find.activate(open).expect("open");
+    let target = find.view().target();
+    assert!(find.set_query(&target, "a"));
+    assert_eq!(find.view().hits().count(), 80);
+    assert!(find.view().partial());
+
+    assert!(find.set_query(&target, "aa"));
+    assert_eq!(find.view().hits().count(), 40);
+    assert!(!find.view().partial());
+    find.bind(Document {
+        text: str::from_utf8(&[b'a'; 40_000]).expect("ASCII fixture"),
+        outline: &[],
+    });
+    let open = find.view().open_from_reading();
+    find.activate(open).expect("open");
+    let target = find.view().target();
+    assert!(find.set_query(&target, "a"));
+    assert_eq!(find.view().hits().count(), 80);
+    assert!(find.view().partial());
+    assert!(find.set_query(&target, "終"));
+    assert_eq!(find.view().summary(), Summary::NoMatches);
+    assert!(find.view().partial());
+    assert_eq!(
+        find.view().summary().label(true),
+        "No matches in the searched portion"
+    );
+}

@@ -10,6 +10,28 @@ pub struct Files {
     pub save_new: fn(&Path, &str) -> std::io::Result<()>,
 }
 
+pub struct FileDetails<'a> {
+    pub identity: NoteIdentity,
+    destination: Option<&'a Path>,
+}
+
+impl FileDetails<'_> {
+    pub fn state(&self) -> &'static str {
+        if self.identity.modified {
+            labels::MODIFIED
+        } else {
+            labels::CLEAN
+        }
+    }
+
+    pub fn destination_label(&self) -> String {
+        self.destination.map_or_else(
+            || labels::NO_DESTINATION.into(),
+            |path| path.display().to_string(),
+        )
+    }
+}
+
 pub(super) struct Saved {
     pub path: PathBuf,
     pub body: String,
@@ -146,6 +168,13 @@ impl Presenter {
             return None;
         };
         e.session.saved.as_ref().map(|s| s.path.as_path())
+    }
+
+    pub fn file_details(&self) -> Option<FileDetails<'_>> {
+        Some(FileDetails {
+            identity: self.file_identity()?,
+            destination: self.destination(),
+        })
     }
 
     pub fn file_identity(&self) -> Option<NoteIdentity> {

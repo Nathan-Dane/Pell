@@ -8,6 +8,8 @@
 
 use std::{ops::Range, sync::Arc};
 
+pub mod progress;
+
 pub const QUERY_BYTES: usize = 256;
 const SEARCH_BYTES: usize = 32 * 1024;
 const MATCH_LIMIT: usize = 80;
@@ -184,19 +186,29 @@ impl Finder {
     }
 
     pub fn set_query(&mut self, target: &Target, input: &str) -> bool {
-        if !Arc::ptr_eq(&target.0, &self.target.0) || self.surface == Surface::Closed {
+        let Some(changed) = self.update_query(target, input) else {
             return false;
+        };
+        if changed {
+            (self.matches, self.partial) = search(self.document.text, self.query.trim());
+            self.current = None;
+            self.refresh();
+        }
+        true
+    }
+
+    fn update_query(&mut self, target: &Target, input: &str) -> Option<bool> {
+        if !Arc::ptr_eq(&target.0, &self.target.0) || self.surface == Surface::Closed {
+            return None;
         }
         let bounded = &input[..input.floor_char_boundary(QUERY_BYTES)];
         let query = bounded.split(['\r', '\n']).next().unwrap_or_default();
         if self.query != query {
             self.query.clear();
             self.query.push_str(query);
-            self.current = None;
-            (self.matches, self.partial) = search(self.document.text, query.trim());
-            self.refresh();
+            return Some(true);
         }
-        true
+        Some(false)
     }
 
     /// Returns focus and reveal requests once. A retired activation has no effect.
@@ -425,35 +437,57 @@ fn search(text: &str, query: &str) -> (Vec<Range<usize>>, bool) {
         return (Vec::new(), false);
     }
     let limit = text.floor_char_boundary(SEARCH_BYTES);
-    let query: String = query.chars().flat_map(char::to_lowercase).collect();
+    let mut matches = Vec::new();
+    let query = fold(query);
+    let capped = scan(&text[..limit], 0, limit, &query, MATCH_LIMIT, &mut matches);
+    (matches, capped.is_some() || limit < text.len())
+}
+
+fn fold(query: &str) -> String {
+    query.chars().flat_map(char::to_lowercase).collect()
+}
+
+/// Scan match starts before `start_limit`; text may include lookahead past it.
+/// Return the start of the first match that exceeds capacity.
+fn scan(
+    text: &str,
+    offset: usize,
+    start_limit: usize,
+    query: &str,
+    capacity: usize,
+    matches: &mut Vec<Range<usize>>,
+) -> Option<usize> {
     let mut folded = String::new();
     let mut boundaries = Vec::new();
     // Lowercase mappings can expand. Only report complete source scalars.
-    for (offset, ch) in text[..limit].char_indices() {
-        boundaries.push((folded.len(), offset));
+    for (source, ch) in text.char_indices() {
+        boundaries.push((folded.len(), offset + source));
         folded.extend(ch.to_lowercase());
     }
-    boundaries.push((folded.len(), limit));
+    boundaries.push((folded.len(), offset + text.len()));
 
-    let mut matches = Vec::new();
     let mut from = 0;
-    while let Some(relative) = folded[from..].find(&query) {
+    while let Some(relative) = folded[from..].find(query) {
         let start = from + relative;
         let end = start + query.len();
         if let (Ok(first), Ok(last)) = (
             boundaries.binary_search_by_key(&start, |&(folded, _)| folded),
             boundaries.binary_search_by_key(&end, |&(folded, _)| folded),
         ) {
-            if matches.len() == MATCH_LIMIT {
-                return (matches, true);
+            let source = boundaries[first].1;
+            if source >= start_limit {
+                break;
             }
-            matches.push(boundaries[first].1..boundaries[last].1);
+            if matches.len() == capacity {
+                return Some(source);
+            }
+            matches.push(source..boundaries[last].1);
             from = end;
         } else {
             from = folded.ceil_char_boundary(start + 1);
         }
     }
-    (matches, limit < text.len())
+    None
 }
 
 mod en {

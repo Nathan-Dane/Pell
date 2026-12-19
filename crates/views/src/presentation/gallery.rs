@@ -3,6 +3,7 @@ pub mod documents;
 mod en;
 pub mod find;
 pub(crate) mod patterns;
+pub(crate) mod review;
 
 use super::{Action, Content, Control, Presentation, State, modes};
 

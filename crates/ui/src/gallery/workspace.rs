@@ -1,0 +1,1007 @@
+//! Native gallery binding for one synthetic document collection.
+mod strip;
+
+use super::super::{
+    ButtonKind, Host, Palette, application, button, chrome::Chrome, controls, heading, island,
+    modal, viewport,
+};
+use gpui::{
+    ClickEvent, Context, Div, FocusHandle, KeyDownEvent, KeyboardButton, MouseButton, Pixels, Role,
+    ScrollHandle, Stateful, Window, div, prelude::*, px, rgb,
+};
+use pell_design::placement::{GROUP, TOP};
+use pell_platform::Caption;
+use pell_views::presentation::gallery_documents::{
+    self as docs, Collection, Decision, DocumentId, Focus, Row, Sample, View,
+};
+use std::collections::HashMap;
+use strip::Strip;
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum Key {
+    Tab(DocumentId),
+    TabClose(DocumentId),
+    Row(DocumentId),
+    Close(DocumentId),
+    SingleClose(DocumentId),
+    Earlier(DocumentId),
+    Later(DocumentId),
+    Sample(Sample),
+    Overflow,
+    Dismiss,
+    Reset,
+    Cancel,
+    Discard,
+}
+
+#[derive(Clone)]
+enum Action {
+    Decide(Decision),
+    Switch(DocumentId, Option<Decision>),
+    Sample(Sample),
+    OpenOverflow,
+    DismissOverflow,
+    Reset,
+}
+
+enum Destination {
+    Document(Focus),
+    AfterOverflow,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Reveal {
+    key: Key,
+    width: Pixels,
+    height: Pixels,
+    scale: f32,
+    epoch: usize,
+}
+
+fn update_reveal(last: &mut Option<Reveal>, next: Option<Reveal>) -> Option<Key> {
+    (std::mem::replace(last, next) != next)
+        .then_some(next)
+        .flatten()
+        .map(|reveal| reveal.key)
+}
+
+fn surface_accepts(confirming: bool, overflow: bool, key: Key) -> bool {
+    if confirming {
+        return matches!(key, Key::Cancel | Key::Discard);
+    }
+    let panel_key = matches!(
+        key,
+        Key::Dismiss | Key::Row(_) | Key::Close(_) | Key::Earlier(_) | Key::Later(_)
+    );
+    if overflow {
+        panel_key
+    } else {
+        !panel_key && !matches!(key, Key::Cancel | Key::Discard)
+    }
+}
+
+fn overflow_focus_keys<'a>(view: &'a View<'_>) -> impl Iterator<Item = Key> + 'a {
+    std::iter::once(Key::Dismiss).chain(view.rows().iter().flat_map(move |row| {
+        let id = row.id;
+        [
+            Some(Key::Row(id)),
+            view.move_earlier(id).map(|_| Key::Earlier(id)),
+            view.move_later(id).map(|_| Key::Later(id)),
+            view.close(id).map(|_| Key::Close(id)),
+        ]
+        .into_iter()
+        .flatten()
+    }))
+}
+
+fn next_overflow_focus(view: &View<'_>, focused: Option<Key>, reverse: bool) -> Key {
+    let keys = overflow_focus_keys(view).collect::<Vec<_>>();
+    let current = keys.iter().position(|key| Some(*key) == focused);
+    let index = if reverse {
+        current
+            .and_then(|i| i.checked_sub(1))
+            .unwrap_or(keys.len() - 1)
+    } else {
+        current.map_or(0, |i| (i + 1) % keys.len())
+    };
+    keys[index]
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Press {
+    epoch: usize,
+    key: Key,
+    button: Option<KeyboardButton>,
+}
+
+pub(crate) struct Workspace {
+    // Files, Find and commands can project this same collection when added.
+    documents: Collection,
+    sample: Sample,
+    overflow: bool,
+    epoch: usize,
+    drag_epoch: usize,
+    focus: HashMap<Key, FocusHandle>,
+    preferred: Key,
+    pending: Option<Destination>,
+    scroll: ScrollHandle,
+    overflow_anchor: Option<gpui::Pixels>,
+    invoking: Option<Key>,
+    press: Option<Press>,
+    last_reveal: Option<Reveal>,
+}
+
+impl Workspace {
+    pub(crate) fn new(cx: &Context<Host>) -> Self {
+        let documents = Collection::new(Sample::Many);
+        let rows = documents.view();
+        let keys = rows
+            .rows()
+            .iter()
+            .flat_map(|row| {
+                [
+                    Key::Tab(row.id),
+                    Key::TabClose(row.id),
+                    Key::Row(row.id),
+                    Key::Close(row.id),
+                    Key::SingleClose(row.id),
+                    Key::Earlier(row.id),
+                    Key::Later(row.id),
+                ]
+            })
+            .chain([
+                Key::Sample(Sample::Single),
+                Key::Sample(Sample::Many),
+                Key::Overflow,
+                Key::Dismiss,
+                Key::Reset,
+                Key::Cancel,
+                Key::Discard,
+            ]);
+        let focus = keys
+            .map(|key| (key, cx.focus_handle().tab_stop(true)))
+            .collect();
+        Self {
+            documents: Collection::new(Sample::Single),
+            sample: Sample::Single,
+            overflow: false,
+            epoch: 0,
+            drag_epoch: 0,
+            focus,
+            preferred: Key::Sample(Sample::Single),
+            pending: None,
+            scroll: ScrollHandle::new(),
+            overflow_anchor: None,
+            invoking: None,
+            press: None,
+            last_reveal: None,
+        }
+    }
+
+    pub(crate) fn default_focus(&self) -> &FocusHandle {
+        &self.focus[&self.preferred]
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn has_control_focus(&self, window: &Window) -> bool {
+        self.focus.values().any(|focus| focus.is_focused(window))
+    }
+
+    pub(crate) fn interrupt_drag(&mut self, window: &mut Window, cx: &mut Context<Host>) {
+        self.clear_press();
+        self.drag_epoch += 1;
+        cx.stop_active_drag(window);
+    }
+
+    pub(crate) fn clear_press(&mut self) {
+        self.press = None;
+    }
+
+    fn focused_key(&self, window: &Window) -> Option<Key> {
+        self.focus
+            .iter()
+            .find_map(|(&key, focus)| focus.is_focused(window).then_some(key))
+    }
+
+    fn accepts(&self, epoch: usize, key: Key) -> bool {
+        epoch == self.epoch
+            && surface_accepts(
+                self.documents.view().close_confirmation().is_some(),
+                self.overflow,
+                key,
+            )
+    }
+
+    pub(crate) fn traverse_overflow(
+        &self,
+        reverse: bool,
+        window: &mut Window,
+        cx: &mut Context<Host>,
+    ) -> bool {
+        let view = self.documents.view();
+        if !self.overflow || view.close_confirmation().is_some() {
+            return false;
+        }
+        let key = next_overflow_focus(&view, self.focused_key(window), reverse);
+        window.focus(&self.focus[&key], cx);
+        true
+    }
+
+    fn change(&mut self, action: Action, origin: Key) -> bool {
+        match action {
+            Action::Decide(decision) => {
+                let Some(focus) = self.documents.activate_with_focus(decision) else {
+                    return false;
+                };
+                if focus == Focus::CancelClose {
+                    self.invoking = Some(origin);
+                }
+                self.pending = Some(Destination::Document(focus));
+            }
+            Action::Switch(id, decision) => {
+                if let Some(decision) = decision {
+                    let Some(focus) = self.documents.activate_with_focus(decision) else {
+                        return false;
+                    };
+                    self.pending = Some(Destination::Document(focus));
+                } else {
+                    self.pending = Some(Destination::Document(Focus::Row(id)));
+                }
+                self.overflow = false;
+            }
+            Action::Sample(sample) => {
+                self.sample = sample;
+                self.reset();
+                self.preferred = Key::Sample(sample);
+            }
+            Action::Reset => {
+                self.reset();
+                self.pending = self
+                    .documents
+                    .view()
+                    .active()
+                    .map(|id| Destination::Document(Focus::Row(id)));
+            }
+            Action::OpenOverflow => {
+                self.overflow = true;
+                self.scroll.set_offset(gpui::point(px(0.), px(0.)));
+                self.pending = self
+                    .documents
+                    .view()
+                    .active()
+                    .map(|id| Destination::Document(Focus::Row(id)));
+            }
+            Action::DismissOverflow => {
+                self.overflow = false;
+                self.pending = Some(Destination::AfterOverflow);
+            }
+        }
+        self.epoch += 1;
+        true
+    }
+
+    fn reset(&mut self) {
+        self.documents = Collection::new(self.sample);
+        self.overflow = false;
+        self.invoking = None;
+    }
+
+    fn resolve_focus(&mut self, strip: &Strip, window: &Window) -> Option<Key> {
+        let view = self.documents.view();
+        let single = view.rows().len() == 1;
+        if let Some(target) = self.pending.take() {
+            let Destination::Document(target) = target else {
+                return overflow_return(&view, &strip.fit);
+            };
+            return Some(match target {
+                Focus::CancelClose => Key::Cancel,
+                Focus::Empty => {
+                    self.invoking = None;
+                    self.overflow = false;
+                    Key::Reset
+                }
+                Focus::Row(id) if single => {
+                    self.invoking = None;
+                    self.overflow = false;
+                    Key::SingleClose(id)
+                }
+                Focus::Row(id) => {
+                    if !strip.contains(view.rows(), id) {
+                        self.overflow = true;
+                    }
+                    let (row, close) = if self.overflow {
+                        (Key::Row(id), Key::Close(id))
+                    } else {
+                        (Key::Tab(id), Key::TabClose(id))
+                    };
+                    self.invoking
+                        .take()
+                        .filter(|key| match *key {
+                            Key::Close(target) => self.overflow && target == id,
+                            Key::TabClose(target) => {
+                                target == id && (self.overflow || view.active() == Some(id))
+                            }
+                            _ => false,
+                        })
+                        .map_or(row, |_| close)
+                }
+            });
+        }
+        if view.close_confirmation().is_some() {
+            return None;
+        }
+        if self.overflow {
+            return (!self
+                .focused_key(window)
+                .is_some_and(|key| surface_accepts(false, true, key)))
+            .then_some(Key::Dismiss);
+        }
+        // A resize can retire the currently focused tab or the overflow trigger.
+        let active = view.active()?;
+        if let Some(key) = self.focused_key(window) {
+            match key {
+                Key::Tab(id) | Key::TabClose(id) if !strip.contains(view.rows(), id) => {
+                    return Some(Key::Overflow);
+                }
+                Key::Overflow if !strip.overflow() => {
+                    return Some(Key::Tab(active));
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+}
+
+fn overflow_return(view: &View<'_>, fit: &pell_design::placement::tabs::Fit) -> Option<Key> {
+    use pell_design::placement::tabs::Fit;
+    Some(match fit {
+        Fit::Hidden => view.active().map_or(Key::Reset, Key::SingleClose),
+        Fit::OverflowOnly | Fit::Visible { overflow: true, .. } => Key::Overflow,
+        Fit::Visible {
+            overflow: false, ..
+        } => Key::Tab(view.active()?),
+    })
+}
+
+fn client_start(caption: Caption, chrome: Chrome) -> Pixels {
+    if caption == Caption::System {
+        px(0.)
+    } else {
+        chrome.depth.max(px(TOP + GROUP))
+    }
+}
+
+impl Host {
+    fn workspace_action(
+        &mut self,
+        epoch: usize,
+        origin: Key,
+        action: Action,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(scene) = self
+            .workspace
+            .as_mut()
+            .filter(|scene| scene.accepts(epoch, origin))
+        else {
+            return;
+        };
+        if !scene.change(action, origin) {
+            return;
+        }
+        scene.interrupt_drag(window, cx);
+        // Pending document destinations are resolved against the next tab fit.
+        if scene.pending.is_none() {
+            window.focus(scene.default_focus(), cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn gallery_workspace(
+        &mut self,
+        p: Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let chrome = self.chrome(window);
+        let edge = chrome.edge;
+        // The shared chrome owns the native drag band. Keep the synthetic
+        // controls below it until that band has space reserved for tabs.
+        let client_start = client_start(self.caption, chrome);
+        let top = if self.caption == Caption::System {
+            edge
+        } else {
+            client_start + px(6.)
+        };
+        let room = (window.viewport_size().width - 2. * edge).max(px(0.));
+        let scene = self.workspace.as_mut().expect("workspace scene");
+        let strip = Strip::measure(&scene.documents.view(), p, room, window);
+        if let Some(trailing) = strip.overflow_trailing(edge, room) {
+            scene.overflow_anchor = Some(trailing);
+        }
+        if let Some(key) = scene.resolve_focus(&strip, window) {
+            scene.preferred = key;
+            window.focus(scene.default_focus(), cx);
+        }
+        let bottom = px(60.);
+        let strip_bottom = top + strip.height();
+        let menu_top = strip_bottom + px(6.);
+        let height = (window.viewport_size().height - menu_top - bottom).max(px(0.));
+        let width = room.min(px(530.));
+        let revealed = scene
+            .focused_key(window)
+            .filter(|_| scene.overflow)
+            .map(|key| Reveal {
+                key,
+                width,
+                height,
+                scale: window.scale_factor(),
+                epoch: scene.epoch,
+            });
+        let reveal = update_reveal(&mut scene.last_reveal, revealed);
+        let scene = self.workspace.as_ref().expect("workspace scene");
+        let root = application("workspace", p).track_focus(&self.focus);
+        let ui = Scene {
+            scene,
+            p,
+            keyboard: self.tab_navigation,
+            cx,
+            reveal,
+        };
+        if let Some(confirmation) = scene.documents.view().close_confirmation() {
+            return ui.confirmation(root, confirmation, top);
+        }
+        let view = scene.documents.view();
+        let active = view
+            .rows()
+            .iter()
+            .copied()
+            .find(|row| Some(row.id) == view.active());
+        let page = div()
+            .id("workspace-reading")
+            .size_full()
+            .flex()
+            .flex_col()
+            .overflow_y_scroll()
+            .when(scene.overflow, |page| {
+                page.role(Role::Group)
+                    .a11y_synthetic_children(|builder| builder.parent_node().set_hidden())
+            })
+            .child(
+                div()
+                    .w_full()
+                    .flex_none()
+                    .px(edge.max(px(24.)))
+                    .pt(strip_bottom + px(24.))
+                    .pb(bottom + px(12.))
+                    .child(ui.document(active, &view)),
+            );
+        let root = viewport::mount(root, page).capture_key_down(cx.listener(
+            |host, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key != "escape" {
+                    return;
+                }
+                let dragging = cx.has_active_drag();
+                if let Some(scene) = &mut host.workspace
+                    && (dragging
+                        || scene
+                            .press
+                            .is_some_and(|press| matches!(press.key, Key::Tab(_))))
+                {
+                    scene.interrupt_drag(window, cx);
+                    cx.notify();
+                }
+                if dragging {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }
+            },
+        ));
+        let root = root
+            .child(
+                div()
+                    .id("workspace-tab-layer")
+                    .absolute()
+                    .left(edge)
+                    .top(top)
+                    .right(edge)
+                    .when(scene.overflow, |layer| {
+                        layer
+                            .role(Role::Group)
+                            .a11y_synthetic_children(|builder| builder.parent_node().set_hidden())
+                    })
+                    .child(strip.render(&ui, &view, window)),
+            )
+            .child(
+                div()
+                    .id("workspace-samples")
+                    .absolute()
+                    .bottom(px(12.))
+                    .right(edge)
+                    .when(scene.overflow, |layer| {
+                        layer
+                            .role(Role::Group)
+                            .a11y_synthetic_children(|builder| builder.parent_node().set_hidden())
+                    })
+                    .child(ui.samples()),
+            );
+        if scene.overflow {
+            // While the trigger is hidden at a wider size, retain its last edge.
+            let trailing = scene.overflow_anchor.unwrap_or(edge + room);
+            let left = (trailing - width).clamp(edge, edge + (room - width));
+            ui.with_escape(
+                root.child(ui.overflow_backdrop(client_start))
+                    .child(ui.overflow(&view, left, menu_top, width, height)),
+                Key::Dismiss,
+                Action::DismissOverflow,
+            )
+        } else {
+            root
+        }
+    }
+}
+
+struct Scene<'a, 'b> {
+    scene: &'a Workspace,
+    p: Palette,
+    keyboard: bool,
+    cx: &'a Context<'b, Host>,
+    reveal: Option<Key>,
+}
+
+impl Scene<'_, '_> {
+    fn overflow_backdrop(&self, top: Pixels) -> Div {
+        let epoch = self.scene.epoch;
+        div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .top(top)
+            .bottom_0()
+            .block_mouse_except_scroll()
+            .capture_any_mouse_down(self.cx.listener(move |host, _, window, cx| {
+                // Consume the press before a tab or its Close button can arm.
+                window.prevent_default();
+                cx.stop_propagation();
+                host.workspace_action(epoch, Key::Dismiss, Action::DismissOverflow, window, cx);
+            }))
+    }
+
+    fn action(&self, element: Stateful<Div>, key: Key, action: Action) -> Stateful<Div> {
+        let epoch = self.scene.epoch;
+        if !self.scene.accepts(epoch, key) {
+            return element
+                .tab_stop(false)
+                .on_a11y_action(gpui::accesskit::Action::Focus, |_, _, _| {})
+                .on_a11y_action(gpui::accesskit::Action::Click, |_, _, _| {});
+        }
+        let focus = &self.scene.focus[&key];
+        let destination = focus.clone();
+        let keyboard_focus = focus.clone();
+        let click_focus = focus.clone();
+        let host = self.cx.weak_entity();
+        let accessible_host = host.clone();
+        let accessible_action = action.clone();
+        element
+            .track_focus(focus)
+            .capture_any_mouse_down(self.cx.listener(
+                move |host, event: &gpui::MouseDownEvent, window, _| {
+                    if let Some(scene) = &mut host.workspace {
+                        scene.press = (scene.accepts(epoch, key)
+                            && event.button == MouseButton::Left)
+                            .then_some(Press {
+                                epoch,
+                                key,
+                                button: None,
+                            });
+                        if !scene.accepts(epoch, key) {
+                            window.prevent_default();
+                        }
+                    }
+                },
+            ))
+            .capture_key_down(
+                self.cx
+                    .listener(move |host, event: &KeyDownEvent, window, _| {
+                        if !keyboard_focus.is_focused(window) || event.is_held {
+                            return;
+                        }
+                        if let Some(scene) = &mut host.workspace {
+                            let button = match event.keystroke.key.as_str() {
+                                "enter" => Some(KeyboardButton::Enter),
+                                "space" => Some(KeyboardButton::Space),
+                                _ => None,
+                            };
+                            scene.press = button
+                                .filter(|_| {
+                                    scene.accepts(epoch, key)
+                                        && window.is_window_active()
+                                        && !event.keystroke.modifiers.modified()
+                                })
+                                .map(|button| Press {
+                                    epoch,
+                                    key,
+                                    button: Some(button),
+                                });
+                        }
+                    }),
+            )
+            .on_a11y_action(gpui::accesskit::Action::Focus, move |_, window, cx| {
+                let _ = host.update(cx, |host, cx| {
+                    if host
+                        .workspace
+                        .as_ref()
+                        .is_some_and(|scene| scene.accepts(epoch, key))
+                    {
+                        host.workspace.as_mut().expect("workspace scene").press = None;
+                        host.tab_navigation = true;
+                        window.focus(&destination, cx);
+                        cx.notify();
+                    }
+                });
+            })
+            .on_a11y_action(gpui::accesskit::Action::Click, move |_, window, cx| {
+                let _ = accessible_host.update(cx, |host, cx| {
+                    if host
+                        .workspace
+                        .as_ref()
+                        .is_some_and(|scene| scene.accepts(epoch, key))
+                    {
+                        host.tab_navigation = true;
+                        host.workspace_action(epoch, key, accessible_action.clone(), window, cx);
+                    }
+                });
+            })
+            .on_click(
+                self.cx
+                    .listener(move |host, event: &ClickEvent, window, cx| {
+                        let Some(scene) = &mut host.workspace else {
+                            return;
+                        };
+                        let press = scene.press.take();
+                        let accepted = match event {
+                            ClickEvent::Mouse(click) => {
+                                click.up.button == MouseButton::Left
+                                    && press
+                                        == Some(Press {
+                                            epoch,
+                                            key,
+                                            button: None,
+                                        })
+                            }
+                            ClickEvent::Keyboard(click) => {
+                                window.is_window_active()
+                                    && click_focus.is_focused(window)
+                                    && press
+                                        == Some(Press {
+                                            epoch,
+                                            key,
+                                            button: Some(click.button),
+                                        })
+                            }
+                            ClickEvent::Touch(_) => true,
+                        };
+                        if accepted {
+                            host.workspace_action(epoch, key, action.clone(), window, cx);
+                        }
+                    }),
+            )
+    }
+
+    fn button(
+        &self,
+        key: Key,
+        label: &'static str,
+        kind: ButtonKind,
+        action: Action,
+    ) -> Stateful<Div> {
+        // Retire both native press state and AccessKit destinations when a
+        // decision changes the collection or the set of presented controls.
+        let id = (
+            gpui::SharedString::from(format!("{key:?}")),
+            self.scene.epoch,
+        );
+        let el = button(false, self.cx, self.p, id, label, kind);
+        self.action(
+            controls::keyboard_cue(el, self.keyboard, self.p, kind, &self.scene.focus[&key]),
+            key,
+            action,
+        )
+    }
+
+    fn samples(&self) -> Div {
+        island(self.p).children([Sample::Single, Sample::Many].map(|sample| {
+            let selected = sample == self.scene.sample;
+            let kind = if selected {
+                ButtonKind::Selected
+            } else {
+                ButtonKind::Quiet
+            };
+            self.button(
+                Key::Sample(sample),
+                sample.label(),
+                kind,
+                Action::Sample(sample),
+            )
+            .aria_selected(selected)
+            .child(sample.label())
+        }))
+    }
+
+    fn document(&self, row: Option<Row>, view: &View<'_>) -> Div {
+        let Some(row) = row else {
+            return div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_3()
+                .child(heading(docs::EMPTY))
+                .child(
+                    self.button(Key::Reset, docs::RESET, ButtonKind::Normal, Action::Reset)
+                        .child(docs::RESET),
+                );
+        };
+        let mut identity = div().flex().items_start().justify_between().gap_2().child(
+            div()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(heading(row.title).text_size(px(19.)))
+                .child(div().text_color(rgb(self.p.quiet)).child(if row.modified {
+                    docs::modified_parent(row)
+                } else {
+                    row.parent.to_owned()
+                })),
+        );
+        if view.rows().len() == 1
+            && let Some(decision) = view.close(row.id)
+        {
+            identity = identity.child(self.close(Key::SingleClose(row.id), row, decision));
+        }
+        div()
+            .mx_auto()
+            .w_full()
+            .max_w(px(596.))
+            .flex()
+            .flex_col()
+            .gap_5()
+            .child(identity)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .line_height(px(22.))
+                    .children(
+                        row.body()
+                            .lines()
+                            .map(|line| div().min_h(px(14.)).child(line)),
+                    ),
+            )
+    }
+
+    fn close(&self, key: Key, row: Row, decision: Decision) -> Stateful<Div> {
+        self.button(
+            key,
+            docs::OPEN_DOCUMENTS,
+            ButtonKind::Quiet,
+            Action::Decide(decision),
+        )
+        .aria_label(row.close_label())
+        .flex_none()
+        .w(px(pell_design::CONTROL_HEIGHT))
+        .child("×")
+    }
+
+    fn confirmation(
+        &self,
+        root: Stateful<Div>,
+        confirmation: docs::CloseConfirmation,
+        top: gpui::Pixels,
+    ) -> Stateful<Div> {
+        let cancel = Action::Decide(confirmation.cancel.clone());
+        let root = root
+            .flex()
+            .justify_center()
+            .items_center()
+            .px_4()
+            .pt(top)
+            .pb_4()
+            .role(Role::AlertDialog)
+            .aria_label(docs::DISCARD_TITLE)
+            .aria_description(confirmation.message)
+            .a11y_synthetic_children(|builder| builder.parent_node().set_modal())
+            .child(
+                modal::decision_card("discard-document", self.p)
+                    .max_w(px(400.))
+                    .max_h_full()
+                    .gap_3()
+                    .p_4()
+                    .child(heading(docs::DISCARD_TITLE).text_size(px(19.)))
+                    .child(div().child(confirmation.row.accessible_name()))
+                    .child(div().child(confirmation.message))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                self.button(
+                                    Key::Cancel,
+                                    confirmation.cancel_label,
+                                    ButtonKind::Normal,
+                                    Action::Decide(confirmation.cancel),
+                                )
+                                .child(confirmation.cancel_label),
+                            )
+                            .child(
+                                self.button(
+                                    Key::Discard,
+                                    confirmation.discard_label,
+                                    ButtonKind::Destructive,
+                                    Action::Decide(confirmation.discard),
+                                )
+                                .child(confirmation.discard_label),
+                            ),
+                    ),
+            );
+        self.with_escape(root, Key::Cancel, cancel)
+    }
+
+    fn with_escape(&self, root: Stateful<Div>, key: Key, action: Action) -> Stateful<Div> {
+        let epoch = self.scene.epoch;
+        root.on_key_down(self.cx.listener(move |host, event, window, cx| {
+            if let Some(escape) = modal::Escape::from_event(event) {
+                window.prevent_default();
+                cx.stop_propagation();
+                if escape == modal::Escape::Fresh {
+                    host.workspace_action(epoch, key, action.clone(), window, cx);
+                }
+            }
+        }))
+    }
+}
+
+#[test]
+fn overflow_dismissal_uses_the_fit_after_widening() {
+    use pell_design::placement::tabs::fit;
+
+    let mut collection = Collection::new(Sample::Many);
+    let active = DocumentId::Survey;
+    let switch = collection.view().switch(active).expect("switch to survey");
+    assert!(collection.activate(switch));
+    let view = collection.view();
+    let widths = [120.; 6];
+    let narrow = fit(&widths, 2, 84., 280., 4., 36.);
+    assert_eq!(overflow_return(&view, &narrow), Some(Key::Overflow));
+    let wide = fit(&widths, 2, 84., 900., 4., 36.);
+    assert_eq!(overflow_return(&view, &wide), Some(Key::Tab(active)));
+}
+
+#[test]
+fn overflow_backdrop_starts_after_the_native_caption_and_drag_band() {
+    let width = px(430.);
+    for (caption, expected) in [
+        (Caption::System, px(0.)),
+        (Caption::TrafficLights, px(TOP + GROUP).max(px(48.))),
+        (
+            Caption::Overlay {
+                right: px(140.),
+                height: px(30.),
+            },
+            px(TOP + GROUP),
+        ),
+        (
+            Caption::Overlay {
+                right: px(140.),
+                height: px(72.),
+            },
+            px(72.),
+        ),
+    ] {
+        assert_eq!(
+            client_start(caption, Chrome::layout(caption, width)),
+            expected
+        );
+    }
+}
+
+#[test]
+fn overflow_reveals_the_same_row_after_geometry_or_order_changes() {
+    let key = Key::Row(DocumentId::Survey);
+    let initial = Reveal {
+        key,
+        width: px(420.),
+        height: px(260.),
+        scale: 1.,
+        epoch: 4,
+    };
+    let mut previous = None;
+    assert_eq!(update_reveal(&mut previous, Some(initial)), Some(key));
+    assert_eq!(update_reveal(&mut previous, Some(initial)), None);
+    for changed in [
+        Reveal {
+            height: px(130.),
+            ..initial
+        },
+        Reveal {
+            width: px(310.),
+            ..initial
+        },
+        Reveal {
+            scale: 1.25,
+            ..initial
+        },
+        Reveal {
+            epoch: 5,
+            ..initial
+        },
+    ] {
+        assert_eq!(update_reveal(&mut previous, Some(changed)), Some(key));
+        assert_eq!(update_reveal(&mut previous, Some(changed)), None);
+    }
+}
+
+#[test]
+fn overflow_tab_order_wraps_inside_the_panel_and_skips_empty_move_slots() {
+    let collection = Collection::new(Sample::Many);
+    let view = collection.view();
+    let first = DocumentId::HarborNotes;
+    let last = DocumentId::Inventory;
+    assert_eq!(
+        next_overflow_focus(&view, Some(Key::Dismiss), false),
+        Key::Row(first)
+    );
+    assert_eq!(
+        next_overflow_focus(&view, Some(Key::Dismiss), true),
+        Key::Close(last)
+    );
+    assert_eq!(
+        next_overflow_focus(&view, Some(Key::Close(last)), false),
+        Key::Dismiss
+    );
+    assert_eq!(
+        next_overflow_focus(&view, Some(Key::Row(first)), false),
+        Key::Later(first)
+    );
+    assert_eq!(
+        next_overflow_focus(&view, Some(Key::Earlier(last)), false),
+        Key::Close(last)
+    );
+    assert_eq!(
+        next_overflow_focus(&view, Some(Key::Tab(first)), false),
+        Key::Dismiss
+    );
+}
+
+#[test]
+fn overflow_and_dirty_confirmation_accept_only_their_own_actions() {
+    let id = DocumentId::IslandNotes;
+    for key in [
+        Key::Tab(id),
+        Key::TabClose(id),
+        Key::SingleClose(id),
+        Key::Sample(Sample::Single),
+        Key::Overflow,
+    ] {
+        assert!(surface_accepts(false, false, key));
+        assert!(!surface_accepts(false, true, key));
+        assert!(!surface_accepts(true, true, key));
+    }
+    for key in [
+        Key::Row(id),
+        Key::Earlier(id),
+        Key::Later(id),
+        Key::Close(id),
+        Key::Dismiss,
+    ] {
+        assert!(surface_accepts(false, true, key));
+        assert!(!surface_accepts(true, true, key));
+    }
+    assert!(surface_accepts(true, true, Key::Cancel));
+    assert!(surface_accepts(true, true, Key::Discard));
+    assert!(!surface_accepts(false, true, Key::Discard));
+}

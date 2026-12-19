@@ -359,12 +359,16 @@ fn replacing_a_review_requires_its_revision_and_session() {
 
     let other_session = Presenter::untitled();
     assert!(flow.confirm_replace(Document(&other_session)).is_none());
+    let picker = flow
+        .start_picker(FileKind::SaveAs, Document(&p))
+        .expect("alternate destination");
     insert(&mut p, "after review ");
-    assert!(flow.confirm_replace(Document(&p)).is_none());
-    assert_eq!(
-        flow.review().expect("existing comparison").disk(),
-        Some("other bytes")
+    assert!(
+        flow.picked(picker, Document(&p), Ok::<_, ()>(None))
+            .is_none()
     );
+    assert!(flow.review().is_none());
+    assert!(flow.confirm_replace(Document(&p)).is_none());
     assert_eq!(DISK.with_borrow(|disk| disk.writes), 0);
 }
 
@@ -383,6 +387,7 @@ fn aliased_save_as_never_refreshes_bound_authority() {
     let replace = flow
         .confirm_replace(Document(&p))
         .expect("compare matching bytes");
+    assert_eq!(replace.path(), Path::new("bound"));
     assert!(matches!(
         finish(&mut flow, &mut p, replace),
         FileCompletion::Failed

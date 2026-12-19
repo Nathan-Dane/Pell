@@ -209,7 +209,7 @@ impl FileLifecycle {
             None => {
                 self.phase = match &self.review {
                     Some(review)
-                        if (review.can_replace() && source.owns(&review.draft))
+                        if (review.can_replace() && source.accepts(&review.draft))
                             || (!review.can_replace() && source.owns_session(&review.draft)) =>
                     {
                         FilePhase::Failed {

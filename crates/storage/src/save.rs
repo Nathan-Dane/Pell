@@ -124,6 +124,13 @@ fn replace_checked(
     preserve_permissions(stage.as_file(), &metadata)?;
     stage.as_file().sync_all()?;
     let version = staged_version(path, text, Arc::clone(&expected.parent), &stage)?;
+    if version.access != expected.access {
+        return Err(ErrorKind::PermissionDenied.into());
+    }
+    #[cfg(windows)]
+    if version.security != expected.security {
+        return Err(ErrorKind::PermissionDenied.into());
+    }
     before_publish(stage.path())?;
     capture(stage.path(), dir, &expected.parent, Some(&version))?;
     capture(path, dir, &expected.parent, Some(expected))?;

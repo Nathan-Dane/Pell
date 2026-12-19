@@ -622,9 +622,19 @@ impl FileDelivery {
                 } if current.owns(&job.draft)
                     && (expected.is_none() || current.accepts(&job.draft)) =>
                 {
+                    // A spelling alias never changes the path tied to the
+                    // original authority. Show and submit that exact path.
+                    let path = match (job.draft.version(), &expected) {
+                        (Some(prior), Some(token)) if prior.same_capture(token) => job
+                            .draft
+                            .destination()
+                            .expect("a bound version has a path")
+                            .to_owned(),
+                        _ => self.path,
+                    };
                     Ok(DeliveryOutcome::Review(FileReview {
                         kind: job.kind,
-                        path: self.path,
+                        path,
                         draft: job.draft,
                         disk,
                         expected,

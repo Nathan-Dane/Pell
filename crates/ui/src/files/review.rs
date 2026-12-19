@@ -87,12 +87,12 @@ impl Host {
         } else {
             text::CONFLICT
         };
-        let cancel = self.review_button(p, panel, Action::Cancel, cx);
+        let cancel = self.save_review_button(p, panel, Action::Cancel, cx);
         let footer = decision::footer(
             cancel,
             actions(can_replace)
                 .skip(1)
-                .map(|action| self.review_button(p, panel, action, cx)),
+                .map(|action| self.save_review_button(p, panel, action, cx)),
         );
         let side_by_side = window.viewport_size().width >= px(630.);
         let versions = div()
@@ -179,7 +179,7 @@ impl Host {
         )
     }
 
-    fn review_button(
+    fn save_review_button(
         &self,
         p: Palette,
         panel: &Panel,

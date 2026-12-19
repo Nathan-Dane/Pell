@@ -4,7 +4,10 @@ use gpui::{
     BorderStyle, Bounds, BoxShadow, Canvas, FocusHandle, Hsla, PaintQuad, Pixels, Styled, canvas,
     px, quad, rgb, transparent_black,
 };
-use pell_design::appearance::{Color, ControlRecipe, Material, Stroke, SurfaceRecipe, SurfaceRole};
+use pell_design::appearance::{
+    BorderPlacement, Color, ControlRecipe, DockSide, Material, Shadow, Stroke, SurfaceRecipe,
+    SurfaceRole,
+};
 use pell_platform::{Backdrop, Surface};
 
 pub(crate) fn recipe(p: Palette, role: SurfaceRole) -> SurfaceRecipe {
@@ -25,11 +28,24 @@ pub(super) fn color(value: Color) -> Hsla {
     rgba.into()
 }
 
-fn contour(stroke: Stroke) -> BoxShadow {
-    // Paint the edge without reserving layout space.
-    BoxShadow::new(px(0.), px(0.), color(stroke.color))
-        .spread_radius(px(stroke.width))
-        .inset()
+fn contour(stroke: Stroke, placement: BorderPlacement) -> BoxShadow {
+    // All contours paint without reserving layout space.
+    let width = px(stroke.width);
+    let at = |x| BoxShadow::new(x, px(0.), color(stroke.color));
+    match placement {
+        BorderPlacement::Inset => at(px(0.)).spread_radius(width).inset(),
+        BorderPlacement::Outside => at(px(0.)).spread_radius(width),
+        BorderPlacement::DockRule(DockSide::Left) => at(width),
+        BorderPlacement::DockRule(DockSide::Right) => at(-width),
+    }
+}
+
+fn paint_shadow(shadow: Shadow) -> BoxShadow {
+    let layer = BoxShadow::new(px(0.), px(shadow.offset_y), color(shadow.color))
+        // GPUI takes Gaussian sigma. CSS blur radius is twice sigma.
+        .blur_radius(px(shadow.blur / 2.))
+        .spread_radius(px(shadow.spread));
+    if shadow.inset { layer.inset() } else { layer }
 }
 
 pub(super) fn focus_cue(focus: &FocusHandle, radius: f32, stroke: Stroke) -> Canvas<()> {
@@ -64,21 +80,29 @@ pub(super) fn paint_control<E: Styled>(element: E, recipe: ControlRecipe) -> E {
         .bg(color(recipe.fill))
         .text_color(color(recipe.foreground))
         .rounded(px(recipe.radius))
-        .shadow(recipe.border.into_iter().map(contour).collect())
+        .shadow(
+            recipe
+                .border
+                .into_iter()
+                .map(|stroke| contour(stroke, BorderPlacement::Inset))
+                .collect(),
+        )
 }
 
 pub(crate) fn paint<E: Styled>(element: E, recipe: SurfaceRecipe) -> E {
-    let mut shadows = Vec::new();
-    if let Some(shadow) = recipe.shadow {
-        shadows.push(
-            BoxShadow::new(px(0.), px(shadow.offset_y), color(shadow.color))
-                .blur_radius(px(shadow.blur))
-                .spread_radius(px(shadow.spread)),
-        );
-    }
-    if let Some(stroke) = recipe.border {
-        shadows.push(contour(stroke));
-    }
+    // GPUI paints outer layers before the fill and inset layers over it.
+    // Append the contour so it sits above other layers of the same kind.
+    let shadows = recipe
+        .shadow
+        .into_iter()
+        .chain(recipe.shadow_details.iter().copied())
+        .map(paint_shadow)
+        .chain(
+            recipe
+                .border
+                .map(|stroke| contour(stroke, recipe.border_placement)),
+        )
+        .collect();
     element
         .bg(color(recipe.fill))
         .rounded(px(recipe.geometry.radius))
@@ -121,7 +145,7 @@ mod tests {
             assert_eq!(cue.corner_radii, gpui::Corners::from(px(face.radius - 2.)));
             assert_eq!(cue.background, gpui::Background::from(transparent_black()));
             assert_eq!(cue.border_color, color(stroke.color));
-            if borders == BorderPolicy::Minimal {
+            if matches!(borders, BorderPolicy::Minimal | BorderPolicy::Subtle) {
                 assert!(shadows.is_empty());
             } else {
                 let [edge] = shadows else {
@@ -146,43 +170,56 @@ mod tests {
             for (role, radius) in [
                 (SurfaceRole::Window, 0.),
                 (SurfaceRole::Island, 12.),
+                (SurfaceRole::Popup, 12.),
                 (SurfaceRole::Menu, 12.),
                 (SurfaceRole::Dialog, 20.),
+                (SurfaceRole::Sheet, 0.),
                 (SurfaceRole::Card, 12.),
+                (SurfaceRole::FileRow { active: true }, 9.),
+                (SurfaceRole::FileRow { active: false }, 9.),
+                (SurfaceRole::SelectedTab, 8.),
             ] {
                 let expected = theme.surface(role);
                 let recipe = recipe(Palette::for_scheme(scheme), role);
                 assert_eq!(recipe, expected);
 
-                let mut baseline = div().p_4().border_2().rounded(px(radius));
-                let mut painted = paint(div().p_4().border_2(), recipe);
+                let mut baseline = div().rounded(px(radius)).px_2().border_2();
+                let mut painted = paint(div().px_2().border_2(), recipe);
                 let style = painted.style();
                 assert_eq!(
                     style.background,
-                    div().bg(rgb(expected.fill.rgb)).style().background
+                    div().bg(color(expected.fill)).style().background
                 );
                 assert_eq!(style.corner_radii, baseline.style().corner_radii);
                 assert_eq!(style.padding, baseline.style().padding);
                 assert_eq!(style.border_widths, baseline.style().border_widths);
 
                 let shadows = style.box_shadow.as_deref().expect("explicit paint list");
+                let drops_and_glints = expected
+                    .shadow
+                    .into_iter()
+                    .chain(expected.shadow_details.iter().copied());
+                let layer_count =
+                    usize::from(expected.shadow.is_some()) + expected.shadow_details.len();
                 assert_eq!(
                     shadows.len(),
-                    usize::from(expected.shadow.is_some()) + usize::from(expected.border.is_some())
+                    layer_count + usize::from(expected.border.is_some())
                 );
-                if let Some(shadow) = expected.shadow {
-                    let outer = &shadows[0];
-                    assert!(!outer.inset);
-                    assert_eq!(outer.offset, gpui::point(px(0.), px(shadow.offset_y)));
-                    assert_eq!(outer.blur_radius, px(shadow.blur));
-                    assert!(outer.spread_radius < px(0.));
-                    assert_eq!(outer.spread_radius, px(shadow.spread));
-                    assert_eq!(outer.color, color(shadow.color));
-                    assert_eq!(outer.color.a, shadow.color.alpha);
+
+                for (painted, shadow) in shadows.iter().zip(drops_and_glints) {
+                    assert_eq!(painted.inset, shadow.inset);
+                    assert_eq!(painted.offset, gpui::point(px(0.), px(shadow.offset_y)));
+                    assert_eq!(painted.blur_radius, px(shadow.blur / 2.));
+                    assert_eq!(painted.spread_radius, px(shadow.spread));
+                    assert_eq!(painted.color, color(shadow.color));
+                    assert_eq!(painted.color.a, shadow.color.alpha);
                 }
                 if let Some(stroke) = expected.border {
-                    let contour = &shadows[usize::from(expected.shadow.is_some())];
-                    assert!(contour.inset);
+                    let contour = &shadows[layer_count];
+                    assert_eq!(
+                        contour.inset,
+                        expected.border_placement == BorderPlacement::Inset
+                    );
                     assert_eq!(contour.offset, gpui::point(px(0.), px(0.)));
                     assert_eq!(contour.blur_radius, px(0.));
                     assert_eq!(contour.spread_radius, px(stroke.width));
@@ -212,7 +249,8 @@ mod tests {
             .box_shadow
             .as_deref()
             .expect("explicit paint list");
-        assert!(matches!(shadows, [shadow] if !shadow.inset));
+        assert!(matches!(shadows, [far, near, highlight]
+            if !far.inset && !near.inset && highlight.inset));
         assert_eq!(
             raised.style().corner_radii,
             div().rounded(px(17.)).style().corner_radii
@@ -229,7 +267,25 @@ mod tests {
             .box_shadow
             .as_deref()
             .expect("explicit paint list");
-        assert!(matches!(shadows, [stroke] if stroke.inset));
+        assert!(matches!(shadows, [stroke] if !stroke.inset));
+    }
+
+    #[test]
+    fn dock_rule_is_a_single_unspread_shadow_toward_the_document() {
+        for (side, x) in [(DockSide::Left, 1.), (DockSide::Right, -1.)] {
+            let face = recipe(
+                Palette::for_scheme(ColorScheme::Light),
+                SurfaceRole::Dock(side),
+            );
+            let mut element = paint(div(), face);
+            let Some([rule]) = element.style().box_shadow.as_deref() else {
+                panic!("expected a single rule");
+            };
+            assert_eq!(rule.offset, gpui::point(px(x), px(0.)));
+            assert_eq!(rule.spread_radius, px(0.));
+            assert_eq!(rule.blur_radius, px(0.));
+            assert!(!rule.inset);
+        }
     }
 
     #[test]

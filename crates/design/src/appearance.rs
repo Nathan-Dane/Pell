@@ -5,6 +5,7 @@ use crate::{DARK, LIGHT, Palette};
 
 mod controls;
 mod highlight;
+mod shadows;
 pub use controls::{ControlRecipe, ControlRole};
 pub use highlight::{HighlightRecipe, HighlightTone};
 
@@ -16,6 +17,9 @@ pub const COARSE_MENU_ROW_HEIGHT: f32 = CONTROL_HEIGHTS[3];
 pub const MENU_GROUP_GAP: f32 = 7.;
 pub const MENU_INSET: f32 = 5.;
 pub const MENU_ROW_PADDING: f32 = SPACING[3];
+pub const DIALOG_INSET: f32 = 18.;
+pub const COMPACT_DIALOG_INSET: f32 = 16.;
+pub const COMPACT_DIALOG_MAX_WIDTH: f32 = 480.;
 
 pub mod type_size {
     pub const DETAIL: f32 = 12.;
@@ -98,11 +102,32 @@ impl Geometry {
 pub enum SurfaceRole {
     Window,
     Island,
+    /// Flush left-hand panel. Use Dock to choose the side explicitly.
     Panel,
+    Dock(DockSide),
+    Sheet,
+    Popup,
     Menu,
     Dialog,
     Card,
+    FileRow {
+        active: bool,
+    },
+    SelectedTab,
     Field,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DockSide {
+    Left,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BorderPlacement {
+    Inset,
+    Outside,
+    DockRule(DockSide),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,8 +151,10 @@ pub enum ElevationPolicy {
 pub enum Elevation {
     Flat,
     Island,
+    Popup,
     Menu,
     Dialog,
+    SelectedTab,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -141,6 +168,10 @@ pub struct Color {
 impl Color {
     const fn new(rgb: u32, alpha: f32) -> Self {
         Self { rgb, alpha }
+    }
+
+    const fn hex(rgba: u32) -> Self {
+        Self::new(rgba >> 8, (rgba & 0xff) as f32 / 255.)
     }
 
     const fn opaque(rgb: u32) -> Self {
@@ -165,8 +196,10 @@ pub struct FocusRing {
 pub struct Shadow {
     pub color: Color,
     pub offset_y: f32,
+    /// CSS box-shadow blur radius in logical pixels.
     pub blur: f32,
     pub spread: f32,
+    pub inset: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -182,7 +215,11 @@ pub struct SurfaceRecipe {
     pub backdrop: Option<Backdrop>,
     pub geometry: Geometry,
     pub border: Option<Stroke>,
+    pub border_placement: BorderPlacement,
+    /// Farthest drop shadow, painted underneath the other layers.
     pub shadow: Option<Shadow>,
+    /// Nearer shadows and inset light, in back-to-front order.
+    pub shadow_details: &'static [Shadow],
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -222,11 +259,13 @@ impl Theme {
                 Some(BorderRole::Surface),
                 Elevation::Island,
             ),
-            Panel => (
+            Panel | Dock(_) => (0., 12., Some(BorderRole::Divider), Elevation::Flat),
+            Sheet => (0., 12., Some(BorderRole::Overlay), Elevation::Popup),
+            Popup => (
                 self.shape.surface_radius,
                 12.,
-                Some(BorderRole::Surface),
-                Elevation::Island,
+                Some(BorderRole::Overlay),
+                Elevation::Popup,
             ),
             Menu => (
                 self.shape.surface_radius,
@@ -236,7 +275,7 @@ impl Theme {
             ),
             Dialog => (
                 self.shape.dialog_radius,
-                16.,
+                DIALOG_INSET,
                 Some(BorderRole::Overlay),
                 Elevation::Dialog,
             ),
@@ -246,6 +285,14 @@ impl Theme {
                 Some(BorderRole::Entity),
                 Elevation::Flat,
             ),
+            FileRow { .. } => (
+                // The row is 9 px on the standard profile and square on the square profile.
+                (self.shape.surface_radius - 3.).max(0.),
+                0.,
+                Some(BorderRole::Entity),
+                Elevation::Flat,
+            ),
+            SelectedTab => (self.shape.control_radius, 0., None, Elevation::SelectedTab),
             Field => (
                 self.shape.control_radius,
                 0.,
@@ -253,14 +300,77 @@ impl Theme {
                 Elevation::Flat,
             ),
         };
+        let border_placement = match role {
+            Panel => BorderPlacement::DockRule(DockSide::Left),
+            Dock(side) => BorderPlacement::DockRule(side),
+            Island | Sheet | Popup | Menu | Dialog => BorderPlacement::Outside,
+            _ => BorderPlacement::Inset,
+        };
+        let border = match (self.borders, role) {
+            (BorderPolicy::Subtle | BorderPolicy::Minimal, Sheet | Popup | Dialog) => {
+                Some(self.stroke(0x1523380d, 0x1523380d))
+            }
+            (BorderPolicy::Subtle, FileRow { active: true }) => {
+                Some(self.stroke(0x354d733b, 0xbfd8ff4d))
+            }
+            _ => border.and_then(|role| self.border(role)),
+        };
         let (fill, backdrop) = self.surface_material(role);
         SurfaceRecipe {
             fill,
             backdrop,
             geometry: Geometry { radius, inset },
-            border: border.and_then(|role| self.border(role)),
+            border,
+            border_placement,
             shadow: self.shadow(elevation),
+            shadow_details: self.shadow_details(elevation),
         }
+    }
+
+    fn themed_color(self, light: u32, dark: u32) -> Color {
+        Color::hex(match self.scheme {
+            ColorScheme::Light => light,
+            ColorScheme::Dark => dark,
+        })
+    }
+
+    fn stroke(self, light: u32, dark: u32) -> Stroke {
+        Stroke {
+            color: self.themed_color(light, dark),
+            width: 1.,
+        }
+    }
+
+    pub fn file_row_hover(self) -> Color {
+        self.quiet_over()
+    }
+
+    pub fn file_row_foreground(self, active: bool) -> Color {
+        if active {
+            self.action_ink()
+        } else {
+            self.text_ink()
+        }
+    }
+
+    pub fn selected_tab_foreground(self) -> Color {
+        self.themed_color(0x315abaff, 0xb5d2ffff)
+    }
+
+    fn quiet_over(self) -> Color {
+        self.themed_color(0xffffffd9, 0xd7e5ff2c)
+    }
+
+    fn action_ink(self) -> Color {
+        self.themed_color(0x234fadff, 0xb5d2ffff)
+    }
+
+    fn text_ink(self) -> Color {
+        self.themed_color(0x202737ff, 0xf2f5fcff)
+    }
+
+    fn current(self) -> Color {
+        self.themed_color(0x3567c51a, 0x76a4ff38)
     }
 
     pub fn border(self, role: BorderRole) -> Option<Stroke> {
@@ -274,13 +384,16 @@ impl Theme {
             // linear-light compositing.
             (Subtle | Minimal, Field) => Color::opaque(palette.quiet),
             (Defined, Field) | (HighContrast, _) => Color::opaque(palette.ink),
-            (Subtle, Surface | Entity) => ink(0.08),
-            (Subtle, Overlay | Control | Divider) => ink(0.14),
+            (Subtle, Surface) => self.themed_color(0x15233808, 0xffffff0a),
+            (Subtle, Entity) => self.themed_color(0x3d5a8615, 0xc8ddff18),
+            (Subtle | Minimal, Overlay) => self.themed_color(0x24364e1a, 0xffffff1a),
+            (Subtle, Control | Divider) | (Minimal, Divider) => {
+                self.themed_color(0x435b8026, 0xbfd8ff2b)
+            }
             (Defined, Surface | Entity | Divider) => ink(0.30),
             (Defined, Control) => ink(0.40),
             (Defined, Overlay) => ink(0.52),
             (Minimal, Surface | Control | Entity) => return None,
-            (Minimal, Overlay | Divider) => ink(0.14),
         };
         Some(Stroke { color, width: 1. })
     }
@@ -296,66 +409,42 @@ impl Theme {
         }
     }
 
-    pub fn shadow(self, elevation: Elevation) -> Option<Shadow> {
-        if self.elevation == ElevationPolicy::Flat {
-            return None;
-        }
-        use ColorScheme::*;
-        use Elevation::*;
-        let (offset_y, blur, spread, rgb, alpha) = match (self.scheme, elevation) {
-            (_, Flat) => return None,
-            (Light, Island) => (5., 12., -4., 0x172437, 0.15),
-            (Dark, Island) => (4., 11., -3., 0x060911, 0.25),
-            (Light, Menu) => (6., 16., -6., 0x172437, 0.18),
-            (Dark, Menu) => (6., 16., -6., 0x040915, 0.33),
-            (Light, Dialog) => (18., 48., -16., 0x0e162a, 0.24),
-            (Dark, Dialog) => (22., 62., -16., 0x020815, 0.60),
-        };
-        Some(Shadow {
-            color: Color::new(rgb, alpha),
-            offset_y,
-            blur,
-            spread,
-        })
-    }
-
     fn surface_material(self, role: SurfaceRole) -> (Color, Option<Backdrop>) {
+        use ColorScheme::{Dark, Light};
         use SurfaceRole::*;
 
-        let palette = self.palette();
-        let (rgb, alpha) = match (self.scheme, role) {
-            (ColorScheme::Light, Window) => (0xf6f8fb, 0.77),
-            (ColorScheme::Dark, Window) => (0x1b1f27, 0.92),
-            (ColorScheme::Light, Island) => (0xffffff, 0.68),
-            (ColorScheme::Dark, Island) => (0x333a46, 0.885),
-            (ColorScheme::Light, Panel) => (0xf9fafc, 0.61),
-            (ColorScheme::Dark, Panel) => (0x202630, 0.84),
-            (ColorScheme::Light, Menu) => (0xf6f8fb, 0.76),
-            (ColorScheme::Dark, Menu) => (0x262c37, 0.84),
-            (ColorScheme::Light, Dialog) => (0xf6f8fb, 0.87),
-            (ColorScheme::Dark, Dialog) => (0x262c37, 0.95),
-            (_, Card) => return (Color::opaque(palette.card), None),
-            (_, Field) => return (Color::opaque(palette.paper), None),
-        };
-        // Per-channel bounds also bound the blended fill. The contrast tests
-        // exercise the darkest permitted light backdrop and the lightest dark one.
-        let safe_underlay = match (self.scheme, self.material) {
-            (ColorScheme::Light, Material::Translucent(Underlay::Light { min_channel })) => {
-                min_channel >= 0xc0
-            }
-            (ColorScheme::Dark, Material::Translucent(Underlay::Dark { max_channel })) => {
-                max_channel <= 0x40
-            }
+        let translucent = match (self.scheme, self.material) {
+            (Light, Material::Translucent(Underlay::Light { min_channel })) => min_channel >= 0xc0,
+            (Dark, Material::Translucent(Underlay::Dark { max_channel })) => max_channel <= 0x40,
             _ => false,
         };
-        if !safe_underlay {
-            return (Color::opaque(rgb), None);
-        }
-        let (blur, saturation) = match role {
-            Menu | Dialog => (24., 0.85),
-            _ => (14., 0.90),
+        let (rgb, alpha, opaque, blur, saturation) = match (self.scheme, role) {
+            (Light, Window) => (0xf6f8fb, 0.77, 0xeef1f6, 30., 0.78),
+            (Dark, Window) => (0x1b1f27, 0.92, 0x1b1f27, 30., 0.78),
+            (Light, Island) => (0xffffff, 0.68, 0xffffff, 14., 0.90),
+            (Dark, Island) => (0x333a46, 0.885, 0x333a46, 14., 0.90),
+            (Light, Panel | Dock(_)) => (0xf9fafc, 0.61, 0xf8faff, 20., 0.90),
+            (Dark, Panel | Dock(_)) => (0x202630, 214. / 255., 0x202630, 20., 0.90),
+            (Light, Menu) => (0xf6f8fb, 0.76, 0xf8faff, 24., 0.85),
+            (Dark, Menu) => (0x262c37, 0.84, 0x2b323e, 24., 0.85),
+            (Light, Popup | Sheet) => (0xf6f8fb, 0.87, 0xf8faff, 24., 0.85),
+            (Dark, Popup | Sheet) => (0x262c37, 0.95, 0x2b323e, 24., 0.85),
+            (Light, Dialog) => (0xf6f8fb, 0.87, 0xf1f5fb, 24., 0.85),
+            (Dark, Dialog) => (0x262c37, 0.95, 0x202b3e, 24., 0.85),
+            (Light, SelectedTab) if translucent => return (Color::hex(0xffffffca), None),
+            (Light, SelectedTab) => return (Color::opaque(0xe3ecff), None),
+            (Dark, SelectedTab) => return (Color::opaque(0x404d60), None),
+            (_, Card | FileRow { active: false }) => {
+                return (self.themed_color(0xffffff61, 0xd7e5ff0e), None);
+            }
+            (_, FileRow { active: true }) => return (self.current(), None),
+            (_, Field) => return (Color::opaque(self.palette().paper), None),
         };
-        (Color::new(rgb, alpha), Some(Backdrop { blur, saturation }))
+        if translucent {
+            (Color::new(rgb, alpha), Some(Backdrop { blur, saturation }))
+        } else {
+            (Color::opaque(opaque), None)
+        }
     }
 }
 

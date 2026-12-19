@@ -6,12 +6,12 @@ pub(super) mod workspace;
 
 use super::{
     ButtonKind, Host, Palette, Screen, application, button, chrome::Chrome, controls::keyboard_cue,
-    heading, island,
+    heading, island, modal,
 };
 use gpui::{Context, Div, Pixels, Point, ScrollEvent, Stateful, Window, div, prelude::*, px, rgb};
 use pell_design::placement::{GROUP, TOP};
 use pell_platform::Caption;
-use pell_views::presentation::{Content, Control, Intent, Presentation, Presenter};
+use pell_views::presentation::{Content, Control, Presentation};
 
 impl Host {
     pub(super) fn gallery_controls(
@@ -29,6 +29,7 @@ impl Host {
             example,
             task,
             discard,
+            discard_generation,
         } = view.content
         else {
             unreachable!("Controls requires a gallery presentation");
@@ -78,13 +79,7 @@ impl Host {
         let task_focus = [task.id, discard.id]
             .iter()
             .position(|&id| reveal == Some(patterns::Key::Control(id)));
-        let enabled = discard.activation.is_some().then_some(discard.id);
-        let tab_navigation = self.tab_navigation;
-        let reset = gallery_discard(p, discard, cx).when_some(enabled, |button, id| {
-            let focus = self.button_focus(id, cx);
-            keyboard_cue(button, tab_navigation, p, ButtonKind::Destructive, focus)
-                .track_focus(focus)
-        });
+        let reset = self.gallery_discard(p, discard, discard_generation, task.id, serial, cx);
         let controls = root
             .child(heading(title).text_size(px(28.)))
             .child(section("help", help))
@@ -126,6 +121,66 @@ impl Host {
                     }
                 }))
             })
+    }
+
+    fn gallery_discard(
+        &mut self,
+        p: Palette,
+        item: Control,
+        generation: Option<usize>,
+        task: super::ControlId,
+        serial: u64,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let (Some(intent), Some(generation)) = (item.activation, generation) else {
+            return button(false, cx, p, item.id, item.label, ButtonKind::Disabled)
+                .child(item.label);
+        };
+        let key = (item.id.0, generation);
+        let target = modal::Target::Gallery(serial, patterns::Key::Control(key));
+        let focus = self.button_focus(item.id, cx).clone();
+        let current = move |host: &Host| {
+            host.dialog.is_none()
+                && host.panel.is_none()
+                && !host.showing_pattern()
+                && host
+                    .patterns
+                    .as_ref()
+                    .is_some_and(|gallery| gallery.serial == serial)
+                && matches!(&host.screen, Screen::Example(p) if p.accepts_example_reset(intent))
+        };
+        let activate = move |host: &mut Host, window: &mut Window, cx: &mut Context<Host>| {
+            if current(host) {
+                host.modal_press = None;
+                host.activate(item.id, intent, window, cx);
+                // Discard leaves the tab order on this redraw.
+                if let Some(task) = host.buttons.get(&task) {
+                    window.focus(task, cx);
+                }
+            }
+        };
+        let host = cx.weak_entity();
+        let face = button(false, cx, p, key, item.label, ButtonKind::Destructive)
+            .capture_any_mouse_down(cx.listener(move |host, _, window, cx| {
+                // A stale enabled hitbox can receive a press before the next redraw.
+                if !current(host) {
+                    host.modal_press = None;
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }
+            }))
+            .on_a11y_action(gpui::accesskit::Action::Click, move |_, window, cx| {
+                let _ = host.update(cx, |host, cx| activate(host, window, cx));
+            })
+            .child(item.label);
+        let face = keyboard_cue(
+            face,
+            self.tab_navigation,
+            p,
+            ButtonKind::Destructive,
+            &focus,
+        );
+        self.guarded_action(face, target, &focus, cx, activate)
     }
 
     fn gallery_control_group(
@@ -247,60 +302,11 @@ fn controls_scrollport_clears_the_caption_without_moving_the_initial_heading() {
     }
 }
 
-fn gallery_reset_target(presenter: &Presenter) -> Option<(&'static str, usize)> {
-    if presenter.is_editable() {
-        return None;
-    }
-    let Content::Gallery { task, discard, .. } = presenter.present().content else {
-        return None;
-    };
-    discard.activation?;
-    task.activation?;
-    Some(task.id)
-}
-
-// A queued click after reset must not steal focus from another control.
-fn reset_gallery(presenter: &mut Presenter, intent: Intent) -> Option<(&'static str, usize)> {
-    let target = gallery_reset_target(presenter)?;
-    presenter.activate(intent);
-    Some(target)
-}
-
-fn gallery_discard(p: Palette, item: Control, cx: &Context<Host>) -> Stateful<Div> {
-    // GPUI focuses the button (or its focusable parent) on mouse down, before
-    // click. The old enabled hitbox can still receive a press before redraw.
-    let Some(intent) = item.activation else {
-        return button(false, cx, p, item.id, item.label, ButtonKind::Disabled).child(item.label);
-    };
-    button(false, cx, p, item.id, item.label, ButtonKind::Destructive)
-        .capture_any_mouse_down(cx.listener(|host, _, window, _| {
-            if let Screen::Example(presenter) = &host.screen
-                && gallery_reset_target(presenter).is_none()
-            {
-                window.prevent_default();
-            }
-        }))
-        .on_click(cx.listener(move |host, _, window, cx| {
-            if host.dialog.is_none()
-                && !host.showing_pattern()
-                && let Screen::Example(presenter) = &mut host.screen
-                && let Some(id) = reset_gallery(presenter, intent)
-            {
-                // Discard leaves the tab order on this redraw.
-                if let Some(task) = host.buttons.get(&id) {
-                    window.focus(task, cx);
-                }
-                cx.notify();
-            }
-        }))
-        .child(item.label)
-}
-
 #[test]
 fn gallery_theme_overrides_the_native_palette_for_the_window_surface() {
     use super::{effective_palette, surfaces};
     use pell_design::appearance::{ColorScheme, SurfaceRole};
-    use pell_views::presentation::Gallery;
+    use pell_views::presentation::{Gallery, Presenter};
 
     let mut presenter = Presenter::gallery(Gallery::default());
     let light = presenter.present();
@@ -325,29 +331,4 @@ fn gallery_theme_overrides_the_native_palette_for_the_window_surface() {
             surfaces::recipe(Palette::for_scheme(expected), SurfaceRole::Window).fill,
         );
     }
-}
-
-#[test]
-fn gallery_reset_targets_the_enabled_task_only_while_discard_is_available() {
-    use pell_views::presentation::Gallery;
-
-    let mut presenter = Presenter::gallery(Gallery::default());
-    let Content::Gallery { task, .. } = presenter.present().content else {
-        unreachable!()
-    };
-    presenter.activate(task.activation.expect("toggle task"));
-    let Content::Gallery { discard, .. } = presenter.present().content else {
-        unreachable!()
-    };
-    let intent = discard.activation.expect("discard changes");
-    assert_eq!(gallery_reset_target(&presenter), Some(task.id));
-    assert_eq!(reset_gallery(&mut presenter, intent), Some(task.id));
-    // A second mouse down can precede the disabled button's first frame.
-    assert_eq!(gallery_reset_target(&presenter), None);
-    assert_eq!(reset_gallery(&mut presenter, intent), None);
-    let Content::Gallery { task: reset, .. } = presenter.present().content else {
-        unreachable!()
-    };
-    assert_eq!(reset.id, task.id);
-    assert!(reset.activation.is_some());
 }

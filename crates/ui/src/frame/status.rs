@@ -160,17 +160,24 @@ pub(crate) fn inspection_notice(
         + 2. * ISLAND_INSET;
     let labels: [SharedString; 2] = [heading.into(), message.into()];
     let width = labels.iter().map(width_of).fold(0., f32::max);
-    let mut layout = inspection_lower(window.viewport_size().width.into(), tools_width, width);
+    let layout = inspection_notice_layout(
+        window.viewport_size().width.into(),
+        tools_width,
+        width,
+        window.scale_factor(),
+        |wrap_width| {
+            labels
+                .iter()
+                .map(|text| {
+                    label_height(window, text.clone(), style.to_run(text.len()), wrap_width)
+                })
+                .sum::<Pixels>()
+                .into()
+        },
+    );
     let Some(status) = layout.status else {
         return (layout, div());
     };
-    let available = (status.document.width - 2. * ROW_PAD).max(1.);
-    let height: Pixels = labels
-        .iter()
-        .map(|text| label_height(window, text.clone(), style.to_run(text.len()), available))
-        .sum();
-    grow_document(&mut layout, height.into());
-    let status = layout.status.expect("visible inspection notice");
     let [heading, message] = labels;
     let announcement = format!("{heading} {message}");
     let notice = status_shell(p)
@@ -193,22 +200,46 @@ pub(crate) fn inspection_notice(
                 })
                 .flex()
                 .flex_col()
-                .items_end()
+                .whitespace_normal()
                 .text_right()
-                .child(
-                    div()
-                        .max_w_full()
-                        .text_color(rgb(p.ink))
-                        .child(gpui::Text::new_inaccessible(heading)),
-                )
-                .child(
-                    div()
-                        .max_w_full()
-                        .text_color(rgb(if failed { p.danger } else { p.quiet }))
-                        .child(gpui::Text::new_inaccessible(message)),
+                .children(
+                    [
+                        (heading, p.ink),
+                        (message, if failed { p.danger } else { p.quiet }),
+                    ]
+                    .into_iter()
+                    .map(|(text, color)| {
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex_none()
+                            .flex()
+                            .flex_col()
+                            .text_color(rgb(color))
+                            .child(gpui::Text::new_inaccessible(text))
+                    }),
                 ),
         );
     (layout, notice)
+}
+
+fn inspection_notice_layout(
+    client_width: f32,
+    tools_width: f32,
+    notice_width: f32,
+    scale: f32,
+    measure_height: impl FnOnce(f32) -> f32,
+) -> LowerLayout {
+    let pixel = scale.recip();
+    // Leave room for both edges to snap to device pixels. If space is capped,
+    // measure at a slightly narrower width so a late wrap still has room.
+    let mut layout = inspection_lower(client_width, tools_width, notice_width + 2. * pixel);
+    if let Some(status) = layout.status {
+        let wrap_width = (status.document.width - 2. * ROW_PAD - pixel).max(1.);
+        let height = measure_height(wrap_width);
+        grow_document(&mut layout, ((height * scale).ceil() + 1.) / scale);
+    }
+    layout
 }
 
 fn inspection_lower(client_width: f32, tools_width: f32, notice_width: f32) -> LowerLayout {
@@ -475,6 +506,27 @@ fn status_shell(p: Palette) -> Div {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inspection_notice_reserves_the_wrapped_range_tail_at_fractional_scale() {
+        // The range is wider than the heading and ends at the compact lane limit.
+        let scale = 110. / 96.;
+        let range_width = 250.25;
+        for (client_width, expected_lines) in [(442.25, 3.), (740., 2.)] {
+            let layout =
+                inspection_notice_layout(client_width, 134., range_width, scale, |wrap_width| {
+                    let lines = if wrap_width < range_width { 3. } else { 2. };
+                    assert_eq!(lines, expected_lines);
+                    lines * LINE_HEIGHT
+                });
+            let status = layout.status.expect("range notice");
+            assert!(status.document.height > expected_lines * LINE_HEIGHT);
+            assert_eq!(
+                layout.clearance,
+                status.shell.bottom + status.shell.height + CLEAR
+            );
+        }
+    }
 
     #[test]
     fn inspection_notice_clears_the_last_row_beside_or_above_tools() {

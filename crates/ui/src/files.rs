@@ -338,13 +338,13 @@ impl Host {
                       command: Option<FileCommand>,
                       index: Option<usize>| {
             let handle = index.map_or(&panel.focus, |i| &panel.actions[i]);
-            let row = button(
+            let kind = file_row_kind(command);
+            let row = super::controls::keyboard_cue(
+                button(false, cx, p, key, label, kind),
                 self.tab_navigation,
-                cx,
                 p,
-                key,
-                label,
-                file_row_kind(command),
+                kind,
+                handle,
             )
             .w_full()
             .flex_none()
@@ -446,8 +446,8 @@ impl Host {
 
 fn file_row_kind(command: Option<FileCommand>) -> ButtonKind {
     match command {
-        Some(FileCommand::New | FileCommand::SaveAs) => ButtonKind::AffirmativeMenuRow,
-        Some(FileCommand::Open) | None => ButtonKind::MenuRow,
+        Some(FileCommand::New | FileCommand::SaveAs) => ButtonKind::InlineAffirmative,
+        Some(FileCommand::Open) | None => ButtonKind::Quiet,
     }
 }
 

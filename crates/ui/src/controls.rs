@@ -1,5 +1,8 @@
 use super::{Host, Palette, frame, icon::Icon, surfaces};
-use gpui::{Context, Div, FontWeight, Role, Stateful, Toggled, Window, div, prelude::*, px, rgb};
+use gpui::{
+    Context, Div, FocusHandle, FontWeight, Role, Stateful, Toggled, Window, div, prelude::*, px,
+    rgb,
+};
 use pell_views::presentation::{Control, State};
 
 pub(super) use pell_design::appearance::ControlRole as ButtonKind;
@@ -79,13 +82,27 @@ pub(super) fn button(
     .active(|style| style.bg(surfaces::color(face.pressed)))
 }
 
-fn control_kind(item: &Control, icon: Option<Icon>) -> ButtonKind {
+pub(super) fn keyboard_cue(
+    button: Stateful<Div>,
+    tab_navigation: bool,
+    p: Palette,
+    kind: ButtonKind,
+    focus: &FocusHandle,
+) -> Stateful<Div> {
+    let face = p.theme.control(kind);
+    button.when_some(face.focus.filter(|_| tab_navigation), |el, stroke| {
+        el.child(surfaces::focus_cue(focus, face.radius, stroke))
+    })
+}
+
+pub(super) fn control_kind(item: &Control, icon: Option<Icon>) -> ButtonKind {
     let Some(intent) = item.activation else {
         return ButtonKind::Disabled;
     };
     match item.state {
         State::Checked(_) => ButtonKind::Checkbox,
         State::Selected(true) => ButtonKind::Selected,
+        State::Selected(false) => ButtonKind::Quiet,
         // The New icon is also the File menu trigger. Inspection's stable
         // control ID distinguishes Edit a Copy from paging intents.
         _ if icon.is_none()
@@ -93,6 +110,7 @@ fn control_kind(item: &Control, icon: Option<Icon>) -> ButtonKind {
         {
             ButtonKind::Affirmative
         }
+        _ if icon.is_some() => ButtonKind::Quiet,
         _ => ButtonKind::Normal,
     }
 }
@@ -111,7 +129,7 @@ fn copy_appearance_follows_the_projected_action_and_availability() {
     });
     let mut new = inspection.new_note();
     assert_eq!(control_kind(&new, None), ButtonKind::Affirmative);
-    assert_eq!(control_kind(&new, Some(Icon::New)), ButtonKind::Normal);
+    assert_eq!(control_kind(&new, Some(Icon::New)), ButtonKind::Quiet);
     new.activation = None;
     assert_eq!(control_kind(&new, None), ButtonKind::Disabled);
 
@@ -122,6 +140,19 @@ fn copy_appearance_follows_the_projected_action_and_availability() {
     assert_eq!(control_kind(&copy, None), ButtonKind::Affirmative);
     copy.activation = None;
     assert_eq!(control_kind(&copy, None), ButtonKind::Disabled);
+}
+
+#[test]
+fn selected_segments_keep_a_tint_and_unselected_segments_stay_quiet() {
+    use pell_views::presentation::{Content, Gallery, Presenter};
+
+    let view = Presenter::gallery(Gallery::default()).present();
+    let Content::Gallery { themes, .. } = view.content else {
+        panic!("expected gallery controls");
+    };
+    for (item, expected) in themes.iter().zip([ButtonKind::Selected, ButtonKind::Quiet]) {
+        assert_eq!(control_kind(item, None), expected);
+    }
 }
 
 pub(super) fn control(

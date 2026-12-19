@@ -8,8 +8,8 @@ pub enum ControlRole {
     Destructive,
     Disabled,
     Checkbox,
-    MenuRow,
-    AffirmativeMenuRow,
+    Quiet,
+    InlineAffirmative,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -41,8 +41,8 @@ impl Theme {
             focus: Some(self.focus_ring().stroke),
         };
         match role {
-            Checkbox | MenuRow => return recipe,
-            AffirmativeMenuRow => {
+            Checkbox | Quiet => return recipe,
+            InlineAffirmative => {
                 recipe.foreground = opaque(p.accent);
                 return recipe;
             }
@@ -60,7 +60,7 @@ impl Theme {
                 };
             }
             Selected => {
-                recipe.fill = opaque(p.selected);
+                recipe.fill = opaque(p.selection);
                 recipe.foreground = opaque(p.accent);
             }
             Destructive => {
@@ -144,6 +144,26 @@ mod tests {
             for fill in [face.fill, face.hover, face.pressed] {
                 contrast(face.foreground.rgb, fill.rgb, 4.5);
                 contrast(focus.color.rgb, fill.rgb, 3.);
+            }
+        }
+    }
+
+    #[test]
+    fn selected_tint_has_readable_labels_and_quiet_faces_have_no_idle_chrome() {
+        for scheme in [ColorScheme::Light, ColorScheme::Dark] {
+            let theme = Theme {
+                scheme,
+                borders: BorderPolicy::HighContrast,
+                ..Theme::default()
+            };
+            let selected = theme.control(ControlRole::Selected);
+            assert_ne!(selected.fill.rgb, theme.palette().card);
+            contrast(selected.foreground.rgb, selected.fill.rgb, 4.5);
+            for role in [ControlRole::Quiet, ControlRole::InlineAffirmative] {
+                let face = theme.control(role);
+                assert_eq!(face.fill.alpha, 0.);
+                assert_eq!(face.border, None);
+                assert!(face.focus.is_some());
             }
         }
     }

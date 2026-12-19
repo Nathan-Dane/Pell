@@ -3,9 +3,9 @@ use super::{Host, Palette, surfaces};
 use crate::gallery::patterns::Key;
 use gpui::{
     ClickEvent, Context, Div, FocusHandle, KeyDownEvent, KeyboardButton, MouseButton, Stateful,
-    Window, div, prelude::*,
+    Window, div, prelude::*, px,
 };
-use pell_design::appearance::SurfaceRole;
+use pell_design::appearance::{SurfaceRecipe, SurfaceRole};
 use pell_views::operations::FileScope;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,16 +25,18 @@ impl Escape {
 }
 
 /// Callers bound the scroll height and place dialog semantics on the appropriate node.
-pub(super) fn elevated_card(id: impl Into<gpui::ElementId>, p: Palette) -> Stateful<Div> {
-    scrollable_card(id, p, SurfaceRole::Menu)
+pub(super) fn menu_card(id: impl Into<gpui::ElementId>, p: Palette) -> Stateful<Div> {
+    let recipe = surfaces::recipe(p, SurfaceRole::Menu);
+    // The painted contour occupies the outermost pixel of this total inset.
+    scrollable_card(id, recipe).p(px(recipe.geometry.inset))
 }
 
 pub(super) fn decision_card(id: impl Into<gpui::ElementId>, p: Palette) -> Stateful<Div> {
-    scrollable_card(id, p, SurfaceRole::Dialog)
+    scrollable_card(id, surfaces::recipe(p, SurfaceRole::Dialog))
 }
 
-fn scrollable_card(id: impl Into<gpui::ElementId>, p: Palette, role: SurfaceRole) -> Stateful<Div> {
-    surfaces::paint(div().id(id), surfaces::recipe(p, role))
+fn scrollable_card(id: impl Into<gpui::ElementId>, recipe: SurfaceRecipe) -> Stateful<Div> {
+    surfaces::paint(div().id(id), recipe)
         .overflow_y_scroll()
         .flex()
         .flex_col()

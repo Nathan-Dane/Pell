@@ -3,10 +3,12 @@ use gpui::{
     Context, Div, FocusHandle, FontWeight, Role, Stateful, Toggled, Window, div, prelude::*, px,
     rgb,
 };
+use pell_design::appearance::{ControlRecipe, MENU_ROW_HEIGHT, MENU_ROW_PADDING};
 use pell_views::presentation::{Control, State};
 
 pub(super) use pell_design::appearance::ControlRole as ButtonKind;
 
+const BUTTON_BORDER: f32 = 2.;
 pub(super) const BUTTON_PADDING: f32 = 9.;
 pub(super) const BUTTON_GAP: f32 = 2.;
 
@@ -44,7 +46,17 @@ pub(super) fn button(
     label: &'static str,
     kind: ButtonKind,
 ) -> Stateful<Div> {
-    let face = p.theme.control(kind);
+    button_with_face(tab_navigation, cx, id, label, kind, p.theme.control(kind))
+}
+
+fn button_with_face(
+    tab_navigation: bool,
+    cx: &Context<Host>,
+    id: impl Into<gpui::ElementId>,
+    label: &'static str,
+    kind: ButtonKind,
+    face: ControlRecipe,
+) -> Stateful<Div> {
     let base = div()
         .id(id)
         .block_mouse_except_scroll()
@@ -57,7 +69,7 @@ pub(super) fn button(
         .min_h(px(pell_design::CONTROL_HEIGHT))
         .min_w(px(pell_design::CONTROL_HEIGHT))
         // The layout already reserves this border for keyboard focus.
-        .border_2()
+        .border(px(BUTTON_BORDER))
         .border_color(gpui::transparent_black())
         .px(px(BUTTON_PADDING))
         .text_size(px(pell_design::LABEL_SIZE));
@@ -84,6 +96,36 @@ pub(super) fn button(
     })
     .hover(|style| style.bg(surfaces::color(face.hover)))
     .active(|style| style.bg(surfaces::color(face.pressed)))
+}
+
+pub(super) fn menu_row(
+    tab_navigation: bool,
+    cx: &Context<Host>,
+    p: Palette,
+    id: &'static str,
+    label: &'static str,
+    kind: ButtonKind,
+    focus: &FocusHandle,
+) -> Stateful<Div> {
+    const VERTICAL_INSET: f32 = 4.;
+    const LINE_HEIGHT: f32 = MENU_ROW_HEIGHT - 2. * VERTICAL_INSET;
+    const { assert!(MENU_ROW_HEIGHT == 28. && LINE_HEIGHT == 20.) };
+
+    let face = p.theme.menu_row(kind);
+    button_with_face(false, cx, id, label, kind, face)
+        .w_full()
+        .min_w_0()
+        .min_h(px(MENU_ROW_HEIGHT))
+        .flex_none()
+        .justify_between()
+        .gap(px(MENU_ROW_PADDING))
+        // The reserved focus border is part of the row's label inset.
+        .px(px(MENU_ROW_PADDING - BUTTON_BORDER))
+        .py(px(VERTICAL_INSET - BUTTON_BORDER))
+        .line_height(px(LINE_HEIGHT))
+        .when_some(face.focus.filter(|_| tab_navigation), |el, stroke| {
+            el.child(surfaces::focus_cue(focus, face.radius, stroke))
+        })
 }
 
 pub(super) fn keyboard_cue(

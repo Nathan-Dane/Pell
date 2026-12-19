@@ -1,10 +1,11 @@
 //! One modal operation per window. Keep the old screen until a replacement is ready.
 mod placement;
 
-use super::{ButtonKind, Host, Palette, Screen, button};
+use super::{ButtonKind, Host, Palette, Screen, controls, surfaces};
 use gpui::{
     Bounds, Context, Div, FocusHandle, Pixels, Role, Window, div, point, prelude::*, px, rgb, size,
 };
+use pell_design::appearance::{BorderRole, MENU_GROUP_GAP, MENU_ROW_PADDING};
 use pell_views::operations::{
     Continuation, FileCommand, FileCompletion, FileDelivery, FileKind, FilePhase, FileScope,
     FileSource, FileTarget, PickerCompletion,
@@ -339,25 +340,17 @@ impl Host {
                       index: Option<usize>| {
             let handle = index.map_or(&panel.focus, |i| &panel.actions[i]);
             let kind = file_row_kind(command);
-            let row = super::controls::keyboard_cue(
-                button(false, cx, p, key, label, kind),
-                self.tab_navigation,
-                p,
-                kind,
-                handle,
-            )
-            .w_full()
-            .flex_none()
-            .justify_between()
-            .child(label)
-            .when_some(index, |row, i| {
-                row.child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(rgb(p.quiet))
-                        .child(text::KEYS[i]),
-                )
-            });
+            let row = controls::menu_row(self.tab_navigation, cx, p, key, label, kind, handle)
+                .child(div().min_w_0().child(label))
+                .when_some(index, |row, i| {
+                    row.child(
+                        div()
+                            .flex_none()
+                            .text_size(px(12.))
+                            .text_color(rgb(p.quiet))
+                            .child(text::KEYS[i]),
+                    )
+                });
             self.modal_action(row, key, handle, cx, move |host, window, cx| {
                 if let Some(command) = command {
                     host.run_file(target, command, window, cx);
@@ -380,7 +373,8 @@ impl Host {
         );
         let message = feedback(phase, self.allows_file(target, FileCommand::SaveAs));
         let failed = matches!(phase, FilePhase::Failed { .. });
-        let card = super::modal::elevated_card(("file", id), p)
+        let divider = p.theme.border(BorderRole::Divider);
+        let card = super::modal::menu_card(("file", id), p)
             .role(Role::Dialog)
             .aria_label(text::TITLE)
             .a11y_synthetic_children(|b| b.parent_node().set_modal())
@@ -390,8 +384,6 @@ impl Host {
             .w(fit.width())
             .max_h(fit.max_height())
             .occlude()
-            .p(px(8.))
-            .gap(px(2.))
             .text_size(px(pell_design::LABEL_SIZE))
             .text_color(rgb(p.ink))
             .when(!phase.is_busy(), |el| {
@@ -402,9 +394,19 @@ impl Host {
                         }),
                 )
                 .child(action("cancel", text::CANCEL, None, None))
-                .when(message.is_some() || path.is_some(), |el| {
-                    el.child(div().mx_2().my_1().h(px(1.)).flex_none().bg(rgb(p.line)))
-                })
+                .when_some(
+                    divider.filter(|_| message.is_some() || path.is_some()),
+                    |el, stroke| {
+                        el.child(
+                            div()
+                                .mx(px(MENU_ROW_PADDING))
+                                .my(px((MENU_GROUP_GAP - stroke.width) / 2.))
+                                .h(px(stroke.width))
+                                .flex_none()
+                                .bg(surfaces::color(stroke.color)),
+                        )
+                    },
+                )
             })
             .when_some(message, |el, message| {
                 el.child(feedback_line(id, message, failed, p))
@@ -412,7 +414,7 @@ impl Host {
             .when_some(path, |el, path| {
                 el.child(
                     div()
-                        .px_2()
+                        .px(px(MENU_ROW_PADDING))
                         .pb_1()
                         .flex_none()
                         .text_size(px(12.))
@@ -453,7 +455,7 @@ fn file_row_kind(command: Option<FileCommand>) -> ButtonKind {
 
 #[test]
 fn file_commands_keep_menu_faces_in_every_border_policy() {
-    use pell_design::appearance::{BorderPolicy, Theme};
+    use pell_design::appearance::{BorderPolicy, ShapeProfile, Theme};
 
     for borders in [
         BorderPolicy::Subtle,
@@ -471,11 +473,24 @@ fn file_commands_keep_menu_faces_in_every_border_policy() {
             (Some(FileCommand::Open), theme.palette().ink),
             (None, theme.palette().ink),
         ] {
-            let face = theme.control(file_row_kind(command));
+            let role = file_row_kind(command);
+            let face = theme.menu_row(role);
+            assert_eq!(face.radius, 7.);
             assert_eq!(face.foreground.rgb, ink);
             assert_eq!(face.fill.alpha, 0.);
             assert_eq!(face.border, None);
+            assert_eq!(face.hover.rgb, theme.palette().hover);
+            assert_eq!(face.pressed.rgb, theme.palette().pressed);
             assert_eq!(face.focus, Some(theme.focus_ring().stroke));
+
+            let square = Theme {
+                shape: ShapeProfile {
+                    surface_radius: 0.,
+                    ..theme.shape
+                },
+                ..theme
+            };
+            assert_eq!(square.menu_row(role).radius, 0.);
         }
     }
 }
@@ -489,7 +504,7 @@ fn feedback_line(
     // The attempt ID stays stable on redraw and changes for an identical retry.
     let line = div()
         .id(("file-feedback", attempt))
-        .px_2()
+        .px(px(MENU_ROW_PADDING))
         .py_1()
         .flex_none()
         .text_size(px(12.))
@@ -529,19 +544,14 @@ fn caption_bounds(
 
 fn menu_trigger(chrome: super::chrome::Chrome, client: Pixels, trailing: bool) -> Bounds<Pixels> {
     use super::frame::{GROUP, IDENTITY, TOP};
-    use pell_design::{CONTROL_HEIGHT, ISLAND_INSET};
+    use pell_design::ISLAND_INSET;
 
-    if trailing {
-        Bounds::new(
-            point(client - chrome.trailing - px(IDENTITY), px(TOP)),
-            size(px(IDENTITY), px(GROUP)),
-        )
+    let (left, width) = if trailing {
+        (client - chrome.trailing - px(IDENTITY), px(IDENTITY))
     } else {
-        Bounds::new(
-            point(chrome.new_left() + px(ISLAND_INSET), px(TOP + ISLAND_INSET)),
-            size(chrome.button, px(CONTROL_HEIGHT)),
-        )
-    }
+        (chrome.new_left(), chrome.button + px(2. * ISLAND_INSET))
+    };
+    Bounds::new(point(left, px(TOP)), size(width, px(GROUP)))
 }
 
 #[test]
@@ -622,6 +632,7 @@ fn popup_tracks_its_invoker_and_stays_inside_the_client() {
     use pell_platform::Caption;
     for width in [430.5, 740.25, 4300.75] {
         for native in [
+            Caption::System,
             Caption::TrafficLights,
             Caption::Overlay {
                 right: px(138.25),
@@ -636,17 +647,20 @@ fn popup_tracks_its_invoker_and_stays_inside_the_client() {
             let start = placement::Fit::new(client, plus, false, caption);
             let end = placement::Fit::new(client, identity, true, caption);
             assert_eq!(start.width(), px(220.));
+            assert_eq!(end.width(), px(220.));
             assert_eq!(
                 start.origin(px(180.)),
-                point((frame.new_left() + px(4.)).max(px(10.)), px(53.))
+                point(frame.new_left().max(px(10.)), plus.bottom() + px(6.))
             );
             assert_eq!(
                 end.origin(px(180.)),
                 point(
                     client.width - frame.trailing.max(px(10.)) - end.width(),
-                    px(57.)
+                    identity.bottom() + px(6.)
                 )
             );
+            assert_eq!(plus.bottom(), px(51.));
+            assert_eq!(identity.bottom(), px(51.));
         }
     }
 }

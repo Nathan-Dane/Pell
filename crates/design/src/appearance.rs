@@ -13,6 +13,7 @@ pub const MENU_ROW_HEIGHT: f32 = CONTROL_HEIGHTS[1];
 pub const COARSE_MENU_ROW_HEIGHT: f32 = CONTROL_HEIGHTS[3];
 pub const MENU_GROUP_GAP: f32 = 7.;
 pub const MENU_INSET: f32 = 5.;
+pub const MENU_ROW_PADDING: f32 = SPACING[3];
 
 pub mod type_size {
     pub const DETAIL: f32 = 12.;

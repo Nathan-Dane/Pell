@@ -1,5 +1,6 @@
 use super::{
-    Action, FindControl, Key, PanelMode, Scene, Workspace, docs, glyph::Glyph, large, reading,
+    Action, FilesCommand, FindControl, Key, PanelMode, Scene, Workspace, docs, glyph::Glyph, large,
+    library::en, reading,
 };
 use crate::{ButtonKind, controls, modal, surfaces};
 use gpui::{Div, FontWeight, Pixels, Role, Stateful, Window, div, prelude::*, px};
@@ -37,6 +38,7 @@ impl Workspace {
         ]
         .into_iter()
         .flatten()
+        .chain([Key::FilesScenario(false), Key::FilesScenario(true)])
         .chain(self.reading_commands().map(|(key, ..)| key))
     }
 
@@ -66,7 +68,9 @@ impl Workspace {
     }
 
     pub(super) fn foreground_focus_keys(&self, view: &docs::View<'_>) -> Option<Vec<Key>> {
-        if self.sample_commands {
+        if self.file_state.popup.is_some() {
+            Some(self.file_popup_keys())
+        } else if self.sample_commands {
             Some(self.sample_command_keys().skip(1).collect())
         } else if view.close_confirmation().is_some() {
             Some(
@@ -157,6 +161,7 @@ impl Scene<'_, '_> {
         } else {
             top + footer
         };
+        let style = self.menu_style;
         let menu = modal::menu_card("sample-command-menu", self.p)
             .absolute()
             .w(sample_menu_width(client_width, edge))
@@ -174,6 +179,7 @@ impl Scene<'_, '_> {
             .a11y_synthetic_children(|builder| builder.parent_node().set_modal())
             .children(view.quit_sample().map(|quit| {
                 self.sample_command(
+                    style,
                     Key::QuitSample,
                     docs::QUIT_SAMPLE,
                     false,
@@ -182,15 +188,29 @@ impl Scene<'_, '_> {
             }))
             .children(view.fail_checkpoint().map(|fail| {
                 self.sample_command(
+                    style,
                     Key::FailCheckpoint,
                     docs::FAIL_CHECKPOINT,
                     false,
                     Action::Checkpoint(fail),
                 )
             }))
+            .children([false, true].map(|fail| {
+                self.sample_command(
+                    style,
+                    Key::FilesScenario(fail),
+                    if fail {
+                        en::SHOW_FAILURE
+                    } else {
+                        en::SHOW_LOADING
+                    },
+                    false,
+                    Action::Files(FilesCommand::Scenario(fail)),
+                )
+            }))
             .children(self.scene.reading_commands().enumerate().map(
                 |(index, (key, label, selected, action))| {
-                    self.sample_command(key, label, selected, action)
+                    self.sample_command(style, key, label, selected, action)
                         .when(index == 0, |row| row.mt(px(MENU_GROUP_GAP)))
                 },
             ));
@@ -208,6 +228,7 @@ impl Scene<'_, '_> {
 
     fn sample_command(
         &self,
+        style: controls::MenuStyle,
         key: Key,
         label: &'static str,
         selected: bool,
@@ -218,10 +239,10 @@ impl Scene<'_, '_> {
         } else {
             ButtonKind::Quiet
         };
-        let row = controls::menu_row(
+        let row = controls::styled_menu_row(
             self.keyboard,
             self.cx,
-            self.p,
+            style,
             label,
             label,
             kind,

@@ -4,7 +4,7 @@ use super::documents::{Collection, Decision, DocumentId, Row, Sample, View};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-mod en;
+pub mod en;
 
 pub struct Library {
     catalog: Vec<Row>,
@@ -68,7 +68,7 @@ pub struct Target {
     open: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub enum Command {
     Open,
     TogglePin,
@@ -95,6 +95,7 @@ pub struct Menu {
 pub struct File {
     pub row: Row,
     pub active: bool,
+    pub open: bool,
     pub pinned: bool,
     pub pin_label: &'static str,
     pub status: Option<FileStatus>,
@@ -110,7 +111,7 @@ pub enum FileStatus {
     },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub enum Section {
     OpenTabs,
     Pinned,
@@ -121,6 +122,18 @@ pub struct Listing {
     pub label: &'static str,
     pub files: Vec<File>,
     pub empty: Option<&'static str>,
+}
+
+impl Section {
+    pub const ALL: [Self; 3] = [Self::OpenTabs, Self::Pinned, Self::Available];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OpenTabs => en::OPEN_TABS,
+            Self::Pinned => en::PINNED,
+            Self::Available => en::AVAILABLE,
+        }
+    }
 }
 
 impl Default for Library {
@@ -146,6 +159,26 @@ impl Default for Library {
 }
 
 impl Library {
+    pub fn pinned(&self, id: DocumentId) -> bool {
+        self.pinned.contains(&id)
+    }
+
+    /// Retire displayed callbacks while preserving outstanding requests.
+    pub fn retarget(&mut self) {
+        self.generation = Arc::new(());
+    }
+
+    pub fn current_row(&self, documents: &View<'_>, target: &Target) -> Option<Row> {
+        if !Arc::ptr_eq(&self.generation, &target.generation)
+            || documents.close_confirmation().is_some()
+        {
+            return None;
+        }
+        let (row, open) = self.resolve(documents, target.row.id)?;
+        (open == target.open && row.title == target.row.title && row.parent == target.row.parent)
+            .then_some(row)
+    }
+
     pub fn filter(&self) -> &str {
         &self.filter
     }
@@ -153,14 +186,14 @@ impl Library {
     pub fn set_filter(&mut self, value: &str) {
         if self.filter != value {
             self.filter = value.to_owned();
-            self.generation = Arc::new(());
+            self.retarget();
         }
     }
 
     /// Call after Collection changes, including when it is replaced.
     /// Unrelated synthetic opens keep their request tokens.
     pub fn invalidate_targets(&mut self, documents: &View<'_>) {
-        self.generation = Arc::new(());
+        self.retarget();
         self.loads
             .retain(|id, _| !documents.rows().iter().any(|row| row.id == *id));
     }
@@ -171,12 +204,13 @@ impl Library {
     }
 
     pub fn listing(&self, documents: &View<'_>, section: Section) -> Listing {
-        let (label, empty) = match section {
-            Section::OpenTabs => (en::OPEN_TABS, en::NO_OPEN_TABS),
-            Section::Pinned => (en::PINNED, en::NO_PINNED),
-            Section::Available => (en::AVAILABLE, en::NO_AVAILABLE),
+        let empty = match section {
+            Section::OpenTabs => en::NO_OPEN_TABS,
+            Section::Pinned => en::NO_PINNED,
+            Section::Available => en::NO_AVAILABLE,
         };
         let query = self.filter.to_lowercase();
+        let mut has_rows = false;
         let files: Vec<_> = documents
             .rows()
             .iter()
@@ -194,6 +228,7 @@ impl Library {
                 Section::Available => true,
             })
             .filter(|(row, _)| {
+                has_rows = true;
                 row.title.to_lowercase().contains(&query)
                     || row.parent.to_lowercase().contains(&query)
             })
@@ -214,6 +249,7 @@ impl Library {
                 File {
                     row,
                     active: documents.active() == Some(row.id),
+                    open,
                     pinned,
                     pin_label: pin_label(pinned),
                     status,
@@ -222,14 +258,24 @@ impl Library {
             })
             .collect();
         Listing {
-            label,
-            empty: files.is_empty().then_some(if query.is_empty() {
-                empty
-            } else {
-                en::NO_MATCHES
-            }),
+            label: section.label(),
+            empty: files
+                .is_empty()
+                .then_some(if !has_rows { empty } else { en::NO_MATCHES }),
             files,
         }
+    }
+
+    pub fn has_duplicate(&self, documents: &View<'_>, row: Row) -> bool {
+        documents
+            .rows()
+            .iter()
+            .any(|other| other.id != row.id && other.title == row.title)
+            || self.catalog.iter().any(|other| {
+                other.id != row.id
+                    && other.title == row.title
+                    && !documents.rows().iter().any(|open| open.id == other.id)
+            })
     }
 
     /// Open a context menu for a Files label or tab without activating the row.
@@ -273,16 +319,9 @@ impl Library {
         target: &Target,
         command: Command,
     ) -> Option<Effect> {
-        if !Arc::ptr_eq(&self.generation, &target.generation)
-            || documents.close_confirmation().is_some()
-        {
-            return None;
-        }
-        let id = target.row.id;
-        let (row, open) = self.resolve(documents, id)?;
-        if open != target.open || row.title != target.row.title || row.parent != target.row.parent {
-            return None;
-        }
+        let row = self.current_row(documents, target)?;
+        let id = row.id;
+        let open = target.open;
 
         match command {
             Command::Open if open => {
@@ -305,6 +344,7 @@ impl Library {
                 };
                 self.activation = Some(request.token.clone());
                 self.loads.insert(id, Load::Pending(request.clone()));
+                self.retarget();
                 Some(Effect::Load(request))
             }
             Command::TogglePin => {
@@ -312,7 +352,7 @@ impl Library {
                 if pinned {
                     self.pinned.insert(id);
                 }
-                self.generation = Arc::new(());
+                self.retarget();
                 Some(Effect::PinChanged { id, pinned })
             }
             Command::FileOptions => {
@@ -342,6 +382,7 @@ impl Library {
             return None;
         }
         self.loads.remove(&id);
+        self.retarget();
         let activate = self
             .activation
             .as_ref()

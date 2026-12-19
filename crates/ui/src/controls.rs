@@ -15,7 +15,7 @@ pub(super) const BUTTON_PADDING: f32 = 9.;
 pub(super) const BUTTON_HORIZONTAL_INSET: f32 = 2. * (BUTTON_BORDER + BUTTON_PADDING);
 pub(super) const BUTTON_GAP: f32 = 2.;
 
-const MENU_LINE_HEIGHT: f32 = 20.;
+pub(super) const MENU_LINE_HEIGHT: f32 = 20.;
 
 #[derive(Clone, Copy)]
 pub(super) struct MenuStyle {
@@ -138,26 +138,6 @@ fn button_with_face(
             None => style,
         }
     })
-}
-
-pub(super) fn menu_row(
-    tab_navigation: bool,
-    cx: &Context<Host>,
-    p: Palette,
-    id: &'static str,
-    label: &'static str,
-    kind: ButtonKind,
-    focus: &FocusHandle,
-) -> Stateful<Div> {
-    styled_menu_row(
-        tab_navigation,
-        cx,
-        MenuStyle::new(p, pell_platform::PrimaryPointer::Unknown),
-        id,
-        label,
-        kind,
-        focus,
-    )
 }
 
 pub(super) fn styled_menu_row(

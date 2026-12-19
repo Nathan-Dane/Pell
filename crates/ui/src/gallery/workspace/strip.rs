@@ -3,7 +3,7 @@ use super::{
     glyph::{DOCUMENT_WIDTH, Glyph},
 };
 use crate::gallery::patterns::reveal_control;
-use crate::{Palette, controls, island, surfaces};
+use crate::{ButtonKind, Palette, controls, island, surfaces};
 use gpui::{
     Context, Div, FontWeight, KeyDownEvent, Pixels, Render, Role, Size, Stateful, Window, div,
     prelude::*, px, rgb,
@@ -172,6 +172,17 @@ impl Strip {
         px(inner + 2. * self.inset)
     }
 
+    pub(super) fn active_tab_left(&self, left: Pixels, right: Pixels) -> Pixels {
+        let start = left + (right - left - self.width()) / 2. + px(self.inset);
+        let tabs::Fit::Visible { tabs, .. } = &self.fit else {
+            return start;
+        };
+        start
+            + px((tabs.start..self.active)
+                .map(|index| self.widths[index] + self.gap)
+                .sum())
+    }
+
     pub(super) fn overflow_trailing(&self, edge: Pixels, room: Pixels) -> Option<Pixels> {
         self.overflow()
             .then(|| edge + 0.5 * (room + self.width()) - px(self.inset))
@@ -248,6 +259,25 @@ fn overflow_anchor_is_the_centered_strip_edge_inside_its_inset() {
     };
     assert_eq!(strip.width(), px(256.));
     assert_eq!(strip.overflow_trailing(px(16.), px(400.)), Some(px(340.)));
+}
+
+#[test]
+fn active_tab_anchor_counts_only_visible_tabs_before_it() {
+    let strip = Strip {
+        fit: tabs::Fit::Visible {
+            tabs: 1..3,
+            active_width: 90.,
+            overflow: true,
+        },
+        widths: vec![180., 120., 150.],
+        inset: 4.,
+        active: 2,
+        gap: 4.,
+        overflow_width: 32.,
+        overflow_gap: 2.,
+    };
+    assert_eq!(strip.width(), px(256.));
+    assert_eq!(strip.active_tab_left(px(16.), px(416.)), px(216.));
 }
 
 #[test]
@@ -337,6 +367,7 @@ impl Scene<'_, '_> {
                         .child("•"),
                 )
             });
+        let select = self.context_label(select, key, row.id);
         if !self.scene.accepts(epoch, key) {
             return self.tab_frame(row, width, select, close.filter(|_| selected));
         }
@@ -476,7 +507,7 @@ impl Scene<'_, '_> {
         height: Pixels,
     ) -> Stateful<Div> {
         let scroll = &super::display_scroll(&self.scene.scroll, self.passive);
-        let rows = self.collection_rows(view, scroll, false);
+        let rows = self.collection_rows(view, scroll);
         let recipe = surfaces::recipe(self.p, SurfaceRole::Menu);
         let inset = recipe.geometry.inset;
         let title = docs::OPEN_TABS;
@@ -533,24 +564,64 @@ impl Scene<'_, '_> {
             )
     }
 
-    pub(super) fn collection_rows(
+    pub(super) fn collection_rows(&self, view: &View<'_>, scroll: &gpui::ScrollHandle) -> Div {
+        div().flex().flex_col().flex_none().gap(px(2.)).children(
+            view.rows()
+                .iter()
+                .copied()
+                .map(|row| self.collection_row(view, row, scroll, None)),
+        )
+    }
+
+    pub(super) fn file_row(
         &self,
         view: &View<'_>,
+        file: super::library::File,
         scroll: &gpui::ScrollHandle,
-        files: bool,
     ) -> Div {
-        div()
+        use super::{
+            FilesCommand,
+            library::{Command, FileStatus},
+        };
+        let id = file.row.id;
+        let status = file.status;
+        let target = file.target.clone();
+        let row = self.collection_row(view, file.row, scroll, Some(file));
+        let row = div()
             .flex()
             .flex_col()
             .flex_none()
-            .gap(px(if files { 4. } else { 2. }))
-            .when(files, |rows| rows.py(px(4.)))
-            .children(
-                view.rows()
-                    .iter()
-                    .copied()
-                    .map(|row| self.collection_row(view, row, scroll, files)),
-            )
+            .child(row)
+            .children(status.map(|status| {
+                match status {
+                    FileStatus::Loading(label) => div().text_size(px(12.)).child(label),
+                    FileStatus::Failed {
+                        message,
+                        retry_label,
+                    } => div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1()
+                        .child(div().text_size(px(12.)).child(message))
+                        .child(
+                            self.button(
+                                Key::FileRetry(id),
+                                retry_label,
+                                ButtonKind::Quiet,
+                                Action::Files(FilesCommand::Run(target, Command::Open)),
+                            )
+                            .text_color(rgb(self.p.accent))
+                            .child(retry_label),
+                        ),
+                }
+            }));
+        if matches!(self.reveal, Some(Key::Row(target) | Key::Close(target) | Key::FilePin(target) | Key::FileRetry(target)) if target == id)
+        {
+            reveal_control(div().flex_none().child(row), 0, scroll)
+        } else {
+            row
+        }
     }
 
     fn collection_row(
@@ -558,17 +629,20 @@ impl Scene<'_, '_> {
         view: &View<'_>,
         row: Row,
         scroll: &gpui::ScrollHandle,
-        files: bool,
+        file: Option<super::library::File>,
     ) -> Stateful<Div> {
+        let files = file.is_some();
         let active = Some(row.id) == view.active();
         let key = Key::Row(row.id);
-        let close_key = Key::Close(row.id);
         let focus = &self.scene.focus[&key];
         let p = self.p;
-        let duplicate = view
-            .rows()
-            .iter()
-            .any(|other| other.id != row.id && other.title == row.title);
+        let duplicate = if files {
+            self.scene.file_state.library.has_duplicate(view, row)
+        } else {
+            view.rows()
+                .iter()
+                .any(|other| other.id != row.id && other.title == row.title)
+        };
         let mut recipe = surfaces::recipe(p, SurfaceRole::FileRow { active });
         if !files {
             recipe.geometry.radius = surfaces::recipe(p, SurfaceRole::Menu)
@@ -598,6 +672,7 @@ impl Scene<'_, '_> {
         .min_w_0()
         .min_h(px(if files { 30. } else { 28. }))
         .border_2()
+        .when(files && duplicate, |label| label.py(px(2.)))
         .border_color(gpui::transparent_black())
         .px(px(if files { 5. } else { 6. }))
         .gap(px(if files { 9. } else { 8. }))
@@ -638,6 +713,11 @@ impl Scene<'_, '_> {
         .when(row.modified, |select| {
             select.child(div().flex_none().child("•"))
         });
+        let select = if files {
+            self.context_label(select, key, row.id)
+        } else {
+            select
+        };
         let close_decision = view.close(row.id);
         let select = if !files && let Some(decision) = close_decision.clone() {
             let epoch = self.scene.epoch;
@@ -671,21 +751,46 @@ impl Scene<'_, '_> {
         let close = close_decision
             .filter(|_| files)
             .map(|decision| self.file_row_close(row, decision));
+        let (select_action, pin) = if let Some(file) = file {
+            use super::{FilesCommand, library::Command};
+            let pin_key = Key::FilePin(row.id);
+            let pin = self
+                .button(
+                    pin_key,
+                    file.pin_label,
+                    ButtonKind::Quiet,
+                    Action::Files(FilesCommand::Run(file.target.clone(), Command::TogglePin)),
+                )
+                .aria_selected(file.pinned)
+                .when(file.pinned, |pin| pin.text_color(rgb(p.accent)))
+                .w(px(23.))
+                .min_w(px(23.))
+                .px_0()
+                .flex_none()
+                .child(Glyph::Ribbon.element());
+            (
+                Action::Files(FilesCommand::Run(file.target, Command::Open)),
+                Some(pin),
+            )
+        } else {
+            (Action::Switch(row.id, view.switch(row.id)), None)
+        };
         let frame = surfaces::paint(div(), recipe)
             .when(files, |row| row.p(px(1.)))
             .flex()
             .flex_none()
             .items_center()
-            .child(self.action(select, key, Action::Switch(row.id, view.switch(row.id))));
-        let frame = if self.reveal == Some(key) {
+            .child(self.action(select, key, select_action));
+        let frame = if !files && self.reveal == Some(key) {
             reveal_control(frame, 0, scroll)
-        } else if self.reveal == Some(close_key) && close.is_some() {
-            reveal_control(frame, 1, scroll)
         } else {
             frame
         };
+        let reserve_close = files && close.is_none();
         frame
+            .children(pin)
             .children(close)
+            .when(reserve_close, |row| row.child(div().w(px(28.)).flex_none()))
             .id((
                 gpui::SharedString::from(format!("collection-row-{:?}", row.id)),
                 self.scene.epoch,
@@ -755,15 +860,12 @@ pub(super) fn filename_parts(title: &str) -> (&str, &str) {
 }
 
 pub(super) fn filename(title: &'static str) -> Div {
-    let (stem, extension) = filename_parts(title);
     div()
         .min_w_0()
-        .flex()
-        .items_center()
-        .child(div().min_w_0().max_w_full().truncate().child(stem))
-        .when(!extension.is_empty(), |name| {
-            name.child(div().flex_none().child(extension))
-        })
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .text_ellipsis_middle()
+        .child(title)
 }
 
 fn hidden_close_touch_action(

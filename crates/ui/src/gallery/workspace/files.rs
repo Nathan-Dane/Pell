@@ -1,4 +1,8 @@
-use super::{Action, Key, Scene, docs, glyph::Glyph};
+use super::{
+    Action, FilesCommand, Key, Scene, docs,
+    glyph::Glyph,
+    library::{Section, en},
+};
 use crate::{ButtonKind, Host, Palette, controls, island, surfaces};
 use gpui::{
     Context, Div, DragMoveEvent, KeyDownEvent, MouseButton, PathBuilder, Pixels, Render, Role,
@@ -115,6 +119,32 @@ pub(super) struct PanelFrame {
     pub(super) content_top: Pixels,
 }
 
+fn files_status(message: &'static str) -> Stateful<Div> {
+    div()
+        .id("workspace-files-status")
+        .role(Role::Status)
+        .aria_label(message)
+        .aria_value(message)
+        .a11y_synthetic_children(|builder| {
+            builder.parent_node().set_live(accesskit::Live::Polite);
+        })
+        .text_size(px(12.))
+        .child(gpui::Text::new_inaccessible(message.into()))
+}
+
+#[test]
+fn files_status_exposes_one_named_value_for_loading_and_failure() {
+    use gpui::Element;
+    for message in [en::FILES_LOADING, en::FILES_FAILED] {
+        let line = files_status(message);
+        assert_eq!(line.a11y_role(), Some(Role::Status));
+        let mut node = accesskit::Node::new(Role::Status);
+        line.write_a11y_info(&mut node);
+        assert_eq!(node.label(), Some(message));
+        assert_eq!(node.value(), Some(message));
+    }
+}
+
 impl Scene<'_, '_> {
     pub(super) fn files_trigger(&self, left: Pixels, top: Pixels, button: Pixels) -> Div {
         let open = self.scene.files.mode != PanelMode::Closed;
@@ -177,7 +207,7 @@ impl Scene<'_, '_> {
         window: &Window,
     ) -> Stateful<Div> {
         let scroll = &super::display_scroll(&self.scene.files.scroll, self.passive);
-        let title = docs::files_title(view.rows().len());
+        let title = docs::FILES.to_owned();
         let dismiss = self
             .button(
                 Key::DismissFiles,
@@ -191,14 +221,95 @@ impl Scene<'_, '_> {
             .px_0()
             .flex_none()
             .child(Glyph::Close.element());
-        let content = if view.rows().is_empty() {
+        let state = &self.scene.file_state;
+        let listing = state.library.listing(view, state.section);
+        let filter = state.field.as_ref().map(|field| {
+            crate::field::TextField::element(
+                field,
+                "workspace-files-filter",
+                en::FILTER,
+                self.p,
+                self.keyboard,
+                self.cx,
+            )
+            .min_w_0()
+            .when(
+                state.library.filter().is_empty() && self.focused != Some(Key::FilesFilter),
+                |input| {
+                    input.child(
+                        div()
+                            .absolute()
+                            .left(px(10.))
+                            .top(px(5.))
+                            .text_color(rgb(self.p.quiet))
+                            .child(gpui::Text::new_inaccessible(en::FILTER.into())),
+                    )
+                },
+            )
+        });
+        let scopes = div()
+            .flex()
+            .flex_wrap()
+            .flex_none()
+            .gap_1()
+            .children(Section::ALL.map(|section| {
+                let selected = section == state.section;
+                self.button(
+                    Key::FilesSection(section),
+                    section.label(),
+                    if selected {
+                        ButtonKind::Selected
+                    } else {
+                        ButtonKind::Quiet
+                    },
+                    Action::Files(FilesCommand::Section(section)),
+                )
+                .aria_selected(selected)
+                .min_w_0()
+                .px(px(4.))
+                .whitespace_nowrap()
+                .child(section.label())
+            }));
+        let status = state.status().map(|(message, failed)| {
             div()
                 .flex()
-                .flex_col()
-                .items_start()
-                .gap_2()
-                .child(docs::EMPTY)
-                .child(
+                .flex_wrap()
+                .items_center()
+                .gap_1()
+                .child(files_status(message))
+                .when(failed, |status| {
+                    status.child(
+                        self.button(
+                            Key::FilesRetry,
+                            en::RETRY,
+                            ButtonKind::Quiet,
+                            Action::Files(FilesCommand::Retry),
+                        )
+                        .text_color(rgb(self.p.accent))
+                        .child(en::RETRY),
+                    )
+                })
+        });
+        let rows = div()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .px(px(2.))
+            .pt(px(2.))
+            .pb(px(20.))
+            .children(
+                listing
+                    .empty
+                    .map(|empty| div().px_1().text_size(px(13.)).child(empty)),
+            )
+            .children(
+                listing
+                    .files
+                    .into_iter()
+                    .map(|file| super::result_row::WholeRow(self.file_row(view, file, scroll))),
+            )
+            .when(view.rows().is_empty(), |rows| {
+                rows.child(
                     self.button(
                         Key::FilesReset,
                         docs::RESET,
@@ -207,16 +318,25 @@ impl Scene<'_, '_> {
                     )
                     .child(docs::RESET),
                 )
-        } else {
-            self.collection_rows(view, scroll, true)
-        };
+            });
         let content = div()
-            .id("workspace-files-rows")
+            .flex()
+            .flex_col()
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(scroll)
-            .child(div().px(px(2.)).pt(px(2.)).pb(px(20.)).child(content));
+            .gap_1()
+            .children(filter)
+            .child(scopes)
+            .children(status)
+            .child(
+                div()
+                    .id("workspace-files-rows")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(scroll)
+                    .child(rows),
+            );
         self.panel(
             PanelFrame {
                 side: SIDE,
@@ -245,6 +365,7 @@ impl Scene<'_, '_> {
             client_start,
             content_top,
         } = frame;
+        let empty_review_results = side == panels::Side::Trailing && !self.shows_document_find();
         let sheet = self.scene.panel(side).mode == PanelMode::Sheet;
         let id = match side {
             panels::Side::Leading => "workspace-files",
@@ -279,7 +400,8 @@ impl Scene<'_, '_> {
                 sheet
                     && !self.passive
                     && self.scene.warning_band() == px(0.)
-                    && !self.scene.sample_commands,
+                    && !self.scene.sample_commands
+                    && self.scene.file_state.popup.is_none(),
                 |panel| panel.a11y_synthetic_children(|builder| builder.parent_node().set_modal()),
             )
             .child(
@@ -330,18 +452,29 @@ impl Scene<'_, '_> {
                                     .gap(px(2.))
                                     .when(
                                         sheet
+                                            && !empty_review_results
                                             && (self
                                                 .scene
                                                 .accepts(self.scene.epoch, Key::SampleCommands)
                                                 || self.scene.sample_commands),
                                         |buttons| buttons.child(self.sample_trigger()),
                                     )
-                                    .child(dismiss),
+                                    .when(!empty_review_results, |buttons| buttons.child(dismiss)),
                             ),
                     )
-                    .child(content),
+                    .child(content)
+                    .when(empty_review_results, |panel| {
+                        panel.child(
+                            div()
+                                .id("workspace-review-results-empty")
+                                .px(px(6.))
+                                .text_size(px(13.))
+                                .text_color(rgb(self.p.quiet))
+                                .child(en::NO_REVIEW_RESULTS),
+                        )
+                    }),
             )
-            .when(!sheet, |panel| {
+            .when(!sheet && !empty_review_results, |panel| {
                 panel.child(
                     self.splitter(side, bounds.width(), window)
                         .absolute()

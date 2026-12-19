@@ -49,17 +49,20 @@ impl CloseRequest {
     pub(crate) fn is_open(&self) -> bool {
         self.destination == Destination::Open
     }
-    pub fn warning(&self) -> &'static str {
+
+    pub fn title(&self) -> &'static str {
         match self.destination {
-            Destination::New => en::NEW_WARNING,
-            Destination::Open => en::file::REPLACE,
-            Destination::Close => Self::WARNING,
+            Destination::Close => en::SAVE_BEFORE_CLOSE,
+            Destination::New => en::SAVE_BEFORE_NEW,
+            Destination::Open => en::SAVE_BEFORE_OPEN,
         }
     }
-    pub const TITLE: &str = en::DISCARD_CHANGES;
-    pub const WARNING: &str = en::CLOSE_WARNING;
+
+    pub fn warning(&self) -> &'static str {
+        en::CLOSE_WARNING
+    }
     pub const CANCEL: &str = en::CANCEL;
-    pub const DISCARD: &str = en::DISCARD;
+    pub const DISCARD: &str = en::DISCARD_EDITS;
 }
 
 impl Presenter {
@@ -72,6 +75,28 @@ impl Presenter {
             Model::Editor(editor) => editor.close,
             Model::Gallery(_) => None,
         }
+    }
+
+    /// The current item and unsaved state for this decision, independent of
+    /// the staged replacement or any path chosen in a child Save As.
+    pub fn close_item(&self, request: &CloseRequest) -> Option<(String, &'static str)> {
+        let Model::Editor(editor) = &self.0 else {
+            return None;
+        };
+        if editor.close != Some(*request) {
+            return None;
+        }
+        if let Some(path) = self.destination() {
+            return Some((path.display().to_string(), en::UNSAVED_EDITS));
+        }
+        let (name, state) = if editor.session.is_untitled() {
+            (en::UNTITLED_NAME, en::UNSAVED_EDITS)
+        } else if editor.session.source_only() {
+            (en::COPY_NAME, en::TEMPORARY_COPY)
+        } else {
+            (en::SAMPLE, en::UNSAVED_EDITS)
+        };
+        Some((name.into(), state))
     }
 
     /// Only a clean document can close immediately. Compare committed bytes

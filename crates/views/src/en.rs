@@ -15,8 +15,13 @@ pub const PARTIAL_CHARACTER: &str = "Move the cursor or selection to a whole cha
 pub const SOURCE_ONLY: &str = "Note is unavailable until the sample text is restored.";
 pub const TITLE: &str = "Pell";
 pub const UNAVAILABLE: &str = "Unavailable";
-pub const DISCARD_CHANGES: &str = "Discard unsaved changes?";
-pub const CLOSE_WARNING: &str = "Closing this window will permanently discard your changes.";
+pub const SAVE_BEFORE_CLOSE: &str = "Save before closing?";
+pub const SAVE_BEFORE_NEW: &str = "Save before starting a new note?";
+pub const SAVE_BEFORE_OPEN: &str = "Save before opening another file?";
+pub const CLOSE_WARNING: &str = "Discarding edits permanently loses your unsaved changes.";
+pub const DISCARD_EDITS: &str = "Discard edits";
+pub const UNSAVED_EDITS: &str = "Unsaved changes";
+pub const TEMPORARY_COPY: &str = "Temporary copy · Unsaved changes";
 pub const CANCEL: &str = "Cancel";
 pub const DISCARD: &str = "Discard";
 
@@ -59,8 +64,6 @@ pub const UNTITLED: &str = "Untitled — Pell";
 pub const MODIFIED: &str = "Untitled · Modified — Pell";
 pub const DRAFT_EDITOR: &str = "Untitled note editor";
 pub const DRAFT_STATUS: &str = "8,192 byte limit";
-pub const NEW_WARNING: &str = "Creating a new note will permanently discard your changes.";
-
 pub const COPY_NAME: &str = "Copy";
 pub fn file_title(name: &str, modified: bool) -> String {
     if modified {
@@ -120,7 +123,7 @@ pub mod file {
     pub const EXISTS: &str = "This name is taken. Save As requires a new name.";
     pub const INVALID: &str = "Remove unsupported control characters before saving.";
     pub const STALE: &str = "The document changed. Check the destination before trying again.";
-    pub const REPLACE: &str = "Opening the selected file will discard your changes.";
+    pub const REPLACE: &str = super::CLOSE_WARNING;
     pub const HINT: &str = "Save As creates a new file. Existing files are never replaced.";
     pub const KEYS: [&[&str]; 3] = if cfg!(target_os = "macos") {
         [&["⌘N"], &["⌘O"], &["⌘S", "⇧⌘S"]]

@@ -1,11 +1,13 @@
 use pell_actions::Session;
 use pell_views::{
     SAMPLE,
+    operations::{Continuation, Decision, Transition},
     presentation::{
         CloseAnswer::{Cancel, Discard},
-        Content, Line, Presenter,
+        Content, Inspection, Line, Presenter,
         SourceCommand::{Redo, SelectAll, Undo},
-        SourceInput,
+        SourceInput, SourcePage, SourceSpan,
+        files::Files,
     },
 };
 
@@ -74,16 +76,100 @@ fn repeated_close_shares_one_decision_and_cancel_retires_it() {
     });
     p.activate(toggle.expect("task"));
     let first = p.request_close().expect("dirty note");
+    assert_eq!(first.title(), "Save before closing?");
+    assert_eq!(
+        p.close_item(&first),
+        Some(("Sample note".into(), "Unsaved changes"))
+    );
     let repeat = p.request_close().expect("still dirty");
     assert_eq!(repeat.id(), first.id());
     assert_eq!(p.pending_close().expect("redraw").id(), first.id());
     assert!(!p.answer_close(&first, Cancel));
+    assert!(p.close_item(&first).is_none());
     assert!(p.pending_close().is_none());
     let next = p.request_close().expect("still dirty after cancel");
     assert_ne!(next.id(), first.id());
     assert!(!p.answer_close(&repeat, Discard));
     assert!(p.answer_close(&next, Discard));
     assert!(!p.answer_close(&next, Discard));
+}
+
+#[test]
+fn new_keeps_the_untitled_item_and_ignores_close_answers() {
+    let mut p = Presenter::untitled();
+    edit(&mut p);
+    let request = p.request_new().expect("dirty untitled");
+    assert_eq!(request.title(), "Save before starting a new note?");
+    assert_eq!(
+        p.close_item(&request),
+        Some(("Untitled".into(), "Unsaved changes"))
+    );
+    assert!(!p.answer_close(&request, Discard));
+    assert!(p.answer_new(&request, Discard));
+}
+
+fn inspection() -> Inspection {
+    Inspection::new(|_| {
+        Ok(SourcePage {
+            offset: 0,
+            more: false,
+            spans: vec![SourceSpan::Text("loaded".into())],
+            editable: Some((b"", "loaded".into())),
+        })
+    })
+}
+
+#[test]
+fn close_identifies_a_temporary_copy() {
+    let mut i = inspection();
+    let read = i.take_read().expect("read");
+    assert!(i.deliver(read.execute()));
+    let (control, _) = i.present().edit_copy.expect("copy");
+    let mut p = i
+        .promote(control.activation.expect("edit copy"))
+        .expect("presenter");
+    edit(&mut p);
+    let request = p.request_close().expect("dirty copy");
+    assert_eq!(
+        p.close_item(&request),
+        Some(("Copy".into(), "Temporary copy · Unsaved changes"))
+    );
+}
+
+#[test]
+fn open_shows_the_current_path_and_keeps_the_staged_destination() {
+    let files = Files {
+        inspect: |_| inspection(),
+        save_new: |_, _| unreachable!(),
+    };
+    let path = format!("drafts/{}.txt", "ø".repeat(200));
+    let Some(pell_views::presentation::files::Opened::Editable(mut p)) =
+        files.open(path.clone().into())
+    else {
+        panic!("current document");
+    };
+    edit(&mut p);
+    let next = files.open("another.txt".into()).expect("staged file");
+    let Transition::Confirm(decision) = Decision::start(&mut p, Continuation::Open(next)) else {
+        panic!("dirty document must prompt");
+    };
+    let request = decision.request();
+    assert_eq!(request.title(), "Save before opening another file?");
+    assert_eq!(p.close_item(&request), Some((path, "Unsaved changes")));
+    assert!(matches!(
+        Decision::start(&mut p, Continuation::Close),
+        Transition::Stay
+    ));
+    let Transition::Proceed(Continuation::Open(pell_views::presentation::files::Opened::Editable(
+        next,
+    ))) = decision.answer(&mut p, request, Discard)
+    else {
+        panic!("expected the staged file");
+    };
+    assert_eq!(
+        next.destination(),
+        Some(std::path::Path::new("another.txt"))
+    );
 }
 
 #[test]

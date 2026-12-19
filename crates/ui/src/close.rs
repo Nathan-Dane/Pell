@@ -1,13 +1,51 @@
-use super::{ButtonKind, Host, Palette, Screen, application, button, heading};
-use gpui::{Context, Div, FocusHandle, Role, Stateful, Window, div, prelude::*, px};
-use pell_views::operations::{Continuation, Decision, Transition};
-use pell_views::presentation::{CloseAnswer, CloseRequest};
+use super::{ButtonKind, Host, Palette, Screen, application, button, heading, surfaces};
+use gpui::{
+    Context, Div, FocusHandle, FontWeight, PathBuilder, Role, ScrollHandle, Stateful, Window,
+    canvas, div, point, prelude::*, px, rgb,
+};
+use pell_design::appearance::SurfaceRole;
+use pell_views::operations::{
+    Continuation, Decision, FileCommand, FileKind, FilePhase, Transition,
+};
+use pell_views::presentation::{CloseAnswer, CloseRequest, files::labels};
 
 pub(super) struct Dialog {
     pub cancel: FocusHandle,
     save: FocusHandle,
     discard: FocusHandle,
     previous: FocusHandle,
+    item: (String, &'static str),
+    details: ScrollHandle,
+}
+
+// The heading and unsaved state supply the symbol's meaning to assistive technology.
+fn unsaved_symbol(p: Palette) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let at = |x, y| bounds.origin + point(px(x), px(y));
+            let mut path = PathBuilder::stroke(px(1.5));
+            path.move_to(at(3., 16.));
+            path.line_to(at(3., 2.));
+            path.line_to(at(10., 2.));
+            path.line_to(at(14., 6.));
+            path.line_to(at(14., 16.));
+            path.close();
+            path.move_to(at(10., 2.));
+            path.line_to(at(10., 6.));
+            path.line_to(at(14., 6.));
+            path.move_to(at(8.5, 8.));
+            path.line_to(at(8.5, 11.));
+            path.move_to(at(8.5, 12.5));
+            path.line_to(at(8.5, 14.));
+            window.paint_path(
+                path.build().expect("fixed document symbol"),
+                rgb(p.theme.warning().rgb),
+            );
+        },
+    )
+    .size(px(18.))
+    .flex_none()
 }
 
 impl Host {
@@ -44,7 +82,7 @@ impl Host {
             }
             Transition::Stay => {
                 if let Some(dialog) = &self.dialog {
-                    self.tab_navigation = false;
+                    self.tab_navigation = window.last_input_was_keyboard();
                     window.focus(&dialog.cancel, cx);
                     cx.notify();
                 }
@@ -71,14 +109,21 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Default focus is not Tab traversal, even when the OS omits mouse events.
-        self.tab_navigation = false;
+        let Screen::Example(presenter) = &self.screen else {
+            unreachable!("leave confirmation needs an editor");
+        };
+        let item = presenter
+            .close_item(&decision.request())
+            .expect("active leave item");
+        self.tab_navigation = window.last_input_was_keyboard();
         self.file_lifecycle.set_decision(decision);
         let dialog = self.dialog.insert(Dialog {
             cancel: cx.focus_handle().tab_stop(true),
             save: cx.focus_handle().tab_stop(true),
             discard: cx.focus_handle().tab_stop(true),
             previous: window.focused(cx).unwrap_or_else(|| self.focus.clone()),
+            item,
+            details: ScrollHandle::new(),
         });
         window.focus(&dialog.cancel, cx);
         cx.notify();
@@ -116,6 +161,7 @@ impl Host {
             }
             Transition::Stay => {
                 self.file_lifecycle.dismiss();
+                self.tab_navigation = window.last_input_was_keyboard();
                 if replacement && presenter.source_input().is_some() {
                     self.focus_editor(window, cx);
                 } else {
@@ -135,7 +181,17 @@ impl Host {
     ) -> Stateful<Div> {
         let decision = self.file_lifecycle.decision().expect("active confirmation");
         let request = decision.request();
+        let title = request.title();
         let warning = decision.warning();
+        let (name, state) = &dialog.item;
+        let state = *state;
+        let source = self.screen.file_source();
+        let scope = self.file_scope();
+        let can_save = self.files.is_some()
+            && source
+                .target(scope)
+                .allows(FileCommand::SaveAs, source, scope);
+        let details = dialog.details.clone();
         let answer_button = |id: &'static str, label: &'static str, answer| {
             let (kind, focus) = match answer {
                 CloseAnswer::Cancel => (ButtonKind::Normal, &dialog.cancel),
@@ -164,7 +220,7 @@ impl Host {
             .pt(px(52.))
             .pb_4()
             .role(Role::AlertDialog)
-            .aria_label(CloseRequest::TITLE)
+            .aria_label(title)
             .aria_description(warning)
             .a11y_synthetic_children(|builder| builder.parent_node().set_modal())
             .on_key_down(
@@ -175,56 +231,141 @@ impl Host {
                         if escape == super::modal::Escape::Fresh {
                             host.answer_close(&request, CloseAnswer::Cancel, window, cx);
                         }
+                    } else if !event.keystroke.modifiers.modified() {
+                        let limit = details.max_offset().y;
+                        if limit == px(0.) {
+                            return;
+                        }
+                        let offset = details.offset().y;
+                        let page = details.bounds().size.height;
+                        let next = match event.keystroke.key.as_str() {
+                            "pageup" => offset + page,
+                            "pagedown" => offset - page,
+                            "home" => px(0.),
+                            "end" => -limit,
+                            _ => return,
+                        };
+                        details.set_offset(point(px(0.), next.clamp(-limit, px(0.))));
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        cx.notify();
                     }
                 }),
             )
             .child(
                 super::modal::decision_card("decision", p)
+                    .w_full()
                     .max_w(px(400.))
                     .max_h_full()
+                    .overflow_hidden()
                     .gap_3()
                     .p_4()
-                    .child(heading(CloseRequest::TITLE).text_size(px(20.)))
-                    .child(gpui::text!(warning))
                     .child(
-                        div().flex().child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .gap(px(2.))
-                                .child(answer_button(
-                                    "cancel",
-                                    CloseRequest::CANCEL,
-                                    CloseAnswer::Cancel,
-                                ))
-                                .when(self.files.is_some(), |row| {
-                                    let id = "save-before-close";
-                                    let label = pell_views::presentation::files::labels::SAVE;
-                                    let kind = ButtonKind::Affirmative;
-                                    let el = super::controls::keyboard_cue(
-                                        button(false, cx, p, id, label, kind),
-                                        self.tab_navigation,
-                                        p,
-                                        kind,
-                                        &dialog.save,
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap_2()
+                            .child(unsaved_symbol(p))
+                            .child(heading(title).min_w_0().text_size(px(19.))),
+                    )
+                    .child(
+                        div()
+                            .id("leave-details")
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .track_scroll(&dialog.details)
+                            .child(
+                                surfaces::paint(div(), surfaces::recipe(p, SurfaceRole::Card))
+                                    .id("affected-document")
+                                    .role(Role::Group)
+                                    .aria_label(name.clone())
+                                    .aria_description(state)
+                                    .p_3()
+                                    .whitespace_normal()
+                                    .child(
+                                        div().font_weight(FontWeight::SEMIBOLD).child(
+                                            gpui::Text::new_inaccessible(name.clone().into()),
+                                        ),
                                     )
-                                    .child(label);
-                                    row.child(self.modal_action(
-                                        el,
-                                        id,
-                                        &dialog.save,
-                                        cx,
-                                        |host, window, cx| {
-                                            host.pick_file(true, window, cx);
-                                        },
+                                    .child(
+                                        div()
+                                            .text_color(rgb(p.quiet))
+                                            .child(gpui::Text::new_inaccessible(state.into())),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(rgb(p.theme.warning().rgb))
+                            .child(gpui::Text::new_inaccessible(warning.into())),
+                    )
+                    .when(can_save, |card| {
+                        card.child(
+                            div()
+                                .flex_none()
+                                .text_color(rgb(p.quiet))
+                                .child(gpui::text!(id = "save-hint", labels::HINT)),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .flex_wrap()
+                            .justify_between()
+                            .gap_2()
+                            .border_t_1()
+                            .border_color(rgb(p.line))
+                            .pt_2()
+                            .child(answer_button(
+                                "discard",
+                                CloseRequest::DISCARD,
+                                CloseAnswer::Discard,
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_1()
+                                    .child(answer_button(
+                                        "cancel",
+                                        CloseRequest::CANCEL,
+                                        CloseAnswer::Cancel,
                                     ))
-                                })
-                                .child(answer_button(
-                                    "discard",
-                                    CloseRequest::DISCARD,
-                                    CloseAnswer::Discard,
-                                )),
-                        ),
+                                    .when(can_save, |row| {
+                                        let id = "save-before-close";
+                                        let label = labels::SAVE;
+                                        let kind = ButtonKind::Affirmative;
+                                        let el = super::controls::keyboard_cue(
+                                            button(false, cx, p, id, label, kind),
+                                            self.tab_navigation,
+                                            p,
+                                            kind,
+                                            &dialog.save,
+                                        )
+                                        .child(label);
+                                        row.child(self.modal_action(
+                                            el,
+                                            id,
+                                            &dialog.save,
+                                            cx,
+                                            |host, window, cx| {
+                                                host.tab_navigation =
+                                                    window.last_input_was_keyboard();
+                                                host.pick_file(true, window, cx);
+                                                // A cancelled picker reveals the same confirmation.
+                                                if matches!(
+                                                    host.file_lifecycle.phase(),
+                                                    FilePhase::Picking(FileKind::SaveAs)
+                                                ) && let Some(dialog) = &host.dialog
+                                                {
+                                                    window.focus(&dialog.save, cx);
+                                                }
+                                            },
+                                        ))
+                                    }),
+                            ),
                     ),
             )
     }

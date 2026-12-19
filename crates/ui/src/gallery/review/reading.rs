@@ -1,10 +1,34 @@
 use crate::{Host, Palette, surfaces};
-use gpui::{Context, Div, KeyDownEvent, Pixels, Role, ScrollEvent, Window, div, prelude::*, px};
+use gpui::{
+    Context, Div, KeyDownEvent, Pixels, Role, ScrollEvent, Window, accesskit, div, prelude::*, px,
+};
 use pell_design::BODY_SIZE;
 use pell_views::gallery_review::Example;
+use std::ops::Range;
 
 const LINE_HEIGHT: f32 = 18.;
 const FONT: &str = "monospace";
+
+fn wrapped_slices(text: &str, boundaries: impl IntoIterator<Item = usize>) -> Vec<&str> {
+    // Glyph order may differ from UTF-8 order in bidirectional text.
+    let mut ends: Vec<_> = boundaries
+        .into_iter()
+        .filter(|&end| end > 0 && end < text.len() && text.is_char_boundary(end))
+        .collect();
+    ends.sort_unstable();
+    ends.dedup();
+    ends.push(text.len());
+    let mut start = 0;
+    ends.into_iter()
+        .map(|end| &text[std::mem::replace(&mut start, end)..end])
+        .collect()
+}
+
+fn text_value(value: &str) -> accesskit::Node {
+    let mut node = accesskit::Node::new(Role::Label);
+    node.set_value(value);
+    node
+}
 
 #[derive(Default)]
 pub(super) struct Reader {
@@ -14,6 +38,12 @@ pub(super) struct Reader {
 impl Reader {
     pub(super) fn reset(&mut self) {
         self.first = 0;
+    }
+
+    fn page(&self, lines: usize, rows: usize) -> Range<usize> {
+        let visible = rows.min(lines);
+        let first = self.first.min(lines - visible);
+        first..first + visible
     }
 
     fn move_to(&mut self, movement: Movement, lines: usize, visible: usize) {
@@ -80,48 +110,61 @@ impl Host {
             rows,
             center_line,
         } = text;
-        let value = value.strip_suffix('\n').unwrap_or(value);
-        let mut run = window.text_style().to_run(value.len());
+        let display = value.strip_suffix('\n').unwrap_or(value);
+        let mut run = window.text_style().to_run(display.len());
         run.font = gpui::font(FONT);
-        let lines = window
-            .text_system()
-            .shape_text(
-                value.to_owned().into(),
-                px(BODY_SIZE),
-                &[run],
-                Some(width),
-                None,
-            )
-            .map_or(1, |lines| {
-                lines
-                    .iter()
-                    .map(|line| line.wrap_boundaries().len() + 1)
-                    .sum::<usize>()
-                    .max(1)
-            });
-        let visible = rows.min(lines);
+        let shaped = window.text_system().shape_text(
+            display.to_owned().into(),
+            px(BODY_SIZE),
+            &[run],
+            Some(width),
+            None,
+        );
+        let visual_lines: Vec<_> = match &shaped {
+            Ok(shaped) if !shaped.is_empty() => shaped
+                .iter()
+                .flat_map(|line| {
+                    wrapped_slices(
+                        &line.text,
+                        line.wrap_boundaries().iter().map(|boundary| {
+                            line.runs()[boundary.run_ix].glyphs[boundary.glyph_ix].index
+                        }),
+                    )
+                })
+                .collect(),
+            _ => display.split('\n').collect(),
+        };
+        let lines = visual_lines.len();
         let scene = self.review.as_ref().expect("review scene");
-        let first = scene.reader.first.min(lines - visible);
+        let page = scene.reader.page(lines, rows);
+        let first = page.start;
+        let visible = page.len();
         let epoch = scene.epoch;
-        // Keep a fixed width across shaping and painting. Page the clipped text
-        // by complete line heights. The text node retains the full value.
+        // Only mount the selected whole lines. No translated multi-line layout
+        // can drift against a clipped viewport at fractional display scales.
+        let accessible = text_value(value);
         let viewport = div()
             .id("review-reading")
             .relative()
+            .role(Role::Group)
+            .aria_label(label)
+            .a11y_synthetic_children(move |builder| {
+                let id = builder.synthetic_node_id(0);
+                builder.push_child(id, accessible.clone());
+            })
             .w(width)
-            .h(px(LINE_HEIGHT * visible as f32))
-            .overflow_hidden()
+            .flex()
+            .flex_col()
             .line_height(px(LINE_HEIGHT))
             .font_family(FONT)
             .text_size(px(BODY_SIZE))
-            .child(
+            .children(visual_lines[page].iter().map(|line| {
                 div()
-                    .absolute()
-                    .left_0()
-                    .top(px(-LINE_HEIGHT * first as f32))
-                    .w(width)
-                    .child(gpui::text!(id = "review-text", value.to_owned())),
-            );
+                    .flex_none()
+                    .min_h(px(LINE_HEIGHT))
+                    .whitespace_nowrap()
+                    .child(gpui::Text::new_inaccessible((*line).to_owned().into()))
+            }));
         let header = super::row().justify_between().child(if rows == 1 {
             super::quiet(p, label).line_height(px(16.))
         } else {
@@ -149,8 +192,6 @@ impl Host {
         let key_focus = focus.clone();
         let cue = Example::reading_position(first + 1, first + visible, lines);
         let viewport = viewport
-            .role(Role::Group)
-            .aria_label(label)
             .aria_description(cue.clone())
             .focusable()
             .tab_stop(true)
@@ -225,4 +266,27 @@ fn paging_reaches_the_last_whole_line_and_clamps_after_reflow() {
     assert_eq!(reader.first, 1);
     reader.move_to(Movement::Start, 2, 1);
     assert_eq!(reader.first, 0);
+}
+
+#[test]
+fn end_selects_only_the_tail_of_a_long_wrapped_value() {
+    // Recorded Windows 110 DPI repro: 799 characters over 16 visual rows.
+    // Supply byte boundaries here to exercise selection independently of font fallback.
+    let tail = "TAIL-END-29E.";
+    let value = format!("{}{tail}", "x".repeat(799 - tail.len()));
+    let lines = wrapped_slices(&value, (1..=15).map(|row| row * 52));
+    let mut reader = Reader::default();
+    reader.move_to(Movement::End, lines.len(), 1);
+    assert_eq!(&lines[reader.page(lines.len(), 1)], &[&value[780..]]);
+    assert!(lines[reader.first].ends_with(tail));
+    assert_eq!(text_value(&value).value(), Some(value.as_str()));
+}
+
+#[test]
+fn wrapped_unicode_slices_preserve_the_original_utf8() {
+    let value = "é界🙂e\u{301}尾";
+    let boundaries = [8, 2, 5, 5, 6, 12];
+    let lines = wrapped_slices(value, boundaries);
+    assert_eq!(lines, ["é", "界", "🙂e\u{301}", "尾"]);
+    assert_eq!(lines.concat(), value);
 }

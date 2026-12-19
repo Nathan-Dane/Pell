@@ -1,14 +1,26 @@
-use super::{ButtonKind, Host, Palette, Screen, application, button, heading, surfaces};
+use super::{
+    ButtonKind, Host, Palette, Screen, application, button,
+    modal::decision::{self, DecisionLayout},
+    surfaces,
+};
 use gpui::{
-    Context, Div, FocusHandle, FontWeight, PathBuilder, Role, ScrollHandle, Stateful, Window,
-    canvas, div, point, prelude::*, px, rgb,
+    Context, Div, FocusHandle, FontWeight, Hsla, PathBuilder, Pixels, Role, ScrollHandle, Stateful,
+    Window, canvas, div, point, prelude::*, px, rgb,
 };
 use pell_design::appearance::SurfaceRole;
 use pell_views::operations::{
     Continuation, Decision, FileCommand, FileKind, FilePhase, Transition,
 };
 use pell_views::presentation::{CloseAnswer, CloseRequest, files::labels};
-use std::path::PathBuf;
+use std::{cell::Cell, path::PathBuf, rc::Rc};
+
+const DETAIL_LINE: f32 = 18.;
+const DETAIL_LINES: f32 = 3.;
+
+fn detail_offset(offset: Pixels, lines: f32, limit: Pixels) -> Pixels {
+    let line = (offset.as_f32() / DETAIL_LINE).round();
+    px((line + lines) * DETAIL_LINE).clamp(-limit, px(0.))
+}
 
 pub(super) struct Dialog {
     pub cancel: FocusHandle,
@@ -17,35 +29,29 @@ pub(super) struct Dialog {
     previous: FocusHandle,
     item: (String, &'static str, Option<PathBuf>),
     details: ScrollHandle,
+    wheel_remainder: Rc<Cell<f32>>,
+    layout: DecisionLayout,
 }
 
-// The heading and unsaved state supply the symbol's meaning to assistive technology.
-fn unsaved_symbol(p: Palette) -> impl IntoElement {
+fn glyph(size: f32, ink: Hsla, strokes: &'static [&'static [(f32, f32)]]) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |bounds, (), window, _| {
-            let at = |x, y| bounds.origin + point(px(x), px(y));
-            let mut path = PathBuilder::stroke(px(1.5));
-            path.move_to(at(3., 16.));
-            path.line_to(at(3., 2.));
-            path.line_to(at(10., 2.));
-            path.line_to(at(14., 6.));
-            path.line_to(at(14., 16.));
-            path.close();
-            path.move_to(at(10., 2.));
-            path.line_to(at(10., 6.));
-            path.line_to(at(14., 6.));
-            path.move_to(at(8.5, 8.));
-            path.line_to(at(8.5, 11.));
-            path.move_to(at(8.5, 12.5));
-            path.line_to(at(8.5, 14.));
-            window.paint_path(
-                path.build().expect("fixed document symbol"),
-                rgb(p.theme.warning().rgb),
-            );
+            let scale = size / 24.;
+            let at = |(x, y)| bounds.origin + point(px(x * scale), px(y * scale));
+            let mut path = PathBuilder::stroke(px(1.6 * scale));
+            for stroke in strokes {
+                if let Some((&start, rest)) = stroke.split_first() {
+                    path.move_to(at(start));
+                    for &vertex in rest {
+                        path.line_to(at(vertex));
+                    }
+                }
+            }
+            window.paint_path(path.build().expect("fixed decision symbol"), ink);
         },
     )
-    .size(px(18.))
+    .size(px(size))
     .flex_none()
 }
 
@@ -125,6 +131,8 @@ impl Host {
             previous: window.focused(cx).unwrap_or_else(|| self.focus.clone()),
             item: (name, state, path.map(ToOwned::to_owned)),
             details: ScrollHandle::new(),
+            wheel_remainder: Rc::new(Cell::new(0.)),
+            layout: DecisionLayout::new(window),
         });
         window.focus(&dialog.cancel, cx);
         cx.notify();
@@ -183,26 +191,7 @@ impl Host {
         let decision = self.file_lifecycle.decision().expect("active confirmation");
         let request = decision.request();
         let warning = decision.warning();
-        let (name, state, path) = &dialog.item;
-        let state = *state;
-        let accessible_name = path
-            .as_ref()
-            .map_or_else(|| name.clone(), |path| path.display().to_string());
-        let parent = path
-            .as_deref()
-            .and_then(std::path::Path::parent)
-            .filter(|path| !path.as_os_str().is_empty())
-            .map(|path| path.display().to_string());
-        // Keep the extension visible even when the stem needs several lines.
-        let suffix = path
-            .as_ref()
-            .and_then(|path| path.extension())
-            .map(|extension| format!(".{}", extension.to_string_lossy()))
-            .filter(|suffix| name.ends_with(suffix.as_str()));
-        let stem = suffix
-            .as_ref()
-            .map_or(name.as_str(), |suffix| &name[..name.len() - suffix.len()]);
-        let path_overflows = dialog.details.max_offset().y > px(0.);
+        let details_overflow = dialog.details.max_offset().y > px(0.);
         let source = self.screen.file_source();
         let scope = self.file_scope();
         let can_save = self.files.is_some()
@@ -211,6 +200,7 @@ impl Host {
                 .allows(FileCommand::SaveAs, source, scope);
         let title = request.title(can_save);
         let details = dialog.details.clone();
+        let wheel_remainder = dialog.wheel_remainder.clone();
         let answer_button = |id: &'static str, label: &'static str, answer| {
             let (kind, focus) = match answer {
                 CloseAnswer::Cancel => (ButtonKind::Normal, &dialog.cancel),
@@ -223,11 +213,52 @@ impl Host {
                 kind,
                 focus,
             )
+            .min_h(px(32.))
+            .px_3()
+            .font_weight(FontWeight::SEMIBOLD)
             .child(label);
             self.modal_action(el, id, focus, cx, move |host, window, cx| {
                 host.answer_close(&request, answer, window, cx);
             })
         };
+        let save = can_save.then(|| {
+            let id = "save-before-close";
+            let kind = ButtonKind::Affirmative;
+            let el = super::controls::keyboard_cue(
+                button(false, cx, p, id, labels::SAVE, kind),
+                self.tab_navigation,
+                p,
+                kind,
+                &dialog.save,
+            )
+            .min_h(px(32.))
+            .min_w(px(88.))
+            .px_3()
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(labels::SAVE);
+            self.modal_action(el, id, &dialog.save, cx, |host, window, cx| {
+                host.tab_navigation = window.last_input_was_keyboard();
+                host.pick_file(true, window, cx);
+                // A cancelled picker reveals the same confirmation.
+                if matches!(
+                    host.file_lifecycle.phase(),
+                    FilePhase::Picking(FileKind::SaveAs)
+                ) && let Some(dialog) = &host.dialog
+                {
+                    window.focus(&dialog.save, cx);
+                }
+            })
+        });
+        let footer = decision::footer(
+            answer_button("cancel", CloseRequest::CANCEL, CloseAnswer::Cancel),
+            std::iter::once(answer_button(
+                "discard",
+                CloseRequest::DISCARD,
+                CloseAnswer::Discard,
+            ))
+            .chain(save),
+        );
+
         // GPUI derives AccessKit node IDs from the full element path. A delayed
         // click on a retired Discard must never resolve to the next listener.
         application(("close-dialog", request.id()), p)
@@ -235,13 +266,12 @@ impl Host {
             .flex()
             .items_center()
             .justify_center()
-            .px_4()
-            .pt(px(52.))
-            .pb_4()
+            .p(px(14.))
+            .child(decision::scrim())
             .role(Role::AlertDialog)
             .aria_label(title)
             .aria_description(warning)
-            .when(parent.is_some(), |el| {
+            .when(details_overflow, |el| {
                 el.aria_keyshortcuts("PageUp PageDown Home End")
             })
             .a11y_synthetic_children(|builder| builder.parent_node().set_modal())
@@ -259,15 +289,15 @@ impl Host {
                             return;
                         }
                         let offset = details.offset().y;
-                        let page = details.bounds().size.height;
                         let next = match event.keystroke.key.as_str() {
-                            "pageup" => offset + page,
-                            "pagedown" => offset - page,
+                            "pageup" => detail_offset(offset, DETAIL_LINES, limit),
+                            "pagedown" => detail_offset(offset, -DETAIL_LINES, limit),
                             "home" => px(0.),
                             "end" => -limit,
                             _ => return,
                         };
-                        details.set_offset(point(px(0.), next.clamp(-limit, px(0.))));
+                        wheel_remainder.set(0.);
+                        details.set_offset(point(px(0.), next));
                         window.prevent_default();
                         cx.stop_propagation();
                         cx.notify();
@@ -275,165 +305,163 @@ impl Host {
                 }),
             )
             .child(
-                super::modal::decision_card("decision", p)
-                    .w_full()
-                    .max_w(px(400.))
-                    .max_h_full()
-                    .overflow_hidden()
-                    .gap_3()
-                    .p_4()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .gap_2()
-                            .child(unsaved_symbol(p))
-                            .child(heading(title).min_w_0().text_size(px(19.))),
-                    )
-                    .child(
-                        surfaces::paint(div(), surfaces::recipe(p, SurfaceRole::Card))
-                            .id("affected-document")
-                            .role(Role::Group)
-                            .aria_label(accessible_name)
-                            .aria_description(state)
-                            .flex()
-                            .flex_col()
-                            .min_h_0()
-                            .p_3()
-                            .whitespace_normal()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_none()
-                                    .items_end()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .line_height(px(18.))
-                                    .child(div().min_w_0().line_clamp(4).child(
-                                        gpui::Text::new_inaccessible(stem.to_owned().into()),
-                                    ))
-                                    .when_some(suffix, |row, suffix| {
-                                        row.child(
-                                            div()
-                                                .flex_none()
-                                                .max_w(px(120.))
-                                                .truncate()
-                                                .child(gpui::Text::new_inaccessible(suffix.into())),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .text_color(rgb(p.quiet))
-                                    .child(gpui::Text::new_inaccessible(state.into())),
-                            )
-                            .when_some(parent, |card, parent| {
-                                let scroll = dialog.details.clone();
-                                card.child(
-                                    div()
-                                        .on_children_prepainted(move |_, window, _| {
-                                            if (scroll.max_offset().y > px(0.)) != path_overflows {
-                                                window.request_animation_frame();
-                                            }
-                                        })
-                                        .id("leave-path")
-                                        .mt_1()
-                                        .min_h_0()
-                                        .max_h(px(48.))
-                                        .overflow_y_scroll()
-                                        .track_scroll(&dialog.details)
-                                        .text_size(px(12.))
-                                        .line_height(px(16.))
-                                        .text_color(rgb(p.quiet))
-                                        .child(gpui::Text::new_inaccessible(parent.into())),
-                                )
-                                .when(path_overflows, |card| {
-                                    card.child(
-                                        div()
-                                            .flex_none()
-                                            .text_size(px(12.))
-                                            .text_color(rgb(p.quiet))
-                                            .child(gpui::text!(
-                                                id = "leave-path-cue",
-                                                CloseRequest::SCROLL_PATH
-                                            )),
-                                    )
-                                })
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_color(rgb(p.theme.warning().rgb))
-                            .child(gpui::Text::new_inaccessible(warning.into())),
-                    )
-                    .when(can_save, |card| {
-                        card.child(
-                            div()
-                                .flex_none()
-                                .text_color(rgb(p.quiet))
-                                .child(gpui::text!(id = "save-hint", labels::HINT)),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .flex_wrap()
-                            .justify_between()
-                            .gap_2()
-                            .border_t_1()
-                            .border_color(rgb(p.line))
-                            .pt_2()
-                            .child(answer_button(
-                                "discard",
-                                CloseRequest::DISCARD,
-                                CloseAnswer::Discard,
-                            ))
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap_1()
-                                    .child(answer_button(
-                                        "cancel",
-                                        CloseRequest::CANCEL,
-                                        CloseAnswer::Cancel,
-                                    ))
-                                    .when(can_save, |row| {
-                                        let id = "save-before-close";
-                                        let label = labels::SAVE;
-                                        let kind = ButtonKind::Affirmative;
-                                        let el = super::controls::keyboard_cue(
-                                            button(false, cx, p, id, label, kind),
-                                            self.tab_navigation,
-                                            p,
-                                            kind,
-                                            &dialog.save,
-                                        )
-                                        .child(label);
-                                        row.child(self.modal_action(
-                                            el,
-                                            id,
-                                            &dialog.save,
-                                            cx,
-                                            |host, window, cx| {
-                                                host.tab_navigation =
-                                                    window.last_input_was_keyboard();
-                                                host.pick_file(true, window, cx);
-                                                // A cancelled picker reveals the same confirmation.
-                                                if matches!(
-                                                    host.file_lifecycle.phase(),
-                                                    FilePhase::Picking(FileKind::SaveAs)
-                                                ) && let Some(dialog) = &host.dialog
-                                                {
-                                                    window.focus(&dialog.save, cx);
-                                                }
-                                            },
-                                        ))
-                                    }),
-                            ),
-                    ),
+                dialog
+                    .layout
+                    .shell("decision", p)
+                    .child(decision::attention_heading(
+                        p,
+                        title,
+                        warning,
+                        can_save.then_some(labels::HINT),
+                        glyph(
+                            24.,
+                            surfaces::color(p.theme.warning()),
+                            &[
+                                &[(14., 4.), (5., 4.), (5., 20.), (14., 20.)],
+                                &[(11., 12.), (21., 12.)],
+                                &[(17., 8.), (21., 12.), (17., 16.)],
+                            ],
+                        ),
+                    ))
+                    .child(affected_item(p, dialog, details_overflow))
+                    .child(footer),
             )
     }
+}
+
+fn affected_item(p: Palette, dialog: &Dialog, details_overflow: bool) -> Stateful<Div> {
+    let (name, state, path) = &dialog.item;
+    let accessible_name = path
+        .as_ref()
+        .map_or_else(|| name.clone(), |path| path.display().to_string());
+    let parent = path
+        .as_deref()
+        .and_then(std::path::Path::parent)
+        .filter(|path| !path.as_os_str().is_empty())
+        .map(|path| path.display().to_string());
+    let layout_scroll = dialog.details.clone();
+    let wheel_scroll = dialog.details.clone();
+    let wheel_remainder = dialog.wheel_remainder.clone();
+    let text = div()
+        .on_children_prepainted(move |_, window, _| {
+            if (layout_scroll.max_offset().y > px(0.)) != details_overflow {
+                window.request_animation_frame();
+            }
+        })
+        .id("leave-details")
+        .flex()
+        .flex_col()
+        .w_full()
+        .max_h(px(DETAIL_LINES * DETAIL_LINE))
+        .overflow_hidden()
+        .track_scroll(&dialog.details)
+        .on_scroll(move |event, window, cx| {
+            let limit = wheel_scroll.max_offset().y;
+            if limit == px(0.) {
+                return;
+            }
+            // Accumulate trackpad input, but move in full lines so neither
+            // edge of the capped viewport cuts through the text.
+            let delta = event.delta.pixel_delta(px(DETAIL_LINE)).y.as_f32();
+            let total = wheel_remainder.get() + delta;
+            let steps = (total / DETAIL_LINE).trunc();
+            let offset = wheel_scroll.offset().y;
+            let next = if steps == 0. {
+                offset
+            } else {
+                detail_offset(offset, steps, limit)
+            };
+            let remainder = if next == px(0.) && total > 0. || next == -limit && total < 0. {
+                0.
+            } else {
+                total - steps * DETAIL_LINE
+            };
+            wheel_remainder.set(remainder);
+            if next != offset {
+                wheel_scroll.set_offset(point(px(0.), next));
+                window.refresh();
+            }
+            cx.stop_propagation();
+        })
+        .whitespace_normal()
+        .line_height(px(DETAIL_LINE))
+        .child(
+            div()
+                .flex_none()
+                .text_size(px(14.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(gpui::Text::new_inaccessible(name.clone().into())),
+        )
+        .when_some(parent, |el, parent| {
+            el.child(
+                div()
+                    .flex_none()
+                    .text_size(px(12.))
+                    .text_color(rgb(p.quiet))
+                    .child(gpui::Text::new_inaccessible(parent.into())),
+            )
+        });
+
+    surfaces::paint(div(), surfaces::recipe(p, SurfaceRole::Card))
+        .id("affected-document")
+        .role(Role::Group)
+        .aria_label(accessible_name)
+        .aria_description(*state)
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(10.))
+        .p_3()
+        .child(glyph(
+            19.,
+            rgb(p.quiet).into(),
+            &[
+                &[
+                    (5., 21.),
+                    (5., 3.),
+                    (13., 3.),
+                    (19., 9.),
+                    (19., 21.),
+                    (5., 21.),
+                ],
+                &[(13., 3.), (13., 9.), (19., 9.)],
+                &[(8., 13.), (15., 13.)],
+                &[(8., 17.), (13., 17.)],
+            ],
+        ))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .child(text)
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .line_height(px(DETAIL_LINE))
+                        .text_color(rgb(p.quiet))
+                        .child(gpui::Text::new_inaccessible((*state).into())),
+                )
+                .when(details_overflow, |el| {
+                    el.child(
+                        div()
+                            .text_size(px(12.))
+                            .line_height(px(DETAIL_LINE))
+                            .text_color(rgb(p.quiet))
+                            .child(gpui::text!(
+                                id = "leave-details-cue",
+                                CloseRequest::SCROLL_DETAILS
+                            )),
+                    )
+                }),
+        )
+}
+
+#[test]
+fn detail_paging_realigns_after_reaching_a_fractionally_snapped_end() {
+    let end = px(89.75);
+    assert_eq!(detail_offset(px(0.), -6., end), -end);
+    assert_eq!(detail_offset(-end, 3., end), px(-36.));
+    assert_eq!(detail_offset(px(-36.), 3., end), px(0.));
 }

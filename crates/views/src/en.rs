@@ -20,10 +20,9 @@ pub const SAVE_BEFORE_NEW: &str = "Save before starting a new note?";
 pub const SAVE_BEFORE_OPEN: &str = "Save before opening another file?";
 pub const DISCARD_UNSAVED_CHANGES: &str = "Discard unsaved changes?";
 pub const CLOSE_WARNING: &str = "Discarding edits permanently loses your unsaved changes.";
-pub const DISCARD_EDITS: &str = "Discard edits";
 pub const UNSAVED_EDITS: &str = "Unsaved changes";
 pub const TEMPORARY_COPY: &str = "Temporary copy · Unsaved changes";
-pub const SCROLL_LEAVE_PATH: &str = "Scroll path · Page Up / Page Down";
+pub const SCROLL_LEAVE_DETAILS: &str = "Scroll file details · Page Up / Page Down";
 pub const CANCEL: &str = "Cancel";
 pub const DISCARD: &str = "Discard";
 

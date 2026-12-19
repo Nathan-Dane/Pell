@@ -193,6 +193,27 @@ fn new_retains_a_short_relative_filename_and_its_native_path() {
 }
 
 #[test]
+fn leave_identity_preserves_a_long_stem_tail_and_extension() {
+    let parent = Path::new("notes").join("archive".repeat(20));
+    let stem = "survey".repeat(24);
+    let extension = "draft".repeat(18);
+
+    for tail in ["east", "west"] {
+        let filename = format!("{stem}-{tail}.{extension}");
+        let path = parent.join(&filename);
+        let Some(Opened::Editable(mut p)) = FILES.open(path.clone()) else {
+            panic!("current document");
+        };
+        edit(&mut p);
+        let request = p.request_close().expect("dirty document");
+        assert_eq!(
+            p.close_item(&request),
+            Some((filename, "Unsaved changes", Some(path.as_path())))
+        );
+    }
+}
+
+#[test]
 fn editable_leave_without_save_asks_about_discard() {
     let mut p = Presenter::untitled();
     edit(&mut p);

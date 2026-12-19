@@ -66,8 +66,8 @@ impl CloseRequest {
         en::CLOSE_WARNING
     }
     pub const CANCEL: &str = en::CANCEL;
-    pub const DISCARD: &str = en::DISCARD_EDITS;
-    pub const SCROLL_PATH: &str = en::SCROLL_LEAVE_PATH;
+    pub const DISCARD: &str = en::DISCARD;
+    pub const SCROLL_DETAILS: &str = en::SCROLL_LEAVE_DETAILS;
 }
 
 impl Presenter {

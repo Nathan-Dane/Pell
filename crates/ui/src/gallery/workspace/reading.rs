@@ -1,4 +1,4 @@
-use super::{Action, FindControl, Key, Scene, docs};
+use super::{Action, FindControl, Scene, docs};
 use gpui::{
     Bounds, Canvas, ClickEvent, Div, HighlightStyle, MouseButton, Pixels, ScrollHandle, Stateful,
     StyledText, TextLayout, UnderlineStyle, canvas, div, fill, point, prelude::*, px, rgb,

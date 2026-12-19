@@ -4,7 +4,7 @@ use pell_views::{
         FileLifecycle, FilePhase, FileSource::Document, PickerCompletion, Transition,
     },
     presentation::{
-        Inspection, Presenter, SourceCommand, SourcePage, SourceSpan,
+        CloseAnswer, Inspection, Presenter, SourceCommand, SourcePage, SourceSpan,
         files::{CheckedFiles, DiskVersion, Files, Opened, labels},
     },
 };
@@ -334,6 +334,12 @@ fn permission_failure_and_late_success_preserve_decision_and_undo_baseline() {
     assert_eq!(p.save_status(), labels::MODIFIED);
     let written = DISK.with_borrow(|disk| disk.probe(Path::new("bound")).expect("saved version"));
     assert_eq!(written.text(), captured);
+    // History commands remain unavailable until the leave decision is dismissed.
+    let pending = flow.take_decision().expect("pending New");
+    assert!(matches!(
+        pending.answer(&mut p, request, CloseAnswer::Cancel),
+        Transition::Stay
+    ));
     p.source_command(&p.source_input().expect("source"), SourceCommand::Undo)
         .expect("undo");
     assert_eq!(p.save_status(), labels::CLEAN);

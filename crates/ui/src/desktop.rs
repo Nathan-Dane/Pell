@@ -28,13 +28,18 @@ pub(super) struct Tabs {
     recent: Vec<PathBuf>,
     epoch: u64,
     pub menu: Option<Menu>,
-    pub closing_one: bool,
+    closing_one: bool,
+    return_tab: Option<usize>,
+    pending: Vec<usize>,
     pub pristine: bool,
 }
 
 impl Tabs {
-    pub fn deliver_page(&mut self, slot: usize, response: Delivery) {
-        if let Some(tab) = self.others.get_mut(slot - usize::from(slot > self.active))
+    pub fn deliver_page(&mut self, ticket: u64, response: Delivery) {
+        if let Some(tab) = self
+            .others
+            .iter_mut()
+            .find(|t| matches!(&t.screen,Screen::Inspection(i) if i.page_id()==ticket))
             && let Screen::Inspection(i) = &mut tab.screen
             && i.deliver(response)
         {
@@ -153,27 +158,40 @@ impl Host {
         self.mounted(window, cx);
     }
 
+    pub(super) fn begin_window_close(&mut self) {
+        self.tabs.closing_one = false;
+        self.tabs.return_tab = Some(self.tabs.active);
+        self.tabs.pending = (0..=self.tabs.others.len())
+            .rev()
+            .filter(|&i| i != self.tabs.active && self.tab_screen(i).dirty())
+            .collect();
+    }
+
     pub(super) fn finish_desktop_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let one = std::mem::take(&mut self.tabs.closing_one);
-        if self.tabs.others.is_empty() {
-            pell_platform::close(window);
-            return;
-        }
-        let next = if one {
-            self.tabs.active.min(self.tabs.others.len() - 1)
-        } else if let Some(i) = self.tabs.others.iter().position(|t| t.screen.dirty()) {
-            i
+        if std::mem::take(&mut self.tabs.closing_one) && !self.tabs.others.is_empty() {
+            let next = self.tabs.active.min(self.tabs.others.len() - 1);
+            self.end_input(window, cx);
+            let mut next_tab = self.tabs.others.remove(next);
+            self.exchange(&mut next_tab);
+            self.tabs.active = next;
+            self.mounted(window, cx);
+        } else if let Some(slot) = self.tabs.pending.pop() {
+            self.switch_tab(slot, window, cx);
+            self.request_leave(Continuation::Close, None, window, cx);
         } else {
             pell_platform::close(window);
-            return;
-        };
-        self.end_input(window, cx);
-        let mut next_tab = self.tabs.others.remove(next);
-        self.exchange(&mut next_tab);
-        self.tabs.active = next;
-        self.mounted(window, cx);
-        if !one {
-            self.request_leave(Continuation::Close, None, window, cx);
+        }
+    }
+
+    pub(super) fn cancel_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.tabs.pending.clear();
+        self.tabs.closing_one = false;
+        if let Some(slot) = self.tabs.return_tab.take() {
+            self.switch_tab(slot, window, cx);
+        } else if matches!(self.screen, Screen::Example(_)) {
+            self.focus_editor(window, cx);
+        } else {
+            window.focus(&self.focus, cx);
         }
     }
 
@@ -236,6 +254,37 @@ impl Host {
         name
     }
 
+    pub(super) fn start_open(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.panel.is_none() {
+            self.begin_panel(
+                FileMenu::leading(self.chrome(window).show_identity),
+                window,
+                cx,
+            );
+        }
+        if let Some(files) = self.files
+            && let Some(picker) = self
+                .file_lifecycle
+                .start_picker(FileKind::Open, self.screen.file_source())
+            && let Some(PickerCompletion::Job(job)) = self.file_lifecycle.picked(
+                picker,
+                self.screen.file_source(),
+                Ok::<_, ()>(Some(path)),
+            )
+        {
+            if let Some(panel) = &self.panel {
+                window.focus(&panel.focus, cx);
+            }
+            self.spawn_file(job, files, window, cx);
+        } else {
+            self.cancel_panel(window, cx);
+        }
+    }
     fn activate_desktop(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         if let Action::Page(page) = action {
             self.show_desktop_menu(page, window, cx);
@@ -248,20 +297,9 @@ impl Host {
                 self.run_file(target, cmd, window, cx);
                 return;
             }
-            Action::Open(ref path) => {
-                if let Some(files) = self.files
-                    && let Some(picker) = self
-                        .file_lifecycle
-                        .start_picker(FileKind::Open, self.screen.file_source())
-                    && let Some(PickerCompletion::Job(job)) = self.file_lifecycle.picked(
-                        picker,
-                        self.screen.file_source(),
-                        Ok::<_, ()>(Some(path.clone())),
-                    )
-                {
-                    self.spawn_file(job, files, window, cx);
-                    return;
-                }
+            Action::Open(path) => {
+                self.start_open(path, window, cx);
+                return;
             }
             Action::Page(_) => unreachable!(),
             _ => {}
@@ -587,7 +625,7 @@ impl Host {
                 let w = if all {
                     ((available - 46.) / count as f32 - 2.).min(168.)
                 } else {
-                    (available - 78.).min(168.)
+                    (available - 80.).min(168.)
                 };
                 for (i, label) in labels.into_iter().enumerate() {
                     if !all && i != active {
@@ -622,8 +660,9 @@ impl Host {
                 );
                 consumed += 34.;
             }
-            used = left + px(consumed);
-            header = header.child(strip);
+            let x = centered_strip(width, left, end, px(consumed));
+            used = x + px(consumed);
+            header = header.child(strip.ml(x - left));
         }
         let native_edge = match self.caption {
             pell_platform::Caption::Overlay { right, .. } => width - right,
@@ -638,5 +677,62 @@ impl Host {
             results_cover_caption: false,
         });
         root.child(header)
+    }
+}
+
+fn centered_strip(
+    width: gpui::Pixels,
+    left: gpui::Pixels,
+    right: gpui::Pixels,
+    strip: gpui::Pixels,
+) -> gpui::Pixels {
+    ((width - strip) * 0.5).min(right - strip).max(left)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn strip_centers_and_clears_the_file_button() {
+        assert_eq!(
+            centered_strip(px(1400.), px(108.), px(1200.), px(380.)),
+            px(510.)
+        );
+        assert_eq!(
+            centered_strip(px(430.), px(90.), px(266.), px(170.)),
+            px(96.)
+        );
+    }
+
+    #[test]
+    fn closing_a_previous_tab_does_not_strand_the_reader() {
+        use pell_views::presentation::{Inspection, SourcePage, SourceSpan};
+        let mut reader = Inspection::new(|_| {
+            Ok(SourcePage {
+                offset: 0,
+                editable: None,
+                spans: vec![SourceSpan::Text("ready".into())],
+                more: false,
+            })
+        });
+        let ticket = reader.page_id();
+        let reply = reader.take_read().expect("page").execute();
+        let parked = |screen| Parked {
+            screen,
+            scroll: ScrollHandle::new(),
+            viewport: Default::default(),
+            failure: None,
+        };
+        let mut tabs = Tabs::default();
+        tabs.others.push(parked(Screen::Example(
+            pell_views::presentation::Presenter::untitled(),
+        )));
+        tabs.others.push(parked(Screen::Inspection(reader)));
+        tabs.others.remove(0);
+        tabs.deliver_page(ticket, reply);
+        let Screen::Inspection(reader) = &tabs.others[0].screen else {
+            panic!("reader")
+        };
+        assert_eq!(reader.present().spans, &[SourceSpan::Text("ready".into())]);
     }
 }

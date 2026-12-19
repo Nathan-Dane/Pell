@@ -116,22 +116,23 @@ enum Screen {
 
 use pell_views::presentation::files::Files;
 
-pub fn desktop(files: Files, initial: Option<pell_views::presentation::files::Opened>) {
-    let screen = initial.map_or_else(
-        || Screen::Example(Presenter::untitled()),
-        |opened| match opened {
-            pell_views::presentation::files::Opened::Editable(p) => Screen::Example(p),
-            pell_views::presentation::files::Opened::ReadOnly(i) => Screen::Inspection(i),
-        },
+pub fn desktop(files: Files, initial: Option<std::path::PathBuf>) {
+    let presenter = Presenter::untitled();
+    launch(
+        presenter.title(),
+        Screen::Example(presenter),
+        Some((files, initial)),
+        None,
     );
-    let title = match &screen {
-        Screen::Example(p) => p.title(),
-        Screen::Inspection(i) => i.present().title,
-    };
-    launch(title, screen, Some(files), None);
 }
 
-fn launch(title: &'static str, screen: Screen, files: Option<Files>, scene: Option<GalleryScene>) {
+fn launch(
+    title: &'static str,
+    screen: Screen,
+    desktop: Option<(Files, Option<std::path::PathBuf>)>,
+    scene: Option<GalleryScene>,
+) {
+    let (files, initial) = desktop.map_or((None, None), |(files, path)| (Some(files), path));
     pell_platform::run(title, move |window, cx: &mut Context<Host>| {
         if files.is_some()
             || matches!(&screen, Screen::Example(presenter) if presenter.is_editable())
@@ -193,7 +194,11 @@ fn launch(title: &'static str, screen: Screen, files: Option<Files>, scene: Opti
         }
         host.tabs.pristine = matches!(&host.screen,Screen::Example(p) if p.destination().is_none());
         host.remember_current();
-        host.schedule_read(cx);
+        if let Some(path) = initial {
+            host.start_open(path, window, cx);
+        } else {
+            host.schedule_read(cx);
+        }
         host
     });
 }

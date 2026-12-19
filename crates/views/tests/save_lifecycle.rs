@@ -498,8 +498,7 @@ fn alias_of_another_open_tab_cannot_receive_a_write() {
     let mut flow = FileLifecycle::default();
     flow.open_menu();
     let job = select(&mut flow, &p, "OTHER");
-    let (delivery, slot) = job.execute_with_tabs(FILES, 1, &tabs);
-    assert_eq!(slot, Some(0));
+    let delivery = job.execute_with_tabs(FILES, 1, &tabs);
     assert!(matches!(
         flow.deliver_document(delivery, &mut p),
         Some(FileCompletion::Failed)
@@ -516,7 +515,11 @@ fn alias_of_another_open_tab_cannot_receive_a_write() {
     else {
         panic!("selected")
     };
-    let (_, slot) = job.execute_with_tabs(FILES, 1, &tabs);
-    assert_eq!(slot, Some(1));
+    DISK.with_borrow_mut(|d| d.files.clear());
+    let delivery = job.execute_with_tabs(FILES, 1, &tabs);
+    assert!(matches!(
+        flow.deliver_document(delivery, &mut p),
+        Some(FileCompletion::Activate(1))
+    ));
     assert!(p.draft().expect("still open").text().contains("edit"));
 }

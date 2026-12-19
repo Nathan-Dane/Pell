@@ -767,21 +767,13 @@ impl Host {
         let active = self.tabs.active;
         let job = cx.background_spawn(async move { job.execute_with_tabs(files, active, &paths) });
         cx.spawn_in(window, async move |host, cx| {
-            let (result, existing) = job.await;
-            let _ = host.update_in(cx, |host, window, cx| {
-                host.file_result(result, existing, window, cx)
-            });
+            let result = job.await;
+            let _ = host.update_in(cx, |host, window, cx| host.file_result(result, window, cx));
         })
         .detach();
     }
 
-    fn file_result(
-        &mut self,
-        delivery: FileDelivery,
-        existing: Option<usize>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn file_result(&mut self, delivery: FileDelivery, window: &mut Window, cx: &mut Context<Self>) {
         let result = match &mut self.screen {
             Screen::Example(p) => self.file_lifecycle.deliver_document(delivery, p),
             Screen::Inspection(i) => self.file_lifecycle.deliver_inspection(delivery, i),
@@ -806,11 +798,11 @@ impl Host {
             }
             FileCompletion::Opened(next) => {
                 self.panel = None;
-                if let Some(slot) = existing {
-                    self.switch_tab(slot, window, cx);
-                } else {
-                    self.add_document(next, window, cx);
-                }
+                self.add_document(next, window, cx);
+            }
+            FileCompletion::Activate(slot) => {
+                self.panel = None;
+                self.switch_tab(slot, window, cx);
             }
             FileCompletion::Saved => {
                 self.remember_current();

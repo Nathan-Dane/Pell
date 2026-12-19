@@ -54,6 +54,7 @@ pub enum PickerCompletion {
 
 #[must_use]
 pub enum FileCompletion {
+    Activate(usize),
     Failed,
     Opened(Opened),
     Saved,
@@ -272,6 +273,7 @@ impl FileLifecycle {
             unreachable!("only accepted file work can deliver a result");
         };
         let completion = match result {
+            Ok(DeliveryOutcome::Activate(slot)) => Ok(FileCompletion::Activate(slot)),
             Ok(DeliveryOutcome::Finished(FileOutcome::Read(opened))) => {
                 Ok(FileCompletion::Opened(opened))
             }

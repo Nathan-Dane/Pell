@@ -74,14 +74,14 @@ impl Host {
         let Some(effect) = session.take_read() else {
             return;
         };
-        let tab = self.tabs.active;
+        let ticket = session.page_id();
         let pending = cx.background_spawn(async move { effect.execute() });
         cx.spawn(async move |host, cx| {
             let response = pending.await;
             // Closing the window drops the host and its pending result.
             let _ = host.update(cx, |host, cx| {
-                if tab != host.tabs.active {
-                    host.tabs.deliver_page(tab, response);
+                if !matches!(&host.screen,Screen::Inspection(i) if i.page_id()==ticket) {
+                    host.tabs.deliver_page(ticket, response);
                     return;
                 }
                 if let Screen::Inspection(session) = &mut host.screen

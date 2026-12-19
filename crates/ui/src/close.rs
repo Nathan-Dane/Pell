@@ -115,7 +115,7 @@ impl Host {
             self.request_leave(Continuation::Close, None, window, cx);
             return;
         }
-        self.tabs.closing_one = false;
+        self.begin_window_close();
         self.file_lifecycle.dismiss();
         self.modal_press = None;
         self.press = None;
@@ -231,7 +231,9 @@ impl Host {
             Transition::Stay => {
                 self.file_lifecycle.dismiss();
                 self.tab_navigation = window.last_input_was_keyboard();
-                if replacement && presenter.source_input().is_some() {
+                if self.files.is_some() && !replacement {
+                    self.cancel_window_close(window, cx);
+                } else if replacement && presenter.source_input().is_some() {
                     self.focus_editor(window, cx);
                 } else {
                     self.focus_control(&dialog.previous, window, cx);

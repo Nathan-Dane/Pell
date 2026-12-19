@@ -246,6 +246,7 @@ struct WriteJob {
 }
 
 enum Completed {
+    Activate(ReadSource, usize),
     Read(ReadSource, Result<Opened, FileError>),
     Write(WriteJob, WriteResult, Option<WriteLease>),
 }
@@ -256,6 +257,7 @@ pub enum FileOutcome {
 }
 
 enum DeliveryOutcome {
+    Activate(usize),
     Finished(FileOutcome),
     Review(FileReview),
 }
@@ -448,7 +450,7 @@ impl FileJob {
     }
 
     pub fn execute(self, files: Files) -> FileDelivery {
-        self.execute_with_tabs(files, 0, &[]).0
+        self.execute_with_tabs(files, 0, &[])
     }
 
     /// The caller holds tab order fixed until delivery. Resolve aliases on the
@@ -458,7 +460,7 @@ impl FileJob {
         files: Files,
         active: usize,
         tabs: &[(usize, PathBuf)],
-    ) -> (FileDelivery, Option<usize>) {
+    ) -> FileDelivery {
         let existing = tabs.iter().find_map(|(slot, path)| {
             (path == &self.path
                 || files
@@ -467,9 +469,12 @@ impl FileJob {
             .then_some(*slot)
         });
         let result = match self.operation {
-            JobOperation::Read(source) => {
-                Completed::Read(source, files.open(self.path.clone()).ok_or(FileError::Read))
-            }
+            JobOperation::Read(source) => match existing {
+                Some(slot) => Completed::Activate(source, slot),
+                None => {
+                    Completed::Read(source, files.open(self.path.clone()).ok_or(FileError::Read))
+                }
+            },
             JobOperation::Write(job) => {
                 let lease = job.draft.try_write();
                 let result = if existing.is_some_and(|slot| slot != active) {
@@ -482,14 +487,11 @@ impl FileJob {
                 Completed::Write(job, result, lease)
             }
         };
-        (
-            FileDelivery {
-                id: self.id,
-                path: self.path,
-                result,
-            },
-            existing,
-        )
+        FileDelivery {
+            id: self.id,
+            path: self.path,
+            result,
+        }
     }
 }
 
@@ -593,7 +595,7 @@ impl WriteJob {
 impl FileDelivery {
     fn kind(&self) -> FileKind {
         match self.result {
-            Completed::Read(..) => FileKind::Open,
+            Completed::Read(..) | Completed::Activate(..) => FileKind::Open,
             Completed::Write(ref job, ..) => job.kind,
         }
     }
@@ -608,6 +610,7 @@ impl FileDelivery {
     ) -> Option<Result<FileOutcome, FileError>> {
         self.finish_for_lifecycle(id, path, current)
             .map(|result| match result? {
+                DeliveryOutcome::Activate(_) => Err(FileError::Stale),
                 DeliveryOutcome::Finished(outcome) => Ok(outcome),
                 DeliveryOutcome::Review(review) => Err(review.error()),
             })
@@ -626,6 +629,9 @@ impl FileDelivery {
             return Some(Err(FileError::Stale));
         }
         Some(match self.result {
+            Completed::Activate(source, slot) if source.matches(current) => {
+                Ok(DeliveryOutcome::Activate(slot))
+            }
             Completed::Read(source, result) if source.matches(current) => {
                 result.map(|opened| DeliveryOutcome::Finished(FileOutcome::Read(opened)))
             }

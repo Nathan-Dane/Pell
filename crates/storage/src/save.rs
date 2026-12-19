@@ -341,7 +341,7 @@ fn check_file(file: &File) -> io::Result<Metadata> {
 }
 
 #[cfg(unix)]
-type Access = (u32, u32, u32);
+type Access = (u32, u32, u32, u32);
 #[cfg(not(unix))]
 type Access = bool;
 
@@ -349,7 +349,11 @@ fn access(metadata: &Metadata) -> Access {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        (metadata.mode(), metadata.uid(), metadata.gid())
+        #[cfg(target_os = "macos")]
+        let flags = std::os::macos::fs::MetadataExt::st_flags(metadata);
+        #[cfg(not(target_os = "macos"))]
+        let flags = 0;
+        (metadata.mode(), metadata.uid(), metadata.gid(), flags)
     }
     #[cfg(not(unix))]
     metadata.permissions().readonly()
@@ -366,6 +370,8 @@ fn preserve_permissions(file: &File, metadata: &Metadata) -> io::Result<()> {
             fchown(file, owner, group)?;
         }
     }
+    #[cfg(target_os = "macos")]
+    pell_file_metadata::preserve_flags(file, access(metadata).3)?;
     file.set_permissions(metadata.permissions())
 }
 
@@ -834,11 +840,13 @@ mod tests {
             fsetxattr(&file, name, value, XattrFlags::empty())?;
         }
         let original = mac_attributes(&file)?;
+        let original_flags = access(&file.metadata()?).3;
         let before = probe(&path)?;
         let saved = replace(&path, &before, "new\r\n")?;
         assert_eq!(fs::read(&path)?, b"new\r\n");
         assert_eq!(mac_attributes(&open_regular(&path, false)?)?, original);
         assert_eq!(probe(&path)?.attributes, saved.attributes);
+        assert_eq!(access(&path.metadata()?).3, original_flags);
         Ok(())
     }
 

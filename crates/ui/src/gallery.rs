@@ -57,8 +57,7 @@ impl Host {
         else {
             unreachable!("Controls requires a gallery presentation");
         };
-        let gallery = self
-            .patterns
+        self.patterns
             .get_or_insert_with(|| Box::new(patterns::Gallery::new(cx)));
         if self.showing_pattern() {
             return self.gallery_pattern(p, window, cx);

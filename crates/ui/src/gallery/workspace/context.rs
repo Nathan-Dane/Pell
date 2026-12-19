@@ -790,12 +790,12 @@ impl Scene<'_, '_> {
             px(16.)
         };
         let metadata = [
-            origin.as_deref(),
-            (file && !recovered).then_some(en::SAMPLE_ORIGIN),
-            state,
+            origin,
+            (file && !recovered).then(|| en::SAMPLE_ORIGIN.to_owned()),
+            state.map(str::to_owned),
         ];
         let metadata_height = metadata
-            .into_iter()
+            .iter()
             .flatten()
             .map(|line| {
                 menu_text_height(window, line, label_width, px(16.), 12., FontWeight::NORMAL)

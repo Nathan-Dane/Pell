@@ -1,10 +1,14 @@
 //! Native bindings for the Controls gallery's synthetic decisions.
 mod card;
 use self::reveal_control as reveal_child;
-use crate::{ButtonKind, ControlId, Host, Palette, button, controls, island, modal};
+use crate::{
+    ButtonKind, ControlId, Host, Palette, button, controls,
+    field::{Event as FieldEvent, TextField},
+    island, modal,
+};
 use gpui::{
-    Bounds, Context, Div, FocusHandle, KeyDownEvent, Pixels, ScrollHandle, Size, Stateful, Window,
-    div, prelude::*, px,
+    Bounds, Context, Div, Entity, FocusHandle, KeyDownEvent, Pixels, ScrollHandle, Size, Stateful,
+    Window, div, prelude::*, px,
 };
 use pell_views::patterns::{Action, Decision, Example, Sample, State, View};
 use std::collections::HashMap;
@@ -14,6 +18,7 @@ pub(crate) enum Key {
     Control(ControlId),
     Launcher(usize),
     Choice(Action),
+    CopyName,
 }
 
 pub(crate) struct Gallery {
@@ -27,6 +32,8 @@ pub(crate) struct Gallery {
     pub(super) launch_scroll: ScrollHandle,
     scroll: ScrollHandle,
     comparison_roomy: bool,
+    copy_name: Option<Entity<TextField>>,
+    copy_name_error: bool,
 }
 
 impl Gallery {
@@ -44,6 +51,8 @@ impl Gallery {
             launch_scroll: ScrollHandle::new(),
             scroll: ScrollHandle::new(),
             comparison_roomy: false,
+            copy_name: None,
+            copy_name_error: false,
         }
     }
 
@@ -56,7 +65,13 @@ impl Gallery {
     }
 
     pub(crate) fn default_focus(&self) -> Option<&FocusHandle> {
-        self.handles.get(&Key::Choice(self.view()?.preferred_focus))
+        let view = self.view()?;
+        let key = if view.proposed_copy_name.is_some() {
+            Key::CopyName
+        } else {
+            Key::Choice(view.preferred_focus)
+        };
+        self.handles.get(&key)
     }
 
     // Leave wheel scrolling alone until the focused control or scrollport changes.
@@ -84,6 +99,24 @@ impl Gallery {
 }
 
 impl Host {
+    pub(crate) fn pattern_field_focused(&self, window: &Window) -> bool {
+        self.patterns
+            .as_ref()
+            .and_then(|gallery| gallery.handles.get(&Key::CopyName))
+            .is_some_and(|focus| focus.is_focused(window))
+    }
+
+    pub(crate) fn leave_pattern_field(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pattern_field_focused(window)
+            && let Some(field) = self
+                .patterns
+                .as_ref()
+                .and_then(|gallery| gallery.copy_name.as_ref())
+        {
+            field.update(cx, TextField::end_input);
+        }
+    }
+
     pub(crate) fn showing_pattern(&self) -> bool {
         self.patterns.as_ref().is_some_and(|g| g.active.is_some())
     }
@@ -101,10 +134,11 @@ impl Host {
         let Some(view) = gallery.comparison_view(roomy_comparison(window.viewport_size())) else {
             return;
         };
-        if !view
-            .choices
-            .iter()
-            .any(|choice| choice.decision.id() == decision.id())
+        if !gallery.examples[index].is_current(decision)
+            || !view
+                .choices
+                .iter()
+                .any(|choice| choice.decision.id() == decision.id())
         {
             return;
         }
@@ -113,7 +147,20 @@ impl Host {
         } else {
             None
         };
-        if !gallery.examples[index].activate(decision) {
+        if decision.id() == Action::SaveCopy {
+            let Some(name) = gallery
+                .copy_name
+                .as_ref()
+                .and_then(|field| field.read(cx).submittable())
+            else {
+                return;
+            };
+            if !gallery.examples[index].submit_copy(decision, name) {
+                gallery.copy_name_error = true;
+                cx.notify();
+                return;
+            }
+        } else if !gallery.examples[index].activate(decision) {
             return;
         }
         if let Some(row) = row {
@@ -131,6 +178,11 @@ impl Host {
         let gallery = self.patterns.as_mut().expect("gallery transition");
         // Retire native hit targets and AccessKit paths even for identical retry failures.
         gallery.serial += 1;
+        if let Some(field) = gallery.copy_name.take() {
+            field.update(cx, |field, cx| field.retire(window, cx));
+            gallery.handles.remove(&Key::CopyName);
+        }
+        gallery.copy_name_error = false;
         self.modal_press = None;
         gallery.last_focus = None;
         let retry_slot = matches!(previous, Some((Action::SaveAs | Action::RetryRead, _)));
@@ -155,7 +207,57 @@ impl Host {
                     .entry(Key::Choice(choice.decision.id()))
                     .or_insert_with(|| cx.focus_handle().tab_stop(true));
             }
-            Key::Choice(next_focus(&view, previous, gallery.discard_row))
+            if let Some(proposed) = view.proposed_copy_name {
+                use pell_views::presentation::{COPY_NAME_BYTES, field::Field};
+                let model = Field::new(proposed, COPY_NAME_BYTES).expect("bounded sample name");
+                let field = cx.new(|cx| TextField::new(model, window, cx));
+                let save = view
+                    .choices
+                    .iter()
+                    .find(|choice| choice.decision.id() == Action::SaveCopy)
+                    .expect("copy choice")
+                    .decision
+                    .clone();
+                let back = view.choices[0].decision.clone();
+                let serial = gallery.serial;
+                cx.subscribe_in(&field, window, move |host, emitter, event, window, cx| {
+                    let Some(gallery) = host
+                        .patterns
+                        .as_mut()
+                        .filter(|gallery| gallery.serial == serial)
+                    else {
+                        return;
+                    };
+                    match event {
+                        FieldEvent::Change(value) => {
+                            if gallery.copy_name_error
+                                && emitter.read(cx).submittable() == Some(value.as_str())
+                            {
+                                gallery.copy_name_error = false;
+                                cx.notify();
+                            }
+                        }
+                        FieldEvent::Submit(value)
+                            if emitter.read(cx).submittable() == Some(value.as_str()) =>
+                        {
+                            host.choose(&save, window, cx);
+                        }
+                        FieldEvent::Escape => {
+                            host.tab_navigation = true;
+                            host.choose(&back, window, cx);
+                        }
+                        FieldEvent::Submit(_) => {}
+                    }
+                })
+                .detach();
+                gallery
+                    .handles
+                    .insert(Key::CopyName, field.read(cx).focus().clone());
+                gallery.copy_name = Some(field);
+                Key::CopyName
+            } else {
+                Key::Choice(next_focus(&view, previous, gallery.discard_row))
+            }
         } else {
             Key::Launcher(gallery.active.take().expect("dismissed example"))
         };

@@ -59,7 +59,7 @@ fn conflict_compares_two_labelled_versions_with_separate_changed_ranges() {
     assert_eq!(comparison.preferred_focus, Back);
     assert_eq!(comparison.choices[2].label, SAVE_LABELS[0]);
 
-    let [disk, edited] = comparison.versions else {
+    let [disk, edited] = comparison.versions.as_ref() else {
         panic!("expected two versions");
     };
     for (version, label, detail, expected_changes) in [
@@ -111,29 +111,45 @@ fn save_a_copy_keeps_both_versions_only_after_submission() {
         choose(&mut example, SaveAs);
         let naming = example.view().expect("copy name");
         assert_eq!(naming.state, State::CopyName { from_comparison });
-        assert_ne!(naming.file_name, origin.file_name);
+        assert!(naming.proposed_copy_name.is_some());
         assert_eq!(ids(&naming), [Back, SaveCopy]);
         assert_eq!(naming.preferred_focus, Back);
 
         choose(&mut example, Back);
         assert_eq!(example.view().expect("returned").state, origin.state);
         choose(&mut example, SaveAs);
-        assert!(!example.activate(decision(&naming, SaveCopy)));
-        choose(&mut example, SaveCopy);
+        let current = example.view().expect("new naming screen");
+        let retired = decision(&naming, SaveCopy);
+        let save = decision(&current, SaveCopy);
+        let name = "North pier — revised 🐦.md";
+        assert!(!example.is_current(retired));
+        assert!(!example.submit_copy(retired, name));
+        assert!(!example.activate(save));
+        for invalid in [
+            "",
+            "  ",
+            "../copy.md",
+            "sub\\copy.md",
+            origin.file_name.expect("original filename"),
+        ] {
+            assert!(!example.submit_copy(save, invalid));
+        }
+        assert!(example.submit_copy(save, name));
+        assert!(!example.submit_copy(save, name));
         let result = example.view().expect("both versions kept");
         assert_eq!(result.state, State::KeptBoth);
         assert_eq!(result.file_name, None);
         assert_eq!(result.preferred_focus, Done);
         assert_eq!(ids(&result), [Done]);
-        let [disk, edited] = result.versions else {
+        let [disk, edited] = result.versions.as_ref() else {
             panic!("expected both versions in the outcome");
         };
-        assert_eq!(Some(disk.label), origin.file_name);
+        assert_eq!(Some(disk.label.as_ref()), origin.file_name);
         assert_eq!(disk.detail, "On disk · 09:40");
         assert!(disk.accessible_name().contains(disk.detail));
-        assert_eq!(Some(edited.label), naming.file_name);
+        assert_eq!(edited.label, name);
         assert_eq!(edited.detail, "Saved copy");
-        assert!(edited.accessible_name().starts_with(edited.label));
+        assert!(edited.accessible_name().starts_with(edited.label.as_ref()));
         assert!(edited.accessible_name().contains(edited.detail));
         assert!(!edited.accessible_name().contains("Unsaved"));
         choose(&mut example, Done);
@@ -189,13 +205,17 @@ fn keep_one_requires_fresh_confirmation_and_returns_one_step_at_a_time() {
         assert_eq!(resolved.file_name, None);
         assert_eq!(resolved.preferred_focus, Done);
         assert_eq!(ids(&resolved), [Done]);
-        let [version] = resolved.versions else {
+        let [version] = resolved.versions.as_ref() else {
             panic!("expected one persisted version");
         };
         assert_eq!(version.text, comparison.versions[retained].text);
-        assert_eq!(Some(version.label), comparison.file_name);
+        assert_eq!(Some(version.label.as_ref()), comparison.file_name);
         assert_eq!(version.detail, detail);
-        assert!(version.accessible_name().starts_with(version.label));
+        assert!(
+            version
+                .accessible_name()
+                .starts_with(version.label.as_ref())
+        );
         assert!(version.accessible_name().contains(detail));
         assert!(!version.accessible_name().contains("Unsaved"));
         choose(&mut example, Done);

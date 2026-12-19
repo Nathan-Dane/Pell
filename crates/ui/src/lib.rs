@@ -20,6 +20,7 @@ mod chrome;
 mod close;
 mod controls;
 mod editor;
+mod field;
 mod files;
 mod frame;
 mod gallery;
@@ -291,7 +292,7 @@ impl Render for Host {
                 if is_button_space(key)
                     && (host.panel.is_some()
                         || host.dialog.is_some()
-                        || host.showing_pattern()
+                        || (host.showing_pattern() && !host.pattern_field_focused(window))
                         || host
                             .buttons
                             .values()
@@ -306,6 +307,7 @@ impl Render for Host {
                 if !is_traversal(key) {
                     return;
                 }
+                host.leave_pattern_field(window, cx);
                 host.modal_press = None;
                 host.tab_navigation = true;
                 if key.modifiers.shift {

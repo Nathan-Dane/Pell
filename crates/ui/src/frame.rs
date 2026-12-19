@@ -1,6 +1,6 @@
 mod interaction;
 mod note;
-mod status;
+pub(super) mod status;
 
 use super::viewport::mount;
 pub(super) use super::viewport::{CLEAR, Insets};

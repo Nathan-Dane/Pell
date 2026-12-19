@@ -10,6 +10,7 @@ pub fn inspect(path: PathBuf) -> Inspection {
             pell_format_tsv::DEFAULT.format,
         ],
     );
+    let source_path = std::path::absolute(&path).unwrap_or_else(|_| path.clone());
     let mut reader = None;
     Inspection::new(move |index| {
         if reader.is_none() {
@@ -39,6 +40,7 @@ pub fn inspect(path: PathBuf) -> Inspection {
             more: page.next_offset().is_some(),
         })
     })
+    .with_path(source_path)
     .with_extension_hint(hint.map(|format| format.id))
 }
 
@@ -175,15 +177,17 @@ mod tests {
         assert!(inspection.present().edit_copy.is_none());
         load(&mut inspection);
         let (control, notice) = inspection.present().edit_copy.expect("complete UTF-8");
-        assert_eq!(control.label, "Edit a temporary copy");
-        assert_eq!(notice, "Save As to keep a copy · No recovery");
+        assert_eq!(control.label, "Edit a copy");
+        assert_eq!(notice, "Edits apply to a separate copy.");
+        assert!(inspection.file_details().is_some());
         let intent = control.activation.expect("offer");
         // A later disk change must neither supply nor receive editor content.
         fs::write(&path, "other version")?;
         let mut editor = inspection.promote(intent).expect("current ticket");
         assert!(inspection.promote(intent).is_none());
         assert!(inspection.take_read().is_none());
-        assert_eq!(editor.present().notice, Some(notice));
+        assert!(inspection.file_details().is_none());
+        assert!(editor.destination().is_none());
         let input = editor.source_input().expect("body");
         assert_eq!(input.text, &original[3..]);
         editor

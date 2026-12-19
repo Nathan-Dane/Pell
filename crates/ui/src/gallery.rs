@@ -8,10 +8,33 @@ use super::{
     ButtonKind, Host, Palette, Screen, application, button, chrome::Chrome, controls::keyboard_cue,
     heading, island, modal,
 };
-use gpui::{Context, Div, Pixels, Point, ScrollEvent, Stateful, Window, div, prelude::*, px, rgb};
+use gpui::{
+    Context, Div, ElementId, Pixels, Point, ScrollEvent, Stateful, Window, div, prelude::*, px, rgb,
+};
 use pell_design::placement::{GROUP, TOP};
 use pell_platform::Caption;
-use pell_views::presentation::{Content, Control, Presentation};
+use pell_views::presentation::{Content, Control, Intent, Presentation, Presenter};
+
+#[derive(Clone, Copy)]
+struct DiscardTarget {
+    serial: u64,
+    generation: usize,
+    intent: Intent,
+}
+
+impl DiscardTarget {
+    fn element_id(self, name: &'static str) -> ElementId {
+        (
+            ElementId::from((name, self.serial)),
+            self.generation.to_string(),
+        )
+            .into()
+    }
+
+    fn is_current(self, serial: u64, presenter: &Presenter) -> bool {
+        self.serial == serial && presenter.accepts_example_reset(self.intent)
+    }
+}
 
 impl Host {
     pub(super) fn gallery_controls(
@@ -138,16 +161,18 @@ impl Host {
         };
         let key = (item.id.0, generation);
         let target = modal::Target::Gallery(serial, patterns::Key::Control(key));
+        let discard = DiscardTarget {
+            serial,
+            generation,
+            intent,
+        };
         let focus = self.button_focus(item.id, cx).clone();
         let current = move |host: &Host| {
             host.dialog.is_none()
                 && host.panel.is_none()
                 && !host.showing_pattern()
-                && host
-                    .patterns
-                    .as_ref()
-                    .is_some_and(|gallery| gallery.serial == serial)
-                && matches!(&host.screen, Screen::Example(p) if p.accepts_example_reset(intent))
+                && matches!((&host.patterns, &host.screen),
+                    (Some(gallery), Screen::Example(p)) if discard.is_current(gallery.serial, p))
         };
         let activate = move |host: &mut Host, window: &mut Window, cx: &mut Context<Host>| {
             if current(host) {
@@ -160,19 +185,26 @@ impl Host {
             }
         };
         let host = cx.weak_entity();
-        let face = button(false, cx, p, key, item.label, ButtonKind::Destructive)
-            .capture_any_mouse_down(cx.listener(move |host, _, window, cx| {
-                // A stale enabled hitbox can receive a press before the next redraw.
-                if !current(host) {
-                    host.modal_press = None;
-                    window.prevent_default();
-                    cx.stop_propagation();
-                }
-            }))
-            .on_a11y_action(gpui::accesskit::Action::Click, move |_, window, cx| {
-                let _ = host.update(cx, |host, cx| activate(host, window, cx));
-            })
-            .child(item.label);
+        let face = button(
+            false,
+            cx,
+            p,
+            discard.element_id(item.id.0),
+            item.label,
+            ButtonKind::Destructive,
+        )
+        .capture_any_mouse_down(cx.listener(move |host, _, window, cx| {
+            // A stale enabled hitbox can receive a press before the next redraw.
+            if !current(host) {
+                host.modal_press = None;
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+        }))
+        .on_a11y_action(gpui::accesskit::Action::Click, move |_, window, cx| {
+            let _ = host.update(cx, |host, cx| activate(host, window, cx));
+        })
+        .child(item.label);
         let face = keyboard_cue(
             face,
             self.tab_navigation,
@@ -180,7 +212,7 @@ impl Host {
             ButtonKind::Destructive,
             &focus,
         );
-        self.guarded_action(face, target, &focus, cx, activate)
+        self.guarded_action_when(face, target, &focus, cx, current, activate)
     }
 
     fn gallery_control_group(
@@ -303,10 +335,60 @@ fn controls_scrollport_clears_the_caption_without_moving_the_initial_heading() {
 }
 
 #[test]
+fn gallery_discard_retires_accessibility_targets_on_pattern_return_and_reset() {
+    use pell_views::presentation::{Gallery, State};
+
+    let mut presenter = Presenter::gallery(Gallery::default());
+    let Content::Gallery { task, .. } = presenter.present().content else {
+        unreachable!("expected Controls gallery");
+    };
+    presenter.activate(task.activation.expect("toggle task"));
+    let Content::Gallery {
+        discard,
+        discard_generation,
+        ..
+    } = presenter.present().content
+    else {
+        unreachable!("expected Controls gallery");
+    };
+    let before_pattern = DiscardTarget {
+        serial: 0,
+        generation: discard_generation.expect("discard generation"),
+        intent: discard.activation.expect("discard changes"),
+    };
+    assert!(before_pattern.is_current(0, &presenter));
+
+    let returned = DiscardTarget {
+        serial: 2,
+        ..before_pattern
+    };
+    assert_ne!(
+        before_pattern.element_id(discard.id.0),
+        returned.element_id(discard.id.0)
+    );
+    assert!(!before_pattern.is_current(returned.serial, &presenter));
+    let Content::Gallery { task, .. } = presenter.present().content else {
+        unreachable!("expected Controls gallery");
+    };
+    assert!(matches!(task.state, State::Checked(true)));
+
+    assert!(returned.is_current(returned.serial, &presenter));
+    presenter.activate(returned.intent);
+    // The enabled AccessKit node can still be dispatched before repaint.
+    assert!(!returned.is_current(returned.serial, &presenter));
+    let Content::Gallery { task, discard, .. } = presenter.present().content else {
+        unreachable!("expected Controls gallery");
+    };
+    assert!(matches!(task.state, State::Checked(false)));
+    assert!(task.activation.is_some());
+    assert!(discard.activation.is_none());
+}
+
+#[test]
 fn gallery_theme_overrides_the_native_palette_for_the_window_surface() {
     use super::{effective_palette, surfaces};
     use pell_design::appearance::{ColorScheme, SurfaceRole};
-    use pell_views::presentation::{Gallery, Presenter};
+    use pell_views::presentation::Gallery;
 
     let mut presenter = Presenter::gallery(Gallery::default());
     let light = presenter.present();

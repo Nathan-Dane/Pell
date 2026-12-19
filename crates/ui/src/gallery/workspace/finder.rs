@@ -331,8 +331,12 @@ impl Search {
         let mut zoom = state.zoom();
         let layout_changed = !matches!(&command, Command::SelectPassage);
         match command {
-            Command::Edit(target) => {
-                let effect = self.finder.simulate_edit(&target)?;
+            Command::Edit(ref target) | Command::Undo(ref target) => {
+                let effect = if matches!(command, Command::Undo(_)) {
+                    self.finder.undo_edit(target)
+                } else {
+                    self.finder.simulate_edit(target)
+                }?;
                 self.reading.forget_back_position();
                 self.committed = None;
                 self.panel.scroll.set_offset(gpui::point(px(0.), px(0.)));
@@ -372,7 +376,7 @@ impl Search {
         })
     }
 
-    fn bind_document(&mut self, view: &super::View<'_>, reset: bool) {
+    pub(super) fn bind_document(&mut self, view: &super::View<'_>, reset: bool) {
         if reset {
             self.saved.clear();
         } else {
@@ -386,22 +390,25 @@ impl Search {
         }
         self.retain_tabs(view);
         self.id = view.active();
-        let document = view
+        let row = view
             .rows()
             .iter()
             .find(|row| Some(row.id) == self.id)
-            .map_or(
+            .copied();
+        let saved = self.id.and_then(|id| self.saved.remove(&id));
+        self.wrap = saved.is_none_or(|(_, wrap)| wrap);
+        let state = saved.map(|(state, _)| state);
+        let effect = if let Some(row) = row {
+            self.finder.bind_row_reading(row, state)
+        } else {
+            self.finder.bind_reading(
                 Document {
                     text: "",
                     outline: &[],
                 },
-                |row| row.find_document(),
-            );
-        let saved = self.id.and_then(|id| self.saved.remove(&id));
-        self.wrap = saved.is_none_or(|(_, wrap)| wrap);
-        let effect = self
-            .finder
-            .bind_reading(document, saved.map(|(state, _)| state));
+                None,
+            )
+        };
         self.reading = super::reading::Reading::new();
         self.apply_effect(effect);
         self.panel.scroll = gpui::ScrollHandle::new();
@@ -572,6 +579,9 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.showing_workspace() {
+            return;
+        }
         let Some(scene) = self.workspace.as_mut() else {
             return;
         };

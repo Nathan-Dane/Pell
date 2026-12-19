@@ -450,6 +450,17 @@ impl Scene<'_, '_> {
                                 div()
                                     .flex()
                                     .gap(px(2.))
+                                    .when(side == SIDE, |buttons| {
+                                        buttons.child(
+                                            self.button(
+                                                Key::Recovery,
+                                                en::RECOVERY,
+                                                ButtonKind::Quiet,
+                                                Action::OpenRecovery,
+                                            )
+                                            .child(en::RECOVERY),
+                                        )
+                                    })
                                     .when(
                                         sheet
                                             && !empty_review_results

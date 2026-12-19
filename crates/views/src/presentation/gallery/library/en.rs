@@ -25,6 +25,10 @@ pub const FILES_LOADING: &str = "Loading files…";
 pub const FILES_FAILED: &str = "Files could not be loaded.";
 pub const SHOW_LOADING: &str = "Files loading";
 pub const SHOW_FAILURE: &str = "Files failure";
+pub const RECOVERY: &str = "Recovery";
+pub const BACK: &str = "Back";
+pub const BACK_TO_CONTROLS: &str = "Back to Controls";
+pub const UNDO_RECOVERED_EDIT: &str = "Undo";
 
 pub fn file_menu_name(document: &str) -> String {
     format!("{FILE} · {document}")

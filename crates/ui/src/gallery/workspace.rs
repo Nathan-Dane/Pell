@@ -5,6 +5,8 @@ mod finder;
 mod glyph;
 mod large;
 mod reading;
+#[cfg(test)]
+mod recovery_tests;
 mod result_row;
 mod session;
 mod strip;
@@ -53,6 +55,8 @@ enum Key {
     FilePin(DocumentId),
     FileRetry(DocumentId),
     FilesRetry,
+    Recovery,
+    ReturnToControls,
     FilesScenario(bool),
     Context(library::Command),
     ContextDismiss,
@@ -86,6 +90,8 @@ enum Action {
     DismissSampleCommands,
     Checkpoint(Decision),
     Reading(reading::Command),
+    OpenRecovery,
+    ReturnToControls,
 }
 
 fn header_dismissal(overflow: bool, files: PanelMode) -> Option<(Key, Action)> {
@@ -203,6 +209,33 @@ pub(crate) struct Workspace {
     last_reveal: Option<Reveal>,
     warning_result_reveal: Option<Key>,
     geometry: Option<(Size<Pixels>, f32, Caption)>,
+    recovery_open: bool,
+    controls_return: bool,
+}
+
+fn row_keys(id: DocumentId) -> [Key; 7] {
+    [
+        Key::Tab(id),
+        Key::TabClose(id),
+        Key::Row(id),
+        Key::Close(id),
+        Key::SingleClose(id),
+        Key::FilePin(id),
+        Key::FileRetry(id),
+    ]
+}
+
+fn row_key_id(key: Key) -> Option<DocumentId> {
+    match key {
+        Key::Tab(id)
+        | Key::TabClose(id)
+        | Key::Row(id)
+        | Key::Close(id)
+        | Key::SingleClose(id)
+        | Key::FilePin(id)
+        | Key::FileRetry(id) => Some(id),
+        _ => None,
+    }
 }
 
 impl Workspace {
@@ -232,17 +265,7 @@ impl Workspace {
         let keys = rows
             .rows()
             .iter()
-            .flat_map(|row| {
-                [
-                    Key::Tab(row.id),
-                    Key::TabClose(row.id),
-                    Key::Row(row.id),
-                    Key::Close(row.id),
-                    Key::SingleClose(row.id),
-                    Key::FilePin(row.id),
-                    Key::FileRetry(row.id),
-                ]
-            })
+            .flat_map(|row| row_keys(row.id))
             .chain([
                 Key::Sample(Sample::Single),
                 Key::Sample(Sample::Many),
@@ -257,6 +280,8 @@ impl Workspace {
                 Key::DismissFiles,
                 Key::FilesReset,
                 Key::FilesRetry,
+                Key::Recovery,
+                Key::ReturnToControls,
                 Key::FilesScenario(false),
                 Key::FilesScenario(true),
                 Key::ContextDismiss,
@@ -311,6 +336,97 @@ impl Workspace {
             last_reveal: None,
             warning_result_reveal: None,
             geometry: None,
+            recovery_open: false,
+            controls_return: false,
+        }
+    }
+
+    pub(super) fn for_recovery(cx: &Context<Host>) -> Self {
+        let mut scene = Self::new(cx);
+        scene.sample = Some(Sample::Many);
+        scene.documents = Collection::new(Sample::Many);
+        scene.preferred = Key::ReturnToControls;
+        scene.controls_return = true;
+        scene
+    }
+
+    pub(super) fn restore_draft(
+        &mut self,
+        example: &mut pell_views::patterns::Example,
+        decision: &pell_views::patterns::Decision,
+    ) -> Option<Focus> {
+        let focus = self.documents.restore_copy(example, decision)?;
+        let done = example
+            .view()
+            .expect("restored decision")
+            .choices
+            .into_iter()
+            .find(|choice| choice.decision.id() == pell_views::patterns::Action::Done)
+            .expect("restored Done choice");
+        assert!(
+            example.activate(&done.decision),
+            "fresh restored Done choice"
+        );
+        self.invalidate_file_targets();
+        Some(focus)
+    }
+
+    fn begin_recovery(&mut self) {
+        self.recovery_open = true;
+        self.epoch += 1;
+        self.file_state.library.retain_focus();
+        self.file_state.library.retarget();
+    }
+
+    pub(super) fn finish_recovery(
+        &mut self,
+        copy: Option<DocumentId>,
+        window: &mut Window,
+        cx: &mut Context<Host>,
+    ) {
+        self.end_recovery(copy);
+        self.sync_files_field(window, cx);
+        self.bind_finder(false, window, cx);
+        self.sync_row_focus(cx);
+    }
+
+    fn end_recovery(&mut self, copy: Option<DocumentId>) {
+        self.recovery_open = false;
+        self.epoch += 1;
+        self.file_state.library.retain_focus();
+        self.resume_file_opens();
+        if let Some(id) = copy {
+            if self.files.mode == PanelMode::Sheet {
+                self.files_open = false;
+            }
+            self.overflow = false;
+            self.pending = Some(Destination::Document(Focus::Row(id), Key::Tab(id)));
+        } else {
+            self.pending = Some(Destination::Control(Key::Recovery));
+        }
+    }
+
+    fn sync_row_focus(&mut self, cx: &Context<Host>) {
+        let view = self.documents.view();
+        self.focus.retain(|key, _| {
+            row_key_id(*key).is_none_or(|id| {
+                !matches!(id, DocumentId::Recovered(_))
+                    || view.rows().iter().any(|row| row.id == id)
+            })
+        });
+        for row in view.rows() {
+            for key in row_keys(row.id) {
+                self.focus
+                    .entry(key)
+                    .or_insert_with(|| cx.focus_handle().tab_stop(true));
+            }
+        }
+        if !self.focus.contains_key(&self.preferred) {
+            self.preferred = if self.controls_return {
+                Key::ReturnToControls
+            } else {
+                Key::Sample(self.sample.unwrap_or(Sample::Single))
+            };
         }
     }
 
@@ -344,7 +460,7 @@ impl Workspace {
     }
 
     fn accepts(&self, epoch: usize, key: Key) -> bool {
-        if epoch != self.epoch {
+        if epoch != self.epoch || self.recovery_open {
             return false;
         }
         let view = self.documents.view();
@@ -354,6 +470,19 @@ impl Workspace {
         }
         if self.sample_commands {
             return self.sample_command_keys().any(|command| command == key);
+        }
+        if key == Key::ReturnToControls {
+            return self.controls_return
+                && !confirming
+                && !self.overflow
+                && self.files.mode != PanelMode::Sheet
+                && self.search.panel.mode != PanelMode::Sheet;
+        }
+        if key == Key::Recovery {
+            return !confirming
+                && !self.overflow
+                && self.files.mode != PanelMode::Closed
+                && self.search.panel.mode != PanelMode::Sheet;
         }
         if key == Key::RetryCheckpoint {
             return !self.overflow && view.checkpoint_warning().is_some();
@@ -575,7 +704,9 @@ impl Workspace {
             Action::Find(_)
             | Action::LargePresentation
             | Action::LargeSearch(_)
-            | Action::Reading(_) => {
+            | Action::Reading(_)
+            | Action::OpenRecovery
+            | Action::ReturnToControls => {
                 unreachable!("Find and presentation actions have their own effects")
             }
         }
@@ -774,6 +905,9 @@ fn resolve_document_row(
         };
     }
     if single {
+        if matches!(id, DocumentId::Recovered(_)) && origin == Key::Tab(id) {
+            return FindControl::Reading.into();
+        }
         return Key::SingleClose(id);
     }
     if !tab_visible && files != PanelMode::Sheet {
@@ -936,6 +1070,9 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.showing_workspace() {
+            return;
+        }
         let Some(scene) = self
             .workspace
             .as_mut()
@@ -962,17 +1099,36 @@ impl Host {
             return;
         }
         match action {
+            Action::OpenRecovery => {
+                scene.begin_recovery();
+                scene.interrupt_drag(window, cx);
+                self.open_workspace_recovery(window, cx);
+                return;
+            }
+            Action::ReturnToControls => {
+                scene.epoch += 1;
+                scene.file_state.library.retain_focus();
+                scene.file_state.library.retarget();
+                scene.interrupt_drag(window, cx);
+                self.return_to_controls(window, cx);
+                return;
+            }
             Action::Reading(command) => {
-                let editing = matches!(command, reading::Command::Edit(_));
+                let editing = matches!(
+                    command,
+                    reading::Command::Edit(_) | reading::Command::Undo(_)
+                );
                 let Some(mut effect) = scene.search.change_reading(command) else {
                     return;
                 };
                 scene.file_state.library.retain_focus();
                 scene.sample_commands = false;
                 if editing {
-                    scene
-                        .documents
-                        .update_harbor_modified(scene.search.view().text());
+                    if scene.search.id == Some(DocumentId::HarborNotes) {
+                        scene
+                            .documents
+                            .update_harbor_modified(scene.search.view().text());
+                    }
                     scene.invalidate_file_targets();
                     scene.warning_result_reveal = None;
                     scene.retire_find_field(window, cx);
@@ -1015,6 +1171,7 @@ impl Host {
             return;
         }
         scene.resume_file_opens();
+        scene.sync_row_focus(cx);
         let find = (quit_cancel && scene.search.id != scene.documents.view().active())
             .then(|| scene.search.open_query())
             .flatten();
@@ -1603,9 +1760,12 @@ impl Host {
             strip.active_tab_left(left, right)
         });
         let strip_anchor = gpui::point(strip_x, top + px(GROUP));
-        let root = application
+        let application = application
             .child(ui.file_popup(root, client_start, strip_anchor, window))
             .when(passive, |root| root.child(passive_wheel_shield()));
+        let root = application.when(scene.controls_return, |root| {
+            ui.with_escape(root, Key::ReturnToControls, Action::ReturnToControls)
+        });
         let decision = confirmation.map(|confirmation| {
             let ui = Scene {
                 passive: false,
@@ -1740,10 +1900,11 @@ impl Scene<'_, '_> {
             )
             .on_a11y_action(gpui::accesskit::Action::Focus, move |_, window, cx| {
                 let _ = host.update(cx, |host, cx| {
-                    if host
-                        .workspace
-                        .as_ref()
-                        .is_some_and(|scene| scene.accepts(epoch, key))
+                    if host.showing_workspace()
+                        && host
+                            .workspace
+                            .as_ref()
+                            .is_some_and(|scene| scene.accepts(epoch, key))
                     {
                         host.workspace.as_mut().expect("workspace scene").press = None;
                         host.tab_navigation = true;
@@ -1756,10 +1917,11 @@ impl Scene<'_, '_> {
             // would advertise Expand/Collapse, which uses separate actions.
             .on_a11y_action(gpui::accesskit::Action::Click, move |_, window, cx| {
                 let _ = accessible_host.update(cx, |host, cx| {
-                    if host
-                        .workspace
-                        .as_ref()
-                        .is_some_and(|scene| scene.accepts(epoch, key))
+                    if host.showing_workspace()
+                        && host
+                            .workspace
+                            .as_ref()
+                            .is_some_and(|scene| scene.accepts(epoch, key))
                     {
                         host.tab_navigation = true;
                         host.workspace_action(epoch, key, accessible_action.clone(), window, cx);
@@ -1833,6 +1995,23 @@ impl Scene<'_, '_> {
     }
 
     fn samples(&self, compact: bool) -> Div {
+        if self.scene.controls_return {
+            return island(self.p)
+                .flex_nowrap()
+                .child(
+                    self.button(
+                        Key::ReturnToControls,
+                        library::en::BACK_TO_CONTROLS,
+                        ButtonKind::Quiet,
+                        Action::ReturnToControls,
+                    )
+                    .aria_keyshortcuts("Escape")
+                    .child(library::en::BACK),
+                )
+                .when(self.shows_sample_trigger(), |samples| {
+                    samples.child(self.sample_trigger())
+                });
+        }
         island(self.p)
             .flex_nowrap()
             .children([Sample::Single, Sample::Many].map(|sample| {
@@ -1888,6 +2067,7 @@ impl Scene<'_, '_> {
         let (title, layout) = self.search_text(source, title);
         paragraphs.push(layout);
         let mut identity = div()
+            .font_family("Georgia")
             .max_w(px(reading.width))
             .flex()
             .items_start()
@@ -1915,17 +2095,36 @@ impl Scene<'_, '_> {
         }
         div()
             .when(self.scene.search.wrap, |document| document.w_full())
-            .font_family("Georgia")
             .flex()
             .flex_col()
             .gap(px(0.45 * reading.title))
             .child(identity)
+            .when(row.recovery().is_some(), |document| {
+                document.child(
+                    div()
+                        .id("workspace-restore-notice")
+                        .role(Role::Status)
+                        .aria_label(docs::RESTORE_NOTICE)
+                        .aria_value(docs::RESTORE_NOTICE)
+                        .a11y_synthetic_children(|builder| {
+                            builder
+                                .parent_node()
+                                .set_live(gpui::accesskit::Live::Polite);
+                        })
+                        .max_w(px(reading.width))
+                        .text_size(px(13.))
+                        .line_height(px(17.))
+                        .whitespace_normal()
+                        .child(gpui::Text::new_inaccessible(docs::RESTORE_NOTICE.into())),
+                )
+            })
             .when(single, |document| {
                 let p = self.p;
                 document.child(
                     div()
                         .id("single-document-identity")
                         .role(Role::Group)
+                        .font_family("Georgia")
                         .aria_label(row.accessible_name())
                         .text_size(px(13.))
                         .line_height(px(17.))
@@ -1944,6 +2143,7 @@ impl Scene<'_, '_> {
                 div()
                     .flex()
                     .flex_col()
+                    .font_family("Georgia")
                     .text_size(px(reading.text))
                     .line_height(px(1.57 * reading.text))
                     .gap(px(1.02 * reading.text))
@@ -2045,11 +2245,7 @@ fn reading_content(text: &'static str) -> (&'static str, impl Iterator<Item = &'
 }
 
 fn singleton_origin(row: Row) -> String {
-    if row.modified {
-        docs::modified_parent(row)
-    } else {
-        row.parent.to_owned()
-    }
+    row.details()
 }
 
 #[test]
@@ -2315,10 +2511,10 @@ fn the_empty_files_sheet_keeps_reset_and_filter_in_its_focus_order() {
     let keys = scene.files_sheet_keys();
     assert_eq!(
         cycle_focus(&keys, Some(Key::FilesReset), false),
-        Key::DismissFiles
+        Key::Recovery
     );
     assert_eq!(
-        cycle_focus(&keys, Some(Key::DismissFiles), true),
+        cycle_focus(&keys, Some(Key::Recovery), true),
         Key::FilesReset
     );
     assert_eq!(

@@ -173,7 +173,7 @@ impl Workspace {
             .file_state
             .library
             .listing(&self.documents.view(), self.file_state.section);
-        [Key::DismissFiles, Key::FilesFilter]
+        [Key::Recovery, Key::DismissFiles, Key::FilesFilter]
             .into_iter()
             .chain(Section::ALL.map(Key::FilesSection))
             .chain(
@@ -406,7 +406,9 @@ impl Workspace {
     }
 
     fn file_open_blocked(&self) -> bool {
-        self.file_state.popup.is_some() || self.documents.view().close_confirmation().is_some()
+        self.recovery_open
+            || self.file_state.popup.is_some()
+            || self.documents.view().close_confirmation().is_some()
     }
 
     fn deliver_file_open(&mut self, request: OpenRequest) -> bool {
@@ -461,6 +463,7 @@ impl Workspace {
                         if !scene.deliver_file_open(request) {
                             return;
                         }
+                        scene.sync_row_focus(cx);
                         scene.bind_finder(false, window, cx);
                         scene.sync_files_field(window, cx);
                     }
@@ -495,6 +498,9 @@ impl Workspace {
         let entity = cx.new(|cx| TextField::new(model, window, cx));
         cx.subscribe_in(&entity, window, |host, emitter, event, window, cx| {
             use crate::field::Event;
+            if !host.showing_workspace() {
+                return;
+            }
             let Some(scene) = host.workspace.as_mut() else {
                 return;
             };
@@ -738,10 +744,19 @@ impl Scene<'_, '_> {
             .file_state
             .library
             .current_row(&view, &menu.target);
+        let recovered = document.is_some_and(|row| row.recovery().is_some());
         let origin = document
-            .filter(|row| file || self.scene.file_state.library.has_duplicate(&view, *row))
-            .map(|row| row.parent);
-        let state = document.filter(|_| file).map(|row| {
+            .filter(|row| {
+                recovered || file || self.scene.file_state.library.has_duplicate(&view, *row)
+            })
+            .map(|row| {
+                if recovered {
+                    row.details()
+                } else {
+                    row.parent.to_owned()
+                }
+            });
+        let state = document.filter(|_| file && !recovered).map(|row| {
             if row.modified {
                 en::MODIFIED
             } else {
@@ -774,7 +789,11 @@ impl Scene<'_, '_> {
         } else {
             px(16.)
         };
-        let metadata = [origin, file.then_some(en::SAMPLE_ORIGIN), state];
+        let metadata = [
+            origin.as_deref(),
+            (file && !recovered).then_some(en::SAMPLE_ORIGIN),
+            state,
+        ];
         let metadata_height = metadata
             .into_iter()
             .flatten()
@@ -976,6 +995,44 @@ mod tests {
                 .iter()
                 .any(|row| row.id == IslandNotes && !row.modified)
         );
+    }
+
+    #[test]
+    fn pending_file_open_cannot_take_focus_from_a_copy_restored_during_recovery() {
+        use pell_views::patterns::{Action as RecoveryAction, DraftId, Example, Sample};
+
+        let mut scene = Workspace::with_focus(Default::default());
+        let request = queued_open(&mut scene, IslandNotes);
+        scene.begin_recovery();
+        assert!(!scene.deliver_file_open(request.clone()));
+        assert_eq!(scene.documents.view().active(), Some(HarborNotes));
+        let mut example = Example::new(Sample::Recovery);
+        let restore = example
+            .view()
+            .expect("Recovery choices")
+            .choices
+            .into_iter()
+            .find(|choice| choice.decision.id() == RecoveryAction::RestoreCopy(DraftId::Harbor))
+            .expect("Harbor restore choice")
+            .decision;
+        let Some(super::super::Focus::Row(copy)) = scene.restore_draft(&mut example, &restore)
+        else {
+            panic!("restored copy");
+        };
+        scene.end_recovery(Some(copy));
+        assert!(
+            scene
+                .documents
+                .view()
+                .rows()
+                .iter()
+                .any(|row| row.id == IslandNotes)
+        );
+        assert_eq!(scene.documents.view().active(), Some(copy));
+        assert!(
+            matches!(scene.pending, Some(Destination::Document(super::super::Focus::Row(id), Key::Tab(tab))) if id == copy && tab == copy)
+        );
+        assert!(!scene.deliver_file_open(request));
     }
 
     #[test]

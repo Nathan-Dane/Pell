@@ -60,10 +60,10 @@ impl Host {
         let gallery = self
             .patterns
             .get_or_insert_with(|| Box::new(patterns::Gallery::new(cx)));
-        if let Some(view) = gallery.view() {
-            let reveal = gallery.reveal_on_change(window, &self.buttons, px(0.));
-            return self.pattern_card(view, p, reveal, window, cx);
+        if self.showing_pattern() {
+            return self.gallery_pattern(p, window, cx);
         }
+        let gallery = self.patterns.as_mut().expect("Controls gallery");
         let caption = self.caption;
         let width = window.viewport_size().width;
         let chrome = Chrome::layout(caption, width);

@@ -142,15 +142,13 @@ fn launch(title: &'static str, screen: Screen, files: Option<Files>, scene: Opti
         cx.observe_window_activation(window, Host::restore_focus)
             .detach();
         let workspace = scene == Some(GalleryScene::Workspace);
-        if workspace {
-            cx.observe_window_bounds(window, |host, window, cx| {
-                if let Some(scene) = &mut host.workspace {
-                    scene.interrupt_drag(window, cx);
-                    cx.notify();
-                }
-            })
-            .detach();
-        }
+        cx.observe_window_bounds(window, |host, window, cx| {
+            if let Some(scene) = &mut host.workspace {
+                scene.interrupt_drag(window, cx);
+                cx.notify();
+            }
+        })
+        .detach();
         let mut host = Host {
             #[cfg(target_os = "macos")]
             lights: None,
@@ -169,6 +167,7 @@ fn launch(title: &'static str, screen: Screen, files: Option<Files>, scene: Opti
             modal_press: None,
             patterns: None,
             workspace: workspace.then(|| Box::new(gallery::workspace::Workspace::new(cx))),
+            workspace_visible: workspace,
             review: (scene == Some(GalleryScene::Review))
                 .then(|| Box::new(gallery::review::Scene::new())),
             note_focus: None,
@@ -213,6 +212,7 @@ struct Host {
     modal_press: Option<modal::Press>,
     patterns: Option<Box<gallery::patterns::Gallery>>,
     workspace: Option<Box<gallery::workspace::Workspace>>,
+    workspace_visible: bool,
     review: Option<Box<gallery::review::Scene>>,
     note_focus: Option<frame::NoteFocus>,
     note_scroll: gpui::ScrollHandle,
@@ -223,6 +223,10 @@ struct Host {
 }
 
 impl Host {
+    fn showing_workspace(&self) -> bool {
+        self.workspace_visible && !self.showing_pattern()
+    }
+
     fn restore_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !window.is_window_active() {
             self.press = None;
@@ -239,7 +243,9 @@ impl Host {
             .focused(cx)
             .is_none_or(|handle| !handle.is_rendered(window))
         {
-            if let Some(workspace) = &self.workspace {
+            if self.showing_workspace()
+                && let Some(workspace) = &self.workspace
+            {
                 window.focus(workspace.default_focus(), cx);
             } else if let Some(focus) = self.patterns.as_ref().and_then(|g| g.default_focus()) {
                 self.modal_press = None;
@@ -350,10 +356,14 @@ impl Render for Host {
                 window.set_traffic_light_position(gpui::point(left, px(24.)));
             }
         }
-        let (body, p, workspace_decision) = if self.workspace.is_some() && self.review.is_none() {
-            let p = window_palette(window);
+        let (body, p, workspace_decision) = if self.showing_workspace() {
+            let p = self.workspace_palette(window_palette(window));
             let (body, decision) = self.gallery_workspace(p, window, cx);
             (body, p, decision)
+        } else if self.workspace_visible && self.showing_pattern() {
+            let p = self.workspace_palette(window_palette(window));
+            let body = self.gallery_pattern(p, window, cx);
+            (body, p, None)
         } else {
             let (body, p) = self.content(window, cx);
             (body, p, None)
@@ -382,10 +392,11 @@ impl Render for Host {
                 #[cfg(windows)]
                 if is_button_space(key)
                     && (host.panel.is_some()
-                        || host
-                            .workspace
-                            .as_ref()
-                            .is_some_and(|scene| scene.has_control_focus(window))
+                        || (host.showing_workspace()
+                            && host
+                                .workspace
+                                .as_ref()
+                                .is_some_and(|scene| scene.has_control_focus(window)))
                         || host.dialog.is_some()
                         || (host.showing_pattern() && !host.pattern_field_focused(window))
                         || host
@@ -412,15 +423,18 @@ impl Render for Host {
                     review.leave_input(window, cx);
                     review.clear_press();
                 }
-                if let Some(scene) = &mut host.workspace {
+                if host.showing_workspace()
+                    && let Some(scene) = &mut host.workspace
+                {
                     scene.clear_press();
                 }
                 host.tab_navigation = true;
                 let reverse = key.modifiers.shift;
-                if !host
-                    .workspace
-                    .as_ref()
-                    .is_some_and(|scene| scene.traverse_overflow(reverse, window, cx))
+                if !(host.showing_workspace()
+                    && host
+                        .workspace
+                        .as_ref()
+                        .is_some_and(|scene| scene.traverse_overflow(reverse, window, cx)))
                 {
                     if reverse {
                         window.focus_prev(cx);

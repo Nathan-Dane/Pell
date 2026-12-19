@@ -162,6 +162,11 @@ impl Scene<'_, '_> {
             top + footer
         };
         let style = self.menu_style;
+        let quit = view.quit_sample();
+        let fail_checkpoint = view.fail_checkpoint();
+        let recovered = matches!(view.active(), Some(super::DocumentId::Recovered(_)));
+        let group_checkpoint = recovered && quit.is_some();
+        let group_files = group_checkpoint && fail_checkpoint.is_none();
         let menu = modal::menu_card("sample-command-menu", self.p)
             .absolute()
             .w(sample_menu_width(client_width, edge))
@@ -177,7 +182,7 @@ impl Scene<'_, '_> {
             .role(Role::Dialog)
             .aria_label(docs::SAMPLE_COMMANDS)
             .a11y_synthetic_children(|builder| builder.parent_node().set_modal())
-            .children(view.quit_sample().map(|quit| {
+            .children(quit.map(|quit| {
                 self.sample_command(
                     style,
                     Key::QuitSample,
@@ -186,7 +191,7 @@ impl Scene<'_, '_> {
                     Action::Decide(quit),
                 )
             }))
-            .children(view.fail_checkpoint().map(|fail| {
+            .children(fail_checkpoint.map(|fail| {
                 self.sample_command(
                     style,
                     Key::FailCheckpoint,
@@ -194,6 +199,7 @@ impl Scene<'_, '_> {
                     false,
                     Action::Checkpoint(fail),
                 )
+                .when(group_checkpoint, |row| row.mt(px(MENU_GROUP_GAP)))
             }))
             .children([false, true].map(|fail| {
                 self.sample_command(
@@ -207,11 +213,14 @@ impl Scene<'_, '_> {
                     false,
                     Action::Files(FilesCommand::Scenario(fail)),
                 )
+                .when(!fail && group_files, |row| row.mt(px(MENU_GROUP_GAP)))
             }))
             .children(self.scene.reading_commands().enumerate().map(
                 |(index, (key, label, selected, action))| {
                     self.sample_command(style, key, label, selected, action)
-                        .when(index == 0, |row| row.mt(px(MENU_GROUP_GAP)))
+                        .when(index == usize::from(recovered), |row| {
+                            row.mt(px(MENU_GROUP_GAP))
+                        })
                 },
             ));
         self.with_escape(

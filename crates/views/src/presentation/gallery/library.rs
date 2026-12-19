@@ -194,6 +194,10 @@ impl Library {
     /// Unrelated synthetic opens keep their request tokens.
     pub fn invalidate_targets(&mut self, documents: &View<'_>) {
         self.retarget();
+        self.pinned.retain(|id| {
+            !matches!(id, DocumentId::Recovered(_))
+                || documents.rows().iter().any(|row| row.id == *id)
+        });
         self.loads
             .retain(|id, _| !documents.rows().iter().any(|row| row.id == *id));
     }
@@ -231,6 +235,9 @@ impl Library {
                 has_rows = true;
                 row.title.to_lowercase().contains(&query)
                     || row.parent.to_lowercase().contains(&query)
+                    || row
+                        .recovery()
+                        .is_some_and(|_| row.details().to_lowercase().contains(&query))
             })
             .map(|(row, open)| {
                 let pinned = self.pinned.contains(&row.id);

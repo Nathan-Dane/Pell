@@ -10,9 +10,8 @@ use gpui::{
     Bounds, Context, Div, Entity, FocusHandle, KeyDownEvent, Pixels, ScrollHandle, Size, Stateful,
     Window, div, prelude::*, px,
 };
-#[cfg(test)]
-use pell_views::patterns::Sample;
-use pell_views::patterns::{Action, Decision, DraftId, Example, State, View};
+use pell_views::patterns::{Action, Decision, DraftId, Example, Sample, State, View};
+use pell_views::presentation::gallery_documents::Focus;
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -26,6 +25,7 @@ pub(crate) enum Key {
 pub(crate) struct Gallery {
     examples: [Example; Example::LAUNCHER_COUNT],
     active: Option<usize>,
+    workspace_launcher: Option<usize>,
     pub(crate) serial: u64,
     handles: HashMap<Key, FocusHandle>,
     last_focus: Option<(Key, Size<Pixels>, Pixels)>,
@@ -44,6 +44,7 @@ impl Gallery {
         Self {
             examples: Example::launchers(),
             active: None,
+            workspace_launcher: None,
             serial: 0,
             handles: (0..Example::LAUNCHER_COUNT)
                 .map(|i| (Key::Launcher(i), cx.focus_handle().tab_stop(true)))
@@ -69,7 +70,9 @@ impl Gallery {
     }
 
     pub(crate) fn default_focus(&self) -> Option<&FocusHandle> {
-        let view = self.view()?;
+        let Some(view) = self.view() else {
+            return self.handles.get(&Key::Launcher(self.workspace_launcher?));
+        };
         let key = if view.proposed_copy_name.is_some() {
             Key::CopyName
         } else {
@@ -103,6 +106,58 @@ impl Gallery {
 }
 
 impl Host {
+    pub(crate) fn gallery_pattern(
+        &mut self,
+        p: Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let gallery = self.patterns.as_mut().expect("active pattern");
+        let view = gallery.view().expect("active decision");
+        let reveal = gallery.reveal_on_change(window, &self.buttons, px(0.));
+        self.pattern_card(view, p, reveal, window, cx)
+    }
+
+    pub(super) fn open_workspace_recovery(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let gallery = self
+            .patterns
+            .get_or_insert_with(|| Box::new(Gallery::new(cx)));
+        let index = gallery.workspace_launcher.unwrap_or_else(|| {
+            gallery
+                .examples
+                .iter()
+                .position(|example| example.launcher_label() == Sample::Recovery.label())
+                .expect("recovery launcher")
+        });
+        self.launch_pattern(index, window, cx);
+    }
+
+    pub(crate) fn workspace_palette(&self, native: Palette) -> Palette {
+        if self
+            .patterns
+            .as_ref()
+            .is_some_and(|gallery| gallery.workspace_launcher.is_some())
+            && let crate::Screen::Example(presenter) = &self.screen
+        {
+            return crate::effective_palette(native, &presenter.present());
+        }
+        native
+    }
+
+    pub(super) fn return_to_controls(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let gallery = self
+            .patterns
+            .as_mut()
+            .expect("workspace launched from Controls");
+        let index = gallery.workspace_launcher.expect("Controls launcher");
+        gallery.serial += 1;
+        gallery.last_focus = None;
+        self.workspace_visible = false;
+        self.modal_press = None;
+        window.focus(&gallery.handles[&Key::Launcher(index)], cx);
+        cx.notify();
+    }
+
     pub(crate) fn pattern_field_focused(&self, window: &Window) -> bool {
         self.patterns
             .as_ref()
@@ -133,6 +188,41 @@ impl Host {
         self.show_pattern(None, window, cx);
     }
 
+    fn restore_into_workspace(
+        &mut self,
+        index: usize,
+        decision: &Decision,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let gallery = self.patterns.as_mut().expect("gallery decision");
+        let mut initial = None;
+        let scene = match self.workspace.as_deref_mut() {
+            Some(scene) => scene,
+            None => initial.insert(super::workspace::Workspace::for_recovery(cx)),
+        };
+        let Some(Focus::Row(id)) = scene.restore_draft(&mut gallery.examples[index], decision)
+        else {
+            return;
+        };
+        if let Some(scene) = initial {
+            self.workspace = Some(Box::new(scene));
+        }
+        if !self.workspace_visible {
+            gallery.workspace_launcher = Some(index);
+        }
+        self.workspace_visible = true;
+        gallery.active = None;
+        gallery.serial += 1;
+        gallery.last_focus = None;
+        self.modal_press = None;
+        self.workspace
+            .as_mut()
+            .expect("restored workspace")
+            .finish_recovery(Some(id), window, cx);
+        cx.notify();
+    }
+
     fn choose(&mut self, decision: &Decision, window: &mut Window, cx: &mut Context<Self>) {
         let gallery = self.patterns.as_mut().expect("gallery decision");
         let Some(index) = gallery.active else { return };
@@ -152,7 +242,10 @@ impl Host {
         } else {
             None
         };
-        if decision.id() == Action::SaveCopy {
+        if matches!(decision.id(), Action::RestoreCopy(_)) {
+            self.restore_into_workspace(index, decision, window, cx);
+            return;
+        } else if decision.id() == Action::SaveCopy {
             let Some(name) = gallery
                 .copy_name
                 .as_ref()
@@ -274,6 +367,14 @@ impl Host {
             } else {
                 Key::Choice(next_focus(&view, previous, gallery.discard_row))
             }
+        } else if self.workspace_visible {
+            gallery.active = None;
+            self.workspace
+                .as_mut()
+                .expect("recovery invoker")
+                .finish_recovery(None, window, cx);
+            cx.notify();
+            return;
         } else {
             gallery.announce = false;
             Key::Launcher(gallery.active.take().expect("dismissed example"))

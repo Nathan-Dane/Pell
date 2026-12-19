@@ -15,7 +15,6 @@ use pell_design::{CONTROL_HEIGHT, ISLAND_INSET};
 use pell_views::operations::{FileMenu, FileTarget};
 use pell_views::presentation::{Content, Presentation, SourceInput};
 
-pub(super) const IDENTITY: f32 = 96.;
 const HISTORY_WIDTH: f32 = 2. * CONTROL_HEIGHT + super::BUTTON_GAP + 2. * ISLAND_INSET;
 
 fn document_insets(width: f32, has_view: bool, lower: placement::LowerLayout) -> Insets {
@@ -178,60 +177,13 @@ impl Host {
                         .next()
                         .is_some()
             });
-        let file_id = super::files::FILE_BUTTON;
         mount(root, body)
             .when_some(view.new_note, |root, new| {
                 root.child(self.new_button(p, new, window, cx))
             })
             .when_some(
                 view.identity.filter(|_| chrome.show_identity),
-                |root, file| {
-                    let island_face = surfaces::recipe(p, SurfaceRole::Island);
-                    let button = super::button(
-                        false,
-                        cx,
-                        p,
-                        ("file-state", self.file_lifecycle.generation()),
-                        pell_views::presentation::files::labels::TITLE,
-                        if menu.is_some() {
-                            super::ButtonKind::Normal
-                        } else {
-                            super::ButtonKind::Disabled
-                        },
-                    )
-                    .absolute()
-                    .top(px(TOP))
-                    .right(chrome.trailing)
-                    .aria_description(file.title)
-                    .when_some(menu, |button, intent| {
-                        let tab_navigation = self.tab_navigation;
-                        let focus = self.button_focus(file_id, cx);
-                        let button = button.when(tab_navigation, |button| {
-                            button.child(surfaces::focus_cue(
-                                focus,
-                                island_face.geometry.radius,
-                                p.theme.focus_ring().stroke,
-                            ))
-                        });
-                        let button = AccessibleFocus::Button(intent).track(button, focus, cx);
-                        document_button(button, file_id, intent, cx)
-                    })
-                    .h(px(GROUP))
-                    .w(px(IDENTITY))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(6.))
-                    .text_size(px(pell_design::LABEL_SIZE))
-                    .child(
-                        div()
-                            .size(px(6.))
-                            .rounded_full()
-                            .when(file.modified, |dot| dot.bg(rgb(p.accent))),
-                    )
-                    .child(div().min_w_0().truncate().child(file.name));
-                    root.child(surfaces::paint(button, island_face))
-                },
+                |root, file| root.child(self.file_button(p, file, menu, chrome, cx)),
             )
             .when_some(destination, |root, item| {
                 root.child(

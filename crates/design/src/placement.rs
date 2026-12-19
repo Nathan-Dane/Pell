@@ -32,6 +32,14 @@ pub fn header(width: f32) -> Header {
     Header { edge, gap, button }
 }
 
+pub fn file_face_width(width: f32) -> f32 {
+    if width <= COMPACT_WIDTH {
+        header(width).button
+    } else {
+        120.
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Insets {
     pub side: f32,

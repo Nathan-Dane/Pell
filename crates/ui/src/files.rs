@@ -2,11 +2,11 @@
 mod glyph;
 mod placement;
 
-use super::{ButtonKind, Host, Palette, Screen, controls, modal};
+use super::{ButtonKind, Host, Palette, Screen, controls, frame, island, modal};
 use glyph::Glyph;
 use gpui::{
-    Bounds, Context, Div, FocusHandle, FontWeight, Pixels, Role, ScrollHandle, Size, Stateful,
-    Window, div, point, prelude::*, px, rgb, size,
+    Bounds, Context, Div, FocusHandle, FontWeight, Pixels, Render, Role, ScrollHandle, Size,
+    Stateful, Window, div, point, prelude::*, px, rgb, size,
 };
 use pell_design::appearance::{
     ICON_SIZES, MENU_GROUP_GAP, MENU_ROW_HEIGHT, MENU_ROW_PADDING, SurfaceRole, type_size,
@@ -16,7 +16,7 @@ use pell_views::operations::{
     FilePhase, FileScope, FileSource, FileTarget, PickerCompletion,
 };
 use pell_views::presentation::{
-    Intent,
+    Intent, NoteIdentity,
     files::{FileDetails, Opened, labels as text},
 };
 use std::cell::Cell;
@@ -184,6 +184,23 @@ impl MenuNavigation {
 
 pub(super) const FILE_BUTTON: super::ControlId = ("file-state", 0);
 
+struct FileHint(Palette, String);
+
+impl Render for FileHint {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .bg(rgb(self.0.ink))
+            .text_color(rgb(self.0.paper))
+            .text_size(px(pell_design::LABEL_SIZE))
+            .rounded(px(pell_design::CONTROL_RADIUS))
+            .max_w(px(280.))
+            .whitespace_normal()
+            .px_2()
+            .py_1()
+            .child(self.1.clone())
+    }
+}
+
 fn feedback(phase: &FilePhase) -> Option<&'static str> {
     match phase {
         FilePhase::Working { kind, .. } => Some(match kind {
@@ -238,6 +255,64 @@ impl Screen {
 }
 
 impl Host {
+    pub(super) fn file_button(
+        &mut self,
+        p: Palette,
+        file: NoteIdentity,
+        menu: Option<Intent>,
+        chrome: super::chrome::Chrome,
+        cx: &Context<Self>,
+    ) -> Div {
+        let kind = if menu.is_some() {
+            ButtonKind::Quiet
+        } else {
+            ButtonKind::Disabled
+        };
+        let keyboard = self.tab_navigation;
+        let hint = file.title;
+        let button = super::button(false, cx, p, FILE_BUTTON, text::TITLE, kind)
+            .relative()
+            .flex_none()
+            .h(px(pell_design::CONTROL_HEIGHT))
+            .min_w(chrome.file_face)
+            .w(chrome.file_face)
+            .px(px(if chrome.compact_file { 0. } else { 6. }))
+            .gap(px(5.))
+            .aria_label(text::button_name(&file.name))
+            .when(file.modified, |el| el.aria_description(text::UNSAVED_EDITS))
+            .tooltip(move |_, cx| cx.new(|_| FileHint(p, hint.clone())).into())
+            .when_some(menu, |button, intent| {
+                let focus = self.button_focus(FILE_BUTTON, cx);
+                let button = controls::keyboard_cue(button, keyboard, p, kind, focus);
+                let button = frame::AccessibleFocus::Button(intent).track(button, focus, cx);
+                frame::document_button(button, FILE_BUTTON, intent, cx)
+            })
+            .child(Glyph::Note.element(
+                ICON_SIZES[1],
+                if menu.is_some() { p.ink } else { p.disabled },
+            ))
+            .when(!chrome.compact_file, |el| {
+                el.child(filename_line(file.name))
+            })
+            .when(file.modified, |el| {
+                el.child(
+                    div()
+                        .flex_none()
+                        .size(px(5.))
+                        .rounded_full()
+                        .bg(rgb(p.accent))
+                        .when(chrome.compact_file, |dot| {
+                            dot.absolute().top(px(2.)).right(px(1.))
+                        }),
+                )
+            });
+        island(p)
+            .absolute()
+            .top(px(frame::TOP))
+            .right(chrome.trailing)
+            .child(button)
+    }
+
     pub(super) fn file_scope(&self) -> FileScope {
         self.file_lifecycle.scope()
     }
@@ -944,13 +1019,18 @@ fn file_header(p: Palette, details: &FileDetails<'_>) -> Stateful<Div> {
 }
 
 fn file_header_title(name: String) -> Div {
-    div()
-        .overflow_hidden()
-        .whitespace_nowrap()
-        .text_ellipsis_middle()
+    filename_line(name)
         .font_weight(FontWeight::MEDIUM)
         .text_size(px(type_size::BODY))
         .line_height(px(19.))
+}
+
+fn filename_line(name: String) -> Div {
+    div()
+        .min_w_0()
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .text_ellipsis_middle()
         .child(gpui::Text::new_inaccessible(name.into()))
 }
 
@@ -1174,12 +1254,7 @@ fn feedback_line(
         )
         .when_some(destination.and_then(Path::file_name), |el, basename| {
             let basename = basename.to_string_lossy();
-            el.child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .child(gpui::Text::new_inaccessible(format!("· {basename}").into())),
-            )
+            el.child(filename_line(format!("· {basename}")))
         })
 }
 
@@ -1202,20 +1277,18 @@ fn caption_bounds(
 }
 
 fn menu_trigger(chrome: super::chrome::Chrome, client: Pixels, trailing: bool) -> Bounds<Pixels> {
-    use super::frame::{GROUP, IDENTITY, TOP};
     use pell_design::ISLAND_INSET;
 
     let (left, width) = if trailing {
-        (client - chrome.trailing - px(IDENTITY), px(IDENTITY))
+        let width = chrome.file_island_width();
+        (client - chrome.trailing - width, width)
     } else {
         (chrome.new_left(), chrome.button + px(2. * ISLAND_INSET))
     };
-    // Align horizontally with the island and use the inset control edge
-    // vertically, so the gap starts at the same edge as the menu trigger.
-    let inset = px(ISLAND_INSET);
+    let face = pell_design::placement::menu::header_trigger(left.into(), width.into());
     Bounds::new(
-        point(left, px(TOP) + inset),
-        size(width, px(GROUP) - inset * 2.),
+        point(px(face.left), px(face.top)),
+        size(px(face.right - face.left), px(face.bottom - face.top)),
     )
 }
 
@@ -1320,7 +1393,7 @@ fn saving_status_exposes_the_full_chosen_destination() {
 #[test]
 fn popup_tracks_its_invoker_and_stays_inside_the_client() {
     use pell_platform::Caption;
-    for width in [430., 430.5, 629.75, 630., 930., 930.25, 4300.75] {
+    for width in [430., 430.5, 629.75, 630., 630.25, 930., 930.25, 4300.75] {
         for native in [
             Caption::System,
             Caption::TrafficLights,
@@ -1340,17 +1413,23 @@ fn popup_tracks_its_invoker_and_stays_inside_the_client() {
             assert_eq!(end.width(), px(220.));
             assert_eq!(
                 start.origin(px(180.)),
-                point(frame.new_left().max(px(10.)), px(53.))
+                point(plus.left().max(px(10.)), px(53.))
             );
             assert_eq!(
                 end.origin(px(180.)),
                 point(
-                    client.width - frame.trailing.max(px(10.)) - end.width(),
+                    identity.right().min(client.width - px(10.)) - end.width(),
                     px(53.)
                 )
             );
-            assert_eq!(plus.bottom(), px(47.));
-            assert_eq!(identity.bottom(), px(47.));
+            for face in [plus, identity] {
+                assert_eq!(face.top(), px(15.));
+                assert_eq!(face.bottom(), px(47.));
+            }
+            assert_eq!(plus.size.width, frame.button);
+            assert_eq!(identity.size.width, frame.file_face);
+            assert_eq!(frame.compact_file, width <= 630.);
+            assert!(plus.right() < identity.left());
         }
     }
 }

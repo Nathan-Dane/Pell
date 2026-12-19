@@ -10,7 +10,9 @@ use gpui::{
     Bounds, Context, Div, Entity, FocusHandle, KeyDownEvent, Pixels, ScrollHandle, Size, Stateful,
     Window, div, prelude::*, px,
 };
-use pell_views::patterns::{Action, Decision, DraftId, Example, Sample, State, View};
+#[cfg(test)]
+use pell_views::patterns::Sample;
+use pell_views::patterns::{Action, Decision, DraftId, Example, State, View};
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -22,7 +24,7 @@ pub(crate) enum Key {
 }
 
 pub(crate) struct Gallery {
-    examples: [Example; Sample::ALL.len()],
+    examples: [Example; Example::LAUNCHER_COUNT],
     active: Option<usize>,
     pub(crate) serial: u64,
     handles: HashMap<Key, FocusHandle>,
@@ -40,10 +42,10 @@ pub(crate) struct Gallery {
 impl Gallery {
     pub(super) fn new(cx: &Context<Host>) -> Self {
         Self {
-            examples: Sample::ALL.map(Example::new),
+            examples: Example::launchers(),
             active: None,
             serial: 0,
-            handles: (0..Sample::ALL.len())
+            handles: (0..Example::LAUNCHER_COUNT)
                 .map(|i| (Key::Launcher(i), cx.focus_handle().tab_stop(true)))
                 .collect(),
             last_focus: None,
@@ -200,7 +202,12 @@ impl Host {
                 _
             ))
         );
-        gallery.announce = previous.is_none() || retry_slot;
+        gallery.announce = previous.is_none()
+            || retry_slot
+            || matches!(
+                previous,
+                Some((Action::SaveCopy | Action::ConfirmCopyReplacement, _))
+            );
         if !retry_slot {
             gallery.scroll = ScrollHandle::new();
         }
@@ -221,7 +228,7 @@ impl Host {
                     .entry(Key::Choice(choice.decision.id()))
                     .or_insert_with(|| cx.focus_handle().tab_stop(true));
             }
-            if let Some(proposed) = view.proposed_copy_name {
+            if let Some(proposed) = &view.proposed_copy_name {
                 use pell_views::presentation::{COPY_NAME_BYTES, field::Field};
                 let model = Field::new(proposed, COPY_NAME_BYTES).expect("bounded sample name");
                 let field = cx.new(|cx| TextField::new(model, window, cx));
@@ -328,19 +335,20 @@ impl Host {
     ) -> Div {
         let gallery = self.patterns.as_ref().expect("Controls gallery");
         let mut row = island(p).flex_none();
-        for (index, sample) in Sample::ALL.into_iter().enumerate() {
+        for (index, example) in gallery.examples.iter().enumerate() {
             let key = Key::Launcher(index);
             let focus = &gallery.handles[&key];
             let kind = ButtonKind::Normal;
+            let label = example.launcher_label();
             let face = controls::keyboard_cue(
-                button(false, cx, p, ("sample", index), sample.label(), kind),
+                button(false, cx, p, ("sample", index), label, kind),
                 self.tab_navigation,
                 p,
                 kind,
                 focus,
             )
             .flex_none()
-            .child(sample.label());
+            .child(label);
             row = row.child(self.pattern_action(
                 face,
                 modal::Target::Gallery(gallery.serial, key),
@@ -372,6 +380,18 @@ fn comparison_requires_room_in_both_dimensions_for_direct_alternatives() {
 
 fn next_focus(view: &View, previous: Option<(Action, State)>, row: usize) -> Action {
     match previous {
+        Some((Action::Back, State::CopyName { .. })) if view.state == State::SaveFailed => {
+            Action::AlternateLocation
+        }
+        Some((
+            Action::Back,
+            State::CopyName { .. }
+            | State::SaveFailed
+            | State::SavedCopy
+            | State::ModifiedAfterSave,
+        )) => loss_return_focus(view, Action::SaveAs),
+        Some((Action::Back, State::Comparison { .. })) => loss_return_focus(view, Action::Compare),
+        Some((Action::Cancel, State::LeavePending(leave))) => Action::RequestLeave(leave),
         Some((Action::Back, State::ConfirmUseDisk { .. })) => {
             loss_return_focus(view, Action::UseDisk)
         }
@@ -404,6 +424,23 @@ fn loss_return_focus(view: &View, invoking: Action) -> Action {
                 .any(|choice| choice.decision.id() == action)
         })
         .unwrap_or(view.preferred_focus)
+}
+
+#[test]
+fn copy_naming_back_returns_focus_to_the_invoking_control() {
+    let naming = State::CopyName {
+        from_comparison: false,
+    };
+    for (state, expected) in [
+        (State::Missing, Action::SaveAs),
+        (State::SaveFailed, Action::AlternateLocation),
+    ] {
+        let view = Example::launchers()
+            .into_iter()
+            .find_map(|example| example.view().filter(|view| view.state == state))
+            .expect("copy origin");
+        assert_eq!(next_focus(&view, Some((Action::Back, naming)), 0), expected);
+    }
 }
 
 pub(super) fn reveal_control(row: Div, index: usize, scroll: &ScrollHandle) -> Div {

@@ -27,9 +27,10 @@ fn choose(example: &mut Example, action: Action) {
 #[test]
 fn launchers_offer_named_choices_and_reachable_focus() {
     let mut launchers = HashSet::new();
-    for sample in Sample::ALL {
-        assert!(!sample.label().is_empty() && launchers.insert(sample.label()));
-        let view = Example::new(sample).view().expect("open");
+    for example in Example::launchers() {
+        let label = example.launcher_label();
+        assert!(!label.is_empty() && launchers.insert(label));
+        let view = example.view().expect("open");
         let mut names = HashSet::new();
         let mut actions = HashSet::new();
         for choice in &view.choices {
@@ -283,11 +284,11 @@ fn save_failure_preserves_slot_error_and_focus_through_retry_and_comparison() {
         let retry = example.view().expect("retry");
         assert_eq!(retry.state, State::SaveFailed);
         assert_eq!(retry.error, failure.error);
-        assert_eq!(ids(&retry), [Cancel, Compare, SaveAs]);
+        assert_eq!(ids(&retry), [Cancel, Compare, AlternateLocation, SaveAs]);
         assert_eq!(retry.preferred_focus, SaveAs);
-        assert_eq!(retry.choices[2].label, retry_label);
-        assert!(retry.choices[2].accessible_name.contains(retry_label));
-        assert!(retry.choices[2].accessible_name.contains("copy"));
+        assert_eq!(retry.choices[3].label, retry_label);
+        assert!(retry.choices[3].accessible_name.contains(retry_label));
+        assert!(retry.choices[3].accessible_name.contains("copy"));
         assert!(!example.activate(decision(&failure, SaveAs)));
         choose(&mut example, SaveAs);
         assert!(!example.activate(decision(&retry, Cancel)));
@@ -300,12 +301,190 @@ fn save_failure_preserves_slot_error_and_focus_through_retry_and_comparison() {
                 .accessible_name
                 .contains(save_copy_label)
         );
-        choose(&mut example, SaveAs);
-        choose(&mut example, Compare);
         choose(&mut example, Back);
     }
     choose(&mut example, Cancel);
     assert!(example.view().is_none());
+}
+
+fn launch(state: State) -> Example {
+    Example::launchers()
+        .into_iter()
+        .find(|example| example.view().is_some_and(|view| view.state == state))
+        .expect("matching launcher")
+}
+
+fn name_copy(example: &mut Example, name: &str) {
+    let naming = example.view().expect("naming");
+    let submit = decision(&naming, Action::SaveCopy);
+    assert!(example.submit_copy(submit, name));
+    assert!(!example.submit_copy(submit, name));
+}
+
+#[test]
+fn missing_disk_has_safe_exit_and_save_as_with_no_comparison() {
+    use Action::*;
+    let mut example = launch(State::Missing);
+    let missing = example.view().expect("missing");
+    assert_eq!(ids(&missing), [Cancel, SaveAs]);
+    assert_eq!(missing.preferred_focus, Cancel);
+    assert!(missing.versions.is_empty());
+    choose(&mut example, Cancel);
+    assert!(example.view().is_none());
+    example.reopen();
+    assert!(!example.activate(decision(&missing, SaveAs)));
+    choose(&mut example, SaveAs);
+    choose(&mut example, Back);
+    assert_eq!(example.view().expect("back").state, State::Missing);
+
+    choose(&mut example, SaveAs);
+    name_copy(&mut example, "Recreated notes.md");
+    let saved = example.view().expect("receipt");
+    assert_eq!(saved.state, State::SavedCopy);
+    assert_eq!(
+        saved.destination.as_deref(),
+        Some("Survey / Field notes / Recreated notes.md")
+    );
+    choose(&mut example, SimulateEdit);
+    let newer = example.view().expect("modified after receipt");
+    assert_eq!(newer.state, State::ModifiedAfterSave);
+    assert_eq!(newer.destination, saved.destination);
+}
+
+#[test]
+fn named_copy_failure_retries_the_exact_target_and_can_change_location() {
+    use Action::*;
+    let mut example = Example::new(Sample::SaveFailed);
+    choose(&mut example, Compare);
+    let comparison = example.view().expect("comparison");
+    choose(&mut example, SaveAs);
+    choose(&mut example, Back);
+    assert_eq!(example.view().expect("returned").state, comparison.state);
+    choose(&mut example, SaveAs);
+    let name = "North pier — revised.md";
+    name_copy(&mut example, name);
+    let failed = example.view().expect("failed named copy");
+    assert_eq!(failed.state, State::SaveFailed);
+    assert_eq!(
+        failed.destination.as_deref(),
+        Some("Survey / Field notes / North pier — revised.md")
+    );
+    choose(&mut example, SaveAs);
+    assert_eq!(
+        example.view().expect("retry").destination,
+        failed.destination
+    );
+    choose(&mut example, AlternateLocation);
+    let alternate = example.view().expect("alternate naming");
+    assert_eq!(alternate.destination.as_deref(), Some("Survey / Exports"));
+    assert_eq!(alternate.proposed_copy_name.as_deref(), Some(name));
+    choose(&mut example, Back);
+    assert_eq!(
+        example.view().expect("backed out").destination,
+        failed.destination
+    );
+    choose(&mut example, AlternateLocation);
+    name_copy(&mut example, name);
+    let result = example.view().expect("both versions");
+    assert_eq!(result.state, State::KeptBoth);
+    assert_eq!(result.versions[1].label, name);
+    assert_eq!(
+        result.destination.as_deref(),
+        Some("Survey / Exports / North pier — revised.md")
+    );
+}
+
+#[test]
+fn interrupted_leave_keeps_its_request_through_backout_retry_and_stale_refusal() {
+    use Action::*;
+    let mut example = launch(State::LeaveStart);
+    let requests: Vec<_> = ids(&example.view().expect("leave launcher"))
+        .into_iter()
+        .filter_map(|action| match action {
+            RequestLeave(leave) => Some(leave),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(requests.len(), 3);
+    for leave in requests {
+        example.reopen();
+        choose(&mut example, RequestLeave(leave));
+        let pending = example.view().expect("pending leave");
+        assert_eq!(pending.state, State::LeavePending(leave));
+        assert!(pending.pending_action.is_some());
+        choose(&mut example, SaveAs);
+        choose(&mut example, Back);
+        assert_eq!(example.view().expect("cancelled name").state, pending.state);
+        choose(&mut example, SaveAs);
+        let name = example.view().expect("naming").proposed_copy_name.unwrap();
+        name_copy(&mut example, &name);
+        choose(&mut example, SaveAs);
+        choose(&mut example, AlternateLocation);
+        name_copy(&mut example, &name);
+        let old_prompt = example.view().expect("occupied destination");
+        assert_eq!(old_prompt.state, State::ConfirmCopyReplacement);
+        assert_eq!(old_prompt.preferred_focus, Back);
+        assert_eq!(
+            old_prompt.destination.as_deref(),
+            Some(format!("Survey / Exports / {name}").as_str())
+        );
+        assert_eq!(old_prompt.pending_action, pending.pending_action);
+        choose(&mut example, Back);
+        name_copy(&mut example, &name);
+        assert!(!example.activate(decision(&old_prompt, ConfirmCopyReplacement)));
+        let prompt = example.view().expect("fresh confirmation");
+        choose(&mut example, SimulateEdit);
+        assert!(!example.activate(decision(&prompt, ConfirmCopyReplacement)));
+        choose(&mut example, ConfirmCopyReplacement);
+        let stale = example.view().expect("stale refusal");
+        assert_eq!(stale.state, State::StaleCopy);
+        assert_eq!(stale.pending_action, pending.pending_action);
+        assert_eq!(stale.destination, old_prompt.destination);
+        assert_eq!(ids(&stale), [Back]);
+        choose(&mut example, Back);
+        name_copy(&mut example, &name);
+        choose(&mut example, ConfirmCopyReplacement);
+        let saved = example.view().expect("receipt before leave");
+        assert_eq!(saved.state, State::SavedCopy);
+        assert_eq!(saved.destination, stale.destination);
+        choose(&mut example, ContinueLeave);
+        assert_eq!(
+            example.view().expect("left").state,
+            State::LeaveCompleted(leave)
+        );
+    }
+}
+
+#[test]
+fn newer_edits_after_the_receipt_retire_continue_leave() {
+    use Action::*;
+    let mut example = launch(State::LeaveStart);
+    let request = example.view().expect("leave launcher").choices[1]
+        .decision
+        .clone();
+    assert!(example.activate(&request));
+    choose(&mut example, SaveAs);
+    name_copy(&mut example, "New note.md");
+    choose(&mut example, AlternateLocation);
+    name_copy(&mut example, "New note.md");
+    let receipt = example.view().expect("receipt");
+    choose(&mut example, SimulateEdit);
+    assert!(!example.activate(decision(&receipt, ContinueLeave)));
+    let modified = example.view().expect("newer edits");
+    assert_eq!(modified.state, State::ModifiedAfterSave);
+    assert_eq!(ids(&modified), [Back]);
+    assert_eq!(modified.pending_action, receipt.pending_action);
+    choose(&mut example, Back);
+    assert!(matches!(
+        example.view().expect("pending").state,
+        State::LeavePending(_)
+    ));
+    choose(&mut example, SaveAs);
+    name_copy(&mut example, "New note.md");
+    assert_eq!(
+        example.view().expect("new replacement request").state,
+        State::ConfirmCopyReplacement
+    );
 }
 
 #[test]

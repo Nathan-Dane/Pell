@@ -3,8 +3,11 @@ use crate::{en, presentation::field};
 use std::{borrow::Cow, sync::Arc};
 
 mod conflict;
+mod file_states;
 mod recovery;
 pub use conflict::{COPY_NAME_BYTES, COPY_NAME_EMPTY, COPY_NAME_ERROR, COPY_NAME_LABEL};
+pub use file_states::Leave;
+use file_states::{CopyWorkflow, Location};
 
 /// Alternate labels of the same control, for reserving space across retries.
 pub const SAVE_LABELS: [&str; 2] = [copy::SAVE_COPY, copy::RETRY];
@@ -29,6 +32,33 @@ impl Sample {
 
     pub fn label(self) -> &'static str {
         copy::launcher(self)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GallerySample {
+    Existing(Sample),
+    Missing,
+    InterruptedLeave,
+}
+
+impl GallerySample {
+    const ALL: [Self; 7] = [
+        Self::Existing(Sample::Conflict),
+        Self::Existing(Sample::SaveFailed),
+        Self::Existing(Sample::Recovery),
+        Self::Existing(Sample::Empty),
+        Self::Existing(Sample::Unreadable),
+        Self::Missing,
+        Self::InterruptedLeave,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Missing => file_states::MISSING_SAMPLE,
+            Self::InterruptedLeave => file_states::LEAVE_SAMPLE,
+            Self::Existing(sample) => sample.label(),
+        }
     }
 }
 
@@ -65,6 +95,14 @@ pub enum State {
     Unreadable,
     ConfirmDiscard(DraftId),
     Restored(DraftId),
+    Missing,
+    LeaveStart,
+    LeavePending(Leave),
+    ConfirmCopyReplacement,
+    StaleCopy,
+    SavedCopy,
+    ModifiedAfterSave,
+    LeaveCompleted(Leave),
 }
 
 /// Stable control identity. Save a copy keeps its slot when its label changes to Retry.
@@ -87,6 +125,11 @@ pub enum Action {
     RetryRead,
     RetryCheckpoint,
     Done,
+    RequestLeave(Leave),
+    AlternateLocation,
+    ConfirmCopyReplacement,
+    SimulateEdit,
+    ContinueLeave,
 }
 
 /// Capture this from the displayed choice, including for keyboard activation.
@@ -116,7 +159,10 @@ pub struct View {
     pub notice: Option<&'static str>,
     pub file_name: Option<&'static str>,
     pub versions: Cow<'static, [conflict::Version]>,
-    pub proposed_copy_name: Option<&'static str>,
+    pub proposed_copy_name: Option<String>,
+    pub copy_name_label: &'static str,
+    pub destination: Option<String>,
+    pub pending_action: Option<&'static str>,
     pub drafts: Vec<RecoveryDraft>,
     /// Only available choices, in keyboard order.
     pub choices: Vec<Choice>,
@@ -211,30 +257,45 @@ impl View {
 }
 
 pub struct Example {
-    sample: Sample,
+    sample: GallerySample,
     state: Option<State>,
     drafts: Vec<RecoveryDraft>,
     read_failed: bool,
     checkpoint_failed: bool,
     checkpoint_retried: bool,
-    saved_copy_name: Option<String>,
+    copy: CopyWorkflow,
     generation: Arc<()>,
 }
 
 impl Example {
+    pub const LAUNCHER_COUNT: usize = GallerySample::ALL.len();
+
+    pub fn launchers() -> [Self; Self::LAUNCHER_COUNT] {
+        GallerySample::ALL.map(Self::for_gallery_sample)
+    }
+
+    pub fn launcher_label(&self) -> &'static str {
+        self.sample.label()
+    }
+
     pub fn new(sample: Sample) -> Self {
+        Self::for_gallery_sample(GallerySample::Existing(sample))
+    }
+
+    fn for_gallery_sample(sample: GallerySample) -> Self {
+        use GallerySample::Existing;
         let drafts = match sample {
-            Sample::Recovery | Sample::Unreadable => copy::DRAFTS.to_vec(),
+            Existing(Sample::Recovery | Sample::Unreadable) => copy::DRAFTS.to_vec(),
             _ => Vec::new(),
         };
         let mut example = Self {
             sample,
             state: None,
             drafts,
-            read_failed: sample == Sample::Unreadable,
-            checkpoint_failed: sample == Sample::Recovery,
+            read_failed: sample == Existing(Sample::Unreadable),
+            checkpoint_failed: sample == Existing(Sample::Recovery),
             checkpoint_retried: false,
-            saved_copy_name: None,
+            copy: CopyWorkflow::new(State::SaveFailed),
             generation: Arc::new(()),
         };
         example.state = Some(example.initial());
@@ -242,18 +303,23 @@ impl Example {
     }
 
     fn initial(&self) -> State {
+        use GallerySample::Existing;
         match self.sample {
-            Sample::Conflict => State::Conflict,
-            Sample::SaveFailed => State::SaveFailed,
-            Sample::Unreadable if self.read_failed => State::Unreadable,
-            Sample::Recovery | Sample::Unreadable if !self.drafts.is_empty() => State::Recovery,
-            Sample::Recovery | Sample::Unreadable | Sample::Empty => State::Empty,
+            Existing(Sample::Conflict) => State::Conflict,
+            Existing(Sample::SaveFailed) => State::SaveFailed,
+            GallerySample::Missing => State::Missing,
+            GallerySample::InterruptedLeave => State::LeaveStart,
+            Existing(Sample::Unreadable) if self.read_failed => State::Unreadable,
+            Existing(Sample::Recovery | Sample::Unreadable) if !self.drafts.is_empty() => {
+                State::Recovery
+            }
+            Existing(Sample::Recovery | Sample::Unreadable | Sample::Empty) => State::Empty,
         }
     }
 
     pub fn reopen(&mut self) {
         self.checkpoint_retried = false;
-        self.saved_copy_name = None;
+        self.copy = CopyWorkflow::new(State::SaveFailed);
         self.generation = Arc::new(());
         self.state = Some(self.initial());
     }
@@ -278,6 +344,11 @@ impl Example {
             State::ConfirmReplaceDisk { .. } => {
                 (conflict::REPLACE_TITLE, conflict::REPLACE_MESSAGE, Back)
             }
+            State::CopyName { .. } if self.uses_save_as() => (
+                file_states::SAVE_AS_TITLE,
+                file_states::SAVE_AS_MESSAGE,
+                Back,
+            ),
             State::CopyName { .. } => (conflict::COPY_TITLE, conflict::COPY_MESSAGE, Back),
             State::KeptBoth => (conflict::COPIED, conflict::COPIED_MESSAGE, Done),
             State::KeptDisk => (conflict::OPENED_DISK, conflict::OPENED_DISK_MESSAGE, Done),
@@ -290,6 +361,38 @@ impl Example {
             State::Empty => (copy::RECOVERY, copy::EMPTY, Done),
             State::ConfirmDiscard(_) => (copy::DISCARD_TITLE, copy::DISCARD_WARNING, Cancel),
             State::Restored(_) => (copy::RESTORED, copy::COPY_NOTICE, Done),
+            State::Missing => (
+                file_states::MISSING_TITLE,
+                file_states::MISSING_MESSAGE,
+                Cancel,
+            ),
+            State::LeaveStart => (file_states::LEAVE_TITLE, file_states::LEAVE_MESSAGE, Cancel),
+            State::LeavePending(_) => (
+                file_states::LEAVE_PENDING_TITLE,
+                file_states::LEAVE_PENDING_MESSAGE,
+                Cancel,
+            ),
+            State::ConfirmCopyReplacement => (
+                file_states::OCCUPIED_TITLE,
+                file_states::OCCUPIED_MESSAGE,
+                Back,
+            ),
+            State::StaleCopy => (
+                file_states::STALE_TITLE,
+                conflict::SAVE_FAILED_SUMMARY,
+                Back,
+            ),
+            State::SavedCopy => (
+                file_states::SAVED_TITLE,
+                file_states::SAVED_MESSAGE,
+                self.receipt_exit(),
+            ),
+            State::ModifiedAfterSave => (
+                file_states::EDITED_TITLE,
+                file_states::EDITED_MESSAGE,
+                self.receipt_exit(),
+            ),
+            State::LeaveCompleted(leave) => (file_states::SAVED_TITLE, leave.completed(), Done),
         };
         let mut view = View {
             state,
@@ -303,6 +406,17 @@ impl Example {
             file_name: None,
             versions: Cow::Borrowed(&[]),
             proposed_copy_name: None,
+            copy_name_label: if self.uses_save_as() {
+                file_states::FILE_NAME_LABEL
+            } else {
+                COPY_NAME_LABEL
+            },
+            destination: None,
+            pending_action: self
+                .copy
+                .leave
+                .filter(|_| !matches!(state, State::LeaveStart | State::LeaveCompleted(_)))
+                .map(Leave::label),
             drafts: Vec::new(),
             choices: Vec::new(),
         };
@@ -310,25 +424,30 @@ impl Example {
         if matches!(
             state,
             State::Conflict
-                | State::SaveFailed
                 | State::Comparison { .. }
                 | State::KeepOne
                 | State::ConfirmUseDisk { .. }
                 | State::ConfirmReplaceDisk { .. }
+                | State::Missing
+                | State::LeavePending(_)
         ) {
             view.file_name = Some(copy::NAME);
         }
         match state {
-            State::Conflict | State::SaveFailed => {
+            State::Conflict => {
                 view.add(generation, Cancel, en::CANCEL, copy::KEEP_EDITING);
                 view.add(generation, Compare, copy::COMPARE, copy::COMPARE);
-                if state == State::SaveFailed {
-                    view.error = Some(copy::SAVE_FAILED);
-                    view.add(generation, SaveAs, copy::RETRY, copy::RETRY_SAVE);
-                } else {
-                    view.add(generation, SaveAs, copy::SAVE_COPY, copy::SAVE_COPY);
-                }
+                view.add(generation, SaveAs, copy::SAVE_COPY, copy::SAVE_COPY);
             }
+            State::SaveFailed
+            | State::Missing
+            | State::LeaveStart
+            | State::LeavePending(_)
+            | State::ConfirmCopyReplacement
+            | State::StaleCopy
+            | State::SavedCopy
+            | State::ModifiedAfterSave
+            | State::LeaveCompleted(_) => self.project_file_state(&mut view),
             State::Comparison { save_failed } => {
                 view.versions = Cow::Borrowed(&conflict::VERSIONS);
                 view.add(generation, Back, copy::BACK, copy::BACK);
@@ -358,20 +477,29 @@ impl Example {
                 view.add(generation, action, label, label);
             }
             State::CopyName { .. } => {
-                view.proposed_copy_name = Some(conflict::COPY_NAME);
+                view.proposed_copy_name = Some(self.copy.name.clone());
+                if self.sample != GallerySample::Existing(Sample::Conflict) {
+                    view.destination = Some(self.copy.location.path().to_owned());
+                }
                 view.add(generation, Back, copy::BACK, copy::BACK);
-                view.add(generation, SaveCopy, conflict::SAVE, conflict::SAVE);
+                let save = if self.uses_save_as() {
+                    file_states::SAVE
+                } else {
+                    conflict::SAVE
+                };
+                view.add(generation, SaveCopy, save, save);
             }
             State::KeptBoth | State::KeptDisk | State::KeptEdits => {
                 view.versions = match state {
-                    State::KeptBoth => Cow::Owned(conflict::saved_copy_versions(
-                        self.saved_copy_name
-                            .as_deref()
-                            .expect("submitted copy name"),
-                    )),
+                    State::KeptBoth => Cow::Owned(conflict::saved_copy_versions(&self.copy.name)),
                     State::KeptDisk => Cow::Borrowed(&conflict::OPENED_DISK_VERSIONS),
                     _ => Cow::Borrowed(&conflict::REPLACED_DISK_VERSIONS),
                 };
+                if self.sample == GallerySample::Existing(Sample::SaveFailed)
+                    && state == State::KeptBoth
+                {
+                    view.destination = Some(self.copy.target());
+                }
                 view.add(generation, Done, copy::DONE, copy::DONE);
             }
             State::Recovery | State::Unreadable | State::Empty => {
@@ -452,44 +580,82 @@ impl Example {
         }
         self.generation = Arc::new(());
         self.checkpoint_retried = decision.action == Action::RetryCheckpoint;
+        let current = self.state.expect("current decision has a visible state");
         self.state = match decision.action {
-            Action::Cancel if matches!(self.state, Some(State::ConfirmDiscard(_))) => {
-                Some(self.initial())
+            Action::Cancel if matches!(current, State::ConfirmDiscard(_)) => Some(self.initial()),
+            Action::Cancel if matches!(current, State::LeavePending(_)) => {
+                self.copy.leave = None;
+                Some(State::LeaveStart)
             }
             Action::Cancel | Action::Close | Action::Done => None,
             Action::Compare => Some(State::Comparison {
-                save_failed: self.state == Some(State::SaveFailed),
+                save_failed: current == State::SaveFailed,
             }),
-            Action::Back => Some(match self.state {
-                Some(
-                    State::ConfirmUseDisk {
-                        from_comparison: false,
+            Action::Back => Some(match current {
+                State::ConfirmUseDisk {
+                    from_comparison: false,
+                }
+                | State::ConfirmReplaceDisk {
+                    from_comparison: false,
+                } => State::KeepOne,
+                State::KeepOne
+                | State::ConfirmUseDisk {
+                    from_comparison: true,
+                }
+                | State::ConfirmReplaceDisk {
+                    from_comparison: true,
+                } => State::Comparison { save_failed: false },
+                State::Comparison { save_failed: true } => State::SaveFailed,
+                State::CopyName { .. } => {
+                    if self.copy.origin == State::SaveFailed {
+                        self.copy.location = Location::Original;
+                        self.copy.name.clone_from(&self.copy.failed_name);
                     }
-                    | State::ConfirmReplaceDisk {
-                        from_comparison: false,
-                    },
-                ) => State::KeepOne,
-                Some(
-                    State::KeepOne
-                    | State::ConfirmUseDisk {
-                        from_comparison: true,
-                    }
-                    | State::ConfirmReplaceDisk {
-                        from_comparison: true,
-                    }
-                    | State::CopyName {
-                        from_comparison: true,
-                    },
-                ) => State::Comparison { save_failed: false },
+                    self.copy.origin
+                }
+                State::ConfirmCopyReplacement | State::StaleCopy => {
+                    self.copy.pending_revision = None;
+                    file_states::naming(self.copy.origin)
+                }
+                State::SaveFailed | State::SavedCopy | State::ModifiedAfterSave
+                    if let Some(leave) = self.copy.leave =>
+                {
+                    State::LeavePending(leave)
+                }
                 _ => self.initial(),
             }),
-            Action::SaveAs => Some(if self.sample == Sample::SaveFailed {
-                State::SaveFailed
+            Action::SaveAs => Some(if current == State::SaveFailed {
+                self.attempt_copy()
             } else {
-                State::CopyName {
-                    from_comparison: matches!(self.state, Some(State::Comparison { .. })),
-                }
+                self.copy.origin = current;
+                file_states::naming(current)
             }),
+            Action::AlternateLocation => {
+                self.copy.location = Location::Alternate;
+                self.copy.origin = current;
+                Some(file_states::naming(current))
+            }
+            Action::RequestLeave(leave) => {
+                self.copy = CopyWorkflow::new(current);
+                self.copy.leave = Some(leave);
+                Some(State::LeavePending(leave))
+            }
+            Action::ConfirmCopyReplacement => {
+                Some(if self.copy.pending_revision == Some(self.copy.revision) {
+                    self.record_copy()
+                } else {
+                    State::StaleCopy
+                })
+            }
+            Action::SimulateEdit => {
+                self.copy.revision += 1;
+                Some(if current == State::SavedCopy {
+                    State::ModifiedAfterSave
+                } else {
+                    current
+                })
+            }
+            Action::ContinueLeave => self.copy.ready_to_leave().map(State::LeaveCompleted),
             Action::KeepOne => Some(State::KeepOne),
             Action::UseDisk => Some(State::ConfirmUseDisk {
                 from_comparison: matches!(self.state, Some(State::Comparison { .. })),
@@ -532,9 +698,9 @@ impl Example {
         {
             return false;
         }
-        self.saved_copy_name = Some(name.to_owned());
+        self.copy.name = name.to_owned();
         self.generation = Arc::new(());
-        self.state = Some(State::KeptBoth);
+        self.state = Some(self.attempt_copy());
         true
     }
 }

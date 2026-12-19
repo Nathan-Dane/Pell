@@ -12,6 +12,7 @@ pub(super) use pell_design::appearance::ControlRole as ButtonKind;
 
 const BUTTON_BORDER: f32 = 2.;
 pub(super) const BUTTON_PADDING: f32 = 9.;
+pub(super) const BUTTON_HORIZONTAL_INSET: f32 = 2. * (BUTTON_BORDER + BUTTON_PADDING);
 pub(super) const BUTTON_GAP: f32 = 2.;
 
 // GPUI does not report primary pointer precision. Select coarse sizing only

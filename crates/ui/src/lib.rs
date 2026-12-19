@@ -466,10 +466,20 @@ impl Host {
         let presenter = match &self.screen {
             Screen::Example(presenter) => presenter,
             Screen::Inspection(session) => {
-                self.islands.new_note = true;
+                let chrome = self.chrome(window);
+                let identity = session.file_details().map(|details| details.identity);
                 let view = session.present();
-                // Rekey the tree across pickers to retire held presses, but keep
-                // the focus targets alive for a canceled Open.
+                self.islands.new_note = true;
+                self.islands.identity = chrome.show_identity && identity.is_some();
+                let title = identity
+                    .as_ref()
+                    .map_or(view.title, |file| file.title.as_str());
+                if self.last_title != title {
+                    window.set_window_title(title);
+                    self.last_title = title.to_owned();
+                }
+                // Keep focus targets alive for a canceled Open. Action elements
+                // are rekeyed separately to retire presses on stale pages.
                 for id in std::iter::once(inspection::LISTING).chain(
                     view.navigation
                         .iter()
@@ -481,13 +491,26 @@ impl Host {
                         .entry(id)
                         .or_insert_with(|| cx.focus_handle().tab_stop(true));
                 }
-                let root = self.inspection(p, view, window, cx);
-                let new = session.new_note();
                 let page = session.page_id();
+                let root = self.inspection(p, view, page, window, cx);
+                let new = session.new_note();
+                let generation = self.file_lifecycle.generation();
+                let menu = new
+                    .activation
+                    .filter(|_| self.files.is_some() && self.panel.is_none());
                 return (
                     root.child(
                         self.new_button(p, new, window, cx)
-                            .id(("inspection-new", page)),
+                            .id(inspection::action_id("inspection-new", page, generation)),
+                    )
+                    .when_some(
+                        identity.filter(|_| chrome.show_identity),
+                        |root, file| {
+                            root.child(
+                                self.file_button(p, file, menu, chrome, cx)
+                                    .id(inspection::action_id("inspection-file", page, generation)),
+                            )
+                        },
                     ),
                     p,
                 );
@@ -525,7 +548,7 @@ impl Host {
         }
         if intent.is_new() {
             if self.files.is_some() {
-                self.open_menu(intent, window, cx);
+                self.open_menu(id, intent, window, cx);
             } else {
                 self.request_new(intent, window, cx);
             }

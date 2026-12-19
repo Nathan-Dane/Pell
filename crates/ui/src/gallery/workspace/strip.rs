@@ -1,4 +1,7 @@
-use super::{Action, Key, Press, Scene, Workspace};
+use super::{
+    Action, Key, Press, Scene, Workspace,
+    glyph::{DOCUMENT_WIDTH, Glyph},
+};
 use crate::gallery::patterns::reveal_control;
 use crate::{Palette, controls, island, surfaces};
 use gpui::{
@@ -20,6 +23,7 @@ const TAB_CLOSE_BUDGET: f32 = TAB_CLOSE_WIDTH + TAB_CLOSE_INSET;
 // Room for the modified dot and its separation from the label.
 const MODIFIED_WIDTH: f32 = 14.;
 const OVERFLOW_HEADER_HEIGHT: f32 = 22.;
+const TAB_GLYPH_GAP: f32 = 4.;
 
 fn overflow_rows_height(card: Pixels, inset: f32) -> Pixels {
     (card - px(2. * inset + OVERFLOW_HEADER_HEIGHT)).max(px(0.))
@@ -35,9 +39,14 @@ pub(super) struct Strip {
     overflow_gap: f32,
 }
 
-fn label_width(text: f32, padding: f32, max_width: f32, modified: bool) -> f32 {
+fn label_width(text: f32, padding: f32, max_width: f32, modified: bool, icon: bool) -> f32 {
     let modified = if modified { MODIFIED_WIDTH } else { 0. };
-    (text + 2. * padding + modified).clamp(MIN_LABEL, max_width)
+    let icon = if icon {
+        DOCUMENT_WIDTH + TAB_GLYPH_GAP
+    } else {
+        0.
+    };
+    (text + 2. * padding + modified + icon).clamp(MIN_LABEL, max_width)
 }
 
 impl Strip {
@@ -76,7 +85,13 @@ impl Strip {
                     .shape_line(label.into(), px(TAB_LABEL_SIZE), &[run], None)
                     .width
                     .ceil();
-                let label = label_width(f32::from(width), padding, max_width, row.modified);
+                let label = label_width(
+                    f32::from(width),
+                    padding,
+                    max_width,
+                    row.modified,
+                    window.viewport_size().width > px(pell_design::placement::COMPACT_WIDTH),
+                );
                 if index == active {
                     label + TAB_CLOSE_BUDGET
                 } else {
@@ -197,7 +212,7 @@ impl Strip {
                 .min_w(px(self.overflow_width))
                 .px_0()
                 .flex_none()
-                .child("⌄"),
+                .child(Glyph::Chevron.element()),
             );
         }
         div().flex().justify_center().child(
@@ -233,8 +248,9 @@ fn overflow_anchor_is_the_centered_strip_edge_inside_its_inset() {
 
 #[test]
 fn capped_tab_label_keeps_the_close_and_overflow_budgets_in_the_fit() {
-    assert_eq!(label_width(500., 4., 119., true), 119.);
-    assert_eq!(label_width(60., 6., 160., true), 86.);
+    assert_eq!(label_width(500., 4., 119., true, true), 119.);
+    assert_eq!(label_width(60., 6., 160., true, false), 86.);
+    assert_eq!(label_width(60., 6., 160., true, true), 106.);
     assert_eq!(119. + TAB_CLOSE_BUDGET, 146.);
     assert_eq!(
         tabs::fit(
@@ -288,7 +304,13 @@ impl Scene<'_, '_> {
             .text_size(px(TAB_LABEL_SIZE))
             .justify_start()
             .gap_0()
-            .when(selected, |label| label.text_color(rgb(self.p.accent)))
+            .when(selected, |label| {
+                label.text_color(surfaces::color(self.p.theme.selected_tab_foreground()))
+            })
+            .when(
+                window.viewport_size().width > px(pell_design::placement::COMPACT_WIDTH),
+                |label| label.child(Glyph::document(row.id).element().mr(px(TAB_GLYPH_GAP))),
+            )
             .child(div().min_w_0().flex_1().truncate().child(row.title))
             .when(row.modified, |label| {
                 label.child(
@@ -409,16 +431,14 @@ impl Scene<'_, '_> {
         close: Option<Decision>,
     ) -> Div {
         let selected = close.is_some();
-        let face = self.p.theme.control(controls::ButtonKind::Selected);
         div()
             .flex()
             .flex_none()
             .items_center()
             .w(px(width))
             .when(selected, |tab| {
-                tab.pr(px(TAB_CLOSE_INSET))
-                    .rounded(px(face.radius))
-                    .bg(surfaces::color(face.fill))
+                surfaces::paint(tab, surfaces::recipe(self.p, SurfaceRole::SelectedTab))
+                    .pr(px(TAB_CLOSE_INSET))
             })
             .child(select)
             .children(close.map(|decision| {
@@ -427,6 +447,7 @@ impl Scene<'_, '_> {
                     .min_w(px(TAB_CLOSE_WIDTH))
                     .min_h(px(TAB_CLOSE_WIDTH))
                     .px_0()
+                    .text_color(surfaces::color(self.p.theme.selected_tab_foreground()))
             }))
     }
 
@@ -443,6 +464,19 @@ impl Scene<'_, '_> {
         let recipe = surfaces::recipe(self.p, SurfaceRole::Menu);
         let inset = recipe.geometry.inset;
         let title = docs::OPEN_TABS;
+        let dismiss = self
+            .button(
+                Key::Dismiss,
+                docs::DISMISS_OVERFLOW,
+                controls::ButtonKind::Quiet,
+                Action::DismissOverflow,
+            )
+            .size(px(OVERFLOW_HEADER_HEIGHT))
+            .min_w(px(OVERFLOW_HEADER_HEIGHT))
+            .min_h(px(OVERFLOW_HEADER_HEIGHT))
+            .px_0()
+            .flex_none()
+            .child(Glyph::Close.element());
         surfaces::paint(div().id("workspace-overflow"), recipe)
             .absolute()
             .left(left)
@@ -459,15 +493,22 @@ impl Scene<'_, '_> {
             .p(px(inset))
             .child(
                 div()
-                    .id("overflow-title")
-                    .role(Role::Heading)
-                    .aria_level(1)
                     .h(px(OVERFLOW_HEADER_HEIGHT))
                     .flex_none()
-                    .px_2()
-                    .text_size(px(12.))
-                    .text_color(rgb(self.p.quiet))
-                    .child(title),
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .id("overflow-title")
+                            .role(Role::Heading)
+                            .aria_level(1)
+                            .px_2()
+                            .text_size(px(12.))
+                            .text_color(rgb(self.p.quiet))
+                            .child(title),
+                    )
+                    .child(dismiss),
             )
             .child(
                 div()
@@ -516,45 +557,52 @@ impl Scene<'_, '_> {
             .rows()
             .iter()
             .any(|other| other.id != row.id && other.title == row.title);
-        let mut recipe = surfaces::recipe(p, SurfaceRole::Card);
-        recipe.geometry.radius = if files {
-            let radius = p.theme.control(controls::ButtonKind::Quiet).radius;
-            if radius > 0. { radius + 1. } else { radius }
-        } else {
-            surfaces::recipe(p, SurfaceRole::Menu)
-                .geometry
-                .inner_radius()
-        };
+        let mut recipe = surfaces::recipe(p, SurfaceRole::FileRow { active });
         if !files {
+            recipe.geometry.radius = surfaces::recipe(p, SurfaceRole::Menu)
+                .geometry
+                .inner_radius();
             recipe.border = None;
         }
-        let selected = p.theme.control(controls::ButtonKind::Selected);
-        if active {
-            recipe.fill = selected.fill;
-        }
-        let select = controls::menu_row(
-            self.keyboard,
+        let select = controls::pointer_focus(
+            div()
+                .id("select")
+                .role(Role::Button)
+                .focusable()
+                .tab_stop(true)
+                .cursor_pointer()
+                .capture_key_down(|event, window, _| {
+                    if controls::repeated_activation(event) {
+                        window.prevent_default();
+                    }
+                }),
             self.cx,
-            p,
-            "select",
-            docs::OPEN_DOCUMENTS,
-            controls::ButtonKind::Quiet,
-            focus,
         )
         .aria_label(row.accessible_name())
         .aria_selected(active)
+        .flex()
+        .items_center()
         .flex_1()
+        .min_w_0()
         .min_h(px(if files { 30. } else { 28. }))
-        .py_0()
+        .border_2()
+        .border_color(gpui::transparent_black())
+        .px(px(if files { 5. } else { 6. }))
         .gap(px(if files { 9. } else { 8. }))
+        .text_size(px(13.))
         .line_height(px(17.))
         .justify_start()
-        .when(active, |select| {
-            select
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(surfaces::color(selected.foreground))
+        .text_color(surfaces::color(p.theme.file_row_foreground(active)))
+        .when(active, |select| select.font_weight(FontWeight::SEMIBOLD))
+        .when(self.keyboard, |select| {
+            select.child(surfaces::focus_cue(
+                focus,
+                recipe.geometry.radius,
+                p.theme.focus_ring().stroke,
+            ))
         })
         .tooltip(move |_, cx| cx.new(|_| TabHint(row, p)).into())
+        .child(Glyph::document(row.id).element())
         .child(div().min_w_0().flex_1().truncate().child(row.title))
         .when(duplicate, |select| {
             select.child(div().flex_none().text_color(rgb(p.quiet)).child(row.parent))
@@ -612,10 +660,15 @@ impl Scene<'_, '_> {
         } else {
             frame
         };
-        frame.children(close).id((
-            gpui::SharedString::from(format!("collection-row-{:?}", row.id)),
-            self.scene.epoch,
-        ))
+        frame
+            .children(close)
+            .id((
+                gpui::SharedString::from(format!("collection-row-{:?}", row.id)),
+                self.scene.epoch,
+            ))
+            .when(!active || !files, |row| {
+                row.hover(|style| style.bg(surfaces::color(p.theme.file_row_hover())))
+            })
     }
 }
 

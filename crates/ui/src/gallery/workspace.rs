@@ -1,17 +1,19 @@
 //! Native gallery binding for one synthetic document collection.
 mod files;
+mod glyph;
 mod strip;
 
 use super::super::{
-    ButtonKind, Host, Palette, application, button, chrome::Chrome, controls, frame, heading,
-    island, modal, viewport,
+    ButtonKind, Host, Palette, application, button,
+    chrome::{Chrome, WorkspaceIslands},
+    controls, heading, island, modal, viewport,
 };
 use files::{Files, FilesMode};
 use gpui::{
     ClickEvent, Context, Div, FocusHandle, FontWeight, KeyDownEvent, KeyboardButton, MouseButton,
     Pixels, Role, ScrollHandle, Size, Stateful, Window, div, prelude::*, px, rgb,
 };
-use pell_design::placement::{GROUP, TOP};
+use pell_design::placement::{GROUP, TOP, workspace};
 use pell_platform::Caption;
 use pell_views::presentation::gallery_documents::{
     self as docs, Collection, Decision, DocumentId, Focus, Row, Sample, View,
@@ -113,18 +115,15 @@ fn collection_row(key: Key) -> bool {
 
 fn collection_focus_keys<'a>(view: &'a View<'_>, dismiss: Key) -> impl Iterator<Item = Key> + 'a {
     let files = dismiss == Key::DismissFiles;
-    files
-        .then_some(dismiss)
+    std::iter::once(dismiss).chain(view.rows().iter().flat_map(move |row| {
+        let id = row.id;
+        [
+            Some(Key::Row(id)),
+            view.close(id).filter(|_| files).map(|_| Key::Close(id)),
+        ]
         .into_iter()
-        .chain(view.rows().iter().flat_map(move |row| {
-            let id = row.id;
-            [
-                Some(Key::Row(id)),
-                view.close(id).filter(|_| files).map(|_| Key::Close(id)),
-            ]
-            .into_iter()
-            .flatten()
-        }))
+        .flatten()
+    }))
 }
 
 fn next_collection_focus(
@@ -196,6 +195,7 @@ impl Workspace {
                 Key::Sample(Sample::Single),
                 Key::Sample(Sample::Many),
                 Key::Overflow,
+                Key::Dismiss,
                 Key::Reset,
                 Key::Cancel,
                 Key::Discard,
@@ -404,7 +404,7 @@ impl Workspace {
         }
         if self.overflow {
             return match self.focused_key(window) {
-                Some(Key::Row(_)) => None,
+                Some(Key::Dismiss | Key::Row(_)) => None,
                 _ => view.active().map(Key::Row),
             };
         }
@@ -547,12 +547,11 @@ impl Host {
         let lane = chrome.workspace_lane(
             caption,
             client_width,
-            editor_left,
-            px(layout.editor.end),
+            layout.editor,
             files::trigger_inset(p),
         );
-        let strip = Strip::measure(&scene.documents.view(), p, lane.tab_room, window);
-        if let Some(trailing) = strip.overflow_trailing(lane.tab_left, lane.tab_room) {
+        let strip = Strip::measure(&scene.documents.view(), p, px(lane.tab_room), window);
+        if let Some(trailing) = strip.overflow_trailing(px(lane.tab_left), px(lane.tab_room)) {
             scene.overflow_anchor = Some(trailing);
         }
         if let Some(key) = scene.resolve_focus(&strip, window) {
@@ -595,7 +594,7 @@ impl Host {
         if let Some(confirmation) = scene.documents.view().close_confirmation() {
             return ui.confirmation(root, confirmation, client_start);
         }
-        let header = lane.islands(strip.width());
+        let header = WorkspaceIslands::from(lane.islands(strip.width().into()));
         self.islands.workspace = Some(header);
         let view = scene.documents.view();
         let active = view
@@ -603,7 +602,7 @@ impl Host {
             .iter()
             .copied()
             .find(|row| Some(row.id) == view.active());
-        let reading = frame::workspace_reading(client_width, px(layout.editor.width()));
+        let reading = workspace::reading(client_width.into(), layout.editor.width());
         let page = div()
             .id("workspace-reading")
             .absolute()
@@ -620,11 +619,11 @@ impl Host {
             })
             .child(
                 div()
-                    .w(reading.width)
+                    .w(px(reading.width))
                     .mx_auto()
                     .flex_none()
-                    .pt(reading.top)
-                    .pb(reading.end)
+                    .pt(px(reading.top))
+                    .pb(px(reading.end))
                     .child(ui.document(active, &view, &reading)),
             );
         let root = viewport::mount(root, page).capture_key_down(cx.listener(
@@ -702,7 +701,7 @@ impl Host {
                         .role(Role::Group)
                         .a11y_synthetic_children(|builder| builder.parent_node().set_hidden())
                 })
-                .child(ui.files_trigger(lane.files_left, px(0.), chrome.button))
+                .child(ui.files_trigger(header.files.0, px(0.), chrome.button))
                 .when_some(header.tabs, |layer, (left, right)| {
                     layer.child(
                         div()
@@ -928,12 +927,7 @@ impl Scene<'_, '_> {
         }))
     }
 
-    fn document(
-        &self,
-        row: Option<Row>,
-        view: &View<'_>,
-        reading: &frame::WorkspaceReading,
-    ) -> Div {
+    fn document(&self, row: Option<Row>, view: &View<'_>, reading: &workspace::Reading) -> Div {
         let Some(row) = row else {
             return div()
                 .flex()
@@ -955,8 +949,8 @@ impl Scene<'_, '_> {
                 .child(
                     heading(row.title)
                         .font_weight(FontWeight::MEDIUM)
-                        .text_size(reading.title)
-                        .line_height(1.14 * reading.title),
+                        .text_size(px(reading.title))
+                        .line_height(px(1.14 * reading.title)),
                 )
                 .child(
                     div()
@@ -986,8 +980,8 @@ impl Scene<'_, '_> {
                 div()
                     .flex()
                     .flex_col()
-                    .text_size(reading.text)
-                    .line_height(1.57 * reading.text)
+                    .text_size(px(reading.text))
+                    .line_height(px(1.57 * reading.text))
                     .children(
                         row.body()
                             .lines()
@@ -1006,7 +1000,7 @@ impl Scene<'_, '_> {
         .aria_label(row.close_label())
         .flex_none()
         .w(px(pell_design::CONTROL_HEIGHT))
-        .child("×")
+        .child(glyph::Glyph::Close.element())
     }
 
     fn confirmation(
@@ -1201,11 +1195,11 @@ fn overflow_tab_order_wraps_through_entity_buttons() {
     );
     assert_eq!(
         next_collection_focus(&view, Key::Dismiss, Some(Key::Row(last)), false),
-        Key::Row(first)
+        Key::Dismiss
     );
     assert_eq!(
         next_collection_focus(&view, Key::Dismiss, Some(Key::Tab(first)), false),
-        Key::Row(first)
+        Key::Dismiss
     );
 }
 

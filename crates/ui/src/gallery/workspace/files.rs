@@ -1,10 +1,13 @@
-use super::{Action, Key, Scene, docs};
+use super::{Action, Key, Scene, docs, glyph::Glyph};
 use crate::{ButtonKind, Host, Palette, controls, island, surfaces};
 use gpui::{
     Context, Div, DragMoveEvent, KeyDownEvent, MouseButton, PathBuilder, Pixels, Render, Role,
     ScrollHandle, Size, Stateful, Window, accesskit, canvas, div, point, prelude::*, px, rgb,
 };
-use pell_design::{appearance::SurfaceRole, placement::panels};
+use pell_design::{
+    appearance::{DockSide, SurfaceRole},
+    placement::panels,
+};
 use pell_views::presentation::gallery_documents::View;
 
 const SPLITTER_WIDTH: f32 = 8.;
@@ -164,20 +167,15 @@ impl Scene<'_, '_> {
         window: &Window,
     ) -> Stateful<Div> {
         let sheet = self.scene.files.mode == FilesMode::Sheet;
-        let gutter = px(12.);
-        let mut recipe = surfaces::recipe(
+        let recipe = surfaces::recipe(
             self.p,
             if sheet {
-                SurfaceRole::Menu
+                SurfaceRole::Sheet
             } else {
-                SurfaceRole::Panel
+                SurfaceRole::Dock(DockSide::Left)
             },
         );
-        recipe.geometry.radius = 0.;
-        recipe.border = None;
-        if !sheet {
-            recipe.shadow = None;
-        }
+        let gutter = px(recipe.geometry.inset);
         let scroll = &self.scene.files.scroll;
         let title = docs::files_title(view.rows().len());
         let dismiss = self
@@ -192,7 +190,7 @@ impl Scene<'_, '_> {
             .min_h(px(28.))
             .px_0()
             .flex_none()
-            .child("×");
+            .child(Glyph::Close.element());
         let content = if view.rows().is_empty() {
             div()
                 .flex()
@@ -228,26 +226,6 @@ impl Scene<'_, '_> {
             .when(sheet, |panel| {
                 panel.a11y_synthetic_children(|builder| builder.parent_node().set_modal())
             })
-            .when_some(
-                (!sheet)
-                    .then(|| {
-                        self.p
-                            .theme
-                            .border(pell_design::appearance::BorderRole::Divider)
-                    })
-                    .flatten(),
-                |panel, rule| {
-                    panel.child(
-                        div()
-                            .absolute()
-                            .right_0()
-                            .top_0()
-                            .bottom_0()
-                            .w(px(rule.width))
-                            .bg(surfaces::color(rule.color)),
-                    )
-                },
-            )
             .child(
                 div()
                     .absolute()

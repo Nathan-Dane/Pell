@@ -5,7 +5,7 @@ mod status;
 use super::viewport::mount;
 pub(super) use super::viewport::{CLEAR, Insets};
 use super::{Host, Icon, Palette, Screen, application, island, surfaces};
-use gpui::{Context, Div, Pixels, Stateful, Window, div, prelude::*, px, rgb};
+use gpui::{Context, Div, Stateful, Window, div, prelude::*, px, rgb};
 pub(super) use interaction::{AccessibleFocus, Press, document_button};
 pub(super) use note::NoteFocus;
 use pell_design::appearance::SurfaceRole;
@@ -22,43 +22,6 @@ fn document_insets(width: f32, has_view: bool, lower: placement::LowerLayout) ->
     let mut insets = placement::document(width, has_view, HISTORY_WIDTH, 0., 0.).insets;
     lower.apply_clearance(&mut insets);
     insets.into()
-}
-
-pub(super) struct WorkspaceReading {
-    pub width: Pixels,
-    pub top: Pixels,
-    pub end: Pixels,
-    pub text: Pixels,
-    pub title: Pixels,
-}
-
-pub(super) fn workspace_reading(client: Pixels, pane: Pixels) -> WorkspaceReading {
-    let client = f32::from(client);
-    let pane = f32::from(pane);
-    let fraction = if client <= 930. { 0.84 } else { 0.82 };
-    let text = (client * 0.0152).clamp(17., 20.);
-    WorkspaceReading {
-        width: px((pane * fraction).min(596.)),
-        top: px((client * 0.085).clamp(89., 116.)),
-        end: px(132.),
-        text: px(text),
-        title: px(text * if pane <= 520. { 1.9 } else { 2.16 }),
-    }
-}
-
-#[test]
-fn workspace_reading_uses_the_editor_pane_and_centers_the_study_measure() {
-    for (client, pane, width, top) in [
-        (430., 430., 361.2, 89.),
-        (740., 488., 409.92, 89.),
-        (1000., 660., 541.2, 89.),
-        (1600., 1300., 596., 116.),
-    ] {
-        let reading = workspace_reading(px(client), px(pane));
-        assert!((f32::from(reading.width) - width).abs() < 0.001);
-        assert_eq!(reading.top, px(top));
-        assert_eq!(reading.end, px(132.));
-    }
 }
 
 impl Host {

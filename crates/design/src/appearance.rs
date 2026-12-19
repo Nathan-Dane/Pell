@@ -247,6 +247,14 @@ impl Theme {
         })
     }
 
+    pub fn decision_scrim(self) -> Color {
+        Color::hex(0x192d491f)
+    }
+
+    pub fn attention_wash(self) -> Color {
+        self.themed_color(0xf0ac3421, 0xf0ac3426)
+    }
+
     pub fn surface(self, role: SurfaceRole) -> SurfaceRecipe {
         use SurfaceRole::*;
 

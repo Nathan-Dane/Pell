@@ -296,7 +296,7 @@ impl Host {
             .items_center()
             .justify_center()
             .p(px(14.))
-            .child(decision::scrim())
+            .child(decision::scrim(p))
             .role(Role::AlertDialog)
             .aria_label(title)
             .aria_description(summary)

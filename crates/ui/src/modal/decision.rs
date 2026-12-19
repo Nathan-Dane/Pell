@@ -1,9 +1,7 @@
 //! Shared presentation for decision dialogs. Callers own modal semantics and intent.
 use crate::{Palette, heading, surfaces};
-use gpui::{Div, ElementId, FontWeight, Stateful, Window, div, prelude::*, px, rgb, rgba};
-use pell_design::appearance::{
-    COMPACT_DIALOG_INSET, COMPACT_DIALOG_MAX_WIDTH, ColorScheme, SurfaceRole,
-};
+use gpui::{Div, ElementId, FontWeight, Stateful, Window, div, prelude::*, px, rgb};
+use pell_design::appearance::{COMPACT_DIALOG_INSET, COMPACT_DIALOG_MAX_WIDTH, SurfaceRole};
 use std::{cell::Cell, rc::Rc};
 
 pub(crate) struct DecisionLayout(Rc<Cell<bool>>);
@@ -43,8 +41,11 @@ impl DecisionLayout {
     }
 }
 
-pub(crate) fn scrim() -> Div {
-    div().absolute().inset_0().bg(rgba(0x192d491f))
+pub(crate) fn scrim(p: Palette) -> Div {
+    div()
+        .absolute()
+        .inset_0()
+        .bg(surfaces::color(p.theme.decision_scrim()))
 }
 
 pub(crate) fn attention_heading(
@@ -54,10 +55,6 @@ pub(crate) fn attention_heading(
     hint: Option<&'static str>,
     symbol: impl IntoElement,
 ) -> Div {
-    let wash = match p.theme.scheme {
-        ColorScheme::Light => 0xf0ac3421,
-        ColorScheme::Dark => 0xf0ac3426,
-    };
     div()
         .flex()
         .flex_none()
@@ -71,7 +68,7 @@ pub(crate) fn attention_heading(
                 .justify_center()
                 .size(px(44.))
                 .rounded(px(13.))
-                .bg(rgba(wash))
+                .bg(surfaces::color(p.theme.attention_wash()))
                 .child(symbol),
         )
         .child(

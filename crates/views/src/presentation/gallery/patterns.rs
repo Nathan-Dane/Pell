@@ -113,6 +113,7 @@ pub struct View {
     pub title: &'static str,
     pub message: &'static str,
     pub error: Option<&'static str>,
+    pub notice: Option<&'static str>,
     pub file_name: Option<&'static str>,
     pub versions: Cow<'static, [conflict::Version]>,
     pub proposed_copy_name: Option<&'static str>,
@@ -123,6 +124,15 @@ pub struct View {
 }
 
 impl View {
+    pub fn scroll_hint(&self, above: bool, below: bool) -> Option<&'static str> {
+        match (above, below) {
+            (true, true) => Some(recovery::MORE_BOTH_WAYS),
+            (true, false) => Some(recovery::MORE_ABOVE),
+            (false, true) => Some(self.version_scroll_hint(false)),
+            (false, false) => None,
+        }
+    }
+
     pub fn is_recovery_list(&self) -> bool {
         matches!(self.state, State::Recovery | State::Unreadable)
     }
@@ -183,6 +193,7 @@ pub struct Example {
     drafts: Vec<RecoveryDraft>,
     read_failed: bool,
     checkpoint_failed: bool,
+    checkpoint_retried: bool,
     saved_copy_name: Option<String>,
     generation: Arc<()>,
 }
@@ -199,6 +210,7 @@ impl Example {
             drafts,
             read_failed: sample == Sample::Unreadable,
             checkpoint_failed: sample == Sample::Recovery,
+            checkpoint_retried: false,
             saved_copy_name: None,
             generation: Arc::new(()),
         };
@@ -217,6 +229,7 @@ impl Example {
     }
 
     pub fn reopen(&mut self) {
+        self.checkpoint_retried = false;
         self.saved_copy_name = None;
         self.generation = Arc::new(());
         self.state = Some(self.initial());
@@ -261,6 +274,9 @@ impl Example {
             message,
             preferred_focus,
             error: None,
+            notice: self
+                .checkpoint_retried
+                .then_some(recovery::CHECKPOINT_SUCCEEDED),
             file_name: None,
             versions: Cow::Borrowed(&[]),
             proposed_copy_name: None,
@@ -342,8 +358,9 @@ impl Example {
                     view.add(generation, Close, copy::CLOSE, copy::CLOSE);
                 }
                 if state == State::Unreadable {
-                    view.error = Some(copy::UNREADABLE);
+                    view.error = Some(recovery::PARTIAL_READ);
                     if self.drafts.is_empty() {
+                        view.error = Some(copy::UNREADABLE);
                         view.title = recovery::UNREADABLE_TITLE;
                         view.message = copy::NONE_READABLE;
                     }
@@ -411,6 +428,7 @@ impl Example {
             return false;
         }
         self.generation = Arc::new(());
+        self.checkpoint_retried = decision.action == Action::RetryCheckpoint;
         self.state = match decision.action {
             Action::Cancel if matches!(self.state, Some(State::ConfirmDiscard(_))) => {
                 Some(self.initial())

@@ -1,10 +1,10 @@
 mod whole_lines;
 
-use super::{Gallery, Key, reveal_child, roomy_comparison};
+use super::{Gallery, Key, reveal_child, reveal_item, roomy_comparison};
 use crate::{ButtonKind, Host, Palette, application, button, modal, modal::decision, surfaces};
 use gpui::{
-    Context, Div, FontWeight, HighlightStyle, Pixels, Role, ScrollHandle, Stateful, StyledText,
-    Window, div, prelude::*, px, rgb,
+    Context, Div, FontWeight, HighlightStyle, PathBuilder, Pixels, Role, ScrollHandle, Stateful,
+    StyledText, Window, canvas, div, point, prelude::*, px, rgb,
 };
 use pell_design::appearance::{
     COMPACT_DIALOG_INSET, COMPACT_DIALOG_MAX_WIDTH, HighlightRecipe, HighlightTone, SurfaceRole,
@@ -14,6 +14,7 @@ use whole_lines::WholeLines;
 
 const WINDOW_GUTTER: f32 = 14.;
 const OBJECT_PAD: f32 = 12.;
+const DRAFT_SCROLL_MARGIN: f32 = 6.;
 
 struct Card<'a, 'b> {
     host: &'a Host,
@@ -279,12 +280,13 @@ impl Card<'_, '_> {
                     .into_any_element(),
             );
         }
-        if self.view.error.is_some() || self.view.state == State::Conflict {
+        let recovery = list || self.view.state == State::Empty;
+        if !recovery && (self.view.error.is_some() || self.view.state == State::Conflict) {
             elements.push(
                 div()
                     .flex_none()
                     // Preserve vertical positions when the retry label and failure appear.
-                    .when(!list, |line| line.min_h(px(38.)))
+                    .min_h(px(38.))
                     .line_height(px(18.))
                     .text_size(px(pell_design::LABEL_SIZE))
                     .text_color(rgb(self.p.danger))
@@ -294,6 +296,7 @@ impl Card<'_, '_> {
                     .into_any_element(),
             );
         }
+        let draft_start = elements.len();
         for draft in &self.view.drafts {
             elements.push(
                 self.draft(draft)
@@ -301,20 +304,42 @@ impl Card<'_, '_> {
                     .into_any_element(),
             );
         }
+        let status = recovery.then(|| self.recovery_status()).flatten();
         if elements.is_empty() {
-            return None;
+            return status;
+        }
+        let mut contents = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .when(list, |items| items.py(px(DRAFT_SCROLL_MARGIN)))
+            .children(elements);
+        if list
+            && let Some(Key::Choice(action)) = self.reveal
+            && let Some(draft) = draft_action(action)
+            && let Some(index) = self.view.drafts.iter().position(|item| item.id == draft)
+        {
+            contents = reveal_item(
+                contents,
+                draft_start + index,
+                &self.gallery.scroll,
+                px(DRAFT_SCROLL_MARGIN),
+            );
         }
         let scroll = self.gallery.scroll.clone();
-        let overflow = scroll.max_offset().y > px(1.);
+        let continuation = scroll_edges(&scroll);
+        let hint = self.view.scroll_hint(continuation.0, continuation.1);
         Some(
             div()
                 .flex()
                 .flex_col()
+                .gap(px(4.))
                 .min_h_0()
+                .children(status)
                 .child(
                     div()
                         .on_children_prepainted(move |_, window, _| {
-                            if (scroll.max_offset().y > px(1.)) != overflow {
+                            if scroll_edges(&scroll) != continuation {
                                 window.request_animation_frame();
                             }
                         })
@@ -322,11 +347,11 @@ impl Card<'_, '_> {
                         .min_h_0()
                         .overflow_y_scroll()
                         .track_scroll(&self.gallery.scroll)
-                        .child(div().flex().flex_col().gap(px(8.)).children(elements)),
+                        .child(contents),
                 )
                 // Reserve the cue's height before measuring the collections.
                 .when(
-                    (list && !self.view.drafts.is_empty()) || versions || overflow,
+                    (list && !self.view.drafts.is_empty()) || versions || hint.is_some(),
                     |body| {
                         body.child(
                             div()
@@ -335,15 +360,44 @@ impl Card<'_, '_> {
                                 .line_height(px(18.))
                                 .text_size(px(pell_design::LABEL_SIZE))
                                 .text_color(rgb(self.p.quiet))
-                                .when(overflow, |cue| {
-                                    cue.child(gpui::text!(
-                                        id = "content-continuation",
-                                        self.view.version_scroll_hint(false)
-                                    ))
+                                .when_some(hint, |cue, hint| {
+                                    cue.child(gpui::text!(id = "content-continuation", hint))
                                 }),
                         )
                     },
                 ),
+        )
+    }
+
+    fn recovery_status(&self) -> Option<Div> {
+        let text = self.view.error.or(self.view.notice)?;
+        let retry = self
+            .view
+            .choices
+            .iter()
+            .enumerate()
+            .find(|(_, choice)| choice.decision.id() == Action::RetryRead)
+            .map(|(slot, choice)| self.action(slot, choice, self.width, false));
+        Some(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(8.))
+                .line_height(px(18.))
+                .text_size(px(pell_design::LABEL_SIZE))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_color(rgb(if self.view.error.is_some() {
+                            self.p.danger
+                        } else {
+                            self.p.quiet
+                        }))
+                        .child(failure_line(text, self.gallery.announce)),
+                )
+                .children(retry),
         )
     }
 
@@ -423,19 +477,12 @@ impl Card<'_, '_> {
             .child(
                 div()
                     .flex_none()
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(6.))
                     .text_size(px(pell_design::LABEL_SIZE))
                     .line_height(px(18.))
                     .text_color(rgb(self.p.quiet))
                     .child(gpui::text!(
-                        id = ("origin", draft.id as usize),
-                        draft.origin
-                    ))
-                    .child(gpui::text!(
-                        id = ("modified", draft.id as usize),
-                        draft.modified
+                        id = ("metadata", draft.id as usize),
+                        format!("{} · {}", draft.origin, draft.modified)
                     )),
             )
     }
@@ -459,7 +506,9 @@ impl Card<'_, '_> {
             .enumerate()
             .filter(|(_, c)| {
                 let action = c.decision.id();
-                draft_action(action).is_none() && !self.is_comparison_resolution(action)
+                action != Action::RetryRead
+                    && draft_action(action).is_none()
+                    && !self.is_comparison_resolution(action)
             })
             .map(|(slot, choice)| self.action(slot, choice, self.width, false));
         let exit = actions.next().expect("safe exit");
@@ -489,7 +538,7 @@ impl Card<'_, '_> {
             .enumerate()
         {
             row = row.child(self.action(slot, choice, available, draft.is_some()));
-            if self.reveal == Some(Key::Choice(choice.decision.id())) {
+            if draft.is_none() && self.reveal == Some(Key::Choice(choice.decision.id())) {
                 row = reveal_child(row, index, &self.gallery.scroll);
             }
         }
@@ -522,6 +571,10 @@ impl Card<'_, '_> {
         .when(kind == ButtonKind::Affirmative, |face| {
             face.min_w(px(88.)).font_weight(FontWeight::SEMIBOLD)
         })
+        .when(
+            matches!(kind, ButtonKind::Discard | ButtonKind::InlineAffirmative),
+            |face| face.font_weight(FontWeight::SEMIBOLD),
+        )
         .when(action == Action::SaveAs, |face| {
             let label = SAVE_LABELS
                 .into_iter()
@@ -530,6 +583,13 @@ impl Card<'_, '_> {
                 .expect("save labels");
             face.min_w((label + px(2. * (padding + 2.))).max(px(88.)))
         })
+        .when(
+            matches!(
+                action,
+                Action::RestoreCopy(_) | Action::RequestDiscard(_) | Action::ConfirmDiscard(_)
+            ),
+            |face| face.child(draft_action_icon(action)),
+        )
         .aria_label(choice.accessible_name.clone())
         .child(choice.label);
         self.host.pattern_action(
@@ -547,6 +607,46 @@ fn draft_action(action: Action) -> Option<DraftId> {
         Action::RestoreCopy(id) | Action::RequestDiscard(id) => Some(id),
         _ => None,
     }
+}
+
+fn draft_action_icon(action: Action) -> impl IntoElement {
+    let restore = matches!(action, Action::RestoreCopy(_));
+    canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let at = |x, y| bounds.origin + point(px(x), px(y));
+            let mut path = PathBuilder::stroke(px(1.25));
+            if restore {
+                path.move_to(at(5., 3.));
+                path.line_to(at(2., 6.));
+                path.line_to(at(5., 9.));
+                path.move_to(at(2., 6.));
+                path.line_to(at(8.5, 6.));
+                path.curve_to(at(11.5, 11.5), at(12., 6.));
+            } else {
+                path.move_to(at(2., 4.));
+                path.line_to(at(12., 4.));
+                path.move_to(at(5., 4.));
+                path.line_to(at(5., 2.25));
+                path.line_to(at(9., 2.25));
+                path.line_to(at(9., 4.));
+                path.move_to(at(3.5, 4.));
+                path.line_to(at(4., 12.));
+                path.line_to(at(10., 12.));
+                path.line_to(at(10.5, 4.));
+            }
+            if let Ok(path) = path.build() {
+                window.paint_path(path, window.text_style().color);
+            }
+        },
+    )
+    .size(px(14.))
+    .flex_none()
+}
+
+fn scroll_edges(scroll: &ScrollHandle) -> (bool, bool) {
+    let offset = scroll.offset().y;
+    (offset < -px(1.), scroll.max_offset().y + offset > px(1.))
 }
 
 fn version_highlight(recipe: HighlightRecipe) -> HighlightStyle {
@@ -588,9 +688,8 @@ fn choice_kind(action: Action) -> ButtonKind {
         Action::SaveAs | Action::SaveCopy => ButtonKind::Affirmative,
         Action::RestoreCopy(_) => ButtonKind::InlineAffirmative,
         Action::RequestDiscard(_) => ButtonKind::Quiet,
-        Action::ConfirmDiscard(_) | Action::ConfirmUseDisk | Action::ConfirmReplaceDisk => {
-            ButtonKind::Destructive
-        }
+        Action::ConfirmDiscard(_) => ButtonKind::Discard,
+        Action::ConfirmUseDisk | Action::ConfirmReplaceDisk => ButtonKind::Destructive,
         Action::Cancel
         | Action::Compare
         | Action::Back
@@ -623,7 +722,7 @@ fn gallery_copy_actions_keep_their_intent_across_save_retry() {
     );
     assert_eq!(
         choice_kind(Action::ConfirmDiscard(DraftId::Harbor)),
-        ButtonKind::Destructive
+        ButtonKind::Discard
     );
     assert_eq!(
         choice_kind(Action::RequestDiscard(DraftId::Harbor)),

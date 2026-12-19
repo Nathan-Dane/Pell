@@ -366,9 +366,23 @@ fn partial_recovery_retry_adds_only_the_unreadable_draft() {
     use pell_views::patterns::DraftId;
     let mut example = Example::new(Sample::Unreadable);
     let before = example.view().expect("partial recovery");
-    assert!(before.error.is_some());
+    assert!(
+        before
+            .error
+            .expect("partial read warning")
+            .contains("Lighthouse.md")
+    );
     assert_eq!(before.preferred_focus, Close);
     assert!(!ids(&before).contains(&RestoreCopy(DraftId::Lighthouse)));
+    assert_eq!(before.scroll_hint(false, false), None);
+    assert_eq!(
+        before.scroll_hint(true, false),
+        Some("Scroll to see more above")
+    );
+    assert_eq!(
+        before.scroll_hint(true, true),
+        Some("Scroll to see more above and below")
+    );
     choose(&mut example, RetryRead);
     let retry = example.view().expect("complete recovery list");
     assert_eq!(retry.state, State::Recovery);
@@ -409,7 +423,7 @@ fn unreadable_only_is_distinct_from_empty_and_retries_to_one_draft() {
     }
     let unreadable = example.view().expect("unreadable draft remains");
     assert_eq!(unreadable.state, State::Unreadable);
-    assert_eq!(unreadable.error, before.error);
+    assert!(unreadable.error.is_some());
     assert_eq!(ids(&unreadable), [Close, RetryRead]);
     choose(&mut example, RetryRead);
     let single = example.view().expect("single draft");
@@ -441,8 +455,15 @@ fn checkpoint_failure_survives_dismissal_and_retry_preserves_every_draft() {
     let recovered = example.view().expect("checkpoint retried");
     assert_eq!(recovered.state, State::Recovery);
     assert!(recovered.error.is_none());
+    assert_eq!(
+        recovered.notice,
+        Some("Sample recovery checkpoint succeeded.")
+    );
     assert_eq!(recovered.drafts, failed.drafts);
     assert!(!ids(&recovered).contains(&RetryCheckpoint));
+    choose(&mut example, Close);
+    example.reopen();
+    assert!(example.view().expect("reopened").notice.is_none());
 }
 
 #[test]

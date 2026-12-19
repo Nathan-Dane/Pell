@@ -386,6 +386,11 @@ fn next_focus(view: &View, previous: Option<(Action, State)>, row: usize) -> Act
             .map(|draft| Action::RestoreCopy(draft.id))
             .unwrap_or(view.preferred_focus),
         Some((Action::RetryRead, _)) => Action::RestoreCopy(DraftId::Lighthouse),
+        Some((Action::RetryCheckpoint, _)) => view
+            .drafts
+            .last()
+            .map(|draft| Action::RestoreCopy(draft.id))
+            .unwrap_or(view.preferred_focus),
         _ => view.preferred_focus,
     }
 }
@@ -402,9 +407,13 @@ fn loss_return_focus(view: &View, invoking: Action) -> Action {
 }
 
 pub(super) fn reveal_control(row: Div, index: usize, scroll: &ScrollHandle) -> Div {
+    reveal_item(row, index, scroll, px(4.))
+}
+
+fn reveal_item(row: Div, index: usize, scroll: &ScrollHandle, margin: Pixels) -> Div {
     let scroll = scroll.clone();
     row.on_children_prepainted(move |children, window, _| {
-        let delta = reveal_delta(children[index], scroll.bounds());
+        let delta = reveal_with_margin(children[index], scroll.bounds(), margin);
         if delta != px(0.) {
             let mut offset = scroll.offset();
             offset.y += delta;
@@ -414,14 +423,19 @@ pub(super) fn reveal_control(row: Div, index: usize, scroll: &ScrollHandle) -> D
     })
 }
 
+#[cfg(test)]
 fn reveal_delta(action: Bounds<Pixels>, client: Bounds<Pixels>) -> Pixels {
+    reveal_with_margin(action, client, px(4.))
+}
+
+fn reveal_with_margin(action: Bounds<Pixels>, client: Bounds<Pixels>, margin: Pixels) -> Pixels {
     // An opening window can briefly be smaller than one control. Scrolling
     // then would carry an arbitrary offset into the first usable frame.
-    if client.size.height < action.size.height + px(8.) {
+    if client.size.height < action.size.height + margin * 2. {
         return px(0.);
     }
-    let top = client.top() + px(4.);
-    let bottom = client.bottom() - px(4.) - action.size.height;
+    let top = client.top() + margin;
+    let bottom = client.bottom() - margin - action.size.height;
     action.top().clamp(top, bottom.max(top)) - action.top()
 }
 
@@ -544,4 +558,36 @@ fn gallery_controls_reveal_uses_the_inset_scrollport_edges() {
     assert_eq!(reveal_delta(bounds(55., 32.), client), px(0.));
     assert_eq!(reveal_delta(bounds(44., 32.), client), px(11.));
     assert_eq!(reveal_delta(bounds(365., 32.), client), px(-11.));
+}
+
+#[test]
+fn recovery_reveal_includes_the_whole_draft_and_its_six_pixel_margin() {
+    let bounds =
+        |y, height| Bounds::new(gpui::point(px(0.), px(y)), gpui::size(px(100.), px(height)));
+    let client = bounds(100., 200.);
+    assert_eq!(
+        reveal_with_margin(bounds(204., 112.), client, px(6.)),
+        px(-22.)
+    );
+    assert_eq!(
+        reveal_with_margin(bounds(82., 112.), client, px(6.)),
+        px(24.)
+    );
+    assert_eq!(
+        reveal_with_margin(bounds(106., 112.), client, px(6.)),
+        px(0.)
+    );
+}
+
+#[test]
+fn checkpoint_retry_reveals_the_final_draft_and_keeps_done_when_empty() {
+    let example = Example::new(Sample::Recovery);
+    let view = example.view().expect("drafts");
+    let empty = Example::new(Sample::Empty).view().expect("empty recovery");
+    let retry = Some((Action::RetryCheckpoint, State::Recovery));
+    assert_eq!(
+        next_focus(&view, retry, 0),
+        Action::RestoreCopy(DraftId::Untitled)
+    );
+    assert_eq!(next_focus(&empty, retry, 0), Action::Done);
 }

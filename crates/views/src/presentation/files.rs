@@ -13,17 +13,20 @@ pub struct Files {
 pub struct FileDetails<'a> {
     pub identity: NoteIdentity,
     destination: Option<&'a Path>,
+    read_only: bool,
 }
 
 impl FileDetails<'_> {
     /// The containing directory's final component for compact file identity.
     pub fn origin(&self) -> Option<String> {
         let directory = self.destination?.parent()?.file_name()?;
-        Some(directory.to_string_lossy().into_owned())
+        Some(CloseRequest::native_label(directory))
     }
 
     pub fn state(&self) -> &'static str {
-        if self.identity.modified {
+        if self.read_only {
+            en::READ_ONLY
+        } else if self.identity.modified {
             labels::UNSAVED_EDITS
         } else if self.destination.is_none() {
             labels::DRAFT
@@ -35,8 +38,33 @@ impl FileDetails<'_> {
     pub fn destination_label(&self) -> String {
         self.destination.map_or_else(
             || labels::NO_DESTINATION.into(),
-            |path| path.display().to_string(),
+            |path| CloseRequest::native_label(path.as_os_str()),
         )
+    }
+
+    pub fn location_label(&self) -> &'static str {
+        if self.read_only {
+            labels::SOURCE_PATH
+        } else {
+            labels::DESTINATION
+        }
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    pub(super) fn inspection(path: &'_ Path) -> FileDetails<'_> {
+        let name = CloseRequest::native_label(path.file_name().unwrap_or(path.as_os_str()));
+        FileDetails {
+            identity: NoteIdentity {
+                title: en::inspection_title(&name),
+                name,
+                modified: false,
+            },
+            destination: Some(path),
+            read_only: true,
+        }
     }
 }
 
@@ -182,6 +210,7 @@ impl Presenter {
         Some(FileDetails {
             identity: self.file_identity()?,
             destination: self.destination(),
+            read_only: false,
         })
     }
 
@@ -196,7 +225,7 @@ impl Presenter {
         let name = self
             .destination()
             .and_then(Path::file_name)
-            .map(|name| name.to_string_lossy().into_owned())
+            .map(CloseRequest::native_label)
             .unwrap_or_else(|| {
                 if e.session.is_untitled() {
                     en::UNTITLED_NAME
@@ -230,7 +259,7 @@ impl Files {
             return None;
         }
         let Some((control, _)) = i.present().edit_copy else {
-            return Some(Opened::ReadOnly(i));
+            return Some(Opened::ReadOnly(i.with_path(path)));
         };
         let mut p = i.promote(control.activation?)?;
         p.initialize_opened_baseline(path);

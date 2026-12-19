@@ -110,7 +110,14 @@ fn destination_body(
                         id = "destination-file",
                         details.identity.name.clone()
                     ))
-                    .child(div().text_color(rgb(p.quiet)).child(text::DESTINATION))
+                    .when(details.is_read_only(), |el| {
+                        el.child(div().text_color(rgb(p.quiet)).child(details.state()))
+                    })
+                    .child(
+                        div()
+                            .text_color(rgb(p.quiet))
+                            .child(details.location_label()),
+                    )
                     .child(gpui::text!(
                         id = "file-destination",
                         details.destination_label()
@@ -239,7 +246,13 @@ fn menu_items(commands: impl Iterator<Item = FileCommand>, identity: bool) -> Ve
         }
         items.push(MenuItem::Command(command));
     }
-    if identity && items.contains(&MenuItem::Identity) {
+    if identity {
+        if !items.contains(&MenuItem::Identity) {
+            if !items.is_empty() {
+                items.push(MenuItem::Rule);
+            }
+            items.push(MenuItem::Identity);
+        }
         items.extend([MenuItem::Rule, MenuItem::Details]);
     }
     items
@@ -284,8 +297,16 @@ impl Host {
             .when_some(menu, |button, intent| {
                 let focus = self.button_focus(FILE_BUTTON, cx);
                 let button = controls::keyboard_cue(button, keyboard, p, kind, focus);
-                let button = frame::AccessibleFocus::Button(intent).track(button, focus, cx);
-                frame::document_button(button, FILE_BUTTON, intent, cx)
+                if intent.is_document() {
+                    let button = frame::AccessibleFocus::Button(intent).track(button, focus, cx);
+                    frame::document_button(button, FILE_BUTTON, intent, cx)
+                } else {
+                    button
+                        .track_focus(focus)
+                        .on_click(cx.listener(move |host, _, window, cx| {
+                            host.activate(FILE_BUTTON, intent, window, cx)
+                        }))
+                }
             })
             .child(Glyph::Note.element(
                 ICON_SIZES[1],
@@ -323,24 +344,41 @@ impl Host {
 
     pub(super) fn open_menu(
         &mut self,
+        invoker: super::ControlId,
         intent: Intent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let target = FileTarget::displayed(intent);
         let file_visible = self.chrome(window).show_identity;
-        let menu = if file_visible && self.file_button_focused(window) {
+        let menu = if file_visible && invoker == FILE_BUTTON {
             FileMenu::File
         } else {
             FileMenu::leading(file_visible)
         };
+        if self.files.is_none() {
+            return;
+        }
+        if invoker == FILE_BUTTON {
+            if !file_visible {
+                return;
+            }
+            if matches!(self.screen, Screen::Inspection(_)) {
+                if self.menu_details(menu).is_some()
+                    && self.retire_for_file(target, FileCommand::New, window, cx)
+                {
+                    self.begin_panel(menu, window, cx);
+                }
+                return;
+            }
+        }
         let Some(command) = menu
             .commands(target, self.screen.file_source(), self.file_scope())
             .next()
         else {
             return;
         };
-        if self.files.is_some() && self.retire_for_file(target, command, window, cx) {
+        if self.retire_for_file(target, command, window, cx) {
             self.begin_panel(menu, window, cx);
         }
     }
@@ -390,7 +428,11 @@ impl Host {
 
     fn panel_return_focus<'a>(&'a self, panel: &'a Panel, window: &Window) -> &'a FocusHandle {
         if panel.previous_was_file && !self.chrome(window).show_identity {
-            self.buttons.get(&("new-note", 0)).unwrap_or(&self.focus)
+            let id = match &self.screen {
+                Screen::Example(_) => ("new-note", 0),
+                Screen::Inspection(i) => i.new_note().id,
+            };
+            self.buttons.get(&id).unwrap_or(&self.focus)
         } else {
             &panel.previous
         }
@@ -600,8 +642,6 @@ impl Host {
                     new_note: true,
                     ..Default::default()
                 };
-                self.last_title = i.present().title.into();
-                window.set_window_title(&self.last_title);
                 self.screen = Screen::Inspection(i);
                 self.scroll.set_offset(Default::default());
                 window.focus(&self.focus, cx);
@@ -697,11 +737,12 @@ impl Host {
     }
 
     fn menu_details(&self, menu: FileMenu) -> Option<FileDetails<'_>> {
+        if menu == FileMenu::Leading || self.dialog.is_some() {
+            return None;
+        }
         match &self.screen {
-            Screen::Example(p) if menu != FileMenu::Leading && self.dialog.is_none() => {
-                p.file_details()
-            }
-            _ => None,
+            Screen::Example(p) => p.file_details(),
+            Screen::Inspection(i) => i.file_details(),
         }
     }
 
@@ -743,7 +784,10 @@ impl Host {
         );
         let label = if trailing || self.dialog.is_some() {
             text::TITLE
-        } else if details.is_some() {
+        } else if self
+            .panel_commands(menu, target)
+            .any(|command| command == FileCommand::SaveAs)
+        {
             text::START_WITH_SAVE
         } else {
             text::START
@@ -1304,6 +1348,10 @@ fn standard_menus_only_contain_supported_commands_and_compact_status() {
     assert_eq!(
         menu_items([SaveAs].into_iter(), true),
         [Identity, Rule, Command(SaveAs), Rule, Details]
+    );
+    assert_eq!(
+        menu_items(std::iter::empty(), true),
+        [Identity, Rule, Details]
     );
     assert_eq!(
         menu_items([New, Open, SaveAs].into_iter(), true),

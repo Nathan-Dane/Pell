@@ -99,8 +99,7 @@ pub mod patterns {
     pub const COMPARE: &str = "Compare";
     pub const DISK: &str = "On disk · Modified December 8, 09:40 · Twelve gulls";
     pub const NOTE: &str = "Unsaved note · Edited December 8, 09:42 · Fifteen gulls";
-    pub const SAVE_AS: &str = "Save As";
-    pub const SAVE_COPY: &str = "Save As a new copy";
+    pub const SAVE_COPY: &str = "Save a copy…";
     pub const SAVE_FAILED: &str =
         "Could not save a copy. The folder is read-only. Your edits are still here.";
     pub const RETRY: &str = "Retry";

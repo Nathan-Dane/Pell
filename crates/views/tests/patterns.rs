@@ -1,4 +1,4 @@
-use pell_views::patterns::{Action, Decision, Example, Sample, State, View};
+use pell_views::patterns::{Action, Decision, Example, SAVE_LABELS, Sample, State, View};
 use std::collections::HashSet;
 
 fn ids(view: &View) -> Vec<Action> {
@@ -50,14 +50,31 @@ fn conflict_preserves_slot_error_and_focus_through_retry_and_comparison() {
     assert_eq!(ids(&conflict), [Cancel, Compare, SaveAs]);
     assert_eq!(conflict.preferred_focus, Cancel);
     assert!(conflict.message.contains("disk") && conflict.message.contains("unsaved"));
-    assert_eq!(conflict.choices[2].label, "Save As");
+    let [save_copy_label, retry_label] = SAVE_LABELS;
+    assert_eq!(save_copy_label, "Save a copy…");
+    assert_eq!(retry_label, "Retry");
+    assert_eq!(conflict.choices[2].label, save_copy_label);
+    assert!(
+        conflict.choices[2]
+            .accessible_name
+            .contains(save_copy_label)
+    );
     assert!(conflict.error.is_none());
     choose(&mut example, Compare);
     let comparison = example.view().expect("comparison");
     assert!(comparison.title.contains("On disk"));
     assert!(comparison.message.contains("Unsaved note"));
+    assert_eq!(ids(&comparison), [Back, SaveAs]);
+    assert_eq!(comparison.preferred_focus, Back);
+    assert_eq!(comparison.choices[1].label, save_copy_label);
+    assert!(
+        comparison.choices[1]
+            .accessible_name
+            .contains(save_copy_label)
+    );
     choose(&mut example, Back);
     assert!(!example.activate(decision(&conflict, SaveAs)));
+    assert!(!example.activate(decision(&comparison, SaveAs)));
     choose(&mut example, SaveAs);
     let failure = Example::new(Sample::SaveFailed).view().expect("failure");
     assert!(failure.error.is_some());
@@ -67,11 +84,22 @@ fn conflict_preserves_slot_error_and_focus_through_retry_and_comparison() {
         assert_eq!(retry.error, failure.error);
         assert_eq!(ids(&retry), ids(&conflict));
         assert_eq!(retry.preferred_focus, SaveAs);
-        assert_eq!(retry.choices[2].label, "Retry");
+        assert_eq!(retry.choices[2].label, retry_label);
+        assert!(retry.choices[2].accessible_name.contains(retry_label));
         assert!(retry.choices[2].accessible_name.contains("copy"));
         assert!(!example.activate(decision(&failure, SaveAs)));
         choose(&mut example, SaveAs);
         assert!(!example.activate(decision(&retry, Cancel)));
+        choose(&mut example, Compare);
+        let comparison = example.view().expect("comparison after failure");
+        assert_eq!(ids(&comparison), [Back, SaveAs]);
+        assert_eq!(comparison.choices[1].label, save_copy_label);
+        assert!(
+            comparison.choices[1]
+                .accessible_name
+                .contains(save_copy_label)
+        );
+        choose(&mut example, SaveAs);
         choose(&mut example, Compare);
         choose(&mut example, Back);
     }

@@ -12,9 +12,43 @@ pub mod documents {
     use super::super::documents::{DocumentId, Row, Sample};
 
     pub const OPEN_DOCUMENTS: &str = "Open documents";
+    pub fn open_documents_title(count: usize) -> String {
+        format!("{OPEN_DOCUMENTS} ({count})")
+    }
+    pub const WORKSPACE: &str = "Workspace";
+    pub const DISMISS_OVERFLOW: &str = "Close open documents list";
+    pub const RESET: &str = "Reset documents";
     pub const EMPTY: &str = "No open documents";
+    pub const DISCARD_TITLE: &str = "Close modified document?";
     pub const DISCARD_WARNING: &str = "This example document has unsaved changes.";
     pub const DISCARD_AND_CLOSE: &str = "Discard example changes and close";
+
+    pub fn modified_parent(row: Row) -> String {
+        format!("{} · Modified", row.parent)
+    }
+
+    pub fn body(id: DocumentId) -> &'static str {
+        match id {
+            DocumentId::HarborNotes => {
+                "Harbor walk · December 12\n\nThe wind eased before sunrise. Fifteen gulls gathered on the outer breakwater and moved into the harbor as the tide turned.\n\nOn the next walk, check whether the marker beside the slipway is still visible at high water."
+            }
+            DocumentId::IslandNotes => {
+                "Island station · December 12\n\nThe north path is passable to the first lookout. Ice covers the steps beyond the fence. Take the west route when carrying the tripod.\n\nAsk the afternoon team to check the spare battery."
+            }
+            DocumentId::Survey => {
+                "Winter seabird survey\n\n07:40 · North point · 15 gulls and 2 cormorants\n08:05 · West inlet · 6 eiders\n08:25 · Lighthouse path · No sightings\n\nRepeat the north point count at the next low tide."
+            }
+            DocumentId::TideLog => {
+                "Date,Time,Level (m),Direction\nDecember 12,06:15,0.42,Rising\nDecember 12,09:30,1.67,Rising\nDecember 12,12:05,1.12,Falling"
+            }
+            DocumentId::Checklist => {
+                "Equipment for the morning count\n\n✓ Charge the field radio\n✓ Pack the tide chart\n• Dry the tripod feet\n• Replace the torch batteries"
+            }
+            DocumentId::Inventory => {
+                "Item\tCount\tLocation\nField radio\t2\tCharging shelf\nSpare batteries\t8\tDrawer B\nRain gauge\t1\tWeather cabinet"
+            }
+        }
+    }
 
     pub fn sample_label(sample: Sample) -> &'static str {
         match sample {

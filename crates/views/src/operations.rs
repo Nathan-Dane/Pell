@@ -25,11 +25,93 @@ pub enum FileScope {
     Busy,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileCommand {
     New,
     Open,
     SaveAs,
+}
+
+impl FileCommand {
+    pub const ALL: [Self; 3] = [Self::New, Self::Open, Self::SaveAs];
+
+    pub fn index(self) -> usize {
+        self as usize
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::New => "new",
+            Self::Open => "open",
+            Self::SaveAs => "save",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::New => labels::NEW,
+            Self::Open => labels::OPEN,
+            Self::SaveAs => labels::SAVE,
+        }
+    }
+
+    pub fn shortcut_labels(self) -> &'static [&'static str] {
+        labels::KEYS[self.index()]
+    }
+
+    pub fn accessible_shortcuts(self) -> &'static str {
+        match (self, cfg!(target_os = "macos")) {
+            (Self::New, true) => "Meta+N",
+            (Self::Open, true) => "Meta+O",
+            (Self::SaveAs, true) => "Meta+S Meta+Shift+S",
+            (Self::New, false) => "Control+N",
+            (Self::Open, false) => "Control+O",
+            (Self::SaveAs, false) => "Control+S Control+Shift+S",
+        }
+    }
+
+    /// Decode the key after the host has checked its platform's primary modifier.
+    pub fn shortcut(key: &str, shift: bool) -> Option<Self> {
+        match (key, shift) {
+            ("n", false) => Some(Self::New),
+            ("o", false) => Some(Self::Open),
+            ("s", _) => Some(Self::SaveAs),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileMenu {
+    Leading,
+    LeadingFallback,
+    File,
+}
+
+impl FileMenu {
+    pub fn leading(file_visible: bool) -> Self {
+        if file_visible {
+            Self::Leading
+        } else {
+            Self::LeadingFallback
+        }
+    }
+
+    pub fn commands(
+        self,
+        target: FileTarget,
+        source: FileSource<'_>,
+        scope: FileScope,
+    ) -> impl Iterator<Item = FileCommand> {
+        FileCommand::ALL.into_iter().filter(move |&command| {
+            let belongs = match self {
+                Self::Leading => command != FileCommand::SaveAs,
+                Self::LeadingFallback => true,
+                Self::File => command == FileCommand::SaveAs,
+            };
+            belongs && target.allows(command, source, scope)
+        })
+    }
 }
 
 /// The New control already carries the displayed session snapshot or page.

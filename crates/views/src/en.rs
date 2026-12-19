@@ -64,7 +64,7 @@ pub const NEW_WARNING: &str = "Creating a new note will permanently discard your
 pub const COPY_NAME: &str = "Copy";
 pub fn file_title(name: &str, modified: bool) -> String {
     if modified {
-        format!("{name} · Modified — Pell")
+        format!("{name} · {} — Pell", file::MODIFIED)
     } else {
         format!("{name} — Pell")
     }
@@ -104,6 +104,11 @@ pub(super) mod status {
 
 pub mod file {
     pub const TITLE: &str = "File";
+    pub const START: &str = super::NEW;
+    pub const START_WITH_SAVE: &str = "New, Open, or Save As";
+    pub const MODIFIED: &str = "Modified";
+    pub const CLEAN: &str = "No unsaved changes";
+    pub const NO_DESTINATION: &str = "No saved destination";
     pub const NEW: &str = "New note";
     pub const OPEN: &str = "Open…";
     pub const SAVE: &str = "Save As…";
@@ -117,9 +122,9 @@ pub mod file {
     pub const STALE: &str = "The document changed. Check the destination before trying again.";
     pub const REPLACE: &str = "Opening the selected file will discard your changes.";
     pub const HINT: &str = "Save As creates a new file. Existing files are never replaced.";
-    pub const KEYS: [&str; 3] = if cfg!(target_os = "macos") {
-        ["⌘N", "⌘O", "⇧⌘S"]
+    pub const KEYS: [&[&str]; 3] = if cfg!(target_os = "macos") {
+        [&["⌘N"], &["⌘O"], &["⌘S", "⇧⌘S"]]
     } else {
-        ["Ctrl+N", "Ctrl+O", "Ctrl+Shift+S"]
+        [&["Ctrl+N"], &["Ctrl+O"], &["Ctrl+S", "Ctrl+Shift+S"]]
     };
 }

@@ -177,11 +177,13 @@ impl EntityInputHandler for Native {
                 || (bytes.is_empty()
                     && mark.contains(&bytes.start)
                     && (bytes.start == mark.start || layout.is_row_start(bytes.start))))
-            && !bounds.contains(&layout.caret(bytes.start).origin)
+            && !layout
+                .content_bounds()
+                .contains(&layout.caret(bytes.start).origin)
         {
             return Some(layout.caret(input.selection.head.byte));
         }
-        layout.rects(bytes).into_iter().next()
+        layout.visible_rects(bytes).into_iter().next()
     }
 
     fn selection_bounds_for_range(
@@ -197,7 +199,7 @@ impl EntityInputHandler for Native {
         let Some(bytes) = input.byte_range(range) else {
             return Vec::new();
         };
-        layout.rects(bytes)
+        layout.visible_rects(bytes)
     }
 
     fn character_index_for_point(
@@ -207,6 +209,9 @@ impl EntityInputHandler for Native {
         cx: &mut Context<Self>,
     ) -> Option<usize> {
         let (input, layout) = self.layout(window, cx, None)?;
+        if !layout.content_bounds().contains(&point) {
+            return None;
+        }
         let byte = layout.hit(point)?;
         Some(input.utf16_range(byte..byte)?.start)
     }

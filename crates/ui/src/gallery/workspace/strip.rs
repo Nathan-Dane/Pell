@@ -309,6 +309,10 @@ impl Scene<'_, '_> {
                 label.text_color(surfaces::color(self.p.theme.selected_tab_foreground()))
             })
             .when(
+                !selected && self.p.theme.scheme == pell_design::appearance::ColorScheme::Light,
+                |label| label.text_color(rgb(self.p.quiet)),
+            )
+            .when(
                 window.viewport_size().width > px(pell_design::placement::COMPACT_WIDTH),
                 |label| label.child(Glyph::document(row.id).element().mr(px(TAB_GLYPH_GAP))),
             )
@@ -613,14 +617,20 @@ impl Scene<'_, '_> {
             div()
                 .min_w_0()
                 .flex_1()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis_middle()
-                .child(row.title),
+                .flex()
+                .flex_col()
+                .child(filename(row.title).when(duplicate, |name| name.line_height(px(14.))))
+                .when(duplicate, |identity| {
+                    identity.child(
+                        div()
+                            .text_size(px(11.))
+                            .line_height(px(12.))
+                            .text_color(rgb(p.quiet))
+                            .truncate()
+                            .child(row.parent),
+                    )
+                }),
         )
-        .when(duplicate, |select| {
-            select.child(div().flex_none().text_color(rgb(p.quiet)).child(row.parent))
-        })
         .when(row.modified, |select| {
             select.child(div().flex_none().child("•"))
         });
@@ -718,7 +728,7 @@ impl Scene<'_, '_> {
                 window.prevent_default();
             }
         });
-        self.action(
+        self.action_with_touch(
             controls::keyboard_cue(
                 button,
                 self.keyboard,
@@ -728,8 +738,58 @@ impl Scene<'_, '_> {
             ),
             key,
             Action::Decide(decision),
+            hidden_close_touch_action(self.keyboard, self.focused, row.id),
         )
     }
+}
+
+pub(super) fn filename_parts(title: &str) -> (&str, &str) {
+    match title.rfind('.') {
+        Some(index) if index > 0 && index + 1 < title.len() => title.split_at(index),
+        _ => (title, ""),
+    }
+}
+
+pub(super) fn filename(title: &'static str) -> Div {
+    let (stem, extension) = filename_parts(title);
+    div()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .child(div().min_w_0().max_w_full().truncate().child(stem))
+        .when(!extension.is_empty(), |name| {
+            name.child(div().flex_none().child(extension))
+        })
+}
+
+fn hidden_close_touch_action(
+    keyboard: bool,
+    focused: Option<Key>,
+    row: DocumentId,
+) -> Option<Action> {
+    (focused != Some(Key::Close(row)) && !file_close_has_keyboard_focus(keyboard, focused, row))
+        .then_some(Action::RevealFileClose(row))
+}
+
+#[test]
+fn a_touch_on_hidden_close_reveals_it_before_a_later_touch_can_close() {
+    let id = DocumentId::IslandNotes;
+    assert!(
+        matches!(hidden_close_touch_action(false, None, id), Some(Action::RevealFileClose(target)) if target == id)
+    );
+    assert!(hidden_close_touch_action(false, Some(Key::Close(id)), id).is_none());
+    assert!(hidden_close_touch_action(true, Some(Key::Row(id)), id).is_none());
+}
+
+#[test]
+fn filenames_keep_the_extension_separate_without_splitting_dotfiles_or_a_trailing_dot() {
+    assert_eq!(
+        filename_parts("Field notes and observations.md"),
+        ("Field notes and observations", ".md")
+    );
+    assert_eq!(filename_parts(".config.toml"), (".config", ".toml"));
+    assert_eq!(filename_parts(".profile"), (".profile", ""));
+    assert_eq!(filename_parts("field."), ("field.", ""));
 }
 
 fn file_close_has_keyboard_focus(keyboard: bool, focused: Option<Key>, row: DocumentId) -> bool {
@@ -750,7 +810,7 @@ fn file_close_reveals_for_keyboard_focus_on_its_row_or_its_own_target() {
     }
 }
 
-struct TabHint(Row, Palette);
+pub(super) struct TabHint(pub(super) Row, pub(super) Palette);
 
 impl Render for TabHint {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {

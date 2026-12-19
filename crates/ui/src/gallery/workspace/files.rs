@@ -267,6 +267,7 @@ impl Scene<'_, '_> {
                                     .id("files-title")
                                     .role(Role::Heading)
                                     .aria_level(2)
+                                    .pl(px(6.))
                                     .text_size(px(15.))
                                     .line_height(px(19.8))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)

@@ -11,7 +11,7 @@ use super::super::{
 use files::{Files, FilesMode};
 use gpui::{
     ClickEvent, Context, Div, FocusHandle, FontWeight, KeyDownEvent, KeyboardButton, MouseButton,
-    Pixels, Role, ScrollHandle, Size, Stateful, Window, div, prelude::*, px, rgb,
+    Pixels, Role, ScrollHandle, Size, Stateful, Window, div, prelude::*, px,
 };
 use pell_design::placement::{GROUP, TOP, workspace};
 use pell_platform::Caption;
@@ -50,6 +50,7 @@ enum Action {
     Reset,
     OpenFiles,
     DismissFiles,
+    RevealFileClose(DocumentId),
 }
 
 fn header_dismissal(overflow: bool, files: FilesMode) -> Option<(Key, Action)> {
@@ -353,6 +354,9 @@ impl Workspace {
             Action::DismissFiles => {
                 self.files.open = false;
                 self.pending = Some(Destination::AfterFiles);
+            }
+            Action::RevealFileClose(id) => {
+                self.pending = Some(Destination::Document(Focus::Row(id), origin));
             }
         }
         self.epoch += 1;
@@ -766,6 +770,16 @@ impl Scene<'_, '_> {
     }
 
     fn action(&self, element: Stateful<Div>, key: Key, action: Action) -> Stateful<Div> {
+        self.action_with_touch(element, key, action, None)
+    }
+
+    fn action_with_touch(
+        &self,
+        element: Stateful<Div>,
+        key: Key,
+        action: Action,
+        hidden_touch: Option<Action>,
+    ) -> Stateful<Div> {
         let epoch = self.scene.epoch;
         if !self.scene.accepts(epoch, key) {
             return element
@@ -880,6 +894,11 @@ impl Scene<'_, '_> {
                             ClickEvent::Touch(_) => true,
                         };
                         if accepted {
+                            let action = if matches!(event, ClickEvent::Touch(_)) {
+                                hidden_touch.as_ref().unwrap_or(&action)
+                            } else {
+                                &action
+                            };
                             host.workspace_action(epoch, key, action.clone(), window, cx);
                         }
                     }),
@@ -947,9 +966,8 @@ impl Scene<'_, '_> {
                 .text_size(px(reading.title))
                 .line_height(px(1.14 * reading.title)),
         );
-        if view.rows().len() == 1
-            && let Some(decision) = view.close(row.id)
-        {
+        let single = view.rows().len() == 1;
+        if single && let Some(decision) = view.close(row.id) {
             identity = identity.child(self.close(Key::SingleClose(row.id), row, decision));
         }
         div()
@@ -959,6 +977,26 @@ impl Scene<'_, '_> {
             .flex_col()
             .gap(px(0.45 * reading.title))
             .child(identity)
+            .when(single, |document| {
+                let p = self.p;
+                document.child(
+                    div()
+                        .id("single-document-identity")
+                        .role(Role::Group)
+                        .aria_label(row.accessible_name())
+                        .text_size(px(13.))
+                        .line_height(px(17.))
+                        .flex()
+                        .flex_col()
+                        .tooltip(move |_, cx| cx.new(|_| strip::TabHint(row, p)).into())
+                        .child(strip::filename(row.title))
+                        .child(
+                            div()
+                                .text_color(gpui::rgb(p.quiet))
+                                .child(singleton_origin(row)),
+                        ),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -1061,6 +1099,32 @@ fn reading_content(row: Row) -> (&'static str, impl Iterator<Item = &'static str
             .split("\n\n")
             .filter(|paragraph| !paragraph.is_empty()),
     )
+}
+
+fn singleton_origin(row: Row) -> String {
+    if row.modified {
+        docs::modified_parent(row)
+    } else {
+        row.parent.to_owned()
+    }
+}
+
+#[test]
+fn closing_to_the_dirty_duplicate_keeps_its_singleton_identity() {
+    use DocumentId::{Checklist, HarborNotes, Inventory, IslandNotes, Survey, TideLog};
+
+    let mut documents = Collection::new(Sample::Many);
+    for id in [HarborNotes, Survey, TideLog, Checklist, Inventory] {
+        let close = documents.view().close(id).expect("fixture row");
+        assert!(documents.activate(close));
+        if let Some(confirmation) = documents.view().close_confirmation() {
+            assert!(documents.activate(confirmation.discard));
+        }
+    }
+    let row = documents.view().rows()[0];
+    assert_eq!(documents.view().active(), Some(IslandNotes));
+    assert_eq!(strip::filename_parts(row.title).1, ".md");
+    assert_eq!(singleton_origin(row), "Island station · Modified");
 }
 
 #[test]

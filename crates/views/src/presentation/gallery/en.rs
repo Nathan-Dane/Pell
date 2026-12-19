@@ -15,7 +15,14 @@ pub mod documents {
     pub fn open_documents_title(count: usize) -> String {
         format!("{OPEN_DOCUMENTS} ({count})")
     }
+    pub const OPEN_TABS: &str = "Open tabs";
     pub const WORKSPACE: &str = "Workspace";
+    pub const FILES: &str = "Files";
+    pub fn files_title(count: usize) -> String {
+        format!("{FILES} ({count})")
+    }
+    pub const DISMISS_FILES: &str = "Close Files";
+    pub const RESIZE_FILES: &str = "Files panel width";
     pub const DISMISS_OVERFLOW: &str = "Close open documents list";
     pub const RESET: &str = "Reset documents";
     pub const EMPTY: &str = "No open documents";
@@ -83,7 +90,7 @@ pub mod documents {
         format!("{title}, {parent}")
     }
 
-    const NOTES: &str = "Field notes.md";
+    const NOTES: &str = "Field notes and observations from the December coastal survey.md";
     const HARBOR: &str = "Harbor station";
     const ISLAND: &str = "Island station";
 

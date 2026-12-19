@@ -1,103 +1,25 @@
 mod interaction;
 mod note;
+mod status;
 
 use super::viewport::mount;
 pub(super) use super::viewport::{CLEAR, Insets};
-use super::{Host, Icon, Palette, application, island};
-use gpui::{
-    Context, Div, FontWeight, Pixels, Size, Stateful, Window, div, prelude::*, px, rgb, size,
-};
+use super::{Host, Icon, Palette, Screen, application, island};
+use gpui::{Context, Div, Stateful, Window, div, prelude::*, px, rgb};
 pub(super) use interaction::{AccessibleFocus, Press, document_button};
 pub(super) use note::NoteFocus;
-use pell_design::placement::{self, EDGE};
+use pell_design::placement;
 pub(super) use pell_design::placement::{GROUP, TOP};
 use pell_design::{CONTROL_HEIGHT, ISLAND_INSET};
 use pell_views::presentation::{Content, Presentation, SourceInput};
 
 pub(super) const IDENTITY: f32 = 96.;
-const MESSAGE_PAD: f32 = 10.;
-const MESSAGE_LINE: f32 = 16.;
-const MESSAGE_SIZE: f32 = 12.;
-const MESSAGE_INSET: f32 = 8.;
 const HISTORY_WIDTH: f32 = 2. * CONTROL_HEIGHT + super::BUTTON_GAP + 2. * ISLAND_INSET;
 
-struct Frame {
-    insets: Insets,
-    history_left: Pixels,
-    history_bottom: Pixels,
-}
-
-fn arrange(client: Size<Pixels>, has_view: bool, history: Pixels, message: Size<Pixels>) -> Frame {
-    let layout = placement::document(
-        client.width.into(),
-        has_view,
-        history.into(),
-        message.width.into(),
-        message.height.into(),
-    );
-    Frame {
-        insets: layout.insets.into(),
-        history_left: px(layout.history_left),
-        history_bottom: px(layout.history_bottom),
-    }
-}
-
-fn label_width(window: &Window, text: &'static str, run: &gpui::TextRun) -> Pixels {
-    window
-        .text_system()
-        .shape_line(
-            text.into(),
-            px(MESSAGE_SIZE),
-            std::slice::from_ref(run),
-            None,
-        )
-        .width
-        .ceil()
-}
-
-fn fits_inline(width: Pixels, message: Pixels) -> bool {
-    placement::fits_inline(width.into(), HISTORY_WIDTH, message.into())
-}
-
-fn measure_message(
-    window: &Window,
-    labels: [&'static str; 2],
-    status_weight: FontWeight,
-) -> (Size<Pixels>, bool) {
-    let style = window.text_style();
-    let mut runs = labels.map(|text| style.to_run(text.len()));
-    runs[0].font.weight = status_weight;
-    let pad = px(2. * MESSAGE_PAD);
-    let width = window.viewport_size().width;
-    let available = px(placement::notice_wrap_width(width.into(), pad.into()));
-    let inline = label_width(window, labels[0], &runs[0])
-        + label_width(window, "·", &style.to_run("·".len()))
-        + label_width(window, labels[1], &runs[1])
-        + px(12.)
-        + pad;
-    if fits_inline(width, inline) {
-        return (size(inline, px(MESSAGE_LINE + 2. * MESSAGE_INSET)), true);
-    }
-    let mut width = px(0.);
-    let mut height = px(2. * MESSAGE_INSET);
-    for (text, run) in labels.into_iter().zip(&runs) {
-        let lines = window
-            .text_system()
-            .shape_text(
-                text.into(),
-                px(MESSAGE_SIZE),
-                std::slice::from_ref(run),
-                Some(available),
-                None,
-            )
-            .expect("shape document disclosure");
-        for line in lines {
-            let measured = line.size(px(MESSAGE_LINE));
-            width = width.max(measured.width.ceil().min(available));
-            height += measured.height;
-        }
-    }
-    (size(width + pad, height), false)
+fn document_insets(width: f32, has_view: bool, lower: placement::LowerLayout) -> Insets {
+    let mut insets = placement::document(width, has_view, HISTORY_WIDTH, 0., 0.).insets;
+    lower.apply_clearance(&mut insets);
+    insets.into()
 }
 
 impl Host {
@@ -131,27 +53,36 @@ impl Host {
         } else {
             Icon::Source
         };
-        let (status_color, status_weight) = if view.status_is_refusal {
-            (p.ink, FontWeight::MEDIUM)
-        } else {
-            (p.quiet, FontWeight::NORMAL)
+        let Screen::Example(presenter) = &self.screen else {
+            unreachable!("inspection has its own surface");
         };
-        let (message, inline) = measure_message(window, [status, notice], status_weight);
-        let chrome = self.chrome(window);
-        let mut frame = arrange(
-            window.viewport_size(),
-            view.new_note.is_some() || destination.is_some(),
-            px(HISTORY_WIDTH),
-            message,
+        let metrics = presenter
+            .status_metrics()
+            .expect("editable document metrics");
+        let sheet_open = self.panel.is_some();
+        let (lower, status_island) = status::layout(
+            window,
+            p,
+            [status, notice],
+            view.status_is_refusal,
+            metrics,
+            lines.is_none(),
+            sheet_open,
         );
-        frame.insets.clear_top(chrome.depth);
+        let chrome = self.chrome(window);
+        let mut insets = document_insets(
+            window.viewport_size().width.into(),
+            view.new_note.is_some() || destination.is_some(),
+            lower,
+        );
+        insets.clear_top(chrome.depth);
         let body = if let Some(lines) = lines {
-            self.note(p, lines, frame.insets, window, cx)
+            self.note(p, lines, insets, window, cx)
         } else {
             self.note_focus = None;
             self.editor.render(
                 input.expect("active source"),
-                frame.insets,
+                insets,
                 self.panel.is_some(),
                 window,
                 cx,
@@ -232,54 +163,22 @@ impl Host {
                         ),
                 )
             })
-            .child(
-                island(p)
-                    .absolute()
-                    .left(frame.history_left)
-                    .bottom(frame.history_bottom)
-                    .flex_nowrap()
-                    .children(
-                        history
-                            .into_iter()
-                            .zip([Icon::Undo, Icon::Redo])
-                            .map(|(item, icon)| self.tracked_button(p, item, Some(icon), cx)),
-                    ),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .right(px(EDGE))
-                    .bottom(px(EDGE))
-                    .bg(rgb(p.card))
-                    .rounded(px(pell_design::ISLAND_RADIUS))
-                    .w(message.width)
-                    .flex()
-                    .py(px(MESSAGE_INSET))
-                    .px(px(MESSAGE_PAD))
-                    .when(inline, |el| el.items_center().gap(px(6.)))
-                    .when(!inline, |el| el.flex_col().items_end())
-                    .text_size(px(MESSAGE_SIZE))
-                    .line_height(px(MESSAGE_LINE))
-                    .child(
-                        div()
-                            .id("editor-feedback")
-                            .when(view.status_is_refusal && self.panel.is_none(), |el| {
-                                el.role(gpui::Role::Status)
-                                    .a11y_synthetic_children(|builder| {
-                                        builder
-                                            .parent_node()
-                                            .set_live(gpui::accesskit::Live::Polite);
-                                    })
-                            })
-                            .text_color(rgb(status_color))
-                            .font_weight(status_weight)
-                            .child(gpui::text!(id = "status", status)),
-                    )
-                    .when(inline, |el| {
-                        el.child(div().text_color(rgb(p.quiet)).child("·"))
-                    })
-                    .child(gpui::text!(id = "notice", notice)),
-            )
+            .when_some(lower.tools, |root, bounds| {
+                root.child(
+                    island(p)
+                        .absolute()
+                        .left(px(bounds.left))
+                        .bottom(px(bounds.bottom))
+                        .flex_nowrap()
+                        .children(
+                            history
+                                .into_iter()
+                                .zip([Icon::Undo, Icon::Redo])
+                                .map(|(item, icon)| self.tracked_button(p, item, Some(icon), cx)),
+                        ),
+                )
+            })
+            .children(status_island)
     }
 }
 
@@ -293,9 +192,8 @@ mod tests {
         use pell_platform::Caption;
 
         for width in [430.5, 740.25, 5120.] {
-            let client = size(px(width), px(390.));
-            let layout = || arrange(client, false, px(HISTORY_WIDTH), size(px(148.), px(48.)));
-            let base = layout();
+            let lower = status::lower(width, 148., None, true, false);
+            let base = document_insets(width, false, lower);
             for caption in [
                 Caption::TrafficLights,
                 Caption::Overlay {
@@ -303,76 +201,87 @@ mod tests {
                     height: px(80.25),
                 },
             ] {
-                let chrome = Chrome::layout(caption, client.width);
-                let mut frame = layout();
-                frame.insets.clear_top(chrome.depth);
-                assert_eq!(frame.insets.side, base.insets.side);
-                assert_eq!(frame.history_left, base.history_left);
-                assert_eq!(frame.insets.above, chrome.depth + px(CLEAR));
-                assert_eq!(
-                    frame.insets.start,
-                    base.insets.start.max(frame.insets.above)
-                );
+                let chrome = Chrome::layout(caption, px(width));
+                let mut insets = base;
+                insets.clear_top(chrome.depth);
+                assert_eq!(insets.side, base.side);
+                assert_eq!(insets.above, chrome.depth + px(CLEAR));
+                assert_eq!(insets.start, base.start.max(insets.above));
             }
         }
     }
 
     #[test]
-    fn notice_breaks_before_moving_centered_icon_history() {
-        assert_eq!(HISTORY_WIDTH, 74.);
-        assert!(fits_inline(px(740.), px(250.)));
-        assert!(!fits_inline(px(430.), px(250.)));
-        let compact = arrange(
-            size(px(430.), px(390.)),
-            true,
-            px(HISTORY_WIDTH),
-            size(px(148.), px(48.)),
-        );
-        assert_eq!(compact.history_left, px(178.));
-        assert_eq!(compact.insets.below, px(78.));
+    fn optional_document_metrics_fit_after_required_text() {
+        let fit = |room| status::fit_metrics(100., [40., 65.], |width| width <= room);
+        assert_eq!(fit(140.), 1);
+        assert_eq!(fit(139.75), 0);
+        assert_eq!(fit(205.), 2);
     }
 
     #[test]
-    fn history_shifts_before_stacking_and_keeps_the_last_line_clear() {
-        let frame = |width, message| {
-            arrange(
-                size(px(width), px(510.)),
-                true,
-                px(130.),
-                size(px(message), px(44.)),
-            )
-        };
-        let wide = frame(1440., 200.);
-        assert_eq!(wide.history_left, px(655.));
-        assert_eq!(wide.insets.side, px(422.));
-        assert_eq!(wide.insets.start, px(116.));
-        assert_eq!(wide.insets.end, px(132.));
-        assert_eq!(frame(740., 200.).insets.side, px(72.));
-        let shifted = frame(430., 200.);
-        assert_eq!(shifted.history_left, px(76.));
-        assert_eq!(shifted.history_bottom, px(14.));
-        assert_eq!(shifted.insets.start, px(89.));
-        let stacked = frame(430., 310.);
-        assert_eq!(stacked.history_left, px(150.));
-        assert_eq!(stacked.history_bottom, px(68.));
-        assert!(stacked.insets.end >= stacked.history_bottom + px(GROUP + CLEAR));
+    fn selection_keeps_the_document_row_and_history_anchored() {
+        // Two 14 px margins, 74 px history, a 10 px gap, and a 224 px text budget.
+        for (width, stacked) in [
+            (335.75, true),
+            (336., false),
+            (336.25, false),
+            (740.25, false),
+        ] {
+            let mut idle = status::lower(width, 180., None, true, false);
+            let mut active = status::lower(width, 180., Some(500.), true, false);
+            assert_eq!(
+                idle.status
+                    .expect("idle status determines the lane")
+                    .stacked,
+                stacked
+            );
+            assert_eq!(
+                idle.status
+                    .expect("idle document status is visible")
+                    .shell
+                    .height,
+                32.
+            );
+            assert_eq!(
+                active
+                    .status
+                    .expect("selection status is visible")
+                    .shell
+                    .height,
+                59.
+            );
+            // A wrapped disclosure grows both layouts by the same amount.
+            status::grow_document(&mut idle, 40.);
+            status::grow_document(&mut active, 40.);
+            let idle_status = idle.status.expect("wrapped idle status is visible");
+            let selected = active.status.expect("wrapped selection status is visible");
+            assert_eq!(active.tools, idle.tools);
+            assert_eq!(selected.document, idle_status.document);
+            assert_eq!(selected.shell.bottom, idle_status.shell.bottom);
+            assert_eq!(selected.shell.height, idle_status.shell.height + 27.);
+            assert_eq!(
+                selected
+                    .selection
+                    .expect("selected text has an upper row")
+                    .bottom,
+                selected.document.bottom + selected.document.height + 1.
+            );
+            let insets = document_insets(width, true, active);
+            let clearance = px(selected.shell.bottom + selected.shell.height + CLEAR);
+            assert!(insets.below >= clearance);
+            assert!(insets.end >= clearance);
+        }
     }
 
     #[test]
-    fn compact_clearance_tracks_only_present_groups() {
-        let compact = |has_view| {
-            arrange(
-                size(px(430.), px(390.)),
-                has_view,
-                px(130.),
-                size(px(220.), px(44.)),
-            )
-            .insets
-        };
-        assert_eq!(compact(true).start, px(89.));
-        assert_eq!(compact(false).start, px(89.));
-        assert!((compact(true).side - px(34.4)).abs() < px(0.01));
-        assert_eq!(compact(true).side, compact(false).side);
-        assert_eq!(compact(true).end, px(132.));
+    fn a_sheet_keeps_required_status_and_suppresses_selection_details() {
+        let lower = status::lower(430., 180., Some(160.), true, true);
+        let status = lower
+            .status
+            .expect("document status remains visible behind the sheet");
+        assert_eq!(status.document.width, 180.);
+        assert_eq!(status.selection, None);
+        assert_eq!(status.shell.height, 32.);
     }
 }

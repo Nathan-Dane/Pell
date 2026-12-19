@@ -74,17 +74,29 @@ impl std::ops::Deref for Palette {
 }
 
 pub fn run(presenter: Presenter) {
-    launch(presenter.title(), Screen::Example(presenter), None, false);
+    launch(presenter.title(), Screen::Example(presenter), None, None);
 }
 
 pub fn run_workspace() {
-    let presenter = Presenter::gallery(Default::default());
-    launch(
+    launch_gallery(
         pell_views::presentation::gallery_documents::WORKSPACE,
-        Screen::Example(presenter),
-        None,
-        true,
+        GalleryScene::Workspace,
     );
+}
+
+pub fn run_review() {
+    launch_gallery(pell_views::gallery_review::TITLE, GalleryScene::Review);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GalleryScene {
+    Workspace,
+    Review,
+}
+
+fn launch_gallery(title: &'static str, scene: GalleryScene) {
+    let presenter = Presenter::gallery(Default::default());
+    launch(title, Screen::Example(presenter), None, Some(scene));
 }
 
 pub fn inspect(session: Inspection) {
@@ -92,7 +104,7 @@ pub fn inspect(session: Inspection) {
         session.present().title,
         Screen::Inspection(session),
         None,
-        false,
+        None,
     );
 }
 
@@ -112,10 +124,10 @@ pub fn desktop(files: Files, initial: Option<Inspection>) {
         Screen::Example(p) => p.title(),
         Screen::Inspection(i) => i.present().title,
     };
-    launch(title, screen, Some(files), false);
+    launch(title, screen, Some(files), None);
 }
 
-fn launch(title: &'static str, screen: Screen, files: Option<Files>, workspace: bool) {
+fn launch(title: &'static str, screen: Screen, files: Option<Files>, scene: Option<GalleryScene>) {
     pell_platform::run(title, move |window, cx: &mut Context<Host>| {
         if files.is_some()
             || matches!(&screen, Screen::Example(presenter) if presenter.is_editable())
@@ -129,6 +141,7 @@ fn launch(title: &'static str, screen: Screen, files: Option<Files>, workspace: 
         cx.on_focus_lost(window, Host::restore_focus).detach();
         cx.observe_window_activation(window, Host::restore_focus)
             .detach();
+        let workspace = scene == Some(GalleryScene::Workspace);
         if workspace {
             cx.observe_window_bounds(window, |host, window, cx| {
                 if let Some(scene) = &mut host.workspace {
@@ -156,6 +169,8 @@ fn launch(title: &'static str, screen: Screen, files: Option<Files>, workspace: 
             modal_press: None,
             patterns: None,
             workspace: workspace.then(|| Box::new(gallery::workspace::Workspace::new(cx))),
+            review: (scene == Some(GalleryScene::Review))
+                .then(|| Box::new(gallery::review::Scene::new())),
             note_focus: None,
             note_scroll: gpui::ScrollHandle::new(),
             focus,
@@ -198,6 +213,7 @@ struct Host {
     modal_press: Option<modal::Press>,
     patterns: Option<Box<gallery::patterns::Gallery>>,
     workspace: Option<Box<gallery::workspace::Workspace>>,
+    review: Option<Box<gallery::review::Scene>>,
     note_focus: Option<frame::NoteFocus>,
     note_scroll: gpui::ScrollHandle,
     focus: FocusHandle,
@@ -211,6 +227,9 @@ impl Host {
         if !window.is_window_active() {
             self.press = None;
             self.modal_press = None;
+            if let Some(review) = &mut self.review {
+                review.clear_press();
+            }
             if let Some(workspace) = &mut self.workspace {
                 workspace.interrupt_drag(window, cx);
             }
@@ -332,7 +351,17 @@ impl Render for Host {
             }
         }
         let (body, p) = self.content(window, cx);
-        let content = pointer_focus(body, cx)
+        let (interactive, backdrop) = if let Some(dialog) = &self.dialog {
+            (self.confirm_close(p, dialog, window, cx), Some(body))
+        } else if self.showing_pattern() {
+            (
+                body.absolute().inset_0(),
+                Some(div().id("pattern-backdrop").size_full()),
+            )
+        } else {
+            (body, None)
+        };
+        let content = pointer_focus(interactive, cx)
             // Native caption presses fall outside the client hitbox.
             .on_mouse_down_out(cx.listener(clear_focus_cues))
             .on_key_down(cx.listener(|host, event: &gpui::KeyDownEvent, window, cx| {
@@ -358,6 +387,7 @@ impl Render for Host {
                     return;
                 }
                 if host.workspace.is_none()
+                    && host.review.is_none()
                     && host.patterns.is_none()
                     && host.new_shortcut(event, window, cx)
                 {
@@ -368,6 +398,10 @@ impl Render for Host {
                 }
                 host.leave_pattern_field(window, cx);
                 host.modal_press = None;
+                if let Some(review) = &mut host.review {
+                    review.leave_input(window, cx);
+                    review.clear_press();
+                }
                 if let Some(scene) = &mut host.workspace {
                     scene.clear_press();
                 }
@@ -389,22 +423,29 @@ impl Render for Host {
             }));
         #[cfg(windows)]
         self.sync_caption(window, cx);
-        chrome::window(content, window, self.caption, self.islands, p)
+        if let Some(backdrop) = backdrop {
+            // Put the decision above the caption paint. The full-client
+            // overlay is nonblocking outside its own controls.
+            chrome::window(backdrop, window, self.caption, self.islands, p).child(content)
+        } else {
+            chrome::window(content, window, self.caption, self.islands, p)
+        }
     }
 }
 
 impl Host {
     fn content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> (Stateful<Div>, Palette) {
         let p = window_palette(window);
+        if self.review.is_some() {
+            return (self.gallery_review(p, window, cx), p);
+        }
         if self.workspace.is_some() {
             return (self.gallery_workspace(p, window, cx), p);
         }
-        let (body, p) = if self.panel.is_some() && self.dialog.is_some() {
-            (application("waiting", p).track_focus(&self.focus), p)
-        } else {
-            self.screen_content(p, window, cx)
-        };
-        if let Some(panel) = &self.panel {
+        let (body, p) = self.screen_content(p, window, cx);
+        if let Some(panel) = &self.panel
+            && self.dialog.is_none()
+        {
             let overlay = self.file_panel(p, panel, window, cx);
             (
                 body.child(overlay)
@@ -458,9 +499,6 @@ impl Host {
         if self.last_title != title {
             window.set_window_title(&title);
             self.last_title = title;
-        }
-        if let Some(dialog) = &self.dialog {
-            return (self.confirm_close(p, dialog, cx), p);
         }
         let view = presenter.present();
         let p = effective_palette(p, &view);

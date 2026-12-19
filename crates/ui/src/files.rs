@@ -314,9 +314,7 @@ impl Host {
     }
 
     fn panel_return_focus<'a>(&'a self, panel: &'a Panel, window: &Window) -> &'a FocusHandle {
-        if let Some(dialog) = &self.dialog {
-            &dialog.cancel
-        } else if panel.previous_was_file && !self.chrome(window).show_identity {
+        if panel.previous_was_file && !self.chrome(window).show_identity {
             self.buttons.get(&("new-note", 0)).unwrap_or(&self.focus)
         } else {
             &panel.previous
@@ -353,6 +351,9 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.leave_actions_locked() {
+            return;
+        }
         if let Some(panel) = &self.panel
             && !self
                 .panel_commands(panel.menu(window, self), target)
@@ -376,13 +377,18 @@ impl Host {
             if !self.retire_for_file(target, command, window, cx) {
                 return;
             }
-            let file_visible = self.chrome(window).show_identity;
-            let menu = match command {
-                FileCommand::SaveAs if file_visible && self.dialog.is_none() => FileMenu::File,
-                FileCommand::SaveAs => FileMenu::LeadingFallback,
-                _ => FileMenu::leading(file_visible),
-            };
-            self.begin_panel(menu, window, cx);
+            if self.dialog.is_some() {
+                self.modal_press = None;
+                self.file_lifecycle.open_menu();
+            } else {
+                let file_visible = self.chrome(window).show_identity;
+                let menu = match command {
+                    FileCommand::SaveAs if file_visible => FileMenu::File,
+                    FileCommand::SaveAs => FileMenu::LeadingFallback,
+                    _ => FileMenu::leading(file_visible),
+                };
+                self.begin_panel(menu, window, cx);
+            }
         }
         let save = matches!(command, FileCommand::SaveAs);
         let kind = if save {
@@ -395,13 +401,21 @@ impl Host {
             .start_picker(kind, self.screen.file_source())
         else {
             self.cancel_panel(window, cx);
+            if self.dialog.is_some() {
+                self.file_lifecycle.dismiss();
+                self.focus_leave_save(window, cx);
+            }
             return;
         };
-        let panel = self.panel.take().expect("active picker");
+        let panel = self.panel.take();
         // The native dialog owns modality. Restore the underlying tree before
         // presenting it. Its completion may arrive after the next key event.
-        let focus = self.panel_return_focus(&panel, window);
-        self.focus_control(focus, window, cx);
+        if let Some(panel) = &panel {
+            let focus = self.panel_return_focus(panel, window);
+            self.focus_control(focus, window, cx);
+        } else {
+            self.focus_leave_save(window, cx);
+        }
         cx.notify();
         let picker = pell_platform::pick_file(cx, save);
         cx.spawn_in(window, async move |host, cx| {
@@ -418,14 +432,20 @@ impl Host {
                 let job = match picked {
                     PickerCompletion::Job(job) => job,
                     PickerCompletion::Failed => {
-                        let panel = host.panel.insert(panel);
-                        window.focus(&panel.focus, cx);
+                        if let Some(panel) = panel {
+                            let panel = host.panel.insert(panel);
+                            window.focus(&panel.focus, cx);
+                        } else {
+                            host.focus_leave_save(window, cx);
+                        }
                         cx.notify();
                         return;
                     }
                 };
-                window.focus(&panel.focus, cx);
-                host.panel = Some(panel);
+                if let Some(panel) = panel {
+                    window.focus(&panel.focus, cx);
+                    host.panel = Some(panel);
+                }
                 cx.notify();
                 let job = cx.background_spawn(async move { job.execute(files) });
                 cx.spawn_in(window, async move |host, cx| {
@@ -450,8 +470,12 @@ impl Host {
         cx.notify();
         match result {
             FileCompletion::Failed => {
-                let panel = self.panel.as_ref().expect("accepted delivery has a panel");
-                window.focus(&panel.focus, cx);
+                self.modal_press = None;
+                if let Some(panel) = &self.panel {
+                    window.focus(&panel.focus, cx);
+                } else {
+                    self.focus_leave_save(window, cx);
+                }
             }
             FileCompletion::Opened(next) => {
                 let panel = self.panel.take().expect("accepted delivery has a panel");

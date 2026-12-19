@@ -1,5 +1,5 @@
 use super::{
-    ButtonKind, Host, Palette, Screen, application, button,
+    ButtonKind, Host, Palette, Screen, button,
     modal::{
         decision::{self, DecisionLayout},
         filename::{self, Preview},
@@ -12,7 +12,7 @@ use gpui::{
 };
 use pell_design::appearance::SurfaceRole;
 use pell_views::operations::{
-    Continuation, Decision, FileCommand, FileKind, FilePhase, Transition,
+    Continuation, Decision, FileCommand, FileKind, FilePhase, FileScope, Transition,
 };
 use pell_views::presentation::{CloseAnswer, CloseRequest, files::labels};
 use std::{
@@ -23,6 +23,11 @@ use std::{
 
 const DETAIL_LINE: f32 = 18.;
 const DETAIL_LINES: f32 = 3.;
+const FEEDBACK_SIZE: f32 = 13.;
+
+fn leave_save_in_flight(phase: &FilePhase) -> bool {
+    matches!(phase, FilePhase::Picking(_) | FilePhase::Working { .. })
+}
 
 fn detail_offset(offset: Pixels, lines: f32, limit: Pixels) -> Pixels {
     let line = (offset.as_f32() / DETAIL_LINE).round();
@@ -42,6 +47,24 @@ fn wheel_offset(offset: Pixels, total: f32, limit: Pixels) -> (Pixels, f32) {
         total - steps * DETAIL_LINE
     };
     (next, remainder)
+}
+
+fn leave_save_feedback(phase: &FilePhase) -> Option<(String, bool)> {
+    match phase {
+        FilePhase::Working {
+            kind: FileKind::SaveAs,
+            path,
+        } => {
+            let basename = CloseRequest::native_label(path.file_name().unwrap_or(path.as_os_str()));
+            Some((format!("{} · {basename}", labels::SAVING), false))
+        }
+        FilePhase::Failed {
+            kind: FileKind::SaveAs,
+            error,
+            ..
+        } => Some((error.message().into(), true)),
+        _ => None,
+    }
 }
 
 pub(super) struct Dialog {
@@ -84,6 +107,12 @@ impl Host {
             self.cancel_panel(window, cx);
             return;
         }
+        if self.dialog.is_some() {
+            if !self.leave_actions_locked() {
+                self.request_leave(Continuation::Close, None, window, cx);
+            }
+            return;
+        }
         self.file_lifecycle.dismiss();
         self.modal_press = None;
         self.press = None;
@@ -98,6 +127,9 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.leave_actions_locked() {
+            return;
+        }
         let transition = match &mut self.screen {
             Screen::Example(p) => Decision::start(p, next),
             Screen::Inspection(_) => Transition::Proceed(next),
@@ -169,12 +201,12 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.panel.is_some() || self.leave_actions_locked() {
+            return;
+        }
         let Screen::Example(presenter) = &mut self.screen else {
             return;
         };
-        if self.panel.is_some() {
-            return;
-        }
         let Some(dialog) = self.dialog.take() else {
             return;
         };
@@ -205,11 +237,39 @@ impl Host {
         }
     }
 
-    // Replace the entire interactive and accessibility tree while deciding.
+    pub(super) fn leave_actions_locked(&self) -> bool {
+        self.dialog.is_some() && leave_save_in_flight(self.file_lifecycle.phase())
+    }
+
+    pub(super) fn focus_leave_save(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dialog) = &self.dialog else { return };
+        let Some(decision) = self.file_lifecycle.decision() else {
+            return;
+        };
+        let focus = if self.leave_can_save(decision.request()) {
+            &dialog.save
+        } else {
+            &dialog.cancel
+        };
+        window.focus(focus, cx);
+        cx.notify();
+    }
+
+    fn leave_can_save(&self, request: CloseRequest) -> bool {
+        let source = self.screen.file_source();
+        let confirmation = FileScope::Confirmation(request);
+        self.files.is_some()
+            && source
+                .target(confirmation)
+                .allows(FileCommand::SaveAs, source, confirmation)
+    }
+
+    // The paint-only document and native caption masks sit below this overlay.
     pub(super) fn confirm_close(
         &self,
         p: Palette,
         dialog: &Dialog,
+        window: &Window,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let decision = self.file_lifecycle.decision().expect("active confirmation");
@@ -220,12 +280,10 @@ impl Host {
             .as_ref()
             .is_some_and(|(_, p)| p.details)
             && dialog.details.max_offset().y > px(0.);
-        let source = self.screen.file_source();
-        let scope = self.file_scope();
-        let can_save = self.files.is_some()
-            && source
-                .target(scope)
-                .allows(FileCommand::SaveAs, source, scope);
+        let can_save = self.leave_can_save(request);
+        let busy = self.leave_actions_locked();
+        let feedback = leave_save_feedback(self.file_lifecycle.phase());
+        let attempt = self.file_lifecycle.generation();
         let title = request.title(can_save);
         let summary = request.summary(can_save);
         let details = dialog.details.clone();
@@ -245,10 +303,17 @@ impl Host {
             .min_h(px(32.))
             .px_3()
             .font_weight(FontWeight::SEMIBOLD)
-            .child(label);
-            self.modal_action(el, id, focus, cx, move |host, window, cx| {
-                host.answer_close(&request, answer, window, cx);
+            .when(busy, |el| {
+                el.a11y_synthetic_children(|builder| builder.parent_node().set_disabled())
             })
+            .child(label);
+            if busy {
+                el.track_focus(focus)
+            } else {
+                self.modal_action(el, id, focus, cx, move |host, window, cx| {
+                    host.answer_close(&request, answer, window, cx);
+                })
+            }
         };
         let save = can_save.then(|| {
             let id = "save-before-close";
@@ -264,19 +329,18 @@ impl Host {
             .min_w(px(88.))
             .px_3()
             .font_weight(FontWeight::SEMIBOLD)
-            .child(labels::SAVE);
-            self.modal_action(el, id, &dialog.save, cx, |host, window, cx| {
-                host.tab_navigation = window.last_input_was_keyboard();
-                host.pick_file(true, window, cx);
-                // A cancelled picker reveals the same confirmation.
-                if matches!(
-                    host.file_lifecycle.phase(),
-                    FilePhase::Picking(FileKind::SaveAs)
-                ) && let Some(dialog) = &host.dialog
-                {
-                    window.focus(&dialog.save, cx);
-                }
+            .when(busy, |el| {
+                el.a11y_synthetic_children(|builder| builder.parent_node().set_disabled())
             })
+            .child(labels::SAVE);
+            if busy {
+                el.track_focus(&dialog.save)
+            } else {
+                self.modal_action(el, id, &dialog.save, cx, |host, window, cx| {
+                    host.tab_navigation = window.last_input_was_keyboard();
+                    host.pick_file(true, window, cx);
+                })
+            }
         });
         let footer = decision::footer(
             answer_button("cancel", CloseRequest::CANCEL, CloseAnswer::Cancel),
@@ -290,12 +354,17 @@ impl Host {
 
         // GPUI derives AccessKit node IDs from the full element path. A delayed
         // click on a retired Discard must never resolve to the next listener.
-        application(("close-dialog", request.id()), p)
+        div()
+            .id(("close-dialog", request.id()))
+            .absolute()
+            .inset_0()
+            .text_color(rgb(p.ink))
+            .text_size(px(pell_design::BODY_SIZE))
             .track_focus(&self.focus)
             .flex()
             .items_center()
             .justify_center()
-            .p(px(14.))
+            .p(px(decision::CLIENT_MARGIN))
             .child(decision::scrim(p))
             .role(Role::AlertDialog)
             .aria_label(title)
@@ -352,7 +421,50 @@ impl Host {
                             ],
                         ),
                     ))
-                    .child(affected_item(p, dialog, details_overflow))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(affected_item(p, dialog, details_overflow))
+                            .child(div().flex_none().h(px(DETAIL_LINE)).when_some(
+                                feedback,
+                                |row, (message, failed)| {
+                                    let visible = filename::fit_middle(
+                                        &message,
+                                        "",
+                                        dialog.layout.body_width(window, p) - 1.,
+                                        |text| {
+                                            filename::measure_at(window, text, FEEDBACK_SIZE, false)
+                                        },
+                                    );
+                                    row.child(
+                                        div()
+                                            .id(("leave-save-feedback", attempt))
+                                            .role(if failed { Role::Alert } else { Role::Status })
+                                            .aria_label(message.clone())
+                                            .aria_value(message)
+                                            .a11y_synthetic_children(move |builder| {
+                                                builder.parent_node().set_live(if failed {
+                                                    gpui::accesskit::Live::Assertive
+                                                } else {
+                                                    gpui::accesskit::Live::Polite
+                                                });
+                                            })
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_size(px(FEEDBACK_SIZE))
+                                            .line_height(px(18.))
+                                            .text_color(rgb(if failed {
+                                                p.danger
+                                            } else {
+                                                p.quiet
+                                            }))
+                                            .child(gpui::Text::new_inaccessible(visible.into())),
+                                    )
+                                },
+                            )),
+                    )
                     .child(footer),
             )
     }
@@ -538,6 +650,66 @@ fn affected_item(p: Palette, dialog: &Dialog, details_overflow: bool) -> Statefu
                     )
                 }),
         )
+}
+
+#[test]
+fn leave_actions_lock_from_picker_start_until_the_attempt_settles() {
+    use pell_views::operations::FileError;
+
+    assert!(leave_save_in_flight(&FilePhase::Picking(FileKind::SaveAs)));
+    assert!(leave_save_in_flight(&FilePhase::Working {
+        kind: FileKind::SaveAs,
+        path: "fresh.md".into(),
+    }));
+    assert!(!leave_save_in_flight(&FilePhase::Failed {
+        kind: FileKind::SaveAs,
+        path: None,
+        error: FileError::Write,
+    }));
+    assert!(!leave_save_in_flight(&FilePhase::Idle));
+}
+
+#[test]
+fn inline_save_feedback_announces_only_the_chosen_basename_and_retains_errors() {
+    use pell_views::operations::FileError;
+    use std::path::Path;
+
+    let path = Path::new("destination").join("export.md");
+    assert_eq!(
+        leave_save_feedback(&FilePhase::Working {
+            kind: FileKind::SaveAs,
+            path: path.clone(),
+        }),
+        Some(("Saving… · export.md".into(), false)),
+    );
+    assert_eq!(
+        leave_save_feedback(&FilePhase::Failed {
+            kind: FileKind::SaveAs,
+            path: Some(path),
+            error: FileError::Exists,
+        }),
+        Some((FileError::Exists.message().into(), true)),
+    );
+    assert!(leave_save_feedback(&FilePhase::Picking(FileKind::SaveAs)).is_none());
+}
+
+#[test]
+fn long_escaped_save_feedback_preserves_the_accessible_value() {
+    let basename = format!("{}\u{200B}-final.md", "survey".repeat(90));
+    let phase = FilePhase::Working {
+        kind: FileKind::SaveAs,
+        path: basename.clone().into(),
+    };
+    let (value, failed) = leave_save_feedback(&phase).expect("saving feedback");
+    let visible = filename::fit_middle(&value, "", 42., |text| text.chars().count() as f32);
+    assert!(!failed);
+    assert_eq!(
+        value,
+        format!("Saving… · \\!{}\\u{{200B}}-final.md", "survey".repeat(90))
+    );
+    assert!(visible.contains('…'));
+    assert!(visible.starts_with(labels::SAVING));
+    assert!(visible.ends_with("-final.md"));
 }
 
 #[test]

@@ -37,6 +37,16 @@ pub(super) fn clamp_offset(offset: Point<Pixels>, maximum: Point<Pixels>) -> Poi
     )
 }
 
+fn row_can_paint(
+    row: Bounds<Pixels>,
+    viewport: Bounds<Pixels>,
+    caption_mask: Option<Bounds<Pixels>>,
+) -> bool {
+    row.bottom() > viewport.top()
+        && row.top() < viewport.bottom()
+        && !caption_mask.is_some_and(|mask| row.intersects(&mask))
+}
+
 fn scroll_limit(
     bounds: Bounds<Pixels>,
     insets: Insets,
@@ -206,6 +216,7 @@ pub(super) struct Layout {
     pub offset: Point<Pixels>,
     height: Pixels,
     pub maximum: Point<Pixels>,
+    caption_mask: Option<Bounds<Pixels>>,
 }
 
 impl Layout {
@@ -215,6 +226,26 @@ impl Layout {
         input: &SourceInput,
         bounds: Bounds<Pixels>,
         editor: &Editor,
+        window: &Window,
+    ) -> Self {
+        Self::with_viewport(
+            input,
+            bounds,
+            editor.insets,
+            editor.offset,
+            editor.offset_metrics,
+            tracked_caret(editor.track_caret, input),
+            window,
+        )
+    }
+
+    pub(super) fn with_viewport(
+        input: &SourceInput,
+        bounds: Bounds<Pixels>,
+        insets: Insets,
+        offset: Point<Pixels>,
+        offset_metrics: Option<ReadingPosition>,
+        tracked_byte: Option<usize>,
         window: &Window,
     ) -> Self {
         let palette = crate::window_palette(window);
@@ -247,7 +278,6 @@ impl Layout {
                 Row { source, line }
             })
             .collect::<Vec<_>>();
-        let insets = editor.insets;
         let width = rows
             .iter()
             .map(|row| row.line.width)
@@ -262,20 +292,23 @@ impl Layout {
             insets,
             maximum,
             height,
-            offset: editor.offset,
+            offset,
+            caption_mask: None,
         };
-        if let Some(previous) = editor.offset_metrics {
-            layout.offset.y = previous.resolve(
-                editor.offset.y,
-                input,
-                insets.start - insets.above,
-                height,
-                || layout.row(input.viewport.reading.byte),
-            );
+        if let Some(previous) = offset_metrics {
+            layout.offset.y =
+                previous.resolve(offset.y, input, insets.start - insets.above, height, || {
+                    layout.row(input.viewport.reading.byte)
+                });
         }
-        let caret = tracked_caret(editor.track_caret, input).map(|byte| layout.position(byte));
+        let caret = tracked_byte.map(|byte| layout.position(byte));
         layout.offset = scroll_position(layout.offset, maximum, bounds, insets, caret, height);
         layout
+    }
+
+    pub(super) fn omit_rows_under(mut self, mask: Option<Bounds<Pixels>>) -> Self {
+        self.caption_mask = mask;
+        self
     }
 
     pub(super) fn reading_position(&self, binding: SourceBinding) -> (ReadingPosition, Anchor) {
@@ -423,14 +456,7 @@ impl Layout {
                 window.paint_quad(fill(rect, rgb(self.palette.selection)));
             }
         }
-        for (i, row) in self.rows.iter().enumerate() {
-            let pos = self.origin(i);
-            if pos.y + self.height > self.bounds.top() && pos.y < self.bounds.bottom() {
-                row.line
-                    .paint(pos, self.height, TextAlign::Left, None, window, cx)
-                    .expect("paint shaped sample line");
-            }
-        }
+        self.paint_text(window, cx);
         if let Some(mark) = &input.marked {
             for rect in self.rects(mark.clone()) {
                 window.paint_quad(fill(
@@ -449,12 +475,45 @@ impl Layout {
             ));
         }
     }
+
+    pub(super) fn paint_text(&self, window: &mut Window, cx: &mut App) {
+        for (i, row) in self.rows.iter().enumerate() {
+            let pos = self.origin(i);
+            let row_bounds = Bounds::new(pos, size(row.line.width, self.height));
+            if row_can_paint(row_bounds, self.bounds, self.caption_mask) {
+                row.line
+                    .paint(pos, self.height, TextAlign::Left, None, window, cx)
+                    .expect("paint shaped sample line");
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use pell_design::SOURCE_LINE_HEIGHT as HEIGHT;
+
+    #[test]
+    fn caption_omits_only_the_whole_overlapping_passive_row() {
+        let rect = |x, y, w, h| Bounds::new(point(px(x), px(y)), size(px(w), px(h)));
+        let viewport = rect(0., 0., 430., 390.);
+        let mask = Some(rect(315., 0., 115., 32.));
+        assert!(!row_can_paint(rect(35., 15., 300., 24.), viewport, mask));
+        assert!(row_can_paint(rect(35., 15., 240., 24.), viewport, mask));
+        assert!(row_can_paint(rect(35., 60., 300., 24.), viewport, mask));
+        assert!(row_can_paint(rect(35., 15., 300., 24.), viewport, None));
+    }
+
+    #[test]
+    fn passive_viewport_preserves_the_reading_offset_until_it_needs_clamping() {
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(430.), px(390.)));
+        let offset = point(px(40.), px(300.));
+        let clamped =
+            |maximum| scroll_position(offset, maximum, bounds, Insets::default(), None, px(HEIGHT));
+        assert_eq!(clamped(point(px(60.), px(600.))), offset);
+        assert_eq!(clamped(point(px(0.), px(220.))), point(px(0.), px(220.)));
+    }
 
     #[test]
     fn paging_keeps_the_caret_row_at_its_original_height_until_clamped() {

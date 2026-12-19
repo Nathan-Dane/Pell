@@ -2,13 +2,19 @@
 
 use super::en::documents as copy;
 use super::find::Document;
-use std::sync::Arc;
+use super::patterns::{self, RecoveryDraft, recovery::DraftSnapshot};
+use std::hash::{Hash, Hasher};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
 mod en;
 
 pub use copy::{
     DISCARD_TITLE, DISCARD_WARNING, DISMISS_FILES, DISMISS_OVERFLOW, EMPTY, FILES, OPEN_DOCUMENTS,
-    OPEN_TABS, RESET, RESIZE_FILES, WORKSPACE, files_title, modified_parent, open_documents_title,
+    OPEN_TABS, RECOVERED, RESET, RESIZE_FILES, RESTORE_NOTICE, SIMULATE_RECOVERED_EDIT, WORKSPACE,
+    files_title, modified_parent, open_documents_title,
 };
 pub use en::{
     CLEAR_READING_SELECTION, RESET_ZOOM, SELECT_PASSAGE, SIMULATE_EDIT, WRAP_LINES, ZOOM_IN,
@@ -24,6 +30,37 @@ pub enum DocumentId {
     TideLog,
     Checklist,
     Inventory,
+    Recovered(RecoveredId),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RecoveredId {
+    serial: u64,
+    snapshot: &'static DraftSnapshot,
+}
+
+impl PartialEq for RecoveredId {
+    fn eq(&self, other: &Self) -> bool {
+        self.serial == other.serial
+    }
+}
+
+impl Eq for RecoveredId {}
+
+impl Hash for RecoveredId {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.serial.hash(state);
+    }
+}
+
+impl RecoveredId {
+    pub(super) fn text(self, edited: bool) -> &'static str {
+        if edited {
+            self.snapshot.edited_text
+        } else {
+            self.snapshot.payload.text
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,6 +80,23 @@ impl Row {
         Document {
             text: self.body(),
             outline: copy::outline(self.id),
+        }
+    }
+
+    /// Origin and modification time captured from the recovery draft.
+    pub fn recovery(self) -> Option<RecoveryDraft> {
+        let DocumentId::Recovered(id) = self.id else {
+            return None;
+        };
+        Some(id.snapshot.payload.draft)
+    }
+
+    /// Secondary label for Files and overflow.
+    pub fn details(self) -> String {
+        if self.modified || matches!(self.id, DocumentId::Recovered(_)) {
+            copy::modified_parent(self)
+        } else {
+            self.parent.to_owned()
         }
     }
 
@@ -182,6 +236,35 @@ impl Collection {
 
     pub fn view(&self) -> View<'_> {
         View { collection: self }
+    }
+
+    /// Restore the exact displayed draft as a new dirty tab with no destination.
+    /// Resolve the returned row focus after dismissing the recovery surface.
+    pub fn restore_copy(
+        &mut self,
+        example: &mut patterns::Example,
+        decision: &patterns::Decision,
+    ) -> Option<Focus> {
+        if self.pending_close.is_some() {
+            return None;
+        }
+        let snapshot = example.accept_restore(decision)?;
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = DocumentId::Recovered(RecoveredId {
+            serial: NEXT
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+                .expect("recovered document identifiers exhausted"),
+            snapshot,
+        });
+        self.rows.push(Row {
+            id,
+            title: snapshot.payload.draft.name,
+            parent: snapshot.payload.draft.origin,
+            modified: true,
+        });
+        self.active = Some(id);
+        self.generation = Arc::new(());
+        Some(Focus::Row(id))
     }
 
     /// Insert a clean catalog sample, optionally making it the active tab.

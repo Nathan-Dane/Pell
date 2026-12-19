@@ -1,5 +1,6 @@
 //! Portable reading state for the synthetic gallery workspace.
 
+use super::super::documents::{DocumentId, RecoveredId, Row};
 use super::{Document, Effect, Finder, Target, View, ViewportTarget};
 use crate::source::{Selection, Zoom};
 use std::sync::Arc;
@@ -8,6 +9,7 @@ use std::sync::Arc;
 #[derive(Clone, Copy, Debug)]
 pub struct State {
     base: &'static str,
+    sample: Option<EditSample>,
     edited: bool,
     anchor: usize,
     selection: Option<Selection>,
@@ -17,10 +19,10 @@ pub struct State {
 impl State {
     /// Text of this saved synthetic revision, including when its tab is inactive.
     pub fn text(self) -> &'static str {
-        if self.edited {
-            HARBOR_EDITED
-        } else {
-            self.base
+        match (self.sample, self.edited) {
+            (Some(EditSample::Harbor), true) => HARBOR_EDITED,
+            (Some(EditSample::Recovered(id)), true) => id.text(true),
+            _ => self.base,
         }
     }
 
@@ -41,8 +43,15 @@ impl State {
 #[derive(Clone, Debug)]
 pub struct RevisionTarget(Arc<()>);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EditSample {
+    Harbor,
+    Recovered(RecoveredId),
+}
+
 pub(super) struct Reading {
     base: &'static str,
+    sample: Option<EditSample>,
     edited: bool,
     selection: Option<Selection>,
     zoom: Zoom,
@@ -52,19 +61,46 @@ pub(super) struct Reading {
 impl Finder {
     /// Bind a workspace tab and restore its reading state in a fresh display.
     pub fn bind_reading(&mut self, document: Document, saved: Option<State>) -> Effect {
+        let sample = (document.text == harbor_body()).then_some(EditSample::Harbor);
+        self.bind_sample(document, saved, sample)
+    }
+
+    /// Bind an open row, including the independent history of a restored copy.
+    pub fn bind_row_reading(&mut self, row: Row, saved: Option<State>) -> Effect {
+        let document = row.find_document();
+        if let DocumentId::Recovered(id) = row.id {
+            self.bind_sample(document, saved, Some(EditSample::Recovered(id)))
+        } else {
+            self.bind_reading(document, saved)
+        }
+    }
+
+    fn bind_sample(
+        &mut self,
+        document: Document,
+        saved: Option<State>,
+        sample: Option<EditSample>,
+    ) -> Effect {
         self.bind(document);
-        let editable = document.text == harbor_body();
-        let saved = saved.filter(|state| state.base == document.text);
-        let edited = editable && saved.is_some_and(|state| state.edited);
-        if edited {
-            self.document.text = HARBOR_EDITED;
+        let saved = saved.filter(|state| {
+            state.base == document.text
+                && match (state.sample, sample) {
+                    (Some(EditSample::Recovered(_)), _) | (_, Some(EditSample::Recovered(_))) => {
+                        state.sample == sample
+                    }
+                    _ => true,
+                }
+        });
+        if let Some(state) = saved {
+            self.document.text = state.text();
         }
         self.reading = Some(Reading {
             base: document.text,
-            edited,
+            sample,
+            edited: saved.is_some_and(|state| state.edited),
             selection: saved.and_then(State::selection),
             zoom: saved.map_or_else(Zoom::default, State::zoom),
-            revision: editable.then(|| RevisionTarget(Arc::new(()))),
+            revision: sample.map(|_| RevisionTarget(Arc::new(()))),
         });
         let mut effect = Effect::default();
         self.reveal(saved.map_or(0, State::anchor), &mut effect);
@@ -100,28 +136,46 @@ impl Finder {
         true
     }
 
-    /// Swap the static Harbor body for its other revision and rerun the query.
+    /// Apply the sample edit and rerun the query. Harbor retains its toggle.
     pub fn simulate_edit(&mut self, target: &RevisionTarget) -> Option<Effect> {
+        self.change_revision(target, false)
+    }
+
+    /// Undo the restored copy's edit back to its original unsaved draft text.
+    pub fn undo_edit(&mut self, target: &RevisionTarget) -> Option<Effect> {
+        self.change_revision(target, true)
+    }
+
+    fn change_revision(&mut self, target: &RevisionTarget, undo: bool) -> Option<Effect> {
         let reading = self.reading.as_mut()?;
         if !Arc::ptr_eq(&reading.revision.as_ref()?.0, &target.0) {
             return None;
         }
+        let (text, boundary) = match reading.sample? {
+            EditSample::Harbor if !undo => {
+                let text = if reading.edited {
+                    reading.base
+                } else {
+                    HARBOR_EDITED
+                };
+                // Only complete unchanged paragraphs retain their source positions.
+                let boundary = reading
+                    .base
+                    .split_inclusive("\n\n")
+                    .zip(HARBOR_EDITED.split_inclusive("\n\n"))
+                    .take_while(|(base, edited)| base == edited)
+                    .map(|(paragraph, _)| paragraph.len())
+                    .sum();
+                (text, boundary)
+            }
+            EditSample::Recovered(id) if reading.edited == undo => {
+                (id.text(!undo), reading.base.len())
+            }
+            _ => return None,
+        };
         reading.revision = Some(RevisionTarget(Arc::new(())));
         reading.edited = !reading.edited;
-        self.document.text = if reading.edited {
-            HARBOR_EDITED
-        } else {
-            reading.base
-        };
-
-        // Only complete unchanged paragraphs retain their source positions.
-        let boundary = reading
-            .base
-            .split_inclusive("\n\n")
-            .zip(HARBOR_EDITED.split_inclusive("\n\n"))
-            .take_while(|(base, edited)| base == edited)
-            .map(|(paragraph, _)| paragraph.len())
-            .sum();
+        self.document.text = text;
         reading.selection = reading.selection.filter(|selection| {
             selection.anchor.byte <= boundary && selection.head.byte <= boundary
         });
@@ -146,6 +200,7 @@ impl View<'_> {
         let reading = self.0.reading.as_ref();
         State {
             base: reading.map_or(self.text(), |reading| reading.base),
+            sample: reading.and_then(|reading| reading.sample),
             edited: reading.is_some_and(|reading| reading.edited),
             anchor: self.anchor(),
             selection: reading.and_then(|reading| reading.selection),
@@ -154,7 +209,19 @@ impl View<'_> {
     }
 
     pub fn revision_target(&self) -> Option<RevisionTarget> {
-        self.0.reading.as_ref()?.revision.clone()
+        let reading = self.0.reading.as_ref()?;
+        if reading.edited && matches!(reading.sample, Some(EditSample::Recovered(_))) {
+            return None;
+        }
+        reading.revision.clone()
+    }
+
+    pub fn undo_target(&self) -> Option<RevisionTarget> {
+        let reading = self.0.reading.as_ref()?;
+        if reading.edited && matches!(reading.sample, Some(EditSample::Recovered(_))) {
+            return reading.revision.clone();
+        }
+        None
     }
 }
 

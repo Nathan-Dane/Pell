@@ -4,10 +4,11 @@ use std::{borrow::Cow, collections::BTreeSet, sync::Arc};
 
 mod conflict;
 mod file_states;
-mod recovery;
+pub(super) mod recovery;
 pub use conflict::{COPY_NAME_BYTES, COPY_NAME_EMPTY, COPY_NAME_ERROR, COPY_NAME_LABEL};
 pub use file_states::Leave;
 use file_states::{CopyWorkflow, Location};
+pub use recovery::RestoredCopy;
 
 /// Alternate labels of the same control, for reserving space across retries.
 pub const SAVE_LABELS: [&str; 2] = [copy::SAVE_COPY, copy::RETRY];
@@ -279,7 +280,7 @@ impl View {
 pub struct Example {
     sample: GallerySample,
     state: Option<State>,
-    drafts: Vec<RecoveryDraft>,
+    drafts: Vec<&'static recovery::DraftSnapshot>,
     read_failed: bool,
     checkpoint_failed: bool,
     checkpoint_retried: bool,
@@ -310,7 +311,7 @@ impl Example {
     fn for_gallery_sample(sample: GallerySample) -> Self {
         use GallerySample::Existing;
         let drafts = match sample {
-            Existing(Sample::Recovery | Sample::Unreadable) => copy::DRAFTS.to_vec(),
+            Existing(Sample::Recovery | Sample::Unreadable) => recovery::DRAFTS.to_vec(),
             _ => Vec::new(),
         };
         let mut example = Self {
@@ -604,7 +605,8 @@ impl Example {
                         recovery::RETRY_CHECKPOINT,
                     );
                 }
-                for &draft in &self.drafts {
+                for snapshot in &self.drafts {
+                    let draft = snapshot.payload.draft;
                     view.drafts.push(draft);
                     view.add(
                         generation,
@@ -621,9 +623,10 @@ impl Example {
                 }
             }
             State::ConfirmDiscard(id) | State::Restored(id) => {
-                let draft = *self
+                let draft = self
                     .drafts
                     .iter()
+                    .map(|snapshot| snapshot.payload.draft)
                     .find(|draft| draft.id == id)
                     .expect("displayed draft");
                 view.drafts.push(draft);
@@ -654,6 +657,9 @@ impl Example {
     /// retry error consumes the old decision and all its siblings.
     #[must_use]
     pub fn activate(&mut self, decision: &Decision) -> bool {
+        if matches!(decision.action, Action::RestoreCopy(_)) {
+            return self.restore_copy(decision).is_some();
+        }
         if decision.action == Action::SaveCopy || !self.is_current(decision) {
             return false;
         }
@@ -782,10 +788,10 @@ impl Example {
                 self.checkpoint_failed = false;
                 Some(self.initial())
             }
-            Action::RestoreCopy(id) => Some(State::Restored(id)),
+            Action::RestoreCopy(_) => unreachable!("restore returns a draft payload"),
             Action::RequestDiscard(id) => Some(State::ConfirmDiscard(id)),
             Action::ConfirmDiscard(id) => {
-                self.drafts.retain(|draft| draft.id != id);
+                self.drafts.retain(|draft| draft.payload.draft.id != id);
                 Some(self.initial())
             }
         };

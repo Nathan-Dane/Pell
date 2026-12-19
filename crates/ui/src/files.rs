@@ -319,7 +319,7 @@ impl Host {
         let description = match &self.screen {
             Screen::Example(p) => {
                 let mut description = self.file_state(p).to_owned();
-                if let Some(warning) = p.disk_warning() {
+                if let Some(warning) = additional_warning(&description, p.disk_warning()) {
                     description.push_str(" · ");
                     description.push_str(warning);
                 }
@@ -1209,12 +1209,25 @@ impl Host {
     }
 }
 
+fn additional_warning(state: &str, warning: Option<&'static str>) -> Option<&'static str> {
+    warning.filter(|message| *message != state)
+}
+
+#[test]
+fn disk_warning_is_only_added_to_a_distinct_file_state() {
+    let warning = Some(text::DISK_CHANGED);
+    assert_eq!(additional_warning(text::DISK_CHANGED, warning), None);
+    assert_eq!(additional_warning(text::SAVING, warning), warning);
+    assert_eq!(additional_warning(text::SAVING, None), None);
+}
+
 fn file_header(
     p: Palette,
     details: &FileDetails<'_>,
     state: &'static str,
     warning: Option<&'static str>,
 ) -> Stateful<Div> {
+    let warning = additional_warning(state, warning);
     let name = details.identity.name.clone();
     let origin = details.origin();
     let metadata = origin

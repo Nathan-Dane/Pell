@@ -111,6 +111,9 @@ pub(super) mod status {
 
 pub mod file {
     pub const TITLE: &str = "File";
+    pub fn button_name(name: &str) -> String {
+        format!("{TITLE}: {name}")
+    }
     pub const START: &str = super::NEW;
     pub const START_WITH_SAVE: &str = "New, Open, or Save As";
     pub const MODIFIED: &str = "Modified";

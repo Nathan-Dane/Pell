@@ -1,6 +1,7 @@
 //! The original Controls gallery and its sample reset behavior.
 pub(crate) mod appearance;
 pub(super) mod patterns;
+pub(super) mod workspace;
 
 use super::{
     ButtonKind, Host, Palette, Screen, application, button, chrome::Chrome, controls::keyboard_cue,

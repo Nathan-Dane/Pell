@@ -3,7 +3,9 @@
 use super::en::documents as copy;
 use std::sync::Arc;
 
-pub use copy::{EMPTY, OPEN_DOCUMENTS};
+pub use copy::{
+    DISCARD_TITLE, DISMISS_OVERFLOW, EMPTY, OPEN_DOCUMENTS, RESET, WORKSPACE, modified_parent,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DocumentId {
@@ -24,6 +26,10 @@ pub struct Row {
 }
 
 impl Row {
+    pub fn body(self) -> &'static str {
+        copy::body(self.id)
+    }
+
     /// Full name shared by the tab strip and the overflow list.
     pub fn accessible_name(self) -> String {
         copy::row_name(self)
@@ -42,7 +48,7 @@ impl Row {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Sample {
     Single,
     Many,
@@ -253,5 +259,68 @@ impl View<'_> {
             generation: self.collection.generation.clone(),
             action,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_document_body_follows_switch_and_dirty_close_keeps_neighbor_identity() {
+        let mut collection = Collection::new(Sample::Many);
+        let read = |collection: &Collection| {
+            let view = collection.view();
+            view.rows()
+                .iter()
+                .find(|row| Some(row.id) == view.active())
+                .map(|row| row.body())
+        };
+        let initial_body = read(&collection);
+        let island = DocumentId::IslandNotes;
+        let switch = collection
+            .view()
+            .switch(island)
+            .expect("switch to island notes");
+        assert!(collection.activate(switch));
+        let island_body = read(&collection);
+        assert_ne!(initial_body, island_body);
+
+        let close = collection
+            .view()
+            .close(island)
+            .expect("request dirty close");
+        assert_eq!(
+            collection.activate_with_focus(close),
+            Some(Focus::CancelClose)
+        );
+        let confirmation = collection
+            .view()
+            .close_confirmation()
+            .expect("pending dirty close");
+        assert_eq!(
+            collection.activate_with_focus(confirmation.cancel),
+            Some(Focus::Row(island))
+        );
+        assert_eq!(read(&collection), island_body);
+        assert!(!collection.activate(confirmation.discard));
+
+        let close = collection
+            .view()
+            .close(island)
+            .expect("request dirty close again");
+        assert!(collection.activate(close));
+        let discard = collection
+            .view()
+            .close_confirmation()
+            .expect("second pending dirty close")
+            .discard;
+        let neighbor = DocumentId::Survey;
+        assert_eq!(
+            collection.activate_with_focus(discard),
+            Some(Focus::Row(neighbor))
+        );
+        assert_eq!(collection.view().active(), Some(neighbor));
+        assert_ne!(read(&collection), island_body);
     }
 }

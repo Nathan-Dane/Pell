@@ -1,5 +1,12 @@
 //! Portable source panes and presentations of controlled samples. No general Markdown parsing.
 mod en;
+pub mod gallery_review {
+    //! Synthetic permission review for the native gallery.
+    pub use crate::presentation::gallery::review::{
+        ACTIVE_GRANTS, AFTER, Action, BEFORE, DISK_ACCESS, Decision, DocumentView, EditTarget,
+        Example, Operation, Preview, Report, ResultKind, Scope, TITLE, Target,
+    };
+}
 pub mod operations;
 pub mod patterns {
     //! Synthetic gallery decisions. Keep one example per launcher to retain dismissed drafts.

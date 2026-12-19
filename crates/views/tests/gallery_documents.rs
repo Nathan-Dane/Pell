@@ -364,9 +364,9 @@ fn quit_reviews_modified_identities_in_current_order_and_can_resume_after_cancel
     );
     assert_eq!(
         many.activate_with_focus(second.cancel),
-        Some(Focus::Row(IslandNotes))
+        Some(Focus::Row(HarborNotes))
     );
-    assert_eq!(many.view().active(), Some(IslandNotes));
+    assert_eq!(many.view().active(), Some(HarborNotes));
     assert_eq!(
         order(&many),
         [HarborNotes, IslandNotes, Survey, TideLog, Inventory]
@@ -388,6 +388,38 @@ fn quit_reviews_modified_identities_in_current_order_and_can_resume_after_cancel
     assert_eq!(many.view().active(), None);
     assert!(many.view().quit_sample().is_none());
     assert!(many.view().close_confirmation().is_none());
+}
+
+#[test]
+fn quit_cancel_selects_the_reviewed_row_when_the_original_was_discarded() {
+    let mut many = Collection::new(Sample::Many);
+    let original = many
+        .view()
+        .switch(IslandNotes)
+        .expect("activate modified island notes");
+    assert!(many.activate(original));
+    let quit = many
+        .view()
+        .quit_sample()
+        .expect("quit with island notes active");
+    assert!(many.activate(quit));
+    let first = many
+        .view()
+        .close_confirmation()
+        .expect("review island notes");
+    assert_eq!(first.row.id, IslandNotes);
+    assert_eq!(
+        many.activate_with_focus(first.discard),
+        Some(Focus::CancelClose)
+    );
+    let next = many.view().close_confirmation().expect("review checklist");
+    assert_eq!(next.row.id, Checklist);
+    assert_eq!(
+        many.activate_with_focus(next.cancel),
+        Some(Focus::Row(Checklist))
+    );
+    assert_eq!(many.view().active(), Some(Checklist));
+    assert!(!order(&many).contains(&IslandNotes));
 }
 
 #[test]
@@ -437,7 +469,10 @@ fn checkpoint_warning_survives_close_and_quit_until_a_current_retry() {
         .checkpoint_warning()
         .expect("warning after cancel")
         .retry;
-    assert_eq!(many.activate_with_focus(retry), Some(Focus::Row(Checklist)));
+    assert_eq!(
+        many.activate_with_focus(retry),
+        Some(Focus::Row(HarborNotes))
+    );
     assert!(many.view().checkpoint_warning().is_none());
     assert!(
         many.view()

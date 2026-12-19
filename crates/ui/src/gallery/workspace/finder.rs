@@ -88,6 +88,25 @@ impl Search {
         }
     }
 
+    pub(super) fn open_query(&self) -> Option<(Surface, String)> {
+        let view = self.view();
+        let surface = view.surface();
+        (surface != Surface::Closed).then(|| (surface, view.query().to_owned()))
+    }
+
+    pub(super) fn restore_query(&mut self, surface: Surface, query: &str) -> Option<Effect> {
+        let open = self.finder.view().open_from_reading();
+        let effect = self.finder.activate(open)?;
+        let target = self.finder.view().target();
+        self.finder.set_query(&target, query);
+        if surface == Surface::Results {
+            let results = self.finder.view().results()?;
+            self.finder.activate(results)
+        } else {
+            Some(effect)
+        }
+    }
+
     fn activate_intent(&mut self, intent: Intent) -> Option<Effect> {
         match &mut self.large {
             Some(large) => {
@@ -952,6 +971,38 @@ fn compact_commit_highlights_only_the_selected_same_line_match_and_cancel_restor
     let back = search.finder.view().back().expect("pre-Find Back");
     assert_eq!(search.activate(back, false).expect("Back").reveal, Some(2));
     assert!(search.highlights().next().is_none());
+}
+
+#[test]
+fn restored_quit_query_searches_the_fallback_document() {
+    let mut search = Search::new();
+    search.finder.bind(copy::HARBOR_NOTES);
+    let open = search.view().open_from_reading();
+    search.finder.activate(open).expect("open Quick Find");
+    let target = search.view().target();
+    assert!(search.finder.set_query(&target, "tide"));
+    let next = search.view().next().expect("match in original document");
+    search.finder.activate(next).expect("select original match");
+    let results = search.view().results().expect("Results command");
+    search.finder.activate(results).expect("open Results");
+    let (surface, query) = search.open_query().expect("query before quitting");
+
+    search.finder.bind(Document {
+        text: "Low tide",
+        outline: &[],
+    });
+    let effect = search
+        .restore_query(surface, &query)
+        .expect("restore Results query");
+    assert_eq!(effect.focus, Some(Focus::ResultsQuery));
+    assert_eq!(search.view().query(), "tide");
+    let hit = search
+        .view()
+        .hits()
+        .next()
+        .expect("match in fallback document");
+    assert_eq!(hit.range, 4..8);
+    assert!(!hit.current);
 }
 
 #[test]

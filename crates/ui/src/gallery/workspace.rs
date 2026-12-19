@@ -68,7 +68,8 @@ enum Action {
     DismissFiles,
     RevealFileClose(DocumentId),
     Find(finder::copy::Intent),
-    ToggleSampleCommands,
+    OpenSampleCommands,
+    DismissSampleCommands,
     Checkpoint(Decision),
 }
 
@@ -403,14 +404,6 @@ impl Workspace {
                     origin
                 };
                 if origin == Key::QuitSample && matches!(focus, Focus::Row(_)) {
-                    // The reviewed row can differ from the document with the open Find field.
-                    if let Some(switch) = self
-                        .search
-                        .id
-                        .and_then(|id| self.documents.view().switch(id))
-                    {
-                        self.documents.activate(switch);
-                    }
                     self.pending = Some(Destination::Control(self.sample_return()));
                 } else {
                     self.pending = Some(Destination::Document(focus, origin));
@@ -432,14 +425,13 @@ impl Workspace {
                     Focus::Row(_) => Destination::Control(self.sample_return()),
                 });
             }
-            Action::ToggleSampleCommands => {
-                self.sample_commands = !self.sample_commands;
-                let target = if self.sample_commands {
-                    Key::QuitSample
-                } else {
-                    self.sample_return()
-                };
-                self.pending = Some(Destination::Control(target));
+            Action::OpenSampleCommands => {
+                self.sample_commands = true;
+                self.pending = Some(Destination::Control(Key::QuitSample));
+            }
+            Action::DismissSampleCommands => {
+                self.sample_commands = false;
+                self.pending = Some(Destination::Control(Key::SampleCommands));
             }
             Action::Switch(id, decision) => {
                 let focus = if let Some(decision) = decision {
@@ -755,10 +747,19 @@ impl Host {
             _ => {}
         }
         let reset = matches!(&action, Action::Sample(_) | Action::Large | Action::Reset);
+        let quit_cancel = origin == Key::Cancel && scene.invoking == Some(Key::QuitSample);
         if !scene.change(action, origin) {
             return;
         }
+        let find = (quit_cancel && scene.search.id != scene.documents.view().active())
+            .then(|| scene.search.open_query())
+            .flatten();
         scene.bind_finder(reset, window, cx);
+        if let Some((surface, query)) = find
+            && let Some(effect) = scene.search.restore_query(surface, &query)
+        {
+            scene.finish_find(effect, window, cx);
+        }
         scene.interrupt_drag(window, cx);
         // Pending document destinations are resolved against the next tab fit.
         if scene.pending.is_none() {
@@ -1951,7 +1952,7 @@ fn checkpoint_and_quit_restore_find_after_cancel_in_a_crowded_workspace() {
     let query = Key::Find(FindControl::Query);
     assert!(scene.accepts(scene.epoch, query));
     assert!(scene.accepts(scene.epoch, Key::SampleCommands));
-    assert!(scene.change(Action::ToggleSampleCommands, Key::SampleCommands));
+    assert!(scene.change(Action::OpenSampleCommands, Key::SampleCommands));
     let fail = scene
         .documents
         .view()
@@ -1962,7 +1963,7 @@ fn checkpoint_and_quit_restore_find_after_cancel_in_a_crowded_workspace() {
     assert!(matches!(scene.pending, Some(Destination::Control(key)) if key == query));
     assert!(scene.accepts(scene.epoch, Key::RetryCheckpoint));
 
-    assert!(scene.change(Action::ToggleSampleCommands, Key::SampleCommands));
+    assert!(scene.change(Action::OpenSampleCommands, Key::SampleCommands));
     let quit = scene
         .documents
         .view()
@@ -2018,9 +2019,36 @@ fn checkpoint_and_quit_restore_find_after_cancel_in_a_crowded_workspace() {
 }
 
 #[test]
+fn keyboard_escape_from_sample_commands_returns_to_the_trigger_with_find_open() {
+    let mut scene = Workspace::with_focus(HashMap::new());
+    let row = scene.documents.view().rows()[0];
+    scene.search.id = Some(row.id);
+    scene.search.finder.bind(row.find_document());
+    let open = scene.search.view().open_from_reading();
+    scene.search.finder.activate(open).expect("open Quick Find");
+    let target = scene.search.view().target();
+    assert!(scene.search.finder.set_query(&target, "harbor"));
+
+    assert!(scene.change(Action::OpenSampleCommands, Key::SampleCommands));
+    assert!(matches!(
+        scene.pending,
+        Some(Destination::Control(Key::QuitSample))
+    ));
+    assert!(scene.accepts(scene.epoch, Key::SampleCommands));
+    assert!(scene.change(Action::DismissSampleCommands, Key::SampleCommands));
+    assert!(matches!(
+        scene.pending,
+        Some(Destination::Control(Key::SampleCommands))
+    ));
+    assert!(scene.accepts(scene.epoch, Key::SampleCommands));
+    assert!(scene.accepts(scene.epoch, FindControl::Query.into()));
+    assert_eq!(scene.search.view().query(), "harbor");
+}
+
+#[test]
 fn sample_commands_reach_empty_and_reset_without_changing_samples() {
     let mut scene = Workspace::with_focus(HashMap::new());
-    assert!(scene.change(Action::ToggleSampleCommands, Key::SampleCommands));
+    assert!(scene.change(Action::OpenSampleCommands, Key::SampleCommands));
     let quit = scene
         .documents
         .view()

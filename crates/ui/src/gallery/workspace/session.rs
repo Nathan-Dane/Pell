@@ -70,7 +70,11 @@ impl Scene<'_, '_> {
             Key::SampleCommands,
             docs::SAMPLE_COMMANDS,
             ButtonKind::Quiet,
-            Action::ToggleSampleCommands,
+            if self.scene.sample_commands {
+                Action::DismissSampleCommands
+            } else {
+                Action::OpenSampleCommands
+            },
         )
         .w(px(26.))
         .min_w(px(26.))
@@ -126,10 +130,14 @@ impl Scene<'_, '_> {
                 )
             }));
         self.with_escape(
-            root.child(self.popup_backdrop(top, Key::SampleCommands, Action::ToggleSampleCommands))
-                .child(menu),
+            root.child(self.popup_backdrop(
+                top,
+                Key::SampleCommands,
+                Action::DismissSampleCommands,
+            ))
+            .child(menu),
             Key::SampleCommands,
-            Action::ToggleSampleCommands,
+            Action::DismissSampleCommands,
         )
     }
 

@@ -130,7 +130,7 @@ pub struct CheckpointWarning {
 #[derive(Clone, Copy)]
 enum PendingClose {
     Document(DocumentId),
-    Quit,
+    Quit { original: DocumentId },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -192,20 +192,33 @@ impl Collection {
                 self.pending_close = Some(PendingClose::Document(id));
                 Focus::CancelClose
             }
-            Action::QuitSample => self.continue_quit(),
+            Action::QuitSample => self.continue_quit(self.active?),
             Action::ConfirmDiscard => {
                 let (index, pending) = self.pending_target()?;
                 self.pending_close = None;
                 let focus = self.remove(index);
                 match pending {
                     PendingClose::Document(_) => focus,
-                    PendingClose::Quit => self.continue_quit(),
+                    PendingClose::Quit { original } => self.continue_quit(original),
                 }
             }
             Action::CancelClose => {
-                let (index, _) = self.pending_target()?;
+                let (index, pending) = self.pending_target()?;
                 self.pending_close = None;
-                Focus::Row(self.rows[index].id)
+                let reviewed = self.rows[index].id;
+                let target = match pending {
+                    PendingClose::Document(_) => reviewed,
+                    PendingClose::Quit { original } => {
+                        let target = if self.rows.iter().any(|row| row.id == original) {
+                            original
+                        } else {
+                            reviewed
+                        };
+                        self.active = Some(target);
+                        target
+                    }
+                };
+                Focus::Row(target)
             }
             Action::FailCheckpoint | Action::RetryCheckpoint => {
                 self.checkpoint_failed = matches!(decision.action, Action::FailCheckpoint);
@@ -224,15 +237,15 @@ impl Collection {
         let pending = self.pending_close?;
         let index = self.rows.iter().position(|row| match pending {
             PendingClose::Document(id) => row.id == id,
-            PendingClose::Quit => row.modified,
+            PendingClose::Quit { .. } => row.modified,
         })?;
         Some((index, pending))
     }
 
-    fn continue_quit(&mut self) -> Focus {
+    fn continue_quit(&mut self, original: DocumentId) -> Focus {
         if let Some(row) = self.rows.iter().find(|row| row.modified) {
             self.active = Some(row.id);
-            self.pending_close = Some(PendingClose::Quit);
+            self.pending_close = Some(PendingClose::Quit { original });
             Focus::CancelClose
         } else {
             self.rows.clear();
@@ -334,13 +347,13 @@ impl View<'_> {
 
     pub fn close_confirmation(&self) -> Option<CloseConfirmation> {
         let (index, pending) = self.collection.pending_target()?;
-        let remaining_modified = matches!(pending, PendingClose::Quit)
+        let remaining_modified = matches!(pending, PendingClose::Quit { .. })
             .then(|| self.rows().iter().filter(|row| row.modified).count());
         Some(CloseConfirmation {
             row: self.rows()[index],
             title: match pending {
                 PendingClose::Document(_) => copy::DISCARD_TITLE,
-                PendingClose::Quit => en::QUIT_TITLE,
+                PendingClose::Quit { .. } => en::QUIT_TITLE,
             },
             message: if remaining_modified.is_none_or(|count| count == 1) {
                 crate::en::FINAL_DISCARD_WARNING

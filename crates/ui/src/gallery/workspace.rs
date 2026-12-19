@@ -2,13 +2,15 @@
 mod strip;
 
 use super::super::{
-    ButtonKind, Host, Palette, application, button, controls, heading, island, modal, viewport,
+    ButtonKind, Host, Palette, application, button, chrome::Chrome, controls, heading, island,
+    modal, viewport,
 };
 use gpui::{
-    ClickEvent, Context, Div, FocusHandle, KeyDownEvent, KeyboardButton, MouseButton, Role,
+    ClickEvent, Context, Div, FocusHandle, KeyDownEvent, KeyboardButton, MouseButton, Pixels, Role,
     ScrollHandle, Stateful, Window, div, prelude::*, px, rgb,
 };
 use pell_design::placement::{GROUP, TOP};
+use pell_platform::Caption;
 use pell_views::presentation::gallery_documents::{
     self as docs, Collection, Decision, DocumentId, Focus, Row, Sample, View,
 };
@@ -274,6 +276,14 @@ fn overflow_return(view: &View<'_>, fit: &pell_design::placement::tabs::Fit) -> 
     })
 }
 
+fn client_start(caption: Caption, chrome: Chrome) -> Pixels {
+    if caption == Caption::System {
+        px(0.)
+    } else {
+        chrome.depth.max(px(TOP + GROUP))
+    }
+}
+
 impl Host {
     fn workspace_action(
         &mut self,
@@ -307,10 +317,11 @@ impl Host {
         let edge = chrome.edge;
         // The shared chrome owns the native drag band. Keep the synthetic
         // controls below it until that band has space reserved for tabs.
-        let top = if self.caption == pell_platform::Caption::System {
+        let client_start = client_start(self.caption, chrome);
+        let top = if self.caption == Caption::System {
             edge
         } else {
-            chrome.depth.max(px(TOP + GROUP)) + px(6.)
+            client_start + px(6.)
         };
         let room = (window.viewport_size().width - 2. * edge).max(px(0.));
         let scene = self.workspace.as_mut().expect("workspace scene");
@@ -414,7 +425,8 @@ impl Host {
             let trailing = scene.overflow_anchor.unwrap_or(edge + room);
             let left = (trailing - width).clamp(edge, edge + (room - width));
             ui.with_escape(
-                root.child(ui.overflow(&view, left, menu_top, width, available)),
+                root.child(ui.overflow_backdrop(client_start))
+                    .child(ui.overflow(&view, left, menu_top, width, available)),
                 Key::Dismiss,
                 Action::DismissOverflow,
             )
@@ -433,6 +445,23 @@ struct Scene<'a, 'b> {
 }
 
 impl Scene<'_, '_> {
+    fn overflow_backdrop(&self, top: Pixels) -> Div {
+        let epoch = self.scene.epoch;
+        div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .top(top)
+            .bottom_0()
+            .block_mouse_except_scroll()
+            .capture_any_mouse_down(self.cx.listener(move |host, _, window, cx| {
+                // Consume the press before a tab or its Close button can arm.
+                window.prevent_default();
+                cx.stop_propagation();
+                host.workspace_action(epoch, Key::Dismiss, Action::DismissOverflow, window, cx);
+            }))
+    }
+
     fn action(&self, element: Stateful<Div>, key: Key, action: Action) -> Stateful<Div> {
         let epoch = self.scene.epoch;
         let focus = &self.scene.focus[&key];
@@ -730,4 +759,32 @@ fn overflow_dismissal_uses_the_fit_after_widening() {
     assert_eq!(overflow_return(&view, &narrow), Some(Key::Overflow));
     let wide = fit(&widths, 2, 84., 900., 4., 36.);
     assert_eq!(overflow_return(&view, &wide), Some(Key::Tab(active)));
+}
+
+#[test]
+fn overflow_backdrop_starts_after_the_native_caption_and_drag_band() {
+    let width = px(430.);
+    for (caption, expected) in [
+        (Caption::System, px(0.)),
+        (Caption::TrafficLights, px(TOP + GROUP).max(px(48.))),
+        (
+            Caption::Overlay {
+                right: px(140.),
+                height: px(30.),
+            },
+            px(TOP + GROUP),
+        ),
+        (
+            Caption::Overlay {
+                right: px(140.),
+                height: px(72.),
+            },
+            px(72.),
+        ),
+    ] {
+        assert_eq!(
+            client_start(caption, Chrome::layout(caption, width)),
+            expected
+        );
+    }
 }

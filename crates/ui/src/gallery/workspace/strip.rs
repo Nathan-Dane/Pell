@@ -1,5 +1,5 @@
 use super::{Action, Key, Press, Scene, Workspace};
-use crate::{Palette, controls, island, modal};
+use crate::{Palette, controls, island, surfaces};
 use gpui::{
     Context, Div, FontWeight, KeyDownEvent, Pixels, Render, Role, Size, Stateful, Window, div,
     prelude::*, px, rgb,
@@ -16,6 +16,11 @@ const MAX_LABEL: f32 = 160.;
 const LABEL_INSETS: f32 = 2. * (controls::BUTTON_PADDING + 2.);
 // Room for the modified dot and its separation from the label.
 const MODIFIED_WIDTH: f32 = 14.;
+const OVERFLOW_HEADER_GAP: f32 = 2.;
+
+fn overflow_rows_height(card: Pixels, inset: f32) -> Pixels {
+    (card - px(2. * inset + CONTROL_HEIGHT + OVERFLOW_HEADER_GAP)).max(px(0.))
+}
 
 pub(super) struct Strip {
     pub(super) fit: tabs::Fit,
@@ -365,7 +370,9 @@ impl Scene<'_, '_> {
             }
             rows = rows.child(self.overflow_row(view, row));
         }
-        modal::menu_card("workspace-overflow", self.p)
+        let recipe = surfaces::recipe(self.p, SurfaceRole::Menu);
+        let inset = recipe.geometry.inset;
+        surfaces::paint(div().id("workspace-overflow"), recipe)
             .absolute()
             .left(left)
             .top(top)
@@ -374,18 +381,33 @@ impl Scene<'_, '_> {
             .role(Role::Dialog)
             .aria_label(docs::OPEN_DOCUMENTS)
             .block_mouse_except_scroll()
-            .track_scroll(scroll)
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .gap(px(OVERFLOW_HEADER_GAP))
+            .p(px(inset))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap_2()
+                    .h(px(CONTROL_HEIGHT))
                     .flex_none()
                     .child(crate::heading(docs::OPEN_DOCUMENTS).px_2())
                     .child(dismiss),
             )
-            .child(rows)
+            // Keep Dismiss in the fixed header when focus returns from a
+            // scrolled row, including when reverse-tabbing from the first row.
+            .child(
+                div()
+                    .id("workspace-overflow-rows")
+                    .min_h_0()
+                    .max_h(overflow_rows_height(height, inset))
+                    .overflow_y_scroll()
+                    .track_scroll(scroll)
+                    .child(rows),
+            )
     }
 
     fn overflow_row(&self, view: &View<'_>, row: Row) -> Stateful<Div> {
@@ -463,6 +485,12 @@ impl Scene<'_, '_> {
                     .map(|decision| self.close(Key::Close(row.id), row, decision)),
             )
     }
+}
+
+#[test]
+fn overflow_gives_rows_only_the_space_below_the_fixed_dismiss_header() {
+    assert_eq!(overflow_rows_height(px(200.), 5.), px(156.));
+    assert_eq!(overflow_rows_height(px(38.), 5.), px(0.));
 }
 
 struct Drag {

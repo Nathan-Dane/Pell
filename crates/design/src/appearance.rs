@@ -4,7 +4,9 @@
 use crate::{DARK, LIGHT, Palette};
 
 mod controls;
+mod highlight;
 pub use controls::{ControlRecipe, ControlRole};
+pub use highlight::{HighlightRecipe, HighlightTone};
 
 pub const SPACING: [f32; 7] = [2., 4., 6., 8., 12., 16., 20.];
 pub const CONTROL_HEIGHTS: [f32; 4] = [24., 28., crate::CONTROL_HEIGHT, 36.];

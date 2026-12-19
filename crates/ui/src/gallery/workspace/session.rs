@@ -92,16 +92,19 @@ impl Scene<'_, '_> {
         sheet_end: Option<Pixels>,
     ) -> Stateful<Div> {
         let view = self.scene.documents.view();
-        let root = root.when_some(view.checkpoint_warning(), |root, warning| {
-            root.child(
-                self.checkpoint_warning(warning)
-                    .absolute()
-                    .left(edge)
-                    .right(edge)
-                    .bottom(px(WARNING_GAP))
-                    .h(px(WARNING_HEIGHT)),
-            )
-        });
+        let root = root.when_some(
+            (!self.passive).then(|| view.checkpoint_warning()).flatten(),
+            |root, warning| {
+                root.child(
+                    self.checkpoint_warning(warning)
+                        .absolute()
+                        .left(edge)
+                        .right(edge)
+                        .bottom(px(WARNING_GAP))
+                        .h(px(WARNING_HEIGHT)),
+                )
+            },
+        );
         if !self.scene.sample_commands {
             return root;
         }

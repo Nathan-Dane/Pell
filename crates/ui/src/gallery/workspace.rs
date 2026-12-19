@@ -201,7 +201,6 @@ pub(crate) struct Workspace {
     scroll: ScrollHandle,
     overflow_anchor: Option<gpui::Pixels>,
     invoking: Option<Key>,
-    decision_reading: Option<Row>,
     sample_commands: bool,
     press: Option<Press>,
     last_reveal: Option<Reveal>,
@@ -209,6 +208,10 @@ pub(crate) struct Workspace {
 }
 
 impl Workspace {
+    fn shows_document_find(&self, passive: bool) -> bool {
+        !passive || self.search.id == self.documents.view().active()
+    }
+
     pub(crate) fn new(cx: &Context<Host>) -> Self {
         let documents = Collection::new(Sample::Many);
         let rows = documents.view();
@@ -269,7 +272,6 @@ impl Workspace {
             scroll: ScrollHandle::new(),
             overflow_anchor: None,
             invoking: None,
-            decision_reading: None,
             sample_commands: false,
             press: None,
             last_reveal: None,
@@ -389,12 +391,6 @@ impl Workspace {
         match action {
             Action::Decide(decision) => {
                 let invoker = self.invoking;
-                let view = self.documents.view();
-                let reading = view
-                    .rows()
-                    .iter()
-                    .find(|row| Some(row.id) == view.active())
-                    .copied();
                 let Some(focus) = self.documents.activate_with_focus(decision) else {
                     return false;
                 };
@@ -403,11 +399,9 @@ impl Workspace {
                 }
                 if focus == Focus::CancelClose && invoker.is_none() {
                     self.invoking = Some(origin);
-                    self.decision_reading = reading;
                 }
                 if focus != Focus::CancelClose {
                     self.invoking = None;
-                    self.decision_reading = None;
                 }
                 let origin = if matches!(origin, Key::Cancel | Key::Discard) {
                     invoker.unwrap_or(origin)
@@ -522,7 +516,6 @@ impl Workspace {
         self.documents.reset(self.sample.unwrap_or(Sample::Single));
         self.overflow = false;
         self.invoking = None;
-        self.decision_reading = None;
         self.sample_commands = false;
     }
 
@@ -719,6 +712,66 @@ fn client_start(caption: Caption, chrome: Chrome) -> Pixels {
 
 fn workspace_content() -> Stateful<Div> {
     div().id("workspace-content").size_full()
+}
+
+fn footer_width(
+    inset: Pixels,
+    labels: &[&str],
+    commands: bool,
+    measure: impl Fn(&str) -> Pixels,
+) -> Pixels {
+    let padding = px(2. * (controls::BUTTON_PADDING + 2.));
+    let buttons: Pixels = labels
+        .iter()
+        .map(|label| (measure(label) + padding).max(px(pell_design::CONTROL_HEIGHT)))
+        .sum();
+    buttons
+        + 2. * inset
+        + px(controls::BUTTON_GAP * (labels.len() + usize::from(commands) - 1) as f32)
+        + if commands { px(26.) } else { px(0.) }
+}
+
+#[test]
+fn compact_sample_labels_leave_a_gap_beside_find_and_back() {
+    let measure = |label: &str| px(7. * label.len() as f32);
+    let find = footer_width(px(4.), &["Find", "Back"], false, measure);
+    let room = px(430. - 10. - 4. - large::FOOTER_GAP) - find;
+    assert!(
+        footer_width(
+            px(4.),
+            &["One document", "Many documents", "Large"],
+            true,
+            measure
+        ) > room
+    );
+    assert!(footer_width(px(4.), &["One", "Many", "Large"], true, measure) <= room);
+}
+
+fn passive_wheel_shield() -> Stateful<Div> {
+    // A scroll listener alone leaves caption buttons and drag hitboxes in charge of presses.
+    div()
+        .id("workspace-passive-wheel-shield")
+        .absolute()
+        .inset_0()
+        .size_full()
+        .on_scroll(|_, _, cx| cx.stop_propagation())
+}
+
+#[test]
+fn passive_wheel_shield_fills_the_client_without_changing_caption_clearance() {
+    let mut shield = passive_wheel_shield();
+    let full = Some(gpui::Length::Definite(gpui::relative(1.)));
+    assert_eq!(shield.style().size.width, full);
+    assert_eq!(shield.style().size.height, full);
+    assert_eq!(shield.style().position, Some(gpui::Position::Absolute));
+    let caption = Caption::Overlay {
+        right: px(140.),
+        height: px(30.),
+    };
+    assert_eq!(
+        client_start(caption, Chrome::layout(caption, px(430.))),
+        px(TOP + GROUP)
+    );
 }
 
 #[test]
@@ -965,17 +1018,21 @@ impl Host {
         }
         header.results_cover_caption = !scene.overflow
             && results_bounds.is_some_and(|bounds| px(bounds.start) <= header.native_edge);
-        if confirmation.is_none() {
-            self.islands.workspace = Some(header);
-        }
-        let active = if passive {
-            scene.decision_reading
+        self.islands.workspace = Some(if passive {
+            WorkspaceIslands {
+                files: (chrome.leading, chrome.leading),
+                tabs: None,
+                ..header
+            }
         } else {
-            view.rows()
-                .iter()
-                .copied()
-                .find(|row| Some(row.id) == view.active())
-        };
+            header
+        });
+        let active = view
+            .rows()
+            .iter()
+            .copied()
+            .find(|row| Some(row.id) == view.active());
+        let show_find = ui.shows_document_find();
         let height = window.viewport_size().height - warning_band;
         let warning_quick = warning_band > px(0.)
             && quick
@@ -1035,7 +1092,9 @@ impl Host {
             .flex()
             .flex_col()
             .overflow_y_scroll()
-            .track_scroll(&scene.search.reading.scroll)
+            .when(show_find, |page| {
+                page.track_scroll(&scene.search.reading.scroll)
+            })
             .when(
                 active.is_some() && !contained && confirmation.is_none(),
                 |page| {
@@ -1072,7 +1131,11 @@ impl Host {
                     scene
                         .search
                         .reading
-                        .observe(paragraphs, reveal_guide)
+                        .observe(
+                            paragraphs,
+                            reveal_guide,
+                            warning_quick.then_some(px(1.57 * reading.text)),
+                        )
                         .absolute()
                         .size(px(0.)),
                 )
@@ -1100,31 +1163,77 @@ impl Host {
                 }
             }));
         let root = root.when(!contained, |root| {
+            let clearance = edge.max(px(10.));
+            let room = (px(layout.editor.width()) - 2. * clearance).max(px(0.));
+            let back = show_find.then(|| ui.back()).flatten();
+            let find_labels = if back.is_some() {
+                &[finder::copy::FIND, finder::copy::BACK_SHORT][..]
+            } else {
+                &[finder::copy::FIND][..]
+            };
+            let inset = px(crate::surfaces::recipe(
+                p,
+                pell_design::appearance::SurfaceRole::Island,
+            )
+            .geometry
+            .inset);
+            let measure = |label: &str| {
+                px(modal::filename::measure_at(
+                    window,
+                    label,
+                    pell_design::LABEL_SIZE,
+                    true,
+                ))
+            };
+            let find_width = active.map_or(px(0.), |_| {
+                footer_width(inset, find_labels, false, measure) + px(large::FOOTER_GAP)
+            });
+            let sample_labels = [
+                Sample::Single.label(),
+                Sample::Many.label(),
+                finder::copy::progress::SAMPLE,
+            ];
+            let compact_samples =
+                footer_width(inset, &sample_labels, ui.shows_sample_trigger(), measure)
+                    > px(layout.editor.width()) - clearance - edge - find_width;
+            let bottom = px(large::FOOTER_INSET) + warning_band;
             root.child(
                 div()
-                    .id("workspace-samples")
+                    .id("workspace-footer")
                     .absolute()
-                    .bottom(px(large::FOOTER_INSET) + warning_band)
+                    .left(editor_left + clearance)
                     .right(editor_right + edge)
-                    .child(ui.samples()),
+                    .bottom(bottom)
+                    .flex()
+                    .items_center()
+                    .gap(px(large::FOOTER_GAP))
+                    .when(active.is_some(), |footer| {
+                        footer.child(
+                            island(p)
+                                .flex_none()
+                                .flex_nowrap()
+                                .child(ui.find_trigger())
+                                .children(back),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("workspace-samples")
+                            .ml_auto()
+                            .flex_none()
+                            .child(ui.samples(compact_samples)),
+                    ),
             )
-            .when(active.is_some(), |root| {
-                let clearance = edge.max(px(10.));
-                let room = (px(layout.editor.width()) - 2. * clearance).max(px(0.));
+            .when(active.is_some() && quick && show_find, |root| {
                 root.child(
                     div()
                         .absolute()
                         .left(editor_left + clearance)
-                        .bottom(px(large::FOOTER_INSET) + warning_band)
-                        .flex()
-                        .flex_col()
-                        .items_start()
-                        .gap(px(large::FOOTER_GAP))
-                        .when(quick, |stack| stack.child(ui.quick_find(room)))
-                        .child(island(p).child(ui.find_trigger()).children(ui.back())),
+                        .bottom(bottom + px(GROUP + large::FOOTER_GAP))
+                        .child(ui.quick_find(room)),
                 )
             })
-            .when(active.is_some(), |root| {
+            .when(active.is_some() && show_find, |root| {
                 root.child(
                     ui.position_markers()
                         .absolute()
@@ -1219,7 +1328,9 @@ impl Host {
             client_width,
             layout.sheet.map(|sheet| px(sheet.bounds.end)),
         );
-        let root = application.child(root);
+        let root = application
+            .child(root)
+            .when(passive, |root| root.child(passive_wheel_shield()));
         let decision = confirmation.map(|confirmation| {
             let ui = Scene {
                 passive: false,
@@ -1244,6 +1355,10 @@ struct Scene<'a, 'b> {
 }
 
 impl Scene<'_, '_> {
+    fn shows_document_find(&self) -> bool {
+        self.scene.shows_document_find(self.passive)
+    }
+
     fn header_shield(&self, (left, right): (Pixels, Pixels), key: Key, action: Action) -> Div {
         self.dismiss_on_press(
             div()
@@ -1437,8 +1552,13 @@ impl Scene<'_, '_> {
         )
     }
 
-    fn samples(&self) -> Div {
+    fn shows_sample_trigger(&self) -> bool {
+        self.scene.accepts(self.scene.epoch, Key::SampleCommands) || self.scene.sample_commands
+    }
+
+    fn samples(&self, compact: bool) -> Div {
         island(self.p)
+            .flex_nowrap()
             .children([Sample::Single, Sample::Many].map(|sample| {
                 let selected = Some(sample) == self.scene.sample;
                 let kind = if selected {
@@ -1453,14 +1573,16 @@ impl Scene<'_, '_> {
                     Action::Sample(sample),
                 )
                 .aria_selected(selected)
-                .child(sample.label())
+                .child(if compact {
+                    sample.compact_label()
+                } else {
+                    sample.label()
+                })
             }))
             .child(self.large_sample())
-            .when(
-                self.scene.accepts(self.scene.epoch, Key::SampleCommands)
-                    || self.scene.sample_commands,
-                |samples| samples.child(self.sample_trigger()),
-            )
+            .when(self.shows_sample_trigger(), |samples| {
+                samples.child(self.sample_trigger())
+            })
     }
 
     fn document(
@@ -2051,7 +2173,8 @@ fn checkpoint_and_quit_restore_find_after_cancel_in_a_crowded_workspace() {
     assert!(!scene.accepts(scene.epoch, Key::SampleCommands));
     assert!(!scene.accepts(scene.epoch, Key::Row(first.id)));
     assert!(!scene.accepts(scene.epoch, Key::Splitter));
-    assert_eq!(scene.decision_reading, Some(first));
+    assert_ne!(scene.search.id, scene.documents.view().active());
+    assert!(!scene.shows_document_find(true));
     assert!(matches!(
         scene.pending,
         Some(Destination::Document(Focus::CancelClose, Key::QuitSample))
@@ -2078,7 +2201,7 @@ fn checkpoint_and_quit_restore_find_after_cancel_in_a_crowded_workspace() {
         scene.pending,
         Some(Destination::Control(Key::Cancel))
     ));
-    assert_eq!(scene.decision_reading, Some(first));
+    assert_ne!(scene.search.id, scene.documents.view().active());
     assert!(!scene.change(Action::Decide(old.discard), Key::Discard));
     assert_eq!(scene.invoking, Some(Key::QuitSample));
     let cancel = scene
@@ -2090,6 +2213,7 @@ fn checkpoint_and_quit_restore_find_after_cancel_in_a_crowded_workspace() {
     assert!(scene.change(Action::Decide(cancel), Key::Cancel));
     assert!(matches!(scene.pending, Some(Destination::Control(key)) if key == query));
     assert_eq!(scene.documents.view().active(), Some(first.id));
+    assert!(scene.shows_document_find(false));
     assert_eq!(scene.search.view().query(), "harbor");
     assert_eq!(
         scene

@@ -70,6 +70,10 @@ impl Sample {
     pub fn label(self) -> &'static str {
         copy::sample_label(self)
     }
+
+    pub fn compact_label(self) -> &'static str {
+        en::compact_sample_label(self)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

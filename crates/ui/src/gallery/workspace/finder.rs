@@ -793,6 +793,15 @@ impl Scene<'_, '_> {
             .min_w(px(28.))
             .px_0()
             .child(Glyph::Close.element());
+        let frame = PanelFrame {
+            side: Side::Trailing,
+            bounds,
+            client_start,
+            content_top: top,
+        };
+        if !self.shows_document_find() {
+            return self.panel(frame, copy::RESULTS.to_owned(), dismiss, div(), window);
+        }
         let hits = view.hits().enumerate().map(|(index, hit)| {
             let kind = if hit.current {
                 ButtonKind::Selected
@@ -878,18 +887,7 @@ impl Scene<'_, '_> {
                     .children(hits)
                     .when(whole_rows, |rows| rows.child(div().h(px(4.)))),
             );
-        self.panel(
-            PanelFrame {
-                side: Side::Trailing,
-                bounds,
-                client_start,
-                content_top: top,
-            },
-            copy::RESULTS.to_owned(),
-            dismiss,
-            content,
-            window,
-        )
+        self.panel(frame, copy::RESULTS.to_owned(), dismiss, content, window)
     }
 }
 

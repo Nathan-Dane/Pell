@@ -16,6 +16,7 @@ pub use clipboard::{ClipboardCommand, ClipboardReply, ClipboardRequest};
 pub use close::{CloseAnswer, CloseRequest};
 use editor::Editor;
 pub use gallery::Gallery;
+pub use gallery::documents as gallery_documents;
 pub use input::{SourceCommand, SourceInput};
 pub use inspection::{
     Delivery, Inspection, InspectionView, ReadEffect, ReadError, SourcePage, SourceSpan,

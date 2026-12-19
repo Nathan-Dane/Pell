@@ -1,5 +1,8 @@
 //! Fit a menu to a trigger within the logical client.
 
+use super::{GROUP, TOP};
+use crate::ISLAND_INSET;
+
 const WIDTH: f32 = 220.;
 const MARGIN: f32 = 10.;
 const GAP: f32 = 6.;
@@ -10,6 +13,16 @@ pub struct Bounds {
     pub top: f32,
     pub right: f32,
     pub bottom: f32,
+}
+
+/// The button face sits inside its island on all four sides.
+pub fn header_trigger(island_left: f32, island_width: f32) -> Bounds {
+    Bounds {
+        left: island_left + ISLAND_INSET,
+        top: TOP + ISLAND_INSET,
+        right: island_left + island_width - ISLAND_INSET,
+        bottom: TOP + GROUP - ISLAND_INSET,
+    }
 }
 
 /// A menu's available space at a given trigger.
@@ -73,6 +86,29 @@ impl Fit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_header_faces_share_the_menu_baseline() {
+        for width in [430., 430.5, 630., 630.25, 930., 930.25] {
+            let header = super::super::header(width);
+            let plus = header_trigger(header.edge, header.button + 2. * ISLAND_INSET);
+            let file = super::super::file_face_width(width);
+            let trailing = width - 138. - header.gap;
+            let identity = header_trigger(
+                trailing - file - 2. * ISLAND_INSET,
+                file + 2. * ISLAND_INSET,
+            );
+            assert!(plus.right < identity.left && identity.right < trailing);
+            assert_eq!((identity.top, identity.bottom), (15., 47.));
+            assert_eq!(
+                identity.right - identity.left,
+                if width <= 630. { 26. } else { 120. }
+            );
+            let client = (width, 390.);
+            assert_eq!(Fit::new(client, plus, false, None).origin(80.).1, 53.);
+            assert_eq!(Fit::new(client, identity, true, None).origin(80.).1, 53.);
+        }
+    }
 
     #[test]
     fn width_matches_the_rendered_menu_and_keeps_both_client_margins() {

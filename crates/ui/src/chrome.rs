@@ -1,7 +1,7 @@
 //! Platform controls occupy overlay space only. The client always fills the window.
 use super::{
     Palette,
-    frame::{GROUP, IDENTITY, TOP},
+    frame::{GROUP, TOP},
     surfaces,
 };
 use gpui::{Div, MouseButton, Pixels, Stateful, Window, div, prelude::*, px};
@@ -53,11 +53,17 @@ pub(super) struct Chrome {
     pub edge: Pixels,
     pub gap: Pixels,
     pub button: Pixels,
+    pub file_face: Pixels,
+    pub compact_file: bool,
 }
 
 impl Chrome {
     pub(super) fn new_left(self) -> Pixels {
         (self.leading + self.gap).max(self.edge)
+    }
+
+    pub(super) fn file_island_width(self) -> Pixels {
+        self.file_face + px(2. * pell_design::ISLAND_INSET)
     }
 
     pub(super) fn workspace_lane(
@@ -140,7 +146,7 @@ impl Chrome {
             trailing_start: trailing,
             trailing_end: trailing
                 + if islands.identity {
-                    px(IDENTITY)
+                    self.file_island_width()
                 } else if islands.view {
                     single
                 } else {
@@ -200,6 +206,8 @@ impl Chrome {
             leading,
             show_identity,
             depth,
+            file_face: px(placement::file_face_width(width.into())),
+            compact_file: width <= px(placement::COMPACT_WIDTH),
         }
     }
 }
@@ -389,13 +397,16 @@ fn native_overlay_excludes_only_its_measured_width() {
         assert_eq!(frame.depth, px(28.));
         assert!(frame.show_identity);
         assert_eq!((frame.edge, frame.button), (stock.edge, stock.button));
-        assert!(px(width) - frame.trailing - px(96.) > frame.edge + frame.button + px(8.));
+        assert!(
+            px(width) - frame.trailing - frame.file_island_width()
+                > frame.edge + frame.button + px(8.)
+        );
     }
 }
 
 #[test]
 fn drag_clears_whole_islands_and_reclaims_absent_controls() {
-    for width in [430., 740., 5120.] {
+    for width in [430., 430.5, 629.75, 630., 630.25, 930., 930.25, 5120.] {
         for native in [
             Caption::TrafficLights,
             Caption::Overlay {
@@ -427,7 +438,12 @@ fn drag_clears_whole_islands_and_reclaims_absent_controls() {
                 assert_eq!(band.trailing_start + offset, frame.trailing);
                 assert_eq!(
                     band.trailing_end + offset,
-                    frame.trailing + if identity { px(96.) } else { single }
+                    frame.trailing
+                        + if identity {
+                            frame.file_island_width()
+                        } else {
+                            single
+                        }
                 );
                 assert!(band.leading_end < px(width) - offset - band.trailing_end);
             }
@@ -464,7 +480,7 @@ fn empty_space_above_and_beside_islands_drags_without_covering_controls() {
         for x in [
             frame.new_left(),
             frame.new_left() + px(33.),
-            px(430.) - frame.trailing - px(96.),
+            px(430.) - frame.trailing - frame.file_island_width(),
             px(430.) - frame.trailing - px(1.),
         ] {
             assert!(drag(x, 9.));

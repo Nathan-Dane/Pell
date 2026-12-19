@@ -980,6 +980,35 @@ mod lifecycle {
     }
 
     #[test]
+    fn only_the_current_child_picker_cancellation_unlocks_the_leave_decision() {
+        let mut p = note("original");
+        let decision = open(&mut p);
+        let request = decision.request();
+        let mut flow = FileLifecycle::default();
+        flow.set_decision(decision);
+        let source = Document(&p);
+        flow.open_menu();
+        let stale = flow
+            .start_picker(FileKind::SaveAs, source)
+            .expect("old picker");
+        flow.open_menu();
+        let current = flow
+            .start_picker(FileKind::SaveAs, source)
+            .expect("current picker");
+
+        assert!(flow.picked(stale, source, Ok::<_, ()>(None)).is_none());
+        assert!(matches!(flow.phase(), FilePhase::Picking(FileKind::SaveAs)));
+        assert!(flow.picked(current, source, Ok::<_, ()>(None)).is_none());
+        assert!(matches!(flow.phase(), FilePhase::Idle));
+        assert!(flow.scope() == Confirmation(request));
+        assert!(
+            source
+                .target(flow.scope())
+                .allows(SaveAs, source, flow.scope())
+        );
+    }
+
+    #[test]
     fn child_cancel_and_failure_keep_open_until_exact_retry() {
         let mut p = note("original");
         let decision = open(&mut p);
@@ -1014,6 +1043,11 @@ mod lifecycle {
         ));
         let taken = select(&mut flow, Document(&p), FileKind::SaveAs, "taken");
         assert_ne!(flow.generation(), attempt);
+        flow.dismiss();
+        assert!(flow.scope() == Busy);
+        let source = Document(&p);
+        assert!(!source.target(Busy).allows(SaveAs, source, Busy));
+        assert!(flow.decision().expect("pending Open").request() == request);
         assert!(matches!(
             flow.deliver_document(taken.execute(FILES), &mut p),
             Some(FileCompletion::Failed)
@@ -1025,7 +1059,26 @@ mod lifecycle {
                 ..
             }
         ));
-        flow.dismiss();
+        let source = Document(&p);
+        assert!(
+            source
+                .target(flow.scope())
+                .allows(SaveAs, source, flow.scope())
+        );
+        assert_eq!(
+            p.draft().expect("failed save leaves the draft").text(),
+            "original"
+        );
+        assert!(flow.decision().expect("pending Open").request() == request);
+
+        flow.open_menu();
+        let retry = flow
+            .start_picker(FileKind::SaveAs, Document(&p))
+            .expect("retry picker");
+        assert!(
+            flow.picked(retry, Document(&p), Ok::<_, ()>(None))
+                .is_none()
+        );
         assert!(flow.scope() == Confirmation(request));
         flow.open_menu();
         let retry = select(&mut flow, Document(&p), FileKind::SaveAs, "fresh");

@@ -189,6 +189,26 @@ impl Editor {
             .on_key_down(cx.listener(Host::editor_key))
             .child(surface)
     }
+
+    pub(super) fn paint_only(
+        &self,
+        input: SourceInput,
+        insets: Insets,
+        caption_mask: Option<Bounds<Pixels>>,
+    ) -> Div {
+        let offset = self.offset;
+        let metrics = self.offset_metrics;
+        div().size_full().overflow_hidden().child(
+            canvas(
+                move |bounds, window, _| {
+                    Layout::with_viewport(&input, bounds, insets, offset, metrics, None, window)
+                        .clear_passive_caption(caption_mask)
+                },
+                |_, layout, window, cx| layout.paint_text(window, cx),
+            )
+            .size_full(),
+        )
+    }
 }
 
 // AccessKit recognizes LF and CRLF as hard breaks. Project lone CR as LF

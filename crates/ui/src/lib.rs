@@ -351,7 +351,17 @@ impl Render for Host {
             }
         }
         let (body, p) = self.content(window, cx);
-        let content = pointer_focus(body, cx)
+        let (interactive, backdrop) = if let Some(dialog) = &self.dialog {
+            (self.confirm_close(p, dialog, window, cx), Some(body))
+        } else if self.showing_pattern() {
+            (
+                body.absolute().inset_0(),
+                Some(div().id("pattern-backdrop").size_full()),
+            )
+        } else {
+            (body, None)
+        };
+        let content = pointer_focus(interactive, cx)
             // Native caption presses fall outside the client hitbox.
             .on_mouse_down_out(cx.listener(clear_focus_cues))
             .on_key_down(cx.listener(|host, event: &gpui::KeyDownEvent, window, cx| {
@@ -413,7 +423,13 @@ impl Render for Host {
             }));
         #[cfg(windows)]
         self.sync_caption(window, cx);
-        chrome::window(content, window, self.caption, self.islands, p)
+        if let Some(backdrop) = backdrop {
+            // Put the decision above the caption paint. The full-client
+            // overlay is nonblocking outside its own controls.
+            chrome::window(backdrop, window, self.caption, self.islands, p).child(content)
+        } else {
+            chrome::window(content, window, self.caption, self.islands, p)
+        }
     }
 }
 
@@ -426,12 +442,10 @@ impl Host {
         if self.workspace.is_some() {
             return (self.gallery_workspace(p, window, cx), p);
         }
-        let (body, p) = if self.panel.is_some() && self.dialog.is_some() {
-            (application("waiting", p).track_focus(&self.focus), p)
-        } else {
-            self.screen_content(p, window, cx)
-        };
-        if let Some(panel) = &self.panel {
+        let (body, p) = self.screen_content(p, window, cx);
+        if let Some(panel) = &self.panel
+            && self.dialog.is_none()
+        {
             let overlay = self.file_panel(p, panel, window, cx);
             (
                 body.child(overlay)
@@ -485,9 +499,6 @@ impl Host {
         if self.last_title != title {
             window.set_window_title(&title);
             self.last_title = title;
-        }
-        if let Some(dialog) = &self.dialog {
-            return (self.confirm_close(p, dialog, cx), p);
         }
         let view = presenter.present();
         let p = effective_palette(p, &view);

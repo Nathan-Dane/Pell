@@ -7,6 +7,7 @@ pub(crate) mod gallery;
 mod input;
 mod inspection;
 mod lines;
+mod status;
 mod viewport;
 pub use super::en::UNAVAILABLE;
 pub use super::source::{Affinity, Anchor, CommandError, Direction, Selection, Viewport, Zoom};
@@ -22,6 +23,7 @@ pub use inspection::{
 pub use lines::{SourceRow, source_rows};
 pub use pell_actions::Rejection;
 use pell_actions::{HistoryCommand, Snapshot};
+pub use status::{StatusMetrics, TextMetrics};
 pub use viewport::SourceBinding;
 
 pub struct Presenter(Model);

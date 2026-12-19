@@ -19,7 +19,22 @@ pub(crate) fn recipe(p: Palette, role: SurfaceRole) -> SurfaceRecipe {
     theme.material = match pell_platform::backdrop(surface) {
         Backdrop::Opaque => Material::Opaque,
     };
-    theme.surface(role)
+    rasterize_exterior(theme.surface(role), p.scale_factor)
+}
+
+fn rasterize_exterior(mut recipe: SurfaceRecipe, scale: f32) -> SurfaceRecipe {
+    if recipe.fill.alpha == 1.
+        && recipe.border_placement != BorderPlacement::Inset
+        && let Some(stroke) = recipe.border.as_mut()
+    {
+        // Taffy snaps border boxes to device pixels. GPUI floors and ceils
+        // translated or spread shadow bounds. Use the middle of the bin
+        // that covers the nearest whole number of device pixels, leaving
+        // room for floating-point error when converting back to pixels.
+        let device_width = (stroke.width * scale).round().max(1.);
+        stroke.width = (device_width - 0.5) / scale;
+    }
+    recipe
 }
 
 pub(super) fn color(value: Color) -> Hsla {
@@ -28,12 +43,6 @@ pub(super) fn color(value: Color) -> Hsla {
     rgba.into()
 }
 
-// Taffy snaps border boxes to device pixels. GPUI floors and ceils shadow
-// bounds, so a full logical pixel of spread at 110 DPI covers two device
-// pixels outside a snapped face. Keep the one-pixel design token and
-// compensate only the raster spread of opaque exterior contours.
-const OUTSIDE_SPREAD_FACTOR: f32 = 0.75;
-
 fn contour(stroke: Stroke, placement: BorderPlacement, opaque: bool) -> BoxShadow {
     let width = px(stroke.width);
     let at = |x| BoxShadow::new(x, px(0.), color(stroke.color));
@@ -41,9 +50,7 @@ fn contour(stroke: Stroke, placement: BorderPlacement, opaque: bool) -> BoxShado
         (BorderPlacement::Inset, _) | (BorderPlacement::Outside, false) => {
             at(px(0.)).spread_radius(width).inset()
         }
-        (BorderPlacement::Outside, true) => {
-            at(px(0.)).spread_radius(px(stroke.width * OUTSIDE_SPREAD_FACTOR))
-        }
+        (BorderPlacement::Outside, true) => at(px(0.)).spread_radius(width),
         (BorderPlacement::DockRule(side), opaque) => {
             let outside = match side {
                 DockSide::Left => width,
@@ -220,7 +227,13 @@ mod tests {
             ] {
                 let expected = theme.surface(role);
                 let recipe = recipe(Palette::for_scheme(scheme), role);
-                assert_eq!(recipe, expected);
+                assert_eq!(
+                    SurfaceRecipe {
+                        border: expected.border,
+                        ..recipe
+                    },
+                    expected
+                );
 
                 let mut baseline = div().rounded(px(radius)).px_2().border_2();
                 let mut painted = paint(div().px_2().border_2(), recipe);
@@ -253,7 +266,11 @@ mod tests {
                     assert_eq!(painted.color, color(shadow.color));
                     assert_eq!(painted.color.a, shadow.color.alpha);
                 }
-                if let Some(stroke) = expected.border {
+                assert_eq!(
+                    recipe.border.map(|stroke| stroke.color),
+                    expected.border.map(|stroke| stroke.color)
+                );
+                if let Some(stroke) = recipe.border {
                     let contour = &shadows[layer_count];
                     assert_eq!(
                         contour.inset,
@@ -261,12 +278,7 @@ mod tests {
                     );
                     assert_eq!(contour.offset, gpui::point(px(0.), px(0.)));
                     assert_eq!(contour.blur_radius, px(0.));
-                    let spread = if contour.inset {
-                        stroke.width
-                    } else {
-                        stroke.width * OUTSIDE_SPREAD_FACTOR
-                    };
-                    assert_eq!(contour.spread_radius, px(spread));
+                    assert_eq!(contour.spread_radius, px(stroke.width));
                     assert_eq!(contour.color, color(stroke.color));
                     assert_eq!(contour.color.a, stroke.color.alpha);
                 }
@@ -274,38 +286,141 @@ mod tests {
         }
     }
 
+    const DEVICE_WIDTHS: [(f32, f32); 7] = [
+        (1., 1.),
+        (110. / 96., 1.),
+        (1.25, 1.),
+        (1.5, 2.),
+        (2., 2.),
+        (3., 3.),
+        (4., 4.),
+    ];
+
     #[test]
-    fn menu_outline_avoids_excess_device_pixels_on_snapped_faces() {
+    fn menu_outline_uses_the_nearest_device_width_at_the_window_scale() {
         for (scheme, rgb) in [
             (ColorScheme::Light, 0x24364e),
             (ColorScheme::Dark, 0xffffff),
         ] {
-            let face = Theme {
-                scheme,
-                ..Theme::default()
-            }
-            .surface(SurfaceRole::Menu);
-            let edge = face.border.expect("menu outline");
-            let shadow = contour(edge, face.border_placement, true);
-            assert_eq!(edge.width, 1.);
+            let native = Palette::for_scheme(scheme);
+            let portable = native.theme.surface(SurfaceRole::Menu);
+            let border = portable.border.expect("portable menu outline");
             assert_eq!(
-                edge.color,
-                Color {
-                    rgb,
-                    alpha: 26. / 255.
+                border,
+                Stroke {
+                    width: 1.,
+                    color: Color {
+                        rgb,
+                        alpha: 26. / 255.
+                    }
                 }
             );
-            assert_eq!(shadow.color, color(edge.color));
-            assert_eq!(shadow.blur_radius, px(0.));
 
-            // Window::cover_bounds floors near edges and ceils far edges.
-            let spread = f32::from(shadow.spread_radius);
-            for (scale, pixels) in [(1., 1.), (110. / 96., 1.), (1.25, 1.), (1.5, 2.), (2., 2.)] {
-                let left = 11. / scale;
-                let right = 263. / scale;
-                assert_eq!(((left - spread) * scale).floor(), 11. - pixels);
-                assert_eq!(((right + spread) * scale).ceil(), 263. + pixels);
+            for (scale_factor, pixels) in DEVICE_WIDTHS {
+                let p = Palette {
+                    scale_factor,
+                    ..native
+                };
+                let face = recipe(p, SurfaceRole::Menu);
+                assert_eq!(
+                    SurfaceRecipe {
+                        border: portable.border,
+                        ..face
+                    },
+                    portable
+                );
+                let mut element = paint(div(), face);
+                let shadows = element.style().box_shadow.as_deref().expect("menu paint");
+                let [shadow, edge] = shadows else {
+                    panic!("expected an elevation shadow and an exterior outline");
+                };
+                assert_eq!(
+                    *shadow,
+                    paint_shadow(portable.shadow.expect("menu elevation"))
+                );
+                assert_eq!(edge.color, color(border.color));
+                assert_eq!(edge.blur_radius, px(0.));
+                assert!(!edge.inset);
+
+                // Window::cover_bounds floors near edges and ceils far edges.
+                let spread = f32::from(edge.spread_radius);
+                let left = 11. / scale_factor;
+                let right = 263. / scale_factor;
+                assert_eq!(((left - spread) * scale_factor).floor(), 11. - pixels);
+                assert_eq!(((right + spread) * scale_factor).ceil(), 263. + pixels);
             }
+        }
+    }
+
+    #[test]
+    fn opaque_dock_rules_snap_to_the_document_edge_at_each_scale() {
+        for (scale_factor, pixels) in DEVICE_WIDTHS {
+            let p = Palette {
+                scale_factor,
+                ..Palette::for_scheme(ColorScheme::Light)
+            };
+            for side in [DockSide::Left, DockSide::Right] {
+                let role = SurfaceRole::Dock(side);
+                let portable = p.theme.surface(role);
+                assert_eq!(portable.border.expect("portable dock rule").width, 1.);
+                let face = recipe(p, role);
+                assert_eq!(
+                    SurfaceRecipe {
+                        border: portable.border,
+                        ..face
+                    },
+                    portable
+                );
+                let mut element = paint(div(), face);
+                let Some([rule]) = element.style().box_shadow.as_deref() else {
+                    panic!("expected only a dock rule");
+                };
+                assert_eq!(rule.spread_radius, px(0.));
+                assert_eq!(rule.blur_radius, px(0.));
+                assert!(!rule.inset);
+
+                let left = 11. / scale_factor;
+                let right = 263. / scale_factor;
+                let offset = f32::from(rule.offset.x);
+                let painted_left = ((left + offset) * scale_factor).floor();
+                let painted_right = ((right + offset) * scale_factor).ceil();
+                match side {
+                    DockSide::Left => {
+                        assert!(painted_left >= 11.);
+                        assert_eq!(painted_right, 263. + pixels);
+                    }
+                    DockSide::Right => {
+                        assert_eq!(painted_left, 11. - pixels);
+                        assert!(painted_right <= 263.);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn inset_and_translucent_strokes_keep_their_logical_width() {
+        let p = Palette {
+            scale_factor: 4.,
+            ..Palette::for_scheme(ColorScheme::Dark)
+        };
+        let face = p.theme.surface(SurfaceRole::Card);
+        assert!(face.border.is_some());
+        assert_eq!(recipe(p, SurfaceRole::Card), face);
+        let field = p.theme.surface(SurfaceRole::Field);
+        assert_eq!(recipe(p, SurfaceRole::Field), field);
+        let translucent = Theme {
+            material: Material::Translucent(Underlay::Dark { max_channel: 64 }),
+            ..p.theme
+        };
+        for role in [
+            SurfaceRole::Menu,
+            SurfaceRole::Dock(DockSide::Left),
+            SurfaceRole::Dock(DockSide::Right),
+        ] {
+            let face = translucent.surface(role);
+            assert!(face.fill.alpha < 1.);
+            assert_eq!(rasterize_exterior(face, p.scale_factor), face);
         }
     }
 
@@ -488,7 +603,7 @@ mod tests {
                 ..requested
             };
             let recipe = recipe(Palette::new(requested), role);
-            assert_eq!(recipe, resolved.surface(role));
+            assert_eq!(recipe, rasterize_exterior(resolved.surface(role), 1.));
             assert_eq!(recipe.fill.alpha, 1.);
             assert_eq!(recipe.backdrop, None);
         }

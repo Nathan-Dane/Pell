@@ -15,17 +15,31 @@ pub(super) const BUTTON_PADDING: f32 = 9.;
 pub(super) const BUTTON_HORIZONTAL_INSET: f32 = 2. * (BUTTON_BORDER + BUTTON_PADDING);
 pub(super) const BUTTON_GAP: f32 = 2.;
 
-// GPUI does not report primary pointer precision. Select coarse sizing only
-// when the platform can affirm it.
-pub(super) const MENU_COARSE_PRIMARY: bool = false;
-pub(super) const MENU_ROW_MIN_HEIGHT: gpui::Pixels = menu_row_height(MENU_COARSE_PRIMARY);
+const MENU_LINE_HEIGHT: f32 = 20.;
 
-pub(super) const fn menu_row_height(coarse_primary: bool) -> gpui::Pixels {
-    px(if coarse_primary {
-        COARSE_MENU_ROW_HEIGHT
-    } else {
-        MENU_ROW_HEIGHT
-    })
+#[derive(Clone, Copy)]
+pub(super) struct MenuStyle {
+    pub palette: Palette,
+    pub row_height: gpui::Pixels,
+    pub file_line_height: gpui::Pixels,
+}
+
+impl MenuStyle {
+    pub(super) fn new(palette: Palette, pointer: pell_platform::PrimaryPointer) -> Self {
+        use pell_platform::PrimaryPointer::{Coarse, Unknown};
+        let (height, file_line_height) = match pointer {
+            Coarse => (COARSE_MENU_ROW_HEIGHT, MENU_LINE_HEIGHT),
+            Unknown => (
+                MENU_ROW_HEIGHT,
+                pell_design::appearance::type_size::CONTROL * 1.28,
+            ),
+        };
+        Self {
+            palette,
+            row_height: px(height),
+            file_line_height: px(file_line_height),
+        }
+    }
 }
 
 fn checkbox_glyph_radius(control_radius: f32) -> gpui::Pixels {
@@ -129,16 +143,16 @@ fn button_with_face(
 pub(super) fn menu_row(
     tab_navigation: bool,
     cx: &Context<Host>,
-    p: Palette,
+    menu: MenuStyle,
     id: &'static str,
     label: &'static str,
     kind: ButtonKind,
     focus: &FocusHandle,
 ) -> Stateful<Div> {
-    let face = p.theme.menu_row(kind);
+    let face = menu.palette.theme.menu_row(kind);
     menu_row_geometry(
         button_with_face(false, cx, id, label, kind, face),
-        MENU_ROW_MIN_HEIGHT,
+        menu.row_height,
     )
     .when_some(face.focus.filter(|_| tab_navigation), |el, stroke| {
         el.child(surfaces::menu_focus_cue(
@@ -150,9 +164,8 @@ pub(super) fn menu_row(
     })
 }
 
-fn menu_row_geometry(row: Stateful<Div>, min_height: gpui::Pixels) -> Stateful<Div> {
+pub(super) fn menu_row_geometry(row: Stateful<Div>, min_height: gpui::Pixels) -> Stateful<Div> {
     const VERTICAL_INSET: f32 = 4.;
-    const LINE_HEIGHT: f32 = 20.;
 
     row.w_full()
         .min_w_0()
@@ -164,22 +177,7 @@ fn menu_row_geometry(row: Stateful<Div>, min_height: gpui::Pixels) -> Stateful<D
         .px(px(MENU_ROW_PADDING - BUTTON_BORDER))
         .py(px(VERTICAL_INSET - BUTTON_BORDER))
         .whitespace_normal()
-        .line_height(px(LINE_HEIGHT))
-}
-
-#[test]
-fn coarse_menu_row_sets_a_minimum_and_allows_wrapped_labels() {
-    let mut row = menu_row_geometry(div().id("coarse-row"), menu_row_height(true));
-    let style = row.style();
-    assert_eq!(MENU_ROW_MIN_HEIGHT, px(28.));
-    assert_eq!(style.min_size.height, Some(px(36.).into()));
-    assert_eq!(style.size.height, None);
-    assert_eq!(style.max_size.height, None);
-    assert_eq!(style.flex_shrink, Some(0.));
-    assert_eq!(style.padding.top, Some(px(2.).into()));
-    let text = row.text_style();
-    assert_eq!(text.white_space, Some(gpui::WhiteSpace::Normal));
-    assert_eq!(text.line_height, Some(px(20.).into()));
+        .line_height(px(MENU_LINE_HEIGHT))
 }
 
 pub(super) fn keyboard_cue(

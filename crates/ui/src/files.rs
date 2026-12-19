@@ -40,6 +40,7 @@ struct ActionReveal {
     item: usize,
     viewport: Size<Pixels>,
     generation: u64,
+    row_height: Pixels,
 }
 
 fn reveal_action(
@@ -51,6 +52,30 @@ fn reveal_action(
     focused
         .filter(|&action| before != Some(action) && !pressing)
         .map(|action| action.item)
+}
+
+fn reveal_focused_row(
+    scroll: &ScrollHandle,
+    previous: &Cell<Option<ActionReveal>>,
+    focused: Option<ActionReveal>,
+    pressing: bool,
+) {
+    if let Some(item) = reveal_action(previous, focused, pressing) {
+        // GPUI reveals the measured child before registering its hit target.
+        scroll.scroll_to_item(item);
+    }
+}
+
+fn file_card(id: impl Into<gpui::ElementId>, p: Palette, fit: &placement::Fit) -> Stateful<Div> {
+    modal::menu_card(id, p)
+        .absolute()
+        .top_0()
+        .left_0()
+        .w(fit.width())
+        .max_h(fit.max_height())
+        .occlude()
+        .text_size(px(pell_design::LABEL_SIZE))
+        .text_color(rgb(p.ink))
 }
 
 fn reading_offset(key: &str, offset: Pixels, page: Pixels, limit: Pixels) -> Option<Pixels> {
@@ -88,12 +113,14 @@ fn details_scroll_thumb(
 }
 
 fn destination_body(
-    p: Palette,
+    style: controls::MenuStyle,
     details: &FileDetails<'_>,
     scroll: &ScrollHandle,
     card_height: Pixels,
 ) -> Div {
-    let inset = super::surfaces::recipe(p, SurfaceRole::Menu).geometry.inset;
+    let inset = super::surfaces::recipe(style.palette, SurfaceRole::Menu)
+        .geometry
+        .inset;
     let cue_scroll = scroll.clone();
     div().py(px(DETAILS_PADDING)).flex_none().child(
         div()
@@ -101,11 +128,7 @@ fn destination_body(
             .child(
                 div()
                     .id("destination-body")
-                    .max_h(details_scroll_budget(
-                        card_height,
-                        inset,
-                        controls::MENU_ROW_MIN_HEIGHT,
-                    ))
+                    .max_h(details_scroll_budget(card_height, inset, style.row_height))
                     .overflow_y_scroll()
                     .track_scroll(scroll)
                     .px(px(MENU_ROW_PADDING))
@@ -772,6 +795,7 @@ impl Host {
         window: &Window,
         cx: &Context<Self>,
     ) -> Div {
+        let style = controls::MenuStyle::new(p, pell_platform::primary_pointer(window));
         let id = self.file_lifecycle.generation();
         let phase = self.file_lifecycle.phase();
         let target = self.screen.file_source().target(self.file_scope());
@@ -798,20 +822,12 @@ impl Host {
         };
         let status = feedback(phase);
         let base = |key| {
-            modal::menu_card((key, id), p)
+            file_card((key, id), p, &fit)
                 .track_focus(&panel.focus)
-                .absolute()
-                .top_0()
-                .left_0()
-                .w(fit.width())
-                .max_h(fit.max_height())
-                .occlude()
                 .a11y_synthetic_children(|b| b.parent_node().set_modal())
-                .text_size(px(pell_design::LABEL_SIZE))
-                .text_color(rgb(p.ink))
         };
         let card = if let Some(details) = details.as_ref().filter(|_| panel.showing_destination) {
-            let back = self.detail_row(p, panel, menu, true, cx);
+            let back = self.detail_row(style, panel, menu, true, cx);
             base("destination")
                 .role(Role::Dialog)
                 .aria_label(text::DETAILS)
@@ -819,7 +835,7 @@ impl Host {
                 .child(back)
                 .child(modal::menu_rule(p))
                 .child(destination_body(
-                    p,
+                    style,
                     details,
                     &panel.scroll,
                     fit.max_height(),
@@ -853,13 +869,14 @@ impl Host {
                 item,
                 viewport: client,
                 generation: id,
+                row_height: style.row_height,
             });
-            if let Some(item) = reveal_action(&panel.revealed, focused, self.modal_press.is_some())
-            {
-                // Reveal the measured row, including wrapped labels, before its
-                // pointer targets register.
-                panel.scroll.scroll_to_item(item);
-            }
+            reveal_focused_row(
+                &panel.scroll,
+                &panel.revealed,
+                focused,
+                self.modal_press.is_some(),
+            );
             base("file")
                 .track_scroll(&panel.scroll)
                 .role(Role::Menu)
@@ -873,10 +890,10 @@ impl Host {
                             file_header(p, details).into_any_element()
                         }
                         MenuItem::Details => self
-                            .detail_row(p, panel, menu, false, cx)
+                            .detail_row(style, panel, menu, false, cx)
                             .into_any_element(),
                         MenuItem::Command(command) => self
-                            .file_command_row(p, panel, menu, target, command, cx)
+                            .file_command_row(style, panel, menu, target, command, cx)
                             .into_any_element(),
                     }
                 }))
@@ -911,7 +928,7 @@ impl Host {
 
     fn detail_row(
         &self,
-        p: Palette,
+        style: controls::MenuStyle,
         panel: &Panel,
         menu: FileMenu,
         back: bool,
@@ -935,12 +952,10 @@ impl Host {
             )
         };
         let kind = ButtonKind::Quiet;
-        let ink = p.theme.menu_row(kind).foreground.rgb;
-        let row = controls::menu_row(self.tab_navigation, cx, p, key, label, kind, focus)
+        let ink = style.palette.theme.menu_row(kind).foreground.rgb;
+        let row = controls::menu_row(self.tab_navigation, cx, style, key, label, kind, focus)
             .role(role)
-            .when(!controls::MENU_COARSE_PRIMARY, |row| {
-                row.line_height(px(type_size::CONTROL * 1.28))
-            })
+            .line_height(style.file_line_height)
             .font_weight(FontWeight::MEDIUM)
             .child(glyph.element(ICON_SIZES[0], ink))
             .child(
@@ -972,7 +987,7 @@ impl Host {
 
     fn file_command_row(
         &self,
-        p: Palette,
+        style: controls::MenuStyle,
         panel: &Panel,
         menu: FileMenu,
         target: FileTarget,
@@ -992,12 +1007,10 @@ impl Host {
             matches!(&self.screen, Screen::Example(p) if p.destination().is_some());
         let shortcut = command.shortcut_labels()
             [usize::from(command == FileCommand::SaveAs && has_destination)];
-        let ink = p.theme.menu_row(kind).foreground.rgb;
-        let row = controls::menu_row(self.tab_navigation, cx, p, key, label, kind, focus)
+        let ink = style.palette.theme.menu_row(kind).foreground.rgb;
+        let row = controls::menu_row(self.tab_navigation, cx, style, key, label, kind, focus)
             .role(Role::MenuItem)
-            .when(!controls::MENU_COARSE_PRIMARY, |row| {
-                row.line_height(px(type_size::CONTROL * 1.28))
-            })
+            .line_height(style.file_line_height)
             .font_weight(FontWeight::MEDIUM)
             .aria_keyshortcuts(command.accessible_shortcuts())
             .child(glyph.element(ICON_SIZES[0], ink))
@@ -1124,6 +1137,7 @@ fn file_card_reveals_focused_rows_and_follows_resize() {
         item: 2,
         viewport: size(px(430.), px(390.)),
         generation: 1,
+        row_height: px(28.),
     };
     let details = ActionReveal { item: 4, ..save };
     assert_eq!(reveal_action(&previous, None, false), None);
@@ -1139,6 +1153,11 @@ fn file_card_reveals_focused_rows_and_follows_resize() {
     assert_eq!(reveal_action(&previous, Some(resized), false), Some(2));
     assert_eq!(reveal_action(&previous, None, false), None);
     assert_eq!(reveal_action(&previous, Some(resized), false), Some(2));
+    let coarse = ActionReveal {
+        row_height: px(36.),
+        ..resized
+    };
+    assert_eq!(reveal_action(&previous, Some(coarse), false), Some(2));
     assert_eq!(reveal_action(&previous, Some(details), true), None);
     assert_eq!(reveal_action(&previous, Some(details), false), None);
 }
@@ -1171,12 +1190,16 @@ fn menu_home_and_end_focus_the_first_and_last_available_actions() {
 #[test]
 fn destination_scroll_budget_uses_whole_lines_and_keeps_back_outside_the_scroll() {
     let inset = 5.;
-    let row = controls::MENU_ROW_MIN_HEIGHT;
+    let p = Palette::for_scheme(pell_design::appearance::ColorScheme::Light);
+    let row = controls::MenuStyle::new(p, pell_platform::PrimaryPointer::Unknown).row_height;
+    let coarse = controls::MenuStyle::new(p, pell_platform::PrimaryPointer::Coarse).row_height;
     let page = details_scroll_budget(px(357.5), inset, row);
     assert_eq!(page, px(294.));
     assert_eq!(details_scroll_budget(px(367.99), inset, row), page);
     assert_eq!(details_scroll_budget(px(368.), inset, row), px(315.));
     assert_eq!(details_scroll_budget(px(50.), inset, row), px(0.));
+    assert_eq!(details_scroll_budget(px(97.), inset, row), px(42.));
+    assert_eq!(details_scroll_budget(px(97.), inset, coarse), px(21.));
 
     let overflow = page * 2.;
     assert_eq!(
@@ -1189,28 +1212,123 @@ fn destination_scroll_budget_uses_whole_lines_and_keeps_back_outside_the_scroll(
     );
 }
 
+#[cfg(windows)]
 #[test]
-fn compact_coarse_menu_bounds_wrapped_rows_and_reserves_the_back_row() {
-    let client = size(px(200.), px(160.));
-    let trigger = Bounds::new(point(px(15.), px(15.)), size(px(26.), px(32.)));
-    let fit = placement::Fit::new(client, trigger, false, None);
-    assert_eq!(fit.width(), px(180.));
-    assert_eq!(fit.max_height(), px(97.));
+#[ignore = "requires a Windows desktop session"]
+fn compact_menu_measures_and_hits_revealed_rows() {
+    use gpui::{MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
+    use pell_platform::PrimaryPointer::{self, Coarse, Unknown};
+    use std::rc::Rc;
 
-    let row = controls::menu_row_height(true);
-    let inset = 5.;
-    // Synthetic measurements for one single-line row and one two-line row.
-    let content = row + px(48. + MENU_GROUP_GAP + 2. * inset);
-    assert!(content > fit.max_height());
-    let origin = fit.origin(content.min(fit.max_height()));
-    assert_eq!(origin.y, px(53.));
-    assert_eq!(origin.y + fit.max_height(), client.height - px(10.));
+    struct Probe {
+        pointer: Rc<Cell<PrimaryPointer>>,
+        scroll: ScrollHandle,
+        clicked: Rc<Cell<bool>>,
+    }
 
-    assert_eq!(details_scroll_budget(fit.max_height(), inset, row), px(21.));
-    assert_eq!(
-        details_scroll_budget(fit.max_height(), inset, controls::MENU_ROW_MIN_HEIGHT),
-        px(42.)
-    );
+    impl Render for Probe {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let p = Palette::for_scheme(pell_design::appearance::ColorScheme::Light);
+            let style = controls::MenuStyle::new(p, self.pointer.get());
+            let client = size(px(200.), px(160.));
+            let trigger = Bounds::new(point(px(15.), px(15.)), size(px(26.), px(32.)));
+            let fit = placement::Fit::new(client, trigger, false, None);
+            let row = |id: &'static str, label: &'static str| {
+                controls::menu_row_geometry(
+                    div().id(id).flex().items_center().border(px(2.)),
+                    style.row_height,
+                )
+                .block_mouse_except_scroll()
+                .line_height(style.file_line_height)
+                .child(div().min_w_0().flex_1().child(label))
+            };
+            let clicked = self.clicked.clone();
+            let card = file_card("probe-menu", p, &fit)
+                .track_scroll(&self.scroll)
+                .child(row("short", "Open"))
+                .child(row("second", "Save"))
+                .child(modal::menu_rule(p))
+                .child(
+                    row("wrapped", "Open a copy with the original permissions")
+                        .on_click(move |_, _, _| clicked.set(true)),
+                );
+            div().size_full().child(fit.place(card))
+        }
+    }
+
+    let completed = Rc::new(Cell::new(false));
+    let done = completed.clone();
+    pell_platform::run("Compact menu regression", move |window, cx| {
+        let pointer = Rc::new(Cell::new(Unknown));
+        let clicked = Rc::new(Cell::new(false));
+        let scroll = ScrollHandle::new();
+        let probe = Probe {
+            pointer: pointer.clone(),
+            scroll: scroll.clone(),
+            clicked: clicked.clone(),
+        };
+        window.defer(cx, move |window, cx| {
+            let previous = Cell::new(None);
+            for (input, height) in [(Unknown, px(28.)), (Coarse, px(36.))] {
+                pointer.set(input);
+                clicked.set(false);
+                scroll.set_offset(Default::default());
+                window.refresh();
+                window.draw(cx).clear(cx);
+
+                let viewport = scroll.bounds();
+                assert_eq!(viewport.top(), window.pixel_snap(px(53.)));
+                assert!((viewport.size.height - px(97.)).abs() <= px(1.));
+                let short = scroll.bounds_for_item(0).expect("short row");
+                assert!((short.size.height - height).abs() <= px(1.));
+                let wrapped = scroll.bounds_for_item(3).expect("wrapped row");
+                assert!(wrapped.size.height > height);
+                assert!(wrapped.bottom() > viewport.bottom());
+
+                reveal_focused_row(
+                    &scroll,
+                    &previous,
+                    Some(ActionReveal {
+                        item: 3,
+                        viewport: viewport.size,
+                        generation: 1,
+                        row_height: height,
+                    }),
+                    false,
+                );
+                window.refresh();
+                window.draw(cx).clear(cx);
+                let offset = scroll.offset();
+                assert!(offset.y < px(0.));
+                assert!(wrapped.top() + offset.y >= viewport.top());
+                assert!(wrapped.bottom() + offset.y <= viewport.bottom() + px(1.));
+                let position = wrapped.center() + offset;
+                window.dispatch_event(
+                    PlatformInput::MouseDown(MouseDownEvent {
+                        button: MouseButton::Left,
+                        position,
+                        click_count: 1,
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                window.dispatch_event(
+                    PlatformInput::MouseUp(MouseUpEvent {
+                        button: MouseButton::Left,
+                        position,
+                        click_count: 1,
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                assert!(clicked.get());
+            }
+            done.set(true);
+            cx.quit();
+        });
+        probe
+    });
+    assert!(completed.get());
 }
 
 #[test]

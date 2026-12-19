@@ -92,6 +92,13 @@ fn disk_change_retires_old_choices_and_refresh_binds_every_outcome_to_the_latest
         assert_eq!(stale.title, "Comparison out of date");
         assert_eq!(stale.notice, Some("Draft backed up locally"));
         assert_eq!(stale.preferred_focus, Back);
+        assert_eq!(stale.versions[0].label, "Previous disk version");
+        assert_eq!(stale.versions[0].detail, "09:40");
+        assert!(
+            stale.versions[0]
+                .accessible_changes()
+                .starts_with("Previous disk version · 09:40.")
+        );
         assert_eq!(stale.versions[0].text, old_compact.versions[0].text);
         for roomy in [false, true] {
             let view = example
@@ -109,12 +116,12 @@ fn disk_change_retires_old_choices_and_refresh_binds_every_outcome_to_the_latest
             .view_with_comparison_space(true)
             .expect("refreshed comparison");
         assert_eq!(fresh.preferred_focus, Back);
-        assert_eq!(fresh.versions[0].detail, "Newer file · 09:44");
+        assert_eq!(fresh.versions[0].label, "On disk");
+        assert_eq!(fresh.versions[0].detail, "Modified 09:44");
         assert!(fresh.versions[0].text.starts_with("Twenty"));
-        assert!(
-            fresh.versions[0]
-                .accessible_changes()
-                .ends_with("Twenty, outer, dusk")
+        assert_eq!(
+            fresh.versions[0].accessible_changes(),
+            "On disk · Modified 09:44. Changed text: Twenty, outer, dusk"
         );
         assert_eq!(fresh.versions[1].text, old_compact.versions[1].text);
         assert!(!example.activate(decision(&stale, RefreshComparison)));
@@ -122,6 +129,7 @@ fn disk_change_retires_old_choices_and_refresh_binds_every_outcome_to_the_latest
         assert!(example.activate(decision(&fresh, resolution)));
         match resolution {
             UseDisk => {
+                assert_eq!(example.view().expect("discard edits prompt").notice, None);
                 assert!(!example.activate(decision(&old_use_disk, ConfirmUseDisk)));
                 choose(&mut example, ConfirmUseDisk);
             }
@@ -203,7 +211,7 @@ fn conflict_compares_two_labelled_versions_with_separate_changed_ranges() {
         (
             disk,
             "On disk",
-            "Newer file · 09:40",
+            "Modified 09:40",
             &["Twelve", "west", "dawn"][..],
         ),
         (

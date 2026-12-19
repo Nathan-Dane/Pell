@@ -458,7 +458,6 @@ impl Example {
                     | State::Comparison { .. }
                     | State::StaleComparison
                     | State::KeepOne
-                    | State::ConfirmUseDisk { .. }
                     | State::ConfirmReplaceDisk { .. }
                     | State::CopyName { .. }
             )
@@ -508,7 +507,7 @@ impl Example {
                 }
             }
             State::StaleComparison => {
-                view.versions = Cow::Borrowed(&conflict::VERSIONS);
+                view.versions = Cow::Borrowed(&conflict::STALE_VERSIONS);
                 view.add(generation, Back, copy::BACK, copy::BACK);
                 view.add(
                     generation,

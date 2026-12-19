@@ -80,7 +80,7 @@ const EDITED_TEXT: &str =
 
 const DISK_VERSION: Version = Version {
     label: Cow::Borrowed("On disk"),
-    detail: "Newer file · 09:40",
+    detail: "Modified 09:40",
     accessible_version: copy::DISK,
     text: DISK_TEXT,
     changed: &[0..6, 20..24, 56..60],
@@ -94,7 +94,8 @@ const EDITED_VERSION: Version = Version {
 };
 
 const UPDATED_DISK_VERSION: Version = Version {
-    detail: "Newer file · 09:44",
+    detail: "Modified 09:44",
+    accessible_version: "On disk · Modified 09:44",
     text: "Twenty gulls by the outer pier. Meet at the boathouse at dusk.",
     changed: &[0..6, 20..25, 57..61],
     ..DISK_VERSION
@@ -102,6 +103,15 @@ const UPDATED_DISK_VERSION: Version = Version {
 
 pub static VERSIONS: [Version; 2] = [DISK_VERSION, EDITED_VERSION];
 pub static UPDATED_VERSIONS: [Version; 2] = [UPDATED_DISK_VERSION, EDITED_VERSION];
+pub static STALE_VERSIONS: [Version; 2] = [
+    Version {
+        label: Cow::Borrowed("Previous disk version"),
+        detail: "09:40",
+        accessible_version: "Previous disk version · 09:40",
+        ..DISK_VERSION
+    },
+    EDITED_VERSION,
+];
 
 const ORIGINAL: Version = Version {
     label: Cow::Borrowed(copy::NAME),
@@ -113,6 +123,7 @@ const ORIGINAL: Version = Version {
 pub static OPENED_DISK_VERSIONS: [Version; 1] = [ORIGINAL];
 pub static UPDATED_OPENED_DISK_VERSIONS: [Version; 1] = [Version {
     detail: "On disk · 09:44",
+    accessible_version: UPDATED_DISK_VERSION.accessible_version,
     text: UPDATED_DISK_VERSION.text,
     ..ORIGINAL
 }];

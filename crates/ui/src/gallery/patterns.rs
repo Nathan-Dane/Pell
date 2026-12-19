@@ -468,7 +468,7 @@ fn conflict_simulations_and_stale_exits_transfer_focus_to_available_safe_control
         assert!(example.activate(&compare.decision));
         assert_eq!(
             example.view().expect("reopened comparison").versions[0].detail,
-            "Newer file · 09:44"
+            "Modified 09:44"
         );
     }
 

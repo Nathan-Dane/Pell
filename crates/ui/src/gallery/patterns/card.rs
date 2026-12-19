@@ -14,7 +14,7 @@ use whole_lines::ScrollPaint;
 
 const WINDOW_GUTTER: f32 = 14.;
 const OBJECT_PAD: f32 = 12.;
-const DRAFT_TITLE_LINE: f32 = 20.;
+const CARD_TITLE_LINE: f32 = 20.;
 const DRAFT_SCROLL_MARGIN: f32 = 6.;
 const ACTION_ICON_WIDTH: f32 = 14.;
 const ACTION_ICON_GAP: f32 = 7.;
@@ -380,7 +380,7 @@ impl Card<'_, '_> {
             elements.push(if list {
                 ScrollPaint::card(
                     card.child(self.body_actions(Some(draft.id))),
-                    px(OBJECT_PAD + DRAFT_TITLE_LINE),
+                    px(OBJECT_PAD + CARD_TITLE_LINE),
                 )
                 .into_any_element()
             } else {
@@ -532,16 +532,22 @@ impl Card<'_, '_> {
                             .flex()
                             .flex_col()
                             .gap(px(4.))
-                            .child(div().font_weight(FontWeight::SEMIBOLD).child(
-                                gpui::Text::new_inaccessible(
-                                    version.label.as_ref().to_owned().into(),
-                                ),
-                            ))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .line_height(px(CARD_TITLE_LINE))
+                                    .child(ScrollPaint::whole_lines(gpui::Text::new_inaccessible(
+                                        version.label.as_ref().to_owned().into(),
+                                    ))),
+                            )
                             .child(
                                 div()
                                     .text_size(px(pell_design::LABEL_SIZE))
+                                    .line_height(px(18.))
                                     .text_color(rgb(self.p.quiet))
-                                    .child(gpui::Text::new_inaccessible(version.detail.into())),
+                                    .child(ScrollPaint::whole_lines(gpui::Text::new_inaccessible(
+                                        version.detail.into(),
+                                    ))),
                             )
                             .child(text)
                     }),
@@ -558,7 +564,7 @@ impl Card<'_, '_> {
                 div()
                     .flex_none()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .line_height(px(DRAFT_TITLE_LINE))
+                    .line_height(px(CARD_TITLE_LINE))
                     .child(ScrollPaint::whole_lines(gpui::text!(
                         id = ("name", draft.id as usize),
                         draft.name

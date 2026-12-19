@@ -39,6 +39,7 @@ impl Host {
             new_note: view.new_note.is_some(),
             identity: view.identity.is_some() && chrome.show_identity,
             view: destination.is_some(),
+            workspace: None,
         };
         let notice = view.notice.expect("editable document disclosure");
         let (lines, redo, status) = match view.content {

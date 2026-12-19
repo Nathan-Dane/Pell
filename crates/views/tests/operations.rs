@@ -112,7 +112,13 @@ fn menu_and_shortcuts_keep_the_displayed_session_and_revision() {
 fn desktop_file_triggers_group_commands_and_keep_save_as_reachable() {
     let p = note("original");
     let source = Document(&p);
-    let shown = FileTarget::displayed(p.present().new_note.unwrap().activation.unwrap());
+    let shown = FileTarget::displayed(
+        p.present()
+            .new_note
+            .expect("untitled fixture has a New control")
+            .activation
+            .expect("untitled fixture enables New"),
+    );
     let scope = Panel(1, None);
     for (menu, expected) in [
         (FileMenu::leading(true), &[New, Open][..]),

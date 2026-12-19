@@ -321,6 +321,153 @@ fn dirty_close_defaults_to_cancel_and_requires_a_current_confirmation() {
     assert_eq!(many.view().active(), Some(HarborNotes));
     assert!(many.view().close_confirmation().is_none());
 }
+
+#[test]
+fn quit_reviews_modified_identities_in_current_order_and_can_resume_after_cancel() {
+    let mut many = Collection::new(Sample::Many);
+    let view = many.view();
+    assert_eq!(view.rows()[0].title, view.rows()[1].title);
+    let stale_quit = view.quit_sample().expect("quit before reorder");
+    let reorder = view
+        .reorder(Checklist, IslandNotes, Placement::Before)
+        .expect("move checklist ahead of island notes");
+    assert!(many.activate(reorder));
+    assert!(!many.activate(stale_quit));
+
+    let quit = many.view().quit_sample().expect("quit reordered sample");
+    assert_eq!(many.activate_with_focus(quit), Some(Focus::CancelClose));
+    let view = many.view();
+    let first = view.close_confirmation().expect("first quit confirmation");
+    assert_eq!(first.row.id, Checklist);
+    assert_eq!(first.remaining_modified, Some(2));
+    assert_eq!(
+        first.remaining_label().as_deref(),
+        Some("2 modified documents remaining")
+    );
+    assert_eq!(view.active(), Some(Checklist));
+    assert!(view.quit_sample().is_none());
+    assert!(view.move_earlier(Checklist).is_none());
+    assert_eq!(
+        many.activate_with_focus(first.discard),
+        Some(Focus::CancelClose)
+    );
+    assert!(!many.activate(first.cancel));
+
+    let view = many.view();
+    let second = view.close_confirmation().expect("second quit confirmation");
+    assert_eq!(second.row.id, IslandNotes);
+    assert_ne!(second.row.parent, view.rows()[0].parent);
+    assert_eq!(second.remaining_modified, Some(1));
+    assert_eq!(
+        second.remaining_label().as_deref(),
+        Some("1 modified document remaining")
+    );
+    assert_eq!(
+        many.activate_with_focus(second.cancel),
+        Some(Focus::Row(IslandNotes))
+    );
+    assert_eq!(many.view().active(), Some(IslandNotes));
+    assert_eq!(
+        order(&many),
+        [HarborNotes, IslandNotes, Survey, TideLog, Inventory]
+    );
+    assert!(many.view().rows()[1].modified);
+    assert!(many.view().close_confirmation().is_none());
+
+    let quit = many.view().quit_sample().expect("quit remaining sample");
+    assert!(many.activate(quit));
+    assert!(!many.activate(second.discard));
+    let current = many.view().close_confirmation().expect("remaining review");
+    assert_eq!(current.row.id, IslandNotes);
+    assert_eq!(current.remaining_modified, Some(1));
+    assert_eq!(
+        many.activate_with_focus(current.discard),
+        Some(Focus::Empty)
+    );
+    assert!(many.view().rows().is_empty());
+    assert_eq!(many.view().active(), None);
+    assert!(many.view().quit_sample().is_none());
+    assert!(many.view().close_confirmation().is_none());
+}
+
+#[test]
+fn quit_with_only_clean_documents_reaches_the_reset_focus_without_a_prompt() {
+    let mut single = Collection::new(Sample::Single);
+    for _ in 0..2 {
+        let quit = single.view().quit_sample().expect("quit clean sample");
+        assert_eq!(single.activate_with_focus(quit.clone()), Some(Focus::Empty));
+        assert!(!single.activate(quit));
+        assert!(single.view().rows().is_empty());
+        assert!(single.view().close_confirmation().is_none());
+        assert_eq!(single.view().active(), None);
+        // The gallery's existing Reset creates a fresh collection.
+        single = Collection::new(Sample::Single);
+    }
+}
+
+#[test]
+fn checkpoint_warning_survives_close_and_quit_until_a_current_retry() {
+    let mut many = Collection::new(Sample::Many);
+    let fail = many.view().fail_checkpoint().expect("checkpoint control");
+    assert!(many.activate(fail));
+    let old_retry = many.view().checkpoint_warning().expect("warning").retry;
+
+    let close = many.view().close(IslandNotes).expect("dirty close");
+    assert!(many.activate(close));
+    let view = many.view();
+    assert!(view.checkpoint_warning().is_some());
+    let close = view.close_confirmation().expect("dirty close confirmation");
+    assert_eq!(close.remaining_modified, None);
+    assert!(many.activate(close.discard));
+    assert!(!many.activate(old_retry));
+
+    let quit = many.view().quit_sample().expect("quit remaining sample");
+    assert!(many.activate(quit));
+    let view = many.view();
+    let retry = view
+        .checkpoint_warning()
+        .expect("warning during quit")
+        .retry;
+    let quit = view.close_confirmation().expect("quit confirmation");
+    assert_eq!(quit.row.id, Checklist);
+    assert!(many.activate(quit.cancel));
+    assert!(!many.activate(retry));
+    let retry = many
+        .view()
+        .checkpoint_warning()
+        .expect("warning after cancel")
+        .retry;
+    assert_eq!(many.activate_with_focus(retry), Some(Focus::Row(Checklist)));
+    assert!(many.view().checkpoint_warning().is_none());
+    assert!(
+        many.view()
+            .rows()
+            .iter()
+            .any(|row| row.id == Checklist && row.modified)
+    );
+
+    let fail = many
+        .view()
+        .fail_checkpoint()
+        .expect("simulate another failure");
+    assert!(many.activate(fail));
+    let quit = many.view().quit_sample().expect("quit again");
+    assert!(many.activate(quit));
+    let discard = many
+        .view()
+        .close_confirmation()
+        .expect("quit confirmation")
+        .discard;
+    assert_eq!(many.activate_with_focus(discard), Some(Focus::Empty));
+    let retry = many
+        .view()
+        .checkpoint_warning()
+        .expect("warning after quit")
+        .retry;
+    assert_eq!(many.activate_with_focus(retry), Some(Focus::Empty));
+    assert!(many.view().checkpoint_warning().is_none());
+}
+
 #[test]
 fn each_workspace_document_searches_its_rendered_body() {
     use pell_views::presentation::{

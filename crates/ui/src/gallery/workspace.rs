@@ -4,6 +4,7 @@ mod finder;
 mod glyph;
 mod large;
 mod reading;
+mod result_row;
 mod strip;
 
 use super::super::{

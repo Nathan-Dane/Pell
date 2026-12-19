@@ -3,6 +3,7 @@ use super::{
     files::{Panel, PanelFrame, PanelMode},
     glyph::Glyph,
     large::{Large, STATUS_LINE, SUMMARY_TOP},
+    result_row::WholeRow,
 };
 use crate::{
     ButtonKind, Host,
@@ -729,6 +730,7 @@ impl Scene<'_, '_> {
         window: &Window,
     ) -> Stateful<Div> {
         let view = self.scene.search.view();
+        let whole_rows = self.scene.search.large.is_some();
         let dismiss = self
             .find_button(
                 Control::Escape,
@@ -780,10 +782,15 @@ impl Scene<'_, '_> {
                         .child(text),
                 );
             let holder = div().child(row);
-            if self.reveal == Some(Control::Hit(index).into()) {
+            let holder = if self.reveal == Some(Control::Hit(index).into()) {
                 crate::gallery::patterns::reveal_control(holder, 0, &self.scene.search.panel.scroll)
             } else {
                 holder
+            };
+            if whole_rows {
+                WholeRow(holder).into_any_element()
+            } else {
+                holder.into_any_element()
             }
         });
         let content = div()
@@ -817,7 +824,8 @@ impl Scene<'_, '_> {
                     .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&self.scene.search.panel.scroll)
-                    .children(hits),
+                    .children(hits)
+                    .when(whole_rows, |rows| rows.child(div().h(px(4.)))),
             );
         self.panel(
             PanelFrame {

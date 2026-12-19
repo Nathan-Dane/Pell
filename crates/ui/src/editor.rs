@@ -190,13 +190,19 @@ impl Editor {
             .child(surface)
     }
 
-    pub(super) fn paint_only(&self, input: SourceInput, insets: Insets) -> Div {
+    pub(super) fn paint_only(
+        &self,
+        input: SourceInput,
+        insets: Insets,
+        caption_mask: Option<Bounds<Pixels>>,
+    ) -> Div {
         let offset = self.offset;
         let metrics = self.offset_metrics;
         div().size_full().overflow_hidden().child(
             canvas(
                 move |bounds, window, _| {
                     Layout::with_viewport(&input, bounds, insets, offset, metrics, None, window)
+                        .omit_rows_under(caption_mask)
                 },
                 |_, layout, window, cx| layout.paint_text(window, cx),
             )

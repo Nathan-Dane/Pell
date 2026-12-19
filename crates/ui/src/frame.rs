@@ -5,7 +5,7 @@ mod status;
 use super::viewport::mount;
 pub(super) use super::viewport::{CLEAR, Insets};
 use super::{Host, Icon, Palette, Screen, application, island, surfaces};
-use gpui::{Context, Div, Stateful, Window, div, prelude::*, px, rgb};
+use gpui::{Bounds, Context, Div, Pixels, Stateful, Window, div, point, prelude::*, px, rgb, size};
 pub(super) use interaction::{AccessibleFocus, Press, document_button};
 pub(super) use note::NoteFocus;
 use pell_design::appearance::SurfaceRole;
@@ -22,6 +22,25 @@ fn document_insets(width: f32, has_view: bool, lower: placement::LowerLayout) ->
     let mut insets = placement::document(width, has_view, HISTORY_WIDTH, 0., 0.).insets;
     lower.apply_clearance(&mut insets);
     insets.into()
+}
+
+fn caption_mask(
+    caption: pell_platform::Caption,
+    chrome: super::chrome::Chrome,
+    width: Pixels,
+) -> Option<Bounds<Pixels>> {
+    use pell_platform::Caption;
+    match caption {
+        Caption::System => None,
+        Caption::TrafficLights => Some(Bounds::new(
+            point(px(0.), px(0.)),
+            size(chrome.leading, chrome.depth),
+        )),
+        Caption::Overlay { right, height } => Some(Bounds::new(
+            point(width - right, px(0.)),
+            size(right, height),
+        )),
+    }
 }
 
 impl Host {
@@ -84,7 +103,11 @@ impl Host {
                 self.note_paint_only(p, lines, insets).into_any_element()
             } else {
                 self.editor
-                    .paint_only(input.expect("current source"), insets)
+                    .paint_only(
+                        input.expect("current source"),
+                        insets,
+                        caption_mask(self.caption, chrome, window.viewport_size().width),
+                    )
                     .into_any_element()
             };
             // Share the live frame's placement and clipping without mounting

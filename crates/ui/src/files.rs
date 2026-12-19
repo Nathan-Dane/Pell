@@ -351,6 +351,9 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.leave_actions_locked() {
+            return;
+        }
         if let Some(panel) = &self.panel
             && !self
                 .panel_commands(panel.menu(window, self), target)

@@ -59,6 +59,10 @@ impl Preview {
 }
 
 pub(crate) fn measure(window: &Window, text: &str, bold: bool) -> f32 {
+    measure_at(window, text, if bold { 14. } else { 12. }, bold)
+}
+
+pub(crate) fn measure_at(window: &Window, text: &str, size: f32, bold: bool) -> f32 {
     let text: SharedString = text.to_owned().into();
     let mut run = window.text_style().to_run(text.len());
     run.font.weight = if bold {
@@ -68,12 +72,17 @@ pub(crate) fn measure(window: &Window, text: &str, bold: bool) -> f32 {
     };
     window
         .text_system()
-        .shape_line(text, px(if bold { 14. } else { 12. }), &[run], None)
+        .shape_line(text, px(size), &[run], None)
         .width
         .as_f32()
 }
 
-fn fit_middle(text: &str, suffix: &str, width: f32, measure: impl Fn(&str) -> f32) -> String {
+pub(crate) fn fit_middle(
+    text: &str,
+    suffix: &str,
+    width: f32,
+    measure: impl Fn(&str) -> f32,
+) -> String {
     let full = format!("{text}{suffix}");
     if measure(&full) <= width {
         return full;

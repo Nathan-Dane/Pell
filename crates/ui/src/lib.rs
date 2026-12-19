@@ -352,7 +352,12 @@ impl Render for Host {
         }
         let (body, p) = self.content(window, cx);
         let (interactive, backdrop) = if let Some(dialog) = &self.dialog {
-            (self.confirm_close(p, dialog, cx), Some(body))
+            (self.confirm_close(p, dialog, window, cx), Some(body))
+        } else if self.showing_pattern() {
+            (
+                body.absolute().inset_0(),
+                Some(div().id("pattern-backdrop").size_full()),
+            )
         } else {
             (body, None)
         };
@@ -419,8 +424,8 @@ impl Render for Host {
         #[cfg(windows)]
         self.sync_caption(window, cx);
         if let Some(backdrop) = backdrop {
-            // Put the decision and its scrim above the caption paint. The
-            // scrim has no hitbox, so the existing caption shields still work.
+            // Put the decision above the caption paint. The full-client
+            // overlay is nonblocking outside its own controls.
             chrome::window(backdrop, window, self.caption, self.islands, p).child(content)
         } else {
             chrome::window(content, window, self.caption, self.islands, p)

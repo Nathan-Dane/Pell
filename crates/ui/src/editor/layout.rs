@@ -37,6 +37,16 @@ pub(super) fn clamp_offset(offset: Point<Pixels>, maximum: Point<Pixels>) -> Poi
     )
 }
 
+fn row_can_paint(
+    row: Bounds<Pixels>,
+    viewport: Bounds<Pixels>,
+    caption_mask: Option<Bounds<Pixels>>,
+) -> bool {
+    row.bottom() > viewport.top()
+        && row.top() < viewport.bottom()
+        && !caption_mask.is_some_and(|mask| row.intersects(&mask))
+}
+
 fn scroll_limit(
     bounds: Bounds<Pixels>,
     insets: Insets,
@@ -206,6 +216,7 @@ pub(super) struct Layout {
     pub offset: Point<Pixels>,
     height: Pixels,
     pub maximum: Point<Pixels>,
+    caption_mask: Option<Bounds<Pixels>>,
 }
 
 impl Layout {
@@ -282,6 +293,7 @@ impl Layout {
             maximum,
             height,
             offset,
+            caption_mask: None,
         };
         if let Some(previous) = offset_metrics {
             layout.offset.y =
@@ -292,6 +304,11 @@ impl Layout {
         let caret = tracked_byte.map(|byte| layout.position(byte));
         layout.offset = scroll_position(layout.offset, maximum, bounds, insets, caret, height);
         layout
+    }
+
+    pub(super) fn omit_rows_under(mut self, mask: Option<Bounds<Pixels>>) -> Self {
+        self.caption_mask = mask;
+        self
     }
 
     pub(super) fn reading_position(&self, binding: SourceBinding) -> (ReadingPosition, Anchor) {
@@ -462,7 +479,8 @@ impl Layout {
     pub(super) fn paint_text(&self, window: &mut Window, cx: &mut App) {
         for (i, row) in self.rows.iter().enumerate() {
             let pos = self.origin(i);
-            if pos.y + self.height > self.bounds.top() && pos.y < self.bounds.bottom() {
+            let row_bounds = Bounds::new(pos, size(row.line.width, self.height));
+            if row_can_paint(row_bounds, self.bounds, self.caption_mask) {
                 row.line
                     .paint(pos, self.height, TextAlign::Left, None, window, cx)
                     .expect("paint shaped sample line");
@@ -475,6 +493,17 @@ impl Layout {
 mod tests {
     use super::*;
     use pell_design::SOURCE_LINE_HEIGHT as HEIGHT;
+
+    #[test]
+    fn caption_omits_only_the_whole_overlapping_passive_row() {
+        let rect = |x, y, w, h| Bounds::new(point(px(x), px(y)), size(px(w), px(h)));
+        let viewport = rect(0., 0., 430., 390.);
+        let mask = Some(rect(315., 0., 115., 32.));
+        assert!(!row_can_paint(rect(35., 15., 300., 24.), viewport, mask));
+        assert!(row_can_paint(rect(35., 15., 240., 24.), viewport, mask));
+        assert!(row_can_paint(rect(35., 60., 300., 24.), viewport, mask));
+        assert!(row_can_paint(rect(35., 15., 300., 24.), viewport, None));
+    }
 
     #[test]
     fn passive_viewport_preserves_the_reading_offset_until_it_needs_clamping() {

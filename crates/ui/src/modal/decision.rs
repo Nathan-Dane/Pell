@@ -6,6 +6,9 @@ use std::{cell::Cell, rc::Rc};
 
 pub(crate) struct DecisionLayout(Rc<Cell<bool>>);
 
+pub(crate) const CLIENT_MARGIN: f32 = 14.;
+const DECISION_WIDTH: f32 = 418.;
+
 fn compact(width: gpui::Pixels) -> bool {
     width <= px(COMPACT_DIALOG_MAX_WIDTH)
 }
@@ -15,14 +18,24 @@ impl DecisionLayout {
         Self(Rc::new(Cell::new(compact(window.viewport_size().width))))
     }
 
+    fn inset(&self, standard: f32) -> f32 {
+        if self.0.get() {
+            COMPACT_DIALOG_INSET
+        } else {
+            standard
+        }
+    }
+
+    pub(crate) fn body_width(&self, window: &Window, p: Palette) -> f32 {
+        let client = window.viewport_size().width.as_f32();
+        let inset = self.inset(surfaces::recipe(p, SurfaceRole::Dialog).geometry.inset);
+        (client - 2. * CLIENT_MARGIN).min(DECISION_WIDTH) - 2. * inset
+    }
+
     pub(crate) fn shell(&self, id: impl Into<ElementId>, p: Palette) -> Stateful<Div> {
         let compact_width = self.0.clone();
         let recipe = surfaces::recipe(p, SurfaceRole::Dialog);
-        let inset = if compact_width.get() {
-            COMPACT_DIALOG_INSET
-        } else {
-            recipe.geometry.inset
-        };
+        let inset = self.inset(recipe.geometry.inset);
         let card = div().on_children_prepainted(move |_, window, _| {
             let next = compact(window.viewport_size().width);
             if compact_width.replace(next) != next {
@@ -31,7 +44,7 @@ impl DecisionLayout {
         });
         surfaces::paint(card.id(id), recipe)
             .w_full()
-            .max_w(px(418.))
+            .max_w(px(DECISION_WIDTH))
             .max_h_full()
             .overflow_hidden()
             .flex()

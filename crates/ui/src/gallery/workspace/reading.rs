@@ -16,6 +16,38 @@ pub(super) fn end_clearance(viewport: Pixels, bottom: Pixels) -> Pixels {
     (viewport - bottom).max(px(0.))
 }
 
+pub(super) fn quick_find_reveal_guide(guide: Pixels, quick_top: Pixels, line: Pixels) -> Pixels {
+    guide.min((quick_top - line).max(px(0.)))
+}
+
+fn reveal_delta(y: Pixels, top: Pixels, bottom: Pixels, line: Option<Pixels>) -> Pixels {
+    let target = line.map_or(top, |line| y.clamp(top, (bottom - line).max(top)));
+    target - y
+}
+
+#[test]
+fn compact_match_reveal_scrolls_only_until_the_whole_line_is_visible() {
+    let (top, bottom, line) = (px(85.), px(225.), Some(px(28.)));
+    assert_eq!(reveal_delta(px(130.), top, bottom, line), px(0.));
+    assert_eq!(reveal_delta(px(210.), top, bottom, line), px(-13.));
+    assert_eq!(reveal_delta(px(75.), top, bottom, line), px(10.));
+}
+
+#[test]
+fn compact_warning_reveal_keeps_a_whole_match_line_above_quick_find() {
+    let compact_height = px(320.);
+    let warning_band = px(50.);
+    let quick_top = super::large::reading_bottom(compact_height - warning_band, Some((5., None)));
+    let line = px(28.);
+    let guide = quick_find_reveal_guide(px(130.), quick_top, line);
+    assert!(guide < px(130.));
+    assert_eq!(guide + line, quick_top);
+    assert_eq!(
+        compact_height - warning_band - end_clearance(compact_height - warning_band, guide),
+        guide
+    );
+}
+
 #[derive(Default)]
 struct Viewport {
     rendered: Option<Rendered>,
@@ -85,7 +117,12 @@ impl Reading {
     }
 
     /// Sibling of the scroller so its paint can use the completed text layouts.
-    pub(super) fn observe(&self, paragraphs: Vec<Paragraph>, guide: Pixels) -> Canvas<()> {
+    pub(super) fn observe(
+        &self,
+        paragraphs: Vec<Paragraph>,
+        guide: Pixels,
+        match_line: Option<Pixels>,
+    ) -> Canvas<()> {
         let scroll = self.scroll.clone();
         let viewport = self.state.clone();
         canvas(
@@ -102,11 +139,17 @@ impl Reading {
                             .layout
                             .position_for_index(offset.saturating_sub(paragraph.source.start))
                     {
-                        let top = scroll.bounds().top();
+                        let bounds = scroll.bounds();
                         let target_y = if offset == 0 {
                             px(0.)
                         } else {
-                            (y + top + guide - at.y).clamp(-scroll.max_offset().y, px(0.))
+                            let delta = reveal_delta(
+                                at.y,
+                                bounds.top() + guide,
+                                bounds.bottom(),
+                                match_line,
+                            );
+                            (y + delta).clamp(-scroll.max_offset().y, px(0.))
                         };
                         // Paint owns a coherent layout snapshot. Apply only if no
                         // scrolling or newer reveal intervenes before delivery.
@@ -169,23 +212,27 @@ impl Scene<'_, '_> {
         let start = text.as_ptr() as usize - body.as_ptr() as usize;
         let source = start..start + text.len();
         let text = StyledText::new(text).with_highlights(
-            self.scene.search.highlights().filter_map(|(hit, current)| {
-                let range = intersect(&source, &hit)?;
-                let tone = if current {
-                    HighlightTone::Cool
-                } else {
-                    HighlightTone::Warm
-                };
-                let colors = self.p.theme.highlight(tone);
-                Some((
-                    range,
-                    HighlightStyle {
-                        color: Some(rgb(colors.foreground.rgb).into()),
-                        background_color: Some(rgb(colors.background.rgb).into()),
-                        ..Default::default()
-                    },
-                ))
-            }),
+            self.scene
+                .search
+                .highlights()
+                .filter(|_| self.shows_document_find())
+                .filter_map(|(hit, current)| {
+                    let range = intersect(&source, &hit)?;
+                    let tone = if current {
+                        HighlightTone::Cool
+                    } else {
+                        HighlightTone::Warm
+                    };
+                    let colors = self.p.theme.highlight(tone);
+                    Some((
+                        range,
+                        HighlightStyle {
+                            color: Some(rgb(colors.foreground.rgb).into()),
+                            background_color: Some(rgb(colors.background.rgb).into()),
+                            ..Default::default()
+                        },
+                    ))
+                }),
         );
         let layout = text.layout().clone();
         (text, Paragraph { source, layout })

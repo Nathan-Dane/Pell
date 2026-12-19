@@ -16,6 +16,7 @@ use gpui::{
     Window, div, prelude::*, px, rgb,
 };
 use pell_design::{
+    CONTROL_HEIGHT,
     appearance::{HighlightTone, SurfaceRole},
     placement::panels::{self, Side},
 };
@@ -72,7 +73,7 @@ pub(super) struct Search {
     pub(super) panel: Panel,
     pub(super) active_side: Side,
     pub(super) reading: super::reading::Reading,
-    id: Option<DocumentId>,
+    pub(super) id: Option<DocumentId>,
     field: Option<Entity<TextField>>,
     reverse: Option<bool>,
     pub(super) suspend_files_sheet: bool,
@@ -85,6 +86,25 @@ impl Search {
         match &self.large {
             Some(large) => large.example.view(),
             None => self.finder.view(),
+        }
+    }
+
+    pub(super) fn open_query(&self) -> Option<(Surface, String)> {
+        let view = self.view();
+        let surface = view.surface();
+        (surface != Surface::Closed).then(|| (surface, view.query().to_owned()))
+    }
+
+    pub(super) fn restore_query(&mut self, surface: Surface, query: &str) -> Option<Effect> {
+        let open = self.finder.view().open_from_reading();
+        let effect = self.finder.activate(open)?;
+        let target = self.finder.view().target();
+        self.finder.set_query(&target, query);
+        if surface == Surface::Results {
+            let results = self.finder.view().results()?;
+            self.finder.activate(results)
+        } else {
+            Some(effect)
         }
     }
 
@@ -211,23 +231,21 @@ impl Search {
         }
     }
 
-    pub(super) fn sheet_focus(&self, current: Option<Key>, reverse: bool) -> Key {
+    pub(super) fn sheet_focus(
+        &self,
+        current: Option<Key>,
+        reverse: bool,
+        footer: impl IntoIterator<Item = Key>,
+    ) -> Key {
         use Control::*;
         let keys: Vec<_> = [Escape, Query, Previous, Next, SearchProgress, Back, Outline]
             .into_iter()
             .chain(self.view().hits().enumerate().map(|(index, _)| Hit(index)))
             .filter(|&key| self.accepts(key))
             .map(Key::from)
+            .chain(footer)
             .collect();
-        let index = keys.iter().position(|key| Some(*key) == current);
-        let index = if reverse {
-            index
-                .and_then(|index| index.checked_sub(1))
-                .unwrap_or(keys.len() - 1)
-        } else {
-            index.map_or(0, |index| (index + 1) % keys.len())
-        };
-        keys[index]
+        super::cycle_focus(&keys, current, reverse)
     }
 
     pub(super) fn report_viewport(&mut self) {
@@ -312,7 +330,7 @@ impl Workspace {
     pub(super) fn bind_finder(&mut self, force: bool, window: &mut Window, cx: &mut Context<Host>) {
         let view = self.documents.view();
         let active = view.active();
-        if !force && self.search.id == active {
+        if view.close_confirmation().is_some() || (!force && self.search.id == active) {
             return;
         }
         if let Some(field) = self.search.field.take() {
@@ -373,8 +391,20 @@ impl Workspace {
         let surface = self.search.view().surface();
         let select_sheet_row = self.search.panel.mode == PanelMode::Sheet
             && matches!(origin, Key::Find(Control::Hit(_)));
-        let effect = self.search.activate(intent, select_sheet_row)?;
+        let mut effect = self.search.activate(intent, select_sheet_row)?;
         let next = self.search.view().surface();
+        if next == Surface::Quick
+            && self.warning_band() > px(0.)
+            && let Some(offset) = effect.reveal
+            && let Some(hit) = self
+                .search
+                .view()
+                .hits()
+                .find(|hit| hit.current && hit.range.start == offset)
+        {
+            // A match starting at a wrap boundary can map to the previous line.
+            effect.reveal = Some(hit.range.end);
+        }
         if self.files_open
             && (next == Surface::Quick || surface == Surface::Quick && next == Surface::Closed)
         {
@@ -558,6 +588,27 @@ impl Scene<'_, '_> {
     }
 
     fn find_input(&self) -> Stateful<Div> {
+        if self.passive {
+            let view = self.scene.search.view();
+            let query = if view.query().is_empty() {
+                copy::FIND_PROMPT
+            } else {
+                view.query()
+            };
+            return surfaces::paint(
+                div().id("workspace-find-query-preview"),
+                surfaces::recipe(self.p, SurfaceRole::Field),
+            )
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .h(px(CONTROL_HEIGHT))
+            .px(px(10.))
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .child(query.to_owned());
+        }
         let field = self.scene.search.field.as_ref().expect("open Find field");
         let empty = self.scene.search.view().query().is_empty();
         TextField::element(
@@ -742,6 +793,16 @@ impl Scene<'_, '_> {
             .min_w(px(28.))
             .px_0()
             .child(Glyph::Close.element());
+        let frame = PanelFrame {
+            side: Side::Trailing,
+            bounds,
+            client_start,
+            content_top: top,
+        };
+        if !self.shows_document_find() {
+            return self.panel(frame, copy::RESULTS.to_owned(), dismiss, div(), window);
+        }
+        let scroll = super::display_scroll(&self.scene.search.panel.scroll, self.passive);
         let hits = view.hits().enumerate().map(|(index, hit)| {
             let kind = if hit.current {
                 ButtonKind::Selected
@@ -783,7 +844,7 @@ impl Scene<'_, '_> {
                 );
             let holder = div().child(row);
             let holder = if self.reveal == Some(Control::Hit(index).into()) {
-                crate::gallery::patterns::reveal_control(holder, 0, &self.scene.search.panel.scroll)
+                crate::gallery::patterns::reveal_control(holder, 0, &scroll)
             } else {
                 holder
             };
@@ -823,22 +884,11 @@ impl Scene<'_, '_> {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .track_scroll(&self.scene.search.panel.scroll)
+                    .track_scroll(&scroll)
                     .children(hits)
                     .when(whole_rows, |rows| rows.child(div().h(px(4.)))),
             );
-        self.panel(
-            PanelFrame {
-                side: Side::Trailing,
-                bounds,
-                client_start,
-                content_top: top,
-            },
-            copy::RESULTS.to_owned(),
-            dismiss,
-            content,
-            window,
-        )
+        self.panel(frame, copy::RESULTS.to_owned(), dismiss, content, window)
     }
 }
 
@@ -873,7 +923,7 @@ fn large_find_routes_progress_and_raw_reveal_through_the_shared_surface() {
     search.panel.update_mode(&narrow);
     assert!(matches!(search.panel.mode, PanelMode::Sheet));
     assert_eq!(
-        search.sheet_focus(Some(Control::Next.into()), false),
+        search.sheet_focus(Some(Control::Next.into()), false, []),
         Control::SearchProgress.into()
     );
     assert!(search.toggle_search(copy::progress::Phase::Searching));
@@ -957,6 +1007,71 @@ fn compact_commit_highlights_only_the_selected_same_line_match_and_cancel_restor
 }
 
 #[test]
+fn next_match_with_backup_warning_reveals_past_the_wrap_boundary() {
+    let mut scene = Workspace::with_focus(Default::default());
+    let row = scene.documents.view().rows()[0];
+    scene.search.id = Some(row.id);
+    scene.search.finder.bind(row.find_document());
+    let open = scene.search.view().open_from_reading();
+    scene.search.finder.activate(open).expect("open Quick Find");
+    let target = scene.search.view().target();
+    assert!(scene.search.finder.set_query(&target, "harbor"));
+    let first = scene.search.view().next().expect("first harbor match");
+    scene
+        .search
+        .finder
+        .activate(first)
+        .expect("select first match");
+    let fail = scene
+        .documents
+        .view()
+        .fail_checkpoint()
+        .expect("fail local backup");
+    assert!(scene.change(Action::Checkpoint(fail), Key::FailCheckpoint));
+
+    let next = scene.search.view().next().expect("second harbor match");
+    let effect = scene
+        .activate_find(Control::Next.into(), next)
+        .expect("move to second match");
+    let hit = scene.search.view().hits().nth(1).expect("second match");
+    assert!(hit.current);
+    assert_eq!(effect.reveal, Some(hit.range.end));
+    assert_eq!(scene.search.view().query(), "harbor");
+}
+
+#[test]
+fn restored_quit_query_searches_the_fallback_document() {
+    let mut search = Search::new();
+    search.finder.bind(copy::HARBOR_NOTES);
+    let open = search.view().open_from_reading();
+    search.finder.activate(open).expect("open Quick Find");
+    let target = search.view().target();
+    assert!(search.finder.set_query(&target, "tide"));
+    let next = search.view().next().expect("match in original document");
+    search.finder.activate(next).expect("select original match");
+    let results = search.view().results().expect("Results command");
+    search.finder.activate(results).expect("open Results");
+    let (surface, query) = search.open_query().expect("query before quitting");
+
+    search.finder.bind(Document {
+        text: "Low tide",
+        outline: &[],
+    });
+    let effect = search
+        .restore_query(surface, &query)
+        .expect("restore Results query");
+    assert_eq!(effect.focus, Some(Focus::ResultsQuery));
+    assert_eq!(search.view().query(), "tide");
+    let hit = search
+        .view()
+        .hits()
+        .next()
+        .expect("match in fallback document");
+    assert_eq!(hit.range, 4..8);
+    assert!(!hit.current);
+}
+
+#[test]
 fn results_reflow_keeps_the_query_and_saved_widths_as_panels_take_turns() {
     let mut search = Search::new();
     search.id = Some(DocumentId::HarborNotes);
@@ -982,7 +1097,7 @@ fn results_reflow_keeps_the_query_and_saved_widths_as_panels_take_turns() {
     assert_eq!(narrow.sheet.expect("Results sheet").side, Side::Trailing);
     search.panel.update_mode(&narrow);
     assert_eq!(
-        search.sheet_focus(Some(Control::Escape.into()), false),
+        search.sheet_focus(Some(Control::Escape.into()), false, []),
         Control::Query.into()
     );
     assert!(!search.accepts(Control::Open));

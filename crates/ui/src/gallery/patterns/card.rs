@@ -151,22 +151,13 @@ impl Host {
                     .max_w(width)
                     .role(role)
                     .aria_label(view.title)
-                    .aria_description(view.message)
+                    .when(!view.message.is_empty(), |shell| {
+                        shell.aria_description(view.message)
+                    })
                     .a11y_synthetic_children(|b| b.parent_node().set_modal())
                     .child(content.title())
                     .children(content.body(comparing && wide))
-                    .children(
-                        view.choices
-                            .iter()
-                            .enumerate()
-                            .find(|(_, choice)| conflict_simulation(choice.decision.id()))
-                            .map(|(slot, choice)| {
-                                div()
-                                    .flex()
-                                    .flex_none()
-                                    .child(content.action(slot, choice, available, false))
-                            }),
-                    )
+                    .children(content.simulations())
                     .child(content.footer()),
             )
     }
@@ -209,7 +200,7 @@ fn attention_mark(state: State, has_error: bool, p: Palette) -> (&'static str, u
         Recovery | Empty if !has_error => ("\u{21b6}", p.accent),
         Restored(_) => ("\u{21b6}", p.accent),
         Comparison { .. } => ("\u{21c4}", p.accent),
-        CopyName { .. } | KeptBoth | KeptDisk | KeptEdits => ("\u{25a4}", p.accent),
+        CopyName { .. } | SavingCopy | KeptBoth | KeptDisk | KeptEdits => ("\u{25a4}", p.accent),
         SavedCopy | LeaveCompleted(_) => ("\u{2713}", p.accent),
         ConfirmDiscard(_)
         | ConfirmUseDisk { .. }
@@ -219,7 +210,8 @@ fn attention_mark(state: State, has_error: bool, p: Palette) -> (&'static str, u
         | Missing
         | StaleCopy
         | StaleComparison
-        | ModifiedAfterSave => ("!", p.danger),
+        | ModifiedAfterSave
+        | ReviewNewerEdits(_) => ("!", p.danger),
         _ => ("!", p.quiet),
     }
 }
@@ -286,6 +278,20 @@ impl Card<'_, '_> {
                     .flex_none()
                     .text_color(rgb(self.p.quiet))
                     .child(gpui::text!(id = "pending-action", action))
+                    .into_any_element(),
+            );
+        }
+        if let Some(result) = &self.view.save_result {
+            elements.push(
+                div()
+                    .flex_none()
+                    .text_size(px(pell_design::LABEL_SIZE))
+                    .text_color(rgb(self.p.quiet))
+                    .child(feedback_line(
+                        result.clone(),
+                        result.clone(),
+                        self.gallery.announce,
+                    ))
                     .into_any_element(),
             );
         }
@@ -594,6 +600,22 @@ impl Card<'_, '_> {
             .ceil()
     }
 
+    fn simulations(&self) -> Option<Div> {
+        let mut actions = self
+            .view
+            .choices
+            .iter()
+            .enumerate()
+            .filter(|(_, choice)| gallery_simulation(choice.decision.id()))
+            .peekable();
+        actions.peek()?;
+        Some(
+            div().flex().flex_none().flex_wrap().gap(px(7.)).children(
+                actions.map(|(slot, choice)| self.action(slot, choice, self.width, false)),
+            ),
+        )
+    }
+
     fn footer(&self) -> Div {
         let mut actions = self.view.choices.iter().enumerate().filter(|(_, c)| {
             let action = c.decision.id();
@@ -601,7 +623,7 @@ impl Card<'_, '_> {
                 && draft_action(action).is_none()
                 && !self.is_comparison_resolution(action)
                 && !file_state_body_action(action)
-                && !conflict_simulation(action)
+                && !gallery_simulation(action)
         });
         let (slot, exit) = actions.next().expect("safe exit");
         decision::footer(
@@ -733,10 +755,14 @@ fn file_state_body_action(action: Action) -> bool {
     matches!(action, Action::AlternateLocation | Action::SimulateEdit)
 }
 
-fn conflict_simulation(action: Action) -> bool {
+fn gallery_simulation(action: Action) -> bool {
     matches!(
         action,
-        Action::SimulateCheckpoint | Action::SimulateDiskChange
+        Action::SimulateCheckpoint
+            | Action::SimulateDiskChange
+            | Action::ToggleStagedSaves
+            | Action::AdvanceEdit
+            | Action::FinishSave
     )
 }
 
@@ -877,6 +903,9 @@ fn choice_kind(action: Action) -> ButtonKind {
         | Action::SimulateCheckpoint
         | Action::SimulateDiskChange
         | Action::SimulateEdit
+        | Action::ToggleStagedSaves
+        | Action::AdvanceEdit
+        | Action::FinishSave
         | Action::Back
         | Action::KeepOne
         | Action::UseDisk
@@ -936,16 +965,22 @@ fn failure_line(error: &'static str, announce: bool) -> Stateful<Div> {
     feedback_line(error, error, announce)
 }
 
-fn feedback_line(text: &'static str, detail: &'static str, announce: bool) -> Stateful<Div> {
+fn feedback_line(
+    text: impl Into<gpui::SharedString>,
+    detail: impl Into<gpui::SharedString>,
+    announce: bool,
+) -> Stateful<Div> {
     let line = div().id("failure");
+    let text = text.into();
     if announce {
+        let detail = detail.into();
         line.role(Role::Status)
-            .aria_label(detail)
+            .aria_label(detail.clone())
             .aria_value(detail)
             .a11y_synthetic_children(|b| {
                 b.parent_node().set_live(gpui::accesskit::Live::Polite);
             })
-            .child(gpui::Text::new_inaccessible(text.into()))
+            .child(gpui::Text::new_inaccessible(text))
     } else {
         line.child(gpui::text!(id = "error", text))
     }

@@ -706,6 +706,139 @@ fn interrupted_leave_keeps_earlier_saved_destinations_occupied_after_back() {
 }
 
 #[test]
+fn staged_leave_failure_retries_the_captured_name_and_retires_old_completions() {
+    use Action::*;
+    let mut example = launch(State::LeaveStart);
+    choose(&mut example, ToggleStagedSaves);
+    let close = leave_request(&example, "Close note");
+    choose(&mut example, close);
+    choose(&mut example, SaveAs);
+    let naming = example.view().expect("naming");
+    let submit = decision(&naming, SaveCopy);
+    assert!(example.submit_copy(submit, "North pier.md"));
+    let saving = example.view().expect("saving");
+    assert_eq!(saving.state, State::SavingCopy);
+    assert_eq!(saving.title, "Saving copy…");
+    assert_eq!(saving.pending_action, Some("Next · Close"));
+    assert_eq!(ids(&saving), [Cancel, AdvanceEdit, FinishSave]);
+    assert!(!example.submit_copy(submit, "Another copy.md"));
+    choose(&mut example, FinishSave);
+    let failed = example.view().expect("failure");
+    assert_eq!(failed.state, State::SaveFailed);
+    assert_eq!(failed.destination, saving.destination);
+    assert_eq!(failed.preferred_focus, SaveAs);
+    assert_eq!(
+        failed
+            .choices
+            .iter()
+            .find(|c| c.decision.id() == SaveAs)
+            .unwrap()
+            .label,
+        "Retry"
+    );
+    choose(&mut example, SaveAs);
+    let retry = example.view().expect("retry in flight");
+    assert_eq!(retry.state, State::SavingCopy);
+    assert_eq!(retry.destination, saving.destination);
+    assert!(!example.activate(decision(&saving, FinishSave)));
+    choose(&mut example, FinishSave);
+    assert_eq!(
+        example.view().expect("second failure").destination,
+        failed.destination
+    );
+}
+
+fn leave_request(example: &Example, label: &str) -> Action {
+    example
+        .view()
+        .expect("leave launcher")
+        .choices
+        .into_iter()
+        .find(|choice| choice.label == label)
+        .expect("leave request")
+        .decision
+        .id()
+}
+
+fn staged_writable_copy(label: &str) -> (Example, Action) {
+    use Action::*;
+    let mut example = launch(State::LeaveStart);
+    choose(&mut example, ToggleStagedSaves);
+    let request = leave_request(&example, label);
+    choose(&mut example, request);
+    choose(&mut example, SaveAs);
+    name_copy(&mut example, "North pier.md");
+    choose(&mut example, FinishSave);
+    choose(&mut example, AlternateLocation);
+    name_copy(&mut example, "North pier.md");
+    (example, request)
+}
+
+#[test]
+fn staged_leave_with_newer_edits_requires_a_fresh_decision() {
+    use Action::*;
+    let (mut example, RequestLeave(leave)) = staged_writable_copy("Close note") else {
+        panic!("close must request leave");
+    };
+    let saving = example.view().expect("saving");
+    choose(&mut example, AdvanceEdit);
+    let advanced = example.view().expect("saving earlier revision");
+    assert_eq!(advanced.destination, saving.destination);
+    assert_eq!(advanced.pending_action, saving.pending_action);
+    assert!(!example.activate(decision(&saving, FinishSave)));
+    choose(&mut example, FinishSave);
+    let review = example.view().expect("fresh decision");
+    assert_eq!(review.state, State::ReviewNewerEdits(leave));
+    assert_eq!(review.preferred_focus, Cancel);
+    assert_eq!(ids(&review), [Cancel, SaveAs]);
+    assert_eq!(review.pending_action, Some("Closing the note is paused"));
+    assert_eq!(
+        review.save_result.as_deref(),
+        Some("Copy saved as North pier.md. Newer edits are unsaved.")
+    );
+
+    choose(&mut example, SaveAs);
+    name_copy(&mut example, "South pier.md");
+    let changed = example.view().expect("new save attempt");
+    assert_eq!(changed.state, State::SavingCopy);
+    assert_eq!(changed.save_result, None);
+    assert!(!example.activate(decision(&advanced, FinishSave)));
+    choose(&mut example, Cancel);
+    assert!(!example.activate(decision(&changed, FinishSave)));
+    assert_eq!(
+        example.view().expect("pending").state,
+        State::LeavePending(leave)
+    );
+    choose(&mut example, Cancel);
+    let RequestLeave(open) = leave_request(&example, "Open Tide log.md") else {
+        panic!("open must request leave");
+    };
+    choose(&mut example, RequestLeave(open));
+    assert!(!example.activate(decision(&changed, FinishSave)));
+    assert_eq!(
+        example.view().expect("new intent").state,
+        State::LeavePending(open)
+    );
+}
+
+#[test]
+fn unchanged_staged_copy_continues_the_captured_intent_once() {
+    for label in ["New note", "Open Tide log.md", "Close note"] {
+        let (mut example, Action::RequestLeave(leave)) = staged_writable_copy(label) else {
+            panic!("launcher choice must request leave");
+        };
+        choose(&mut example, Action::FinishSave);
+        let completed = example.view().expect("completed");
+        assert_eq!(completed.state, State::LeaveCompleted(leave));
+        assert_eq!(ids(&completed), [Action::Done]);
+        assert_eq!(
+            completed.save_result.as_deref(),
+            Some("Copy saved as North pier.md.")
+        );
+    }
+}
+
+#[test]
 fn duplicate_titles_are_distinct_and_only_fresh_confirmation_removes_one() {
     use Action::*;
     let mut example = Example::new(Sample::Recovery);

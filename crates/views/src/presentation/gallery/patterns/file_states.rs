@@ -77,6 +77,14 @@ impl Leave {
             Self::Close => "Next · Close note",
         }
     }
+
+    fn next_during_save(self) -> &'static str {
+        match self {
+            Self::New => "Next · New",
+            Self::Open => "Next · Open",
+            Self::Close => "Next · Close",
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -107,6 +115,14 @@ pub(super) struct CopyWorkflow {
     pub pending_revision: Option<u64>,
     saved_revision: Option<u64>,
     pub leave: Option<Leave>,
+    pub flight: Option<CopyFlight>,
+}
+
+pub(super) struct CopyFlight {
+    location: Location,
+    name: String,
+    revision: u64,
+    leave: Leave,
 }
 
 impl CopyWorkflow {
@@ -120,6 +136,7 @@ impl CopyWorkflow {
             pending_revision: None,
             saved_revision: None,
             leave: None,
+            flight: None,
         }
     }
 
@@ -137,7 +154,10 @@ impl CopyWorkflow {
         match state {
             State::LeaveStart | State::LeaveCompleted(_) => None,
             State::SavedCopy => Some(leave.next()),
-            State::StaleCopy | State::ModifiedAfterSave => Some(leave.paused()),
+            State::SavingCopy => Some(leave.next_during_save()),
+            State::StaleCopy | State::ModifiedAfterSave | State::ReviewNewerEdits(_) => {
+                Some(leave.paused())
+            }
             State::ConfirmCopyReplacement if self.pending_revision != Some(self.revision) => {
                 Some(leave.paused())
             }
@@ -178,25 +198,62 @@ impl Example {
     }
 
     pub(super) fn attempt_copy(&mut self) -> State {
-        if self.copy.location == Location::Original
-            && matches!(
-                self.sample,
-                GallerySample::Existing(Sample::SaveFailed) | GallerySample::InterruptedLeave
-            )
-        {
-            self.copy.failed_name.clone_from(&self.copy.name);
-            State::SaveFailed
+        self.copy.saved_revision = None;
+        if self.copy_will_fail() {
+            self.write_copy()
         } else if self.copy.location.is_occupied(&self.copy.name)
             || self.saved_destinations.contains(&self.copy.target_key())
         {
             self.copy.pending_revision = Some(self.copy.revision);
             State::ConfirmCopyReplacement
         } else {
+            self.write_copy()
+        }
+    }
+
+    fn copy_will_fail(&self) -> bool {
+        self.copy.location == Location::Original
+            && matches!(
+                self.sample,
+                GallerySample::Existing(Sample::SaveFailed) | GallerySample::InterruptedLeave
+            )
+    }
+
+    pub(super) fn write_copy(&mut self) -> State {
+        if self.staged_saves {
+            self.copy.pending_revision = None;
+            self.copy.flight = Some(CopyFlight {
+                location: self.copy.location,
+                name: self.copy.name.clone(),
+                revision: self.copy.revision,
+                leave: self.copy.leave.expect("staged leave"),
+            });
+            State::SavingCopy
+        } else if self.copy_will_fail() {
+            self.copy.failed_name.clone_from(&self.copy.name);
+            State::SaveFailed
+        } else {
             self.record_copy()
         }
     }
 
-    pub(super) fn record_copy(&mut self) -> State {
+    pub(super) fn finish_copy(&mut self) -> State {
+        let flight = self.copy.flight.take().expect("displayed save attempt");
+        if flight.location == Location::Original {
+            self.copy.failed_name = flight.name;
+            return State::SaveFailed;
+        }
+        self.saved_destinations
+            .insert((flight.location, flight.name.to_ascii_lowercase()));
+        self.copy.saved_revision = Some(flight.revision);
+        if self.copy.revision == flight.revision {
+            State::LeaveCompleted(flight.leave)
+        } else {
+            State::ReviewNewerEdits(flight.leave)
+        }
+    }
+
+    fn record_copy(&mut self) -> State {
         self.saved_destinations.insert(self.copy.target_key());
         self.copy.record_receipt();
         if self.uses_save_as() {
@@ -223,10 +280,13 @@ impl Example {
                 view.add(generation, AlternateLocation, ALTERNATE, ALTERNATE);
                 view.add(generation, SaveAs, copy::RETRY, copy::RETRY_SAVE);
             }
-            State::Missing | State::LeavePending(_) => {
+            State::Missing | State::LeavePending(_) | State::ReviewNewerEdits(_) => {
                 if state == State::Missing {
                     view.destination =
                         Some(format!("{} / {}", Location::Original.path(), copy::NAME));
+                }
+                if matches!(state, State::ReviewNewerEdits(_)) {
+                    view.save_result = Some(copy::copy_saved_with_newer_edits(&self.copy.name));
                 }
                 view.add(generation, Cancel, en::CANCEL, copy::KEEP_EDITING);
                 view.add(generation, SaveAs, SAVE_AS, SAVE_AS);
@@ -241,6 +301,24 @@ impl Example {
                         leave.label(),
                     );
                 }
+                let label = if self.staged_saves {
+                    copy::IMMEDIATE_SAVES
+                } else {
+                    copy::STAGE_SAVES
+                };
+                view.add(generation, ToggleStagedSaves, label, label);
+            }
+            State::SavingCopy => {
+                let flight = self.copy.flight.as_ref().expect("displayed save attempt");
+                view.destination = Some(format!("{} / {}", flight.location.path(), flight.name));
+                view.add(generation, Cancel, en::CANCEL, en::CANCEL);
+                view.add(
+                    generation,
+                    AdvanceEdit,
+                    copy::ADVANCE_EDIT,
+                    copy::ADVANCE_EDIT,
+                );
+                view.add(generation, FinishSave, copy::FINISH_SAVE, copy::FINISH_SAVE);
             }
             State::ConfirmCopyReplacement | State::StaleCopy => {
                 view.destination = Some(self.copy.target());
@@ -261,6 +339,9 @@ impl Example {
             }
             State::SavedCopy | State::ModifiedAfterSave | State::LeaveCompleted(_) => {
                 view.destination = Some(self.copy.target());
+                if self.staged_saves && matches!(state, State::LeaveCompleted(_)) {
+                    view.save_result = Some(copy::copy_saved(&self.copy.name));
+                }
                 if view.preferred_focus == Back {
                     view.add(generation, Back, copy::BACK, copy::BACK);
                 } else {

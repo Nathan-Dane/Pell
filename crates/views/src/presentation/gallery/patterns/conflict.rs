@@ -40,7 +40,7 @@ pub struct Version {
 
 impl Version {
     pub fn accessible_name(&self) -> String {
-        format!("{}. {}", self.label, self.text)
+        format!("{}. {}. {}", self.label, self.detail, self.text)
     }
 
     pub fn accessible_changes(&self) -> String {

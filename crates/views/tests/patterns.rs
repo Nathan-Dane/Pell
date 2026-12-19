@@ -62,11 +62,17 @@ fn conflict_compares_two_labelled_versions_with_separate_changed_ranges() {
     let [disk, edited] = comparison.versions else {
         panic!("expected two versions");
     };
-    for (version, label, expected_changes) in [
-        (disk, "On disk", &["Twelve", "west", "dawn"][..]),
+    for (version, label, detail, expected_changes) in [
+        (
+            disk,
+            "On disk",
+            "Newer file · 09:40",
+            &["Twelve", "west", "dawn"][..],
+        ),
         (
             edited,
             "Your edits",
+            "This window · Unsaved · 09:42",
             &["Fifteen", "east", "noon", "Bring the field guide."][..],
         ),
     ] {
@@ -79,6 +85,7 @@ fn conflict_compares_two_labelled_versions_with_separate_changed_ranges() {
         );
         let name = version.accessible_name();
         assert!(name.starts_with(label));
+        assert!(name.contains(detail));
         assert!(name.ends_with(version.text));
         let changes: Vec<_> = version
             .changed
@@ -116,7 +123,15 @@ fn save_a_copy_keeps_both_versions_only_after_submission() {
         let result = example.view().expect("both versions kept");
         assert_eq!(result.state, State::KeptBoth);
         assert_eq!(result.file_name, naming.file_name);
-        assert_eq!(result.versions.len(), 2);
+        let [disk, edited] = result.versions else {
+            panic!("expected both versions in the outcome");
+        };
+        assert!(disk.accessible_name().contains("Newer file · 09:40"));
+        assert!(
+            edited
+                .accessible_name()
+                .contains("This window · Unsaved · 09:42")
+        );
         choose(&mut example, Done);
         assert!(example.view().is_none());
     }

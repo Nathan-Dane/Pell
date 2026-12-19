@@ -3,7 +3,7 @@ use super::{
     glyph::{DOCUMENT_WIDTH, Glyph},
 };
 use crate::gallery::patterns::reveal_control;
-use crate::{Palette, controls, island, surfaces};
+use crate::{ButtonKind, Palette, controls, island, surfaces};
 use gpui::{
     Context, Div, FontWeight, KeyDownEvent, Pixels, Render, Role, Size, Stateful, Window, div,
     prelude::*, px, rgb,

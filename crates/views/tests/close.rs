@@ -80,7 +80,7 @@ fn repeated_close_shares_one_decision_and_cancel_retires_it() {
     assert_eq!(first.title(false), "Discard unsaved changes?");
     assert_eq!(
         p.close_item(&first),
-        Some(("Sample note".into(), "Unsaved changes", None))
+        Some(("Sample note".into(), "Unsaved edits", None))
     );
     let repeat = p.request_close().expect("still dirty");
     assert_eq!(repeat.id(), first.id());
@@ -103,7 +103,7 @@ fn new_keeps_the_untitled_item_and_ignores_close_answers() {
     assert_eq!(request.title(true), "Save before starting a new note?");
     assert_eq!(
         p.close_item(&request),
-        Some(("Untitled".into(), "Unsaved changes", None))
+        Some(("Untitled".into(), "Unsaved edits", None))
     );
     assert!(!p.answer_close(&request, Discard));
     assert!(p.answer_new(&request, Discard));
@@ -138,7 +138,7 @@ fn close_identifies_a_temporary_copy() {
     let request = p.request_close().expect("dirty copy");
     assert_eq!(
         p.close_item(&request),
-        Some(("Copy".into(), "Temporary copy · Unsaved changes", None))
+        Some(("Copy".into(), "Temporary copy · Unsaved edits", None))
     );
 }
 
@@ -164,7 +164,7 @@ fn open_shows_the_current_path_and_keeps_the_staged_destination() {
     assert_eq!(request.title(true), "Save before opening another file?");
     assert_eq!(
         p.close_item(&request),
-        Some((filename, "Unsaved changes", Some(path.as_path())))
+        Some((filename, "Unsaved edits", Some(path.as_path())))
     );
     assert!(matches!(
         Decision::start(&mut p, Continuation::Close),
@@ -188,7 +188,7 @@ fn new_retains_a_short_relative_filename_and_its_native_path() {
     let request = p.request_new().expect("dirty document");
     assert_eq!(
         p.close_item(&request),
-        Some(("agenda.md".into(), "Unsaved changes", Some(path.as_path())))
+        Some(("agenda.md".into(), "Unsaved edits", Some(path.as_path())))
     );
 }
 
@@ -208,7 +208,7 @@ fn leave_identity_preserves_a_long_stem_tail_and_extension() {
         let request = p.request_close().expect("dirty document");
         assert_eq!(
             p.close_item(&request),
-            Some((filename, "Unsaved changes", Some(path.as_path())))
+            Some((filename, "Unsaved edits", Some(path.as_path())))
         );
     }
 }
@@ -220,6 +220,11 @@ fn editable_leave_without_save_asks_about_discard() {
     let close = p.request_close().expect("dirty untitled");
     assert_eq!(close.title(false), "Discard unsaved changes?");
     assert_eq!(close.title(true), "Save before closing?");
+    assert_eq!(close.summary(false), close.warning());
+    assert_eq!(
+        close.summary(true),
+        "Discarded edits cannot be recovered. Save As creates a new file."
+    );
     assert!(!p.answer_close(&close, Cancel));
 
     let new = p.request_new().expect("still dirty");

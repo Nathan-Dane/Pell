@@ -65,6 +65,14 @@ impl CloseRequest {
     pub fn warning(&self) -> &'static str {
         en::CLOSE_WARNING
     }
+
+    pub fn summary(&self, can_save: bool) -> &'static str {
+        if can_save {
+            en::LEAVE_SAVE_WARNING
+        } else {
+            self.warning()
+        }
+    }
     pub const CANCEL: &str = en::CANCEL;
     pub const DISCARD: &str = en::DISCARD;
     pub const SCROLL_DETAILS: &str = en::SCROLL_LEAVE_DETAILS;

@@ -10,6 +10,7 @@ use pell_views::operations::{FileMenu, FileScope};
 use std::rc::Rc;
 
 pub(super) mod decision;
+pub(super) mod filename;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Escape {

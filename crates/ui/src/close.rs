@@ -1,6 +1,9 @@
 use super::{
     ButtonKind, Host, Palette, Screen, application, button,
-    modal::decision::{self, DecisionLayout},
+    modal::{
+        decision::{self, DecisionLayout},
+        filename::{self, Preview},
+    },
     surfaces,
 };
 use gpui::{
@@ -12,7 +15,11 @@ use pell_views::operations::{
     Continuation, Decision, FileCommand, FileKind, FilePhase, Transition,
 };
 use pell_views::presentation::{CloseAnswer, CloseRequest, files::labels};
-use std::{cell::Cell, path::PathBuf, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    path::PathBuf,
+    rc::Rc,
+};
 
 const DETAIL_LINE: f32 = 18.;
 const DETAIL_LINES: f32 = 3.;
@@ -20,6 +27,21 @@ const DETAIL_LINES: f32 = 3.;
 fn detail_offset(offset: Pixels, lines: f32, limit: Pixels) -> Pixels {
     let line = (offset.as_f32() / DETAIL_LINE).round();
     px((line + lines) * DETAIL_LINE).clamp(-limit, px(0.))
+}
+
+fn wheel_offset(offset: Pixels, total: f32, limit: Pixels) -> (Pixels, f32) {
+    let steps = (total / DETAIL_LINE).trunc();
+    let next = if steps == 0. {
+        offset
+    } else {
+        detail_offset(offset, steps, limit)
+    };
+    let remainder = if next == px(0.) && total > 0. || next == -limit && total < 0. {
+        0.
+    } else {
+        total - steps * DETAIL_LINE
+    };
+    (next, remainder)
 }
 
 pub(super) struct Dialog {
@@ -31,6 +53,7 @@ pub(super) struct Dialog {
     details: ScrollHandle,
     wheel_remainder: Rc<Cell<f32>>,
     layout: DecisionLayout,
+    preview: Rc<RefCell<Option<(Pixels, Preview)>>>,
 }
 
 fn glyph(size: f32, ink: Hsla, strokes: &'static [&'static [(f32, f32)]]) -> impl IntoElement {
@@ -133,6 +156,7 @@ impl Host {
             details: ScrollHandle::new(),
             wheel_remainder: Rc::new(Cell::new(0.)),
             layout: DecisionLayout::new(window),
+            preview: Rc::default(),
         });
         window.focus(&dialog.cancel, cx);
         cx.notify();
@@ -190,8 +214,12 @@ impl Host {
     ) -> Stateful<Div> {
         let decision = self.file_lifecycle.decision().expect("active confirmation");
         let request = decision.request();
-        let warning = decision.warning();
-        let details_overflow = dialog.details.max_offset().y > px(0.);
+        let details_overflow = dialog
+            .preview
+            .borrow()
+            .as_ref()
+            .is_some_and(|(_, p)| p.details)
+            && dialog.details.max_offset().y > px(0.);
         let source = self.screen.file_source();
         let scope = self.file_scope();
         let can_save = self.files.is_some()
@@ -199,6 +227,7 @@ impl Host {
                 .target(scope)
                 .allows(FileCommand::SaveAs, source, scope);
         let title = request.title(can_save);
+        let summary = request.summary(can_save);
         let details = dialog.details.clone();
         let wheel_remainder = dialog.wheel_remainder.clone();
         let answer_button = |id: &'static str, label: &'static str, answer| {
@@ -270,7 +299,7 @@ impl Host {
             .child(decision::scrim())
             .role(Role::AlertDialog)
             .aria_label(title)
-            .aria_description(warning)
+            .aria_description(summary)
             .when(details_overflow, |el| {
                 el.aria_keyshortcuts("PageUp PageDown Home End")
             })
@@ -283,7 +312,7 @@ impl Host {
                         if escape == super::modal::Escape::Fresh {
                             host.answer_close(&request, CloseAnswer::Cancel, window, cx);
                         }
-                    } else if !event.keystroke.modifiers.modified() {
+                    } else if details_overflow && !event.keystroke.modifiers.modified() {
                         let limit = details.max_offset().y;
                         if limit == px(0.) {
                             return;
@@ -311,8 +340,8 @@ impl Host {
                     .child(decision::attention_heading(
                         p,
                         title,
-                        warning,
-                        can_save.then_some(labels::HINT),
+                        summary,
+                        None,
                         glyph(
                             24.,
                             surfaces::color(p.theme.warning()),
@@ -339,43 +368,92 @@ fn affected_item(p: Palette, dialog: &Dialog, details_overflow: bool) -> Statefu
         .and_then(std::path::Path::parent)
         .filter(|path| !path.as_os_str().is_empty())
         .map(|path| path.display().to_string());
-    let layout_scroll = dialog.details.clone();
-    let wheel_scroll = dialog.details.clone();
-    let wheel_remainder = dialog.wheel_remainder.clone();
-    let text = div()
-        .on_children_prepainted(move |_, window, _| {
-            if (layout_scroll.max_offset().y > px(0.)) != details_overflow {
-                window.request_animation_frame();
+    let extension = path
+        .as_ref()
+        .and_then(|path| path.extension())
+        .map(|extension| extension.to_string_lossy().into_owned());
+    let preview = dialog.preview.borrow().as_ref().map_or_else(
+        || {
+            Preview::new(
+                name,
+                extension.as_deref(),
+                parent.as_deref(),
+                state,
+                40.,
+                |text, _| text.chars().count() as f32,
+            )
+        },
+        |(_, preview)| preview.clone(),
+    );
+    let preview_cache = dialog.preview.clone();
+    let preview_name = name.clone();
+    let state = *state;
+    let pinned = div()
+        .on_children_prepainted(move |children, window, _| {
+            let Some(first) = children.first() else {
+                return;
+            };
+            let width = first.size.width;
+            if preview_cache
+                .borrow()
+                .as_ref()
+                .is_some_and(|(previous, _)| *previous == width)
+            {
+                return;
             }
+            let fitted = Preview::new(
+                &preview_name,
+                extension.as_deref(),
+                parent.as_deref(),
+                state,
+                (width.as_f32() - 1.).max(0.),
+                |text, bold| filename::measure(window, text, bold),
+            );
+            *preview_cache.borrow_mut() = Some((width, fitted));
+            window.request_animation_frame();
         })
-        .id("leave-details")
         .flex()
         .flex_col()
         .w_full()
-        .max_h(px(DETAIL_LINES * DETAIL_LINE))
-        .overflow_hidden()
-        .track_scroll(&dialog.details)
+        .child(
+            div()
+                .w_full()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_size(px(14.))
+                .line_height(px(DETAIL_LINE))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(gpui::Text::new_inaccessible(preview.name.into())),
+        )
+        .child(
+            div()
+                .mt(px(2.))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_size(px(12.))
+                .line_height(px(DETAIL_LINE))
+                .text_color(rgb(p.quiet))
+                .child(gpui::Text::new_inaccessible(preview.origin.into())),
+        );
+    let layout_scroll = dialog.details.clone();
+    let wheel_scroll = dialog.details.clone();
+    let wheel_remainder = dialog.wheel_remainder.clone();
+
+    surfaces::paint(div(), surfaces::recipe(p, SurfaceRole::Card))
+        .id("affected-document")
+        .role(Role::Group)
+        .aria_label(accessible_name.clone())
+        .aria_description(state)
         .on_scroll(move |event, window, cx| {
             let limit = wheel_scroll.max_offset().y;
-            if limit == px(0.) {
+            if !details_overflow || limit == px(0.) {
                 return;
             }
             // Accumulate trackpad input, but move in full lines so neither
             // edge of the capped viewport cuts through the text.
             let delta = event.delta.pixel_delta(px(DETAIL_LINE)).y.as_f32();
-            let total = wheel_remainder.get() + delta;
-            let steps = (total / DETAIL_LINE).trunc();
             let offset = wheel_scroll.offset().y;
-            let next = if steps == 0. {
-                offset
-            } else {
-                detail_offset(offset, steps, limit)
-            };
-            let remainder = if next == px(0.) && total > 0. || next == -limit && total < 0. {
-                0.
-            } else {
-                total - steps * DETAIL_LINE
-            };
+            let (next, remainder) = wheel_offset(offset, wheel_remainder.get() + delta, limit);
             wheel_remainder.set(remainder);
             if next != offset {
                 wheel_scroll.set_offset(point(px(0.), next));
@@ -383,30 +461,6 @@ fn affected_item(p: Palette, dialog: &Dialog, details_overflow: bool) -> Statefu
             }
             cx.stop_propagation();
         })
-        .whitespace_normal()
-        .line_height(px(DETAIL_LINE))
-        .child(
-            div()
-                .flex_none()
-                .text_size(px(14.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(gpui::Text::new_inaccessible(name.clone().into())),
-        )
-        .when_some(parent, |el, parent| {
-            el.child(
-                div()
-                    .flex_none()
-                    .text_size(px(12.))
-                    .text_color(rgb(p.quiet))
-                    .child(gpui::Text::new_inaccessible(parent.into())),
-            )
-        });
-
-    surfaces::paint(div(), surfaces::recipe(p, SurfaceRole::Card))
-        .id("affected-document")
-        .role(Role::Group)
-        .aria_label(accessible_name)
-        .aria_description(*state)
         .flex()
         .flex_none()
         .items_center()
@@ -435,14 +489,40 @@ fn affected_item(p: Palette, dialog: &Dialog, details_overflow: bool) -> Statefu
                 .flex_col()
                 .flex_1()
                 .min_w_0()
-                .child(text)
-                .child(
-                    div()
-                        .text_size(px(12.))
+                .child(pinned)
+                .when(preview.details, |column| {
+                    let text = div()
+                        .on_children_prepainted(move |_, window, _| {
+                            if (layout_scroll.max_offset().y > px(0.)) != details_overflow {
+                                window.request_animation_frame();
+                            }
+                        })
+                        .id("leave-details")
+                        .flex()
+                        .flex_col()
+                        .w_full()
+                        .mt_1()
+                        .max_h(px(DETAIL_LINES * DETAIL_LINE))
+                        .overflow_hidden()
+                        .track_scroll(&dialog.details)
+                        .whitespace_normal()
                         .line_height(px(DETAIL_LINE))
+                        .text_size(px(12.))
                         .text_color(rgb(p.quiet))
-                        .child(gpui::Text::new_inaccessible((*state).into())),
-                )
+                        .child(
+                            div()
+                                .flex_none()
+                                .child(gpui::Text::new_inaccessible(name.clone().into())),
+                        )
+                        .when(path.is_some(), |el| {
+                            el.child(
+                                div()
+                                    .flex_none()
+                                    .child(gpui::Text::new_inaccessible(accessible_name.into())),
+                            )
+                        });
+                    column.child(text)
+                })
                 .when(details_overflow, |el| {
                     el.child(
                         div()
@@ -464,4 +544,14 @@ fn detail_paging_realigns_after_reaching_a_fractionally_snapped_end() {
     assert_eq!(detail_offset(px(0.), -6., end), -end);
     assert_eq!(detail_offset(-end, 3., end), px(-36.));
     assert_eq!(detail_offset(px(-36.), 3., end), px(0.));
+}
+
+#[test]
+fn wheel_accumulates_a_full_line_and_clears_outward_motion_at_an_edge() {
+    let limit = px(36.);
+    let (offset, remainder) = wheel_offset(px(0.), -10., limit);
+    assert_eq!((offset, remainder), (px(0.), -10.));
+    let (offset, remainder) = wheel_offset(offset, remainder - 10., limit);
+    assert_eq!((offset, remainder), (px(-18.), -2.));
+    assert_eq!(wheel_offset(offset, remainder - 30., limit), (px(-36.), 0.));
 }

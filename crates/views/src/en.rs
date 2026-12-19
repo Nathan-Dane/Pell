@@ -20,8 +20,10 @@ pub const SAVE_BEFORE_NEW: &str = "Save before starting a new note?";
 pub const SAVE_BEFORE_OPEN: &str = "Save before opening another file?";
 pub const DISCARD_UNSAVED_CHANGES: &str = "Discard unsaved changes?";
 pub const CLOSE_WARNING: &str = "Discarding edits permanently loses your unsaved changes.";
-pub const UNSAVED_EDITS: &str = "Unsaved changes";
-pub const TEMPORARY_COPY: &str = "Temporary copy · Unsaved changes";
+pub const LEAVE_SAVE_WARNING: &str =
+    "Discarded edits cannot be recovered. Save As creates a new file.";
+pub const UNSAVED_EDITS: &str = file::UNSAVED_EDITS;
+pub const TEMPORARY_COPY: &str = "Temporary copy · Unsaved edits";
 pub const SCROLL_LEAVE_DETAILS: &str = "Scroll file details · Page Up / Page Down";
 pub const CANCEL: &str = "Cancel";
 pub const DISCARD: &str = "Discard";

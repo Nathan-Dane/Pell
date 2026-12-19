@@ -4,12 +4,16 @@ use gpui::{
     rgb,
 };
 use pell_design::appearance::HighlightTone;
-use pell_views::presentation::gallery_find::Hit;
 use std::{cell::RefCell, ops::Range, rc::Rc};
 
 pub(super) struct Reading {
     pub(super) scroll: ScrollHandle,
     state: Rc<RefCell<Viewport>>,
+}
+
+pub(super) fn end_clearance(viewport: Pixels, guide: Pixels) -> Pixels {
+    // At full scroll, the final line ends at the reading guide.
+    (viewport - guide).max(px(0.))
 }
 
 #[derive(Default)]
@@ -164,24 +168,25 @@ impl Scene<'_, '_> {
         // Every fragment is a slice of the same immutable document.
         let start = text.as_ptr() as usize - body.as_ptr() as usize;
         let source = start..start + text.len();
-        let view = self.scene.search.finder.view();
-        let text = StyledText::new(text).with_highlights(view.hits().filter_map(|hit| {
-            let range = intersect(&source, &hit.range)?;
-            let tone = if hit.current {
-                HighlightTone::Cool
-            } else {
-                HighlightTone::Warm
-            };
-            let colors = self.p.theme.highlight(tone);
-            Some((
-                range,
-                HighlightStyle {
-                    color: Some(rgb(colors.foreground.rgb).into()),
-                    background_color: Some(rgb(colors.background.rgb).into()),
-                    ..Default::default()
-                },
-            ))
-        }));
+        let text = StyledText::new(text).with_highlights(
+            self.scene.search.highlights().filter_map(|(hit, current)| {
+                let range = intersect(&source, &hit)?;
+                let tone = if current {
+                    HighlightTone::Cool
+                } else {
+                    HighlightTone::Warm
+                };
+                let colors = self.p.theme.highlight(tone);
+                Some((
+                    range,
+                    HighlightStyle {
+                        color: Some(rgb(colors.foreground.rgb).into()),
+                        background_color: Some(rgb(colors.background.rgb).into()),
+                        ..Default::default()
+                    },
+                ))
+            }),
+        );
         let layout = text.layout().clone();
         (text, Paragraph { source, layout })
     }
@@ -189,7 +194,7 @@ impl Scene<'_, '_> {
     pub(super) fn position_markers(&self) -> Canvas<()> {
         let view = self.scene.search.finder.view();
         let length = view.text().len().max(1) as f32;
-        let hits: Vec<Hit> = view.hits().collect();
+        let hits: Vec<_> = self.scene.search.highlights().collect();
         let palette = self.p;
         let viewport = self.scene.search.reading.state.clone();
         let scroll = self.scene.search.reading.scroll.clone();
@@ -211,15 +216,15 @@ impl Scene<'_, '_> {
                 };
                 let height = (bounds.size.height - px(4.)).max(px(0.));
                 let at = |offset| bounds.origin + point(px(0.), height * (offset as f32 / length));
-                for hit in &hits {
-                    let tone = if hit.current {
+                for (range, current) in &hits {
+                    let tone = if *current {
                         HighlightTone::Cool
                     } else {
                         HighlightTone::Warm
                     };
                     let recipe = palette.theme.highlight(tone);
                     window.paint_quad(fill(
-                        gpui::Bounds::new(at(hit.range.start), gpui::size(px(3.), px(3.))),
+                        gpui::Bounds::new(at(range.start), gpui::size(px(3.), px(3.))),
                         rgb(recipe.foreground.rgb),
                     ));
                 }
@@ -243,4 +248,22 @@ fn match_ranges_map_into_each_rendered_fragment() {
     assert_eq!(intersect(&(10..20), &(8..13)), Some(0..3));
     assert_eq!(intersect(&(10..20), &(18..22)), Some(8..10));
     assert_eq!(intersect(&(10..20), &(8..10)), None);
+}
+
+#[test]
+fn compact_quick_find_leaves_scroll_room_to_reveal_the_final_line() {
+    let viewport = px(390.);
+    let geometry = pell_design::placement::workspace::reading(430., 430.);
+    let guide = px(geometry.top);
+    let line_height = px(1.57 * geometry.text);
+    let tail = end_clearance(viewport, guide);
+    let last_line = px(290.);
+    let last_line_bottom = last_line + line_height;
+    let max_scroll = last_line_bottom + tail - viewport;
+    let reveal_scroll = last_line - guide;
+    assert!(max_scroll >= reveal_scroll);
+    assert!(guide + line_height < viewport - px(170.));
+    let line_at_full_scroll = last_line - max_scroll;
+    assert!(line_at_full_scroll > px(0.));
+    assert!((f32::from(last_line_bottom - max_scroll - guide)).abs() < 0.01);
 }

@@ -769,7 +769,7 @@ impl Host {
             .iter()
             .copied()
             .find(|row| Some(row.id) == view.active());
-        let end_clearance = px(reading.end).max(window.viewport_size().height - guide);
+        let end_clearance = reading::end_clearance(window.viewport_size().height, guide);
         let mut paragraphs = Vec::new();
         let document = ui.document(active, &view, &reading, &mut paragraphs);
         let page = div()
@@ -807,9 +807,9 @@ impl Host {
                     .ml(px(reading.left))
                     .flex_none()
                     .pt(px(reading.top))
-                    .pb(end_clearance)
                     .child(document),
-            );
+            )
+            .child(div().h(end_clearance).flex_none());
         let root = viewport::mount(root, page)
             .child(
                 scene

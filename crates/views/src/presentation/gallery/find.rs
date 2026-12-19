@@ -143,6 +143,7 @@ pub struct Finder {
     current: Option<usize>,
     anchor: usize,
     back: Option<usize>,
+    origin: Option<(usize, Option<usize>)>,
 }
 
 pub struct View<'a>(&'a Finder);
@@ -162,6 +163,7 @@ impl Finder {
             current: None,
             anchor: 0,
             back: None,
+            origin: None,
         }
     }
 
@@ -172,6 +174,18 @@ impl Finder {
 
     pub fn view(&self) -> View<'_> {
         View(self)
+    }
+
+    /// Cancel navigation after closing the Find surface. A committed result
+    /// keeps its reading position and does not use this restoration.
+    pub fn restore_reading_origin(&mut self, effect: &mut Effect) {
+        if self.surface == Surface::Closed
+            && let Some((anchor, back)) = self.origin.take()
+        {
+            self.back = back;
+            self.current = None;
+            self.reveal(anchor, effect);
+        }
     }
 
     pub fn begin_viewport_report(&mut self) -> ViewportTarget {
@@ -234,6 +248,7 @@ impl Finder {
             Action::Open(origin) => {
                 if self.surface == Surface::Closed {
                     self.return_focus = origin;
+                    self.origin = Some((self.anchor, self.back));
                     self.show(Surface::Quick);
                 }
                 effect.focus = Some(match self.surface {
@@ -350,17 +365,21 @@ impl<'a> View<'a> {
         }
     }
 
-    pub fn hits(&self) -> impl Iterator<Item = Hit> + '_ {
-        let matches = if self.0.surface == Surface::Closed {
+    pub fn hits(&self) -> impl Iterator<Item = Hit> + 'a {
+        let finder = self.0;
+        let matches = if finder.surface == Surface::Closed {
             &[]
         } else {
-            self.0.matches.as_slice()
+            finder.matches.as_slice()
         };
-        matches.iter().enumerate().map(|(index, range)| Hit {
+        matches.iter().enumerate().map(move |(index, range)| Hit {
             range: range.clone(),
-            current: self.0.current == Some(index),
-            select: self.intent(Action::Hit(index)),
-            text: self.text(),
+            current: finder.current == Some(index),
+            select: Intent {
+                generation: finder.generation.clone(),
+                action: Action::Hit(index),
+            },
+            text: finder.document.text,
         })
     }
 
@@ -461,7 +480,7 @@ fn excerpt(text: &str, hit: &Range<usize>) -> Excerpt {
     }
 
     let mut excerpt = String::new();
-    if start != 0 {
+    if start != 0 && !text[..start].ends_with(['\r', '\n']) {
         excerpt.push_str("… ");
     }
     let mut matched = 0..0;
@@ -484,7 +503,7 @@ fn excerpt(text: &str, hit: &Range<usize>) -> Excerpt {
             matched.end = excerpt.len();
         }
     }
-    if end != text.len() {
+    if end != text.len() && !text[end..].starts_with(['\r', '\n']) {
         excerpt.push_str(" …");
     }
     Excerpt {

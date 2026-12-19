@@ -19,6 +19,7 @@ use pell_design::{
 };
 pub(super) use pell_views::presentation::gallery_find as copy;
 use pell_views::presentation::{field::Field, gallery_documents::DocumentId};
+use std::ops::Range;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) enum Control {
@@ -62,33 +63,42 @@ pub(super) struct Search {
     reverse: Option<bool>,
     pub(super) suspend_files_sheet: bool,
     wrapped: bool,
-    origin: Option<usize>,
+    committed: Option<Range<usize>>,
 }
 
 impl Search {
     fn activate(&mut self, intent: Intent, select_sheet_row: bool) -> Option<Effect> {
         self.report_viewport();
         let before = self.finder.view().surface();
-        let anchor = self.finder.view().anchor();
         let mut effect = self.finder.activate(intent)?;
         let after = self.finder.view().surface();
-        if before == Surface::Closed && after == Surface::Quick {
-            self.origin = Some(anchor);
-        } else if select_sheet_row && effect.reveal.is_some() {
-            let close = self.finder.view().close()?;
+        if select_sheet_row && effect.reveal.is_some() {
+            let view = self.finder.view();
+            let range = view.hits().find(|hit| hit.current)?.range;
+            let close = view.close()?;
             self.finder.activate(close)?;
-            self.origin = None;
+            self.committed = Some(range);
             self.suspend_files_sheet = true;
             effect.focus = Some(Focus::Reading);
-        } else if after == Surface::Closed
-            && let Some(origin) = self.origin.take()
-        {
-            let target = self.finder.begin_viewport_report();
-            if self.finder.record_anchor(&target, origin) {
-                effect.reveal = Some(origin);
+        } else if after == Surface::Closed {
+            if before != Surface::Closed {
+                self.finder.restore_reading_origin(&mut effect);
+            } else if effect.reveal.is_some() {
+                self.committed = None;
             }
         }
         Some(effect)
+    }
+
+    pub(super) fn highlights(&self) -> impl Iterator<Item = (Range<usize>, bool)> + '_ {
+        let view = self.finder.view();
+        let committed = self
+            .committed
+            .clone()
+            .filter(|_| view.surface() == Surface::Closed);
+        view.hits()
+            .map(|hit| (hit.range, hit.current))
+            .chain(committed.map(|range| (range, true)))
     }
 
     fn apply_effect(&mut self, effect: Effect) -> Option<Control> {
@@ -124,7 +134,7 @@ impl Search {
             reverse: Some(false),
             suspend_files_sheet: false,
             wrapped: false,
-            origin: None,
+            committed: None,
         }
     }
 
@@ -279,7 +289,7 @@ impl Workspace {
         self.search.reading = super::reading::Reading::new();
         self.search.panel.scroll = gpui::ScrollHandle::new();
         self.search.wrapped = false;
-        self.search.origin = None;
+        self.search.committed = None;
     }
 
     pub(super) fn finish_find(
@@ -705,7 +715,7 @@ impl Scene<'_, '_> {
                         .text_ellipsis()
                         .child(text),
                 );
-            let holder = div().border_b_1().border_color(rgb(self.p.line)).child(row);
+            let holder = div().child(row);
             if self.reveal == Some(Control::Hit(index).into()) {
                 crate::gallery::patterns::reveal_control(holder, 0, &self.scene.search.panel.scroll)
             } else {
@@ -770,49 +780,64 @@ impl Render for FindHint {
 }
 
 #[test]
-fn cancel_restores_quick_find_origin_and_selecting_a_sheet_row_reveals_its_match() {
+fn compact_commit_highlights_only_the_selected_same_line_match_and_cancel_restores_back() {
     let mut search = Search::new();
-    search.finder.bind(copy::HARBOR_NOTES);
+    search.finder.bind(Document {
+        text: "Before tide and tide after",
+        outline: &[],
+    });
     let report = search.finder.begin_viewport_report();
-    assert!(search.finder.record_anchor(&report, 29));
+    assert!(search.finder.record_anchor(&report, 2));
     let open = search.finder.view().open_from_reading();
     search.activate(open, false).expect("Quick Find");
     let target = search.finder.view().target();
-    assert!(search.finder.set_query(&target, "harbor"));
-    let next = search.finder.view().next().expect("next match");
-    assert_eq!(
-        search.activate(next, false).expect("first match").reveal,
-        Some(0)
-    );
-    let escape = search.finder.view().escape().expect("cancel Quick Find");
-    let effect = search.activate(escape, false).expect("return to reading");
-    assert_eq!(effect.reveal, Some(29));
-    assert_eq!(search.apply_effect(effect), Some(Control::Reading));
-
-    let open = search.finder.view().open_from_reading();
-    search.activate(open, false).expect("reopen Quick Find");
+    assert!(search.finder.set_query(&target, "tide"));
     let results = search.finder.view().results().expect("show Results");
     search.activate(results, false).expect("Results");
+    let sheet = search.layout(px(430.), panels::MIN_EDITOR_WIDTH, None);
+    search.panel.update_mode(&sheet);
     let hit = search.finder.view().hits().nth(1).expect("second hit");
     let effect = search
         .activate(hit.select, true)
         .expect("select and dismiss");
     assert_eq!(search.finder.view().surface(), Surface::Closed);
-    assert_eq!(effect.reveal, Some(hit.range.start));
+    assert_eq!(effect.reveal, Some(16));
     assert_eq!(search.apply_effect(effect), Some(Control::Reading));
+    assert_eq!(
+        search.highlights().collect::<Vec<_>>(),
+        vec![(16..20, true)]
+    );
     assert!(
         search
             .layout(px(430.), panels::MIN_EDITOR_WIDTH, Some(252.))
             .sheet
             .is_none()
     );
-    assert_eq!(search.finder.view().query(), "harbor");
-    let back = search
-        .finder
-        .view()
-        .back()
-        .expect("previous reading position");
-    assert_eq!(search.activate(back, false).expect("Back").reveal, Some(29));
+
+    let open = search.finder.view().open_from_reading();
+    search.activate(open, false).expect("reopen Quick Find");
+    let target = search.finder.view().target();
+    assert!(search.finder.set_query(&target, "ide"));
+    for offset in [8, 17] {
+        let next = search.finder.view().next().expect("next match");
+        assert_eq!(
+            search.activate(next, false).expect("jump").reveal,
+            Some(offset)
+        );
+    }
+    let escape = search.finder.view().escape().expect("cancel Quick Find");
+    let effect = search.activate(escape, false).expect("return to reading");
+    assert_eq!(effect.reveal, Some(16));
+    assert_eq!(search.apply_effect(effect), Some(Control::Reading));
+    assert_eq!(
+        search.highlights().collect::<Vec<_>>(),
+        vec![(16..20, true)]
+    );
+    assert_eq!(search.finder.view().query(), "ide");
+
+    let back = search.finder.view().back().expect("pre-Find Back");
+    assert_eq!(search.activate(back, false).expect("Back").reveal, Some(2));
+    assert!(search.highlights().next().is_none());
 }
 
 #[test]

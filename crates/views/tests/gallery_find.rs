@@ -15,11 +15,8 @@ fn result_excerpts_keep_whole_context_words_and_mark_the_normalized_match() {
     let [heading, body] = excerpts.as_slice() else {
         panic!("one target per actual hit");
     };
-    assert_eq!(heading.text, "Harbor walk · December 12 …");
-    assert_eq!(
-        body.text,
-        "… and moved into the harbor as the tide turned. …"
-    );
+    assert_eq!(heading.text, "Harbor walk · December 12");
+    assert_eq!(body.text, "… and moved into the harbor as the tide turned.");
     assert_eq!(&heading.text[heading.matched.clone()], "Harbor");
     assert_eq!(&body.text[body.matched.clone()], "harbor");
 }

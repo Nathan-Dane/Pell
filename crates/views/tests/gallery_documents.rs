@@ -1,11 +1,62 @@
 use pell_views::presentation::gallery_documents::{
-    Collection, DocumentId, Focus, Placement, Sample,
+    Collection, DocumentId, EMPTY, Focus, OPEN_DOCUMENTS, Placement, Sample,
 };
 
 use DocumentId::{Checklist, HarborNotes, Inventory, IslandNotes, Survey, TideLog};
 
 fn order(collection: &Collection) -> Vec<DocumentId> {
     collection.view().rows().iter().map(|row| row.id).collect()
+}
+
+#[test]
+fn tab_and_overflow_names_preserve_full_title_origin_and_modified_state() {
+    let mut many = Collection::new(Sample::Many);
+    let view = many.view();
+    let [harbor, island, survey, ..] = view.rows() else {
+        panic!("missing document fixtures");
+    };
+    assert_eq!(harbor.accessible_name(), "Field notes.md, Harbor station");
+    assert_eq!(
+        island.accessible_name(),
+        "Field notes.md, Island station, modified"
+    );
+    assert_eq!(
+        survey.accessible_name(),
+        "North shore field notes and observations from the winter seabird survey.md, Island station"
+    );
+
+    let name = island.accessible_name();
+    let select = view.switch(IslandNotes).expect("switch to island notes");
+    assert!(many.activate(select));
+    assert_eq!(many.view().active(), Some(IslandNotes));
+    assert_eq!(many.view().rows()[1].accessible_name(), name);
+}
+
+#[test]
+fn action_labels_identify_the_target_among_duplicate_titles() {
+    let many = Collection::new(Sample::Many);
+    let view = many.view();
+    let rows = view.rows();
+    for (row, target) in [
+        (rows[0], "Field notes.md, Harbor station"),
+        (rows[1], "Field notes.md, Island station"),
+        (
+            rows[2],
+            "North shore field notes and observations from the winter seabird survey.md, Island station",
+        ),
+    ] {
+        assert_eq!(row.close_label(), format!("Close {target}"));
+        assert_eq!(row.move_earlier_label(), format!("Move {target} earlier"));
+        assert_eq!(row.move_later_label(), format!("Move {target} later"));
+    }
+}
+
+#[test]
+fn open_document_controls_have_localized_labels() {
+    assert_eq!(OPEN_DOCUMENTS, "Open documents");
+    assert_eq!(EMPTY, "No open documents");
+    assert_eq!(Sample::Single.label(), "One document");
+    assert_eq!(Sample::Many.label(), "Many documents");
 }
 
 #[test]

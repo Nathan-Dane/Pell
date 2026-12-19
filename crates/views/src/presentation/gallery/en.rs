@@ -9,10 +9,45 @@ pub const TASK: &str = "Bring the film camera";
 pub const DISCARD: &str = "Discard example changes";
 
 pub mod documents {
-    use super::super::documents::{DocumentId, Row};
+    use super::super::documents::{DocumentId, Row, Sample};
 
+    pub const OPEN_DOCUMENTS: &str = "Open documents";
+    pub const EMPTY: &str = "No open documents";
     pub const DISCARD_WARNING: &str = "This example document has unsaved changes.";
     pub const DISCARD_AND_CLOSE: &str = "Discard example changes and close";
+
+    pub fn sample_label(sample: Sample) -> &'static str {
+        match sample {
+            Sample::Single => "One document",
+            Sample::Many => "Many documents",
+        }
+    }
+
+    pub fn row_name(row: Row) -> String {
+        let target = target_name(row);
+        if row.modified {
+            format!("{target}, modified")
+        } else {
+            target
+        }
+    }
+
+    pub fn close_label(row: Row) -> String {
+        format!("Close {}", target_name(row))
+    }
+
+    pub fn move_earlier_label(row: Row) -> String {
+        format!("Move {} earlier", target_name(row))
+    }
+
+    pub fn move_later_label(row: Row) -> String {
+        format!("Move {} later", target_name(row))
+    }
+
+    fn target_name(row: Row) -> String {
+        let Row { title, parent, .. } = row;
+        format!("{title}, {parent}")
+    }
 
     const NOTES: &str = "Field notes.md";
     const HARBOR: &str = "Harbor station";

@@ -69,6 +69,39 @@ pub fn file_title(name: &str, modified: bool) -> String {
         format!("{name} — Pell")
     }
 }
+
+pub(super) mod status {
+    pub fn words(count: usize) -> String {
+        let unit = if count == 1 { "word" } else { "words" };
+        format!("{count} {unit}")
+    }
+
+    pub fn characters(count: usize) -> String {
+        let unit = if count == 1 {
+            "character"
+        } else {
+            "characters"
+        };
+        format!("{count} {unit}")
+    }
+
+    pub fn document(words: usize, characters: usize) -> String {
+        format!(
+            "Document: {}, {}",
+            self::words(words),
+            self::characters(characters)
+        )
+    }
+
+    pub fn selection(words: usize, characters: usize) -> String {
+        format!(
+            "Selection: {}, {}",
+            self::words(words),
+            self::characters(characters)
+        )
+    }
+}
+
 pub mod file {
     pub const TITLE: &str = "File";
     pub const NEW: &str = "New note";

@@ -732,7 +732,7 @@ fn staged_leave_failure_retries_the_captured_name_and_retires_old_completions() 
             .choices
             .iter()
             .find(|c| c.decision.id() == SaveAs)
-            .unwrap()
+            .expect("retry choice")
             .label,
         "Retry"
     );

@@ -176,6 +176,27 @@ fn composite(fill: Color, backdrop: u32) -> u32 {
 }
 
 #[test]
+fn field_boundary_has_contrast_in_every_border_policy() {
+    for scheme in [ColorScheme::Light, ColorScheme::Dark] {
+        for borders in [
+            BorderPolicy::Subtle,
+            BorderPolicy::Defined,
+            BorderPolicy::Minimal,
+            BorderPolicy::HighContrast,
+        ] {
+            let theme = Theme {
+                scheme,
+                borders,
+                ..Theme::default()
+            };
+            let field = theme.surface(SurfaceRole::Field);
+            let stroke = field.border.expect("field boundary");
+            contrast(composite(stroke.color, field.fill.rgb), field.fill.rgb, 3.);
+        }
+    }
+}
+
+#[test]
 fn foregrounds_survive_permitted_and_hostile_underlays() {
     for (scheme, permitted, boundary, hostile, hostile_rgb, unsafe_bound, outside_bound) in [
         (

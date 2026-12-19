@@ -264,13 +264,12 @@ impl Theme {
         let alpha = match (self.borders, role) {
             (Subtle, Surface | Entity) => 0.08,
             (Subtle, Overlay | Control | Divider) => 0.14,
-            (Subtle, Field) => 0.28,
+            (Subtle | Minimal, Field) => 0.51,
             (Defined, Surface | Entity | Divider) => 0.30,
             (Defined, Control) => 0.40,
             (Defined, Overlay | Field) => 0.52,
             (Minimal, Surface | Control | Entity) => return None,
             (Minimal, Overlay | Divider) => 0.14,
-            (Minimal, Field) => 0.28,
             (HighContrast, _) => 1.,
         };
         Some(Stroke {

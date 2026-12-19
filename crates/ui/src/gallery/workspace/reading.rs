@@ -1,7 +1,7 @@
 use super::{Action, FindControl, Scene, docs};
 use gpui::{
     App, Bounds, Canvas, ClickEvent, ContentMask, Div, Element, ElementId, GlobalElementId,
-    HighlightStyle, InspectorElementId, LayoutId, MouseButton, Pixels, Point, ScrollHandle,
+    HighlightStyle, InspectorElementId, LayoutId, MouseButton, Pixels, Point, ScrollHandle, Size,
     Stateful, StyledText, TextLayout, UnderlineStyle, Window, WrappedLineLayout, canvas, div, fill,
     point, prelude::*, px, rgb,
 };
@@ -233,26 +233,32 @@ struct Viewport {
     rendered: Option<Rendered>,
     last_reported: Point<Pixels>,
     pending: Option<RevealPosition>,
-    back: Option<HorizontalBack>,
+    back: Option<BackPosition>,
     reveal_generation: usize,
 }
 
 struct RevealPosition {
     offset: usize,
-    back: Option<HorizontalBack>,
+    back: Option<BackPosition>,
 }
 
 #[derive(Clone, Copy)]
-struct HorizontalBack {
+struct BackPosition {
     anchor: usize,
-    x: Pixels,
-    width: Pixels,
-    extent: Pixels,
+    offset: Point<Pixels>,
+    viewport: Size<Pixels>,
+    extent: Point<Pixels>,
 }
 
-impl HorizontalBack {
-    fn restore(self, anchor: usize, width: Pixels, extent: Pixels) -> Option<Pixels> {
-        (self.anchor == anchor && self.width == width && self.extent == extent).then_some(self.x)
+impl BackPosition {
+    fn restore(
+        self,
+        anchor: usize,
+        viewport: Size<Pixels>,
+        extent: Point<Pixels>,
+    ) -> Option<Point<Pixels>> {
+        (self.anchor == anchor && self.viewport == viewport && self.extent == extent)
+            .then_some(self.offset)
     }
 }
 
@@ -283,13 +289,12 @@ impl Reading {
     }
 
     pub(super) fn remember_back(&self, anchor: usize) {
-        let extent = self.scroll.max_offset().x;
         let mut state = self.state.borrow_mut();
-        state.back = (extent > px(0.) && state.pending.is_none()).then(|| HorizontalBack {
+        state.back = (state.rendered.is_some() && state.pending.is_none()).then(|| BackPosition {
             anchor,
-            x: self.scroll.offset().x,
-            width: self.scroll.bounds().size.width,
-            extent,
+            offset: self.scroll.offset(),
+            viewport: self.scroll.bounds().size,
+            extent: self.scroll.max_offset(),
         });
     }
 
@@ -300,7 +305,7 @@ impl Reading {
         state.reveal_generation += 1;
     }
 
-    pub(super) fn forget_horizontal_back(&self) {
+    pub(super) fn forget_back_position(&self) {
         self.state.borrow_mut().back = None;
     }
 
@@ -436,13 +441,13 @@ impl Reading {
                             } else {
                                 bounds.left() - at.x
                             };
-                            let extent = scroll.max_offset().x;
-                            back.and_then(|back| back.restore(offset, bounds.size.width, extent))
-                                .unwrap_or_else(|| (position.x + delta).clamp(-extent, px(0.)))
+                            (position.x + delta).clamp(-scroll.max_offset().x, px(0.))
                         } else {
                             position.x
                         };
-                        let target = point(target_x, target_y);
+                        let target = back
+                            .and_then(|back| back.restore(offset, bounds.size, scroll.max_offset()))
+                            .unwrap_or_else(|| point(target_x, target_y));
                         // Paint owns a coherent layout snapshot. Apply only if no
                         // scrolling or newer reveal intervenes before delivery.
                         if target != position {
@@ -506,17 +511,38 @@ fn article_reveal_snaps_past_a_partial_top_line_only_if_the_target_still_fits() 
 }
 
 #[test]
-fn back_restores_the_original_subglyph_x_only_for_the_same_layout() {
-    let back = HorizontalBack {
+fn back_falls_back_to_the_byte_anchor_after_reflow() {
+    let back = BackPosition {
         anchor: 18,
-        x: px(-48.),
-        width: px(360.),
-        extent: px(580.),
+        offset: point(px(-48.), px(-13.)),
+        viewport: gpui::size(px(360.), px(180.)),
+        extent: point(px(580.), px(240.)),
     };
-    assert_eq!(back.restore(18, px(360.), px(580.)), Some(px(-48.)));
-    assert_eq!(back.restore(19, px(360.), px(580.)), None);
-    assert_eq!(back.restore(18, px(361.), px(580.)), None);
-    assert_eq!(back.restore(18, px(360.), px(581.)), None);
+    assert_eq!(back.restore(19, back.viewport, back.extent), None);
+    assert_eq!(
+        back.restore(18, gpui::size(px(361.), px(180.)), back.extent),
+        None
+    );
+    assert_eq!(
+        back.restore(18, gpui::size(px(360.), px(181.)), back.extent),
+        None
+    );
+    assert_eq!(
+        back.restore(18, back.viewport, point(px(580.), px(241.))),
+        None
+    );
+    let reading = Reading::new();
+    reading.state.borrow_mut().back = Some(back);
+    reading.forget_back_position();
+    reading.restore_back(back.anchor);
+    let reveal = reading
+        .state
+        .borrow_mut()
+        .pending
+        .take()
+        .expect("byte reveal");
+    assert_eq!(reveal.offset, back.anchor);
+    assert!(reveal.back.is_none());
 }
 
 impl Viewport {
@@ -844,7 +870,14 @@ fn intersect(fragment: &Range<usize>, hit: &Range<usize>) -> Option<Range<usize>
 }
 
 #[test]
-fn marker_click_picks_the_displayed_hit_and_back_restores_the_live_anchor() {
+fn marker_back_restores_a_partial_vertical_row_in_wrapped_and_unwrapped_reading() {
+    for (x, horizontal_extent) in [(px(0.), px(0.)), (px(-43.), px(580.))] {
+        marker_back_from_partial_row(x, horizontal_extent);
+    }
+}
+
+#[cfg(test)]
+fn marker_back_from_partial_row(x: Pixels, horizontal_extent: Pixels) {
     use super::finder::copy::{Finder, HARBOR_NOTES};
 
     let mut find = Finder::new(HARBOR_NOTES);
@@ -854,7 +887,8 @@ fn marker_click_picks_the_displayed_hit_and_back_restores_the_live_anchor() {
     let target = find.view().target();
     assert!(find.set_query(&target, "tide"));
     let pane = Bounds::new(point(px(54.), px(89.)), gpui::size(px(300.), px(180.)));
-    let state = Viewport {
+    let reading = Reading::new();
+    *reading.state.borrow_mut() = Viewport {
         rendered: Some(Rendered {
             paragraphs: Vec::new(),
             position: point(px(0.), px(0.)),
@@ -863,26 +897,41 @@ fn marker_click_picks_the_displayed_hit_and_back_restores_the_live_anchor() {
         ..Viewport::default()
     };
     assert!(
-        state
+        reading
+            .state
+            .borrow()
             .unreported_point(point(px(0.), px(0.)), pane)
             .is_none()
     );
+    let position = point(x, px(-13.));
+    let state = reading.state.borrow();
     let (_, point_at) = state
-        .unreported_point(point(px(-40.), px(0.)), pane)
-        .expect("horizontal-only pan reported");
+        .unreported_point(position, pane)
+        .expect("pan reported");
+    assert_eq!(point_at.y - pane.top(), px(13.));
+    drop(state);
     let text = find.view().text();
     let body_start = text.find("\n\n").expect("body paragraph") + 2;
-    let body = text[body_start..]
-        .lines()
-        .next()
-        .expect("unwrapped body line");
-    let line = fixture_line(body, &[]);
-    let within_line = projected_byte(&line, point_at.x - pane.left());
+    let body = text[body_start..].lines().next().expect("body line");
+    let line = if horizontal_extent == px(0.) {
+        fixture_line(body, &[12])
+    } else {
+        fixture_line(body, &[])
+    };
+    let within_line = line
+        .index_for_position(point_at - pane.origin, px(20.))
+        .unwrap_or_else(|byte| byte);
     let panned_byte = body_start + within_line;
-    assert_eq!(point_at.y, pane.top());
-    assert_eq!(within_line, 4);
+    assert_eq!(within_line, if horizontal_extent == px(0.) { 0 } else { 4 });
     let viewport = find.begin_viewport_report();
     assert!(find.record_reading(&viewport, panned_byte, None, Default::default()));
+    let extent = point(horizontal_extent, px(240.));
+    reading.state.borrow_mut().back = Some(BackPosition {
+        anchor: panned_byte,
+        offset: position,
+        viewport: pane.size,
+        extent,
+    });
 
     let bounds = Bounds::new(point(px(0.), px(90.)), gpui::size(px(16.), px(250.)));
     let length = find.view().text().len() as f32;
@@ -901,10 +950,26 @@ fn marker_click_picks_the_displayed_hit_and_back_restores_the_live_anchor() {
         Some(second)
     );
     let back = find.view().back().expect("Back to live viewport");
-    assert_eq!(find.activate(back).expect("Back").reveal, Some(panned_byte));
+    let anchor = find
+        .activate(back)
+        .expect("Back")
+        .reveal
+        .expect("reading anchor");
+    assert_eq!(anchor, panned_byte);
+    reading.restore_back(anchor);
+    let reveal = reading
+        .state
+        .borrow_mut()
+        .pending
+        .take()
+        .expect("pending Back reveal");
+    assert_eq!(reveal.offset, panned_byte);
     assert_eq!(
-        line.unwrapped_layout.x_for_index(within_line),
-        point_at.x - pane.left()
+        reveal
+            .back
+            .expect("saved viewport")
+            .restore(anchor, pane.size, extent),
+        Some(position)
     );
 }
 

@@ -149,7 +149,7 @@ impl Search {
             effect.focus = Some(Focus::Reading);
         } else if after == Surface::Closed {
             if before != Surface::Closed {
-                self.reading.forget_horizontal_back();
+                self.reading.forget_back_position();
                 match &mut self.large {
                     Some(large) => large.example.restore_reading_origin(&mut effect),
                     None => self.finder.restore_reading_origin(&mut effect),
@@ -299,7 +299,7 @@ impl Search {
         match command {
             Command::Edit(target) => {
                 let effect = self.finder.simulate_edit(&target)?;
-                self.reading.forget_horizontal_back();
+                self.reading.forget_back_position();
                 self.committed = None;
                 self.panel.scroll.set_offset(gpui::point(px(0.), px(0.)));
                 return Some(effect);
@@ -328,7 +328,7 @@ impl Search {
             Command::ResetZoom => zoom = Zoom::default(),
         }
         if layout_changed {
-            self.reading.forget_horizontal_back();
+            self.reading.forget_back_position();
         }
         self.record_reading(anchor, selection, zoom);
         Some(Effect {
@@ -391,6 +391,7 @@ impl Search {
 
     pub(super) fn reflow(&mut self) {
         self.report_viewport();
+        self.reading.forget_back_position();
         self.reading.reveal(self.view().anchor());
     }
 

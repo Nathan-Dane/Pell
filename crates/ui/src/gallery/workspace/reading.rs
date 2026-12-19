@@ -1,8 +1,9 @@
 use super::{Action, FindControl, Scene, docs};
 use gpui::{
-    Bounds, Canvas, ClickEvent, Div, HighlightStyle, MouseButton, Pixels, Point, ScrollHandle,
-    Stateful, StyledText, TextLayout, UnderlineStyle, canvas, div, fill, point, prelude::*, px,
-    rgb,
+    App, Bounds, Canvas, ClickEvent, ContentMask, Div, Element, ElementId, GlobalElementId,
+    HighlightStyle, InspectorElementId, LayoutId, MouseButton, Pixels, Point, ScrollHandle,
+    Stateful, StyledText, TextLayout, UnderlineStyle, Window, WrappedLineLayout, canvas, div, fill,
+    point, prelude::*, px, rgb,
 };
 use pell_design::appearance::HighlightTone;
 use std::{
@@ -77,6 +78,108 @@ pub(super) enum Command {
 pub(super) struct Reading {
     pub(super) scroll: ScrollHandle,
     state: Rc<RefCell<Viewport>>,
+}
+
+pub(super) fn scroll_margin(scroll: &ScrollHandle, delta: Point<Pixels>, horizontal: bool) -> bool {
+    let delta = if !horizontal {
+        point(px(0.), if delta.y == px(0.) { delta.x } else { delta.y })
+    } else if delta.x.abs() > delta.y.abs() {
+        point(delta.x, px(0.))
+    } else {
+        point(px(0.), delta.y)
+    };
+    let max = scroll.max_offset();
+    let current = scroll.offset();
+    let next = current + delta;
+    let next = point(next.x.clamp(-max.x, px(0.)), next.y.clamp(-max.y, px(0.)));
+    if next == current {
+        return false;
+    }
+    scroll.set_offset(next);
+    true
+}
+
+/// Keep text in layout while omitting a line cut by the bottom of the reading clip.
+pub(super) struct WholeLines {
+    text: StyledText,
+    layout: TextLayout,
+}
+
+impl WholeLines {
+    pub(super) fn new(text: StyledText) -> Self {
+        Self {
+            layout: text.layout().clone(),
+            text,
+        }
+    }
+}
+
+impl Element for WholeLines {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        self.text.id()
+    }
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        self.text.source_location()
+    }
+
+    fn request_layout(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        self.text.request_layout(id, inspector, window, cx)
+    }
+
+    fn prepaint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        layout: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.text
+            .prepaint(id, inspector, bounds, layout, window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        layout: &mut (),
+        prepaint: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let visible = window.content_mask().bounds;
+        let mask = partial_line_mask(self.layout.bounds(), visible, self.layout.line_height());
+        window.with_content_mask(mask.map(|bounds| ContentMask { bounds }), |window| {
+            self.text
+                .paint(id, inspector, bounds, layout, prepaint, window, cx);
+        });
+    }
+}
+
+fn partial_line_mask(
+    text: Bounds<Pixels>,
+    mut visible: Bounds<Pixels>,
+    line: Pixels,
+) -> Option<Bounds<Pixels>> {
+    if visible.bottom() >= text.bottom() || line <= px(0.) {
+        return None;
+    }
+    let rows = f32::from((visible.bottom() - text.top() + px(0.01)) / f32::from(line))
+        .floor()
+        .max(0.);
+    visible.size.height = (text.top() + line * rows - visible.top()).max(px(0.));
+    Some(visible)
 }
 
 pub(super) fn end_clearance(viewport: Pixels, bottom: Pixels) -> Pixels {
@@ -224,15 +327,19 @@ impl Reading {
                                 && hit.end <= paragraph.source.end
                         });
                         let line_height = paragraph.layout.line_height();
-                        let line_y = hit
-                            .and_then(|hit| {
-                                // At a wrap boundary, the byte at the start of the hit can
-                                // map to the trailing edge of the preceding line.
-                                paragraph
-                                    .layout
-                                    .position_for_index(hit.start + 1 - paragraph.source.start)
-                            })
-                            .map_or(at.y, |start| start.y);
+                        let (line_y, reveal_height) = hit
+                            .and_then(|hit| paragraph.hit_span(hit))
+                            .map_or((at.y, line_height), |(top, height)| {
+                                let available = bounds.size.height - guide;
+                                (
+                                    top,
+                                    if height <= available {
+                                        height
+                                    } else {
+                                        line_height
+                                    },
+                                )
+                            });
                         let target_y = if offset == 0 {
                             px(0.)
                         } else {
@@ -240,7 +347,7 @@ impl Reading {
                                 line_y,
                                 bounds.top() + guide,
                                 bounds.bottom(),
-                                complete_line.then_some(line_height),
+                                complete_line.then_some(reveal_height),
                             );
                             (y + delta).clamp(-scroll.max_offset().y, px(0.))
                         };
@@ -299,7 +406,11 @@ impl Viewport {
         bounds: Bounds<Pixels>,
     ) -> Option<usize> {
         let (rendered, at) = self.unreported_point(position, bounds)?;
-        rendered.position_at(at)
+        let visible_bottom = at.y + bounds.size.height - rendered.guide;
+        rendered.position_at(
+            at,
+            (position.x < px(0.)).then_some((bounds.size.width, visible_bottom)),
+        )
     }
 
     fn unreported_point(
@@ -317,23 +428,92 @@ impl Viewport {
 }
 
 impl Rendered {
-    fn position_at(&self, at: Point<Pixels>) -> Option<usize> {
-        self.paragraphs
+    fn position_at(&self, at: Point<Pixels>, panned: Option<(Pixels, Pixels)>) -> Option<usize> {
+        let mut visible = self
+            .paragraphs
             .iter()
-            .find_map(|paragraph| {
+            .filter(|paragraph| paragraph.layout.bounds().bottom() > at.y);
+        if let Some((width, bottom)) = panned {
+            for paragraph in visible.clone() {
                 let bounds = paragraph.layout.bounds();
-                if at.y >= bounds.bottom() {
-                    return None;
+                if bounds.top() >= bottom {
+                    break;
                 }
+                let line_y = (at.y - bounds.top()).max(px(0.));
+                let line_height = paragraph.layout.line_height();
+                let row = (f32::from(line_y) / f32::from(line_height)) as usize;
+                let layouts = paragraph.layout.line_layouts();
+                if let Some(line) = layouts.get(row)
+                    && line.wrap_width.is_none()
+                    && line.width() > width
+                    && bounds.top() + line_height * (row + 1) <= bottom + px(0.01)
+                {
+                    let line_start: usize =
+                        layouts.iter().take(row).map(|line| line.len() + 1).sum();
+                    let byte = projected_byte(line, at.x - bounds.left());
+                    return Some(paragraph.source.start + line_start + byte);
+                }
+            }
+        }
+        visible
+            .next()
+            .map(|paragraph| {
+                let bounds = paragraph.layout.bounds();
                 let at = point(at.x.max(bounds.left()), at.y.max(bounds.top()));
                 let within = paragraph
                     .layout
                     .index_for_position(at)
                     .unwrap_or_else(|index| index);
-                Some(paragraph.source.start + within.min(paragraph.source.len()))
+                paragraph.source.start + within.min(paragraph.source.len())
             })
             .or_else(|| self.paragraphs.last().map(|last| last.source.end))
     }
+}
+
+fn projected_byte(line: &WrappedLineLayout, x: Pixels) -> usize {
+    line.unwrapped_layout.closest_index_for_x(x.max(px(0.)))
+}
+
+impl Paragraph {
+    fn hit_span(&self, hit: &Range<usize>) -> Option<(Pixels, Pixels)> {
+        let line_height = self.layout.line_height();
+        let hit = hit.start - self.source.start..hit.end - self.source.start;
+        let layouts = self.layout.line_layouts();
+        let (first, last) = hit_rows(layouts.iter().map(|line| line.as_ref()), hit)?;
+        Some((
+            self.layout.bounds().top() + line_height * first,
+            line_height * (last - first + 1),
+        ))
+    }
+}
+
+fn hit_rows<'a>(
+    layouts: impl Iterator<Item = &'a WrappedLineLayout>,
+    hit: Range<usize>,
+) -> Option<(usize, usize)> {
+    let mut line_start = 0;
+    let mut row = 0;
+    let mut first = None;
+    let mut last = 0;
+    for line in layouts {
+        let mut start = line_start;
+        let line_end = line_start + line.len();
+        let ends = line
+            .wrap_boundaries()
+            .iter()
+            .map(|wrap| line_start + line.runs()[wrap.run_ix].glyphs[wrap.glyph_ix].index)
+            .chain([line_end]);
+        for end in ends {
+            if start < hit.end && end > hit.start {
+                first.get_or_insert(row);
+                last = row;
+            }
+            start = end;
+            row += 1;
+        }
+        line_start = line_end + 1;
+    }
+    first.map(|first| (first, last))
 }
 
 impl Scene<'_, '_> {
@@ -570,10 +750,17 @@ fn marker_click_picks_the_displayed_hit_and_back_restores_the_live_anchor() {
     let (_, point_at) = state
         .unreported_point(point(px(-40.), px(0.)), pane)
         .expect("horizontal-only pan reported");
-    // Fixed-width ASCII geometry isolates the scroll translation from font shaping.
-    let panned_byte = (f32::from(point_at.x - pane.left()) / 10.) as usize;
+    let text = find.view().text();
+    let body_start = text.find("\n\n").expect("body paragraph") + 2;
+    let body = text[body_start..]
+        .lines()
+        .next()
+        .expect("unwrapped body line");
+    let line = fixture_line(body, &[]);
+    let within_line = projected_byte(&line, point_at.x - pane.left());
+    let panned_byte = body_start + within_line;
     assert_eq!(point_at.y, pane.top());
-    assert_eq!(panned_byte, 4);
+    assert_eq!(within_line, 4);
     let viewport = find.begin_viewport_report();
     assert!(find.record_reading(&viewport, panned_byte, None, Default::default()));
 
@@ -595,6 +782,65 @@ fn marker_click_picks_the_displayed_hit_and_back_restores_the_live_anchor() {
     );
     let back = find.view().back().expect("Back to live viewport");
     assert_eq!(find.activate(back).expect("Back").reveal, Some(panned_byte));
+    assert_eq!(
+        line.unwrapped_layout.x_for_index(within_line),
+        point_at.x - pane.left()
+    );
+}
+
+#[cfg(test)]
+fn fixture_line(text: &str, wraps: &[usize]) -> WrappedLineLayout {
+    use gpui::{FontId, GlyphId, LineLayout, ShapedGlyph, ShapedRun, WrapBoundary};
+    use std::sync::Arc;
+
+    WrappedLineLayout {
+        unwrapped_layout: Arc::new(LineLayout {
+            width: px(10.) * text.chars().count(),
+            len: text.len(),
+            runs: vec![ShapedRun {
+                font_id: FontId(0),
+                glyphs: text
+                    .char_indices()
+                    .enumerate()
+                    .map(|(column, (index, _))| ShapedGlyph {
+                        id: GlyphId(0),
+                        position: point(px(10.) * column, px(0.)),
+                        index,
+                        is_emoji: false,
+                    })
+                    .collect(),
+            }],
+            ..LineLayout::default()
+        }),
+        wrap_boundaries: wraps
+            .iter()
+            .map(|&glyph_ix| WrapBoundary {
+                run_ix: 0,
+                glyph_ix,
+            })
+            .collect(),
+        wrap_width: None,
+    }
+}
+
+#[test]
+fn wrapped_unicode_hit_reveals_both_lines_and_hides_a_partial_following_line() {
+    let line = fixture_line("aé tide", &[1, 4]);
+    assert_eq!(projected_byte(&line, px(20.)), 3);
+    assert_eq!(hit_rows([&line].into_iter(), 1..4), Some((1, 1)));
+    let (first, last) = hit_rows([&line].into_iter(), 1..6).expect("hit crosses wrap");
+    assert_eq!((first, last), (1, 2));
+    let delta = reveal_delta(
+        px(155.),
+        px(97.),
+        px(205.),
+        Some(px(30.) * (last - first + 1)),
+    );
+    assert_eq!(delta, px(-10.));
+    let paragraph = Bounds::new(point(px(54.), px(115.)), gpui::size(px(300.), px(90.)));
+    let visible = Bounds::new(point(px(54.), px(97.)), gpui::size(px(300.), px(82.)));
+    let whole = partial_line_mask(paragraph, visible, px(30.)).expect("four-pixel sliver");
+    assert_eq!(whole.bottom(), px(175.));
 }
 
 #[test]

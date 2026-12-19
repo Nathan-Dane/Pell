@@ -1222,7 +1222,28 @@ impl Host {
                     .child(document),
             )
             .child(div().h(end_clearance).flex_none());
-        let root = viewport::mount(root, page)
+        // The text clip leaves room for stationary controls. Keep the pane's
+        // wheel target across the gutters and the gaps around those controls.
+        let renderer = div().absolute().inset_0().child(page).when(
+            !large_reading && !passive && !contained,
+            |pane| {
+                let scroll = scene.search.reading.scroll.clone();
+                pane.left(editor_left)
+                    .right(editor_right)
+                    .on_scroll(move |event, window, _| {
+                        if !scroll.bounds().contains(&event.position)
+                            && reading::scroll_margin(
+                                &scroll,
+                                event.delta.pixel_delta(window.line_height()),
+                                unwrapped,
+                            )
+                        {
+                            window.refresh();
+                        }
+                    })
+            },
+        );
+        let root = viewport::mount(root, renderer)
             .when(!passive, |root| {
                 root.child(
                     scene
@@ -1722,7 +1743,7 @@ impl Scene<'_, '_> {
                     .role(Role::Heading)
                     .aria_level(1)
                     .aria_label(heading_name)
-                    .child(title)
+                    .child(reading::WholeLines::new(title))
                     .min_w_0()
                     .font_weight(FontWeight::MEDIUM)
                     .text_size(px(reading.title))
@@ -1771,7 +1792,7 @@ impl Scene<'_, '_> {
                         paragraphs.push(layout);
                         div()
                             .when(!self.scene.search.wrap, |line| line.whitespace_nowrap())
-                            .child(text)
+                            .child(reading::WholeLines::new(text))
                     })),
             )
     }
@@ -2414,6 +2435,32 @@ fn checkpoint_and_quit_restore_find_after_cancel_in_a_crowded_workspace() {
             .range,
         match_range
     );
+}
+
+#[test]
+fn compact_sample_menu_includes_reset_zoom_after_the_warning_commands() {
+    let mut scene = Workspace::with_focus(HashMap::new());
+    let row = scene.documents.view().rows()[0];
+    scene.search.id = Some(row.id);
+    scene.search.finder.bind_reading(row.find_document(), None);
+    scene
+        .search
+        .change_reading(reading::Command::ZoomIn)
+        .expect("zoom");
+    let warning = scene
+        .documents
+        .view()
+        .fail_checkpoint()
+        .expect("simulate warning");
+    assert!(scene.change(Action::Checkpoint(warning), Key::FailCheckpoint));
+    assert!(scene.change(Action::OpenSampleCommands, Key::SampleCommands));
+    let keys = scene
+        .foreground_focus_keys(&scene.documents.view())
+        .expect("sample commands");
+    let reset = Key::ReadingCommand(reading::Control::ResetZoom);
+    assert_eq!(keys.last(), Some(&reset));
+    assert_eq!(cycle_focus(&keys, Some(Key::QuitSample), true), reset);
+    assert!(scene.accepts(scene.epoch, reset));
 }
 
 #[test]

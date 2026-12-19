@@ -311,7 +311,12 @@ impl Search {
                     });
                 }
             }
-            Command::Wrap => self.wrap = !self.wrap,
+            Command::Wrap => {
+                self.wrap = !self.wrap;
+                if let Some((hit, _)) = self.highlights().find(|(_, current)| *current) {
+                    anchor = hit.start;
+                }
+            }
             Command::ZoomIn => zoom = zoom.larger(),
             Command::ZoomOut => zoom = zoom.smaller(),
             Command::ResetZoom => zoom = Zoom::default(),
@@ -1003,6 +1008,31 @@ impl Render for FindHint {
             .text_color(rgb(self.0.ink))
             .child(copy::open_hint(cfg!(target_os = "macos")))
     }
+}
+
+#[test]
+fn unwrap_reveals_the_current_hit_after_selecting_a_different_passage() {
+    use super::{Collection, Sample, reading::Command};
+
+    let documents = Collection::new(Sample::Single);
+    let mut search = Search::new();
+    search.bind_document(&documents.view(), false);
+    let open = search.view().open_from_reading();
+    search.activate(open, false).expect("open Find");
+    let field = search.view().target();
+    assert!(search.finder.set_query(&field, "tide"));
+    let hit = search.view().hits().next().expect("Harbor hit");
+    let match_start = hit.range.start;
+    search.activate(hit.select, false).expect("select tide");
+    search
+        .change_reading(Command::SelectPassage)
+        .expect("select final paragraph");
+    assert_ne!(search.view().anchor(), match_start);
+    assert_eq!(
+        search.change_reading(Command::Wrap).expect("unwrap").reveal,
+        Some(match_start)
+    );
+    assert!(search.view().reading_state().selection().is_some());
 }
 
 #[test]

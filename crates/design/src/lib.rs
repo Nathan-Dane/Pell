@@ -1,4 +1,5 @@
-//! Logical pixels and opaque sRGB colors shared by the kit.
+//! Portable appearance and placement shared by the kit.
+pub mod appearance;
 pub mod placement;
 
 pub const CONTROL_HEIGHT: f32 = 32.;
@@ -79,7 +80,7 @@ mod tests {
         0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
     }
 
-    fn contrast(a: u32, b: u32, minimum: f64) {
+    pub(super) fn contrast(a: u32, b: u32, minimum: f64) {
         let (x, y) = (luminance(a), luminance(b));
         let ratio = (x.max(y) + 0.05) / (x.min(y) + 0.05);
         assert!(ratio >= minimum, "{a:06x} on {b:06x} has contrast {ratio}");

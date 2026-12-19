@@ -113,7 +113,7 @@ impl Host {
                 .as_ref()
                 .and_then(|gallery| gallery.copy_name.as_ref())
         {
-            field.update(cx, TextField::end_input);
+            field.update(cx, |field, cx| field.end_input(window, cx));
         }
     }
 

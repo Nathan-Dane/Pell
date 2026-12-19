@@ -1,17 +1,43 @@
 use super::{Host, Icon, Palette, Screen, island};
 use gpui::{Context, Div, KeyDownEvent, Window, prelude::*, px};
-use pell_views::operations::{FileCommand, FileScope, FileTarget};
-use pell_views::presentation::{Control, Intent, Presenter};
+use pell_views::operations::{FileCommand, FileMenu, FileScope, FileTarget};
+use pell_views::presentation::{Control, Intent, Presenter, files::labels};
+
+pub(super) fn file_shortcut(event: &KeyDownEvent) -> Option<FileCommand> {
+    let key = &event.keystroke;
+    let m = key.modifiers;
+    let primary = if cfg!(target_os = "macos") {
+        m.platform && !m.control
+    } else {
+        m.control && !m.platform
+    };
+    if !primary || m.alt {
+        return None;
+    }
+    FileCommand::shortcut(&key.key, m.shift)
+}
 
 impl Host {
     pub(super) fn new_button(
         &mut self,
         p: Palette,
-        item: Control,
+        mut item: Control,
         window: &Window,
         cx: &Context<Self>,
     ) -> Div {
         let chrome = self.chrome(window);
+        if self.files.is_some()
+            && let Some(intent) = item.activation
+            && FileMenu::leading(chrome.show_identity)
+                .commands(
+                    FileTarget::displayed(intent),
+                    self.screen.file_source(),
+                    self.file_scope(),
+                )
+                .any(|command| command == FileCommand::SaveAs)
+        {
+            item.label = labels::START_WITH_SAVE;
+        }
         island(p)
             .absolute()
             .top(px(super::frame::TOP))
@@ -29,22 +55,15 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let key = &event.keystroke;
-        let m = key.modifiers;
-        let primary = if cfg!(target_os = "macos") {
-            m.platform && !m.control
-        } else {
-            m.control && !m.platform
-        };
-        if !primary || m.alt || self.file_scope() != FileScope::Background {
+        if self.file_scope() != FileScope::Background {
             return false;
         }
-        let command = match key.key.as_str() {
-            "n" if !m.shift => FileCommand::New,
-            "o" if !m.shift && self.files.is_some() => FileCommand::Open,
-            "s" if self.files.is_some() => FileCommand::SaveAs,
-            _ => return false,
+        let Some(command) = file_shortcut(event) else {
+            return false;
         };
+        if command != FileCommand::New && self.files.is_none() {
+            return false;
+        }
         let source = self.screen.file_source();
         let target = source.target(FileScope::Background);
         // Keep reserved file shortcuts consumed even on a read-only page.
@@ -80,5 +99,29 @@ impl Host {
         self.screen = Screen::Example(Presenter::untitled());
         self.focus_editor(window, cx);
         cx.notify();
+    }
+}
+
+#[test]
+fn primary_file_shortcuts_dispatch_one_save_as_command() {
+    for (key, expected) in [
+        ("n", Some(FileCommand::New)),
+        ("o", Some(FileCommand::Open)),
+        ("s", Some(FileCommand::SaveAs)),
+        ("shift-s", Some(FileCommand::SaveAs)),
+        ("shift-o", None),
+        ("shift-n", None),
+        ("alt-s", None),
+        ("x", None),
+    ] {
+        let mut keystroke = gpui::Keystroke::parse(key).expect("file key");
+        keystroke.modifiers.platform = cfg!(target_os = "macos");
+        keystroke.modifiers.control = !cfg!(target_os = "macos");
+        let event = KeyDownEvent {
+            keystroke,
+            is_held: false,
+            prefer_character_input: false,
+        };
+        assert_eq!(file_shortcut(&event), expected);
     }
 }

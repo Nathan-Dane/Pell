@@ -1,5 +1,5 @@
 use super::{
-    ButtonKind, Host, Palette, Screen, application, button,
+    ButtonKind, Host, Palette, Screen, button,
     modal::{
         decision::{self, DecisionLayout},
         filename::{self, Preview},
@@ -42,6 +42,24 @@ fn wheel_offset(offset: Pixels, total: f32, limit: Pixels) -> (Pixels, f32) {
         total - steps * DETAIL_LINE
     };
     (next, remainder)
+}
+
+fn leave_save_feedback(phase: &FilePhase) -> Option<(String, bool)> {
+    match phase {
+        FilePhase::Working {
+            kind: FileKind::SaveAs,
+            path,
+        } => {
+            let basename = CloseRequest::native_label(path.file_name().unwrap_or(path.as_os_str()));
+            Some((format!("{} · {basename}", labels::SAVING), false))
+        }
+        FilePhase::Failed {
+            kind: FileKind::SaveAs,
+            error,
+            ..
+        } => Some((error.message().into(), true)),
+        _ => None,
+    }
 }
 
 pub(super) struct Dialog {
@@ -234,7 +252,7 @@ impl Host {
                 .allows(FileCommand::SaveAs, source, confirmation)
     }
 
-    // Replace the entire interactive and accessibility tree while deciding.
+    // The paint-only document and native caption masks sit below this overlay.
     pub(super) fn confirm_close(
         &self,
         p: Palette,
@@ -251,14 +269,8 @@ impl Host {
             && dialog.details.max_offset().y > px(0.);
         let can_save = self.leave_can_save(request);
         let busy = self.file_lifecycle.phase().is_busy();
-        let inline_error = match self.file_lifecycle.phase() {
-            FilePhase::Failed {
-                kind: FileKind::SaveAs,
-                error,
-                ..
-            } => Some(error.message()),
-            _ => None,
-        };
+        let feedback = leave_save_feedback(self.file_lifecycle.phase());
+        let attempt = self.file_lifecycle.generation();
         let title = request.title(can_save);
         let summary = request.summary(can_save);
         let details = dialog.details.clone();
@@ -321,7 +333,12 @@ impl Host {
 
         // GPUI derives AccessKit node IDs from the full element path. A delayed
         // click on a retired Discard must never resolve to the next listener.
-        application(("close-dialog", request.id()), p)
+        div()
+            .id(("close-dialog", request.id()))
+            .absolute()
+            .inset_0()
+            .text_color(rgb(p.ink))
+            .text_size(px(pell_design::BODY_SIZE))
             .track_focus(&self.focus)
             .flex()
             .items_center()
@@ -389,20 +406,22 @@ impl Host {
                             .flex_col()
                             .gap_1()
                             .child(affected_item(p, dialog, details_overflow))
-                            .when_some(inline_error, |body, message| {
+                            .when_some(feedback, |body, (message, failed)| {
                                 body.child(
                                     div()
-                                        .id("leave-save-error")
-                                        .role(Role::Alert)
-                                        .aria_label(message)
-                                        .a11y_synthetic_children(|builder| {
-                                            builder
-                                                .parent_node()
-                                                .set_live(gpui::accesskit::Live::Assertive);
+                                        .id(("leave-save-feedback", attempt))
+                                        .role(if failed { Role::Alert } else { Role::Status })
+                                        .aria_label(message.clone())
+                                        .a11y_synthetic_children(move |builder| {
+                                            builder.parent_node().set_live(if failed {
+                                                gpui::accesskit::Live::Assertive
+                                            } else {
+                                                gpui::accesskit::Live::Polite
+                                            });
                                         })
                                         .text_size(px(13.))
                                         .line_height(px(18.))
-                                        .text_color(rgb(p.danger))
+                                        .text_color(rgb(if failed { p.danger } else { p.quiet }))
                                         .child(gpui::Text::new_inaccessible(message.into())),
                                 )
                             }),
@@ -592,6 +611,30 @@ fn affected_item(p: Palette, dialog: &Dialog, details_overflow: bool) -> Statefu
                     )
                 }),
         )
+}
+
+#[test]
+fn inline_save_feedback_announces_only_the_chosen_basename_and_retains_errors() {
+    use pell_views::operations::FileError;
+    use std::path::Path;
+
+    let path = Path::new("destination").join("export.md");
+    assert_eq!(
+        leave_save_feedback(&FilePhase::Working {
+            kind: FileKind::SaveAs,
+            path: path.clone(),
+        }),
+        Some(("Saving… · export.md".into(), false)),
+    );
+    assert_eq!(
+        leave_save_feedback(&FilePhase::Failed {
+            kind: FileKind::SaveAs,
+            path: Some(path),
+            error: FileError::Exists,
+        }),
+        Some((FileError::Exists.message().into(), true)),
+    );
+    assert!(leave_save_feedback(&FilePhase::Picking(FileKind::SaveAs)).is_none());
 }
 
 #[test]

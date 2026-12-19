@@ -1014,6 +1014,11 @@ mod lifecycle {
         ));
         let taken = select(&mut flow, Document(&p), FileKind::SaveAs, "taken");
         assert_ne!(flow.generation(), attempt);
+        flow.dismiss();
+        assert!(flow.scope() == Busy);
+        let source = Document(&p);
+        assert!(!source.target(Busy).allows(SaveAs, source, Busy));
+        assert!(flow.decision().expect("pending Open").request() == request);
         assert!(matches!(
             flow.deliver_document(taken.execute(FILES), &mut p),
             Some(FileCompletion::Failed)

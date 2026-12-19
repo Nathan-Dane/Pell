@@ -23,6 +23,7 @@ pub const CLOSE_WARNING: &str = "Discarding edits permanently loses your unsaved
 pub const DISCARD_EDITS: &str = "Discard edits";
 pub const UNSAVED_EDITS: &str = "Unsaved changes";
 pub const TEMPORARY_COPY: &str = "Temporary copy · Unsaved changes";
+pub const SCROLL_LEAVE_PATH: &str = "Scroll path · Page Up / Page Down";
 pub const CANCEL: &str = "Cancel";
 pub const DISCARD: &str = "Discard";
 

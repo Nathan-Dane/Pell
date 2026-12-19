@@ -7,9 +7,10 @@ use pell_views::{
         Content, Inspection, Line, Presenter,
         SourceCommand::{Redo, SelectAll, Undo},
         SourceInput, SourcePage, SourceSpan,
-        files::Files,
+        files::{Files, Opened},
     },
 };
+use std::path::Path;
 
 fn sample() -> Presenter {
     Presenter::sample(Session::new(SAMPLE.into()))
@@ -79,7 +80,7 @@ fn repeated_close_shares_one_decision_and_cancel_retires_it() {
     assert_eq!(first.title(false), "Discard unsaved changes?");
     assert_eq!(
         p.close_item(&first),
-        Some(("Sample note".into(), "Unsaved changes"))
+        Some(("Sample note".into(), "Unsaved changes", None))
     );
     let repeat = p.request_close().expect("still dirty");
     assert_eq!(repeat.id(), first.id());
@@ -102,7 +103,7 @@ fn new_keeps_the_untitled_item_and_ignores_close_answers() {
     assert_eq!(request.title(true), "Save before starting a new note?");
     assert_eq!(
         p.close_item(&request),
-        Some(("Untitled".into(), "Unsaved changes"))
+        Some(("Untitled".into(), "Unsaved changes", None))
     );
     assert!(!p.answer_close(&request, Discard));
     assert!(p.answer_new(&request, Discard));
@@ -119,6 +120,11 @@ fn inspection() -> Inspection {
     })
 }
 
+const FILES: Files = Files {
+    inspect: |_| inspection(),
+    save_new: |_, _| unreachable!(),
+};
+
 #[test]
 fn close_identifies_a_temporary_copy() {
     let mut i = inspection();
@@ -132,43 +138,57 @@ fn close_identifies_a_temporary_copy() {
     let request = p.request_close().expect("dirty copy");
     assert_eq!(
         p.close_item(&request),
-        Some(("Copy".into(), "Temporary copy · Unsaved changes"))
+        Some(("Copy".into(), "Temporary copy · Unsaved changes", None))
     );
 }
 
 #[test]
 fn open_shows_the_current_path_and_keeps_the_staged_destination() {
-    let files = Files {
-        inspect: |_| inspection(),
-        save_new: |_, _| unreachable!(),
+    let root = if cfg!(windows) {
+        r"C:\drafts"
+    } else {
+        "/drafts"
     };
-    let path = format!("drafts/{}.txt", "ø".repeat(200));
-    let Some(pell_views::presentation::files::Opened::Editable(mut p)) =
-        files.open(path.clone().into())
-    else {
+    let parent = Path::new(root).join("archive".repeat(30));
+    let filename = format!("{}.txt", "ø".repeat(200));
+    let path = parent.join(&filename);
+    let Some(Opened::Editable(mut p)) = FILES.open(path.clone()) else {
         panic!("current document");
     };
     edit(&mut p);
-    let next = files.open("another.txt".into()).expect("staged file");
+    let next = FILES.open("another.txt".into()).expect("staged file");
     let Transition::Confirm(decision) = Decision::start(&mut p, Continuation::Open(next)) else {
         panic!("dirty document must prompt");
     };
     let request = decision.request();
     assert_eq!(request.title(true), "Save before opening another file?");
-    assert_eq!(p.close_item(&request), Some((path, "Unsaved changes")));
+    assert_eq!(
+        p.close_item(&request),
+        Some((filename, "Unsaved changes", Some(path.as_path())))
+    );
     assert!(matches!(
         Decision::start(&mut p, Continuation::Close),
         Transition::Stay
     ));
-    let Transition::Proceed(Continuation::Open(pell_views::presentation::files::Opened::Editable(
-        next,
-    ))) = decision.answer(&mut p, request, Discard)
+    let Transition::Proceed(Continuation::Open(Opened::Editable(next))) =
+        decision.answer(&mut p, request, Discard)
     else {
         panic!("expected the staged file");
     };
+    assert_eq!(next.destination(), Some(Path::new("another.txt")));
+}
+
+#[test]
+fn new_retains_a_short_relative_filename_and_its_native_path() {
+    let path = Path::new("notes").join("agenda.md");
+    let Some(Opened::Editable(mut p)) = FILES.open(path.clone()) else {
+        panic!("current document");
+    };
+    edit(&mut p);
+    let request = p.request_new().expect("dirty document");
     assert_eq!(
-        next.destination(),
-        Some(std::path::Path::new("another.txt"))
+        p.close_item(&request),
+        Some(("agenda.md".into(), "Unsaved changes", Some(path.as_path())))
     );
 }
 

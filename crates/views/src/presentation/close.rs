@@ -1,4 +1,5 @@
 use super::{Model, Presenter, Snapshot, en};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -66,6 +67,7 @@ impl CloseRequest {
     }
     pub const CANCEL: &str = en::CANCEL;
     pub const DISCARD: &str = en::DISCARD_EDITS;
+    pub const SCROLL_PATH: &str = en::SCROLL_LEAVE_PATH;
 }
 
 impl Presenter {
@@ -80,9 +82,12 @@ impl Presenter {
         }
     }
 
-    /// The current item and unsaved state for this decision, independent of
-    /// the staged replacement or any path chosen in a child Save As.
-    pub fn close_item(&self, request: &CloseRequest) -> Option<(String, &'static str)> {
+    /// The current name, unsaved state and native path, independent of any
+    /// staged replacement or path chosen in a child Save As.
+    pub fn close_item(
+        &self,
+        request: &CloseRequest,
+    ) -> Option<(String, &'static str, Option<&Path>)> {
         let Model::Editor(editor) = &self.0 else {
             return None;
         };
@@ -90,7 +95,12 @@ impl Presenter {
             return None;
         }
         if let Some(path) = self.destination() {
-            return Some((path.display().to_string(), en::UNSAVED_EDITS));
+            let name = path.file_name().unwrap_or(path.as_os_str());
+            return Some((
+                name.to_string_lossy().into_owned(),
+                en::UNSAVED_EDITS,
+                Some(path),
+            ));
         }
         let (name, state) = if editor.session.is_untitled() {
             (en::UNTITLED_NAME, en::UNSAVED_EDITS)
@@ -99,7 +109,7 @@ impl Presenter {
         } else {
             (en::SAMPLE, en::UNSAVED_EDITS)
         };
-        Some((name.into(), state))
+        Some((name.into(), state, None))
     }
 
     /// Only a clean document can close immediately. Compare committed bytes

@@ -8,13 +8,14 @@ use pell_views::operations::{
     Continuation, Decision, FileCommand, FileKind, FilePhase, Transition,
 };
 use pell_views::presentation::{CloseAnswer, CloseRequest, files::labels};
+use std::path::PathBuf;
 
 pub(super) struct Dialog {
     pub cancel: FocusHandle,
     save: FocusHandle,
     discard: FocusHandle,
     previous: FocusHandle,
-    item: (String, &'static str),
+    item: (String, &'static str, Option<PathBuf>),
     details: ScrollHandle,
 }
 
@@ -112,7 +113,7 @@ impl Host {
         let Screen::Example(presenter) = &self.screen else {
             unreachable!("leave confirmation needs an editor");
         };
-        let item = presenter
+        let (name, state, path) = presenter
             .close_item(&decision.request())
             .expect("active leave item");
         self.tab_navigation = window.last_input_was_keyboard();
@@ -122,7 +123,7 @@ impl Host {
             save: cx.focus_handle().tab_stop(true),
             discard: cx.focus_handle().tab_stop(true),
             previous: window.focused(cx).unwrap_or_else(|| self.focus.clone()),
-            item,
+            item: (name, state, path.map(ToOwned::to_owned)),
             details: ScrollHandle::new(),
         });
         window.focus(&dialog.cancel, cx);
@@ -182,8 +183,26 @@ impl Host {
         let decision = self.file_lifecycle.decision().expect("active confirmation");
         let request = decision.request();
         let warning = decision.warning();
-        let (name, state) = &dialog.item;
+        let (name, state, path) = &dialog.item;
         let state = *state;
+        let accessible_name = path
+            .as_ref()
+            .map_or_else(|| name.clone(), |path| path.display().to_string());
+        let parent = path
+            .as_deref()
+            .and_then(std::path::Path::parent)
+            .filter(|path| !path.as_os_str().is_empty())
+            .map(|path| path.display().to_string());
+        // Keep the extension visible even when the stem needs several lines.
+        let suffix = path
+            .as_ref()
+            .and_then(|path| path.extension())
+            .map(|extension| format!(".{}", extension.to_string_lossy()))
+            .filter(|suffix| name.ends_with(suffix.as_str()));
+        let stem = suffix
+            .as_ref()
+            .map_or(name.as_str(), |suffix| &name[..name.len() - suffix.len()]);
+        let path_overflows = dialog.details.max_offset().y > px(0.);
         let source = self.screen.file_source();
         let scope = self.file_scope();
         let can_save = self.files.is_some()
@@ -222,6 +241,9 @@ impl Host {
             .role(Role::AlertDialog)
             .aria_label(title)
             .aria_description(warning)
+            .when(parent.is_some(), |el| {
+                el.aria_keyshortcuts("PageUp PageDown Home End")
+            })
             .a11y_synthetic_children(|builder| builder.parent_node().set_modal())
             .on_key_down(
                 cx.listener(move |host, event: &gpui::KeyDownEvent, window, cx| {
@@ -270,30 +292,75 @@ impl Host {
                             .child(heading(title).min_w_0().text_size(px(19.))),
                     )
                     .child(
-                        div()
-                            .id("leave-details")
+                        surfaces::paint(div(), surfaces::recipe(p, SurfaceRole::Card))
+                            .id("affected-document")
+                            .role(Role::Group)
+                            .aria_label(accessible_name)
+                            .aria_description(state)
+                            .flex()
+                            .flex_col()
                             .min_h_0()
-                            .overflow_y_scroll()
-                            .track_scroll(&dialog.details)
+                            .p_3()
+                            .whitespace_normal()
                             .child(
-                                surfaces::paint(div(), surfaces::recipe(p, SurfaceRole::Card))
-                                    .id("affected-document")
-                                    .role(Role::Group)
-                                    .aria_label(name.clone())
-                                    .aria_description(state)
-                                    .p_3()
-                                    .whitespace_normal()
-                                    .child(
-                                        div().font_weight(FontWeight::SEMIBOLD).child(
-                                            gpui::Text::new_inaccessible(name.clone().into()),
-                                        ),
-                                    )
-                                    .child(
+                                div()
+                                    .flex()
+                                    .flex_none()
+                                    .items_end()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .line_height(px(18.))
+                                    .child(div().min_w_0().line_clamp(4).child(
+                                        gpui::Text::new_inaccessible(stem.to_owned().into()),
+                                    ))
+                                    .when_some(suffix, |row, suffix| {
+                                        row.child(
+                                            div()
+                                                .flex_none()
+                                                .max_w(px(120.))
+                                                .truncate()
+                                                .child(gpui::Text::new_inaccessible(suffix.into())),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_color(rgb(p.quiet))
+                                    .child(gpui::Text::new_inaccessible(state.into())),
+                            )
+                            .when_some(parent, |card, parent| {
+                                let scroll = dialog.details.clone();
+                                card.child(
+                                    div()
+                                        .id("leave-path")
+                                        .mt_1()
+                                        .min_h_0()
+                                        .max_h(px(48.))
+                                        .overflow_y_scroll()
+                                        .track_scroll(&dialog.details)
+                                        .on_children_prepainted(move |_, window, _| {
+                                            if (scroll.max_offset().y > px(0.)) != path_overflows {
+                                                window.request_animation_frame();
+                                            }
+                                        })
+                                        .text_size(px(12.))
+                                        .line_height(px(16.))
+                                        .text_color(rgb(p.quiet))
+                                        .child(gpui::Text::new_inaccessible(parent.into())),
+                                )
+                                .when(path_overflows, |card| {
+                                    card.child(
                                         div()
+                                            .flex_none()
+                                            .text_size(px(12.))
                                             .text_color(rgb(p.quiet))
-                                            .child(gpui::Text::new_inaccessible(state.into())),
-                                    ),
-                            ),
+                                            .child(gpui::text!(
+                                                id = "leave-path-cue",
+                                                CloseRequest::SCROLL_PATH
+                                            )),
+                                    )
+                                })
+                            }),
                     )
                     .child(
                         div()

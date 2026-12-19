@@ -67,7 +67,7 @@ enum Action {
     Edit(editor::EditTarget, EditIntent),
     Appearance(gallery_appearance::Change),
     ExampleTask,
-    DiscardExample,
+    DiscardExample(usize),
     EditCopy(u64),
     Page { ticket: u64, index: u64 },
 }
@@ -132,6 +132,7 @@ pub enum Content {
         example: &'static str,
         task: Control,
         discard: Control,
+        discard_generation: Option<usize>,
     },
 }
 
@@ -200,6 +201,13 @@ impl Presenter {
         matches!((&self.0, action),
             (Model::Gallery(state), Action::Appearance(gallery_appearance::Change::Reset(revision)))
                 if state.appearance.accepts_reset(revision))
+    }
+
+    /// Validate a displayed example reset before moving native focus or discarding edits.
+    pub fn accepts_example_reset(&self, Intent(action): Intent) -> bool {
+        matches!((&self.0, action),
+            (Model::Gallery(state), Action::DiscardExample(generation))
+                if state.discard_generation() == Some(generation))
     }
 
     pub fn title(&self) -> &'static str {

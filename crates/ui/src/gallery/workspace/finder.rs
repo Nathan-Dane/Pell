@@ -129,8 +129,16 @@ impl Search {
     fn activate(&mut self, intent: Intent, select_sheet_row: bool) -> Option<Effect> {
         self.report_viewport();
         let before = self.view().surface();
+        let origin = self.view().anchor();
         let mut effect = self.activate_intent(intent)?;
         let after = self.view().surface();
+        if self.large.is_none()
+            && before == after
+            && effect.reveal.is_some_and(|offset| offset != origin)
+            && self.view().back().is_some()
+        {
+            self.reading.remember_back(origin);
+        }
         if select_sheet_row && effect.reveal.is_some() {
             let view = self.view();
             let range = view.hits().find(|hit| hit.current)?.range;
@@ -141,6 +149,7 @@ impl Search {
             effect.focus = Some(Focus::Reading);
         } else if after == Surface::Closed {
             if before != Surface::Closed {
+                self.reading.forget_horizontal_back();
                 match &mut self.large {
                     Some(large) => large.example.restore_reading_origin(&mut effect),
                     None => self.finder.restore_reading_origin(&mut effect),
@@ -286,9 +295,11 @@ impl Search {
         let mut anchor = state.anchor();
         let mut selection = state.selection();
         let mut zoom = state.zoom();
+        let layout_changed = !matches!(&command, Command::SelectPassage);
         match command {
             Command::Edit(target) => {
                 let effect = self.finder.simulate_edit(&target)?;
+                self.reading.forget_horizontal_back();
                 self.committed = None;
                 self.panel.scroll.set_offset(gpui::point(px(0.), px(0.)));
                 return Some(effect);
@@ -315,6 +326,9 @@ impl Search {
             Command::ZoomIn => zoom = zoom.larger(),
             Command::ZoomOut => zoom = zoom.smaller(),
             Command::ResetZoom => zoom = Zoom::default(),
+        }
+        if layout_changed {
+            self.reading.forget_horizontal_back();
         }
         self.record_reading(anchor, selection, zoom);
         Some(Effect {
@@ -749,10 +763,16 @@ impl Scene<'_, '_> {
                 Control::Previous,
                 copy::PREVIOUS,
                 copy::PREVIOUS_KEY,
-                "↑",
+                Glyph::Previous,
                 view.previous(),
             ),
-            (Control::Next, copy::NEXT, copy::NEXT_KEY, "↓", view.next()),
+            (
+                Control::Next,
+                copy::NEXT,
+                copy::NEXT_KEY,
+                Glyph::Next,
+                view.next(),
+            ),
         ]
         .map(|(key, label, shortcut, icon, intent)| {
             self.find_button(key, label, ButtonKind::Quiet, intent)
@@ -761,7 +781,7 @@ impl Scene<'_, '_> {
                 .min_w(px(28.))
                 .px_0()
                 .flex_none()
-                .child(icon)
+                .child(icon.element())
         })
     }
 
@@ -817,7 +837,7 @@ impl Scene<'_, '_> {
         let view = self.scene.search.view();
         let recipe = surfaces::recipe(self.p, SurfaceRole::Menu);
         surfaces::paint(div().id("workspace-quick-find"), recipe)
-            .w(room.min(px(316.)))
+            .w(super::quick_find_width(room))
             .p(px(recipe.geometry.inset))
             .flex()
             .flex_col()
@@ -870,6 +890,7 @@ impl Scene<'_, '_> {
                         .when(self.scene.search.large.is_some(), |button| {
                             button.flex_none()
                         })
+                        .child(Glyph::Panel.element())
                         .child(copy::ALL_RESULTS),
                     ),
             )

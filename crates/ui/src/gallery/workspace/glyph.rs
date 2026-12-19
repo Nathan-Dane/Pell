@@ -5,6 +5,9 @@ use pell_views::presentation::gallery_documents::DocumentId;
 pub(super) enum Glyph {
     Close,
     Chevron,
+    Previous,
+    Next,
+    Panel,
     Note,
     Table,
     Leave,
@@ -24,7 +27,7 @@ impl Glyph {
     fn size(self) -> f32 {
         match self {
             Self::Close | Self::Chevron => 10.,
-            Self::Note | Self::Table => DOCUMENT_WIDTH,
+            Self::Previous | Self::Next | Self::Panel | Self::Note | Self::Table => DOCUMENT_WIDTH,
             Self::Leave => 24.,
             Self::Trash => 16.,
         }
@@ -47,6 +50,33 @@ impl Glyph {
                         path.move_to(at(2., 4.));
                         path.line_to(at(5., 7.));
                         path.line_to(at(8., 4.));
+                    }
+                    Self::Previous | Self::Next => {
+                        let (edge, center) = if self == Self::Previous {
+                            (10., 6.)
+                        } else {
+                            (6.5, 10.)
+                        };
+                        path.move_to(at(4., edge));
+                        path.line_to(at(8., center));
+                        path.line_to(at(12., edge));
+                    }
+                    Self::Panel => {
+                        path.move_to(at(3.3, 2.7));
+                        path.line_to(at(12.7, 2.7));
+                        path.line_to(at(14., 4.));
+                        path.line_to(at(14., 12.));
+                        path.line_to(at(12.7, 13.3));
+                        path.line_to(at(3.3, 13.3));
+                        path.line_to(at(2., 12.));
+                        path.line_to(at(2., 4.));
+                        path.close();
+                        path.move_to(at(6.7, 2.7));
+                        path.line_to(at(6.7, 13.3));
+                        for y in [5.3, 8.] {
+                            path.move_to(at(4., y));
+                            path.line_to(at(4.7, y));
+                        }
                     }
                     Self::Note => {
                         path.move_to(at(3.5, 1.5));

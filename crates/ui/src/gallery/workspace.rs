@@ -758,6 +758,43 @@ fn display_scroll(live: &ScrollHandle, passive: bool) -> ScrollHandle {
     }
 }
 
+fn quick_find_width(room: Pixels) -> Pixels {
+    room.min(px(316.))
+}
+
+fn quick_find_overlaps_commands(
+    pane: Pixels,
+    clearance: Pixels,
+    edge: Pixels,
+    client: Pixels,
+) -> bool {
+    let quick_right = clearance + quick_find_width((pane - 2. * clearance).max(px(0.)));
+    let menu_left = pane - edge - session::sample_menu_width(client, edge);
+    quick_right > menu_left
+}
+
+#[test]
+fn commands_hide_quick_find_only_where_their_footprints_intersect() {
+    assert!(quick_find_overlaps_commands(
+        px(430.),
+        px(10.),
+        px(4.),
+        px(430.)
+    ));
+    assert!(!quick_find_overlaps_commands(
+        px(930.),
+        px(14.),
+        px(14.),
+        px(930.)
+    ));
+    assert!(quick_find_overlaps_commands(
+        px(430.),
+        px(14.),
+        px(14.),
+        px(930.)
+    ));
+}
+
 fn footer_width(
     inset: Pixels,
     labels: &[&str],
@@ -847,6 +884,12 @@ impl Host {
                 return;
             };
             scene.finish_find(effect, window, cx);
+            if origin == Key::Find(FindControl::Back)
+                && scene.search.large.is_none()
+                && let Some(offset) = effect.reveal
+            {
+                scene.search.reading.restore_back(offset);
+            }
             scene.epoch += 1;
             scene.interrupt_drag(window, cx);
             cx.notify();
@@ -1255,6 +1298,7 @@ impl Host {
                             !large_reading || warning_quick,
                             unwrapped,
                             current_match,
+                            !large_reading,
                         )
                         .absolute()
                         .size(px(0.)),
@@ -1344,15 +1388,27 @@ impl Host {
                             .child(ui.samples(compact_samples)),
                     ),
             )
-            .when(active.is_some() && quick && show_find, |root| {
-                root.child(
-                    div()
-                        .absolute()
-                        .left(editor_left + clearance)
-                        .bottom(bottom + px(GROUP + large::FOOTER_GAP))
-                        .child(ui.quick_find(room)),
-                )
-            })
+            .when(
+                active.is_some()
+                    && quick
+                    && show_find
+                    && !(scene.sample_commands
+                        && quick_find_overlaps_commands(
+                            px(layout.editor.width()),
+                            clearance,
+                            edge,
+                            client_width,
+                        )),
+                |root| {
+                    root.child(
+                        div()
+                            .absolute()
+                            .left(editor_left + clearance)
+                            .bottom(bottom + px(GROUP + large::FOOTER_GAP))
+                            .child(ui.quick_find(room)),
+                    )
+                },
+            )
             .when(active.is_some() && show_find, |root| {
                 root.child(
                     ui.position_markers()

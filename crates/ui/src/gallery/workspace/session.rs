@@ -3,13 +3,29 @@ use super::{
 };
 use crate::{ButtonKind, controls, modal, surfaces};
 use gpui::{Div, FontWeight, Pixels, Role, Stateful, Window, div, prelude::*, px};
-use pell_design::{
-    appearance::{MENU_GROUP_GAP, SurfaceRole},
-    placement::GROUP,
-};
+use pell_design::appearance::{MENU_GROUP_GAP, SurfaceRole};
 
 const WARNING_HEIGHT: f32 = 44.;
 const WARNING_GAP: f32 = 6.;
+
+pub(super) fn sample_menu_width(client: Pixels, edge: Pixels) -> Pixels {
+    px(220.).min((client - 2. * edge).max(px(0.)))
+}
+
+fn sample_menu_bottom(warning: Pixels, island_inset: Pixels) -> Pixels {
+    warning + px(large::FOOTER_INSET + pell_design::CONTROL_HEIGHT + 6.) + 2. * island_inset
+}
+
+#[test]
+fn compact_warning_menu_leaves_six_pixels_and_room_for_keyboard_scrolling() {
+    let trigger_top = px(large::FOOTER_INSET + pell_design::CONTROL_HEIGHT) + px(8.) + px(50.);
+    let bottom = sample_menu_bottom(px(50.), px(4.));
+    assert_eq!(bottom - trigger_top, px(6.));
+    let available = px(390.) - px(96.) - bottom;
+    let row = px(pell_design::appearance::MENU_ROW_HEIGHT);
+    assert!(available >= row);
+    assert!(available < 8. * row);
+}
 
 impl Workspace {
     pub(super) fn sample_command_keys(&self) -> impl Iterator<Item = Key> {
@@ -134,7 +150,8 @@ impl Scene<'_, '_> {
         let (client, _, _) = self.scene.geometry.expect("rendered workspace geometry");
         let sheet_top = px(96.);
         let warning = self.scene.warning_band();
-        let footer = warning + px(large::FOOTER_INSET + GROUP + 2.);
+        let inset = px(surfaces::recipe(self.p, SurfaceRole::Island).geometry.inset);
+        let footer = sample_menu_bottom(warning, inset);
         let clearance = if sheet_end.is_some() {
             sheet_top + warning + edge
         } else {
@@ -142,7 +159,7 @@ impl Scene<'_, '_> {
         };
         let menu = modal::menu_card("sample-command-menu", self.p)
             .absolute()
-            .w(px(220.).min(client_width - 2. * edge))
+            .w(sample_menu_width(client_width, edge))
             .max_h((client.height - clearance).max(px(0.)))
             .track_scroll(&self.scene.sample_scroll)
             .when_some(sheet_end, |menu, end| {

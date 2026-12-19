@@ -99,7 +99,7 @@ pub(super) fn scroll_margin(scroll: &ScrollHandle, delta: Point<Pixels>, horizon
     true
 }
 
-/// Keep text in layout while omitting a line cut by the bottom of the reading clip.
+/// Keep text in layout while omitting lines cut by either edge of the reading clip.
 pub(super) struct WholeLines {
     text: StyledText,
     layout: TextLayout,
@@ -172,13 +172,22 @@ fn partial_line_mask(
     mut visible: Bounds<Pixels>,
     line: Pixels,
 ) -> Option<Bounds<Pixels>> {
-    if visible.bottom() >= text.bottom() || line <= px(0.) {
+    if line <= px(0.) || (visible.top() <= text.top() && visible.bottom() >= text.bottom()) {
         return None;
     }
-    let rows = f32::from((visible.bottom() - text.top() + px(0.01)) / f32::from(line))
-        .floor()
-        .max(0.);
-    visible.size.height = (text.top() + line * rows - visible.top()).max(px(0.));
+    let rows = |y: Pixels| f32::from(y - text.top()) / f32::from(line);
+    let top = if visible.top() > text.top() {
+        text.top() + line * (rows(visible.top()) - 0.001).ceil()
+    } else {
+        visible.top()
+    };
+    let bottom = if visible.bottom() < text.bottom() {
+        text.top() + line * (rows(visible.bottom()) + 0.001).floor()
+    } else {
+        visible.bottom()
+    };
+    visible.origin.y = top;
+    visible.size.height = (bottom - top).max(px(0.));
     Some(visible)
 }
 
@@ -223,8 +232,28 @@ fn compact_warning_reveal_keeps_a_whole_match_line_above_quick_find() {
 struct Viewport {
     rendered: Option<Rendered>,
     last_reported: Point<Pixels>,
-    pending: Option<usize>,
+    pending: Option<RevealPosition>,
+    back: Option<HorizontalBack>,
     reveal_generation: usize,
+}
+
+struct RevealPosition {
+    offset: usize,
+    back: Option<HorizontalBack>,
+}
+
+#[derive(Clone, Copy)]
+struct HorizontalBack {
+    anchor: usize,
+    x: Pixels,
+    width: Pixels,
+    extent: Pixels,
+}
+
+impl HorizontalBack {
+    fn restore(self, anchor: usize, width: Pixels, extent: Pixels) -> Option<Pixels> {
+        (self.anchor == anchor && self.width == width && self.extent == extent).then_some(self.x)
+    }
 }
 
 struct Rendered {
@@ -249,8 +278,30 @@ impl Reading {
 
     pub(super) fn reveal(&self, offset: usize) {
         let mut state = self.state.borrow_mut();
-        state.pending = Some(offset);
+        state.pending = Some(RevealPosition { offset, back: None });
         state.reveal_generation += 1;
+    }
+
+    pub(super) fn remember_back(&self, anchor: usize) {
+        let extent = self.scroll.max_offset().x;
+        let mut state = self.state.borrow_mut();
+        state.back = (extent > px(0.) && state.pending.is_none()).then(|| HorizontalBack {
+            anchor,
+            x: self.scroll.offset().x,
+            width: self.scroll.bounds().size.width,
+            extent,
+        });
+    }
+
+    pub(super) fn restore_back(&self, offset: usize) {
+        let mut state = self.state.borrow_mut();
+        let back = state.back.take();
+        state.pending = Some(RevealPosition { offset, back });
+        state.reveal_generation += 1;
+    }
+
+    pub(super) fn forget_horizontal_back(&self) {
+        self.state.borrow_mut().back = None;
     }
 
     pub(super) fn scroll_key(&self, key: &str) -> bool {
@@ -302,6 +353,7 @@ impl Reading {
         complete_line: bool,
         horizontal: bool,
         current_match: Option<Range<usize>>,
+        snap_lines: bool,
     ) -> Canvas<()> {
         let scroll = self.scroll.clone();
         let viewport = self.state.clone();
@@ -311,7 +363,7 @@ impl Reading {
                 let mut state = viewport.borrow_mut();
                 let position = scroll.offset();
                 let y = position.y;
-                if let Some(offset) = state.pending.take() {
+                if let Some(RevealPosition { offset, back }) = state.pending.take() {
                     let paragraph = paragraphs
                         .iter()
                         .find(|paragraph| offset <= paragraph.source.end);
@@ -343,13 +395,33 @@ impl Reading {
                         let target_y = if offset == 0 {
                             px(0.)
                         } else {
+                            let top = bounds.top() + guide;
+                            let bottom = bounds.bottom();
                             let delta = reveal_delta(
                                 line_y,
-                                bounds.top() + guide,
-                                bounds.bottom(),
+                                top,
+                                bottom,
                                 complete_line.then_some(reveal_height),
-                            );
-                            (y + delta).clamp(-scroll.max_offset().y, px(0.))
+                            )
+                            .clamp(-scroll.max_offset().y - y, -y);
+                            let mut snapped = delta;
+                            if snap_lines {
+                                let edge = top - delta;
+                                if let Some(first) = paragraphs.iter().find(|p| {
+                                    let text = p.layout.bounds();
+                                    text.top() < edge && edge < text.bottom()
+                                }) {
+                                    snapped = snap_reveal(
+                                        delta,
+                                        edge,
+                                        first.layout.bounds().top(),
+                                        first.layout.line_height(),
+                                        (top - line_y).max(-scroll.max_offset().y - y)
+                                            ..=(bottom - line_y - reveal_height).min(-y),
+                                    );
+                                }
+                            }
+                            y + snapped
                         };
                         let target_x = if horizontal {
                             let delta = if let Some(hit) = hit
@@ -364,7 +436,9 @@ impl Reading {
                             } else {
                                 bounds.left() - at.x
                             };
-                            (position.x + delta).clamp(-scroll.max_offset().x, px(0.))
+                            let extent = scroll.max_offset().x;
+                            back.and_then(|back| back.restore(offset, bounds.size.width, extent))
+                                .unwrap_or_else(|| (position.x + delta).clamp(-extent, px(0.)))
                         } else {
                             position.x
                         };
@@ -397,6 +471,52 @@ impl Reading {
             },
         )
     }
+}
+
+fn snap_reveal(
+    delta: Pixels,
+    edge: Pixels,
+    paragraph_top: Pixels,
+    line: Pixels,
+    allowed: std::ops::RangeInclusive<Pixels>,
+) -> Pixels {
+    if line <= px(0.) {
+        return delta;
+    }
+    let row = f32::from(edge - paragraph_top) / f32::from(line);
+    [row.floor(), row.ceil()]
+        .map(|row| delta + (edge - paragraph_top - line * row))
+        .into_iter()
+        .filter(|candidate| allowed.contains(candidate))
+        .min_by(|a, b| f32::from((*a - delta).abs()).total_cmp(&f32::from((*b - delta).abs())))
+        .unwrap_or(delta)
+}
+
+#[test]
+fn article_reveal_snaps_past_a_partial_top_line_only_if_the_target_still_fits() {
+    let snap = |allowed| snap_reveal(px(0.), px(102.), px(90.), px(26.), allowed);
+    assert_eq!(snap(px(-20.)..=px(0.)), px(-14.));
+    assert_eq!(snap(px(-12.)..=px(15.)), px(12.));
+    assert_eq!(snap(px(-10.)..=px(10.)), px(0.));
+    let text = Bounds::new(point(px(0.), px(90.)), gpui::size(px(300.), px(78.)));
+    let clip = Bounds::new(point(px(0.), px(102.)), gpui::size(px(300.), px(52.)));
+    let whole = partial_line_mask(text, clip, px(26.)).expect("mask both partial edges");
+    assert_eq!(whole.top(), px(116.));
+    assert_eq!(whole.bottom(), px(142.));
+}
+
+#[test]
+fn back_restores_the_original_subglyph_x_only_for_the_same_layout() {
+    let back = HorizontalBack {
+        anchor: 18,
+        x: px(-48.),
+        width: px(360.),
+        extent: px(580.),
+    };
+    assert_eq!(back.restore(18, px(360.), px(580.)), Some(px(-48.)));
+    assert_eq!(back.restore(19, px(360.), px(580.)), None);
+    assert_eq!(back.restore(18, px(361.), px(580.)), None);
+    assert_eq!(back.restore(18, px(360.), px(581.)), None);
 }
 
 impl Viewport {

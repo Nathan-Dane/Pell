@@ -194,6 +194,22 @@ impl Default for Example {
 }
 
 impl Example {
+    /// Logical grapheme ends for the bounded synthetic review text.
+    pub fn grapheme_ends(text: &str) -> Vec<usize> {
+        assert!(text.len() <= Self::PREVIEW_LIMIT);
+        let session = Session::new(text.into());
+        let content = session.document().content();
+        let mut ends = Vec::new();
+        let mut start = 0;
+        while let Some(end) = pell_navigation::grapheme::next(content, start, text.len())
+            .expect("bounded review text supplies the complete grapheme context")
+        {
+            ends.push(end);
+            start = end;
+        }
+        ends
+    }
+
     pub const PREVIEW_LIMIT: usize = PREVIEW_LIMIT;
     pub const SAMPLE_ONLY: &'static str = copy::SAMPLE_ONLY;
     pub const SAMPLE_CONTROLS: &'static str = "Sample controls";

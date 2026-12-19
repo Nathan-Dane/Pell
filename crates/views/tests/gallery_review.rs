@@ -1,5 +1,17 @@
 use pell_views::gallery_review::{Action, Decision, Example, Operation, ResultKind, Target};
 
+#[test]
+fn review_graphemes_reach_the_end_at_the_preview_limit() {
+    let tail = "e\u{301}";
+    let text = format!("{}{tail}", "x".repeat(Example::PREVIEW_LIMIT - tail.len()));
+    assert!(Example::grapheme_ends("").is_empty());
+    let ends = Example::grapheme_ends(&text);
+    assert_eq!(
+        &ends[ends.len() - 2..],
+        &[Example::PREVIEW_LIMIT - tail.len(), Example::PREVIEW_LIMIT]
+    );
+}
+
 const HARBOR: Target = Target::HarborNotes;
 const TIDE: Target = Target::TideLog;
 

@@ -24,6 +24,44 @@ fn wrapped_slices(text: &str, boundaries: impl IntoIterator<Item = usize>) -> Ve
         .collect()
 }
 
+fn fit_slices<'a>(
+    slices: impl IntoIterator<Item = &'a str>,
+    mut fits: impl FnMut(&str) -> bool,
+) -> Vec<&'a str> {
+    let mut fitted = Vec::new();
+    for slice in slices {
+        if fits(slice) {
+            fitted.push(slice);
+            continue;
+        }
+
+        // A logical slice reconstructed from visual wrap offsets can reshape
+        // wider. Search grapheme prefixes, keeping only measured fitting ends.
+        let ends = Example::grapheme_ends(slice);
+        let mut first = 0;
+        let mut start = 0;
+        while first < ends.len() {
+            let mut end = first;
+            let mut low = first + 1;
+            let mut high = ends.len();
+            while low < high {
+                let mid = low + (high - low) / 2;
+                if fits(&slice[start..ends[mid]]) {
+                    end = mid;
+                    low = mid + 1;
+                } else {
+                    high = mid;
+                }
+            }
+            // Always make progress, including for a single oversized grapheme.
+            fitted.push(&slice[start..ends[end]]);
+            start = ends[end];
+            first = end + 1;
+        }
+    }
+    fitted
+}
+
 fn text_value(value: &str) -> accesskit::Node {
     let mut node = accesskit::Node::new(Role::Label);
     node.set_value(value);
@@ -116,7 +154,7 @@ impl Host {
         let shaped = window.text_system().shape_text(
             display.to_owned().into(),
             px(BODY_SIZE),
-            &[run],
+            std::slice::from_ref(&run),
             Some(width),
             None,
         );
@@ -134,6 +172,18 @@ impl Host {
                 .collect(),
             _ => display.split('\n').collect(),
         };
+        let measure = |line: &str, size| {
+            let mut run = run.clone();
+            run.len = line.len();
+            window
+                .text_system()
+                .shape_line(line.to_owned().into(), size, &[run], None)
+                .width
+        };
+        let fit_width = (width - px(1. / window.scale_factor())).max(px(1.));
+        let visual_lines = fit_slices(visual_lines, |line| {
+            measure(line, px(BODY_SIZE)) <= fit_width
+        });
         let lines = visual_lines.len();
         let scene = self.review.as_ref().expect("review scene");
         let page = scene.reader.page(lines, rows);
@@ -159,10 +209,19 @@ impl Host {
             .font_family(FONT)
             .text_size(px(BODY_SIZE))
             .children(visual_lines[page].iter().map(|line| {
+                // A fallback font may draw an indivisible cluster wider than
+                // the pane. Fit that cluster without discarding any of it.
+                let measured = measure(line, px(BODY_SIZE));
+                let font_size = if measured > fit_width {
+                    px(BODY_SIZE * (fit_width / measured))
+                } else {
+                    px(BODY_SIZE)
+                };
                 div()
                     .flex_none()
                     .min_h(px(LINE_HEIGHT))
                     .whitespace_nowrap()
+                    .text_size(font_size)
                     .child(gpui::Text::new_inaccessible((*line).to_owned().into()))
             }));
         let header = super::row().justify_between().child(if rows == 1 {
@@ -253,6 +312,30 @@ impl Host {
         cx.notify();
         true
     }
+}
+
+#[test]
+fn mixed_direction_rows_are_remeasured_and_keep_the_final_sentinel() {
+    let tail = " END";
+    let body = "Latin אבגדהוזחטיכלמנסעפצקרשת ".repeat(12);
+    let text = format!("{body}{tail}");
+    let visual_offsets = [body.len(), "Latin ".len()];
+    let candidates = wrapped_slices(&text, visual_offsets);
+    // Model independent reshaping with a larger Hebrew glyph advance.
+    let measure = |line: &str| {
+        line.chars()
+            .map(|ch| if ch.is_ascii() { 1 } else { 2 })
+            .sum::<usize>()
+    };
+    let width = 12;
+    assert!(candidates.iter().any(|slice| measure(slice) > width));
+    let rows = fit_slices(candidates, |slice| measure(slice) <= width);
+    assert!(rows.iter().all(|slice| measure(slice) <= width));
+    assert_eq!(rows.concat(), text);
+    let mut reader = Reader::default();
+    reader.move_to(Movement::End, rows.len(), 1);
+    assert_eq!(&rows[reader.page(rows.len(), 1)], &[tail]);
+    assert_eq!(text_value(&text).value(), Some(text.as_str()));
 }
 
 #[test]

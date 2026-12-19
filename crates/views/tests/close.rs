@@ -304,10 +304,7 @@ fn editable_leave_without_save_asks_about_discard() {
     assert_eq!(close.title(false), "Discard unsaved changes?");
     assert_eq!(close.title(true), "Save before closing?");
     assert_eq!(close.summary(false), close.warning());
-    assert_eq!(
-        close.summary(true),
-        "Discarded edits cannot be recovered. Save As creates a new file."
-    );
+    assert_eq!(close.summary(true), "Discarded edits cannot be recovered.");
     assert!(!p.answer_close(&close, Cancel));
 
     let new = p.request_new().expect("still dirty");

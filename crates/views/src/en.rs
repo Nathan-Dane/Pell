@@ -21,8 +21,7 @@ pub const SAVE_BEFORE_OPEN: &str = "Save before opening another file?";
 pub const DISCARD_UNSAVED_CHANGES: &str = "Discard unsaved changes?";
 pub const CLOSE_WARNING: &str = "Discarding edits permanently loses your unsaved changes.";
 pub const FINAL_DISCARD_WARNING: &str = "This cannot be undone.";
-pub const LEAVE_SAVE_WARNING: &str =
-    "Discarded edits cannot be recovered. Save As creates a new file.";
+pub const LEAVE_SAVE_WARNING: &str = "Discarded edits cannot be recovered.";
 pub const UNSAVED_EDITS: &str = file::UNSAVED_EDITS;
 pub const TEMPORARY_COPY: &str = "Temporary copy · Unsaved edits";
 pub const SCROLL_LEAVE_DETAILS: &str = "Scroll file details · Page Up / Page Down";
@@ -70,7 +69,7 @@ pub fn range(start: u64, end: u64, hint: Option<&str>) -> String {
 }
 
 pub const NEW: &str = "New or open a note";
-pub const SAVED_NOTICE: &str = "Save As creates a new file · No recovery";
+pub const SAVED_NOTICE: &str = "No automatic recovery";
 pub const SAVED_EDITOR: &str = "Note editor";
 pub const UNTITLED_NAME: &str = "Untitled";
 pub const UNTITLED: &str = "Untitled — Pell";

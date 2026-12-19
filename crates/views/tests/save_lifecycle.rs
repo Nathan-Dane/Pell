@@ -176,6 +176,7 @@ fn open_requires_exact_bytes_including_bom_and_keeps_edit_copy() {
 #[test]
 fn unchanged_save_checks_identity_and_blocks_same_path_save_as_after_conflict() {
     let mut p = opened();
+    assert_eq!(p.present().notice, Some("No automatic recovery"));
     let mut flow = FileLifecycle::default();
     let unchanged = save(&mut flow, &p);
     assert!(matches!(

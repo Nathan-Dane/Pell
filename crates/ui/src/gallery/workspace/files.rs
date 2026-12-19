@@ -8,7 +8,7 @@ use pell_design::{CONTROL_HEIGHT, appearance::SurfaceRole, placement::panels};
 use pell_views::presentation::gallery_documents::View;
 
 const TRIGGER_WIDTH: f32 = 58.;
-const SPLITTER_WIDTH: f32 = 12.;
+const SPLITTER_WIDTH: f32 = 8.;
 const WIDTH_STEP: f32 = 16.;
 const SIDE: panels::Side = panels::Side::Leading;
 
@@ -143,15 +143,25 @@ impl Scene<'_, '_> {
         &self,
         view: &View<'_>,
         bounds: panels::Bounds,
-        top: Pixels,
-        height: Pixels,
-        edge: Pixels,
+        client_start: Pixels,
+        content_top: Pixels,
         window: &Window,
     ) -> Stateful<Div> {
         let sheet = self.scene.files.mode == FilesMode::Sheet;
-        let inset = edge.min(px(12.));
-        let resize_space = if sheet { inset } else { px(SPLITTER_WIDTH) };
-        let recipe = surfaces::recipe(self.p, SurfaceRole::Panel);
+        let gutter = px(12.);
+        let mut recipe = surfaces::recipe(
+            self.p,
+            if sheet {
+                SurfaceRole::Menu
+            } else {
+                SurfaceRole::Panel
+            },
+        );
+        recipe.geometry.radius = 0.;
+        recipe.border = None;
+        if !sheet {
+            recipe.shadow = None;
+        }
         let scroll = &self.scene.files.scroll;
         let title = docs::files_title(view.rows().len());
         let dismiss = self
@@ -161,7 +171,10 @@ impl Scene<'_, '_> {
                 ButtonKind::Quiet,
                 Action::DismissFiles,
             )
-            .w(px(CONTROL_HEIGHT))
+            .w(px(28.))
+            .min_w(px(28.))
+            .min_h(px(28.))
+            .px_0()
             .flex_none()
             .child("×");
         let content = if view.rows().is_empty() {
@@ -183,14 +196,13 @@ impl Scene<'_, '_> {
         } else {
             self.collection_rows(view, scroll, true)
         };
-        div()
+        surfaces::paint(div(), recipe)
             .id("workspace-files")
             .absolute()
-            .left(px(bounds.start) + inset)
-            .top(top)
-            .w((px(bounds.width()) - inset).max(px(0.)))
-            .h(height)
-            .flex()
+            .left(px(bounds.start))
+            .top_0()
+            .bottom_0()
+            .w(px(bounds.width()))
             .role(if sheet {
                 Role::Dialog
             } else {
@@ -200,31 +212,63 @@ impl Scene<'_, '_> {
             .when(sheet, |panel| {
                 panel.a11y_synthetic_children(|builder| builder.parent_node().set_modal())
             })
+            .when_some(
+                (!sheet)
+                    .then(|| {
+                        self.p
+                            .theme
+                            .border(pell_design::appearance::BorderRole::Divider)
+                    })
+                    .flatten(),
+                |panel, rule| {
+                    panel.child(
+                        div()
+                            .absolute()
+                            .right_0()
+                            .top_0()
+                            .bottom_0()
+                            .w(px(rule.width))
+                            .bg(surfaces::color(rule.color)),
+                    )
+                },
+            )
             .child(
-                surfaces::paint(div(), recipe)
-                    .w((px(bounds.width()) - inset - resize_space).max(px(0.)))
-                    .h_full()
-                    .flex_none()
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(client_start)
+                    .bottom_0()
+                    .block_mouse_except_scroll(),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(content_top.max(px(60.)))
+                    .bottom_0()
                     .block_mouse_except_scroll()
                     .overflow_hidden()
                     .flex()
                     .flex_col()
-                    .gap_1()
-                    .p(px(recipe.geometry.inset))
+                    .px(gutter)
                     .child(
                         div()
-                            .h(px(CONTROL_HEIGHT))
+                            .h(px(28.))
                             .flex_none()
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap_2()
+                            .gap(px(1.))
+                            .mt(px(4.))
+                            .mb(gutter)
                             .child(
                                 div()
                                     .id("files-title")
                                     .role(Role::Heading)
                                     .aria_level(2)
-                                    .px_2()
+                                    .text_size(px(15.))
                                     .child(title),
                             )
                             .child(dismiss),
@@ -232,14 +276,21 @@ impl Scene<'_, '_> {
                     .child(
                         div()
                             .id("workspace-files-rows")
+                            .flex_1()
                             .min_h_0()
                             .overflow_y_scroll()
                             .track_scroll(scroll)
-                            .child(content),
+                            .child(div().px(px(2.)).pt(px(2.)).pb(px(20.)).child(content)),
                     ),
             )
             .when(!sheet, |panel| {
-                panel.child(self.splitter(bounds.width(), window))
+                panel.child(
+                    self.splitter(bounds.width(), window)
+                        .absolute()
+                        .right(px(-SPLITTER_WIDTH / 2.))
+                        .top(content_top.max(px(62.)))
+                        .bottom_0(),
+                )
             })
     }
 
@@ -260,7 +311,6 @@ impl Scene<'_, '_> {
             .id(("files-splitter", epoch))
             .relative()
             .w(px(SPLITTER_WIDTH))
-            .h_full()
             .flex_none()
             .flex()
             .items_center()

@@ -11,16 +11,18 @@ use pell_views::presentation::gallery_documents::{
 };
 use std::cell::Cell;
 
-const GAP: f32 = 4.;
 const MIN_LABEL: f32 = 52.;
 const MAX_LABEL: f32 = 160.;
-const LABEL_INSETS: f32 = 2. * (controls::BUTTON_PADDING + 2.);
+const TAB_LABEL_SIZE: f32 = 12.;
+const TAB_CLOSE_WIDTH: f32 = 24.;
+const TAB_CLOSE_INSET: f32 = 3.;
+const TAB_CLOSE_BUDGET: f32 = TAB_CLOSE_WIDTH + TAB_CLOSE_INSET;
 // Room for the modified dot and its separation from the label.
 const MODIFIED_WIDTH: f32 = 14.;
-const OVERFLOW_HEADER_GAP: f32 = 2.;
+const OVERFLOW_HEADER_HEIGHT: f32 = 22.;
 
 fn overflow_rows_height(card: Pixels, inset: f32) -> Pixels {
-    (card - px(2. * inset + CONTROL_HEIGHT + OVERFLOW_HEADER_GAP)).max(px(0.))
+    (card - px(2. * inset + OVERFLOW_HEADER_HEIGHT)).max(px(0.))
 }
 
 pub(super) struct Strip {
@@ -28,6 +30,14 @@ pub(super) struct Strip {
     widths: Vec<f32>,
     inset: f32,
     active: usize,
+    gap: f32,
+    overflow_width: f32,
+    overflow_gap: f32,
+}
+
+fn label_width(text: f32, padding: f32, max_width: f32, modified: bool) -> f32 {
+    let modified = if modified { MODIFIED_WIDTH } else { 0. };
+    (text + 2. * padding + modified).clamp(MIN_LABEL, max_width)
 }
 
 impl Strip {
@@ -40,6 +50,19 @@ impl Strip {
             .iter()
             .position(|row| Some(row.id) == view.active())
             .unwrap_or(view.rows().len());
+        let compact = window.viewport_size().width <= px(930.);
+        let narrow = window.viewport_size().width <= px(520.);
+        let gap = if compact { 1. } else { 4. };
+        let overflow_width = if narrow {
+            20.
+        } else if compact {
+            26.
+        } else {
+            CONTROL_HEIGHT
+        };
+        let overflow_gap = if narrow { 0. } else { 2. };
+        let padding = if compact { 4. } else { 6. };
+        let max_width = if compact { 119. } else { MAX_LABEL };
         let widths = view
             .rows()
             .iter()
@@ -50,13 +73,12 @@ impl Strip {
                 run.font.weight = FontWeight::NORMAL;
                 let width = window
                     .text_system()
-                    .shape_line(label.into(), px(LABEL_SIZE), &[run], None)
+                    .shape_line(label.into(), px(TAB_LABEL_SIZE), &[run], None)
                     .width
                     .ceil();
-                let modified = if row.modified { MODIFIED_WIDTH } else { 0. };
-                let label = (f32::from(width) + LABEL_INSETS + modified).max(MIN_LABEL);
+                let label = label_width(f32::from(width), padding, max_width, row.modified);
                 if index == active {
-                    label + CONTROL_HEIGHT
+                    label + TAB_CLOSE_BUDGET
                 } else {
                     label
                 }
@@ -65,16 +87,19 @@ impl Strip {
         let fit = tabs::fit(
             &widths,
             active,
-            MIN_LABEL + CONTROL_HEIGHT,
+            MIN_LABEL + TAB_CLOSE_BUDGET,
             f32::from(room) - 2. * inset,
-            GAP,
-            CONTROL_HEIGHT + GAP,
+            gap,
+            overflow_width + overflow_gap,
         );
         Self {
             fit,
             widths,
             inset,
             active,
+            gap,
+            overflow_width,
+            overflow_gap,
         }
     }
 
@@ -108,7 +133,7 @@ impl Strip {
     fn width(&self) -> Pixels {
         let inner = match &self.fit {
             tabs::Fit::Hidden => return px(0.),
-            tabs::Fit::OverflowOnly => CONTROL_HEIGHT,
+            tabs::Fit::OverflowOnly => self.overflow_width,
             tabs::Fit::Visible {
                 tabs,
                 active_width,
@@ -119,8 +144,12 @@ impl Strip {
                     .map(|index| self.tab_width(index, *active_width))
                     .sum::<f32>();
                 tabs_width
-                    + GAP * (tabs.len() - 1) as f32
-                    + if *overflow { CONTROL_HEIGHT + GAP } else { 0. }
+                    + self.gap * (tabs.len() - 1) as f32
+                    + if *overflow {
+                        self.overflow_width + self.overflow_gap
+                    } else {
+                        0.
+                    }
             }
         };
         px(inner + 2. * self.inset)
@@ -135,7 +164,7 @@ impl Strip {
         if self.fit == tabs::Fit::Hidden {
             return div();
         }
-        let mut row = island(ui.p).flex_nowrap().gap(px(GAP));
+        let mut tabs_row = div().flex().flex_none().items_center().gap(px(self.gap));
         if let tabs::Fit::Visible {
             tabs, active_width, ..
         } = &self.fit
@@ -143,8 +172,15 @@ impl Strip {
             for index in tabs.clone() {
                 let item = view.rows()[index];
                 let width = self.tab_width(index, *active_width);
-                row = row.child(ui.tab(view, index, item, width, window));
+                tabs_row = tabs_row.child(ui.tab(view, index, item, width, window));
             }
+        }
+        let mut row = island(ui.p)
+            .flex_nowrap()
+            .gap(px(self.overflow_gap))
+            .overflow_hidden();
+        if matches!(&self.fit, tabs::Fit::Visible { .. }) {
+            row = row.child(tabs_row);
         }
         if self.overflow() {
             let action = if ui.scene.overflow {
@@ -155,14 +191,16 @@ impl Strip {
             row = row.child(
                 ui.button(
                     Key::Overflow,
-                    docs::OPEN_DOCUMENTS,
+                    docs::OPEN_TABS,
                     controls::ButtonKind::Quiet,
                     action,
                 )
                 .aria_expanded(ui.scene.overflow)
-                .w(px(CONTROL_HEIGHT))
+                .w(px(self.overflow_width))
+                .min_w(px(self.overflow_width))
+                .px_0()
                 .flex_none()
-                .child("…"),
+                .child("⌄"),
             );
         }
         div().flex().justify_center().child(
@@ -188,19 +226,40 @@ fn overflow_anchor_is_the_centered_strip_edge_inside_its_inset() {
         widths: vec![120., 90., 240.],
         inset: 4.,
         active: 0,
+        gap: 4.,
+        overflow_width: 32.,
+        overflow_gap: 2.,
     };
-    assert_eq!(strip.width(), px(258.));
-    assert_eq!(strip.overflow_trailing(px(16.), px(400.)), Some(px(341.)));
+    assert_eq!(strip.width(), px(256.));
+    assert_eq!(strip.overflow_trailing(px(16.), px(400.)), Some(px(340.)));
+}
+
+#[test]
+fn capped_tab_label_keeps_the_close_and_overflow_budgets_in_the_fit() {
+    assert_eq!(label_width(500., 4., 119., true), 119.);
+    assert_eq!(label_width(60., 6., 160., true), 86.);
+    assert_eq!(119. + TAB_CLOSE_BUDGET, 146.);
+    assert_eq!(
+        tabs::fit(
+            &[146., 119.],
+            0,
+            MIN_LABEL + TAB_CLOSE_BUDGET,
+            113.,
+            1.,
+            20.
+        ),
+        tabs::Fit::Visible {
+            tabs: 0..1,
+            active_width: 93.,
+            overflow: true
+        }
+    );
 }
 
 impl Scene<'_, '_> {
     fn tab(&self, view: &View<'_>, index: usize, row: Row, width: f32, window: &Window) -> Div {
         let selected = view.active() == Some(row.id);
-        let kind = if selected {
-            controls::ButtonKind::Selected
-        } else {
-            controls::ButtonKind::Quiet
-        };
+        let kind = controls::ButtonKind::Quiet;
         let epoch = self.scene.epoch;
         let key = Key::Tab(row.id);
         let earlier = view.move_earlier(row.id);
@@ -222,16 +281,23 @@ impl Scene<'_, '_> {
             .font_weight(FontWeight::NORMAL)
             .min_w_0()
             .flex_none()
-            .w(px(width - if selected { CONTROL_HEIGHT } else { 0. }))
+            .w(px(width - if selected { TAB_CLOSE_BUDGET } else { 0. }))
+            // The kit already reserves two pixels per side for the focus cue.
+            .px(px(if window.viewport_size().width <= px(930.) {
+                2.
+            } else {
+                4.
+            }))
+            .text_size(px(TAB_LABEL_SIZE))
             .justify_start()
             .gap_0()
-            .child(
-                div()
-                    .min_w_0()
-                    .whitespace_nowrap()
-                    .when(selected, |label| label.truncate())
-                    .child(row.title),
-            )
+            .when(selected, |label| {
+                label
+                    .text_color(rgb(self.p.accent))
+                    .hover(|style| style.bg(gpui::transparent_black()))
+                    .active(|style| style.bg(gpui::transparent_black()))
+            })
+            .child(div().min_w_0().flex_1().truncate().child(row.title))
             .when(row.modified, |label| {
                 label.child(
                     div()
@@ -350,12 +416,26 @@ impl Scene<'_, '_> {
         select: Stateful<Div>,
         close: Option<Decision>,
     ) -> Div {
+        let selected = close.is_some();
+        let face = self.p.theme.control(controls::ButtonKind::Selected);
         div()
             .flex()
             .flex_none()
+            .items_center()
             .w(px(width))
+            .when(selected, |tab| {
+                tab.pr(px(TAB_CLOSE_INSET))
+                    .rounded(px(face.radius))
+                    .bg(surfaces::color(face.fill))
+            })
             .child(select)
-            .children(close.map(|decision| self.close(Key::TabClose(row.id), row, decision)))
+            .children(close.map(|decision| {
+                self.close(Key::TabClose(row.id), row, decision)
+                    .size(px(TAB_CLOSE_WIDTH))
+                    .min_w(px(TAB_CLOSE_WIDTH))
+                    .min_h(px(TAB_CLOSE_WIDTH))
+                    .px_0()
+            }))
     }
 
     pub(super) fn overflow(
@@ -366,21 +446,11 @@ impl Scene<'_, '_> {
         width: Pixels,
         height: Pixels,
     ) -> Stateful<Div> {
-        let dismiss = self
-            .button(
-                Key::Dismiss,
-                docs::DISMISS_OVERFLOW,
-                controls::ButtonKind::Quiet,
-                Action::DismissOverflow,
-            )
-            .w(px(CONTROL_HEIGHT))
-            .flex_none()
-            .child("×");
         let scroll = &self.scene.scroll;
         let rows = self.collection_rows(view, scroll, false);
         let recipe = surfaces::recipe(self.p, SurfaceRole::Menu);
         let inset = recipe.geometry.inset;
-        let title = docs::open_documents_title(view.rows().len());
+        let title = docs::OPEN_TABS;
         surfaces::paint(div().id("workspace-overflow"), recipe)
             .absolute()
             .left(left)
@@ -388,34 +458,25 @@ impl Scene<'_, '_> {
             .w(width)
             .max_h(height)
             .role(Role::Dialog)
-            .aria_label(title.clone())
+            .aria_label(title)
             .a11y_synthetic_children(|builder| builder.parent_node().set_modal())
             .block_mouse_except_scroll()
             .overflow_hidden()
             .flex()
             .flex_col()
-            .gap(px(OVERFLOW_HEADER_GAP))
             .p(px(inset))
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .h(px(CONTROL_HEIGHT))
+                    .id("overflow-title")
+                    .role(Role::Heading)
+                    .aria_level(1)
+                    .h(px(OVERFLOW_HEADER_HEIGHT))
                     .flex_none()
-                    .child(
-                        div()
-                            .id("overflow-title")
-                            .role(Role::Heading)
-                            .aria_level(1)
-                            .px_2()
-                            .child(title),
-                    )
-                    .child(dismiss),
+                    .px_2()
+                    .text_size(px(12.))
+                    .text_color(rgb(self.p.quiet))
+                    .child(title),
             )
-            // Keep Dismiss in the fixed header when focus returns from a
-            // scrolled row, including when reverse-tabbing from the first row.
             .child(
                 div()
                     .id("workspace-overflow-rows")
@@ -437,7 +498,8 @@ impl Scene<'_, '_> {
             .flex()
             .flex_col()
             .flex_none()
-            .gap(px(if files { 4. } else { 2. }))
+            .gap(px(if files { 8. } else { 2. }))
+            .when(files, |rows| rows.py(px(4.)))
             .children(
                 view.rows()
                     .iter()
@@ -455,136 +517,114 @@ impl Scene<'_, '_> {
     ) -> Stateful<Div> {
         let active = Some(row.id) == view.active();
         let key = Key::Row(row.id);
+        let close_key = Key::Close(row.id);
         let focus = &self.scene.focus[&key];
-        let kind = if active {
-            controls::ButtonKind::Selected
-        } else {
-            controls::ButtonKind::Quiet
-        };
         let p = self.p;
+        let duplicate = view
+            .rows()
+            .iter()
+            .any(|other| other.id != row.id && other.title == row.title);
+        let mut recipe = surfaces::recipe(p, SurfaceRole::Card);
+        recipe.geometry.radius = if files {
+            let radius = p.theme.control(controls::ButtonKind::Quiet).radius;
+            if radius > 0. { radius + 1. } else { radius }
+        } else {
+            surfaces::recipe(p, SurfaceRole::Menu)
+                .geometry
+                .inner_radius()
+        };
+        if !files {
+            recipe.border = None;
+        }
+        let selected = p.theme.control(controls::ButtonKind::Selected);
+        if active {
+            recipe.fill = selected.fill;
+        }
         let select = controls::menu_row(
             self.keyboard,
             self.cx,
-            self.p,
+            p,
             "select",
             docs::OPEN_DOCUMENTS,
-            kind,
+            controls::ButtonKind::Quiet,
             focus,
         )
         .aria_label(row.accessible_name())
         .aria_selected(active)
-        .when(files, |select| {
-            select
-                .w_full()
-                .flex_none()
-                .tooltip(move |_, cx| cx.new(|_| TabHint(row, p)).into())
-        })
-        .when(!files, |select| select.flex_1())
+        .flex_1()
+        .min_h(px(if files { 30. } else { 28. }))
+        .py_0()
+        .gap(px(if files { 9. } else { 8. }))
+        .line_height(px(17.))
         .justify_start()
-        .whitespace_normal()
-        .child(
-            div()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .when(files, |title| title.line_clamp(2))
-                        .child(row.title),
-                )
-                .child(
-                    div()
-                        .when(files, |meta| meta.truncate())
-                        .text_color(rgb(self.p.quiet))
-                        .child(if row.modified {
-                            docs::modified_parent(row)
-                        } else {
-                            row.parent.to_owned()
+        .when(active, |select| {
+            select
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(surfaces::color(selected.foreground))
+        })
+        .tooltip(move |_, cx| cx.new(|_| TabHint(row, p)).into())
+        .child(div().min_w_0().flex_1().truncate().child(row.title))
+        .when(duplicate, |select| {
+            select.child(div().flex_none().text_color(rgb(p.quiet)).child(row.parent))
+        })
+        .when(row.modified, |select| {
+            select.child(div().flex_none().child("•"))
+        });
+        let close_decision = view.close(row.id);
+        let select = if !files && let Some(decision) = close_decision.clone() {
+            let epoch = self.scene.epoch;
+            select
+                .aria_keyshortcuts("Delete")
+                .on_key_down(
+                    self.cx
+                        .listener(move |host, event: &KeyDownEvent, window, cx| {
+                            if event.keystroke.key != "delete"
+                                || event.keystroke.modifiers.modified()
+                            {
+                                return;
+                            }
+                            window.prevent_default();
+                            cx.stop_propagation();
+                            if !event.is_held {
+                                host.tab_navigation = true;
+                                host.workspace_action(
+                                    epoch,
+                                    key,
+                                    Action::Decide(decision.clone()),
+                                    window,
+                                    cx,
+                                );
+                            }
                         }),
-                ),
-        );
-        let move_button = |key, label: String, glyph: &'static str, decision: Option<Decision>| {
-            div()
-                .w(px(CONTROL_HEIGHT))
-                .flex_none()
-                .children(decision.map(|decision| {
-                    self.button(
-                        key,
-                        docs::OPEN_DOCUMENTS,
-                        controls::ButtonKind::Quiet,
-                        Action::Decide(decision),
-                    )
-                    .aria_label(label)
-                    .w(px(CONTROL_HEIGHT))
-                    .flex_none()
-                    .child(glyph)
-                }))
+                )
+        } else {
+            select
         };
-        let actions = div()
+        let close = close_decision.filter(|_| files).map(|decision| {
+            self.close(close_key, row, decision)
+                .w(px(28.))
+                .min_w(px(28.))
+                .min_h(px(28.))
+                .px_0()
+        });
+        let frame = surfaces::paint(div(), recipe)
+            .when(files, |row| row.p(px(1.)))
             .flex()
             .flex_none()
-            .justify_end()
-            .child(move_button(
-                Key::Earlier(row.id),
-                row.move_earlier_label(),
-                "↑",
-                view.move_earlier(row.id),
-            ))
-            .child(move_button(
-                Key::Later(row.id),
-                row.move_later_label(),
-                "↓",
-                view.move_later(row.id),
-            ))
-            .children(
-                view.close(row.id)
-                    .map(|decision| self.close(Key::Close(row.id), row, decision)),
-            );
-        let actions = match self.reveal.and_then(|key| action_slot(row.id, key)) {
-            Some(index) => reveal_control(actions, index, scroll),
-            None => actions,
+            .items_center()
+            .child(self.action(select, key, Action::Switch(row.id, view.switch(row.id))));
+        let frame = if self.reveal == Some(key) {
+            reveal_control(frame, 0, scroll)
+        } else if self.reveal == Some(close_key) && close.is_some() {
+            reveal_control(frame, 1, scroll)
+        } else {
+            frame
         };
-        // A card can be taller than the viewport even when each control fits.
-        // Reveal the selection face or an action, using its own layout bounds.
-        div()
-            .when(self.reveal == Some(key), |frame| {
-                reveal_control(frame, 0, scroll)
-            })
-            .flex()
-            .flex_none()
-            .when(files, |row| {
-                surfaces::paint(row, surfaces::recipe(self.p, SurfaceRole::Card))
-                    .flex_col()
-                    .p(px(2.))
-            })
-            .when(!files, |row| row.items_center())
-            .child(self.action(
-                select.min_w_0(),
-                key,
-                Action::Switch(row.id, view.switch(row.id)),
-            ))
-            .child(actions)
-            .id((
-                gpui::SharedString::from(format!("collection-row-{:?}", row.id)),
-                self.scene.epoch,
-            ))
+        frame.children(close).id((
+            gpui::SharedString::from(format!("collection-row-{:?}", row.id)),
+            self.scene.epoch,
+        ))
     }
-}
-
-fn action_slot(row: DocumentId, key: Key) -> Option<usize> {
-    [Key::Earlier(row), Key::Later(row), Key::Close(row)]
-        .iter()
-        .position(|&action| action == key)
-}
-
-#[test]
-fn collection_reveal_targets_action_slots_even_when_an_adjacent_move_is_unavailable() {
-    let id = DocumentId::HarborNotes;
-    assert_eq!(action_slot(id, Key::Row(id)), None);
-    assert_eq!(action_slot(id, Key::Earlier(id)), Some(0));
-    assert_eq!(action_slot(id, Key::Later(id)), Some(1));
-    assert_eq!(action_slot(id, Key::Close(id)), Some(2));
-    assert_eq!(action_slot(id, Key::Close(DocumentId::IslandNotes)), None);
 }
 
 struct TabHint(Row, Palette);
@@ -597,6 +637,7 @@ impl Render for TabHint {
             .text_size(px(LABEL_SIZE))
             .rounded(px(pell_design::CONTROL_RADIUS))
             .max_w(px(280.))
+            .whitespace_normal()
             .px_2()
             .py_1()
             .child(self.0.accessible_name())
@@ -604,9 +645,9 @@ impl Render for TabHint {
 }
 
 #[test]
-fn overflow_gives_rows_only_the_space_below_the_fixed_dismiss_header() {
-    assert_eq!(overflow_rows_height(px(200.), 5.), px(156.));
-    assert_eq!(overflow_rows_height(px(38.), 5.), px(0.));
+fn overflow_gives_rows_only_the_space_below_the_fixed_heading() {
+    assert_eq!(overflow_rows_height(px(200.), 5.), px(168.));
+    assert_eq!(overflow_rows_height(px(30.), 5.), px(0.));
 }
 
 struct Drag {

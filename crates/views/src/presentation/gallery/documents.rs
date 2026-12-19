@@ -4,7 +4,7 @@ use super::en::documents as copy;
 use std::sync::Arc;
 
 pub use copy::{
-    DISCARD_TITLE, DISMISS_FILES, DISMISS_OVERFLOW, EMPTY, FILES, OPEN_DOCUMENTS, RESET,
+    DISCARD_TITLE, DISMISS_FILES, DISMISS_OVERFLOW, EMPTY, FILES, OPEN_DOCUMENTS, OPEN_TABS, RESET,
     RESIZE_FILES, WORKSPACE, files_title, modified_parent, open_documents_title,
 };
 

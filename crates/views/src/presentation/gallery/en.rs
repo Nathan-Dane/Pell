@@ -15,6 +15,7 @@ pub mod documents {
     pub fn open_documents_title(count: usize) -> String {
         format!("{OPEN_DOCUMENTS} ({count})")
     }
+    pub const OPEN_TABS: &str = "Open tabs";
     pub const WORKSPACE: &str = "Workspace";
     pub const FILES: &str = "Files";
     pub fn files_title(count: usize) -> String {

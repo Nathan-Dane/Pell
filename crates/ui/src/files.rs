@@ -380,7 +380,7 @@ impl Host {
             .absolute()
             .top_0()
             .left_0()
-            .w(fit.width)
+            .w(fit.width())
             .max_h(fit.max_height())
             .occlude()
             .p(px(8.))
@@ -592,7 +592,7 @@ fn popup_tracks_its_invoker_and_stays_inside_the_client() {
             let caption = caption_bounds(native, frame, client.width);
             let start = placement::Fit::new(client, plus, false, caption);
             let end = placement::Fit::new(client, identity, true, caption);
-            assert_eq!(start.width, px(220.));
+            assert_eq!(start.width(), px(220.));
             assert_eq!(
                 start.origin(px(180.)),
                 point((frame.new_left() + px(4.)).max(px(10.)), px(53.))
@@ -600,7 +600,7 @@ fn popup_tracks_its_invoker_and_stays_inside_the_client() {
             assert_eq!(
                 end.origin(px(180.)),
                 point(
-                    client.width - frame.trailing.max(px(10.)) - end.width,
+                    client.width - frame.trailing.max(px(10.)) - end.width(),
                     px(57.)
                 )
             );

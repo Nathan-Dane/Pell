@@ -4,6 +4,30 @@ use super::{header, panels::Bounds};
 
 const DRAG_GAP: f32 = 16.;
 
+/// A compressed header needs one Files control, the overflow trigger and
+/// a drag gap on either side of the tab lane.
+pub fn editor_minimum(
+    client: f32,
+    native_leading: f32,
+    native_trailing: f32,
+    inset: f32,
+    overflow: f32,
+) -> f32 {
+    let style = header(client);
+    let files_left = (native_leading + style.gap).max(style.edge);
+    let files_end = files_left + style.button + 2. * inset;
+    let tab_start = style.edge.max(files_end + DRAG_GAP);
+    let tab_end_inset = style.edge.max(native_trailing + DRAG_GAP);
+    let header = tab_start + overflow + 2. * inset + tab_end_inset;
+    header.max(super::panels::MIN_EDITOR_WIDTH)
+}
+
+#[test]
+fn compressed_header_can_raise_the_reading_floor() {
+    assert_eq!(editor_minimum(930., 0., 160., 5., 26.), 430.);
+    assert!(editor_minimum(930., 0., 390., 5., 26.) > 430.);
+}
+
 pub struct HeaderLane {
     pub files_left: f32,
     pub files_width: f32,

@@ -76,7 +76,7 @@ fn repeated_close_shares_one_decision_and_cancel_retires_it() {
     });
     p.activate(toggle.expect("task"));
     let first = p.request_close().expect("dirty note");
-    assert_eq!(first.title(), "Save before closing?");
+    assert_eq!(first.title(false), "Discard unsaved changes?");
     assert_eq!(
         p.close_item(&first),
         Some(("Sample note".into(), "Unsaved changes"))
@@ -99,7 +99,7 @@ fn new_keeps_the_untitled_item_and_ignores_close_answers() {
     let mut p = Presenter::untitled();
     edit(&mut p);
     let request = p.request_new().expect("dirty untitled");
-    assert_eq!(request.title(), "Save before starting a new note?");
+    assert_eq!(request.title(true), "Save before starting a new note?");
     assert_eq!(
         p.close_item(&request),
         Some(("Untitled".into(), "Unsaved changes"))
@@ -154,7 +154,7 @@ fn open_shows_the_current_path_and_keeps_the_staged_destination() {
         panic!("dirty document must prompt");
     };
     let request = decision.request();
-    assert_eq!(request.title(), "Save before opening another file?");
+    assert_eq!(request.title(true), "Save before opening another file?");
     assert_eq!(p.close_item(&request), Some((path, "Unsaved changes")));
     assert!(matches!(
         Decision::start(&mut p, Continuation::Close),
@@ -170,6 +170,19 @@ fn open_shows_the_current_path_and_keeps_the_staged_destination() {
         next.destination(),
         Some(std::path::Path::new("another.txt"))
     );
+}
+
+#[test]
+fn editable_leave_without_save_asks_about_discard() {
+    let mut p = Presenter::untitled();
+    edit(&mut p);
+    let close = p.request_close().expect("dirty untitled");
+    assert_eq!(close.title(false), "Discard unsaved changes?");
+    assert_eq!(close.title(true), "Save before closing?");
+    assert!(!p.answer_close(&close, Cancel));
+
+    let new = p.request_new().expect("still dirty");
+    assert_eq!(new.title(false), "Discard unsaved changes?");
 }
 
 #[test]

@@ -18,6 +18,7 @@ pub const UNAVAILABLE: &str = "Unavailable";
 pub const SAVE_BEFORE_CLOSE: &str = "Save before closing?";
 pub const SAVE_BEFORE_NEW: &str = "Save before starting a new note?";
 pub const SAVE_BEFORE_OPEN: &str = "Save before opening another file?";
+pub const DISCARD_UNSAVED_CHANGES: &str = "Discard unsaved changes?";
 pub const CLOSE_WARNING: &str = "Discarding edits permanently loses your unsaved changes.";
 pub const DISCARD_EDITS: &str = "Discard edits";
 pub const UNSAVED_EDITS: &str = "Unsaved changes";

@@ -50,7 +50,10 @@ impl CloseRequest {
         self.destination == Destination::Open
     }
 
-    pub fn title(&self) -> &'static str {
+    pub fn title(&self, can_save: bool) -> &'static str {
+        if !can_save {
+            return en::DISCARD_UNSAVED_CHANGES;
+        }
         match self.destination {
             Destination::Close => en::SAVE_BEFORE_CLOSE,
             Destination::New => en::SAVE_BEFORE_NEW,

@@ -181,7 +181,6 @@ impl Host {
     ) -> Stateful<Div> {
         let decision = self.file_lifecycle.decision().expect("active confirmation");
         let request = decision.request();
-        let title = request.title();
         let warning = decision.warning();
         let (name, state) = &dialog.item;
         let state = *state;
@@ -191,6 +190,7 @@ impl Host {
             && source
                 .target(scope)
                 .allows(FileCommand::SaveAs, source, scope);
+        let title = request.title(can_save);
         let details = dialog.details.clone();
         let answer_button = |id: &'static str, label: &'static str, answer| {
             let (kind, focus) = match answer {

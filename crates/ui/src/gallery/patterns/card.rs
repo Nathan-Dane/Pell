@@ -64,7 +64,7 @@ impl Host {
                 }),
             )
             .child(
-                modal::elevated_card("decision", p)
+                modal::decision_card("decision", p)
                     .track_scroll(&gallery.scroll)
                     .role(role)
                     .aria_label(view.title)

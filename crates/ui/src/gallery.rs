@@ -1,9 +1,9 @@
 //! The original Controls gallery and its sample reset behavior.
 pub(super) mod patterns;
 
-use super::{ButtonKind, Host, Screen, button, heading, island, surface};
+use super::{ButtonKind, Host, Palette, Screen, button, heading, island, surface};
 use gpui::{Context, Div, Stateful, Window, div, prelude::*, px, rgb};
-use pell_design::{DARK, LIGHT, Palette};
+use pell_design::appearance::ColorScheme;
 use pell_views::presentation::{Content, Control, Intent, Presentation, Presenter};
 
 impl Host {
@@ -25,7 +25,11 @@ impl Host {
         else {
             unreachable!("Controls requires a gallery presentation");
         };
-        let p = if view.dark { DARK } else { LIGHT };
+        let p = Palette::for_scheme(if view.dark {
+            ColorScheme::Dark
+        } else {
+            ColorScheme::Light
+        });
         let gallery = self
             .patterns
             .get_or_insert_with(|| Box::new(patterns::Gallery::new(cx)));

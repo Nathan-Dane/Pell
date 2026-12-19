@@ -172,7 +172,7 @@ impl Host {
                 }),
             )
             .child(
-                super::modal::elevated_card("decision", p)
+                super::modal::decision_card("decision", p)
                     .max_w(px(400.))
                     .max_h_full()
                     .gap_3()

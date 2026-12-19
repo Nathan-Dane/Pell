@@ -529,7 +529,7 @@ fn file_feedback_identical_retry_creates_a_fresh_status() {
             attempt,
             feedback(&failed, true).expect("failure feedback"),
             matches!(failed, FilePhase::Failed { .. }),
-            super::LIGHT,
+            Palette::for_scheme(pell_design::appearance::ColorScheme::Light),
         )
     };
     let failure = render_failure(2);

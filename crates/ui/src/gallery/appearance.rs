@@ -163,7 +163,7 @@ fn gallery_material_status_exposes_the_fallback_as_a_named_label() {
     let text = material_status();
     assert_eq!(
         text.id(),
-        Some(ElementId::from("appearance-material-status"))
+        Some(&ElementId::from("appearance-material-status"))
     );
     assert_eq!(text.a11y_role(), Some(Role::Label));
     let mut node = accesskit::Node::new(Role::Label);

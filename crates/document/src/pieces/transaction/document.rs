@@ -7,11 +7,14 @@ use std::sync::Arc;
 
 pub(crate) struct ResidentDocument(History<Resident>);
 
-pub(crate) struct RetiredBranch {
+pub(crate) struct RetiredBranch<P = ()> {
+    // Fields drop in declaration order. Release all branch references
+    // before returning capacity to the caller.
     entries: Retired<Resident>,
+    _permit: Option<P>,
 }
 
-impl RetiredBranch {
+impl<P> RetiredBranch<P> {
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }
@@ -126,6 +129,18 @@ impl ResidentDocument {
         range: Range<usize>,
         value: &str,
     ) -> Result<(EditOutcome, RetiredBranch), Error> {
+        self.replace_with_reservation(expected, range, value, || Some(()))
+    }
+
+    /// The caller must try to reserve without blocking. On RetirementBusy
+    /// the same edit can be retried against the original revision.
+    pub(crate) fn replace_with_reservation<P: Send>(
+        &mut self,
+        expected: Revision,
+        range: Range<usize>,
+        value: &str,
+        try_reserve: impl FnOnce() -> Option<P>,
+    ) -> Result<(EditOutcome, RetiredBranch<P>), Error> {
         let base = self.base(expected)?;
         let original = base.root();
         let old = offset(range.start)?..offset(range.end)?;
@@ -137,6 +152,7 @@ impl ResidentDocument {
                 },
                 RetiredBranch {
                     entries: Vec::new(),
+                    _permit: None,
                 },
             ));
         }
@@ -152,6 +168,11 @@ impl ResidentDocument {
             start: old.start,
             old_end: old.end,
             new_end: old.start.checked_add(inserted).ok_or(Error::Overflow)?,
+        };
+        let permit = if self.can_redo() {
+            Some(try_reserve().ok_or(Error::RetirementBusy)?)
+        } else {
+            None
         };
         let previous = &base.entry.edge;
         // Only the physical block grows. The edge describes this edit alone.
@@ -172,7 +193,13 @@ impl ResidentDocument {
             base,
             next: Some(next),
         })?;
-        Ok((outcome.into(), RetiredBranch { entries }))
+        Ok((
+            outcome.into(),
+            RetiredBranch {
+                entries,
+                _permit: permit,
+            },
+        ))
     }
 
     pub(crate) fn undo(&mut self, expected: Revision) -> Result<EditOutcome, Error> {

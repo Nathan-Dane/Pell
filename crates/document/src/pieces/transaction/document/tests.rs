@@ -1,7 +1,8 @@
-use super::HistoryRoot;
+use super::{Entry, HistoryRoot};
 use crate::pieces::{Error, Resident, ResidentDocument};
 use crate::{Delta, EditOutcome, Revision};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 
 #[test]
 fn retained_snapshots_survive_unicode_seams_and_history() -> Result<(), Error> {
@@ -239,6 +240,94 @@ fn only_a_changed_branch_detaches_redo() -> Result<(), Error> {
 }
 
 #[test]
+fn saturated_retirement_preserves_history_until_worker_releases_the_branch() -> Result<(), Error> {
+    struct Permit<'a> {
+        busy: &'a AtomicBool,
+        detached: Weak<Entry<Resident>>,
+    }
+
+    impl Drop for Permit<'_> {
+        fn drop(&mut self) {
+            assert!(self.detached.upgrade().is_none());
+            assert!(self.busy.swap(false, Ordering::SeqCst));
+        }
+    }
+
+    let busy = AtomicBool::new(false);
+    let reserve = |detached| {
+        busy.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| Permit {
+                busy: &busy,
+                detached,
+            })
+    };
+
+    let mut doc = ResidentDocument::new("a");
+    doc.replace(Revision(0), 1..1, "b")?;
+    let middle = Arc::downgrade(&doc.content().entry);
+    doc.replace(Revision(1), 2..2, "界")?;
+    let retained = doc.content();
+    doc.undo(Revision(2))?;
+    doc.undo(Revision(3))?;
+    let (_, first) =
+        doc.replace_with_reservation(Revision(4), 1..1, "x", || reserve(middle.clone()))?;
+    assert_eq!(first.len(), 2);
+    assert!(busy.load(Ordering::SeqCst));
+    assert!(middle.upgrade().is_some());
+
+    doc.replace_with_reservation(Revision(5), 2..2, "y", unexpected_reservation)?;
+    let tip = Arc::downgrade(&doc.content().entry);
+    doc.undo(Revision(6))?;
+    let base = doc.content();
+    let undo = doc.0.entries.clone();
+    assert_eq!(
+        doc.replace_with_reservation(base.revision(), 2..2, "z", || reserve(tip.clone()))
+            .err(),
+        Some(Error::RetirementBusy)
+    );
+    doc.0.check(&base)?;
+    assert_eq!(doc.0.entries.len(), undo.len());
+    assert!(
+        doc.0
+            .entries
+            .iter()
+            .zip(&undo)
+            .all(|(a, b)| Arc::ptr_eq(a, b))
+    );
+    assert_eq!(doc.0.redo.len(), 1);
+    assert!(tip.ptr_eq(&Arc::downgrade(&doc.0.redo[0])));
+    assert!(base.root().chunks(0..2)?.eq(["a", "x"]));
+    assert_eq!(retained.root().chunks(0..5)?.collect::<String>(), "ab界");
+
+    std::thread::scope(|scope| {
+        scope.spawn(move || drop(first));
+    });
+    assert!(!busy.load(Ordering::SeqCst));
+    assert!(middle.upgrade().is_none());
+    let (edit, second) =
+        doc.replace_with_reservation(base.revision(), 2..2, "z", || reserve(tip))?;
+    assert_eq!(edit.revision, Revision(8));
+    assert_eq!(second.len(), 1);
+    assert!(busy.load(Ordering::SeqCst));
+    assert!(!doc.can_redo());
+    drop(second);
+    assert!(!busy.load(Ordering::SeqCst));
+    assert_eq!(
+        doc.content().root().chunks(0..3)?.collect::<String>(),
+        "axz"
+    );
+    doc.undo(edit.revision)?;
+    assert!(Arc::ptr_eq(&base.entry, &doc.content().entry));
+    assert_eq!(retained.root().chunks(0..5)?.collect::<String>(), "ab界");
+    Ok(())
+}
+
+fn unexpected_reservation() -> Option<()> {
+    panic!("only an effective edit with redo needs retirement capacity")
+}
+
+#[test]
 fn exhaustion_follows_validation_and_equality_but_precedes_empty_history() -> Result<(), Error> {
     let mut doc = ResidentDocument::new("ø");
     let max = Revision(u64::MAX);
@@ -254,17 +343,27 @@ fn exhaustion_follows_validation_and_equality_but_precedes_empty_history() -> Re
     doc.replace(doc.revision(), 0..5, "")?;
     doc.undo(doc.revision())?;
     let base = doc.content();
-    assert_eq!(doc.replace(Revision(0), 1..2, "").err(), Some(Error::Stale));
-    assert_eq!(doc.replace(max, 1..2, "").err(), Some(Error::InvalidRange));
     assert_eq!(
-        doc.replace(max, 0..5, "ø界")?.0,
+        doc.replace_with_reservation(Revision(0), 1..2, "", unexpected_reservation)
+            .err(),
+        Some(Error::Stale)
+    );
+    assert_eq!(
+        doc.replace_with_reservation(max, 1..2, "", unexpected_reservation)
+            .err(),
+        Some(Error::InvalidRange)
+    );
+    assert_eq!(
+        doc.replace_with_reservation(max, 0..5, "ø界", unexpected_reservation)?
+            .0,
         EditOutcome {
             revision: max,
             delta: None
         }
     );
     assert_eq!(
-        doc.replace(max, 0..5, "ø海").err(),
+        doc.replace_with_reservation(max, 0..5, "ø海", unexpected_reservation)
+            .err(),
         Some(Error::RevisionExhausted)
     );
     assert_eq!(doc.undo(max), Err(Error::RevisionExhausted));

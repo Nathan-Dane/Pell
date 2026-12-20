@@ -13,6 +13,7 @@ pub(super) enum Error {
     Stale,
     EmptyHistory,
     RevisionExhausted,
+    RetirementBusy,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

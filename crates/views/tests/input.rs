@@ -57,8 +57,18 @@ fn captures_distinguish_edits_selection_and_retired_targets() {
     assert_eq!(same.change_from(&reversed), SourceChange::Unchanged);
     assert_eq!(p.insert_source(&reversed, None, "!"), Err(Stale));
     p.insert_source(&same, None, "b").expect("replace");
-    assert_eq!(capture(&p).change_from(&same), SourceChange::Text);
+    let replaced = capture(&p);
+    assert_eq!(replaced.change_from(&same), SourceChange::Text);
     assert_eq!(input(&p).text, "🌱b");
+
+    assert_eq!(
+        p.insert_source(&replaced, Some(1..1), "!"),
+        Err(InvalidRange)
+    );
+    assert_eq!(capture(&p).change_from(&replaced), SourceChange::Unchanged);
+    p.insert_source(&replaced, Some(2..2), "!")
+        .expect("insert after emoji");
+    assert_eq!(input(&p).text, "🌱!b");
 }
 
 #[test]

@@ -212,7 +212,13 @@ impl Editor {
             return Err(Rejection::InvalidRange);
         }
         let text = self.session.actions.document().content();
-        Ok(text.utf16_to_byte(utf16.start)?..text.utf16_to_byte(utf16.end)?)
+        let start = text.utf16_to_byte(utf16.start)?;
+        let end = if utf16.start == utf16.end {
+            start
+        } else {
+            text.utf16_to_byte(utf16.end)?
+        };
+        Ok(start..end)
     }
 
     // Validate before moving the selection or starting a composition. A native

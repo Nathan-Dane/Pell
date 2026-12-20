@@ -12,6 +12,7 @@ use pell_views::presentation::{SourceBinding, SourceRow, source_rows};
 use std::{ops::Range, rc::Rc, sync::Arc};
 
 mod blocks;
+mod glyphs;
 mod splice;
 
 // Include the trailing boundary in the same nearest-position comparison as
@@ -40,6 +41,7 @@ pub(super) struct Row {
 #[derive(Default)]
 pub(super) struct RowMetrics {
     blocks: Vec<blocks::Entry>,
+    glyphs: glyphs::Cache,
     len: usize,
     bytes: usize,
     width: Pixels,
@@ -571,18 +573,18 @@ impl Layout {
     fn position(&self, byte: usize) -> Point<Pixels> {
         let index = self.row(byte);
         let row = self.rows.at(index);
-        self.origin(index) + point(row.line.x_for_index(row.source.column(byte)), px(0.))
+        let x = self
+            .rows
+            .glyphs
+            .x_for_index(index, row.line, row.source.column(byte));
+        self.origin(index) + point(x, px(0.))
     }
 
     fn closest(&self, index: usize, x: Pixels) -> usize {
         let row = self.rows.at(index);
-        let stops = row
-            .line
-            .runs
-            .iter()
-            .flat_map(|run| run.glyphs.iter())
-            .map(|glyph| (glyph.index, glyph.position.x));
-        nearest(row.source, x - self.origin(index).x, row.line.width, stops)
+        self.rows
+            .glyphs
+            .closest(index, row.source, row.line, x - self.origin(index).x)
     }
 
     pub fn caret(&self, byte: usize) -> Bounds<Pixels> {
@@ -697,11 +699,13 @@ impl Layout {
                 return None;
             }
             let start = row.source.column(range.start);
-            let x = row.line.x_for_index(start);
+            let x = self.rows.glyphs.x_for_index(i, row.line, start);
             let end = if i < last {
                 row.line.width + px(6.)
             } else {
-                row.line.x_for_index(row.source.column(range.end))
+                self.rows
+                    .glyphs
+                    .x_for_index(i, row.line, row.source.column(range.end))
             };
             Some(Bounds::new(
                 self.origin(i) + point(x.min(end), px(0.)),

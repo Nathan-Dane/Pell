@@ -3,7 +3,7 @@ use super::{
     Selection, editor::Mark, en,
 };
 use crate::source::Target;
-use pell_actions::HistoryCommand;
+use pell_actions::{Delta, HistoryCommand};
 use pell_navigation::{lines, utf16::IndexedText};
 use std::{ops::Range, sync::Arc};
 
@@ -273,6 +273,50 @@ impl Presenter {
             return None;
         };
         editor.input()
+    }
+
+    /// One replacement in projected UTF-8 bytes, including transient marked text.
+    /// Only `current` must be live. Return None if the captures cannot establish
+    /// a single change on the same binding.
+    pub fn source_splice(&self, before: &SourceCapture, current: &SourceCapture) -> Option<Delta> {
+        let Model::Editor(editor) = &self.0 else {
+            return None;
+        };
+        editor.check_target(&current.target).ok()?;
+        if !current.binding.same_binding(before.binding) {
+            return None;
+        }
+
+        let from = before.binding.snapshot();
+        let to = current.binding.snapshot();
+        if from == to {
+            // Both projections must replace the same committed interval.
+            // Selection-only changes reuse the mark's shared text.
+            let covered = match (&before.mark, &current.mark) {
+                (None, Some((range, _))) | (Some((range, _)), None) => range,
+                (Some((a, old)), Some((b, new))) if a == b && !Arc::ptr_eq(old, new) => a,
+                _ => return None,
+            };
+            return Some(Delta {
+                old: before.marked().unwrap_or_else(|| covered.clone()),
+                new: current.marked().unwrap_or_else(|| covered.clone()),
+            });
+        }
+
+        // A commit replaces the visible mark only if the underlying edit
+        // covers exactly its committed bytes. A new overlay is a second change.
+        if current.is_marked() {
+            return None;
+        }
+        let delta = editor.pane.source.delta_between(from, to)?;
+        match &before.mark {
+            None => Some(delta.clone()),
+            Some((covered, _)) if *covered == delta.old => Some(Delta {
+                old: before.marked()?,
+                new: delta.new.clone(),
+            }),
+            _ => None,
+        }
     }
 
     pub(super) fn checked_editor(

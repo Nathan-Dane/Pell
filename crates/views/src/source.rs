@@ -107,6 +107,7 @@ pub struct Pane {
     target: Target,
     selection: Selection,
     preedit: Option<Preedit>,
+    last_edit: Option<(Snapshot, Snapshot, Delta)>,
 }
 
 impl Pane {
@@ -121,6 +122,7 @@ impl Pane {
                 zoom: Zoom::default(),
             },
             preedit: None,
+            last_edit: None,
             target: Target {
                 pane: Arc::new(()),
                 generation: 0,
@@ -291,13 +293,11 @@ impl Pane {
         self.check_target(session, target)?;
         let outcome = session.apply(target.snapshot, Edit::Replace { range, value })?;
         if let Some(delta) = outcome.delta() {
-            self.viewport.reading = self.viewport.reading.remap(delta)?;
-            self.selection = Selection::caret(Anchor {
+            let caret = Selection::caret(Anchor {
                 byte: delta.new.end,
                 affinity: Affinity::After,
             });
-            self.target.snapshot = outcome.snapshot();
-            self.preedit = None;
+            self.advance(outcome.snapshot(), delta, caret)?;
         }
         Ok(outcome)
     }
@@ -317,12 +317,27 @@ impl Pane {
             return Err(Rejection::Stale);
         }
         if let Some(delta) = outcome.delta() {
-            let selection = selection.remap(delta)?;
-            self.viewport.reading = self.viewport.reading.remap(delta)?;
-            self.selection = selection;
-            self.target.snapshot = outcome.snapshot();
-            self.preedit = None;
+            self.advance(outcome.snapshot(), delta, selection.remap(delta)?)?;
         }
         Ok(())
+    }
+
+    fn advance(
+        &mut self,
+        snapshot: Snapshot,
+        delta: &Delta,
+        selection: Selection,
+    ) -> Result<(), Rejection> {
+        self.viewport.reading = self.viewport.reading.remap(delta)?;
+        self.selection = selection;
+        self.last_edit = Some((self.target.snapshot, snapshot, delta.clone()));
+        self.target.snapshot = snapshot;
+        self.preedit = None;
+        Ok(())
+    }
+
+    pub(crate) fn delta_between(&self, before: Snapshot, current: Snapshot) -> Option<&Delta> {
+        let (from, to, delta) = self.last_edit.as_ref()?;
+        (*from == before && *to == current).then_some(delta)
     }
 }

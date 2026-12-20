@@ -258,10 +258,12 @@ impl Editor {
         div().size_full().overflow_hidden().child(
             canvas(
                 move |bounds, window, _| {
-                    Layout::with_viewport(&input, bounds, insets, offset, metrics, window)
-                        .clear_passive_caption(caption_mask)
+                    let layout =
+                        Layout::with_viewport(&input, bounds, insets, offset, metrics, window)
+                            .clear_passive_caption(caption_mask);
+                    (layout, input)
                 },
-                |_, layout, window, cx| layout.paint_passive(window, cx),
+                |_, (layout, input), window, cx| layout.paint_passive(&input, window, cx),
             )
             .size_full(),
         )

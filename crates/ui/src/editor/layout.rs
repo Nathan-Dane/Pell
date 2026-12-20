@@ -4,12 +4,12 @@ use super::{
 use crate::Palette;
 use crate::frame::{CLEAR, passive_clearance};
 use gpui::{
-    App, Bounds, ContentMask, Pixels, Point, ShapedLine, TextAlign, TextRun, Window, fill, font,
+    App, Bounds, ContentMask, LineLayout, Pixels, Point, TextAlign, TextRun, Window, fill, font,
     point, px, rgb, size,
 };
 
 use pell_views::presentation::{SourceBinding, SourceRow, source_rows};
-use std::{ops::Range, rc::Rc};
+use std::{ops::Range, rc::Rc, sync::Arc};
 
 // Include the trailing boundary in the same nearest-position comparison as
 // glyph origins. A click just inside the last glyph still belongs before it.
@@ -29,7 +29,27 @@ fn nearest(
 
 struct Row {
     source: SourceRow,
-    line: ShapedLine,
+    // ShapedLine also embeds space for decorations, even on empty rows.
+    line: Arc<LineLayout>,
+}
+
+fn row_style(input: &SourceInput, ink: u32, len: usize) -> (Pixels, TextRun) {
+    let family = if cfg!(target_os = "macos") {
+        "Menlo"
+    } else if cfg!(windows) {
+        "Consolas"
+    } else {
+        "monospace"
+    };
+    let run = TextRun {
+        len,
+        font: font(family),
+        color: rgb(ink).into(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    (px(14. * input.viewport.zoom.factor()), run)
 }
 
 pub(super) fn clamp_offset(offset: Point<Pixels>, maximum: Point<Pixels>) -> Point<Pixels> {
@@ -102,7 +122,7 @@ fn page_offset(offset: Pixels, maximum: Pixels, from: usize, to: usize, height: 
     (offset + height * (to as f32 - from as f32)).clamp(px(0.), maximum)
 }
 
-// Walk glyphs once, matching ShapedLine::x_for_index without a scan per
+// Walk glyphs once, matching LineLayout::x_for_index without a scan per
 // character. AccessKit consumes physical bounds and run-relative advances.
 fn describe(
     node: &mut gpui::accesskit::Node,
@@ -223,7 +243,7 @@ impl ReadingPosition {
 
 pub(super) struct Layout {
     palette: Palette,
-    rows: Vec<Row>,
+    rows: Box<[Row]>,
     bounds: Bounds<Pixels>,
     insets: Insets,
     pub offset: Point<Pixels>,
@@ -353,41 +373,22 @@ impl Layout {
         window: &Window,
     ) -> Self {
         let palette = crate::window_palette(window);
-        let family = if cfg!(target_os = "macos") {
-            "Menlo"
-        } else if cfg!(windows) {
-            "Consolas"
-        } else {
-            "monospace"
-        };
-        let zoom = input.viewport.zoom;
-        let font_size = px(14. * zoom.factor());
         let rows = source_rows(&input.text)
             .map(|source| {
                 let text = &input.text[source.start..source.end];
-                let run = TextRun {
-                    len: text.len(),
-                    font: font(family),
-                    color: rgb(palette.ink).into(),
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                let line = window.text_system().shape_line(
-                    text.to_owned().into(),
-                    font_size,
-                    &[run],
-                    None,
-                );
+                let (font_size, run) = row_style(input, palette.ink, text.len());
+                let line = window
+                    .text_system()
+                    .layout_line(text, font_size, &[run], None);
                 Row { source, line }
             })
-            .collect::<Vec<_>>();
+            .collect::<Box<[_]>>();
         let width = rows
             .iter()
             .map(|row| row.line.width)
             .max()
             .unwrap_or_default();
-        let height = line_height(zoom);
+        let height = line_height(input.viewport.zoom);
         let maximum = scroll_limit(bounds, insets, width, rows.len(), height);
         let mut layout = Self {
             palette,
@@ -619,7 +620,7 @@ impl Layout {
                 window.paint_quad(fill(rect, rgb(self.palette.selection)));
             }
         }
-        self.paint_text(px(0.), window, cx);
+        self.paint_text(input, px(0.), self.bounds, window, cx);
         if let Some(mark) = &input.marked {
             for rect in self.rects(mark.clone()) {
                 window.paint_quad(fill(
@@ -639,12 +640,23 @@ impl Layout {
         }
     }
 
-    fn paint_text(&self, clearance: Pixels, window: &mut Window, cx: &mut App) {
+    fn paint_text(
+        &self,
+        input: &SourceInput,
+        clearance: Pixels,
+        clip: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
         let shift = point(px(0.), clearance);
         let first_top = self.origin(0).y + shift.y;
-        for i in visible_rows(self.bounds, first_top, self.height, self.rows.len()) {
-            self.rows[i]
-                .line
+        for i in visible_rows(clip, first_top, self.height, self.rows.len()) {
+            let source = self.rows[i].source;
+            let text = &input.text[source.start..source.end];
+            let (font_size, run) = row_style(input, self.palette.ink, text.len());
+            window
+                .text_system()
+                .shape_line(text.into(), font_size, &[run], None)
                 .paint(
                     self.origin(i) + shift,
                     self.height,
@@ -657,19 +669,15 @@ impl Layout {
         }
     }
 
-    pub(super) fn paint_passive(&self, window: &mut Window, cx: &mut App) {
+    pub(super) fn paint_passive(&self, input: &SourceInput, window: &mut Window, cx: &mut App) {
         let shifted = Bounds::new(
             self.bounds.origin + point(px(0.), self.paint_clearance),
             self.bounds.size,
         );
-        window.with_content_mask(
-            Some(ContentMask {
-                bounds: self.bounds.intersect(&shifted),
-            }),
-            |window| {
-                self.paint_text(self.paint_clearance, window, cx);
-            },
-        );
+        let bounds = self.bounds.intersect(&shifted);
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            self.paint_text(input, self.paint_clearance, bounds, window, cx);
+        });
     }
 }
 
@@ -684,7 +692,7 @@ mod tests {
             rows: source_rows(text)
                 .map(|source| Row {
                     source,
-                    line: ShapedLine::default(),
+                    line: Arc::default(),
                 })
                 .collect(),
             bounds,
@@ -694,6 +702,14 @@ mod tests {
             maximum: Point::default(),
             paint_clearance: px(0.),
         }
+    }
+
+    #[test]
+    fn measured_row_keeps_only_source_offsets_and_one_layout_pointer() {
+        assert_eq!(
+            size_of::<Row>(),
+            size_of::<SourceRow>() + size_of::<usize>()
+        );
     }
 
     #[test]

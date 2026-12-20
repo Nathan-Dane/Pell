@@ -462,11 +462,32 @@ impl Layout {
         );
     }
 
+    fn visible_rect_rows(&self) -> Range<usize> {
+        let rows = self.rows.len();
+        let mut visible = visible_rows(self.bounds, self.origin(0).y, self.height, rows);
+        // Division and the painted origins can round differently at fractional zoom.
+        let above = |i| self.origin(i).y + self.height <= self.bounds.top();
+        let below = |i| self.origin(i).y >= self.bounds.bottom();
+        while visible.start > 0 && !above(visible.start - 1) {
+            visible.start -= 1;
+        }
+        while visible.start < rows && above(visible.start) {
+            visible.start += 1;
+        }
+        while visible.end < rows && !below(visible.end) {
+            visible.end += 1;
+        }
+        while visible.end > 0 && below(visible.end - 1) {
+            visible.end -= 1;
+        }
+        visible
+    }
+
     // Keep full row bounds for painting so the mask clips the underline in place.
     fn rects(&self, range: Range<usize>) -> impl Iterator<Item = Bounds<Pixels>> {
         let first = self.row(range.start);
         let last = self.row(range.end);
-        let visible = visible_rows(self.bounds, self.origin(0).y, self.height, self.rows.len());
+        let visible = self.visible_rect_rows();
         (first.max(visible.start)..(last + 1).min(visible.end)).filter_map(move |i| {
             let row = &self.rows[i];
             if !range.is_empty() && range.end == row.source.start {
@@ -573,14 +594,10 @@ mod tests {
     use super::*;
     use pell_design::SOURCE_LINE_HEIGHT as HEIGHT;
 
-    #[test]
-    fn range_rects_visit_only_visible_rows_and_match_full_range_clipping() {
-        // Each newline occupies six pixels, with an empty final row after the last.
-        let text = "\n".repeat(10_000);
-        let bounds = Bounds::new(point(px(10.), px(20.)), size(px(80.), px(48.)));
-        let layout = Layout {
+    fn newline_layout(text: &str, bounds: Bounds<Pixels>) -> Layout {
+        Layout {
             palette: Palette::for_scheme(crate::ColorScheme::Light),
-            rows: source_rows(&text)
+            rows: source_rows(text)
                 .map(|source| Row {
                     source,
                     line: ShapedLine::default(),
@@ -588,11 +605,43 @@ mod tests {
                 .collect(),
             bounds,
             insets: Insets::default(),
-            offset: point(px(1.25), px(5000. * HEIGHT + 5.5)),
+            offset: Point::default(),
             height: px(HEIGHT),
             maximum: Point::default(),
             paint_clearance: px(0.),
-        };
+        }
+    }
+
+    #[test]
+    fn fractional_zoom_keeps_slivers_at_both_viewport_edges() {
+        let text = "\n".repeat(200);
+        let height = px(HEIGHT * 1.1);
+        let bounds = Bounds::new(Point::default(), size(px(80.), height * 3.));
+        let mut layout = newline_layout(&text, bounds);
+        layout.height = height;
+        layout.insets.start = px(89.);
+        layout.offset.y = layout.insets.start + height * 101.;
+
+        let expected = (0..text.len())
+            .map(|i| Bounds::new(layout.origin(i), size(px(6.), height)))
+            .filter(|rect| rect.intersects(&bounds))
+            .collect::<Vec<_>>();
+        assert_eq!(expected.len(), 5);
+        assert_eq!(layout.rects(0..text.len()).collect::<Vec<_>>(), expected);
+        assert!(
+            layout
+                .visible_rects(0..text.len())
+                .eq(expected.iter().map(|rect| rect.intersect(&bounds)))
+        );
+    }
+
+    #[test]
+    fn range_rects_visit_only_visible_rows_and_match_full_range_clipping() {
+        // Each newline occupies six pixels, with an empty final row after the last.
+        let text = "\n".repeat(10_000);
+        let bounds = Bounds::new(point(px(10.), px(20.)), size(px(80.), px(48.)));
+        let mut layout = newline_layout(&text, bounds);
+        layout.offset = point(px(1.25), px(5000. * HEIGHT + 5.5));
         let all = 0..text.len();
         let rects = layout.rects(all.clone());
         assert_eq!(rects.size_hint().1, Some(3));

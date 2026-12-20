@@ -188,6 +188,116 @@ fn stream_propagates_interruptions_during_input_and_probe() {
 }
 
 #[test]
+fn ascii_identity_checks_wide_bounds_before_returning() -> Result<(), Error> {
+    let mut ascii = Resident::from_text("a")?;
+    for _ in 0..63 {
+        ascii = ascii.join(&ascii)?;
+    }
+    let end = ascii.len();
+    assert_eq!(ascii.byte_to_utf16(end - 1), Ok(end - 1));
+    assert_eq!(ascii.utf16_to_byte(end - 1), Ok(end - 1));
+    assert_eq!(ascii.byte_to_utf16(u64::MAX), Err(Error::InvalidRange));
+    assert_eq!(ascii.utf16_to_byte(u64::MAX), Err(Error::InvalidRange));
+    assert!(matches!(
+        ascii.chunks(end..end + 1),
+        Err(Error::InvalidRange)
+    ));
+
+    let mixed = Resident::from_text("水")?.join(&ascii)?;
+    assert_eq!(mixed.byte_to_utf16(end), Ok(end - 2));
+    assert_eq!(mixed.utf16_to_byte(end - 2), Ok(end));
+    Ok(())
+}
+
+#[test]
+fn middle_lookups_match_snapshot_after_splitting_mixed_blocks() -> Result<(), Error> {
+    let text = format!("{}abc😀z", "a水é🦀".repeat(900));
+    let (_, tree) = Resident::from_text(&format!("前{text}"))?.split(3)?;
+    let baseline = TextSnapshot::new(&text);
+    let mut seed = 0x9e37_79b9_u32;
+    for _ in 0..512 {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let byte = seed as usize % text.len();
+        let unit = seed as usize % tree.summary() as usize;
+        assert_eq!(
+            tree.byte_to_utf16(byte as u64),
+            baseline
+                .byte_to_utf16(byte)
+                .map(|n| n as u64)
+                .map_err(|_| Error::InvalidRange),
+            "byte {byte}"
+        );
+        assert_eq!(
+            tree.utf16_to_byte(unit as u64),
+            baseline
+                .utf16_to_byte(unit)
+                .map(|n| n as u64)
+                .map_err(|_| Error::InvalidRange),
+            "unit {unit}"
+        );
+    }
+    assert_eq!(
+        tree.utf16_to_byte(tree.summary() - 2),
+        Err(Error::InvalidRange)
+    );
+    assert_eq!(tree.byte_to_utf16(tree.len() - 2), Err(Error::InvalidRange));
+    Ok(())
+}
+
+#[test]
+fn fragmented_ranges_keep_exact_chunks_across_deep_forks() -> Result<(), Error> {
+    let blocks: Vec<_> = (0..128).map(|i| format!("{i:03}😀z")).collect();
+    let mut tree = Resident::default();
+    for block in &blocks {
+        let (_, fragment) = Resident::from_text(&format!("é{block}"))?.split(2)?;
+        tree = tree.join(&fragment)?;
+    }
+    let retained = tree.clone();
+    let seam = tree.len() / 2;
+    let (left, right) = tree.split(seam - 1)?;
+    let edited = left.join(&Resident::from_text("水")?)?.join(&right)?;
+    let pair = seam + 2..seam + 6;
+    assert!(edited.chunks(pair.clone())?.eq(["z", "064"]));
+    assert!(edited.reverse_chunks(pair)?.eq(["064", "z"]));
+    assert!(
+        edited
+            .chunks(seam - 5..seam + 6)?
+            .eq(["😀", "水", "z", "064"])
+    );
+    assert!(
+        edited
+            .reverse_chunks(seam - 5..seam + 6)?
+            .eq(["064", "z", "水", "😀"])
+    );
+    drop(tree);
+
+    assert!(
+        retained
+            .chunks(0..retained.len())?
+            .eq(blocks.iter().map(String::as_str))
+    );
+    assert!(
+        retained
+            .reverse_chunks(0..retained.len())?
+            .eq(blocks.iter().rev().map(String::as_str))
+    );
+    for cut in (8..retained.len()).step_by(8) {
+        let next = &blocks[(cut / 8) as usize][..3];
+        assert!(retained.chunks(cut - 5..cut + 3)?.eq(["😀z", next]));
+        assert!(retained.reverse_chunks(cut - 5..cut + 3)?.eq([next, "😀z"]));
+        assert!(matches!(
+            retained.chunks(cut - 2..cut + 3),
+            Err(Error::InvalidRange)
+        ));
+        assert!(matches!(
+            retained.reverse_chunks(cut - 5..cut + 4),
+            Err(Error::InvalidRange)
+        ));
+    }
+    Ok(())
+}
+
+#[test]
 fn shared_blocks_keep_wide_coordinates() -> Result<(), Error> {
     let mut tree = Resident::from_text("😀")?;
     for _ in 0..61 {

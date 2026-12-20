@@ -24,7 +24,11 @@ impl Storage for str {
     }
 
     fn summarize(&self, range: Range<u64>) -> Result<u64, Error> {
-        utf16_len(slice(self, range)?)
+        let text = slice(self, range.clone())?;
+        if text.is_ascii() {
+            return Ok(range.end - range.start);
+        }
+        utf16_len(text)
     }
 
     fn combine(left: u64, right: u64) -> Result<u64, Error> {
@@ -35,6 +39,27 @@ impl Storage for str {
 impl Span<str> {
     fn text(&self) -> &str {
         slice(&self.backing, self.range.clone()).expect("validated resident span")
+    }
+
+    fn byte_at_unit(&self, units: u64) -> Result<u64, Error> {
+        let text = self.text();
+        let reverse = units > self.summary / 2;
+        let distance = if reverse { self.summary - units } else { units };
+        let mut remaining = usize::try_from(distance).map_err(|_| Error::Overflow)?;
+        let mut chars = text.chars();
+        while remaining != 0 {
+            let ch = if reverse {
+                chars.next_back()
+            } else {
+                chars.next()
+            }
+            .expect("distance within validated span");
+            remaining = remaining
+                .checked_sub(ch.len_utf16())
+                .ok_or(Error::InvalidRange)?;
+        }
+        let bytes = chars.as_str().len();
+        u64::try_from(if reverse { bytes } else { text.len() - bytes }).map_err(|_| Error::Overflow)
     }
 }
 
@@ -129,20 +154,39 @@ impl Resident {
             .map_err(|_| io::ErrorKind::InvalidData.into())
     }
 
-    // Validate the boundary without counting units when only slicing.
-    // The skipped totals are bounded by the root's checked summary.
-    fn byte_prefix(&self, mut byte: u64) -> Result<(u64, &str), Error> {
+    // Slicing needs the same boundary validation but no local unit count.
+    fn byte_prefix(&self, mut byte: u64, count: bool) -> Result<u64, Error> {
         if byte > self.len() {
             return Err(Error::InvalidRange);
-        }
-        if byte == self.len() {
-            return Ok((self.summary(), ""));
         }
         let mut tree = self;
         let mut skipped = 0;
         loop {
+            // Every non-ASCII scalar uses more bytes than UTF-16 units.
+            // All partial totals are bounded by the checked root summary.
+            if byte == tree.len() {
+                return Ok(skipped + tree.summary());
+            }
+            if byte == 0 || tree.len() == tree.summary() {
+                return Ok(skipped + byte);
+            }
             match tree.0.as_deref().expect("byte before EOF") {
-                Node::Leaf(span) => return Ok((skipped, slice(span.text(), 0..byte)?)),
+                Node::Leaf(span) => {
+                    let at = usize::try_from(byte).map_err(|_| Error::Overflow)?;
+                    let (prefix, suffix) = span
+                        .text()
+                        .split_at_checked(at)
+                        .ok_or(Error::InvalidRange)?;
+                    if !count {
+                        return Ok(skipped);
+                    }
+                    let local = if prefix.len() <= suffix.len() {
+                        utf16_len(prefix)?
+                    } else {
+                        span.summary - utf16_len(suffix)?
+                    };
+                    return Ok(skipped + local);
+                }
                 Node::Branch { left, right, .. } => {
                     if byte < left.len() {
                         tree = left;
@@ -157,8 +201,7 @@ impl Resident {
     }
 
     pub(crate) fn byte_to_utf16(&self, byte: u64) -> Result<u64, Error> {
-        let (skipped, prefix) = self.byte_prefix(byte)?;
-        str::combine(skipped, utf16_len(prefix)?)
+        self.byte_prefix(byte, true)
     }
 
     pub(crate) fn utf16_to_byte(&self, units: u64) -> Result<u64, Error> {
@@ -168,19 +211,11 @@ impl Resident {
         if units == self.summary() {
             return Ok(self.len());
         }
+        if units == 0 || self.summary() == self.len() {
+            return Ok(units);
+        }
         match self.0.as_deref().expect("unit before EOF") {
-            Node::Leaf(span) => {
-                let mut remaining = usize::try_from(units).map_err(|_| Error::Overflow)?;
-                for (byte, ch) in span.text().char_indices() {
-                    if remaining == 0 {
-                        return u64::try_from(byte).map_err(|_| Error::Overflow);
-                    }
-                    remaining = remaining
-                        .checked_sub(ch.len_utf16())
-                        .ok_or(Error::InvalidRange)?;
-                }
-                unreachable!("unit precedes the validated span end")
-            }
+            Node::Leaf(span) => span.byte_at_unit(units),
             Node::Branch { left, right, .. } => {
                 if units < left.summary() {
                     left.utf16_to_byte(units)
@@ -210,36 +245,43 @@ impl Resident {
         if range.start > range.end {
             return Err(Error::InvalidRange);
         }
-        self.byte_prefix(range.start)?;
-        self.byte_prefix(range.end)?;
+        self.byte_prefix(range.start, false)?;
+        self.byte_prefix(range.end, false)?;
 
-        // Keep only intersecting subtrees on the path to the next leaf.
-        let mut stack = Vec::new();
-        if !range.is_empty() {
-            stack.push((self, range));
-        }
+        // Two adjacent leaves fork only once, regardless of tree height.
+        // Keep that sibling inline, spilling only nested forks.
+        let mut current = (!range.is_empty()).then_some((self, range));
+        let mut deferred = None;
+        let mut overflow = Vec::new();
         Ok(std::iter::from_fn(move || {
-            while let Some((tree, range)) = stack.pop() {
+            let (mut tree, mut range) = current.take()?;
+            loop {
                 match tree.0.as_deref().expect("nonempty interval") {
                     Node::Leaf(span) => {
+                        current = overflow.pop().or_else(|| deferred.take());
                         return Some(slice(span.text(), range).expect("validated endpoints"));
                     }
                     Node::Branch { left, right, .. } => {
                         let cut = left.len();
-                        let a = (left, range.start..range.end.min(cut));
-                        let b = (
-                            right,
-                            range.start.saturating_sub(cut)..range.end.saturating_sub(cut),
-                        );
-                        for item in if reverse { [a, b] } else { [b, a] } {
-                            if !item.1.is_empty() {
-                                stack.push(item);
+                        if range.end <= cut {
+                            tree = left;
+                        } else if range.start >= cut {
+                            tree = right;
+                            range = range.start - cut..range.end - cut;
+                        } else {
+                            let a = (left, range.start..cut);
+                            let b = (right, 0..range.end - cut);
+                            let (first, later) = if reverse { (b, a) } else { (a, b) };
+                            if deferred.is_none() {
+                                deferred = Some(later);
+                            } else {
+                                overflow.push(later);
                             }
+                            (tree, range) = first;
                         }
                     }
                 }
             }
-            None
         }))
     }
 }

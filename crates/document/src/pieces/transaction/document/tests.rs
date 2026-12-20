@@ -138,3 +138,37 @@ fn exhaustion_follows_validation_and_equality_but_precedes_empty_history() -> Re
     assert!(doc.can_undo() && doc.can_redo());
     doc.0.check(&base)
 }
+
+#[test]
+fn branch_across_retained_fragments_preserves_directed_reads() -> Result<(), Error> {
+    let mut doc = ResidentDocument::new("");
+    for _ in 0..32 {
+        let end = doc.content().root().len() as usize;
+        doc.replace(doc.revision(), end..end, "x🌱")?;
+    }
+    let tip = doc.content();
+    let rev = doc.undo(doc.revision())?.revision;
+    let (same, empty) = doc.replace(rev, 75..85, "x🌱x🌱")?;
+    assert_eq!(same.revision, rev);
+    assert_eq!(empty.len(), 0);
+    assert!(doc.can_redo());
+    let (edit, retired) = doc.replace(rev, 75..85, "水")?;
+    assert_eq!(retired.len(), 1);
+    drop(retired);
+    let branch = doc.content();
+    assert_eq!(branch.root().utf16_to_byte(46)?, 78);
+    assert_eq!(branch.root().byte_to_utf16(78)?, 46);
+    assert_eq!(branch.root().utf16_to_byte(48), Err(Error::InvalidRange));
+    assert!(tip.root().reverse_chunks(76..81)?.eq(["x", "🌱"]));
+    assert!(
+        branch
+            .root()
+            .reverse_chunks(70..83)?
+            .eq(["x🌱", "水", "x🌱"])
+    );
+    doc.undo(edit.revision)?;
+    assert_eq!(doc.content().root().utf16_to_byte(51)?, 85);
+    doc.redo(doc.revision())?;
+    assert_eq!(doc.content().root().utf16_to_byte(46)?, 78);
+    Ok(())
+}

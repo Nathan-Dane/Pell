@@ -1,7 +1,7 @@
 //! File operations retain their source and destination across native callbacks.
 use crate::presentation::{
     CloseAnswer, CloseRequest, Inspection, Intent, Presenter, ReadError,
-    files::{CheckedFiles, DiskVersion, Draft, Files, Opened, WriteLease, labels},
+    files::{CheckedFiles, DiskVersion, Draft, DraftTarget, Files, Opened, WriteLease, labels},
 };
 use std::{
     io::ErrorKind,
@@ -154,7 +154,7 @@ impl FileTarget {
                 };
                 match current {
                     FileSource::Document(p) => {
-                        // A shortcut can retire preedit before Picker captures the draft.
+                        // A shortcut can retire preedit before Picker captures its target.
                         // The bundled sample has no file identity even after retirement.
                         p.accepts_document_intent(intent)
                             && match command {
@@ -173,7 +173,7 @@ impl FileTarget {
     }
 }
 
-impl FileSource<'_> {
+impl<'a> FileSource<'a> {
     pub fn target(self, scope: FileScope) -> FileTarget {
         let intent = match scope {
             FileScope::Background | FileScope::Panel(_, None) => match self {
@@ -183,6 +183,13 @@ impl FileSource<'_> {
             _ => None,
         };
         FileTarget { scope, intent }
+    }
+
+    fn document(self) -> Option<&'a Presenter> {
+        match self {
+            Self::Document(p) => Some(p),
+            Self::Inspection(_) => None,
+        }
     }
 
     fn owns(self, draft: &Draft) -> bool {
@@ -199,27 +206,27 @@ impl FileSource<'_> {
 }
 
 enum ReadSource {
-    Document(Draft),
+    Document(DraftTarget),
     Page(u64),
 }
 
 impl ReadSource {
     fn matches(&self, current: FileSource<'_>) -> bool {
         match self {
-            Self::Document(draft) => current.accepts(draft),
+            Self::Document(target) => current.document().is_some_and(|p| p.accepts_target(target)),
             Self::Page(id) => matches!(current, FileSource::Inspection(i) if *id == i.page_id()),
         }
     }
 }
 
-enum Operation<T> {
+enum Operation {
     Read(ReadSource),
-    Create(T),
+    Create(DraftTarget),
 }
 
 pub struct Picker {
     id: u64,
-    operation: Operation<Draft>,
+    operation: Operation,
 }
 
 pub struct FileJob {
@@ -392,9 +399,9 @@ impl Picker {
 
     pub fn start(id: u64, source: FileSource<'_>, save: bool) -> Option<Self> {
         let operation = match source {
-            FileSource::Document(p) if save => Operation::Create(p.draft()?),
+            FileSource::Document(p) if save => Operation::Create(p.draft_target()?),
             FileSource::Document(p) if p.pending_close().is_none() => {
-                Operation::Read(ReadSource::Document(p.draft()?))
+                Operation::Read(ReadSource::Document(p.draft_target()?))
             }
             FileSource::Inspection(i) if !save => Operation::Read(ReadSource::Page(i.page_id())),
             _ => return None,
@@ -414,7 +421,9 @@ impl Picker {
         }
         let failure = match &self.operation {
             Operation::Read(source) if source.matches(current) => FileError::Read,
-            Operation::Create(draft) if current.accepts(draft) => FileError::Write,
+            Operation::Create(target) if current.document()?.accepts_target(target) => {
+                FileError::Write
+            }
             _ => return None,
         };
         let path = match selected {
@@ -426,9 +435,9 @@ impl Picker {
             path,
             operation: match self.operation {
                 Operation::Read(source) => JobOperation::Read(source),
-                Operation::Create(draft) => JobOperation::Write(WriteJob {
+                Operation::Create(_) => JobOperation::Write(WriteJob {
                     kind: FileKind::SaveAs,
-                    draft,
+                    draft: current.document()?.draft()?,
                     replace: None,
                 }),
             },
@@ -437,17 +446,20 @@ impl Picker {
 }
 
 #[test]
-fn canceled_save_as_and_open_leave_the_source_draft_unread() {
+fn canceled_save_as_picker_errors_and_open_never_capture_a_draft() {
+    use crate::presentation::files::DRAFT_CAPTURES;
+
     let mut p = Presenter::untitled();
     p.insert_source(&p.source_input().expect("source"), None, "draft")
         .expect("insert");
     let source = FileSource::Document(&p);
+    DRAFT_CAPTURES.set(0);
     let picker = Picker::start(1, source, true).expect("save as");
-    let Operation::Create(draft) = &picker.operation else {
-        panic!("save as must capture the document");
-    };
-    assert!(!draft.is_materialized());
     assert!(picker.picked(1, source, Ok::<_, ()>(None)).is_none());
+    for (save, error) in [(true, FileError::Write), (false, FileError::Read)] {
+        let picker = Picker::start(1, source, save).expect("picker");
+        assert!(matches!(picker.picked(1, source, Err(())), Some(Err(e)) if e == error));
+    }
 
     let files = Files {
         inspect: |_| Inspection::new(|_| Err(ReadError::Failed)),
@@ -461,16 +473,24 @@ fn canceled_save_as_and_open_leave_the_source_draft_unread() {
             .expect("current picker")
             .expect("open job")
     };
-    assert!(matches!(open().execute(files).result,
-        Completed::Read(ReadSource::Document(draft), Err(FileError::Read)) if !draft.is_materialized()));
-    assert!(
-        matches!(open().execute_with_tabs(files, 0, &[(1, "note".into())]).result,
-        Completed::Activate(ReadSource::Document(draft), 1) if !draft.is_materialized())
-    );
+    let path = Some(Path::new("note"));
+    assert!(matches!(
+        open().execute(files).finish(2, path, source),
+        Some(Err(FileError::Read))
+    ));
+    assert!(matches!(
+        open()
+            .execute_with_tabs(files, 0, &[(1, "note".into())])
+            .finish_for_lifecycle(2, path, source),
+        Some(Ok(DeliveryOutcome::Activate(1)))
+    ));
+    assert_eq!(DRAFT_CAPTURES.get(), 0);
 }
 
 #[test]
 fn checked_writes_only_materialize_the_draft_for_review() {
+    use crate::presentation::files::DRAFT_CAPTURES;
+
     let mut p = Presenter::untitled();
     p.insert_source(&p.source_input().expect("source"), None, "draft")
         .expect("insert");
@@ -487,12 +507,16 @@ fn checked_writes_only_materialize_the_draft_for_review() {
     let mut flow = FileLifecycle::default();
     flow.open_menu();
     let source = FileSource::Document(&p);
+    DRAFT_CAPTURES.set(0);
+    let stale = Picker::start(1, source, true).expect("earlier picker");
     let picker = flow.start_picker(FileKind::SaveAs, source).expect("picker");
+    assert_eq!(DRAFT_CAPTURES.get(), 0);
     let Some(PickerCompletion::Job(create)) =
         flow.picked(picker, source, Ok::<_, ()>(Some("note".into())))
     else {
         panic!("save as job");
     };
+    assert_eq!(DRAFT_CAPTURES.get(), 1);
     let deliver = |flow: &mut FileLifecycle, p: &mut Presenter, job: FileJob| {
         let delivery = job.execute(files);
         assert!(matches!(&delivery.result,
@@ -503,6 +527,14 @@ fn checked_writes_only_materialize_the_draft_for_review() {
         ));
     };
     deliver(&mut flow, &mut p, create);
+    // Recording the save retires the baseline without changing the revision.
+    let selected = Ok::<_, ()>(Some("other".into()));
+    assert!(
+        stale
+            .picked(1, FileSource::Document(&p), selected)
+            .is_none()
+    );
+    assert_eq!(DRAFT_CAPTURES.get(), 1);
     let replace = flow
         .start_save(FileSource::Document(&p))
         .expect("direct save");

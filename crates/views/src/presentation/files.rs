@@ -200,15 +200,40 @@ impl Drop for WriteLease {
     }
 }
 
-pub struct Draft {
+/// A pending picker needs identity without retaining text or saved bytes.
+pub(crate) struct DraftTarget {
     snapshot: Snapshot,
     decision: Option<CloseRequest>,
+    gate: Arc<WriteGate>,
+}
+
+impl DraftTarget {
+    fn new(e: &super::Editor) -> Self {
+        Self {
+            snapshot: e.session.actions.snapshot(),
+            decision: e.close,
+            gate: e.session.write_gate.clone(),
+        }
+    }
+
+    fn owns_baseline(&self, e: &super::Editor) -> bool {
+        self.snapshot.same_session(e.session.actions.snapshot())
+            && Arc::ptr_eq(&self.gate, &e.session.write_gate)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static DRAFT_CAPTURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub struct Draft {
+    target: DraftTarget,
     prefix: &'static str,
     content: TextSnapshot,
     bytes: OnceLock<String>,
     verified: Option<DiskVersion>,
     prior: Option<Arc<Saved>>,
-    gate: Arc<WriteGate>,
     pub(crate) disk_changed: bool,
 }
 
@@ -256,7 +281,8 @@ impl Draft {
     }
 
     pub(crate) fn try_write(&self) -> Option<WriteLease> {
-        self.gate
+        self.target
+            .gate
             .0
             .compare_exchange(
                 WriteGate::AVAILABLE,
@@ -266,7 +292,7 @@ impl Draft {
             )
             .ok()?;
         Some(WriteLease {
-            gate: self.gate.clone(),
+            gate: self.target.gate.clone(),
         })
     }
 
@@ -315,43 +341,45 @@ impl Presenter {
         })
     }
 
+    pub(crate) fn draft_target(&self) -> Option<DraftTarget> {
+        self.draft_editor().map(DraftTarget::new)
+    }
+
     pub fn draft(&self) -> Option<Draft> {
         let e = self.draft_editor()?;
+        #[cfg(test)]
+        DRAFT_CAPTURES.set(DRAFT_CAPTURES.get() + 1);
         Some(Draft {
-            snapshot: e.session.actions.snapshot(),
-            decision: e.close,
+            target: DraftTarget::new(e),
             prefix: e.session.prefix(),
             content: e.session.actions.document().content().clone(),
             bytes: OnceLock::new(),
             verified: None,
             prior: e.session.saved.clone(),
-            gate: e.session.write_gate.clone(),
             disk_changed: e.session.disk_changed,
         })
     }
 
     pub(crate) fn owns_draft(&self, draft: &Draft) -> bool {
         matches!(&self.0, Model::Editor(e)
-            if draft.snapshot.same_session(e.session.actions.snapshot()))
+            if draft.target.snapshot.same_session(e.session.actions.snapshot()))
     }
 
     pub(crate) fn owns_baseline(&self, draft: &Draft) -> bool {
-        matches!(&self.0, Model::Editor(e)
-            if self.owns_draft(draft) && Arc::ptr_eq(&e.session.write_gate, &draft.gate))
+        matches!(&self.0, Model::Editor(e) if draft.target.owns_baseline(e))
+    }
+
+    pub(crate) fn accepts_target(&self, target: &DraftTarget) -> bool {
+        self.draft_editor().is_some_and(|e| {
+            target.owns_baseline(e)
+                && target.snapshot == e.session.actions.snapshot()
+                && target.decision == e.close
+        })
     }
 
     /// Recheck before starting I/O and before resuming a continuation.
     pub fn accepts_draft(&self, draft: &Draft) -> bool {
-        let Model::Editor(e) = &self.0 else {
-            return false;
-        };
-        self.owns_baseline(draft)
-            && draft.snapshot == e.session.actions.snapshot()
-            && draft.decision == e.close
-            && draft
-                .decision
-                .is_none_or(|request| request.snapshot == draft.snapshot)
-            && e.pane.composition.is_none()
+        self.accepts_target(&draft.target)
     }
 
     fn initialize_opened_baseline(&mut self, path: PathBuf, version: DiskVersion) {
@@ -393,7 +421,7 @@ impl Presenter {
         };
         e.session.set_saved(Saved {
             path,
-            snapshot: draft.snapshot,
+            snapshot: draft.target.snapshot,
             content,
         });
         e.session.write_gate.retire();

@@ -45,6 +45,7 @@ fn check(tree: &Tree) -> usize {
             right,
             len,
             height,
+            ..
         }) => {
             assert!(left.0.is_some() && right.0.is_some());
             assert_eq!(Some(*len), left.len().checked_add(right.len()));

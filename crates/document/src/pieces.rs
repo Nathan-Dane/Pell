@@ -28,7 +28,7 @@ pub(super) trait Source: Send + Sync {
     fn prefix(&self, range: Range<u64>) -> Result<(u64, Chunk<'_>), Error>;
 }
 
-enum Backing {
+pub(super) enum Backing {
     Original {
         source: Arc<dyn Source>,
         generation: u64,
@@ -36,7 +36,27 @@ enum Backing {
     Added(Arc<[u8]>),
 }
 
-impl Backing {
+// The raw tree needs only byte lengths. Additional coordinates belong to
+// the backing that can validate them, including when a leaf is split.
+pub(super) trait Storage {
+    type Summary: Copy + Default;
+
+    fn same(&self, other: &Self) -> bool;
+    fn summarize(&self, range: Range<u64>) -> Result<Self::Summary, Error>;
+    fn combine(left: Self::Summary, right: Self::Summary) -> Result<Self::Summary, Error>;
+}
+
+impl Storage for Backing {
+    type Summary = ();
+
+    fn summarize(&self, _: Range<u64>) -> Result<(), Error> {
+        Ok(())
+    }
+
+    fn combine(_: (), _: ()) -> Result<(), Error> {
+        Ok(())
+    }
+
     fn same(&self, other: &Self) -> bool {
         match (self, other) {
             (
@@ -53,7 +73,9 @@ impl Backing {
             _ => false,
         }
     }
+}
 
+impl Backing {
     fn prefix(&self, range: Range<u64>) -> Result<Chunk<'_>, Error> {
         match self {
             Self::Original { source, generation } => {
@@ -72,16 +94,19 @@ impl Backing {
     }
 }
 
-struct Span {
-    backing: Arc<Backing>,
+struct Span<B: Storage + ?Sized> {
+    backing: Arc<B>,
+    summary: B::Summary,
     range: Range<u64>,
 }
 
-impl Span {
+impl<B: Storage + ?Sized> Span<B> {
     fn len(&self) -> u64 {
         self.range.end - self.range.start
     }
+}
 
+impl Span<Backing> {
     fn prefix(&self, range: Range<u64>) -> Result<(Chunk<'_>, u64), Error> {
         debug_assert!(range.start < range.end && range.end <= self.len());
         // Both relative endpoints are bounded by the span length.
@@ -99,19 +124,34 @@ impl Span {
     }
 }
 
-enum Node {
-    Leaf(Span),
+enum Node<B: Storage + ?Sized = Backing> {
+    Leaf(Span<B>),
     Branch {
-        left: Tree,
-        right: Tree,
+        left: Sequence<B>,
+        right: Sequence<B>,
+        summary: B::Summary,
         len: u64,
         height: u8,
     },
 }
 
 /// Empty only at the root. Branches always have two nonempty children.
-#[derive(Clone, Default)]
-pub(super) struct Tree(Option<Arc<Node>>);
+pub(super) struct Sequence<B: Storage + ?Sized>(Option<Arc<Node<B>>>);
+
+pub(super) type Tree = Sequence<Backing>;
+pub(super) type Resident = Sequence<str>;
+
+impl<B: Storage + ?Sized> Clone for Sequence<B> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<B: Storage + ?Sized> Default for Sequence<B> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
 
 impl Tree {
     pub(super) fn original(source: Arc<dyn Source>, generation: u64, len: u64) -> Self {
@@ -127,12 +167,27 @@ impl Tree {
         if len == 0 {
             return Self::default();
         }
-        Self::leaf(Arc::new(backing), 0..len)
+        Self::leaf(Arc::new(backing), 0..len).expect("raw spans have no extra summary")
+    }
+}
+
+impl<B: Storage + ?Sized> Sequence<B> {
+    fn leaf(backing: Arc<B>, range: Range<u64>) -> Result<Self, Error> {
+        debug_assert!(range.start < range.end);
+        let summary = backing.summarize(range.clone())?;
+        Ok(Self(Some(Arc::new(Node::Leaf(Span {
+            backing,
+            range,
+            summary,
+        })))))
     }
 
-    fn leaf(backing: Arc<Backing>, range: Range<u64>) -> Self {
-        debug_assert!(range.start < range.end);
-        Self(Some(Arc::new(Node::Leaf(Span { backing, range }))))
+    fn summary(&self) -> B::Summary {
+        match self.0.as_deref() {
+            None => B::Summary::default(),
+            Some(Node::Leaf(span)) => span.summary,
+            Some(Node::Branch { summary, .. }) => *summary,
+        }
     }
 
     pub(super) fn len(&self) -> u64 {
@@ -168,6 +223,7 @@ impl Tree {
             left: left.clone(),
             right: right.clone(),
             len,
+            summary: B::combine(left.summary(), right.summary())?,
             height,
         }))))
     }
@@ -211,7 +267,9 @@ impl Tree {
         }
         Self::branch(left, right)
     }
+}
 
+impl Tree {
     // Both flanks must survive so only the seams inside this leaf are new.
     // Return None before allocating if the validated edit touches a boundary.
     fn splice_interior(&self, old: Range<u64>, bytes: &Arc<[u8]>) -> Result<Option<Self>, Error> {
@@ -222,8 +280,8 @@ impl Tree {
         match self.0.as_deref().expect("interior splice") {
             Node::Leaf(span) => {
                 let start = span.range.start;
-                let before = Self::leaf(span.backing.clone(), start..start + old.start);
-                let after = Self::leaf(span.backing.clone(), start + old.end..span.range.end);
+                let before = Self::leaf(span.backing.clone(), start..start + old.start)?;
+                let after = Self::leaf(span.backing.clone(), start + old.end..span.range.end)?;
                 let inserted = Self::added(bytes.clone())?;
                 Ok(Some(before.join(&inserted)?.join(&after)?))
             }
@@ -244,7 +302,9 @@ impl Tree {
             }
         }
     }
+}
 
+impl<B: Storage + ?Sized> Sequence<B> {
     pub(super) fn split(&self, at: u64) -> Result<(Self, Self), Error> {
         if at > self.len() {
             return Err(Error::InvalidRange);
@@ -260,8 +320,8 @@ impl Tree {
                 // at is strictly inside the span, so mid cannot exceed end.
                 let mid = span.range.start + at;
                 Ok((
-                    Self::leaf(span.backing.clone(), span.range.start..mid),
-                    Self::leaf(span.backing.clone(), mid..span.range.end),
+                    Self::leaf(span.backing.clone(), span.range.start..mid)?,
+                    Self::leaf(span.backing.clone(), mid..span.range.end)?,
                 ))
             }
             Node::Branch { left, right, .. } => {
@@ -276,7 +336,7 @@ impl Tree {
         }
     }
 
-    fn edge(&self, first: bool) -> Option<&Span> {
+    fn edge(&self, first: bool) -> Option<&Span<B>> {
         match self.0.as_deref()? {
             Node::Leaf(span) => Some(span),
             Node::Branch { left, right, .. } => if first { left } else { right }.edge(first),
@@ -291,12 +351,14 @@ impl Tree {
         {
             let (before, _) = self.split(self.len() - a.len())?;
             let (_, after) = other.split(b.len())?;
-            let merged = Self::leaf(a.backing.clone(), a.range.start..b.range.end);
+            let merged = Self::leaf(a.backing.clone(), a.range.start..b.range.end)?;
             return before.concat(&merged)?.concat(&after);
         }
         self.concat(other)
     }
+}
 
+impl Tree {
     /// Visit a logical interval in order. An error stops the stream, so any
     /// chunks already delivered represent only a prefix of the request.
     pub(super) fn read<'a>(
@@ -344,5 +406,6 @@ impl Tree {
     }
 }
 
+mod resident;
 mod tests;
 mod transaction;

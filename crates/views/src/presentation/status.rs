@@ -1,6 +1,6 @@
 use super::{Model, Presenter, Snapshot};
 use crate::en::status as labels;
-use pell_actions::{Delta, Session};
+use pell_actions::{Delta, Session, TextSnapshot};
 use std::ops::Range;
 
 /// Counts in committed editor text.
@@ -66,6 +66,66 @@ pub(super) struct CachedMetrics {
 }
 
 impl CachedMetrics {
+    fn updated_selection(
+        &self,
+        content: &TextSnapshot,
+        range: &Range<usize>,
+    ) -> Option<TextMetrics> {
+        // Estimate work in bytes, allowing at least one byte per shared neighbor.
+        let full = (0..content.len_bytes(), self.document);
+        let mut budget = range.len();
+        let mut seed = None;
+        for (key, metrics) in self.selection.iter().chain([&full]) {
+            if key.end <= range.start || range.end <= key.start {
+                continue;
+            }
+            let cost = key.start.abs_diff(range.start)
+                + key.end.abs_diff(range.end)
+                + usize::from(key.start != range.start)
+                + usize::from(key.end != range.end);
+            if cost < budget {
+                seed = Some((key, *metrics));
+                budget = cost;
+            }
+        }
+        let (old, mut metrics) = seed?;
+        let shared = old.start.max(range.start)..old.end.min(range.end);
+        // Count each strip with one scalar inside the overlap, then remove
+        // that scalar's standalone contribution. A joined run counts once.
+        let mut adjust = |strip, neighbor: char, shrinking: bool| {
+            let window = TextMetrics::count(content.chunks(strip).ok()?);
+            let words = window
+                .words
+                .checked_sub(usize::from(!neighbor.is_whitespace()))?;
+            let characters = window.characters.checked_sub(1)?;
+            if shrinking {
+                metrics.words = metrics.words.checked_sub(words)?;
+                metrics.characters = metrics.characters.checked_sub(characters)?;
+            } else {
+                metrics.words = metrics.words.checked_add(words)?;
+                metrics.characters = metrics.characters.checked_add(characters)?;
+            }
+            Some(())
+        };
+        if old.start != range.start {
+            let first = content
+                .chunks(shared.clone())
+                .ok()?
+                .find_map(|s| s.chars().next())?;
+            let strip = old.start.min(range.start)..shared.start + first.len_utf8();
+            adjust(strip, first, old.start < range.start)?;
+        }
+        if old.end != range.end {
+            let last = content
+                .reverse_chunks(shared.clone())
+                .ok()?
+                .find_map(|s| s.chars().next_back())?;
+            let strip = shared.end - last.len_utf8()..old.end.max(range.end);
+            adjust(strip, last, old.end > range.end)?;
+        }
+        Some(metrics)
+    }
+
     fn updated_document(&self, actions: &Session, delta: &Delta) -> Option<TextMetrics> {
         let document = actions.document();
         let current = document.content();
@@ -138,7 +198,9 @@ impl Presenter {
         {
             Some(*metrics)
         } else {
-            let metrics = count(range.clone());
+            let metrics = cached
+                .updated_selection(content, &range)
+                .unwrap_or_else(|| count(range.clone()));
             cached.selection = Some((range, metrics));
             Some(metrics)
         };
@@ -160,25 +222,61 @@ mod tests {
         pub(super) static SCALARS: Cell<usize> = const { Cell::new(0) };
     }
 
-    #[test]
-    fn status_reuses_document_and_directed_selection_counts() {
-        let mut presenter = Presenter::source_fixture();
+    fn select(presenter: &mut Presenter, anchor: usize, head: usize) -> StatusMetrics {
         let at = |byte| Anchor {
             byte,
             affinity: Affinity::After,
         };
-        let select = |presenter: &mut Presenter, anchor, head| {
-            presenter
-                .select_source(
-                    &presenter.source_capture().expect("active Source"),
-                    Selection {
-                        anchor: at(anchor),
-                        head: at(head),
-                    },
-                )
-                .expect("valid selection");
-            presenter.status_metrics().expect("editor metrics")
-        };
+        presenter
+            .select_source(
+                &presenter.source_capture().expect("active Source"),
+                Selection {
+                    anchor: at(anchor),
+                    head: at(head),
+                },
+            )
+            .expect("valid selection");
+        presenter.status_metrics().expect("editor metrics")
+    }
+
+    #[test]
+    fn status_bounds_moving_selection_scans_by_changed_edges_and_neighbors() {
+        let mut presenter = Presenter::untitled();
+        presenter
+            .replace_source(
+                &presenter.source_capture().expect("Source"),
+                &"x".repeat(8192),
+            )
+            .expect("long word");
+        presenter.status_metrics().expect("warm document");
+        SCALARS.set(0);
+        for (anchor, head, scanned) in [
+            (1000, 4000, 3000),
+            (4001, 1000, 2),
+            (999, 4002, 4),
+            (1000, 4003, 4),
+            (4002, 1001, 4),
+            (1001, 4002, 0),
+            (2000, 2003, 3),
+            (5000, 5010, 10),
+            (1, 8191, 4),
+            (8192, 0, 0),
+        ] {
+            let metrics = select(&mut presenter, anchor, head);
+            assert_eq!(SCALARS.replace(0), scanned, "{anchor} to {head}");
+            assert_eq!(
+                metrics.selection,
+                Some(TextMetrics {
+                    words: 1,
+                    characters: anchor.abs_diff(head),
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn status_reuses_document_and_directed_selection_counts() {
+        let mut presenter = Presenter::source_fixture();
         SCANS.set(0);
         let first = select(&mut presenter, 0, 1);
         assert_eq!(SCANS.get(), 2);

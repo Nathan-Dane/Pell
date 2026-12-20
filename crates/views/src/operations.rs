@@ -318,9 +318,9 @@ impl WriteResult {
         }
     }
 
-    fn written(result: std::io::Result<DiskVersion>, proposed: &str) -> Self {
+    fn written(result: std::io::Result<DiskVersion>, draft: &mut Draft) -> Self {
         match result {
-            Ok(version) if version.text() == proposed => Self::Saved(Some(version)),
+            Ok(version) if draft.verify_write(&version) => Self::Saved(Some(version)),
             Ok(_) => Self::Failed(FileError::Write),
             Err(error) => Self::Failed(FileError::write(error.kind())),
         }
@@ -470,6 +470,60 @@ fn canceled_save_as_and_open_leave_the_source_draft_unread() {
 }
 
 #[test]
+fn checked_writes_only_materialize_the_draft_for_review() {
+    let mut p = Presenter::untitled();
+    p.insert_source(&p.source_input().expect("source"), None, "draft")
+        .expect("insert");
+    let mut files = Files {
+        inspect: |_| unreachable!(),
+        save_new: |_, _| unreachable!(),
+        checked: Some(CheckedFiles {
+            same_destination: |a, b| Ok(a == b),
+            probe: |_| Ok(DiskVersion::new("outside".into(), ())),
+            create: |_, _| Ok(DiskVersion::new("draft".into(), ())),
+            replace: |_, _, _| Ok(DiskVersion::new("draft".into(), ())),
+        }),
+    };
+    let mut flow = FileLifecycle::default();
+    flow.open_menu();
+    let source = FileSource::Document(&p);
+    let picker = flow.start_picker(FileKind::SaveAs, source).expect("picker");
+    let Some(PickerCompletion::Job(create)) =
+        flow.picked(picker, source, Ok::<_, ()>(Some("note".into())))
+    else {
+        panic!("save as job");
+    };
+    let deliver = |flow: &mut FileLifecycle, p: &mut Presenter, job: FileJob| {
+        let delivery = job.execute(files);
+        assert!(matches!(&delivery.result,
+            Completed::Write(job, WriteResult::Saved(Some(_)), Some(_)) if !job.draft.is_materialized()));
+        assert!(matches!(
+            flow.deliver_document(delivery, p),
+            Some(FileCompletion::Saved)
+        ));
+    };
+    deliver(&mut flow, &mut p, create);
+    let replace = flow
+        .start_save(FileSource::Document(&p))
+        .expect("direct save");
+    deliver(&mut flow, &mut p, replace);
+
+    files.checked.as_mut().expect("checked").replace =
+        |_, _, _| Err(ErrorKind::AlreadyExists.into());
+    let conflict = flow
+        .start_save(FileSource::Document(&p))
+        .expect("direct save")
+        .execute(files);
+    assert!(matches!(&conflict.result,
+        Completed::Write(job, WriteResult::Review { .. }, Some(_)) if job.draft.is_materialized()));
+    assert!(matches!(
+        flow.deliver_document(conflict, &mut p),
+        Some(FileCompletion::Failed)
+    ));
+    assert_eq!(flow.review().expect("comparison").proposed(), "draft");
+}
+
+#[test]
 fn receipt_for_an_unread_draft_cannot_bind_a_destination() {
     let mut p = Presenter::untitled();
     for version in [None, Some(DiskVersion::new(String::new(), ()))] {
@@ -483,6 +537,22 @@ fn receipt_for_an_unread_draft_cannot_bind_a_destination() {
         assert!(!receipt.record(&mut p));
         assert!(p.destination().is_none());
     }
+}
+
+#[test]
+fn review_text_and_a_different_capture_cannot_prove_a_checked_write() {
+    let mut p = Presenter::untitled();
+    let mut draft = p.draft().expect("draft");
+    assert_eq!(draft.text(), "");
+    assert!(draft.verify_write(&DiskVersion::new(String::new(), ())));
+    let receipt = CreateReceipt {
+        _lease: draft.try_write().expect("available gate"),
+        draft,
+        path: "unwritten".into(),
+        version: Some(DiskVersion::new(String::new(), ())),
+    };
+    assert!(!receipt.record(&mut p));
+    assert!(p.destination().is_none());
 }
 
 impl FileJob {
@@ -535,7 +605,7 @@ impl FileJob {
                         }),
                 ),
             },
-            JobOperation::Write(job) => {
+            JobOperation::Write(mut job) => {
                 let lease = job.draft.try_write();
                 let result = if existing.is_some_and(|slot| slot != active) {
                     WriteResult::Failed(FileError::Exists)
@@ -544,6 +614,10 @@ impl FileJob {
                 } else {
                     WriteResult::Failed(FileError::Stale)
                 };
+                if matches!(result, WriteResult::Review { .. }) {
+                    // Prepare the comparison before handing it to the UI.
+                    job.draft.text();
+                }
                 Completed::Write(job, result, lease)
             }
         };
@@ -598,14 +672,13 @@ impl WriteJob {
         }
     }
 
-    fn execute(&self, files: Files, path: &Path) -> WriteResult {
+    fn execute(&mut self, files: Files, path: &Path) -> WriteResult {
         use WriteResult::{Failed, Saved};
-        let proposed = self.draft.text();
         let Some(checked) = files.checked else {
             if self.replace.is_some() || self.draft.version().is_some() {
                 return Failed(FileError::Write);
             }
-            return match (files.save_new)(path, proposed) {
+            return match (files.save_new)(path, self.draft.text()) {
                 Ok(()) => Saved(None),
                 Err(error) => Failed(FileError::write(error.kind())),
             };
@@ -630,24 +703,24 @@ impl WriteJob {
             {
                 return Failed(FileError::Stale);
             }
-            let result = (checked.replace)(path, expected, proposed);
+            let result = (checked.replace)(path, expected, self.draft.parts());
             if matches!(&result, Err(error) if matches!(error.kind(), ErrorKind::AlreadyExists | ErrorKind::NotFound))
             {
                 return WriteResult::conflict(checked, path, bound);
             }
-            return WriteResult::written(result, proposed);
+            return WriteResult::written(result, &mut self.draft);
         }
         if bound {
             return self.review(checked, path, bound);
         }
-        match (checked.create)(path, proposed) {
+        match (checked.create)(path, self.draft.parts()) {
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {
                 match self.is_bound_destination(checked, path) {
                     Ok(bound) => self.review(checked, path, bound),
                     Err(error) => Failed(error),
                 }
             }
-            result => WriteResult::written(result, proposed),
+            result => WriteResult::written(result, &mut self.draft),
         }
     }
 }

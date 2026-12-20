@@ -57,6 +57,12 @@ fn disk_path(path: &Path) -> &Path {
     }
 }
 
+fn proposed_text((prefix, content): (&str, &pell_actions::TextSnapshot)) -> String {
+    let mut text = prefix.to_owned();
+    text.extend(content.chunks(0..content.len_bytes()).expect("full draft"));
+    text
+}
+
 const FILES: Files = Files {
     inspect: |_| {
         Inspection::new(|_| {
@@ -79,17 +85,17 @@ const FILES: Files = Files {
             })
         },
         probe: |path| DISK.with_borrow(|disk| disk.probe(disk_path(path))),
-        create: |path, text| {
+        create: |path, parts| {
             let path = disk_path(path);
             DISK.with_borrow_mut(|disk| {
                 if disk.files.contains_key(path) {
                     return Err(ErrorKind::AlreadyExists.into());
                 }
                 disk.writes += 1;
-                Ok(disk.install(path, text))
+                Ok(disk.install(path, &proposed_text(parts)))
             })
         },
-        replace: |path, expected, proposed| {
+        replace: |path, expected, parts| {
             let path = disk_path(path);
             DISK.with_borrow_mut(|disk| {
                 let current = disk.probe(path)?;
@@ -101,11 +107,12 @@ const FILES: Files = Files {
                 {
                     return Err(ErrorKind::AlreadyExists.into());
                 }
+                let proposed = proposed_text(parts);
                 if current.text() == proposed {
                     return Ok(current);
                 }
                 disk.writes += 1;
-                Ok(disk.install(path, proposed))
+                Ok(disk.install(path, &proposed))
             })
         },
     }),
@@ -231,24 +238,46 @@ fn multichunk_open_and_save_preserve_exact_bytes_across_later_edits() {
 #[test]
 fn mismatched_write_result_cannot_replace_the_baseline() {
     let mut p = opened();
-    insert(&mut p, "a");
+    insert(&mut p, &"a🌱".repeat(1024));
     let mut flow = FileLifecycle::default();
-    let job = save(&mut flow, &p);
     let mut files = FILES;
-    files.checked.as_mut().expect("checked files").replace =
-        |_, _, proposed| Ok(DiskVersion::new(proposed.replace('a', "b"), ()));
-    assert!(matches!(
-        flow.deliver_document(job.execute(files), &mut p),
-        Some(FileCompletion::Failed)
-    ));
-    assert!(matches!(
-        flow.phase(),
-        FilePhase::Failed {
-            error: FileError::Write,
-            ..
+    let checked = files.checked.as_mut().expect("checked files");
+    checked.replace = |_, _, parts| {
+        let mut text = proposed_text(parts);
+        assert_eq!(text.pop(), Some('\n'));
+        text.push('!');
+        Ok(DiskVersion::new(text, ()))
+    };
+    checked.create = |path, parts| {
+        let mut text = proposed_text(parts);
+        if path == Path::new("suffix") {
+            text.push('!');
+        } else {
+            assert_eq!(text.remove(0), '\u{feff}');
         }
-    ));
-    assert_eq!(p.save_status(), labels::MODIFIED);
+        Ok(DiskVersion::new(text, ()))
+    };
+    for path in ["bound", "suffix", "missing-prefix"] {
+        flow.open_menu();
+        let job = if path == "bound" {
+            flow.start_save(Document(&p)).expect("direct save")
+        } else {
+            select(&mut flow, &p, path)
+        };
+        assert!(matches!(
+            flow.deliver_document(job.execute(files), &mut p),
+            Some(FileCompletion::Failed)
+        ));
+        assert!(matches!(
+            flow.phase(),
+            FilePhase::Failed {
+                error: FileError::Write,
+                ..
+            }
+        ));
+        assert_eq!(p.destination(), Some(Path::new("bound")));
+        assert_eq!(p.save_status(), labels::MODIFIED);
+    }
     p.source_command(&p.source_input().expect("source"), SourceCommand::Undo)
         .expect("restore opening bytes");
     assert_eq!(p.save_status(), labels::CLEAN);

@@ -15,12 +15,14 @@ pub fn files() -> Files {
         checked: Some(CheckedFiles {
             same_destination: save::same_destination,
             probe: |path| save::probe(path).map(version),
-            create: |path, text| save::create(path, text).map(version),
-            replace: |path, expected, text| {
+            create: |path, (prefix, content)| {
+                save::create_snapshot(path, prefix, content).map(version)
+            },
+            replace: |path, expected, (prefix, content)| {
                 let snapshot = expected
                     .token::<save::Version>()
                     .ok_or(std::io::ErrorKind::InvalidInput)?;
-                save::replace(path, snapshot, text).map(version)
+                save::replace_snapshot(path, snapshot, prefix, content).map(version)
             },
         }),
     }

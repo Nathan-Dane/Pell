@@ -25,8 +25,9 @@ pub struct CheckedFiles {
     /// Determine whether another spelling identifies the bound destination.
     pub same_destination: fn(&Path, &Path) -> io::Result<bool>,
     pub probe: fn(&Path) -> io::Result<DiskVersion>,
-    pub create: fn(&Path, &str) -> io::Result<DiskVersion>,
-    pub replace: fn(&Path, &DiskVersion, &str) -> io::Result<DiskVersion>,
+    /// Write the immutable prefix followed by the captured document chunks.
+    pub create: fn(&Path, (&str, &TextSnapshot)) -> io::Result<DiskVersion>,
+    pub replace: fn(&Path, &DiskVersion, (&str, &TextSnapshot)) -> io::Result<DiskVersion>,
 }
 
 /// Exact UTF-8 bytes (including any BOM) and a host-owned identity token.
@@ -205,12 +206,39 @@ pub struct Draft {
     prefix: &'static str,
     content: TextSnapshot,
     bytes: OnceLock<String>,
+    verified: Option<DiskVersion>,
     prior: Option<Arc<Saved>>,
     gate: Arc<WriteGate>,
     pub(crate) disk_changed: bool,
 }
 
 impl Draft {
+    pub(crate) fn parts(&self) -> (&str, &TextSnapshot) {
+        (self.prefix, &self.content)
+    }
+
+    /// Bind the worker's byte comparison to this draft and this exact capture.
+    pub(crate) fn verify_write(&mut self, version: &DiskVersion) -> bool {
+        let Some(mut remaining) = version.text().strip_prefix(self.prefix) else {
+            return false;
+        };
+        let chunks = self
+            .content
+            .chunks(0..self.content.len_bytes())
+            .expect("full document range");
+        for chunk in chunks {
+            let Some(rest) = remaining.strip_prefix(chunk) else {
+                return false;
+            };
+            remaining = rest;
+        }
+        if !remaining.is_empty() {
+            return false;
+        }
+        self.verified = Some(version.clone());
+        true
+    }
+
     /// Materialize only when a writer or comparison needs the captured bytes.
     pub fn text(&self) -> &str {
         self.bytes.get_or_init(|| {
@@ -295,6 +323,7 @@ impl Presenter {
             prefix: e.session.prefix(),
             content: e.session.actions.document().content().clone(),
             bytes: OnceLock::new(),
+            verified: None,
             prior: e.session.saved.clone(),
             gate: e.session.write_gate.clone(),
             disk_changed: e.session.disk_changed,
@@ -350,17 +379,22 @@ impl Presenter {
         let Model::Editor(e) = &mut self.0 else {
             return false;
         };
-        // A successful writer must have read the proposed bytes before delivery.
-        let Some(bytes) = draft.bytes.into_inner() else {
-            return false;
+        let content = match (version, draft.verified) {
+            (Some(version), Some(verified)) if verified.same_capture(&version) => {
+                SavedContent::Checked(version)
+            }
+            (None, None) => {
+                let Some(bytes) = draft.bytes.into_inner() else {
+                    return false;
+                };
+                SavedContent::Unversioned(bytes)
+            }
+            _ => return false,
         };
         e.session.set_saved(Saved {
             path,
             snapshot: draft.snapshot,
-            content: match version {
-                Some(version) => SavedContent::Checked(version),
-                None => SavedContent::Unversioned(bytes),
-            },
+            content,
         });
         e.session.write_gate.retire();
         e.session.write_gate = Arc::default();

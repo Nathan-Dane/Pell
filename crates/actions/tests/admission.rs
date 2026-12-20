@@ -116,20 +116,49 @@ fn bounded_preview_and_apply_agree_at_the_bom_inclusive_limit() {
 }
 
 #[test]
-fn unrestricted_sessions_accept_large_text_and_raw_controls() {
-    let initial = "\0".repeat(EDITABLE_LIMIT + 1);
+fn unbounded_replacements_validate_new_text_and_preserve_original_controls() {
+    let initial = format!("ø\0{}\u{7f}", "a".repeat(EDITABLE_LIMIT));
     let mut session = Session::new(initial.clone());
     assert_eq!(session.byte_limit(), None);
     let target = session.snapshot();
-    let range = initial.len()..initial.len();
-    let value = "🌱\u{85}";
+    let range = 2..3;
+    let value = "🌱\t\r\n";
     assert_eq!(session.check_replace(target, range.clone(), value), Ok(()));
     let written = session
         .apply(target, Edit::Replace { range, value })
-        .expect("unrestricted insert");
+        .expect("replace original control above the product limit");
     assert_eq!(written.delta().expect("change").new.len(), value.len());
+    let restored = session.apply(written.snapshot(), Edit::Undo).expect("undo");
+    let current = restored.snapshot();
+
+    for (snapshot, range, value, rejection) in [
+        (target, 1..2, "\0", Rejection::Stale),
+        (current, 0..1, "\0", Rejection::InvalidRange),
+        (current, 0..initial.len() + 1, "\0", Rejection::InvalidRange),
+        (current, 2..3, "\0", Rejection::RawControl),
+        (current, 2..2, "🌱\u{85}x", Rejection::RawControl),
+    ] {
+        assert_eq!(
+            session.check_replace(snapshot, range.clone(), value),
+            Err(rejection)
+        );
+        assert_eq!(
+            session.apply(snapshot, Edit::Replace { range, value }),
+            Err(rejection)
+        );
+        assert_eq!(session.snapshot(), current);
+    }
+    let content = session.document().content();
+    assert_eq!(content.len_bytes(), initial.len());
     assert_eq!(
-        session.document().content().len_bytes(),
-        initial.len() + value.len()
+        content
+            .chunks(0..initial.len())
+            .expect("restored")
+            .collect::<String>(),
+        initial
     );
+    let redone = session
+        .apply(current, Edit::Redo)
+        .expect("redo after refusals");
+    assert_eq!(redone.delta(), written.delta());
 }

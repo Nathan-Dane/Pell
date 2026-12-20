@@ -693,6 +693,11 @@ fn stage_in(
         written: Handle::from_file(stage.as_file().try_clone()?)?,
         published: false,
     };
+    // Creation uses the directory name. Verify the binding while the stage
+    // is still empty, before any private bytes can reach a substituted parent.
+    check_parent(dir, &cleanup.parent)?;
+    let _current = cleanup.open_owned()?;
+    check_parent(dir, &cleanup.parent)?;
     Ok((stage, cleanup))
 }
 
@@ -818,6 +823,28 @@ mod tests {
         assert_eq!(prefix_only.text(), bom);
         replace_snapshot(&path, &prefix_only, "", empty.content())?;
         assert!(fs::read(path)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn mismatched_stage_parent_is_refused_before_writing_draft_bytes() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let original = root.join("original");
+        let substitute = root.join("substitute");
+        fs::create_dir(&original)?;
+        fs::create_dir(&substitute)?;
+        let parent = Arc::new(directory(&original)?);
+        let error = stage_in(&substitute, parent)
+            .and_then(|(mut stage, _cleanup)| stage.write_all(b"private draft"))
+            .expect_err("the directory no longer matches the captured parent");
+        assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(original.read_dir()?.count(), 0);
+        // Cleanup cannot claim the name in the other directory.
+        let mut entries = substitute.read_dir()?;
+        let stage = entries.next().expect("empty stage retained")?;
+        assert!(fs::read(stage.path())?.is_empty());
+        assert!(entries.next().is_none());
         Ok(())
     }
 

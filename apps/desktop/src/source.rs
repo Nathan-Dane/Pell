@@ -5,7 +5,7 @@ use pell_views::presentation::{Inspection, ReadError, SourcePage, SourceSpan};
 use std::path::PathBuf;
 
 fn version(snapshot: save::Version) -> DiskVersion {
-    DiskVersion::new(snapshot.text().to_owned(), snapshot)
+    DiskVersion::from_shared_text(snapshot.shared_text(), snapshot)
 }
 
 pub fn files() -> Files {
@@ -15,12 +15,14 @@ pub fn files() -> Files {
         checked: Some(CheckedFiles {
             same_destination: save::same_destination,
             probe: |path| save::probe(path).map(version),
-            create: |path, text| save::create(path, text).map(version),
-            replace: |path, expected, text| {
+            create: |path, (prefix, content)| {
+                save::create_snapshot(path, prefix, content).map(version)
+            },
+            replace: |path, expected, (prefix, content)| {
                 let snapshot = expected
                     .token::<save::Version>()
                     .ok_or(std::io::ErrorKind::InvalidInput)?;
-                save::replace(path, snapshot, text).map(version)
+                save::replace_snapshot(path, snapshot, prefix, content).map(version)
             },
         }),
     }
@@ -133,6 +135,12 @@ mod tests {
             .join(format!("pell-update-{}", std::process::id()));
         let original = "\u{feff}港\r\n🌱\re\u{301}\n";
         fs::File::create_new(&path)?.write_all(original.as_bytes())?;
+        {
+            let disk = (files.checked.expect("checked adapter").probe)(&path)?;
+            let stored = disk.token::<save::Version>().expect("storage token");
+            assert_eq!(disk.text(), original);
+            assert!(std::ptr::eq(disk.text(), stored.text()));
+        }
         let Some(Opened::Editable(mut editor)) = files.open(path.clone()) else {
             panic!("expected editable file")
         };

@@ -33,6 +33,7 @@ pub(super) struct EditorSession {
     pub(super) actions: Session,
     origin: Origin,
     pub(super) saved: Option<Arc<super::files::Saved>>,
+    modified_cache: Mutex<Option<(Snapshot, bool)>>,
     pub(super) write_gate: Arc<super::files::WriteGate>,
     pub(super) disk_changed: bool,
 }
@@ -113,6 +114,7 @@ impl Presenter {
             actions: session,
             origin,
             saved: None,
+            modified_cache: Mutex::default(),
             write_gate: Arc::default(),
             disk_changed: false,
         };
@@ -135,41 +137,73 @@ impl EditorSession {
         !matches!(self.origin, Origin::Sample)
     }
 
-    pub fn prefix(&self) -> &str {
+    pub fn prefix(&self) -> &'static str {
         match &self.origin {
             Origin::Copy(o) if !o.prefix.is_empty() => "\u{feff}",
             _ => "",
         }
     }
 
+    pub(super) fn set_saved(&mut self, saved: super::files::Saved) {
+        // The temporary copy's baseline is superseded, but its prefix and newline persist.
+        if let Origin::Copy(opening) = &mut self.origin {
+            opening.body = String::new();
+        }
+        self.saved = Some(Arc::new(saved));
+        // A late receipt can change the baseline without changing the current revision.
+        self.modified_cache = Mutex::default();
+    }
+
     /// Only committed bytes count. Undo can restore the baseline at a new revision.
     pub(super) fn modified(&self) -> bool {
-        let content = self.actions.document().content();
-        let mut remaining = self.baseline();
-        if content.len_bytes() != remaining.len() {
-            return true;
+        let snapshot = self.actions.snapshot();
+        if self
+            .saved
+            .as_ref()
+            .is_some_and(|saved| saved.snapshot == snapshot)
+        {
+            return false;
         }
-        let chunks = content
-            .chunks(0..content.len_bytes())
-            .expect("full document range");
-        for chunk in chunks {
-            let Some(rest) = remaining.strip_prefix(chunk) else {
-                return true;
-            };
-            remaining = rest;
+        // Never wait on another reader. An unavailable cache just costs a comparison.
+        let Ok(mut cache) = self.modified_cache.try_lock() else {
+            return !self.body_matches(self.baseline());
+        };
+        if let Some((cached, modified)) = *cache
+            && cached == snapshot
+        {
+            return modified;
         }
-        !remaining.is_empty()
+        let modified = !self.body_matches(self.baseline());
+        *cache = Some((snapshot, modified));
+        modified
     }
 
     fn baseline(&self) -> &str {
         if let Some(saved) = &self.saved {
-            return &saved.body;
+            return saved.body(self.prefix());
         }
         match &self.origin {
             Origin::Sample => SAMPLE,
             Origin::Untitled => "",
             Origin::Copy(o) => &o.body,
         }
+    }
+
+    pub(super) fn body_matches(&self, mut remaining: &str) -> bool {
+        let content = self.actions.document().content();
+        if content.len_bytes() != remaining.len() {
+            return false;
+        }
+        let chunks = content
+            .chunks(0..content.len_bytes())
+            .expect("full document range");
+        for chunk in chunks {
+            let Some(rest) = remaining.strip_prefix(chunk) else {
+                return false;
+            };
+            remaining = rest;
+        }
+        remaining.is_empty()
     }
 
     pub fn limit(&self) -> usize {

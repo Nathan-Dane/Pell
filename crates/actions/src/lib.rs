@@ -1,5 +1,5 @@
 //! The shared mutation path. Callers must authorize access before dispatch.
-pub use pell_document::{Delta, EDITABLE_LIMIT, Rejection, is_raw_control};
+pub use pell_document::{Delta, EDITABLE_LIMIT, Rejection, TextSnapshot, is_raw_control};
 use pell_document::{Document, Revision};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -47,13 +47,16 @@ pub struct Session {
 }
 
 impl Session {
+    /// Preserve the supplied text as-is. Replacements reject raw controls
+    /// even though this session has no byte limit.
     pub fn new(text: String) -> Self {
         Self::with_document(Document::new(&text), None)
     }
 
     /// Validate the initial text and enforce the same policy on replacements.
     pub fn bounded(text: String, max_bytes: usize) -> Result<Self, Rejection> {
-        check_text(&text, max_bytes)?;
+        check_size(text.len(), max_bytes)?;
+        check_text(&text)?;
         Ok(Self::with_document(Document::new(&text), Some(max_bytes)))
     }
 
@@ -68,11 +71,9 @@ impl Session {
             .map_or(max_bytes, |limit| limit.min(max_bytes));
         let content = self.document.content();
         let len = content.len_bytes();
-        if len > limit {
-            return None;
-        }
+        check_size(len, limit).ok()?;
         for chunk in content.chunks(0..len).ok()? {
-            check_text(chunk, limit).ok()?;
+            check_text(chunk).ok()?;
         }
         self.byte_limit = Some(limit);
         Some(self)
@@ -122,9 +123,9 @@ impl Session {
         if let Some(limit) = self.byte_limit {
             // Construction and every history entry satisfy the same limit.
             let retained = content.len_bytes() - removed;
-            check_text(value, limit - retained)?;
+            check_size(value.len(), limit - retained)?;
         }
-        Ok(())
+        check_text(value)
     }
 
     pub fn apply(&mut self, expected: Snapshot, edit: Edit<'_>) -> Result<EditOutcome, Rejection> {
@@ -134,9 +135,7 @@ impl Session {
         let revision = expected.revision;
         let outcome = match edit {
             Edit::Replace { range, value } => {
-                if self.byte_limit.is_some() {
-                    self.check_replace(expected, range.clone(), value)?;
-                }
+                self.check_replace(expected, range.clone(), value)?;
                 self.document.replace(revision, range, value)
             }
             Edit::Undo => self.document.undo(revision),
@@ -150,10 +149,14 @@ impl Session {
     }
 }
 
-fn check_text(value: &str, max_bytes: usize) -> Result<(), Rejection> {
-    if value.len() > max_bytes {
+fn check_size(bytes: usize, max_bytes: usize) -> Result<(), Rejection> {
+    if bytes > max_bytes {
         return Err(Rejection::TooLarge);
     }
+    Ok(())
+}
+
+fn check_text(value: &str) -> Result<(), Rejection> {
     if value.chars().any(is_raw_control) {
         return Err(Rejection::RawControl);
     }

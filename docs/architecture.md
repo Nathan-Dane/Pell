@@ -23,8 +23,9 @@ An actions session owns the document and binds its revision to a session
 identity. Document owns the text and history. Views resolves semantic targets
 against the current session. Actions checks the expected session identity and
 passes the expected revision to document for Replace, Undo and Redo.
-For bounded sessions, actions preflights replacements against the expected
-snapshot, UTF-8 range and admission policy. Callers authorize access before
+For every replacement, actions checks the expected snapshot, the UTF-8 range
+and any byte limit before scanning the incoming text for raw controls.
+Tabs, carriage returns and line feeds are allowed. Callers authorize access before
 dispatch. The pane owns selection, a reading anchor, zoom and transient
 composition. Changing views leaves bytes, dirty state and history intact.
 
@@ -33,8 +34,8 @@ as a snapshot in actions and in-process MCP. A delta describes the full
 replacement in half-open UTF-8 byte ranges. Read `old` against the supplied
 snapshot and `new` against the result. Insertions have an empty old range,
 deletions an empty new range. Undo swaps the ranges and Redo restores their
-direction. An identical replacement succeeds without a delta and preserves
-the revision and redo history. Refusals leave text and history unchanged.
+direction. If an accepted replacement is identical, it returns no delta and
+preserves the revision and redo history. Refusals leave text and history unchanged.
 
 The desktop presenter has one pane and switches between the available
 representations of its session. Capture a pane target when queuing a
@@ -65,6 +66,9 @@ Only commit submits the final text through the checked replacement path.
 Even an identical commit retires the handle. A restart at the same target
 gets a fresh handle, so late callbacks cannot affect the new mark.
 
+`Session::new` preserves the supplied text without imposing a byte limit.
+Undo can restore original controls. Both `Session::bounded` and
+`try_bound_fresh` check the entire initial text for size and raw controls.
 Views configures bounded actions sessions for the sample, untitled notes and
 temporary copies. A temporary copy reserves the original BOM outside the
 editor's byte coordinates. Inspection offers a copy only after the complete

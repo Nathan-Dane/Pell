@@ -573,10 +573,13 @@ fn revision_twelve_written_before_edit_thirteen_sets_only_the_body_baseline() {
         checked: Some(CheckedFiles {
             same_destination: |bound, path| Ok(bound == path),
             probe: |_| Ok(DiskVersion::new("\u{feff}start".into(), ())),
-            create: |path, text| {
+            create: |path, (prefix, content)| {
                 assert_eq!(path, Path::new("fresh"));
+                assert_eq!(prefix, "\u{feff}");
+                let mut text = prefix.to_owned();
+                text.extend(content.chunks(0..content.len_bytes()).expect("full draft"));
                 assert_eq!(text, "\u{feff}\u{feff}123456789ab");
-                Ok(DiskVersion::new(text.into(), ()))
+                Ok(DiskVersion::new(text, ()))
             },
             replace: |_, _, _| unreachable!(),
         }),

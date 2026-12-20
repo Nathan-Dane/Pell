@@ -1,5 +1,7 @@
 use super::*;
 
+mod parity;
+
 /// A resident island after a sparse prefix. No allocation depends on base.
 struct Island {
     base: u64,

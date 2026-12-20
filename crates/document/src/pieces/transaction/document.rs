@@ -122,7 +122,19 @@ impl ResidentDocument {
             new: new.clone(),
         }]);
         let delta = edit_delta(&forward)?;
-        let root = original.splice(old.clone(), value)?;
+        // Only the physical block grows. Both history edges describe this edit alone.
+        let root = if old.is_empty()
+            && !value.is_empty()
+            && let [previous] = base.entry.forward.as_ref()
+            && previous.old.is_empty()
+            && !previous.new.is_empty()
+            && previous.new.end == old.start
+            && let Some(packed) = original.extend_insertion(previous.new.clone(), value)?
+        {
+            packed
+        } else {
+            original.splice(old.clone(), value)?
+        };
         let next = Arc::new(Entry {
             root,
             forward,

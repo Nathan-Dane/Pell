@@ -122,6 +122,18 @@ fn single_block_edits_match_flat_text_at_every_leaf_boundary() -> Result<(), Err
 }
 
 #[test]
+fn extending_an_insertion_requires_one_whole_block_ending_at_the_seam() -> Result<(), Error> {
+    let tree = Resident::from_text("é水")?;
+    let (left, right) = tree.split(2)?;
+    assert!(left.extend_insertion(0..2, "!")?.is_none());
+    assert!(right.extend_insertion(0..3, "!")?.is_none());
+    assert!(tree.extend_insertion(0..2, "!")?.is_none());
+    let pair = tree.join(&Resident::from_text("🌱")?)?;
+    assert!(pair.extend_insertion(2..9, "!")?.is_none());
+    Ok(())
+}
+
+#[test]
 fn repeated_seam_edits_balance_and_deletion_rejoins_original_span() -> Result<(), Error> {
     let original = Resident::from_text("水😀")?;
     let mut tree = original.clone();

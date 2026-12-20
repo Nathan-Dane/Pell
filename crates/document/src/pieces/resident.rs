@@ -4,6 +4,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 const BLOCK_BYTES: usize = 4096;
+const RUN_BYTES: usize = 64;
 
 fn slice(text: &str, range: Range<u64>) -> Result<&str, Error> {
     let start = usize::try_from(range.start).map_err(|_| Error::Overflow)?;
@@ -109,6 +110,51 @@ impl Resident {
         let (left, tail) = self.split(old.start)?;
         let (_, right) = tail.split(old.end - old.start)?;
         left.join(&Self::from_text(value)?)?.join(&right)
+    }
+
+    // The current entry inserted exactly 'previous'. A small insertion always
+    // creates a fresh block, either alone or by extending another such block.
+    // Thus any prefix in the same whole leaf is also exclusively inserted text.
+    pub(super) fn extend_insertion(
+        &self,
+        previous: Range<u64>,
+        value: &str,
+    ) -> Result<Option<Self>, Error> {
+        if value.len() >= RUN_BYTES {
+            return Ok(None);
+        }
+        match self.0.as_deref().expect("nonempty previous insertion") {
+            Node::Leaf(span) => {
+                let prefix = span.text();
+                if previous.end != span.len()
+                    || prefix.len() != span.backing.len()
+                    || prefix.len() > RUN_BYTES - value.len()
+                {
+                    return Ok(None);
+                }
+                let mut bytes = [0; RUN_BYTES];
+                let run = &mut bytes[..prefix.len() + value.len()];
+                run[..prefix.len()].copy_from_slice(prefix.as_bytes());
+                run[prefix.len()..].copy_from_slice(value.as_bytes());
+                Self::block(str::from_utf8(run).expect("two complete UTF-8 strings")).map(Some)
+            }
+            Node::Branch { left, right, .. } => {
+                // Replacing one leaf preserves height and every sibling.
+                let cut = left.len();
+                if previous.end <= cut {
+                    left.extend_insertion(previous, value)?
+                        .map(|edited| Self::branch(&edited, right))
+                        .transpose()
+                } else if previous.start >= cut {
+                    right
+                        .extend_insertion(previous.start - cut..previous.end - cut, value)?
+                        .map(|edited| Self::branch(left, &edited))
+                        .transpose()
+                } else {
+                    Ok(None)
+                }
+            }
+        }
     }
 
     // A fresh block cannot coalesce with either neighbor. Every other seam

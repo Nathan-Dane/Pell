@@ -75,7 +75,7 @@ fn seam_insert_and_split_span_replacement_keep_exact_history() -> Result<(), Err
         inserted
             .root()
             .reverse_chunks(0..13)?
-            .eq(["😀末", "水", "é", "a"])
+            .eq(["😀末", "é水", "a"])
     );
     let undo = doc.undo(insert.revision)?;
     assert_eq!(
@@ -107,7 +107,60 @@ fn seam_insert_and_split_span_replacement_keep_exact_history() -> Result<(), Err
     assert!(!doc.can_redo());
     drop(retired);
     assert!(doc.content().root().chunks(0..8)?.eq(["a", "é", "ø", "末"]));
-    assert!(inserted.root().chunks(0..13)?.eq(["a", "é", "水", "😀末"]));
+    assert!(inserted.root().chunks(0..13)?.eq(["a", "é水", "😀末"]));
+    Ok(())
+}
+
+#[test]
+fn typing_rolls_over_at_64_bytes_and_branches_from_the_restored_run() -> Result<(), Error> {
+    let mut doc = ResidentDocument::new("末");
+    let original = doc.content();
+    for at in (3..67).step_by(4) {
+        doc.replace(doc.revision(), at..at, "🌱")?;
+    }
+    let full = doc.content();
+    let run = "🌱".repeat(16);
+    assert!(full.root().chunks(0..67)?.eq(["末", run.as_str()]));
+    assert!(std::ptr::eq(
+        original.root().chunks(0..3)?.next().expect("original"),
+        full.root().chunks(0..3)?.next().expect("shared original")
+    ));
+    doc.replace(doc.revision(), 67..67, "é")?;
+    doc.replace(doc.revision(), 69..69, "水")?;
+    let tip = doc.content();
+    assert!(tip.root().chunks(0..72)?.eq(["末", run.as_str(), "é水"]));
+    doc.undo(doc.revision())?;
+    doc.undo(doc.revision())?;
+    assert!(Arc::ptr_eq(&full.entry, &doc.content().entry));
+    doc.redo(doc.revision())?;
+    let (edit, retired) = doc.replace(doc.revision(), 69..69, "!")?;
+    assert_eq!(retired.len(), 1);
+    assert_eq!(
+        edit.delta,
+        Some(Delta {
+            old: 69..69,
+            new: 69..70
+        })
+    );
+    drop(retired);
+    assert!(doc.content().root().chunks(67..70)?.eq(["é!"]));
+    assert!(tip.root().chunks(67..72)?.eq(["é水"]));
+    Ok(())
+}
+
+#[test]
+fn replacement_and_nonadjacent_insertions_start_new_runs() -> Result<(), Error> {
+    let mut doc = ResidentDocument::new("ab");
+    doc.replace(doc.revision(), 0..1, "x")?;
+    doc.replace(doc.revision(), 1..1, "y")?;
+    doc.replace(doc.revision(), 0..0, "z")?;
+    doc.replace(doc.revision(), 3..3, "!")?;
+    assert!(
+        doc.content()
+            .root()
+            .chunks(0..5)?
+            .eq(["z", "x", "y", "!", "b"])
+    );
     Ok(())
 }
 
@@ -200,27 +253,30 @@ fn branch_across_retained_fragments_preserves_directed_reads() -> Result<(), Err
     }
     let tip = doc.content();
     let rev = doc.undo(doc.revision())?.revision;
-    let (same, empty) = doc.replace(rev, 75..85, "x🌱x🌱")?;
+    // Twelve five-byte insertions fit in the first run. Straddle its end.
+    let (same, empty) = doc.replace(rev, 55..65, "x🌱x🌱")?;
     assert_eq!(same.revision, rev);
     assert_eq!(empty.len(), 0);
     assert!(doc.can_redo());
-    let (edit, retired) = doc.replace(rev, 75..85, "水")?;
+    let (edit, retired) = doc.replace(rev, 55..65, "水")?;
     assert_eq!(retired.len(), 1);
     drop(retired);
     let branch = doc.content();
-    assert_eq!(branch.root().utf16_to_byte(46)?, 78);
-    assert_eq!(branch.root().byte_to_utf16(78)?, 46);
-    assert_eq!(branch.root().utf16_to_byte(48), Err(Error::InvalidRange));
-    assert!(tip.root().reverse_chunks(76..81)?.eq(["x", "🌱"]));
+    assert_eq!(branch.root().utf16_to_byte(34)?, 58);
+    assert_eq!(branch.root().byte_to_utf16(58)?, 34);
+    assert_eq!(branch.root().utf16_to_byte(36), Err(Error::InvalidRange));
+    assert_eq!(tip.root().chunks(0..160)?.count(), 3);
+    assert!(tip.root().reverse_chunks(56..61)?.eq(["x", "🌱"]));
+    assert!(tip.root().reverse_chunks(76..81)?.eq(["🌱x"]));
     assert!(
         branch
             .root()
-            .reverse_chunks(70..83)?
+            .reverse_chunks(50..63)?
             .eq(["x🌱", "水", "x🌱"])
     );
     doc.undo(edit.revision)?;
-    assert_eq!(doc.content().root().utf16_to_byte(51)?, 85);
+    assert_eq!(doc.content().root().utf16_to_byte(39)?, 65);
     doc.redo(doc.revision())?;
-    assert_eq!(doc.content().root().utf16_to_byte(46)?, 78);
+    assert_eq!(doc.content().root().utf16_to_byte(34)?, 58);
     Ok(())
 }

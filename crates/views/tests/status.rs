@@ -1,4 +1,4 @@
-use pell_views::presentation::{Affinity, Anchor, Presenter, Selection, TextMetrics};
+use pell_views::presentation::{Affinity, Anchor, Content, Presenter, Selection, TextMetrics};
 
 fn selection(anchor: usize, head: usize) -> Selection {
     let at = |byte| Anchor {
@@ -8,6 +8,54 @@ fn selection(anchor: usize, head: usize) -> Selection {
     Selection {
         anchor: at(anchor),
         head: at(head),
+    }
+}
+
+#[test]
+fn adjacent_edits_match_full_counts_at_word_and_document_boundaries() {
+    let metrics = |text: &str| TextMetrics {
+        words: text.split_whitespace().count(),
+        characters: text.chars().count(),
+    };
+    for (left, removed, added, right) in [
+        ("abc🌱", "\u{2003}", "", "😀def"),
+        ("abc🌱", "", "\u{a0}", "😀def"),
+        ("a", "\r\n", "🌱", "b"),
+        ("a\r", "", "中", "\nb"),
+        ("a\r", "中", "", "\nb"),
+        ("x ", "🌱", "\t", " z"),
+        ("", "🌱 ", "", "first"),
+        ("", "", "🌱 ", "first"),
+        ("last", "\r\n🌱", "", ""),
+        ("last", "", "\r\n🌱", ""),
+        ("", "🌱", "", ""),
+        ("a", "🌱", "🌱", "b"),
+    ] {
+        let mut presenter = Presenter::untitled();
+        let capture = |p: &Presenter| p.source_capture().expect("active Source");
+        let before = format!("{left}{removed}{right}");
+        let after = format!("{left}{added}{right}");
+        presenter
+            .replace_source(&capture(&presenter), &before)
+            .expect("fixture");
+        assert_eq!(
+            presenter.status_metrics().expect("metrics").document,
+            metrics(&before)
+        );
+        presenter
+            .select_source(
+                &capture(&presenter),
+                selection(left.len(), left.len() + removed.len()),
+            )
+            .expect("edit range");
+        presenter
+            .replace_source(&capture(&presenter), added)
+            .expect("replace");
+        assert_eq!(
+            presenter.status_metrics().expect("metrics").document,
+            metrics(&after),
+            "{before:?} -> {after:?}"
+        );
     }
 }
 
@@ -93,7 +141,7 @@ fn committed_counts_use_utf8_ranges_and_stay_stable_during_preedit() {
 }
 
 #[test]
-fn same_length_edit_undo_and_ime_commit_refresh_both_counts() {
+fn same_length_edit_history_and_ime_commit_refresh_both_counts() {
     let mut presenter = Presenter::untitled();
     let capture = |p: &Presenter| p.source_capture().expect("active Source");
     let selected = |p: &mut Presenter| {
@@ -127,6 +175,21 @@ fn same_length_edit_undo_and_ime_commit_refresh_both_counts() {
         })
     );
 
+    presenter.activate(presenter.present().undo.activation.expect("undo"));
+    // An identical replacement before the next status read preserves the Undo delta.
+    presenter
+        .select_source(&capture(&presenter), selection(0, 3))
+        .expect("select restored prefix");
+    presenter
+        .replace_source(&capture(&presenter), "a b")
+        .expect("identical prefix");
+    assert_eq!(selected(&mut presenter), original);
+
+    let Content::Source { redo, .. } = presenter.present().content else {
+        panic!("expected Source");
+    };
+    presenter.activate(redo.activation.expect("redo"));
+    assert_eq!(selected(&mut presenter), edited);
     presenter.activate(presenter.present().undo.activation.expect("undo"));
     assert_eq!(selected(&mut presenter), original);
 

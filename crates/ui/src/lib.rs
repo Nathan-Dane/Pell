@@ -457,11 +457,13 @@ impl Render for Host {
                         .as_ref()
                         .is_some_and(|scene| scene.traverse_overflow(reverse, window, cx)))
                 {
-                    if reverse {
-                        window.focus_prev(cx);
-                    } else {
-                        window.focus_next(cx);
-                    }
+                    host.change_focus(window, cx, |window, cx| {
+                        if reverse {
+                            window.focus_prev(cx);
+                        } else {
+                            window.focus_next(cx);
+                        }
+                    });
                 }
                 cx.notify();
                 cx.stop_propagation();

@@ -67,6 +67,70 @@ fn debug_omits_current_and_deleted_text() {
     }
 }
 
+fn assert_removed(doc: &Document, delta: &Delta, expected: &str) {
+    assert!(
+        doc.last_removed_chunks(delta)
+            .expect("latest edit")
+            .flat_map(str::bytes)
+            .eq(expected.bytes())
+    );
+}
+
+#[test]
+fn removed_chunks_follow_direction_even_with_identical_ranges() -> Result<(), Rejection> {
+    let mut doc = Document::new("one");
+    let shape = Delta {
+        old: 0..3,
+        new: 0..3,
+    };
+    assert!(doc.last_removed_chunks(&shape).is_none());
+    doc.replace(doc.revision(), 0..3, "two")?;
+    assert_removed(&doc, &shape, "one");
+    doc.replace(doc.revision(), 0..3, "三")?;
+    assert_removed(&doc, &shape, "two");
+    doc.undo(doc.revision())?;
+    assert_removed(&doc, &shape, "三");
+
+    assert!(doc.replace(doc.revision(), 0..3, "two")?.delta.is_none());
+    assert_eq!(doc.redo(Revision(0)), Err(Rejection::Stale));
+    assert_removed(&doc, &shape, "三");
+    doc.redo(doc.revision())?;
+    assert_removed(&doc, &shape, "two");
+
+    doc.undo(doc.revision())?;
+    doc.replace(doc.revision(), 0..3, "new")?;
+    assert!(!doc.can_redo());
+    assert_removed(&doc, &shape, "two");
+    doc.undo(doc.revision())?;
+    assert_removed(&doc, &shape, "new");
+    Ok(())
+}
+
+#[test]
+fn removed_chunks_require_both_ranges_of_the_latest_edit() -> Result<(), Rejection> {
+    let mut doc = Document::new("a🌱b");
+    let edit = doc.replace(doc.revision(), 1..5, "ø")?.delta.expect("edit");
+    assert_removed(&doc, &edit, "🌱");
+    for (old, new) in [
+        (0..4, 0..2),
+        (0..5, 1..3),
+        (1..5, 0..3),
+        (1..4, 1..3),
+        (1..5, 1..4),
+        (1..usize::MAX, 1..3),
+        (1..5, 1..usize::MAX),
+    ] {
+        assert!(doc.last_removed_chunks(&Delta { old, new }).is_none());
+    }
+    let undo = doc.undo(doc.revision())?.delta.expect("undo");
+    assert!(doc.last_removed_chunks(&edit).is_none());
+    assert_removed(&doc, &undo, "ø");
+    doc.redo(doc.revision())?;
+    assert!(doc.last_removed_chunks(&undo).is_none());
+    assert_removed(&doc, &edit, "🌱");
+    Ok(())
+}
+
 #[test]
 fn round_trip_preserves_unrelated_bytes() {
     let source = "\u{feff}Orø\r\n- [ ] 0042\nend  ";

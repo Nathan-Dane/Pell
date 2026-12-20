@@ -1,5 +1,6 @@
 use super::{Model, Presenter, Snapshot};
 use crate::en::status as labels;
+use pell_actions::{Delta, Session};
 use std::ops::Range;
 
 /// Counts in committed editor text.
@@ -18,14 +19,16 @@ impl TextMetrics {
 
         let mut metrics = Self::default();
         let mut in_word = false;
-        for character in chunks.flat_map(str::chars) {
-            metrics.characters += 1;
-            let word_character = !character.is_whitespace();
-            if word_character && !in_word {
-                metrics.words += 1;
+        for chunk in chunks {
+            for character in chunk.chars() {
+                metrics.characters += 1;
+                let word_character = !character.is_whitespace();
+                metrics.words += usize::from(word_character && !in_word);
+                in_word = word_character;
             }
-            in_word = word_character;
         }
+        #[cfg(test)]
+        tests::SCALARS.set(tests::SCALARS.get() + metrics.characters);
         metrics
     }
 
@@ -62,6 +65,41 @@ pub(super) struct CachedMetrics {
     selection: Option<(Range<usize>, TextMetrics)>,
 }
 
+impl CachedMetrics {
+    fn updated_document(&self, actions: &Session, delta: &Delta) -> Option<TextMetrics> {
+        let document = actions.document();
+        let current = document.content();
+        let old = document.last_removed_chunks(delta)?;
+        let new = &delta.new;
+        let inserted = current.chunks(new.clone()).ok()?;
+
+        // The left scalar seeds the run state. The right scalar is the last
+        // possible changed word start. Their own scalar counts cancel out.
+        let left = current
+            .reverse_chunks(0..new.start)
+            .ok()?
+            .find_map(|chunk| chunk.get(chunk.char_indices().next_back()?.0..));
+        let right = current
+            .chunks(new.end..current.len_bytes())
+            .ok()?
+            .find_map(|chunk| chunk.get(..chunk.chars().next()?.len_utf8()));
+        let removed = TextMetrics::count(left.into_iter().chain(old).chain(right));
+        let added = TextMetrics::count(left.into_iter().chain(inserted).chain(right));
+        Some(TextMetrics {
+            words: self
+                .document
+                .words
+                .checked_sub(removed.words)?
+                .checked_add(added.words)?,
+            characters: self
+                .document
+                .characters
+                .checked_sub(removed.characters)?
+                .checked_add(added.characters)?,
+        })
+    }
+}
+
 impl Presenter {
     /// Read the bounded editor session directly, including while Source displays preedit.
     pub fn status_metrics(&self) -> Option<StatusMetrics> {
@@ -78,16 +116,17 @@ impl Presenter {
         let mut guard = editor.status.try_lock().ok();
         let mut fallback = None;
         let cache = guard.as_deref_mut().unwrap_or(&mut fallback);
-        if cache
-            .as_ref()
-            .is_some_and(|entry| entry.snapshot != snapshot)
-        {
-            *cache = None;
-        }
-        let cached = cache.get_or_insert_with(|| CachedMetrics {
-            snapshot,
-            document: count(full.clone()),
-            selection: None,
+        let previous = cache.take_if(|entry| entry.snapshot != snapshot);
+        let cached = cache.get_or_insert_with(|| {
+            let updated = previous.and_then(|entry| {
+                let delta = editor.pane.source.delta_between(entry.snapshot, snapshot)?;
+                entry.updated_document(actions, delta)
+            });
+            CachedMetrics {
+                snapshot,
+                document: updated.unwrap_or_else(|| count(full.clone())),
+                selection: None,
+            }
         });
         let range = editor.pane.original_selection().range();
         let selection = if !editor.pane.in_source() || range.is_empty() {
@@ -113,11 +152,12 @@ impl Presenter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::presentation::{Affinity, Anchor, Selection};
+    use crate::presentation::{Affinity, Anchor, Content, Selection};
     use std::cell::Cell;
 
     thread_local! {
         pub(super) static SCANS: Cell<usize> = const { Cell::new(0) };
+        pub(super) static SCALARS: Cell<usize> = const { Cell::new(0) };
     }
 
     #[test]
@@ -149,6 +189,79 @@ mod tests {
         assert_eq!(SCANS.get(), 2);
         assert_ne!(select(&mut presenter, 0, 2).selection, first.selection);
         assert_eq!(SCANS.get(), 3);
+    }
+
+    #[test]
+    fn status_scans_only_changed_scalars_and_neighbors_across_ime_and_history() {
+        let mut presenter = Presenter::untitled();
+        let capture = |p: &Presenter| p.source_capture().expect("active Source");
+        presenter
+            .replace_source(&capture(&presenter), &"🌱".repeat(8192))
+            .expect("long word");
+        let original = presenter.status_metrics().expect("metrics");
+        SCALARS.set(0);
+        presenter
+            .mark_source(&capture(&presenter), Some(8192..8192), "\u{2003}", None)
+            .expect("preedit");
+        assert_eq!(presenter.status_metrics(), Some(original));
+        assert_eq!(SCALARS.get(), 0);
+
+        presenter
+            .unmark_source(&capture(&presenter))
+            .expect("commit");
+        let split = presenter.status_metrics().expect("metrics");
+        assert_eq!(
+            split.document,
+            TextMetrics {
+                words: 2,
+                characters: 8193
+            }
+        );
+        // Two unchanged neighbors in each window and one inserted space.
+        assert_eq!(SCALARS.replace(0), 5);
+        assert_eq!(presenter.status_metrics(), Some(split));
+        assert_eq!(SCALARS.get(), 0);
+
+        presenter.activate(presenter.present().undo.activation.expect("undo"));
+        assert_eq!(presenter.status_metrics(), Some(original));
+        assert_eq!(SCALARS.replace(0), 5);
+        let Content::Source { redo, .. } = presenter.present().content else {
+            panic!("expected Source");
+        };
+        presenter.activate(redo.activation.expect("redo"));
+        assert_eq!(presenter.status_metrics(), Some(split));
+        assert_eq!(SCALARS.get(), 5);
+    }
+
+    #[test]
+    fn status_recounts_after_skipped_edits_then_resumes_local_updates() {
+        let mut presenter = Presenter::untitled();
+        let append = |p: &mut Presenter, value| {
+            p.replace_source(&p.source_capture().expect("Source"), value)
+                .expect("append");
+        };
+        presenter.status_metrics().expect("initial metrics");
+        append(&mut presenter, "one two");
+        append(&mut presenter, "🌱");
+        SCALARS.set(0);
+        assert_eq!(
+            presenter.status_metrics().expect("metrics").document,
+            TextMetrics {
+                words: 2,
+                characters: 8
+            }
+        );
+        assert_eq!(SCALARS.replace(0), 8);
+        append(&mut presenter, "!");
+        assert_eq!(
+            presenter
+                .status_metrics()
+                .expect("metrics")
+                .document
+                .characters,
+            9
+        );
+        assert_eq!(SCALARS.get(), 3);
     }
 
     #[test]

@@ -511,11 +511,10 @@ fn composition_started_after_picker_creation_blocks_save_as_and_open_delivery() 
         .expect("preedit");
     let current = FileSource::Document(&p);
     assert!(save.picked(1, current, selected()).is_none());
-    assert!(
-        delivery
-            .finish(2, Some(Path::new("note")), current)
-            .is_none()
-    );
+    assert!(matches!(
+        delivery.finish(2, Some(Path::new("note")), current),
+        Some(Err(FileError::Stale))
+    ));
     assert_eq!(DRAFT_CAPTURES.get(), 0);
 }
 

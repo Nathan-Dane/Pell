@@ -13,6 +13,8 @@ use std::{ops::Range, rc::Rc, sync::Arc};
 
 mod blocks;
 mod glyphs;
+#[cfg(windows)]
+pub(super) mod retention;
 mod splice;
 
 // Include the trailing boundary in the same nearest-position comparison as

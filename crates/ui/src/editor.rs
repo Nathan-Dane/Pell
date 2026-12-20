@@ -29,6 +29,8 @@ pub(super) struct Editor {
     focus: FocusHandle,
     handler: Option<gpui::Entity<Native>>,
     measured: Option<Measured>,
+    #[cfg(windows)]
+    displaced: Option<std::sync::Arc<gpui::LineLayout>>,
     bounds: Option<Bounds<Pixels>>,
     offset: Point<Pixels>,
     displayed_offset: Point<Pixels>,
@@ -67,6 +69,12 @@ fn dispatch_key_command(
 }
 
 impl Editor {
+    fn set_measured(&mut self, frame: Option<Measured>) {
+        #[cfg(windows)]
+        layout::retention::update(&mut self.displaced, self.measured.as_ref(), frame.as_ref());
+        self.measured = frame;
+    }
+
     // Events can consume a newly zoomed layout before the next paint.
     fn adopt_offset(&mut self, layout: &Layout, metrics: layout::ReadingPosition) -> bool {
         let changed = self.offset != layout.offset;
@@ -92,6 +100,8 @@ impl Editor {
             focus,
             handler: None,
             measured: None,
+            #[cfg(windows)]
+            displaced: None,
             bounds: None,
             offset: Default::default(),
             displayed_offset: Default::default(),
@@ -110,7 +120,7 @@ impl Editor {
         self.clipboard = None;
         self.preferred_x = None;
         self.handler = None;
-        self.measured = None;
+        self.set_measured(None);
         self.bounds = None;
         self.offset_metrics = None;
         self.maximum = Default::default();
@@ -120,7 +130,7 @@ impl Editor {
     }
 
     pub(super) fn exchange(&mut self, saved: &mut SavedViewport) {
-        self.measured = None;
+        self.set_measured(None);
         std::mem::swap(&mut self.offset, &mut saved.offset);
         std::mem::swap(&mut self.offset_metrics, &mut saved.metrics);
         std::mem::swap(&mut self.track_caret, &mut saved.follow);
@@ -144,6 +154,10 @@ impl Editor {
         after: &SourceCapture,
     ) -> SourceChange {
         let change = after.change_from(before);
+        #[cfg(windows)]
+        if before.is_marked() || after.is_marked() {
+            self.displaced = None;
+        }
         if change != SourceChange::Unchanged {
             self.clipboard = None;
             self.track_caret = true;
@@ -248,7 +262,8 @@ impl Editor {
                     }
                     host.editor.bounds = Some(bounds);
                     host.editor.adopt_offset(&frame.layout, frame.metrics);
-                    host.editor.measured = registered.is_some().then_some(frame);
+                    host.editor
+                        .set_measured(registered.is_some().then_some(frame));
                 });
             },
         )
@@ -398,7 +413,7 @@ impl Host {
     }
 
     pub(super) fn end_input(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        self.editor.measured = None;
+        self.editor.set_measured(None);
         self.editor.drag = None;
         self.editor.preferred_x = None;
         self.editor.clipboard = None;
@@ -603,6 +618,10 @@ impl Host {
                 && let Screen::Example(presenter) = &mut self.screen
                 && presenter.zoom_source(&input, zoom).is_ok()
             {
+                #[cfg(windows)]
+                {
+                    self.editor.displaced = None;
+                }
                 self.editor.preferred_x = None;
                 window.invalidate_character_coordinates();
                 cx.notify();

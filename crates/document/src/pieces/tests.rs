@@ -139,7 +139,11 @@ fn coalescing_requires_identity_generation_and_adjacency() {
     let (head, tail) = original.split(2).expect("split");
     let other = Tree::original(source(), 1, 4);
     let changed = Tree::original(shared, 2, 4);
-    for tree in [other, changed, added(&[7; 4])] {
+    let (_, stale) = changed.split(2).expect("changed generation");
+    let joined = head.join(&stale).expect("distinct generations");
+    assert_eq!(check(&joined), 2);
+    assert_eq!(joined.read(2..4, &mut |_| {}), Err(Error::Changed));
+    for tree in [other, added(&[7; 4])] {
         let (_, end) = tree.split(2).expect("split");
         assert_eq!(check(&head.join(&end).expect("distinct")), 2);
     }
@@ -151,10 +155,52 @@ fn coalescing_requires_identity_generation_and_adjacency() {
     let data = added(&[7; 4]);
     let (a, b) = data.split(2).expect("split added");
     let (_, other) = added(&[7; 4]).split(2).expect("different allocation");
-    assert_eq!(check(&a.join(&other).expect("distinct")), 2);
+    let distinct = a.join(&other).expect("distinct");
+    assert_eq!(check(&distinct), 2);
+    assert!(Arc::ptr_eq(
+        &distinct.edge(false).expect("suffix").backing,
+        &other.edge(true).expect("other").backing
+    ));
     let before = head.join(&a).expect("prefix");
     let after = b.join(&tail).expect("suffix");
     assert_eq!(check(&before.join(&after).expect("interior merge")), 3);
+}
+
+#[test]
+fn independent_wrappers_coalesce_and_edits_reuse_backing() -> Result<(), Error> {
+    let source = Arc::new(Island {
+        base: 0,
+        bytes: b"abcd".to_vec(),
+        block: 1,
+    });
+    let sealed: Arc<[u8]> = (*b"abcd").into();
+    let payload: Arc<[u8]> = [42].into();
+    for (first, second) in [
+        (
+            Tree::original(source.clone(), 1, 4),
+            Tree::original(source, 1, 4),
+        ),
+        (Tree::added(sealed.clone())?, Tree::added(sealed)?),
+    ] {
+        let backing = &first.edge(true).expect("first").backing;
+        let other = &second.edge(true).expect("second").backing;
+        assert!(!Arc::ptr_eq(backing, other));
+
+        let (head, tail) = first.split(2)?;
+        let (_, end) = second.split(2)?;
+        let merged = head.join(&end)?;
+        assert_eq!(check(&merged), 1);
+        assert_eq!(bytes(&merged, 0..4), b"abcd");
+        let edited = first.splice_interior(1..3, &payload)?.expect("inside leaf");
+        assert_eq!(bytes(&edited, 0..3), b"a*d");
+        for tree in [&head, &tail, &merged, &edited] {
+            for first_edge in [true, false] {
+                let span = tree.edge(first_edge).expect("edge");
+                assert!(Arc::ptr_eq(backing, &span.backing));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[test]

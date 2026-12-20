@@ -28,7 +28,6 @@ pub(super) trait Source: Send + Sync {
     fn prefix(&self, range: Range<u64>) -> Result<(u64, Chunk<'_>), Error>;
 }
 
-#[derive(Clone)]
 enum Backing {
     Original {
         source: Arc<dyn Source>,
@@ -74,7 +73,7 @@ impl Backing {
 }
 
 struct Span {
-    backing: Backing,
+    backing: Arc<Backing>,
     range: Range<u64>,
 }
 
@@ -116,17 +115,24 @@ pub(super) struct Tree(Option<Arc<Node>>);
 
 impl Tree {
     pub(super) fn original(source: Arc<dyn Source>, generation: u64, len: u64) -> Self {
-        Self::leaf(Backing::Original { source, generation }, 0..len)
+        Self::from_backing(Backing::Original { source, generation }, len)
     }
 
     pub(super) fn added(bytes: Arc<[u8]>) -> Result<Self, Error> {
         let len = u64::try_from(bytes.len()).map_err(|_| Error::Overflow)?;
-        Ok(Self::leaf(Backing::Added(bytes), 0..len))
+        Ok(Self::from_backing(Backing::Added(bytes), len))
     }
 
-    fn leaf(backing: Backing, range: Range<u64>) -> Self {
-        debug_assert!(range.start <= range.end);
-        Self((!range.is_empty()).then(|| Arc::new(Node::Leaf(Span { backing, range }))))
+    fn from_backing(backing: Backing, len: u64) -> Self {
+        if len == 0 {
+            return Self::default();
+        }
+        Self::leaf(Arc::new(backing), 0..len)
+    }
+
+    fn leaf(backing: Arc<Backing>, range: Range<u64>) -> Self {
+        debug_assert!(range.start < range.end);
+        Self(Some(Arc::new(Node::Leaf(Span { backing, range }))))
     }
 
     pub(super) fn len(&self) -> u64 {

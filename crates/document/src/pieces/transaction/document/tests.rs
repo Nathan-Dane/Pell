@@ -151,6 +151,79 @@ fn typing_rolls_over_at_64_bytes_and_branches_from_the_restored_run() -> Result<
 }
 
 #[test]
+fn concurrent_readers_keep_packed_snapshots_after_branch_and_history_drop() -> Result<(), Error> {
+    use std::sync::mpsc::channel;
+
+    // The original block ends after x, just before the four-byte scalar.
+    let prefix = "a".repeat(4094);
+    let mut doc = ResidentDocument::new(&format!("{prefix}x🦀末"));
+    let at = prefix.len();
+    doc.replace(Revision(0), at..at, "é")?;
+    let at = at + "é".len();
+    doc.replace(Revision(1), at..at, "🌱")?;
+    let earlier = doc.content();
+    let at = at + "🌱".len();
+    doc.replace(Revision(2), at..at, "水")?;
+
+    std::thread::scope(|scope| {
+        let mut readers = Vec::new();
+        for (snapshot, revision, run) in [
+            (earlier, Revision(2), "é🌱"),
+            (doc.content(), Revision(3), "é🌱水"),
+        ] {
+            let before_crab = format!("{prefix}{run}x");
+            let expected = format!("{before_crab}🦀末");
+            let (ready, started) = channel();
+            let (resume, wait) = channel();
+            scope.spawn(move || {
+                let root = snapshot.root();
+                let mut forward = root
+                    .chunks(0..root.len())
+                    .expect("full snapshot")
+                    .flat_map(str::chars);
+                let mut reverse = root
+                    .reverse_chunks(0..root.len())
+                    .expect("full snapshot")
+                    .flat_map(|chunk| chunk.chars().rev());
+                assert_eq!(forward.next(), Some('a'));
+                assert_eq!(reverse.next(), Some('末'));
+                ready.send(()).expect("writer waiting");
+                wait.recv().expect("writer dropped history");
+
+                assert_eq!(snapshot.revision(), revision);
+                assert!(forward.eq(expected.chars().skip(1)));
+                assert!(reverse.eq(expected.chars().rev().skip(1)));
+                let byte = before_crab.len() as u64;
+                let units = before_crab.encode_utf16().count() as u64;
+                assert_eq!(root.byte_to_utf16(byte), Ok(units));
+                assert_eq!(root.utf16_to_byte(units), Ok(byte));
+                assert_eq!(root.utf16_to_byte(units + 1), Err(Error::InvalidRange));
+            });
+            started.recv().expect("reader started both iterators");
+            readers.push(resume);
+        }
+
+        assert_eq!(doc.undo(Revision(3))?.revision, Revision(4));
+        let (branch, retired) = doc.replace(Revision(4), at..at, "ø")?;
+        assert_eq!(branch.revision, Revision(5));
+        assert_eq!(retired.len(), 1);
+        drop(retired);
+        let current = doc.content();
+        let root = current.root();
+        assert_eq!(
+            root.chunks(0..root.len())?.collect::<String>(),
+            format!("{prefix}é🌱øx🦀末")
+        );
+        drop(current);
+        drop(doc);
+        for resume in readers {
+            resume.send(()).expect("reader waiting");
+        }
+        Ok(())
+    })
+}
+
+#[test]
 fn replacement_and_nonadjacent_insertions_start_new_runs() -> Result<(), Error> {
     let mut doc = ResidentDocument::new("ab");
     doc.replace(doc.revision(), 0..1, "x")?;

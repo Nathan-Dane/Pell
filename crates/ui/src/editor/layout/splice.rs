@@ -23,12 +23,13 @@ impl RowMetrics {
             return None;
         }
         let delta = presenter.source_splice(before, current)?;
-        // A preceding CR can join an inserted LF. The row owning the far
-        // endpoint supplies the complete break before the untouched suffix.
-        let first = self.owner(delta.old.start).saturating_sub(1);
+        // A preceding CR can join an inserted LF. Read the break but leave
+        // the predecessor's potentially long content in its existing layout.
+        let owner = self.owner(delta.old.start);
+        let first = owner.saturating_sub(1);
         let last = self.owner(delta.old.end);
         let previous = self.get(first)?;
-        let start = previous.source.start;
+        let start = if owner == 0 { 0 } else { previous.source.end };
         let stop = self.get(last)?.source.next;
         let end = delta
             .new
@@ -43,24 +44,28 @@ impl RowMetrics {
         let suffix_bytes = self.last()?.source.next.checked_sub(stop)?;
         if section.byte_range != (start..end)
             || section.total_bytes != end.checked_add(suffix_bytes)?
+            || (owner != 0 && !section.text.starts_with(['\r', '\n']))
             || (!suffix.is_empty() && !section.text.ends_with(['\r', '\n']))
         {
             return None;
         }
 
-        let mut rows = Vec::with_capacity(self.len());
+        // The suffix owns the local trailing sentinel, even at EOF. Count
+        // before allocating so adding one row cannot double a large buffer.
+        let local_count = source_rows(&section.text)
+            .count()
+            .checked_sub(usize::from(!suffix.is_empty()))?;
+        let capacity = first.checked_add(local_count)?.checked_add(suffix.len())?;
+        let mut rows = Vec::with_capacity(capacity);
         rows.extend_from_slice(&self[..first]);
-        for local in source_rows(&section.text) {
-            // The suffix owns this empty row, even when it is itself empty at EOF.
-            if !suffix.is_empty() && local.start == section.text.len() {
-                break;
-            }
-            let source = shift(local, 0, start)?;
+        for local in source_rows(&section.text).take(local_count) {
+            let mut source = shift(local, 0, start)?;
             // A change to the preceding break leaves its glyphs intact.
             let line = if local.start == 0
                 && source.end == previous.source.end
                 && source.end <= delta.old.start
             {
+                source.start = previous.source.start;
                 previous.line.clone()
             } else {
                 shape(&section.text[local.start..local.end])
@@ -73,6 +78,7 @@ impl RowMetrics {
                 line: row.line.clone(),
             });
         }
+        debug_assert_eq!(rows.len(), capacity);
         Some(Rc::new(Self::new(rows.into_boxed_slice())))
     }
 }
@@ -141,6 +147,47 @@ mod tests {
         p.source_command(&before, SourceCommand::Undo)
             .expect("split");
         compare(&p, &before, &joined);
+    }
+
+    #[test]
+    fn long_predecessor_keeps_its_start_and_glyphs_across_a_crlf_join() {
+        let prefix = "🌱".repeat(8192);
+        let mut p = seeded(&format!("a\n{prefix}\rx\nz"));
+        let before = input(&p);
+        let rows = fresh(&before);
+        let byte = rows[2].source.start;
+        let units = before.utf16_range(byte..byte).expect("after CR");
+        p.insert_source(&before, Some(units), "\n").expect("join");
+        let joined = compare(&p, &before, &rows);
+        assert!(Arc::ptr_eq(&rows[1].line, &joined[1].line));
+        assert_eq!(joined[1].source.next, byte + 1);
+    }
+
+    #[test]
+    fn splitting_inside_crlf_keeps_the_owning_rows_content() {
+        for prefix in ["", "a\r\n"] {
+            let mut p = seeded(&format!("{prefix}中\r\nz\n"));
+            let before = input(&p);
+            let at = prefix.len() + 2;
+            p.insert_source(&before, Some(at..at), "x").expect("split");
+            let split = compare(&p, &before, &fresh(&before));
+            let before = input(&p);
+            p.source_command(&before, SourceCommand::Undo)
+                .expect("join");
+            compare(&p, &before, &split);
+        }
+    }
+
+    #[test]
+    fn growing_empty_rows_keeps_the_suffix_and_terminal_row() {
+        let mut p = seeded(&"\n".repeat(4095));
+        let before = input(&p);
+        let rows = fresh(&before);
+        p.insert_source(&before, Some(2048..2048), "\n")
+            .expect("grow");
+        let grown = compare(&p, &before, &rows);
+        assert_eq!(grown.len(), 4097);
+        assert!(Arc::ptr_eq(&rows[4095].line, &grown[4096].line));
     }
 
     #[test]

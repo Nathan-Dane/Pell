@@ -579,11 +579,34 @@ fn checked_writes_only_materialize_the_draft_for_review() {
         .execute(files);
     assert!(matches!(&conflict.result,
         Completed::Write(job, WriteResult::Review { .. }, Some(_)) if job.draft.is_materialized()));
+    // Both targets still have the current revision when the bound conflict arrives.
+    let source = FileSource::Document(&p);
+    DRAFT_CAPTURES.set(0);
+    let save_as = Picker::start(3, source, true).expect("pending Save As");
+    let activation = Picker::start(4, source, false)
+        .expect("pending Open")
+        .picked(4, source, Ok::<_, ()>(Some("other".into())))
+        .expect("current picker")
+        .expect("open job")
+        .execute_with_tabs(files, 0, &[(1, "other".into())]);
+    assert!(matches!(activation.result, Completed::Activate(_, 1)));
     assert!(matches!(
         flow.deliver_document(conflict, &mut p),
         Some(FileCompletion::Failed)
     ));
     assert_eq!(flow.review().expect("comparison").proposed(), "draft");
+    assert!(p.disk_warning().is_some());
+    let current = FileSource::Document(&p);
+    assert!(
+        save_as
+            .picked(3, current, Ok::<_, ()>(Some("copy".into())))
+            .is_none()
+    );
+    assert!(matches!(
+        activation.finish_for_lifecycle(4, Some(Path::new("other")), current),
+        Some(Err(FileError::Stale))
+    ));
+    assert_eq!(DRAFT_CAPTURES.get(), 0);
 }
 
 #[test]

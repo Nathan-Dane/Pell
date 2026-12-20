@@ -93,6 +93,54 @@ fn committed_counts_use_utf8_ranges_and_stay_stable_during_preedit() {
 }
 
 #[test]
+fn same_length_edit_undo_and_ime_commit_refresh_both_counts() {
+    let mut presenter = Presenter::untitled();
+    let capture = |p: &Presenter| p.source_capture().expect("active Source");
+    let selected = |p: &mut Presenter| {
+        p.select_source(&capture(p), selection(0, 3))
+            .expect("select prefix");
+        p.status_metrics().expect("editor metrics")
+    };
+    presenter
+        .replace_source(&capture(&presenter), "a b!")
+        .expect("insert fixture");
+    let original = selected(&mut presenter);
+    assert_eq!(original.document.words, 2);
+    assert_eq!(original.selection.expect("prefix").words, 2);
+
+    presenter
+        .replace_source(&capture(&presenter), "aé")
+        .expect("replace prefix");
+    let edited = selected(&mut presenter);
+    assert_eq!(
+        edited.document,
+        TextMetrics {
+            words: 1,
+            characters: 3
+        }
+    );
+    assert_eq!(
+        edited.selection,
+        Some(TextMetrics {
+            words: 1,
+            characters: 2
+        })
+    );
+
+    presenter.activate(presenter.present().undo.activation.expect("undo"));
+    assert_eq!(selected(&mut presenter), original);
+
+    presenter
+        .mark_source(&capture(&presenter), None, "aé", None)
+        .expect("start preedit");
+    assert_eq!(presenter.status_metrics(), Some(original));
+    presenter
+        .unmark_source(&capture(&presenter))
+        .expect("commit preedit");
+    assert_eq!(selected(&mut presenter), edited);
+}
+
+#[test]
 fn a_word_can_span_document_chunks() {
     let mut presenter = Presenter::untitled();
     let word = "é".repeat(3000);

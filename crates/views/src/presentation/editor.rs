@@ -2,7 +2,7 @@ use super::{Model, Presenter};
 use crate::source::{Composition, Pane, Selection, Target};
 use crate::{EditIntent, SAMPLE, dispatch, en, sample_text};
 use pell_actions::{EDITABLE_LIMIT, EditOutcome, Rejection, Session, Snapshot};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 #[cfg(test)]
 mod delivery;
@@ -16,6 +16,7 @@ pub(super) struct Mark {
 pub(super) struct Editor {
     pub(super) session: EditorSession,
     pub(super) pane: PaneState,
+    pub(super) status: Mutex<Option<super::status::CachedMetrics>>,
     // Counts bindings within this session, even when the previous pane returns.
     binding: u64,
     pub(super) close: Option<super::CloseRequest>,
@@ -119,6 +120,7 @@ impl Presenter {
         Self(Model::Editor(Box::new(Editor {
             session,
             pane,
+            status: Mutex::default(),
             binding: 0,
             close: None,
         })))

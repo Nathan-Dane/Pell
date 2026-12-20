@@ -176,7 +176,7 @@ impl Editor {
             .measured
             .as_ref()
             .filter(|_| handler.is_some())
-            .and_then(|frame| frame.reusable_rows(&input, window));
+            .and_then(|frame| frame.reusable_rows(presenter, &input, window));
         let (rows, value) = frame_content(
             reused,
             !inert && window.is_a11y_active(),

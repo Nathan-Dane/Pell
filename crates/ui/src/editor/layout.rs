@@ -11,6 +11,8 @@ use gpui::{
 use pell_views::presentation::{SourceBinding, SourceRow, source_rows};
 use std::{ops::Range, rc::Rc, sync::Arc};
 
+mod splice;
+
 // Include the trailing boundary in the same nearest-position comparison as
 // glyph origins. A click just inside the last glyph still belongs before it.
 fn nearest(
@@ -27,6 +29,7 @@ fn nearest(
         .0
 }
 
+#[derive(Clone)]
 pub(super) struct Row {
     source: SourceRow,
     // ShapedLine also embeds space for decorations, even on empty rows.
@@ -39,6 +42,10 @@ pub(super) struct RowMetrics {
 }
 
 impl RowMetrics {
+    fn owner(&self, byte: usize) -> usize {
+        self.partition_point(|row| row.source.precedes(byte))
+    }
+
     fn new(rows: Box<[Row]>) -> Self {
         let width = rows
             .iter()
@@ -49,15 +56,11 @@ impl RowMetrics {
     }
 
     pub fn measure(input: &SourceInput, window: &Window) -> Rc<Self> {
-        let ink = crate::window_palette(window).ink;
+        let shape = row_shaper(input, window);
         let rows = source_rows(&input.text)
-            .map(|source| {
-                let text = &input.text[source.start..source.end];
-                let (font_size, run) = row_style(input, ink, text.len());
-                let line = window
-                    .text_system()
-                    .layout_line(text, font_size, &[run], None);
-                Row { source, line }
+            .map(|source| Row {
+                source,
+                line: shape(&input.text[source.start..source.end]),
             })
             .collect();
         Rc::new(Self::new(rows))
@@ -72,7 +75,17 @@ impl std::ops::Deref for RowMetrics {
     }
 }
 
-fn row_style(input: &SourceInput, ink: u32, len: usize) -> (Pixels, TextRun) {
+fn row_shaper(input: &SourceCapture, window: &Window) -> impl Fn(&str) -> Arc<LineLayout> {
+    let ink = crate::window_palette(window).ink;
+    move |text| {
+        let (font_size, run) = row_style(input, ink, text.len());
+        window
+            .text_system()
+            .layout_line(text, font_size, &[run], None)
+    }
+}
+
+fn row_style(input: &SourceCapture, ink: u32, len: usize) -> (Pixels, TextRun) {
     let family = if cfg!(target_os = "macos") {
         "Menlo"
     } else if cfg!(windows) {
@@ -88,7 +101,7 @@ fn row_style(input: &SourceInput, ink: u32, len: usize) -> (Pixels, TextRun) {
         underline: None,
         strikethrough: None,
     };
-    (px(14. * input.viewport.zoom.factor()), run)
+    (px(14. * input.viewport().zoom.factor()), run)
 }
 
 fn row_decoration(source: SourceRow, ink: u32) -> DecorationRun {
@@ -314,11 +327,23 @@ pub(super) struct Measured {
 }
 
 impl Measured {
-    pub fn reusable_rows(&self, input: &SourceCapture, window: &Window) -> Option<Rc<RowMetrics>> {
-        (self.scale == window.scale_factor()
-            && Rc::ptr_eq(&self.text_system, window.text_system())
-            && same_rows(input, &self.input, self.metrics.binding))
-        .then(|| self.layout.rows.clone())
+    pub fn reusable_rows(
+        &self,
+        presenter: &Presenter,
+        input: &SourceCapture,
+        window: &Window,
+    ) -> Option<Rc<RowMetrics>> {
+        if self.scale != window.scale_factor()
+            || !Rc::ptr_eq(&self.text_system, window.text_system())
+        {
+            return None;
+        }
+        if same_rows(input, &self.input, self.metrics.binding) {
+            return Some(self.layout.rows.clone());
+        }
+        self.layout
+            .rows
+            .splice(presenter, &self.input, input, row_shaper(input, window))
     }
 
     pub fn new(
@@ -521,7 +546,7 @@ impl Layout {
     }
 
     fn row(&self, byte: usize) -> usize {
-        self.rows.partition_point(|row| row.source.precedes(byte))
+        self.rows.owner(byte)
     }
 
     pub fn is_row_start(&self, byte: usize) -> bool {

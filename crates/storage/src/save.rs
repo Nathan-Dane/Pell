@@ -133,7 +133,7 @@ fn replace_checked(
 
 fn write_stage(stage: &mut impl Write, text: SaveText<'_>) -> io::Result<()> {
     let mut chunks = text.chunks()?;
-    let mut writer = BufWriter::with_capacity(8192, stage);
+    let mut writer = BufWriter::with_capacity(text.len_bytes().min(8192), stage);
     let result = chunks
         .try_for_each(|chunk| writer.write_all(chunk.as_bytes()))
         .and_then(|()| writer.flush());
@@ -251,17 +251,22 @@ impl<'a> SaveText<'a> {
         Ok(std::iter::once(first).chain(rest.into_iter().flatten()))
     }
 
-    fn validate(self) -> io::Result<()> {
-        let len = match self {
+    fn len_bytes(self) -> usize {
+        match self {
             Self::Flat(text) => text.len(),
-            Self::Snapshot(prefix, content) => {
-                if !matches!(prefix, "" | "\u{feff}") {
-                    return Err(ErrorKind::InvalidInput.into());
-                }
-                prefix.len().saturating_add(content.len_bytes())
-            }
-        };
-        if len > EDITABLE_LIMIT || self.chunks()?.any(|chunk| chunk.contains(is_raw_control)) {
+            Self::Snapshot(prefix, content) => prefix.len().saturating_add(content.len_bytes()),
+        }
+    }
+
+    fn validate(self) -> io::Result<()> {
+        if let Self::Snapshot(prefix, _) = self
+            && !matches!(prefix, "" | "\u{feff}")
+        {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        if self.len_bytes() > EDITABLE_LIMIT
+            || self.chunks()?.any(|chunk| chunk.contains(is_raw_control))
+        {
             return Err(ErrorKind::InvalidData.into());
         }
         Ok(())
@@ -581,13 +586,7 @@ fn capture(
     {
         return Err(ErrorKind::AlreadyExists.into());
     }
-    let mut bytes = Vec::new();
-    if before.len <= EDITABLE_LIMIT as u64 {
-        source
-            .as_file()
-            .take(EDITABLE_LIMIT as u64 + 1)
-            .read_to_end(&mut bytes)?;
-    } else {
+    if before.len > EDITABLE_LIMIT as u64 {
         return Err(if expected.is_some() {
             ErrorKind::AlreadyExists
         } else {
@@ -595,6 +594,10 @@ fn capture(
         }
         .into());
     }
+    // One extra byte detects growth even if the file shrinks again before the recheck.
+    let limit = before.len + 1;
+    let mut bytes = Vec::with_capacity(limit as usize);
+    source.as_file().take(limit).read_to_end(&mut bytes)?;
     let current = Handle::from_file(open_regular(path, false)?)?;
     #[cfg(target_os = "macos")]
     let attributes = mac_attributes(source.as_file())?;
@@ -1094,25 +1097,32 @@ mod tests {
             assert_eq!(dir.path().read_dir()?.count(), 1);
             Ok(())
         };
-        let error = replace_with_writer(
-            &path,
-            &before,
+        let document = Document::new(&"replacement".repeat(1500));
+        for text in [
             SaveText::Flat("replacement"),
-            |stage, text| {
-                let mut writer = ShortWriter {
-                    stage,
-                    calls: 0,
-                    fail: true,
-                };
-                let result = write_stage(&mut writer, text);
-                assert_eq!(fs::read(stage.path())?, b"re");
-                result
-            },
-            |_| panic!("partial write reached publication"),
-        )
-        .expect_err("stage ran out of space");
-        assert_eq!(error.kind(), ErrorKind::StorageFull);
-        check_original()?;
+            SaveText::Snapshot("", document.content()),
+        ] {
+            let error = replace_with_writer(
+                &path,
+                &before,
+                text,
+                |stage, text| {
+                    let mut writer = ShortWriter {
+                        stage,
+                        calls: 0,
+                        fail: true,
+                    };
+                    let result = write_stage(&mut writer, text);
+                    assert_eq!(writer.calls, 3);
+                    assert_eq!(fs::read(stage.path())?, b"re");
+                    result
+                },
+                |_| panic!("partial write reached publication"),
+            )
+            .expect_err("stage ran out of space");
+            assert_eq!(error.kind(), ErrorKind::StorageFull);
+            check_original()?;
+        }
 
         let error = replace_checked(&path, &before, SaveText::Flat("replacement"), |stage| {
             assert_eq!(fs::read(stage)?, b"replacement");

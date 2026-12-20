@@ -9,28 +9,52 @@ struct Splice {
 }
 
 #[derive(Debug, Eq, PartialEq)]
-struct Delta {
+pub(crate) struct Delta {
     old: Range<u64>,
     new: Range<u64>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
-struct Outcome {
+struct Outcome<Changes = Arc<[Delta]>> {
     previous: Revision,
     revision: Revision,
-    changes: Arc<[Delta]>,
+    changes: Changes,
 }
 
-// Maps belong to the edge from the preceding entry. The first entry
-// has no predecessor and both maps are empty.
+// The initial entry has no predecessor. Its default edge describes no changes.
+pub(crate) trait HistoryRoot {
+    type Edge: Default;
+    type Changes: Default;
+
+    fn forward(edge: &Self::Edge) -> Result<Self::Changes, Error>;
+    fn inverse(edge: &Self::Edge) -> Result<Self::Changes, Error>;
+}
+
 #[derive(Default)]
-struct Entry<Root = Tree> {
-    root: Root,
+pub(crate) struct Batch {
     forward: Arc<[Delta]>,
     inverse: Arc<[Delta]>,
 }
 
-struct History<Root = Tree> {
+impl HistoryRoot for Tree {
+    type Edge = Batch;
+    type Changes = Arc<[Delta]>;
+
+    fn forward(edge: &Batch) -> Result<Self::Changes, Error> {
+        Ok(edge.forward.clone())
+    }
+
+    fn inverse(edge: &Batch) -> Result<Self::Changes, Error> {
+        Ok(edge.inverse.clone())
+    }
+}
+
+struct Entry<Root: HistoryRoot = Tree> {
+    root: Root,
+    edge: Root::Edge,
+}
+
+struct History<Root: HistoryRoot = Tree> {
     // The current entry is always last. Undo moves it to the top of redo.
     entries: Vec<Arc<Entry<Root>>>,
     redo: Vec<Arc<Entry<Root>>>,
@@ -39,25 +63,25 @@ struct History<Root = Tree> {
 
 // The caller owns disposal of a detached branch outside the commit path.
 type Retired<Root = Tree> = Vec<Arc<Entry<Root>>>;
+type Commit<Root> = (Outcome<<Root as HistoryRoot>::Changes>, Retired<Root>);
 
 #[derive(Clone)]
-pub(crate) struct Snapshot<Root = Tree> {
+pub(crate) struct Snapshot<Root: HistoryRoot = Tree> {
     entry: Arc<Entry<Root>>,
     revision: Revision,
 }
 
-struct Prepared<Root = Tree> {
+struct Prepared<Root: HistoryRoot = Tree> {
     base: Snapshot<Root>,
     next: Option<Arc<Entry<Root>>>,
 }
 
-impl<Root> History<Root> {
+impl<Root: HistoryRoot> History<Root> {
     fn new(root: Root) -> Self {
         Self {
             entries: vec![Arc::new(Entry {
                 root,
-                forward: Arc::default(),
-                inverse: Arc::default(),
+                edge: Root::Edge::default(),
             })],
             redo: Vec::new(),
             revision: Revision::default(),
@@ -94,7 +118,7 @@ impl<Root> History<Root> {
             .ok_or(Error::RevisionExhausted)
     }
 
-    fn advance(&mut self, changes: Arc<[Delta]>) -> Result<Outcome, Error> {
+    fn advance(&mut self, changes: Root::Changes) -> Result<Outcome<Root::Changes>, Error> {
         let previous = self.revision;
         let revision = self.next_revision()?;
         self.revision = revision;
@@ -105,44 +129,47 @@ impl<Root> History<Root> {
         })
     }
 
-    fn commit(&mut self, prepared: Prepared<Root>) -> Result<(Outcome, Retired<Root>), Error> {
+    fn commit(&mut self, prepared: Prepared<Root>) -> Result<Commit<Root>, Error> {
         self.check(&prepared.base)?;
         let Some(next) = prepared.next else {
             return Ok((
                 Outcome {
                     previous: self.revision,
                     revision: self.revision,
-                    changes: Arc::default(),
+                    changes: Root::Changes::default(),
                 },
                 Vec::new(),
             ));
         };
+        let changes = Root::forward(&next.edge)?;
         self.entries
             .try_reserve(1)
             .map_err(|_| Error::Unavailable)?;
-        let outcome = self.advance(next.forward.clone())?;
+        let outcome = self.advance(changes)?;
         self.entries.push(next);
         Ok((outcome, std::mem::take(&mut self.redo)))
     }
 
-    fn undo(&mut self, base: &Snapshot<Root>) -> Result<Outcome, Error> {
+    fn undo(&mut self, base: &Snapshot<Root>) -> Result<Outcome<Root::Changes>, Error> {
         self.check(base)?;
         if self.entries.len() == 1 {
             return Err(Error::EmptyHistory);
         }
+        let changes = Root::inverse(&base.entry.edge)?;
         self.redo.try_reserve(1).map_err(|_| Error::Unavailable)?;
-        let outcome = self.advance(base.entry.inverse.clone())?;
+        let outcome = self.advance(changes)?;
         self.redo.push(self.entries.pop().expect("current entry"));
         Ok(outcome)
     }
 
-    fn redo(&mut self, base: &Snapshot<Root>) -> Result<Outcome, Error> {
+    fn redo(&mut self, base: &Snapshot<Root>) -> Result<Outcome<Root::Changes>, Error> {
         self.check(base)?;
         let next = self.redo.last().ok_or(Error::EmptyHistory)?;
+        let changes = Root::forward(&next.edge)?;
         self.entries
             .try_reserve(1)
             .map_err(|_| Error::Unavailable)?;
-        let outcome = self.advance(next.forward.clone())?;
+        let outcome = self.advance(changes)?;
         self.entries
             .push(self.redo.pop().expect("checked redo entry"));
         Ok(outcome)
@@ -251,8 +278,10 @@ impl Snapshot {
             check()?;
             Some(Arc::new(Entry {
                 root,
-                forward,
-                inverse: inverse.into(),
+                edge: Batch {
+                    forward,
+                    inverse: inverse.into(),
+                },
             }))
         };
         check()?;

@@ -1,6 +1,6 @@
-use super::{Delta, Entry, History, Prepared, Retired, Snapshot};
+use super::{Entry, History, HistoryRoot, Outcome, Prepared, Retired, Snapshot};
 use crate::pieces::{Error, Resident};
-use crate::{EditOutcome, Revision};
+use crate::{Delta, EditOutcome, Revision};
 use std::io::{self, Read};
 use std::ops::Range;
 use std::sync::Arc;
@@ -42,15 +42,47 @@ fn narrow(byte: u64) -> Result<usize, Error> {
     usize::try_from(byte).map_err(|_| Error::Overflow)
 }
 
-// Convert the single edge before moving either history stack.
-fn edit_delta(changes: &[Delta]) -> Result<crate::Delta, Error> {
-    let [Delta { old, new }] = changes else {
-        return Err(Error::Unavailable);
-    };
-    Ok(crate::Delta {
-        old: narrow(old.start)?..narrow(old.end)?,
-        new: narrow(new.start)?..narrow(new.end)?,
-    })
+#[derive(Default)]
+pub(crate) struct ResidentEdge {
+    start: u64,
+    old_end: u64,
+    new_end: u64,
+}
+
+impl ResidentEdge {
+    fn directed(start: u64, old_end: u64, new_end: u64) -> Result<Option<Delta>, Error> {
+        // Only the initial entry has two empty ranges.
+        if start == old_end && start == new_end {
+            return Ok(None);
+        }
+        let start = narrow(start)?;
+        Ok(Some(Delta {
+            old: start..narrow(old_end)?,
+            new: start..narrow(new_end)?,
+        }))
+    }
+}
+
+impl HistoryRoot for Resident {
+    type Edge = ResidentEdge;
+    type Changes = Option<Delta>;
+
+    fn forward(edge: &ResidentEdge) -> Result<Self::Changes, Error> {
+        ResidentEdge::directed(edge.start, edge.old_end, edge.new_end)
+    }
+
+    fn inverse(edge: &ResidentEdge) -> Result<Self::Changes, Error> {
+        ResidentEdge::directed(edge.start, edge.new_end, edge.old_end)
+    }
+}
+
+impl From<Outcome<Option<Delta>>> for EditOutcome {
+    fn from(outcome: Outcome<Option<Delta>>) -> Self {
+        Self {
+            revision: outcome.revision,
+            delta: outcome.changes,
+        }
+    }
 }
 
 impl ResidentDocument {
@@ -116,68 +148,44 @@ impl ResidentDocument {
             .checked_add(inserted)
             .ok_or(Error::Overflow)?;
         narrow(len)?;
-        let new = old.start..old.start.checked_add(inserted).ok_or(Error::Overflow)?;
-        let forward: Arc<[Delta]> = Arc::from([Delta {
-            old: old.clone(),
-            new: new.clone(),
-        }]);
-        let delta = edit_delta(&forward)?;
-        // Only the physical block grows. Both history edges describe this edit alone.
+        let edge = ResidentEdge {
+            start: old.start,
+            old_end: old.end,
+            new_end: old.start.checked_add(inserted).ok_or(Error::Overflow)?,
+        };
+        let previous = &base.entry.edge;
+        // Only the physical block grows. The edge describes this edit alone.
         let root = if old.is_empty()
             && !value.is_empty()
-            && let [previous] = base.entry.forward.as_ref()
-            && previous.old.is_empty()
-            && !previous.new.is_empty()
-            && previous.new.end == old.start
-            && let Some(packed) = original.extend_insertion(previous.new.clone(), value)?
+            && previous.start == previous.old_end
+            && previous.start < previous.new_end
+            && previous.new_end == old.start
+            && let Some(packed) =
+                original.extend_insertion(previous.start..previous.new_end, value)?
         {
             packed
         } else {
-            original.splice(old.clone(), value)?
+            original.splice(old, value)?
         };
-        let next = Arc::new(Entry {
-            root,
-            forward,
-            inverse: Arc::from([Delta { old: new, new: old }]),
-        });
+        let next = Arc::new(Entry { root, edge });
         let (outcome, entries) = self.0.commit(Prepared {
             base,
             next: Some(next),
         })?;
-        Ok((
-            EditOutcome {
-                revision: outcome.revision,
-                delta: Some(delta),
-            },
-            RetiredBranch { entries },
-        ))
+        Ok((outcome.into(), RetiredBranch { entries }))
     }
 
     pub(crate) fn undo(&mut self, expected: Revision) -> Result<EditOutcome, Error> {
         let base = self.base(expected)?;
         // Document checks exhaustion before empty history, unlike raw transactions.
         self.0.next_revision()?;
-        if !self.can_undo() {
-            return Err(Error::EmptyHistory);
-        }
-        let delta = edit_delta(&base.entry.inverse)?;
-        let outcome = self.0.undo(&base)?;
-        Ok(EditOutcome {
-            revision: outcome.revision,
-            delta: Some(delta),
-        })
+        self.0.undo(&base).map(Into::into)
     }
 
     pub(crate) fn redo(&mut self, expected: Revision) -> Result<EditOutcome, Error> {
         let base = self.base(expected)?;
         self.0.next_revision()?;
-        let next = self.0.redo.last().ok_or(Error::EmptyHistory)?;
-        let delta = edit_delta(&next.forward)?;
-        let outcome = self.0.redo(&base)?;
-        Ok(EditOutcome {
-            revision: outcome.revision,
-            delta: Some(delta),
-        })
+        self.0.redo(&base).map(Into::into)
     }
 }
 

@@ -60,6 +60,8 @@ fn interior_edit_shares_the_opposite_branch_and_seam_edits_still_apply() -> Resu
 fn one_step_maps_ordered_changes_in_both_directions() -> Result<(), Error> {
     let mut history = History::new(added(b"abcdef"));
     let original = history.snapshot();
+    assert!(original.entry.edge.forward.is_empty());
+    assert!(original.entry.edge.inverse.is_empty());
     let outcome = edit(
         &mut history,
         &[
@@ -74,6 +76,7 @@ fn one_step_maps_ordered_changes_in_both_directions() -> Result<(), Error> {
         ],
     )?;
     let edited = history.snapshot();
+    assert!(Arc::ptr_eq(&outcome.changes, &edited.entry.edge.forward));
     assert_eq!(bytes(&edited)?, b"a123Xe\xff\0");
     assert_eq!(
         (outcome.previous, outcome.revision),
@@ -105,6 +108,7 @@ fn one_step_maps_ordered_changes_in_both_directions() -> Result<(), Error> {
         ]
     );
     let undo = history.undo(&edited)?;
+    assert!(Arc::ptr_eq(&undo.changes, &edited.entry.edge.inverse));
     assert_eq!((undo.previous, undo.revision), (Revision(1), Revision(2)));
     assert_eq!(undo.changes.len(), outcome.changes.len());
     for (a, b) in undo.changes.iter().zip(outcome.changes.iter()) {
@@ -115,7 +119,7 @@ fn one_step_maps_ordered_changes_in_both_directions() -> Result<(), Error> {
     assert_eq!(history.undo(&history.snapshot()), Err(Error::EmptyHistory));
     let redo = history.redo(&history.snapshot())?;
     assert_eq!((redo.previous, redo.revision), (Revision(2), Revision(3)));
-    assert_eq!(redo.changes, outcome.changes);
+    assert!(Arc::ptr_eq(&redo.changes, &outcome.changes));
     assert!(Arc::ptr_eq(&edited.entry, &history.snapshot().entry));
     Ok(())
 }

@@ -1,0 +1,161 @@
+use pell_actions::Session;
+use pell_views::{
+    SAMPLE,
+    presentation::{
+        Presenter,
+        Rejection::{InvalidRange, Stale, TooLarge},
+        SourceCapture, SourceChange,
+        SourceCommand::{Redo, Undo},
+        SourceInput, SourceWindow,
+    },
+};
+use std::ops::Range;
+
+fn capture(p: &Presenter) -> SourceCapture {
+    p.source_capture().expect("active source")
+}
+
+fn seeded(text: &str) -> Presenter {
+    let mut p = Presenter::untitled();
+    p.insert_source(&capture(&p), None, text).expect("seed");
+    p
+}
+
+fn compare(p: &Presenter, input: &SourceCapture, full: &SourceInput, range: Range<usize>) {
+    let Some(bytes) = full.byte_range(range.clone()) else {
+        assert_eq!(p.source_window(input, range, usize::MAX), Err(InvalidRange));
+        return;
+    };
+    let units = |byte: usize| full.utf16_range(0..byte).expect("boundary").end;
+    let expected = SourceWindow {
+        text: full.text[bytes.clone()].to_owned(),
+        byte_range: bytes.clone(),
+        utf16_range: range.clone(),
+        total_bytes: full.text.len(),
+        total_utf16: units(full.text.len()),
+        anchor_utf16: units(full.selection.anchor.byte),
+        head_utf16: units(full.selection.head.byte),
+        marked_utf16: full
+            .marked
+            .clone()
+            .map(|r| full.utf16_range(r).expect("mark")),
+    };
+    assert_eq!(
+        p.source_window(input, range.clone(), bytes.len()),
+        Ok(expected)
+    );
+    if !bytes.is_empty() {
+        assert_eq!(
+            p.source_window(input, range, bytes.len() - 1),
+            Err(TooLarge)
+        );
+    }
+}
+
+fn compare_all(p: &Presenter) {
+    let input = capture(p);
+    let full = p.source_input().expect("projection");
+    let past = full.text.encode_utf16().count() + 1;
+    for start in 0..=past {
+        for end in 0..=past {
+            compare(p, &input, &full, start..end);
+        }
+    }
+    assert_eq!(p.source_window(&input, 0..usize::MAX, 0), Err(InvalidRange));
+    assert_eq!(capture(p).change_from(&input), SourceChange::Unchanged);
+    assert_eq!(capture(p).viewport(), input.viewport());
+}
+
+#[test]
+fn exact_ranges_across_preedit_edges_match_full_projection() {
+    compare_all(&Presenter::untitled());
+    let mut p = seeded("🌱א\r\ne\u{301}🌊末");
+    compare_all(&p);
+    for (covered, value) in [
+        (0..0, "🌊"),
+        (2..7, "ñ"),
+        (3..4, "い🌱\r\n"),
+        (7..10, "x"),
+        (10..10, "🌱א"),
+        (0..10, "🌱"),
+    ] {
+        let all = 0..value.encode_utf16().count();
+        p.mark_source(&capture(&p), Some(covered), value, Some(all))
+            .expect("mark");
+        let mut reversed = capture(&p).selection();
+        std::mem::swap(&mut reversed.anchor, &mut reversed.head);
+        p.select_source(&capture(&p), reversed)
+            .expect("reverse mark selection");
+        compare_all(&p);
+        p.cancel_source(&capture(&p)).expect("cancel");
+    }
+    p.source_command(&capture(&p), Undo)
+        .expect("only seed edited");
+    compare_all(&p);
+    let clean = p.present();
+    assert!(!clean.identity.expect("untitled").modified);
+    assert!(clean.undo.activation.is_none());
+    assert!(!clean.status_is_refusal);
+    p.source_command(&capture(&p), Redo)
+        .expect("preserved redo");
+    assert_eq!(
+        p.source_input().expect("restored").text,
+        "🌱א\r\ne\u{301}🌊末"
+    );
+}
+
+#[test]
+fn distant_windows_keep_both_offscreen_selection_endpoints() {
+    let mut p = seeded(&"🌱ab".repeat(20_000));
+    p.select_source_utf16(&capture(&p), 2..79_999)
+        .expect("span");
+    let mut reversed = capture(&p).selection();
+    std::mem::swap(&mut reversed.anchor, &mut reversed.head);
+    p.select_source(&capture(&p), reversed).expect("reverse");
+    let input = capture(&p);
+    let full = p.source_input().expect("projection");
+    for range in [0..0, 40_000..40_002, 60_000..70_000, 79_998..80_000] {
+        compare(&p, &input, &full, range);
+    }
+    p.mark_source(&input, Some(40_000..40_002), "中", None)
+        .expect("shrink");
+    let marked = capture(&p);
+    let full = p.source_input().expect("marked projection");
+    compare(&p, &marked, &full, 30_000..49_999);
+    compare(&p, &marked, &full, 79_995..79_999);
+}
+
+#[test]
+fn stale_targets_fail_even_for_metadata_and_public_fields_confer_no_authority() {
+    let mut p = Presenter::sample(Session::new(SAMPLE.into()));
+    p.activate(p.present().modes[1].activation.expect("Source"));
+    let stale = |p: &Presenter, input: &SourceCapture| {
+        assert_eq!(p.source_window(input, 0..0, 0), Err(Stale));
+    };
+    let mut full = p.source_input().expect("projection");
+    let original = p.source_window(&full, 0..1, 4).expect("first character");
+    full.text.clear();
+    full.marked = Some(0..usize::MAX);
+    full.selection.anchor.byte = usize::MAX;
+    assert_eq!(p.source_window(&full, 0..1, 4), Ok(original));
+    stale(&Presenter::untitled(), &full);
+    p.activate(p.present().modes[0].activation.expect("Note"));
+    stale(&p, &full);
+    p.activate(p.present().modes[1].activation.expect("Source"));
+    stale(&p, &full);
+    let active = capture(&p);
+    p.select_source_utf16(&active, 0..1).expect("select");
+    stale(&p, &active);
+    let selected = capture(&p);
+    p.mark_source(&selected, None, "x", None).expect("mark");
+    stale(&p, &selected);
+    let first = capture(&p);
+    p.mark_source(&first, None, "y", None).expect("update");
+    stale(&p, &first);
+    let updated = capture(&p);
+    p.cancel_source(&updated).expect("cancel");
+    stale(&p, &updated);
+    let cancelled = capture(&p);
+    p.insert_source(&cancelled, None, "z").expect("edit");
+    stale(&p, &cancelled);
+}

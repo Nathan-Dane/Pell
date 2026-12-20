@@ -7,6 +7,9 @@ use pell_actions::HistoryCommand;
 use pell_navigation::lines;
 use std::{ops::Range, sync::Arc};
 
+mod window;
+pub use window::SourceWindow;
+
 /// Full text for layout and native queries. Use [Presenter::source_capture]
 /// for commands. Read again for every event, even before repaint.
 /// Selection and mark offsets include transient text. The viewport always
@@ -128,6 +131,16 @@ impl SourceInput {
 }
 
 impl Editor {
+    fn check_target(&self, target: &Arc<Target>) -> Result<(), Rejection> {
+        let active = self.pane.active.as_ref().ok_or(Rejection::Stale)?;
+        if !Arc::ptr_eq(active, target)
+            || self.pane.source.selection_target().0 != self.session.actions.snapshot()
+        {
+            return Err(Rejection::Stale);
+        }
+        Ok(())
+    }
+
     fn capture(&self) -> Option<SourceCapture> {
         let target = self.pane.active.clone()?;
         let actions = &self.session.actions;
@@ -257,12 +270,7 @@ impl Presenter {
         let Model::Editor(editor) = &mut self.0 else {
             return Err(Rejection::Stale);
         };
-        let active = editor.pane.active.as_ref().ok_or(Rejection::Stale)?;
-        if !Arc::ptr_eq(active, target)
-            || editor.pane.source.selection_target().0 != editor.session.actions.snapshot()
-        {
-            return Err(Rejection::Stale);
-        }
+        editor.check_target(target)?;
         Ok(editor)
     }
 

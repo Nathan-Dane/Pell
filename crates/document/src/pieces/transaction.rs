@@ -142,6 +142,25 @@ impl History {
 
 impl Snapshot {
     fn prepare(self, splices: &[Splice]) -> Result<Prepared, Error> {
+        self.prepare_cancellable(splices, || false)
+    }
+
+    /// Cooperation ends when preparation returns. A resident source call,
+    /// a tree operation, allocation, map conversion or cleanup can run to
+    /// completion between polls. Commit still checks the captured snapshot.
+    fn prepare_cancellable(
+        self,
+        mut splices: &[Splice],
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Result<Prepared, Error> {
+        let mut check = || {
+            if cancelled() {
+                Err(Error::Cancelled)
+            } else {
+                Ok(())
+            }
+        };
+        check()?;
         let original = &self.entry.root;
         let mut tail = original.clone();
         let mut root = Tree::default();
@@ -150,26 +169,39 @@ impl Snapshot {
 
         // Only join completed output prefixes. A temporary insertion into
         // the full original could overflow before a compensating deletion.
-        for group in splices.chunk_by(|a, b| a.remove.start == b.remove.start) {
-            let inserts = group.iter().filter(|s| s.remove.is_empty());
-            let replacements = group.iter().filter(|s| !s.remove.is_empty());
-            for splice in inserts.chain(replacements) {
-                let old = splice.remove.clone();
-                if old.start < consumed || old.end < old.start || old.end > original.len() {
-                    return Err(Error::InvalidRange);
+        while let Some(first) = splices.first() {
+            // Even a single position can have an arbitrarily large batch.
+            let mut count = 1;
+            while count < splices.len() && splices[count].remove.start == first.remove.start {
+                check()?;
+                count += 1;
+            }
+            let (group, rest) = splices.split_at(count);
+            splices = rest;
+            for insert_only in [true, false] {
+                for splice in group {
+                    check()?;
+                    if splice.remove.is_empty() != insert_only {
+                        continue;
+                    }
+                    let old = splice.remove.clone();
+                    if old.start < consumed || old.end < old.start || old.end > original.len() {
+                        return Err(Error::InvalidRange);
+                    }
+                    let (gap, rest) = tail.split(old.start - consumed)?;
+                    (_, tail) = rest.split(old.end - old.start)?;
+                    consumed = old.end;
+                    root = root.join(&gap)?;
+                    let start = root.len();
+                    for bytes in &splice.insert {
+                        check()?;
+                        root = root.join(&Tree::added(bytes.clone())?)?;
+                    }
+                    forward.push(Delta {
+                        old,
+                        new: start..root.len(),
+                    });
                 }
-                let (gap, rest) = tail.split(old.start - consumed)?;
-                (_, tail) = rest.split(old.end - old.start)?;
-                consumed = old.end;
-                root = root.join(&gap)?;
-                let start = root.len();
-                for bytes in &splice.insert {
-                    root = root.join(&Tree::added(bytes.clone())?)?;
-                }
-                forward.push(Delta {
-                    old,
-                    new: start..root.len(),
-                });
             }
         }
         root = root.join(&tail)?;
@@ -177,24 +209,31 @@ impl Snapshot {
         // Equality may short-circuit, but every inverse must be verified
         // through its last prefix, including for length-changing edits.
         for delta in &forward {
-            original.read(delta.old.clone(), &mut |_| {})?;
+            check()?;
+            original.try_read(delta.old.clone(), &mut |_| check())?;
         }
-        let next = if original.identical(&root, &forward)? {
+        let next = if original.identical(&root, &forward, &mut check)? {
             None
         } else {
-            let inverse = forward
-                .iter()
-                .map(|d| Delta {
+            check()?;
+            let mut inverse = Vec::with_capacity(forward.len());
+            for d in &forward {
+                check()?;
+                inverse.push(Delta {
                     old: d.new.clone(),
                     new: d.old.clone(),
-                })
-                .collect();
+                });
+            }
+            check()?;
+            let forward = forward.into();
+            check()?;
             Some(Arc::new(Entry {
                 root,
-                forward: forward.into(),
-                inverse,
+                forward,
+                inverse: inverse.into(),
             }))
         };
+        check()?;
         Ok(Prepared { base: self, next })
     }
 }
@@ -217,7 +256,12 @@ impl Tree {
         }
     }
 
-    fn identical(&self, result: &Self, changes: &[Delta]) -> Result<bool, Error> {
+    fn identical(
+        &self,
+        result: &Self,
+        changes: &[Delta],
+        check: &mut impl FnMut() -> Result<(), Error>,
+    ) -> Result<bool, Error> {
         if self.len() != result.len() {
             return Ok(false);
         }
@@ -225,16 +269,19 @@ impl Tree {
         // Shifted gaps participate in equality. Aligned gaps need no reads.
         let mut start = None;
         for change in changes {
+            check()?;
             let mut at = *start.get_or_insert(change.old.start);
             if change.old.end != change.new.end {
                 continue;
             }
             let end = change.old.end;
             while at < end {
+                check()?;
                 let (left, n) = self.prefix(at..end)?;
+                check()?;
                 let (right, m) = result.prefix(at..end)?;
                 let len = n.min(m);
-                if !equal_prefix(left, right, len)? {
+                if !equal_prefix(left, right, len, check)? {
                     return Ok(false);
                 }
                 at += len;
@@ -246,17 +293,34 @@ impl Tree {
     }
 }
 
-fn equal_prefix(left: Chunk<'_>, right: Chunk<'_>, len: u64) -> Result<bool, Error> {
+const COMPARE_BYTES: usize = 64 * 1024;
+
+fn equal_prefix(
+    left: Chunk<'_>,
+    right: Chunk<'_>,
+    len: u64,
+    check: &mut impl FnMut() -> Result<(), Error>,
+) -> Result<bool, Error> {
     // Two holes can share a prefix larger than the address space.
-    let size = || usize::try_from(len).map_err(|_| Error::Overflow);
-    Ok(match (left, right) {
-        (Chunk::Hole(_), Chunk::Hole(_)) => true,
-        (Chunk::Bytes(a), Chunk::Bytes(b)) => {
-            let n = size()?;
-            a[..n] == b[..n]
+    let (bytes, other) = match (left, right) {
+        (Chunk::Hole(_), Chunk::Hole(_)) => return Ok(true),
+        (Chunk::Bytes(a), Chunk::Bytes(b)) => (a, Some(b)),
+        (Chunk::Bytes(a), _) | (_, Chunk::Bytes(a)) => (a, None),
+    };
+    let n = usize::try_from(len).map_err(|_| Error::Overflow)?;
+    for start in (0..n).step_by(COMPARE_BYTES) {
+        check()?;
+        let end = n.min(start + COMPARE_BYTES);
+        let block = &bytes[start..end];
+        let equal = match other {
+            Some(b) => block == &b[start..end],
+            None => block.iter().all(|&b| b == 0),
+        };
+        if !equal {
+            return Ok(false);
         }
-        (Chunk::Bytes(a), _) | (_, Chunk::Bytes(a)) => a[..size()?].iter().all(|&b| b == 0),
-    })
+    }
+    Ok(true)
 }
 
 mod tests;

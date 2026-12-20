@@ -1,6 +1,6 @@
 use super::*;
 use crate::pieces::Source;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 
 fn added(bytes: &[u8]) -> Tree {
@@ -174,6 +174,95 @@ fn exhausted_revision_cannot_move_or_discard_history() -> Result<(), Error> {
     assert!(Arc::ptr_eq(&base.entry, &history.snapshot().entry));
     assert!(Arc::ptr_eq(&redo, &history.redo[0]));
     Ok(())
+}
+
+#[test]
+fn cancellation_stops_between_inverse_and_shifted_reads_and_preserves_redo() -> Result<(), Error> {
+    struct Tiny(AtomicUsize);
+    impl Source for Tiny {
+        fn prefix(&self, _: Range<u64>) -> Result<(u64, Chunk<'_>), Error> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok((1, Chunk::Bytes(b"a")))
+        }
+    }
+
+    let source = Arc::new(Tiny(AtomicUsize::new(0)));
+    let mut history = History::new(Tree::original(source.clone(), 1, 8));
+    edit(&mut history, &[splice(8..8, b"!")])?;
+    let tip = history.snapshot();
+    history.undo(&tip)?;
+    let base = history.snapshot();
+    let delete = [splice(0..8, b"")];
+    let shift = [splice(0..0, b"a"), splice(7..8, b"")];
+    // The shift reads the inverse at 7, then original 0 against the
+    // insertion, then original 1 against shifted 0. Stop on either side.
+    for (changes, limit) in [(&delete[..], 2), (&shift[..], 3), (&shift[..], 4)] {
+        source.0.store(0, Ordering::Relaxed);
+        let result = base
+            .clone()
+            .prepare_cancellable(changes, || source.0.load(Ordering::Relaxed) >= limit);
+        assert!(matches!(result, Err(Error::Cancelled)));
+        assert_eq!(source.0.load(Ordering::Relaxed), limit);
+        assert_eq!(history.revision, base.revision);
+        assert!(Arc::ptr_eq(history.current(), &base.entry));
+        assert!(Arc::ptr_eq(&history.redo[0], &tip.entry));
+    }
+    history.redo(&base)?;
+    assert!(Arc::ptr_eq(history.current(), &tip.entry));
+    assert_eq!(bytes(&history.snapshot())?, b"aaaaaaaa!");
+    Ok(())
+}
+
+#[test]
+fn comparison_polls_before_the_first_byte_of_the_next_block() {
+    let mut data = vec![0; COMPARE_BYTES * 3];
+    data[COMPARE_BYTES] = 1;
+    let zeros = vec![0; data.len()];
+    let len = data.len() as u64;
+    let bytes = Chunk::Bytes(&data);
+    for other in [Chunk::Bytes(&zeros), Chunk::Hole(len)] {
+        let mut polls = 0;
+        let result = equal_prefix(bytes, other, len, &mut || {
+            polls += 1;
+            if polls == 2 {
+                Err(Error::Cancelled)
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(result, Err(Error::Cancelled));
+        assert_eq!(equal_prefix(bytes, other, len, &mut || Ok(())), Ok(false));
+    }
+    let hole = Chunk::Hole(u64::MAX);
+    assert_eq!(
+        equal_prefix(hole, hole, u64::MAX, &mut || panic!()),
+        Ok(true)
+    );
+}
+
+#[test]
+fn preparation_polls_before_validation_during_batches_and_before_return() {
+    let base = History::new(Tree::default()).snapshot();
+    let invalid = splice(0..1, b"");
+    assert!(matches!(
+        base.clone().prepare_cancellable(&[invalid], || true),
+        Err(Error::Cancelled)
+    ));
+    let mut batch: Vec<_> = (0..256).map(|_| splice(0..0, b"a")).collect();
+    batch.push(splice(1..2, b""));
+    let mut polls = 0;
+    assert!(matches!(
+        base.clone().prepare_cancellable(&batch, || {
+            polls += 1;
+            polls == 64
+        }),
+        Err(Error::Cancelled)
+    ));
+    let mut started = false;
+    assert!(matches!(
+        base.prepare_cancellable(&[], || std::mem::replace(&mut started, true)),
+        Err(Error::Cancelled)
+    ));
 }
 
 struct Sparse;

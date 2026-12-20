@@ -9,6 +9,7 @@ pub(super) enum Error {
     Pending,
     Changed,
     Unavailable,
+    Cancelled,
     Stale,
     EmptyHistory,
     RevisionExhausted,
@@ -264,6 +265,17 @@ impl Tree {
         range: Range<u64>,
         visit: &mut impl FnMut(Chunk<'a>),
     ) -> Result<(), Error> {
+        self.try_read(range, &mut |chunk| {
+            visit(chunk);
+            Ok(())
+        })
+    }
+
+    fn try_read<'a>(
+        &'a self,
+        range: Range<u64>,
+        visit: &mut impl FnMut(Chunk<'a>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         if range.start > range.end || range.end > self.len() {
             return Err(Error::InvalidRange);
         }
@@ -274,17 +286,17 @@ impl Tree {
             Node::Branch { left, right, .. } => {
                 let cut = left.len();
                 if range.start < cut {
-                    left.read(range.start..range.end.min(cut), visit)?;
+                    left.try_read(range.start..range.end.min(cut), visit)?;
                 }
                 if range.end > cut {
-                    right.read(range.start.saturating_sub(cut)..range.end - cut, visit)?;
+                    right.try_read(range.start.saturating_sub(cut)..range.end - cut, visit)?;
                 }
             }
             Node::Leaf(span) => {
                 let mut start = range.start;
                 while start < range.end {
                     let (chunk, len) = span.prefix(start..range.end)?;
-                    visit(chunk);
+                    visit(chunk)?;
                     start += len;
                 }
             }

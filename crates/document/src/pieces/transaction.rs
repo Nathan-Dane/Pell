@@ -31,10 +31,14 @@ struct Entry {
 }
 
 struct History {
+    // The current entry is always last. Undo moves it to the top of redo.
     entries: Vec<Arc<Entry>>,
-    cursor: usize,
+    redo: Vec<Arc<Entry>>,
     revision: Revision,
 }
+
+// The caller owns disposal of a detached branch outside the commit path.
+type Retired = Vec<Arc<Entry>>;
 
 #[derive(Clone)]
 struct Snapshot {
@@ -54,14 +58,20 @@ impl History {
                 root,
                 ..Entry::default()
             })],
-            cursor: 0,
+            redo: Vec::new(),
             revision: Revision::default(),
         }
     }
 
+    fn current(&self) -> &Arc<Entry> {
+        self.entries
+            .last()
+            .expect("history retains its initial entry")
+    }
+
     fn snapshot(&self) -> Snapshot {
         Snapshot {
-            entry: self.entries[self.cursor].clone(),
+            entry: self.current().clone(),
             revision: self.revision,
         }
     }
@@ -69,17 +79,16 @@ impl History {
     fn check(&self, base: &Snapshot) -> Result<(), Error> {
         // Even two empty trees have distinct entries. Undo can revisit
         // the very same entry, but never its previous revision.
-        if self.revision != base.revision || !Arc::ptr_eq(&self.entries[self.cursor], &base.entry) {
+        if self.revision != base.revision || !Arc::ptr_eq(self.current(), &base.entry) {
             return Err(Error::Stale);
         }
         Ok(())
     }
 
-    fn advance(&mut self, cursor: usize, changes: Arc<[Delta]>) -> Result<Outcome, Error> {
+    fn advance(&mut self, changes: Arc<[Delta]>) -> Result<Outcome, Error> {
         let previous = self.revision;
         let revision = Revision(previous.0.checked_add(1).ok_or(Error::RevisionExhausted)?);
         self.revision = revision;
-        self.cursor = cursor;
         Ok(Outcome {
             previous,
             revision,
@@ -87,40 +96,47 @@ impl History {
         })
     }
 
-    fn commit(&mut self, prepared: Prepared) -> Result<Outcome, Error> {
+    fn commit(&mut self, prepared: Prepared) -> Result<(Outcome, Retired), Error> {
         self.check(&prepared.base)?;
         let Some(next) = prepared.next else {
-            return Ok(Outcome {
-                previous: self.revision,
-                revision: self.revision,
-                changes: Arc::default(),
-            });
+            return Ok((
+                Outcome {
+                    previous: self.revision,
+                    revision: self.revision,
+                    changes: Arc::default(),
+                },
+                Vec::new(),
+            ));
         };
-        // A branch reuses the first redo slot. At the tip, secure space
-        // before advancing the revision or changing the visible root.
-        let cursor = self.cursor + 1;
-        if cursor == self.entries.len() {
-            self.entries
-                .try_reserve(1)
-                .map_err(|_| Error::Unavailable)?;
-        }
-        let outcome = self.advance(cursor, next.forward.clone())?;
-        self.entries.truncate(self.cursor);
+        self.entries
+            .try_reserve(1)
+            .map_err(|_| Error::Unavailable)?;
+        let outcome = self.advance(next.forward.clone())?;
         self.entries.push(next);
-        Ok(outcome)
+        Ok((outcome, std::mem::take(&mut self.redo)))
     }
 
     fn undo(&mut self, base: &Snapshot) -> Result<Outcome, Error> {
         self.check(base)?;
-        let cursor = self.cursor.checked_sub(1).ok_or(Error::EmptyHistory)?;
-        self.advance(cursor, base.entry.inverse.clone())
+        if self.entries.len() == 1 {
+            return Err(Error::EmptyHistory);
+        }
+        self.redo.try_reserve(1).map_err(|_| Error::Unavailable)?;
+        let outcome = self.advance(base.entry.inverse.clone())?;
+        self.redo.push(self.entries.pop().expect("current entry"));
+        Ok(outcome)
     }
 
     fn redo(&mut self, base: &Snapshot) -> Result<Outcome, Error> {
         self.check(base)?;
-        let cursor = self.cursor + 1;
-        let next = self.entries.get(cursor).ok_or(Error::EmptyHistory)?;
-        self.advance(cursor, next.forward.clone())
+        let next = self.redo.last().ok_or(Error::EmptyHistory)?;
+        self.entries
+            .try_reserve(1)
+            .map_err(|_| Error::Unavailable)?;
+        let outcome = self.advance(next.forward.clone())?;
+        self.entries
+            .push(self.redo.pop().expect("checked redo entry"));
+        Ok(outcome)
     }
 }
 

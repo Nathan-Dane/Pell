@@ -26,7 +26,9 @@ fn bytes(snapshot: &Snapshot) -> Result<Vec<u8>, Error> {
 
 fn edit(history: &mut History, changes: &[Splice]) -> Result<Outcome, Error> {
     let prepared = history.snapshot().prepare(changes)?;
-    history.commit(prepared)
+    let (outcome, retired) = history.commit(prepared)?;
+    drop(retired);
+    Ok(outcome)
 }
 
 #[test]
@@ -101,18 +103,18 @@ fn captured_entry_and_revision_are_both_required_even_for_no_ops() -> Result<(),
         let before = history.snapshot();
         let change = [splice(0..0, b"x")];
         for changes in [&change[..], &[]] {
-            assert_eq!(
+            assert!(matches!(
                 foreign.commit(before.clone().prepare(changes)?),
                 Err(Error::Stale)
-            );
+            ));
         }
         let pending = before.clone().prepare(&change)?;
         let identical = before.clone().prepare(&[])?;
         edit(&mut history, &change)?;
         assert_eq!(history.undo(&before), Err(Error::Stale));
-        assert_eq!(history.commit(identical), Err(Error::Stale));
+        assert!(matches!(history.commit(identical), Err(Error::Stale)));
         history.undo(&history.snapshot())?;
-        assert_eq!(history.commit(pending), Err(Error::Stale));
+        assert!(matches!(history.commit(pending), Err(Error::Stale)));
         assert_eq!(history.redo(&before), Err(Error::Stale));
         assert_eq!(history.redo(&history.snapshot())?.revision, Revision(3));
     }
@@ -158,7 +160,7 @@ fn exhausted_revision_cannot_move_or_discard_history() -> Result<(), Error> {
     edit(&mut history, &[splice(2..2, b"c")])?;
     history.undo(&history.snapshot())?;
     let base = history.snapshot();
-    let redo = history.entries[2].clone();
+    let redo = history.redo[0].clone();
     assert_eq!(
         edit(&mut history, &[splice(0..2, b"ab")])?.revision,
         Revision(u64::MAX)
@@ -170,7 +172,7 @@ fn exhausted_revision_cannot_move_or_discard_history() -> Result<(), Error> {
     assert_eq!(history.undo(&base), Err(Error::RevisionExhausted));
     assert_eq!(history.redo(&base), Err(Error::RevisionExhausted));
     assert!(Arc::ptr_eq(&base.entry, &history.snapshot().entry));
-    assert!(Arc::ptr_eq(&redo, &history.entries[2]));
+    assert!(Arc::ptr_eq(&redo, &history.redo[0]));
     Ok(())
 }
 
@@ -263,7 +265,8 @@ fn history_selects_roots_after_source_loss_and_edits_around_gaps() -> Result<(),
     let mut history = History::new(added(b"a").join(&middle)?.join(&added(b"c"))?);
     let prepared = history.snapshot().prepare(&[splice(1..2, b"")])?;
     source.0.store(true, Ordering::Release);
-    history.commit(prepared)?;
+    let (_, retired) = history.commit(prepared)?;
+    assert!(retired.is_empty());
     history.undo(&history.snapshot())?;
     assert_eq!(bytes(&history.snapshot()), Err(Error::Unavailable));
     assert_eq!(
@@ -285,6 +288,35 @@ fn history_selects_roots_after_source_loss_and_edits_around_gaps() -> Result<(),
     edit(&mut history, &[splice(0..1, b"x"), splice(2..3, b"y")])?;
     source.0.store(false, Ordering::Release);
     assert_eq!(bytes(&history.snapshot())?, b"xby");
+    Ok(())
+}
+
+#[test]
+fn branch_transfers_the_redo_allocation_for_release_on_another_thread() -> Result<(), Error> {
+    let mut history = History::new(added(b"old"));
+    edit(&mut history, &[splice(1..2, b"123")])?;
+    let retained = history.snapshot();
+    edit(&mut history, &[splice(0..5, b"tip")])?;
+    let tip = Arc::downgrade(history.current());
+    history.undo(&history.snapshot())?;
+    history.undo(&history.snapshot())?;
+    let allocation = history.redo.as_ptr();
+    let identical = history.snapshot().prepare(&[splice(0..3, b"old")])?;
+    let (_, empty) = history.commit(identical)?;
+    assert!(empty.is_empty());
+    let branch = history.snapshot().prepare(&[splice(0..3, b"new")])?;
+    let (_, retired) = history.commit(branch)?;
+    assert!(history.redo.is_empty());
+    assert_eq!(retired.as_ptr(), allocation);
+    assert_eq!(retired.len(), 2);
+    assert!(Arc::ptr_eq(&retired[1], &retained.entry));
+    assert_eq!(tip.strong_count(), 1);
+    thread::spawn(move || drop(retired))
+        .join()
+        .expect("release branch");
+    assert!(tip.upgrade().is_none());
+    assert_eq!(bytes(&retained)?, b"o123d");
+    assert_eq!(bytes(&history.snapshot())?, b"new");
     Ok(())
 }
 

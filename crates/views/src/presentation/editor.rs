@@ -2,7 +2,7 @@ use super::{Model, Presenter};
 use crate::source::{Composition, Pane, Selection, Target};
 use crate::{EditIntent, SAMPLE, dispatch, en, sample_text};
 use pell_actions::{EDITABLE_LIMIT, EditOutcome, Rejection, Session, Snapshot};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 #[cfg(test)]
 mod delivery;
@@ -32,6 +32,7 @@ pub(super) struct EditorSession {
     pub(super) actions: Session,
     origin: Origin,
     pub(super) saved: Option<Arc<super::files::Saved>>,
+    modified_cache: Mutex<Option<(Snapshot, bool)>>,
     pub(super) write_gate: Arc<super::files::WriteGate>,
     pub(super) disk_changed: bool,
 }
@@ -112,6 +113,7 @@ impl Presenter {
             actions: session,
             origin,
             saved: None,
+            modified_cache: Mutex::default(),
             write_gate: Arc::default(),
             disk_changed: false,
         };
@@ -146,20 +148,43 @@ impl EditorSession {
             opening.body = String::new();
         }
         self.saved = Some(Arc::new(saved));
+        // A late receipt can change the baseline without changing the current revision.
+        self.modified_cache = Mutex::default();
     }
 
     /// Only committed bytes count. Undo can restore the baseline at a new revision.
     pub(super) fn modified(&self) -> bool {
-        if let Some(saved) = &self.saved {
-            return saved.snapshot != self.actions.snapshot()
-                && !self.body_matches(saved.body(self.prefix()));
+        let snapshot = self.actions.snapshot();
+        if self
+            .saved
+            .as_ref()
+            .is_some_and(|saved| saved.snapshot == snapshot)
+        {
+            return false;
         }
-        let baseline = match &self.origin {
+        // Never wait on another reader. An unavailable cache just costs a comparison.
+        let Ok(mut cache) = self.modified_cache.try_lock() else {
+            return !self.body_matches(self.baseline());
+        };
+        if let Some((cached, modified)) = *cache
+            && cached == snapshot
+        {
+            return modified;
+        }
+        let modified = !self.body_matches(self.baseline());
+        *cache = Some((snapshot, modified));
+        modified
+    }
+
+    fn baseline(&self) -> &str {
+        if let Some(saved) = &self.saved {
+            return saved.body(self.prefix());
+        }
+        match &self.origin {
             Origin::Sample => SAMPLE,
             Origin::Untitled => "",
             Origin::Copy(o) => &o.body,
-        };
-        !self.body_matches(baseline)
+        }
     }
 
     pub(super) fn body_matches(&self, mut remaining: &str) -> bool {

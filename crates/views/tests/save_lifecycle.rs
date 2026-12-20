@@ -247,6 +247,34 @@ fn late_save_keeps_the_second_bom_and_detects_same_length_edits() {
 }
 
 #[test]
+fn late_save_invalidates_clean_comparison_without_a_new_edit() {
+    let mut p = opened();
+    p.insert_source(&p.source_input().expect("source"), Some(0..1), "O")
+        .expect("capitalize");
+    let mut flow = FileLifecycle::default();
+    let job = save(&mut flow, &p);
+    p.insert_source(&p.source_input().expect("source"), Some(0..1), "o")
+        .expect("restore opening bytes");
+    assert_eq!(p.save_status(), labels::CLEAN);
+    assert!(matches!(
+        finish(&mut flow, &mut p, job),
+        FileCompletion::Saved
+    ));
+    assert_eq!(p.save_status(), labels::MODIFIED);
+    p.source_command(&p.source_input().expect("source"), SourceCommand::SelectAll)
+        .expect("select all");
+    assert!(p.file_identity().expect("identity").modified);
+
+    p.source_command(&p.source_input().expect("source"), SourceCommand::Undo)
+        .expect("restore saved bytes");
+    assert_eq!(p.save_status(), labels::CLEAN);
+    p.source_command(&p.source_input().expect("source"), SourceCommand::SelectAll)
+        .expect("select all");
+    assert!(!p.file_identity().expect("identity").modified);
+    assert!(p.request_close().is_none());
+}
+
+#[test]
 fn unversioned_save_keeps_a_typed_bom_without_granting_direct_save() {
     let mut p = Presenter::untitled();
     insert(&mut p, INITIAL);

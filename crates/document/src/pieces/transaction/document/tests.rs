@@ -60,6 +60,58 @@ fn retained_snapshots_survive_unicode_seams_and_history() -> Result<(), Error> {
 }
 
 #[test]
+fn seam_insert_and_split_span_replacement_keep_exact_history() -> Result<(), Error> {
+    let mut doc = ResidentDocument::new("a😀末");
+    doc.replace(Revision(0), 1..1, "é")?;
+    let seam = doc.content();
+    let (insert, _) = doc.replace(seam.revision(), 3..3, "水")?;
+    let inserted = doc.content();
+    let forward = Delta {
+        old: 3..3,
+        new: 3..6,
+    };
+    assert_eq!(insert.delta, Some(forward.clone()));
+    assert!(
+        inserted
+            .root()
+            .reverse_chunks(0..13)?
+            .eq(["😀末", "水", "é", "a"])
+    );
+    let undo = doc.undo(insert.revision)?;
+    assert_eq!(
+        undo.delta,
+        Some(Delta {
+            old: 3..6,
+            new: 3..3
+        })
+    );
+    assert!(Arc::ptr_eq(&seam.entry, &doc.content().entry));
+    assert_eq!(
+        doc.replace(seam.revision(), 3..7, "x").err(),
+        Some(Error::Stale)
+    );
+    assert_eq!(doc.replace(undo.revision, 3..7, "😀")?.0.delta, None);
+    let redo = doc.redo(undo.revision)?;
+    assert_eq!(redo.delta, Some(forward));
+    assert!(Arc::ptr_eq(&inserted.entry, &doc.content().entry));
+    let revision = doc.undo(redo.revision)?.revision;
+    let (edit, retired) = doc.replace(revision, 3..7, "ø")?;
+    assert_eq!(
+        edit.delta,
+        Some(Delta {
+            old: 3..7,
+            new: 3..5
+        })
+    );
+    assert_eq!(retired.len(), 1);
+    assert!(!doc.can_redo());
+    drop(retired);
+    assert!(doc.content().root().chunks(0..8)?.eq(["a", "é", "ø", "末"]));
+    assert!(inserted.root().chunks(0..13)?.eq(["a", "é", "水", "😀末"]));
+    Ok(())
+}
+
+#[test]
 fn only_a_changed_branch_detaches_redo() -> Result<(), Error> {
     let mut doc = ResidentDocument::new("aøz");
     doc.replace(Revision(0), 1..3, "")?;

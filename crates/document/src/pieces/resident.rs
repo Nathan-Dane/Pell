@@ -97,6 +97,62 @@ impl Resident {
         Self::leaf(Arc::from(text), 0..len)
     }
 
+    // The document has already checked both scalar boundaries and equality.
+    pub(super) fn splice(&self, old: Range<u64>, value: &str) -> Result<Self, Error> {
+        debug_assert!(old.start <= old.end && old.end <= self.len());
+        if !value.is_empty()
+            && value.len() <= BLOCK_BYTES
+            && let Some(root) = self.splice_block(old.clone(), value)?
+        {
+            return Ok(root);
+        }
+        let (left, tail) = self.split(old.start)?;
+        let (_, right) = tail.split(old.end - old.start)?;
+        left.join(&Self::from_text(value)?)?.join(&right)
+    }
+
+    // A fresh block cannot coalesce with either neighbor. Every other seam
+    // survives unchanged, so concat can skip the edge searches in join.
+    fn splice_block(&self, old: Range<u64>, value: &str) -> Result<Option<Self>, Error> {
+        if old.end == 0 {
+            return Self::block(value)?.concat(self).map(Some);
+        }
+        if old.start == self.len() {
+            return self.concat(&Self::block(value)?).map(Some);
+        }
+        match self.0.as_deref().expect("nonempty edit target") {
+            Node::Leaf(span) => {
+                let mut edited = Self::block(value)?;
+                // Both relative offsets are bounded by the validated span.
+                let start = span.range.start;
+                if old.start != 0 {
+                    let before = Self::leaf(span.backing.clone(), start..start + old.start)?;
+                    edited = before.concat(&edited)?;
+                }
+                if old.end != span.len() {
+                    let after = Self::leaf(span.backing.clone(), start + old.end..span.range.end)?;
+                    edited = edited.concat(&after)?;
+                }
+                Ok(Some(edited))
+            }
+            Node::Branch { left, right, .. } => {
+                let cut = left.len();
+                if old.end <= cut {
+                    left.splice_block(old, value)?
+                        .map(|edited| edited.concat(right))
+                        .transpose()
+                } else if old.start >= cut {
+                    right
+                        .splice_block(old.start - cut..old.end - cut, value)?
+                        .map(|edited| left.concat(&edited))
+                        .transpose()
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+    }
+
     pub(crate) fn from_text(mut text: &str) -> Result<Self, Error> {
         if !text.is_empty() && text.len() <= BLOCK_BYTES {
             return Self::block(text);

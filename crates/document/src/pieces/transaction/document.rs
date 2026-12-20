@@ -122,9 +122,7 @@ impl ResidentDocument {
             new: new.clone(),
         }]);
         let delta = edit_delta(&forward)?;
-        let (left, tail) = original.split(old.start)?;
-        let (_, right) = tail.split(removed)?;
-        let root = left.join(&Resident::from_text(value)?)?.join(&right)?;
+        let root = original.splice(old.clone(), value)?;
         let next = Arc::new(Entry {
             root,
             forward,

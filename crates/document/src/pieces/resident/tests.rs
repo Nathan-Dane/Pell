@@ -63,6 +63,7 @@ fn check(tree: &Resident) {
     match tree.0.as_deref().expect("nonempty fixture") {
         Node::Leaf(span) => {
             assert!((1..=BLOCK_BYTES).contains(&span.backing.len()));
+            assert!(!span.text().is_empty());
             assert_eq!(span.summary, span.text().encode_utf16().count() as u64);
         }
         Node::Branch { left, right, .. } => {
@@ -74,6 +75,96 @@ fn check(tree: &Resident) {
             check(right);
         }
     }
+}
+
+#[test]
+fn single_block_edits_match_flat_text_at_every_leaf_boundary() -> Result<(), Error> {
+    let blocks = ["é😀z", "水\r\n", "a🦀b", "ø末"];
+    let mut tree = Resident::default();
+    for block in blocks {
+        let (_, fragment) = Resident::from_text(&format!("前{block}"))?.split(3)?;
+        tree = tree.join(&fragment)?;
+    }
+    let original = blocks.concat();
+    let mut base = 0;
+    for block in blocks {
+        for start in 0..=block.len() {
+            for end in start..=block.len() {
+                if block.get(start..end).is_none() {
+                    continue;
+                }
+                let old = base + start..base + end;
+                let mut expected = original.clone();
+                expected.replace_range(old.clone(), "🌱é");
+                let edited = tree
+                    .splice_block(old.start as u64..old.end as u64, "🌱é")?
+                    .expect("one leaf including its edges");
+                check(&edited);
+                let chunks: Vec<_> = edited.chunks(0..edited.len())?.collect();
+                assert_eq!(chunks.concat(), expected);
+                assert!(
+                    edited
+                        .reverse_chunks(0..edited.len())?
+                        .eq(chunks.into_iter().rev())
+                );
+                for (byte, _) in expected.char_indices() {
+                    let units = expected[..byte].encode_utf16().count() as u64;
+                    assert_eq!(edited.byte_to_utf16(byte as u64)?, units);
+                    assert_eq!(edited.utf16_to_byte(units)?, byte as u64);
+                }
+            }
+        }
+        base += block.len();
+    }
+    assert!(tree.splice_block(2..10, "x")?.is_none());
+    assert!(tree.chunks(0..tree.len())?.eq(blocks));
+    Ok(())
+}
+
+#[test]
+fn repeated_seam_edits_balance_and_deletion_rejoins_original_span() -> Result<(), Error> {
+    let original = Resident::from_text("水😀")?;
+    let mut tree = original.clone();
+    for _ in 0..128 {
+        tree = tree.splice(3..3, "é")?;
+        check(&tree);
+    }
+    let restored = tree.splice(3..tree.len() - 4, "")?;
+    check(&restored);
+    assert!(restored.chunks(0..7)?.eq(["水😀"]));
+    assert!(Arc::ptr_eq(
+        &original.edge(true).expect("original").backing,
+        &restored.edge(true).expect("restored").backing
+    ));
+    Ok(())
+}
+
+#[test]
+fn whole_leaf_replacement_shares_siblings_along_the_path() -> Result<(), Error> {
+    let mut builder = Builder::default();
+    for block in ["a", "b", "c", "d", "e", "f", "g", "h"] {
+        builder.push(block)?;
+    }
+    let tree = builder.finish()?;
+    let edited = tree.splice(5..6, "😀")?;
+    check(&edited);
+    let (mut before, mut after) = (&tree, &edited);
+    for right in [true, false, true] {
+        let (a, b) = before.children();
+        let (x, y) = after.children();
+        let (old, shared) = if right { (a, x) } else { (b, y) };
+        assert!(Arc::ptr_eq(
+            old.0.as_ref().expect("old sibling"),
+            shared.0.as_ref().expect("shared sibling")
+        ));
+        (before, after) = if right { (b, y) } else { (a, x) };
+    }
+    assert_eq!(
+        edited.chunks(0..edited.len())?.collect::<String>(),
+        "abcde😀gh"
+    );
+    assert_eq!(tree.chunks(0..tree.len())?.collect::<String>(), "abcdefgh");
+    Ok(())
 }
 
 struct ShortReads<'a> {

@@ -111,6 +111,20 @@ fn replace_checked(
     text: &str,
     before_publish: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<Version> {
+    replace_with_writer(path, expected, text, write_stage, before_publish)
+}
+
+fn write_stage(stage: &mut impl Write, text: &str) -> io::Result<()> {
+    stage.write_all(text.as_bytes())
+}
+
+fn replace_with_writer(
+    path: &Path,
+    expected: &Version,
+    text: &str,
+    write: impl FnOnce(&mut tempfile::NamedTempFile, &str) -> io::Result<()>,
+    before_publish: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<Version> {
     validate_text(text)?;
     let dir = parent_path(path)?;
     if path != expected.path.as_path() {
@@ -127,7 +141,7 @@ fn replace_checked(
     if pell_file_metadata::metadata(stage.as_file())? != expected.security.as_ref() {
         return Err(ErrorKind::Unsupported.into());
     }
-    stage.write_all(text.as_bytes())?;
+    write(&mut stage, text)?;
     #[cfg(target_os = "macos")]
     preserve_mac_attributes(stage.as_file(), &captured.attributes)?;
     preserve_permissions(stage.as_file(), &captured.metadata)?;
@@ -183,7 +197,7 @@ fn publish_new(
     let _save = serialize()?;
     let parent = Arc::new(directory(dir)?);
     let mut stage = stage_in(dir)?;
-    stage.write_all(text.as_bytes())?;
+    write_stage(&mut stage, text)?;
     stage.as_file().sync_all()?;
     let version = staged_version(path, text, Arc::clone(&parent), &stage)?;
     before_publish(stage.path())?;
@@ -664,6 +678,98 @@ mod tests {
         assert_eq!(fs::read(path)?, b"theirs");
         assert_eq!(dir.path().read_dir()?.count(), 1);
         Ok(())
+    }
+
+    #[test]
+    fn interrupted_stage_write_resumes_without_losing_bytes() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().canonicalize()?.join("note.txt");
+        let before = create(&path, "original")?;
+        let text = "\u{feff}new\r\n日";
+        let after = replace_with_writer(
+            &path,
+            &before,
+            text,
+            |stage, text| {
+                let mut writer = ShortWriter {
+                    stage,
+                    calls: 0,
+                    fail: false,
+                };
+                write_stage(&mut writer, text)?;
+                assert!(writer.calls > 2);
+                Ok(())
+            },
+            |_| Ok(()),
+        )?;
+        assert_eq!(after.text(), text);
+        assert_eq!(fs::read(path)?, text.as_bytes());
+        Ok(())
+    }
+
+    struct ShortWriter<'a> {
+        stage: &'a mut tempfile::NamedTempFile,
+        calls: usize,
+        fail: bool,
+    }
+
+    impl Write for ShortWriter<'_> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.calls += 1;
+            match self.calls {
+                2 => Err(ErrorKind::Interrupted.into()),
+                3 if self.fail => Err(ErrorKind::StorageFull.into()),
+                _ => {
+                    let n = bytes.len().min(2);
+                    self.stage.write_all(&bytes[..n])?;
+                    Ok(n)
+                }
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.stage.flush()
+        }
+    }
+
+    #[test]
+    fn failed_stage_writes_and_late_errors_preserve_the_destination() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().canonicalize()?.join("note.txt");
+        let before = create(&path, "original")?;
+        let check_original = || -> io::Result<()> {
+            assert_eq!(fs::read(&path)?, b"original");
+            assert_eq!(probe(&path)?.file, before.file);
+            assert_eq!(dir.path().read_dir()?.count(), 1);
+            Ok(())
+        };
+        let error = replace_with_writer(
+            &path,
+            &before,
+            "replacement",
+            |stage, text| {
+                let mut writer = ShortWriter {
+                    stage,
+                    calls: 0,
+                    fail: true,
+                };
+                let result = write_stage(&mut writer, text);
+                assert_eq!(fs::read(stage.path())?, b"re");
+                result
+            },
+            |_| panic!("partial write reached publication"),
+        )
+        .expect_err("stage ran out of space");
+        assert_eq!(error.kind(), ErrorKind::StorageFull);
+        check_original()?;
+
+        let error = replace_checked(&path, &before, "replacement", |stage| {
+            assert_eq!(fs::read(stage)?, b"replacement");
+            Err(ErrorKind::TimedOut.into())
+        })
+        .expect_err("failure after sync");
+        assert_eq!(error.kind(), ErrorKind::TimedOut);
+        check_original()
     }
 
     #[test]

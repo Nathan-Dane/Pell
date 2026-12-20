@@ -202,7 +202,7 @@ mod tests {
     struct Stream {
         position: u64,
         fail_at: u64,
-        interrupt_once: bool,
+        interrupt_at: Option<u64>,
     }
 
     impl Seek for Stream {
@@ -217,7 +217,8 @@ mod tests {
 
     impl Read for Stream {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            if std::mem::take(&mut self.interrupt_once) {
+            if self.interrupt_at == Some(self.position) {
+                self.interrupt_at = None;
                 return Err(io::ErrorKind::Interrupted.into());
             }
             if self.position >= self.fail_at {
@@ -227,7 +228,9 @@ mod tests {
                 .len()
                 .min(7)
                 .min((self.fail_at - self.position) as usize);
-            buf[..n].fill(b'a');
+            for (i, byte) in buf[..n].iter_mut().enumerate() {
+                *byte = (self.position + i as u64) as u8;
+            }
             self.position += n as u64;
             Ok(n)
         }
@@ -238,29 +241,36 @@ mod tests {
         let mut source = Stream {
             position: 0,
             fail_at: 5,
-            interrupt_once: true,
+            interrupt_at: Some(5),
         };
         assert!(read_from(&mut source, 6, 4).is_err());
-        assert!(source.interrupt_once);
+        assert_eq!(source.interrupt_at, Some(5));
     }
 
     #[test]
     fn short_reads_stop_within_budget_or_propagate_failure() -> io::Result<()> {
         let offset = 1_u64 << 40;
-        for limit in [4096, 65536] {
+        for (limit, interrupt_after) in [(4096, 0), (65536, 7)] {
             let mut source = Stream {
                 position: 0,
                 fail_at: offset + limit as u64 + 3,
-                interrupt_once: true,
+                interrupt_at: Some(offset + interrupt_after),
             };
             let page = read_from(&mut source, offset, limit)?;
-            assert!(!source.interrupt_once);
+            assert_eq!(source.interrupt_at, None);
             assert_eq!(source.position, source.fail_at);
             assert_eq!(page.next_offset(), Some(offset + limit as u64));
-            assert_eq!(page.bytes, vec![b'a'; limit]);
+            assert!(
+                page.bytes
+                    .iter()
+                    .copied()
+                    .eq((0..=u8::MAX).cycle().take(limit))
+            );
 
             source.fail_at = offset + 13;
+            source.interrupt_at = Some(offset + 7);
             let error = read_from(&mut source, offset, limit).expect_err("read failure");
+            assert_eq!(source.interrupt_at, None);
             assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         }
         Ok(())

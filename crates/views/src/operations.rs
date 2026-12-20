@@ -488,6 +488,38 @@ fn canceled_save_as_picker_errors_and_open_never_capture_a_draft() {
 }
 
 #[test]
+fn composition_started_after_picker_creation_blocks_save_as_and_open_delivery() {
+    use crate::presentation::files::DRAFT_CAPTURES;
+
+    let mut p = Presenter::untitled();
+    let source = FileSource::Document(&p);
+    DRAFT_CAPTURES.set(0);
+    let save = Picker::start(1, source, true).expect("save as");
+    let selected = || Ok::<_, ()>(Some("note".into()));
+    let delivery = Picker::start(2, source, false)
+        .expect("open")
+        .picked(2, source, selected())
+        .expect("current picker")
+        .expect("open job")
+        .execute(Files {
+            inspect: |_| Inspection::new(|_| Err(ReadError::Failed)),
+            save_new: |_, _| unreachable!(),
+            checked: None,
+        });
+
+    p.mark_source(&p.source_input().expect("input"), None, "日", None)
+        .expect("preedit");
+    let current = FileSource::Document(&p);
+    assert!(save.picked(1, current, selected()).is_none());
+    assert!(
+        delivery
+            .finish(2, Some(Path::new("note")), current)
+            .is_none()
+    );
+    assert_eq!(DRAFT_CAPTURES.get(), 0);
+}
+
+#[test]
 fn checked_writes_only_materialize_the_draft_for_review() {
     use crate::presentation::files::DRAFT_CAPTURES;
 

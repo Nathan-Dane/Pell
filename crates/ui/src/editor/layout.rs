@@ -411,7 +411,22 @@ impl Layout {
         editor: &Editor,
         window: &Window,
     ) -> Option<Self> {
-        let bounds = editor.bounds?;
+        Some(Self::for_interaction_in(
+            presenter,
+            input,
+            editor.bounds?,
+            editor,
+            window,
+        ))
+    }
+
+    pub(super) fn for_interaction_in(
+        presenter: &Presenter,
+        input: &SourceCapture,
+        bounds: Bounds<Pixels>,
+        editor: &Editor,
+        window: &Window,
+    ) -> Self {
         // Events can arrive between paints. Only reuse exact rows, never their placement.
         let reused = editor
             .measured
@@ -424,7 +439,7 @@ impl Layout {
             || presenter.source_input().expect("active source"),
             |full| RowMetrics::measure(full, window),
         );
-        Some(Self::for_editor(input, bounds, editor, window, rows))
+        Self::for_editor(input, bounds, editor, window, rows)
     }
 
     fn matches_viewport(
@@ -434,21 +449,6 @@ impl Layout {
         offset: Point<Pixels>,
     ) -> bool {
         self.bounds == bounds && self.insets == insets && self.offset == offset
-    }
-
-    pub fn new(
-        input: &SourceInput,
-        bounds: Bounds<Pixels>,
-        editor: &Editor,
-        window: &Window,
-    ) -> Self {
-        Self::for_editor(
-            input,
-            bounds,
-            editor,
-            window,
-            RowMetrics::measure(input, window),
-        )
     }
 
     fn for_editor(
@@ -883,6 +883,55 @@ mod tests {
         );
         assert!(Rc::ptr_eq(&active, &rows));
         assert_eq!(value.as_deref(), Some("a\nb"));
+    }
+
+    #[test]
+    fn retired_selection_allows_fresh_placement_but_changed_text_requires_measurement() {
+        let mut p = Presenter::untitled();
+        let empty = p.source_capture().expect("active");
+        p.insert_source(&empty, None, "\n\n\n").expect("seed");
+        let painted = p.source_input().expect("paint");
+        let old = newline_layout(
+            &painted.text,
+            Bounds::new(Point::default(), size(px(100.), px(4. * HEIGHT))),
+        );
+        p.select_source_utf16(&painted, 2..2).expect("move");
+        let live = p.source_capture().expect("live");
+        assert!(p.source_window(&painted, 0..0, 0).is_err());
+        let exact = |input: &SourceCapture| {
+            same_rows(input, &painted, painted.binding()).then(|| old.rows.clone())
+        };
+        let (rows, _) = super::super::frame_content(
+            exact(&live),
+            false,
+            || panic!("placement needs no projection"),
+            |_| panic!("placement needs no measurement"),
+        );
+        let bounds = Bounds::new(point(px(8.), px(12.)), size(px(100.), px(HEIGHT)));
+        let placed = Layout::place(
+            &live,
+            bounds,
+            Insets::default(),
+            point(px(0.), px(HEIGHT)),
+            None,
+            Palette::for_scheme(crate::ColorScheme::Light),
+            rows,
+        );
+        assert!(Rc::ptr_eq(&placed.rows, &old.rows));
+        assert_eq!(placed.maximum.y, px(3. * HEIGHT));
+        let head = tracked_caret(true, &live).expect("tracked");
+        assert_eq!(placed.caret(head).top(), bounds.top() + px(HEIGHT));
+
+        p.insert_source(&live, None, "\n").expect("edit");
+        let edited = p.source_capture().expect("edited");
+        let (fresh, _) = super::super::frame_content(
+            exact(&edited),
+            false,
+            || p.source_input().expect("project"),
+            |full| newline_layout(&full.text, bounds).rows,
+        );
+        assert!(!Rc::ptr_eq(&fresh, &old.rows));
+        assert_eq!(fresh.len(), 5);
     }
 
     #[test]

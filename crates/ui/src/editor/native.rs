@@ -123,11 +123,12 @@ impl Native {
                 layout: frame.layout.clone(),
             });
         }
-        let input = presenter.source_input()?;
+        let input = presenter.source_capture()?;
+        let layout = Layout::for_interaction_in(presenter, &input, bounds, editor, window);
         Some(Geometry {
             presenter,
-            input: (*input).clone(),
-            layout: Rc::new(Layout::new(&input, bounds, editor, window)),
+            input,
+            layout: Rc::new(layout),
         })
     }
 }

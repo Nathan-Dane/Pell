@@ -95,6 +95,23 @@ fn repeated_placement_and_hits_follow_run_order_after_replacement() {
 }
 
 #[test]
+fn early_columns_leave_the_cached_row_alone() {
+    let layout = layout(vec![
+        line(1025., |i| (i, i as f32)),
+        line(1025., |i| (i, (i % 2) as f32)),
+    ]);
+    // At local x zero every group overlaps, including the one-glyph tail.
+    let start = LEN + 2;
+    assert_eq!(layout.closest(1, px(-40.)), start);
+    for _ in 0..4 {
+        assert_eq!(layout.position(1).x, px(-39.));
+    }
+    let entry = layout.rows.glyphs.0.borrow();
+    assert_eq!(entry.row, 1);
+    assert!(entry.groups.is_some());
+}
+
+#[test]
 fn first_group_wins_rounded_and_infinite_distance_ties() {
     let rounded = line(2., |i| (i, if i < 256 { 0. } else { 1. }));
     let overflow = line(-f32::MAX, |i| (i, -f32::MAX));

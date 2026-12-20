@@ -38,7 +38,9 @@ impl Entry {
 
 impl Cache {
     pub(super) fn x_for_index(&self, row: usize, line: &LineLayout, column: usize) -> Pixels {
-        if column == 0 || line.len < MIN_LENGTH {
+        // Early columns usually need only a few stops. They shouldn't
+        // build an index or evict another row's groups.
+        if column < GROUP_SIZE || line.len < MIN_LENGTH {
             return line.x_for_index(column);
         }
         let mut entry = self.0.borrow_mut();
@@ -63,6 +65,8 @@ impl Cache {
         if line.len >= MIN_LENGTH
             && f32::from(x).is_finite()
             && let Some(groups) = self.0.borrow_mut().groups(row, line, true)
+            // If every interval contains x, filtering cannot skip a glyph.
+            && groups.iter().any(|g| x < g.min_x || x > g.max_x)
         {
             // Both extrema are real stops. Compare distances in Pixels just
             // like nearest: subtraction can round distinct distances to a tie

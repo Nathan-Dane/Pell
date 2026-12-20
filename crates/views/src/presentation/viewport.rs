@@ -1,4 +1,4 @@
-use super::{Anchor, Presenter, Rejection, Snapshot, SourceInput, Zoom};
+use super::{Anchor, Presenter, Rejection, Snapshot, SourceCapture, SourceInput, Zoom};
 
 /// Native geometry survives a revision, but must be restored on reattachment.
 #[derive(Clone, Copy)]
@@ -15,7 +15,7 @@ impl SourceBinding {
 }
 
 impl Presenter {
-    pub fn zoom_source(&mut self, input: &SourceInput, zoom: Zoom) -> Result<(), Rejection> {
+    pub fn zoom_source(&mut self, input: &SourceCapture, zoom: Zoom) -> Result<(), Rejection> {
         let editor = self.checked_editor(input)?;
         let session = &editor.session.actions;
         let pane = &mut editor.pane.source;

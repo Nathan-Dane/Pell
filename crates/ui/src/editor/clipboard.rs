@@ -1,4 +1,4 @@
-use super::{Host, Screen, SourceInput};
+use super::{Host, Screen, SourceCapture};
 use gpui::{AppContext, Context, Window};
 use pell_platform::{Clipboard, ClipboardError};
 use pell_views::presentation::{ClipboardCommand, ClipboardReply, ClipboardRequest};
@@ -46,7 +46,7 @@ fn exchange(clipboard: Clipboard, request: &ClipboardRequest) -> ClipboardReply 
 impl Host {
     pub(super) fn clipboard(
         &mut self,
-        input: &SourceInput,
+        input: &SourceCapture,
         command: ClipboardCommand,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -84,14 +84,9 @@ impl Host {
                     return;
                 }
                 host.editor.clipboard = None;
-                let Some(before) = host.input(window) else {
-                    return;
-                };
-                let Screen::Example(presenter) = &mut host.screen else {
-                    return;
-                };
-                let _ = presenter.finish_clipboard(request, reply);
-                host.notify_input(&before, window, cx);
+                host.update_input(window, cx, |presenter, _| {
+                    let _ = presenter.finish_clipboard(request, reply);
+                });
             });
         })
         .detach();

@@ -188,7 +188,7 @@ fn launch(
             && let Some(decision) = pell_views::operations::Decision::at_launch(presenter)
         {
             host.show_confirmation(decision, window, cx);
-        } else if matches!(&host.screen, Screen::Example(presenter) if presenter.source_input().is_some())
+        } else if matches!(&host.screen, Screen::Example(presenter) if presenter.source_capture().is_some())
         {
             host.focus_editor(window, cx);
         }
@@ -630,13 +630,13 @@ impl Host {
         }
         self.end_input(window, cx);
         if let Screen::Example(presenter) = &mut self.screen {
-            let before = presenter.source_input();
+            let before = presenter.source_capture();
             presenter.activate(intent);
             if !presenter.is_editable() {
                 cx.notify();
                 return;
             }
-            let after = presenter.source_input();
+            let after = presenter.source_capture();
             if let (Some(before), Some(after)) = (&before, &after) {
                 self.editor.reveal_change(before, after);
             }

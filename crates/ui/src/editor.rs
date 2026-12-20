@@ -13,8 +13,8 @@ use gpui::{
 use layout::Layout;
 use native::Native;
 use pell_views::presentation::{
-    Affinity, Anchor, Direction, Presenter, Selection, SourceCommand, SourceInput, Zoom,
-    source_rows,
+    Affinity, Anchor, Direction, Presenter, Selection, SourceCapture, SourceChange, SourceCommand,
+    SourceInput, Zoom, source_rows,
 };
 
 #[derive(Default)]
@@ -51,6 +51,17 @@ fn zoom_key(zoom: Zoom, key: &str) -> Option<Zoom> {
 
 fn line_height(zoom: Zoom) -> Pixels {
     px(pell_design::SOURCE_LINE_HEIGHT * zoom.factor())
+}
+
+// Return whether to reveal even if nothing moved, as for a stationary Home or End.
+fn dispatch_key_command(
+    presenter: &mut Presenter,
+    input: &SourceCapture,
+    command: SourceCommand,
+) -> bool {
+    use SourceCommand::{DocumentEdge, LineEdge, Move};
+    let movement = matches!(command, LineEdge(..) | DocumentEdge(..) | Move(..));
+    presenter.source_command(input, command).is_ok() && movement
 }
 
 impl Editor {
@@ -122,14 +133,17 @@ impl Editor {
         window.is_window_active() && self.focus.is_focused(window)
     }
 
-    pub(super) fn reveal_change(&mut self, before: &SourceInput, after: &SourceInput) {
-        if before.text != after.text
-            || before.selection != after.selection
-            || before.marked != after.marked
-        {
+    pub(super) fn reveal_change(
+        &mut self,
+        before: &SourceCapture,
+        after: &SourceCapture,
+    ) -> SourceChange {
+        let change = after.change_from(before);
+        if change != SourceChange::Unchanged {
             self.clipboard = None;
             self.track_caret = true;
         }
+        change
     }
 
     pub fn render(
@@ -324,34 +338,42 @@ impl Host {
         self.editor.clipboard = None;
         native::retire(&mut self.editor.handler, || {
             if let Screen::Example(presenter) = &mut self.screen
-                && let Some(input) = presenter.source_input()
+                && let Some(input) = presenter.source_capture()
             {
                 presenter
                     .cancel_source(&input)
                     .expect("current source input");
-                self.editor.track_caret |= input.marked.is_some();
+                self.editor.track_caret |= input.is_marked();
                 cx.notify();
             }
         });
     }
 
-    fn input(&self, window: &Window) -> Option<SourceInput> {
+    fn input_presenter(&self, window: &Window) -> Option<&Presenter> {
         let Screen::Example(presenter) = &self.screen else {
             return None;
         };
         if self.panel.is_some() || self.dialog.is_some() || !self.editor.active(window) {
             return None;
         }
-        presenter.source_input()
+        Some(presenter)
+    }
+
+    fn input(&self, window: &Window) -> Option<SourceInput> {
+        self.input_presenter(window)?.source_input()
+    }
+
+    fn capture(&self, window: &Window) -> Option<SourceCapture> {
+        self.input_presenter(window)?.source_capture()
     }
 
     fn update_input(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-        change: impl FnOnce(&mut Presenter, &SourceInput),
+        change: impl FnOnce(&mut Presenter, &SourceCapture),
     ) {
-        let Some(input) = self.input(window) else {
+        let Some(input) = self.capture(window) else {
             return;
         };
         let Screen::Example(presenter) = &mut self.screen else {
@@ -361,15 +383,14 @@ impl Host {
         self.notify_input(&input, window, cx);
     }
 
-    fn notify_input(&mut self, input: &SourceInput, window: &mut Window, cx: &mut Context<Self>) {
+    fn notify_input(&mut self, input: &SourceCapture, window: &mut Window, cx: &mut Context<Self>) {
         self.editor.preferred_x = None;
         self.press = None;
-        if let Some(after) = self.input(window) {
-            self.editor.reveal_change(input, &after);
-            if after.text != input.text || after.marked != input.marked {
-                window.notify_text_input_changed(&self.editor.focus);
-            } else if after.selection != input.selection {
-                window.notify_text_selection_changed(&self.editor.focus);
+        if let Some(after) = self.capture(window) {
+            match self.editor.reveal_change(input, &after) {
+                SourceChange::Text => window.notify_text_input_changed(&self.editor.focus),
+                SourceChange::Selection => window.notify_text_selection_changed(&self.editor.focus),
+                SourceChange::Unchanged => {}
             }
         }
         // A refused edit may still have changed the status.
@@ -457,7 +478,11 @@ impl Host {
     fn move_to(&mut self, byte: usize, extend: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.update_input(window, cx, |p, input| {
             let head = at(byte);
-            let anchor = if extend { input.selection.anchor } else { head };
+            let anchor = if extend {
+                input.selection().anchor
+            } else {
+                head
+            };
             let _ = p.select_source(input, Selection { anchor, head });
         });
     }
@@ -477,7 +502,7 @@ impl Host {
         if mods.alt {
             return;
         }
-        let Some(input) = self.input(window) else {
+        let Some(input) = self.capture(window) else {
             return;
         };
         let shortcut = if cfg!(target_os = "macos") {
@@ -487,7 +512,7 @@ impl Host {
         };
         if shortcut
             && !mods.shift
-            && input.marked.is_none()
+            && !input.is_marked()
             && let Some(command) = clipboard::shortcut(&key.key)
         {
             self.clipboard(&input, command, window, cx);
@@ -495,11 +520,11 @@ impl Host {
             cx.stop_propagation();
             return;
         }
-        if input.marked.is_some() {
+        if input.is_marked() {
             return;
         }
-        if shortcut && let Some(zoom) = zoom_key(input.viewport.zoom, &key.key) {
-            if zoom != input.viewport.zoom
+        if shortcut && let Some(zoom) = zoom_key(input.viewport().zoom, &key.key) {
+            if zoom != input.viewport().zoom
                 && let Screen::Example(presenter) = &mut self.screen
                 && presenter.zoom_source(&input, zoom).is_ok()
             {
@@ -538,6 +563,9 @@ impl Host {
                     let Some(bounds) = self.editor.bounds else {
                         return;
                     };
+                    let Some(input) = self.input(window) else {
+                        return;
+                    };
                     let mut layout = Layout::new(&input, bounds, &self.editor, window);
                     let (byte, column, page_y) = layout.vertical(
                         input.selection.head.byte,
@@ -564,13 +592,12 @@ impl Host {
         } else {
             return;
         };
-        let reveal = matches!(command, LineEdge(..) | DocumentEdge(..) | Move(..));
-        let mut accepted = false;
-        self.update_input(window, cx, |p, input| {
-            accepted = p.source_command(input, command).is_ok();
-        });
-        // Even a stationary Home or End must recover a scrolled-away caret.
-        self.editor.track_caret |= accepted && reveal;
+        let Screen::Example(presenter) = &mut self.screen else {
+            return;
+        };
+        let reveal = dispatch_key_command(presenter, &input, command);
+        self.notify_input(&input, window, cx);
+        self.editor.track_caret |= reveal;
         window.prevent_default();
         cx.stop_propagation();
     }
@@ -579,6 +606,23 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stationary_movement_reveals_the_caret_only_for_a_live_target() {
+        let mut presenter = Presenter::untitled();
+        let before = presenter.source_capture().expect("source");
+        let home = || SourceCommand::DocumentEdge(Direction::Previous, false);
+        assert!(dispatch_key_command(&mut presenter, &before, home()));
+        let after = presenter.source_capture().expect("source");
+        assert_eq!(after.change_from(&before), SourceChange::Unchanged);
+        assert!(!dispatch_key_command(&mut presenter, &before, home()));
+        assert!(!dispatch_key_command(
+            &mut presenter,
+            &after,
+            SourceCommand::Newline
+        ));
+        assert_eq!(presenter.source_input().expect("source").text, "\n");
+    }
 
     #[test]
     fn accessible_runs_expose_hard_breaks_and_keep_directed_positions() {

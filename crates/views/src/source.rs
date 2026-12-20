@@ -58,13 +58,17 @@ pub struct Composition(Arc<Target>);
 
 pub struct Preedit {
     composition: Composition,
-    text: String,
+    text: Arc<str>,
     selection: Selection,
 }
 
 impl Preedit {
     pub fn text(&self) -> &str {
         &self.text
+    }
+
+    pub(crate) fn shared_text(&self) -> Arc<str> {
+        self.text.clone()
     }
 
     /// Directed UTF-8 byte offsets relative to the marked text.
@@ -202,7 +206,7 @@ impl Pane {
         let composition = Composition(Arc::new(target.clone()));
         self.preedit = Some(Preedit {
             composition: composition.clone(),
-            text: String::new(),
+            text: Arc::default(),
             selection: Selection::caret(Anchor {
                 byte: 0,
                 affinity: Affinity::After,
@@ -236,7 +240,9 @@ impl Pane {
         {
             return Err(Rejection::InvalidRange);
         }
-        text.clone_into(&mut mark.text);
+        if mark.text.as_ref() != text {
+            mark.text = Arc::from(text);
+        }
         mark.selection = selection.normalized();
         Ok(())
     }

@@ -294,6 +294,34 @@ fn paste_uses_the_live_budget_and_expires_when_selection_direction_changes() {
 }
 
 #[test]
+fn compact_clipboard_capture_expires_on_blur_with_unchanged_text_and_selection() {
+    let mut p = Presenter::untitled();
+    p.replace_source(&input(&p), "🌱").expect("seed");
+    p.source_command(&input(&p), SelectAll).expect("select");
+    let selection = p.source_capture().expect("source");
+    let cut = p
+        .begin_clipboard(&selection, Cut)
+        .expect("cut")
+        .expect("write");
+    assert_eq!(cut.write(), Some("🌱"));
+    p.cancel_source(&selection).expect("blur");
+    let fresh = p.source_capture().expect("refocus");
+    assert_eq!(fresh.selection(), selection.selection());
+    assert_eq!(
+        p.finish_clipboard(cut, ClipboardReply::Written("🌱".into())),
+        Err(CommandError::Rejected(Rejection::Stale))
+    );
+    assert_eq!(input(&p).text, "🌱");
+    let paste = p
+        .begin_clipboard(&fresh, Paste)
+        .expect("paste")
+        .expect("read");
+    p.finish_clipboard(paste, ClipboardReply::Read("a".into()))
+        .expect("live paste");
+    assert_eq!(input(&p).text, "a");
+}
+
+#[test]
 fn failed_write_with_identical_old_text_and_late_cut_never_delete() {
     let mut p = Presenter::untitled();
     let value = "é\r\n🌱";

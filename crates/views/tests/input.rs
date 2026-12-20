@@ -7,7 +7,7 @@ use pell_views::{
         Direction::{Next, Previous},
         Presenter,
         Rejection::{InvalidRange, RawControl, Stale, TooLarge},
-        Selection,
+        Selection, SourceCapture, SourceChange,
         SourceCommand::{Delete, Move, Newline, Redo, SelectAll, Undo},
         SourceInput,
         files::Opened,
@@ -23,6 +23,71 @@ fn source() -> Presenter {
 
 fn input(p: &Presenter) -> SourceInput {
     p.source_input().expect("active source")
+}
+
+fn capture(p: &Presenter) -> SourceCapture {
+    p.source_capture().expect("active source")
+}
+
+#[test]
+fn captures_distinguish_edits_selection_and_retired_targets() {
+    let mut p = Presenter::untitled();
+    let empty = capture(&p);
+    p.insert_source(&empty, None, "🌱a").expect("seed");
+    let typed = capture(&p);
+    assert_eq!(typed.change_from(&empty), SourceChange::Text);
+    let zoom = typed.viewport().zoom.larger();
+    p.zoom_source(&typed, zoom).expect("zoom");
+    let zoomed = capture(&p);
+    assert_eq!(zoomed.viewport().zoom, zoom);
+    assert_eq!(zoomed.change_from(&typed), SourceChange::Unchanged);
+    assert_eq!(p.select_source_utf16(&typed, 1..2), Err(InvalidRange));
+    assert_eq!(p.insert_source(&typed, None, "\0"), Err(RawControl));
+    assert_eq!(capture(&p).change_from(&typed), SourceChange::Unchanged);
+    p.select_source_utf16(&typed, 2..3).expect("select a");
+    let selected = capture(&p);
+    assert_eq!(selected.change_from(&typed), SourceChange::Selection);
+    let mut backwards = selected.selection();
+    std::mem::swap(&mut backwards.anchor, &mut backwards.head);
+    p.select_source(&selected, backwards).expect("reverse");
+    let reversed = capture(&p);
+    assert_eq!(reversed.change_from(&selected), SourceChange::Selection);
+    p.insert_source(&reversed, None, "a").expect("identical");
+    let same = capture(&p);
+    assert_eq!(same.change_from(&reversed), SourceChange::Unchanged);
+    assert_eq!(p.insert_source(&reversed, None, "!"), Err(Stale));
+    p.insert_source(&same, None, "b").expect("replace");
+    assert_eq!(capture(&p).change_from(&same), SourceChange::Text);
+    assert_eq!(input(&p).text, "🌱b");
+}
+
+#[test]
+fn captures_keep_exact_mark_text_and_check_native_selection_inside_it() {
+    let mut p = Presenter::untitled();
+    p.insert_source(&capture(&p), None, "🌱ab").expect("seed");
+    let original = capture(&p);
+    p.mark_source(&original, Some(2..3), "🌱あ", None)
+        .expect("start");
+    let first = capture(&p);
+    p.mark_source(&first, Some(2..5), "🌱い", None)
+        .expect("update");
+    let second = capture(&p);
+    assert_eq!(second.selection(), first.selection());
+    assert_eq!(second.change_from(&first), SourceChange::Text);
+    assert_eq!(p.unmark_source(&first), Err(Stale));
+    for range in [0..2, 3..4, 4..6] {
+        assert_eq!(p.select_source_utf16(&second, range), Err(InvalidRange));
+    }
+    p.select_source_utf16(&second, 4..5).expect("select い");
+    let selected = capture(&p);
+    assert_eq!(selected.change_from(&second), SourceChange::Selection);
+    assert_eq!(selected.selection(), input(&p).selection);
+    assert_eq!(input(&p).selected(), 8..11);
+    p.cancel_source(&selected).expect("cancel");
+    let cancelled = capture(&p);
+    assert_eq!(cancelled.change_from(&selected), SourceChange::Text);
+    assert_eq!(cancelled.change_from(&original), SourceChange::Unchanged);
+    assert_eq!(input(&p).text, "🌱ab");
 }
 
 #[test]

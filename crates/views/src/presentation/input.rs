@@ -6,7 +6,8 @@ use crate::source::Target;
 use pell_actions::HistoryCommand;
 use std::{ops::Range, sync::Arc};
 
-/// Capture when queuing input. Read again for every event, even before repaint.
+/// Full text for layout and native queries. Use [Presenter::source_capture]
+/// for commands. Read again for every event, even before repaint.
 /// Selection and mark offsets include transient text. The viewport always
 /// refers to committed UTF-8 bytes.
 #[derive(Clone)]
@@ -17,7 +18,60 @@ pub struct SourceInput {
     pub text: String,
     pub selection: Selection,
     pub marked: Option<Range<usize>>,
+    capture: SourceCapture,
+}
+
+// The full projection carries the same immutable command authority. Its public
+// display fields may be modified by the caller without retargeting an edit.
+impl std::ops::Deref for SourceInput {
+    type Target = SourceCapture;
+
+    fn deref(&self) -> &SourceCapture {
+        &self.capture
+    }
+}
+
+/// A single event's pane target and visible state, without committed text.
+#[derive(Clone)]
+pub struct SourceCapture {
     pub(super) target: Arc<Target>,
+    snapshot: super::Snapshot,
+    viewport: super::Viewport,
+    selection: Selection,
+    // Committed bytes covered by the mark, and their visible replacement.
+    mark: Option<(Range<usize>, Arc<str>)>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SourceChange {
+    Unchanged,
+    Selection,
+    Text,
+}
+
+impl SourceCapture {
+    pub fn viewport(&self) -> super::Viewport {
+        self.viewport
+    }
+
+    pub fn selection(&self) -> Selection {
+        self.selection
+    }
+
+    pub fn is_marked(&self) -> bool {
+        self.mark.is_some()
+    }
+
+    /// Target retirement and viewport changes alone do not change native text.
+    pub fn change_from(&self, before: &Self) -> SourceChange {
+        if self.snapshot != before.snapshot || self.mark != before.mark {
+            SourceChange::Text
+        } else if self.selection != before.selection {
+            SourceChange::Selection
+        } else {
+            SourceChange::Unchanged
+        }
+    }
 }
 
 pub enum SourceCommand {
@@ -73,22 +127,37 @@ impl SourceInput {
 }
 
 impl Editor {
-    pub(super) fn input(&self) -> Option<SourceInput> {
+    fn capture(&self) -> Option<SourceCapture> {
         let target = self.pane.active.clone()?;
-        let mut text = self.session.text();
+        let actions = &self.session.actions;
+        let viewport = self.pane.source.viewport(actions).ok()?;
         let mut selection = self.pane.source.selection();
-        let marked = self.pane.source.preedit(&self.session.actions).map(|mark| {
-            let a = selection.anchor.byte;
-            let b = selection.head.byte;
-            let start = a.min(b);
-            text.replace_range(start..a.max(b), mark.text());
+        let mark = self.pane.source.preedit(actions).map(|mark| {
+            let range = selection.range();
             selection = mark.selection();
-            selection.anchor.byte += start;
-            selection.head.byte += start;
-            start..start + mark.text().len()
+            selection.anchor.byte += range.start;
+            selection.head.byte += range.start;
+            (range, mark.shared_text())
+        });
+        Some(SourceCapture {
+            target,
+            snapshot: actions.snapshot(),
+            viewport,
+            selection,
+            mark,
+        })
+    }
+
+    pub(super) fn input(&self) -> Option<SourceInput> {
+        let capture = self.capture()?;
+        let mut text = self.session.text();
+        let marked = capture.mark.as_ref().map(|(range, value)| {
+            text.replace_range(range.clone(), value);
+            range.start..range.start + value.len()
         });
         Some(SourceInput {
-            viewport: self.pane.source.viewport(&self.session.actions).ok()?,
+            viewport: capture.viewport,
+            selection: capture.selection,
             binding: super::SourceBinding::new(self.view_target()),
             label: if self.session.saved.is_some() {
                 en::SAVED_EDITOR
@@ -99,11 +168,18 @@ impl Editor {
             } else {
                 en::EDITOR
             },
-            target,
+            capture,
             text,
-            selection,
             marked,
         })
+    }
+
+    fn committed_range(&self, utf16: Range<usize>) -> Result<Range<usize>, Rejection> {
+        if utf16.start > utf16.end {
+            return Err(Rejection::InvalidRange);
+        }
+        let text = self.session.actions.document().content();
+        Ok(text.utf16_to_byte(utf16.start)?..text.utf16_to_byte(utf16.end)?)
     }
 
     // Validate before moving the selection or starting a composition. A native
@@ -115,18 +191,15 @@ impl Editor {
     ) -> Result<Selection, Rejection> {
         let mut selection = self.pane.source.selection();
         if let Some(utf16) = utf16 {
-            let text = self.session.actions.document().content();
             if let Some(mark) = self.pane.source.preedit(&self.session.actions) {
                 // Only the prefix has the same offsets in both projections.
+                let text = self.session.actions.document().content();
                 let start = text.byte_to_utf16(selection.range().start)?;
                 if utf16 != (start..start + mark.text().encode_utf16().count()) {
                     return Err(Rejection::InvalidRange);
                 }
             } else {
-                if utf16.start > utf16.end {
-                    return Err(Rejection::InvalidRange);
-                }
-                let range = text.utf16_to_byte(utf16.start)?..text.utf16_to_byte(utf16.end)?;
+                let range = self.committed_range(utf16)?;
                 if range != selection.range() {
                     selection = Selection {
                         anchor: anchor(range.start),
@@ -153,6 +226,15 @@ impl Editor {
 }
 
 impl Presenter {
+    /// Capture the current source for one command, even before the next paint.
+    /// The target expires on selection, composition, focus or document changes.
+    pub fn source_capture(&self) -> Option<SourceCapture> {
+        let Model::Editor(editor) = &self.0 else {
+            return None;
+        };
+        editor.capture()
+    }
+
     pub fn source_input(&self) -> Option<SourceInput> {
         let Model::Editor(editor) = &self.0 else {
             return None;
@@ -160,7 +242,10 @@ impl Presenter {
         editor.input()
     }
 
-    pub(super) fn checked_editor(&mut self, input: &SourceInput) -> Result<&mut Editor, Rejection> {
+    pub(super) fn checked_editor(
+        &mut self,
+        input: &SourceCapture,
+    ) -> Result<&mut Editor, Rejection> {
         self.checked_target(&input.target)
     }
 
@@ -180,33 +265,59 @@ impl Presenter {
         Ok(editor)
     }
 
+    /// Native selection coordinates include preedit. A live mark confines
+    /// both endpoints to the mark itself.
+    pub fn select_source_utf16(
+        &mut self,
+        input: &SourceCapture,
+        utf16: Range<usize>,
+    ) -> Result<(), Rejection> {
+        let editor = self.checked_editor(input)?;
+        let range = if let Some((covered, mark)) = &input.mark {
+            let prefix = editor
+                .session
+                .actions
+                .document()
+                .content()
+                .byte_to_utf16(covered.start)?;
+            let local = |offset: usize| offset.checked_sub(prefix).ok_or(Rejection::InvalidRange);
+            let range = bytes(mark, local(utf16.start)?..local(utf16.end)?)?;
+            covered.start + range.start..covered.start + range.end
+        } else {
+            editor.committed_range(utf16)?
+        };
+        self.select_source(
+            input,
+            Selection {
+                anchor: anchor(range.start),
+                head: anchor(range.end),
+            },
+        )
+    }
+
     pub fn select_source(
         &mut self,
-        input: &SourceInput,
+        input: &SourceCapture,
         selection: Selection,
     ) -> Result<(), Rejection> {
         let editor = self.checked_editor(input)?;
         if let Some(composition) = &editor.pane.composition {
-            let start = editor.pane.source.selection().range().start;
+            let (covered, text) = input.mark.as_ref().ok_or(Rejection::Stale)?;
             let relative = |mut a: Anchor| {
-                a.byte = a.byte.checked_sub(start).ok_or(Rejection::InvalidRange)?;
+                a.byte = a
+                    .byte
+                    .checked_sub(covered.start)
+                    .ok_or(Rejection::InvalidRange)?;
                 Ok::<_, Rejection>(a)
             };
             let relative = Selection {
                 anchor: relative(selection.anchor)?,
                 head: relative(selection.head)?,
             };
-            let text = editor
-                .pane
-                .source
-                .preedit(&editor.session.actions)
-                .ok_or(Rejection::Stale)?
-                .text()
-                .to_owned();
             editor.pane.source.update_composition(
                 &editor.session.actions,
                 &composition.handle,
-                &text,
+                text,
                 relative,
             )?;
         } else {
@@ -221,7 +332,7 @@ impl Presenter {
 
     pub fn source_command(
         &mut self,
-        input: &SourceInput,
+        input: &SourceCapture,
         command: SourceCommand,
     ) -> Result<(), CommandError> {
         let editor = self.checked_editor(input)?;
@@ -299,7 +410,7 @@ impl Presenter {
     }
 
     /// Retire callbacks even if focus changed without a mark or a document edit.
-    pub fn cancel_source(&mut self, input: &SourceInput) -> Result<(), Rejection> {
+    pub fn cancel_source(&mut self, input: &SourceCapture) -> Result<(), Rejection> {
         let editor = self.checked_editor(input)?;
         editor.cancel_mark();
         editor.pane.refresh_target();
@@ -310,7 +421,7 @@ impl Presenter {
     /// relative to the incoming mark, including on subsequent updates.
     pub fn mark_source(
         &mut self,
-        input: &SourceInput,
+        input: &SourceCapture,
         range: Option<Range<usize>>,
         value: &str,
         selected: Option<Range<usize>>,
@@ -349,20 +460,19 @@ impl Presenter {
 
     /// Unmark accepts the live preedit. A previous explicit result has already
     /// retired it, so a following unmark cannot submit the text twice.
-    pub fn unmark_source(&mut self, input: &SourceInput) -> Result<(), Rejection> {
-        let editor = self.checked_editor(input)?;
-        let Some(mark) = editor.pane.source.preedit(&editor.session.actions) else {
+    pub fn unmark_source(&mut self, input: &SourceCapture) -> Result<(), Rejection> {
+        let Some((_, value)) = &input.mark else {
+            self.checked_editor(input)?;
             return Ok(());
         };
-        let value = mark.text().to_owned();
-        self.commit_source(&input.target, None, &value)
+        self.commit_source(&input.target, None, value)
     }
 
     /// Native empty results can mean IME cancellation even without a mark.
     /// Deletion uses an explicit command.
     pub fn insert_source(
         &mut self,
-        input: &SourceInput,
+        input: &SourceCapture,
         range: Option<Range<usize>>,
         value: &str,
     ) -> Result<(), Rejection> {
@@ -376,7 +486,7 @@ impl Presenter {
         self.commit_source(&input.target, range, value)
     }
 
-    pub fn replace_source(&mut self, input: &SourceInput, value: &str) -> Result<(), Rejection> {
+    pub fn replace_source(&mut self, input: &SourceCapture, value: &str) -> Result<(), Rejection> {
         self.commit_source(&input.target, None, value)
     }
 

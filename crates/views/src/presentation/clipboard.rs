@@ -1,4 +1,4 @@
-use super::{CommandError, Presenter, Rejection, SourceInput, en};
+use super::{CommandError, Presenter, Rejection, SourceCapture, en};
 use crate::source::Target;
 use pell_navigation::grapheme;
 use std::sync::Arc;
@@ -45,7 +45,7 @@ fn ambiguous(text: &str) -> bool {
 impl Presenter {
     pub fn begin_clipboard(
         &mut self,
-        input: &SourceInput,
+        input: &SourceCapture,
         command: ClipboardCommand,
     ) -> Result<Option<ClipboardRequest>, CommandError> {
         let editor = self.checked_editor(input)?;

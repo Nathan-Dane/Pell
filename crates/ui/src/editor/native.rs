@@ -1,4 +1,4 @@
-use super::{Host, Layout, Presenter, Selection, SourceInput, at};
+use super::{Host, Layout, Presenter, SourceCapture, SourceInput};
 use gpui::{
     Bounds, Context, EntityId, EntityInputHandler, Pixels, Point, UTF16Selection, WeakEntity,
     Window,
@@ -40,7 +40,7 @@ impl Native {
         &self,
         window: &mut Window,
         cx: &mut Context<Self>,
-        change: impl FnOnce(&mut Presenter, &SourceInput),
+        change: impl FnOnce(&mut Presenter, &SourceCapture),
     ) {
         if self.host(window, cx).is_some() {
             let _ = self
@@ -64,7 +64,9 @@ impl Native {
 
 impl EntityInputHandler for Native {
     fn accepts_text_input(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        self.input(window, cx).is_some()
+        self.host(window, cx)
+            .and_then(|host| host.capture(window))
+            .is_some()
     }
 
     fn text_for_range(
@@ -104,15 +106,7 @@ impl EntityInputHandler for Native {
         cx: &mut Context<Self>,
     ) {
         self.update_input(window, cx, |p, input| {
-            if let Some(bytes) = input.byte_range(range) {
-                let _ = p.select_source(
-                    input,
-                    Selection {
-                        anchor: at(bytes.start),
-                        head: at(bytes.end),
-                    },
-                );
-            }
+            let _ = p.select_source_utf16(input, range);
         });
     }
 

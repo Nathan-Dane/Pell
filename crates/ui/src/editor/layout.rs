@@ -4,8 +4,8 @@ use super::{
 use crate::Palette;
 use crate::frame::{CLEAR, passive_clearance};
 use gpui::{
-    App, Bounds, ContentMask, LineLayout, Pixels, Point, TextAlign, TextRun, Window, fill, font,
-    point, px, rgb, size,
+    App, Bounds, ContentMask, DecorationRun, LineLayout, Pixels, Point, TextAlign, TextRun, Window,
+    fill, font, point, px, rgb, size,
 };
 
 use pell_views::presentation::{SourceBinding, SourceRow, source_rows};
@@ -88,6 +88,16 @@ fn row_style(input: &SourceInput, ink: u32, len: usize) -> (Pixels, TextRun) {
         strikethrough: None,
     };
     (px(14. * input.viewport.zoom.factor()), run)
+}
+
+fn row_decoration(source: SourceRow, ink: u32) -> DecorationRun {
+    DecorationRun {
+        len: u32::try_from(source.end - source.start).expect("bounded source row fits in u32"),
+        color: rgb(ink).into(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    }
 }
 
 pub(super) fn clamp_offset(offset: Point<Pixels>, maximum: Point<Pixels>) -> Point<Pixels> {
@@ -684,7 +694,7 @@ impl Layout {
                 window.paint_quad(fill(rect, rgb(self.palette.selection)));
             }
         }
-        self.paint_text(input, px(0.), window, cx);
+        self.paint_text(px(0.), window, cx);
         if let Some(mark) = &input.marked {
             for rect in self.rects(mark.clone()) {
                 window.paint_quad(fill(
@@ -711,41 +721,32 @@ impl Layout {
         visible_rows(self.bounds, first_top, self.height, self.rows.len())
     }
 
-    fn paint_text(
-        &self,
-        input: &SourceInput,
-        clearance: Pixels,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
+    fn paint_text(&self, clearance: Pixels, window: &mut Window, cx: &mut App) {
         let shift = point(px(0.), clearance);
         for i in self.paint_rows(clearance) {
-            let source = self.rows[i].source;
-            let text = &input.text[source.start..source.end];
-            let (font_size, run) = row_style(input, self.palette.ink, text.len());
-            window
-                .text_system()
-                .shape_line(text.into(), font_size, &[run], None)
+            let row = &self.rows[i];
+            row.line
                 .paint(
                     self.origin(i) + shift,
                     self.height,
                     TextAlign::Left,
                     None,
+                    &[row_decoration(row.source, self.palette.ink)],
                     window,
                     cx,
                 )
-                .expect("paint shaped sample line");
+                .expect("paint measured source row");
         }
     }
 
-    pub(super) fn paint_passive(&self, input: &SourceInput, window: &mut Window, cx: &mut App) {
+    pub(super) fn paint_passive(&self, window: &mut Window, cx: &mut App) {
         let shifted = Bounds::new(
             self.bounds.origin + point(px(0.), self.paint_clearance),
             self.bounds.size,
         );
         let bounds = self.bounds.intersect(&shifted);
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            self.paint_text(input, self.paint_clearance, window, cx);
+            self.paint_text(self.paint_clearance, window, cx);
         });
     }
 }
@@ -772,6 +773,24 @@ mod tests {
             height: px(HEIGHT),
             maximum: Point::default(),
             paint_clearance: px(0.),
+        }
+    }
+
+    #[test]
+    fn paint_decoration_matches_row_style_for_utf8_and_empty_rows() {
+        let input = Presenter::untitled().source_input().expect("source");
+        let text = "a\r\n中🦀\n";
+        for source in source_rows(text) {
+            let bytes = text[source.start..source.end].len();
+            for ink in [0x123456, 0xabcdef] {
+                let (_, run) = row_style(&input, ink, bytes);
+                let decoration = row_decoration(source, ink);
+                assert_eq!(decoration.len as usize, run.len);
+                assert_eq!(decoration.color, run.color);
+                assert_eq!(decoration.background_color, run.background_color);
+                assert_eq!(decoration.underline, run.underline);
+                assert_eq!(decoration.strikethrough, run.strikethrough);
+            }
         }
     }
 

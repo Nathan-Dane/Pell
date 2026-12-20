@@ -66,6 +66,11 @@ impl Version {
     pub fn text(&self) -> &str {
         &self.text
     }
+
+    /// Share the captured bytes without copying them or granting write authority.
+    pub fn shared_text(&self) -> Arc<str> {
+        Arc::clone(&self.text)
+    }
 }
 
 impl fmt::Debug for Version {

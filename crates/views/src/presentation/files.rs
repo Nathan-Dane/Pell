@@ -34,12 +34,17 @@ pub struct CheckedFiles {
 pub struct DiskVersion(Arc<DiskContents>);
 
 struct DiskContents {
-    text: String,
+    text: Arc<str>,
     token: Box<dyn Any + Send + Sync>,
 }
 
 impl DiskVersion {
     pub fn new(text: String, token: impl Any + Send + Sync) -> Self {
+        Self::from_shared_text(text.into(), token)
+    }
+
+    /// Each capture has its own identity even when the host reuses the same bytes.
+    pub fn from_shared_text(text: Arc<str>, token: impl Any + Send + Sync) -> Self {
         Self(Arc::new(DiskContents {
             text,
             token: Box::new(token),
@@ -57,6 +62,16 @@ impl DiskVersion {
     pub fn token<T: Any>(&self) -> Option<&T> {
         self.0.token.downcast_ref()
     }
+}
+
+#[test]
+fn shared_text_does_not_identify_a_capture() {
+    let text: Arc<str> = "\u{feff}note\r\n".into();
+    let first = DiskVersion::from_shared_text(Arc::clone(&text), ());
+    let second = DiskVersion::from_shared_text(text, ());
+    assert!(std::ptr::eq(first.text(), second.text()));
+    assert!(first.same_capture(&first.clone()));
+    assert!(!first.same_capture(&second));
 }
 
 pub struct FileDetails<'a> {

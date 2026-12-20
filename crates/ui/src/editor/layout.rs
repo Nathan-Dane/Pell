@@ -1,4 +1,6 @@
-use super::{Anchor, Editor, Insets, SourceInput, at, line_height};
+use super::{
+    Anchor, Editor, Insets, Presenter, SourceCapture, SourceChange, SourceInput, at, line_height,
+};
 use crate::Palette;
 use crate::frame::{CLEAR, passive_clearance};
 use gpui::{
@@ -7,7 +9,7 @@ use gpui::{
 };
 
 use pell_views::presentation::{SourceBinding, SourceRow, source_rows};
-use std::ops::Range;
+use std::{ops::Range, rc::Rc};
 
 // Include the trailing boundary in the same nearest-position comparison as
 // glyph origins. A click just inside the last glyph still belongs before it.
@@ -230,9 +232,91 @@ pub(super) struct Layout {
     paint_clearance: Pixels,
 }
 
+// Only a live canvas can publish its rows, after adopting the painted scroll
+// position. Keep the lightweight target, never the full source projection.
+pub(super) struct Measured {
+    pub layout: Rc<Layout>,
+    pub metrics: ReadingPosition,
+    pub reading: Anchor,
+    input: SourceCapture,
+    tracking: bool,
+    scale: f32,
+    text_system: Rc<gpui::WindowTextSystem>,
+}
+
+impl Measured {
+    pub fn new(
+        input: &SourceInput,
+        bounds: Bounds<Pixels>,
+        editor: &Editor,
+        window: &Window,
+    ) -> Self {
+        let layout = Rc::new(Layout::new(input, bounds, editor, window));
+        let (metrics, reading) = layout.reading_position(input.binding);
+        Self {
+            layout,
+            metrics,
+            reading,
+            input: (**input).clone(),
+            tracking: editor.track_caret,
+            scale: window.scale_factor(),
+            text_system: window.text_system().clone(),
+        }
+    }
+
+    pub fn reuse(
+        &self,
+        presenter: &Presenter,
+        bounds: Bounds<Pixels>,
+        editor: &Editor,
+        window: &Window,
+    ) -> Option<SourceCapture> {
+        let metrics = editor.offset_metrics?;
+        if self.scale != window.scale_factor()
+            || !Rc::ptr_eq(&self.text_system, window.text_system())
+            || self.tracking != editor.track_caret
+            || editor.bounds != Some(bounds)
+            || editor.displayed_offset != self.layout.offset
+            || editor.maximum != self.layout.maximum
+            || !self
+                .layout
+                .matches_viewport(bounds, editor.insets, editor.offset)
+            || !metrics.binding.same_binding(self.metrics.binding)
+            || metrics.height != self.metrics.height
+            || metrics.row != self.metrics.row
+            || metrics.row_top != self.metrics.row_top
+        {
+            return None;
+        }
+        live_capture(presenter, &self.input, self.reading)
+    }
+}
+
+fn live_capture(
+    presenter: &Presenter,
+    painted: &SourceCapture,
+    reading: Anchor,
+) -> Option<SourceCapture> {
+    presenter.source_window(painted, 0..0, 0).ok()?;
+    let live = presenter.source_capture()?;
+    let mut viewport = painted.viewport();
+    if !painted.is_marked() {
+        viewport.reading = reading;
+    }
+    (live.viewport() == viewport && live.change_from(painted) == SourceChange::Unchanged)
+        .then_some(live)
+}
+
 impl Layout {
-    // The sample is byte bounded. Shape the current projection even for queries
-    // between paints, using the same metrics for input, hit testing and drawing.
+    fn matches_viewport(
+        &self,
+        bounds: Bounds<Pixels>,
+        insets: Insets,
+        offset: Point<Pixels>,
+    ) -> bool {
+        self.bounds == bounds && self.insets == insets && self.offset == offset
+    }
+
     pub fn new(
         input: &SourceInput,
         bounds: Bounds<Pixels>,
@@ -610,6 +694,51 @@ mod tests {
             maximum: Point::default(),
             paint_clearance: px(0.),
         }
+    }
+
+    #[test]
+    fn painted_rows_require_the_adopted_viewport_and_live_target() {
+        let mut p = Presenter::untitled();
+        let initial = p.source_capture().expect("active");
+        p.insert_source(&initial, None, "a\nb").expect("seed");
+        let input = p.source_input().expect("paint");
+        let reading = at(2);
+        assert!(live_capture(&p, &input, reading).is_none());
+        p.remember_source_row(&input, reading).expect("adopt");
+        assert!(live_capture(&p, &input, reading).is_some());
+        let zoom = input.viewport.zoom;
+        p.zoom_source(&input, zoom.larger()).expect("zoom");
+        assert!(live_capture(&p, &input, reading).is_none());
+        p.zoom_source(&input, zoom).expect("reset");
+        p.select_source_utf16(&input, 0..0).expect("move");
+        let moved = p.source_capture().expect("moved");
+        p.select_source(&moved, input.selection).expect("return");
+        assert!(live_capture(&p, &input, reading).is_none());
+        let current = p.source_capture().expect("returned");
+        p.mark_source(&current, None, "中", None).expect("mark");
+        let mark = p.source_capture().expect("marked");
+        // A projected row inside preedit is never adopted as committed reading.
+        assert!(live_capture(&p, &mark, at(0)).is_some());
+        p.mark_source(&mark, None, "界", None).expect("replace");
+        assert!(live_capture(&p, &mark, at(0)).is_none());
+    }
+
+    #[test]
+    fn geometry_requires_the_same_origin_size_insets_and_scroll() {
+        let bounds = Bounds::new(Point::default(), size(px(80.), px(40.)));
+        let layout = newline_layout("\n", bounds);
+        let offset = layout.offset;
+        let mut insets = layout.insets;
+        assert!(layout.matches_viewport(bounds, insets, offset));
+        let mut changed = bounds;
+        changed.origin.x += px(1.);
+        assert!(!layout.matches_viewport(changed, insets, offset));
+        changed = bounds;
+        changed.size.height += px(1.);
+        assert!(!layout.matches_viewport(changed, insets, offset));
+        assert!(!layout.matches_viewport(bounds, insets, point(px(0.), px(1.))));
+        insets.above += px(1.);
+        assert!(!layout.matches_viewport(bounds, insets, offset));
     }
 
     #[test]

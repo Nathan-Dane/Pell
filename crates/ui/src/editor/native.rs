@@ -1,10 +1,10 @@
-use super::{Host, Layout, Presenter, SourceCapture, SourceInput};
+use super::{Host, Layout, Presenter, SourceCapture};
 use gpui::{
     Bounds, Context, EntityId, EntityInputHandler, Pixels, Point, UTF16Selection, WeakEntity,
     Window,
 };
 use pell_views::presentation::SourceWindow;
-use std::ops::Range;
+use std::{ops::Range, rc::Rc};
 
 // The platform may retain a handler after focus changes. Its entity identity
 // lasts for one focus interval, independently of frames and pane revisions.
@@ -33,6 +33,33 @@ fn read_text(
     let slice = presenter.source_window(&input, range, budget).ok()?;
     *actual = Some(slice.utf16_range);
     Some(slice.text)
+}
+
+struct Geometry<'a> {
+    presenter: &'a Presenter,
+    input: SourceCapture,
+    layout: Rc<Layout>,
+}
+
+// Empty windows resolve absolute endpoints without copying the selected text.
+fn endpoints(
+    p: &Presenter,
+    input: &SourceCapture,
+    range: &Range<usize>,
+) -> Option<(Range<usize>, SourceWindow)> {
+    if range.start > range.end {
+        return None;
+    }
+    let start = p.source_window(input, range.start..range.start, 0).ok()?;
+    let end = if range.is_empty() {
+        start.byte_range.start
+    } else {
+        p.source_window(input, range.end..range.end, 0)
+            .ok()?
+            .byte_range
+            .start
+    };
+    Some((start.byte_range.start..end, start))
 }
 
 impl Native {
@@ -66,16 +93,31 @@ impl Native {
         }
     }
 
-    fn layout(
+    fn layout<'a>(
         &self,
         window: &Window,
-        cx: &Context<Self>,
+        cx: &'a Context<Self>,
         bounds: Option<Bounds<Pixels>>,
-    ) -> Option<(SourceInput, Layout)> {
+    ) -> Option<Geometry<'a>> {
         let host = self.host(window, cx)?;
-        let input = host.input(window)?;
-        let layout = Layout::new(&input, bounds.or(host.editor.bounds)?, &host.editor, window);
-        Some((input, layout))
+        let presenter = host.input_presenter(window)?;
+        let editor = &host.editor;
+        let bounds = bounds.or(editor.bounds)?;
+        if let Some(frame) = &editor.measured
+            && let Some(input) = frame.reuse(presenter, bounds, editor, window)
+        {
+            return Some(Geometry {
+                presenter,
+                input,
+                layout: frame.layout.clone(),
+            });
+        }
+        let input = presenter.source_input()?;
+        Some(Geometry {
+            presenter,
+            input: (*input).clone(),
+            layout: Rc::new(Layout::new(&input, bounds, editor, window)),
+        })
     }
 }
 
@@ -172,25 +214,30 @@ impl EntityInputHandler for Native {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let (input, layout) = self.layout(window, cx, Some(bounds))?;
-        let bytes = input.byte_range(range)?;
+        let Geometry {
+            presenter,
+            input,
+            layout,
+        } = self.layout(window, cx, Some(bounds))?;
+        let (bytes, metadata) = endpoints(presenter, &input, &range)?;
+        let (anchor, head) = (metadata.anchor_utf16, metadata.head_utf16);
         // Windows asks for the selected range to position its candidate window.
         // Return the moving end even for a backwards or multiline selection.
-        if cfg!(windows) && bytes == input.selected() {
-            return Some(layout.caret(input.selection.head.byte));
+        if cfg!(windows) && range == (anchor.min(head)..anchor.max(head)) {
+            return Some(layout.caret(input.selection().head.byte));
         }
         // GPUI also probes the start of the mark on the caret's visual line.
         // A long preedit can scroll that position out of the viewport.
-        if let Some(mark) = &input.marked
-            && (bytes == *mark
-                || (bytes.is_empty()
-                    && mark.contains(&bytes.start)
-                    && (bytes.start == mark.start || layout.is_row_start(bytes.start))))
+        if let Some(mark) = metadata.marked_utf16
+            && (range == mark
+                || (range.is_empty()
+                    && mark.contains(&range.start)
+                    && (range.start == mark.start || layout.is_row_start(bytes.start))))
             && !layout
                 .content_bounds()
                 .intersects(&layout.caret(bytes.start))
         {
-            return Some(layout.caret(input.selection.head.byte));
+            return Some(layout.caret(input.selection().head.byte));
         }
         layout.visible_rects(bytes).next()
     }
@@ -202,13 +249,13 @@ impl EntityInputHandler for Native {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<Bounds<Pixels>> {
-        let Some((input, layout)) = self.layout(window, cx, Some(bounds)) else {
+        let Some(geometry) = self.layout(window, cx, Some(bounds)) else {
             return Vec::new();
         };
-        let Some(bytes) = input.byte_range(range) else {
+        let Some((bytes, _)) = endpoints(geometry.presenter, &geometry.input, &range) else {
             return Vec::new();
         };
-        layout.visible_rects(bytes).collect()
+        geometry.layout.visible_rects(bytes).collect()
     }
 
     fn character_index_for_point(
@@ -217,15 +264,42 @@ impl EntityInputHandler for Native {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<usize> {
-        let (input, layout) = self.layout(window, cx, None)?;
-        let byte = layout.hit(point)?;
-        Some(input.utf16_range(byte..byte)?.start)
+        let geometry = self.layout(window, cx, None)?;
+        let byte = geometry.layout.hit(point)?;
+        geometry
+            .presenter
+            .source_utf16_offset(&geometry.input, byte)
+            .ok()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_endpoints_match_projected_ranges_and_reject_retired_marks() {
+        let mut p = Presenter::untitled();
+        let empty = p.source_capture().expect("active");
+        p.insert_source(&empty, None, "øx🌊").expect("seed");
+        let input = p.source_capture().expect("typed");
+        p.mark_source(&input, Some(1..2), "🌱\n界", None)
+            .expect("mark");
+        let marked = p.source_input().expect("projection");
+        for start in 0..=8 {
+            for end in 0..=8 {
+                let range = start..end;
+                assert_eq!(
+                    endpoints(&p, &marked, &range).map(|(bytes, _)| bytes),
+                    marked.byte_range(range)
+                );
+            }
+        }
+        assert!(endpoints(&p, &marked, &(0..usize::MAX)).is_none());
+        p.mark_source(&marked, None, "🌊\n界", None)
+            .expect("update");
+        assert!(endpoints(&p, &marked, &(1..5)).is_none());
+    }
 
     #[test]
     fn actual_changes_only_for_exact_projected_utf16_reads() {

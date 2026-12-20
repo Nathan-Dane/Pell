@@ -10,7 +10,7 @@ use gpui::{
     MouseDownEvent, Pixels, Point, Role, ScrollEvent, Stateful, Window, canvas, div, prelude::*,
     px,
 };
-use layout::Layout;
+use layout::{Layout, Measured};
 use native::Native;
 use pell_views::presentation::{
     Affinity, Anchor, Direction, Presenter, Selection, SourceCapture, SourceChange, SourceCommand,
@@ -27,6 +27,7 @@ pub(super) struct SavedViewport {
 pub(super) struct Editor {
     focus: FocusHandle,
     handler: Option<gpui::Entity<Native>>,
+    measured: Option<Measured>,
     bounds: Option<Bounds<Pixels>>,
     offset: Point<Pixels>,
     displayed_offset: Point<Pixels>,
@@ -89,6 +90,7 @@ impl Editor {
         Self {
             focus,
             handler: None,
+            measured: None,
             bounds: None,
             offset: Default::default(),
             displayed_offset: Default::default(),
@@ -107,6 +109,7 @@ impl Editor {
         self.clipboard = None;
         self.preferred_x = None;
         self.handler = None;
+        self.measured = None;
         self.bounds = None;
         self.offset_metrics = None;
         self.maximum = Default::default();
@@ -116,6 +119,7 @@ impl Editor {
     }
 
     pub(super) fn exchange(&mut self, saved: &mut SavedViewport) {
+        self.measured = None;
         std::mem::swap(&mut self.offset, &mut saved.offset);
         std::mem::swap(&mut self.offset_metrics, &mut saved.metrics);
         std::mem::swap(&mut self.track_caret, &mut saved.follow);
@@ -173,11 +177,12 @@ impl Editor {
         let scale = window.scale_factor();
         let surface = canvas(
             move |bounds, window, cx| {
-                let layout = Layout::new(&input, bounds, &entity.read(cx).editor, window);
-                measured.get_or_init(|| layout);
-                (measured, entity, input)
+                let frame = Measured::new(&input, bounds, &entity.read(cx).editor, window);
+                measured.get_or_init(|| frame.layout.clone());
+                (frame, entity, input)
             },
-            move |bounds, (measured, entity, input), window, cx| {
+            move |bounds, (frame, entity, input), window, cx| {
+                let registered = handler.as_ref().map(|h| h.entity_id());
                 if let Some(handler) = handler {
                     window.handle_input(&focus, ElementInputHandler::new(bounds, handler), cx);
                 }
@@ -185,7 +190,7 @@ impl Editor {
                     drag::listen(&entity, window);
                 }
                 let editor = &entity.read(cx).editor;
-                let layout = measured.get().expect("canvas prepaint");
+                let layout = &frame.layout;
                 // Invalidation schedules a frame. Only request one when the
                 // registered editor's viewport actually moved or resized.
                 if editor.active(window)
@@ -195,7 +200,8 @@ impl Editor {
                 }
                 layout.paint(&input, editor.active(window), window, cx);
                 entity.update(cx, |host, _| {
-                    let (metrics, reading) = layout.reading_position(input.binding);
+                    host.editor.measured = None;
+                    let reading = frame.reading;
                     if input.marked.is_none()
                         && input.viewport.reading != reading
                         && let Screen::Example(presenter) = &mut host.screen
@@ -204,7 +210,13 @@ impl Editor {
                         return;
                     }
                     host.editor.bounds = Some(bounds);
-                    host.editor.adopt_offset(layout, metrics);
+                    host.editor.adopt_offset(&frame.layout, frame.metrics);
+                    if registered.is_some()
+                        && registered == host.editor.handler.as_ref().map(|h| h.entity_id())
+                        && host.input_presenter(window).is_some()
+                    {
+                        host.editor.measured = Some(frame);
+                    }
                 });
             },
         )
@@ -218,7 +230,13 @@ impl Editor {
             .aria_label(label)
             .aria_value(value.clone())
             .a11y_synthetic_children(move |builder| {
-                report_selection(builder, &value, selection, access.get(), scale)
+                report_selection(
+                    builder,
+                    &value,
+                    selection,
+                    access.get().map(AsRef::as_ref),
+                    scale,
+                )
             })
             .size_full()
             .cursor(CursorStyle::IBeam)
@@ -333,6 +351,7 @@ impl Host {
     }
 
     pub(super) fn end_input(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.editor.measured = None;
         self.editor.drag = None;
         self.editor.preferred_x = None;
         self.editor.clipboard = None;

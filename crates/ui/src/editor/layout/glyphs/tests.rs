@@ -112,6 +112,24 @@ fn early_columns_leave_the_cached_row_alone() {
 }
 
 #[test]
+fn early_columns_scale_with_line_length_and_one_outlier_does_not_force_filtering() {
+    let mut long = line(4096., |i| (i * 4, (i % 256) as f32));
+    long.len = LEN * 4;
+    let cache = super::Cache::default();
+    for column in [255, 256, 257, 1024] {
+        assert_eq!(
+            cache.x_for_index(0, &long, column),
+            long.x_for_index(column)
+        );
+    }
+    assert!(cache.0.borrow().groups.is_none());
+    let groups = super::build(&long);
+    // The final one-glyph group is the only one outside this point.
+    assert!(!super::worth_filtering(&groups, px(1.)));
+    assert!(super::worth_filtering(&groups, px(300.)));
+}
+
+#[test]
 fn first_group_wins_rounded_and_infinite_distance_ties() {
     let rounded = line(2., |i| (i, if i < 256 { 0. } else { 1. }));
     let overflow = line(-f32::MAX, |i| (i, -f32::MAX));

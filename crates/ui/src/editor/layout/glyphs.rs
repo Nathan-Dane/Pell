@@ -40,10 +40,13 @@ impl Cache {
     pub(super) fn x_for_index(&self, row: usize, line: &LineLayout, column: usize) -> Pixels {
         // Early columns usually need only a few stops. They shouldn't
         // build an index or evict another row's groups.
-        if column < GROUP_SIZE || line.len < MIN_LENGTH {
+        if line.len < MIN_LENGTH || column == 0 {
             return line.x_for_index(column);
         }
         let mut entry = self.0.borrow_mut();
+        if column < line.len / 4 && (entry.row != row || entry.groups.is_none()) {
+            return line.x_for_index(column);
+        }
         let Some(groups) = entry.groups(row, line, false) else {
             return line.x_for_index(column);
         };
@@ -65,8 +68,7 @@ impl Cache {
         if line.len >= MIN_LENGTH
             && f32::from(x).is_finite()
             && let Some(groups) = self.0.borrow_mut().groups(row, line, true)
-            // If every interval contains x, filtering cannot skip a glyph.
-            && groups.iter().any(|g| x < g.min_x || x > g.max_x)
+            && worth_filtering(groups, x)
         {
             // Both extrema are real stops. Compare distances in Pixels just
             // like nearest: subtraction can round distinct distances to a tie
@@ -84,6 +86,16 @@ impl Cache {
         let glyphs = line.runs.iter().flat_map(|run| &run.glyphs);
         nearest(source, x, line.width, glyphs.map(stop))
     }
+}
+
+// Each interval containing x must be scanned. Prefer the original walk
+// unless at least half of the groups could be skipped.
+fn worth_filtering(groups: &[Group], x: Pixels) -> bool {
+    groups
+        .iter()
+        .filter(|g| x < g.min_x || x > g.max_x)
+        .nth((groups.len() - 1) / 2)
+        .is_some()
 }
 
 struct Group {

@@ -425,10 +425,6 @@ impl Host {
         Some(presenter)
     }
 
-    fn input(&self, window: &Window) -> Option<SourceInput> {
-        self.input_presenter(window)?.source_input()
-    }
-
     fn capture(&self, window: &Window) -> Option<SourceCapture> {
         self.input_presenter(window)?.source_capture()
     }
@@ -536,21 +532,14 @@ impl Host {
         self.press = None;
         self.editor.drag = None;
         self.focus_control(&self.editor.focus, window, cx);
-        let Some(input) = self.input(window) else {
-            return;
-        };
-        let Some(bounds) = self.editor.bounds else {
-            return;
-        };
-        let Some(byte) = Layout::new(&input, bounds, &self.editor, window).hit(event.position)
-        else {
+        let Some(byte) = self.input_presenter(window).and_then(|presenter| {
+            let input = presenter.source_capture()?;
+            Layout::for_interaction(presenter, &input, &self.editor, window)?.hit(event.position)
+        }) else {
             return;
         };
         self.move_to(byte, event.modifiers.shift, window, cx);
-        self.editor.drag = self
-            .input(window)
-            .filter(|i| i.marked.is_none())
-            .map(drag::Drag::new);
+        self.editor.drag = self.capture(window).and_then(drag::Drag::new);
         // Keep the pressed row under the pointer until this becomes
         // either a completed click or an intentional drag.
         if self.editor.drag.is_some() {
@@ -585,7 +574,10 @@ impl Host {
         if mods.alt {
             return;
         }
-        let Some(input) = self.capture(window) else {
+        let Some(presenter) = self.input_presenter(window) else {
+            return;
+        };
+        let Some(input) = presenter.source_capture() else {
             return;
         };
         let shortcut = if cfg!(target_os = "macos") {
@@ -643,15 +635,13 @@ impl Host {
                 "delete" => Delete(Next),
                 "enter" => Newline,
                 "up" | "down" | "pageup" | "pagedown" => {
-                    let Some(bounds) = self.editor.bounds else {
+                    let Some(mut layout) =
+                        Layout::for_interaction(presenter, &input, &self.editor, window)
+                    else {
                         return;
                     };
-                    let Some(input) = self.input(window) else {
-                        return;
-                    };
-                    let mut layout = Layout::new(&input, bounds, &self.editor, window);
                     let (byte, column, page_y) = layout.vertical(
-                        input.selection.head.byte,
+                        input.selection().head.byte,
                         matches!(key.key.as_str(), "up" | "pageup"),
                         matches!(key.key.as_str(), "pageup" | "pagedown"),
                         self.editor.preferred_x,
@@ -659,7 +649,7 @@ impl Host {
                     self.move_to(byte, mods.shift, window, cx);
                     if let Some(y) = page_y {
                         layout.offset.y = y;
-                        let (metrics, _) = layout.reading_position(input.binding);
+                        let (metrics, _) = layout.reading_position(input.binding());
                         if self.editor.adopt_offset(&layout, metrics) {
                             window.invalidate_character_coordinates();
                         }

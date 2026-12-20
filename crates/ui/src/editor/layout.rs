@@ -308,23 +308,28 @@ pub(super) struct Measured {
 }
 
 impl Measured {
+    fn matches_window(&self, window: &Window) -> bool {
+        self.scale == window.scale_factor() && Rc::ptr_eq(&self.text_system, window.text_system())
+    }
+
+    fn exact_rows(&self, input: &SourceCapture) -> Option<Rc<RowMetrics>> {
+        same_rows(input, &self.input, self.metrics.binding).then(|| self.layout.rows.clone())
+    }
+
     pub fn reusable_rows(
         &self,
         presenter: &Presenter,
         input: &SourceCapture,
         window: &Window,
     ) -> Option<Rc<RowMetrics>> {
-        if self.scale != window.scale_factor()
-            || !Rc::ptr_eq(&self.text_system, window.text_system())
-        {
+        if !self.matches_window(window) {
             return None;
         }
-        if same_rows(input, &self.input, self.metrics.binding) {
-            return Some(self.layout.rows.clone());
-        }
-        self.layout
-            .rows
-            .splice(presenter, &self.input, input, row_shaper(input, window))
+        self.exact_rows(input).or_else(|| {
+            self.layout
+                .rows
+                .splice(presenter, &self.input, input, row_shaper(input, window))
+        })
     }
 
     pub fn new(
@@ -355,8 +360,7 @@ impl Measured {
         window: &Window,
     ) -> Option<SourceCapture> {
         let metrics = editor.offset_metrics?;
-        if self.scale != window.scale_factor()
-            || !Rc::ptr_eq(&self.text_system, window.text_system())
+        if !self.matches_window(window)
             || self.tracking != editor.track_caret
             || editor.bounds != Some(bounds)
             || editor.displayed_offset != self.layout.offset
@@ -399,6 +403,28 @@ fn live_capture(
 }
 
 impl Layout {
+    pub(super) fn for_interaction(
+        presenter: &Presenter,
+        input: &SourceCapture,
+        editor: &Editor,
+        window: &Window,
+    ) -> Option<Self> {
+        let bounds = editor.bounds?;
+        // Events can arrive between paints. Only reuse exact rows, never their placement.
+        let reused = editor
+            .measured
+            .as_ref()
+            .filter(|frame| frame.matches_window(window))
+            .and_then(|frame| frame.exact_rows(input));
+        let (rows, _) = super::frame_content(
+            reused,
+            false,
+            || presenter.source_input().expect("active source"),
+            |full| RowMetrics::measure(full, window),
+        );
+        Some(Self::for_editor(input, bounds, editor, window, rows))
+    }
+
     fn matches_viewport(
         &self,
         bounds: Bounds<Pixels>,
@@ -832,8 +858,13 @@ mod tests {
             |full| newline_layout(&full.text, Bounds::default()).rows,
         );
         assert!(value.is_none());
+        let painted = p.source_capture().expect("painted");
+        p.select_source_utf16(&painted, 0..0).expect("move");
+        let moved = p.source_capture().expect("moved");
+        p.remember_source_row(&moved, at(2)).expect("scroll");
+        let live = p.source_capture().expect("scrolled");
         let (warm, value) = super::super::frame_content(
-            Some(rows.clone()),
+            same_rows(&live, &painted, painted.binding()).then(|| rows.clone()),
             false,
             || panic!("reused rows need no text"),
             |_| panic!("unexpected measurement"),

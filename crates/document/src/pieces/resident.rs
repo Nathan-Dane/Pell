@@ -1,4 +1,5 @@
 use super::{Error, Node, Resident, Span, Storage};
+use std::io::{self, Read};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -37,27 +38,95 @@ impl Span<str> {
     }
 }
 
-impl Resident {
-    pub(crate) fn from_text(mut text: &str) -> Result<Self, Error> {
-        let mut blocks = Vec::with_capacity(text.len().div_ceil(BLOCK_BYTES));
-        while !text.is_empty() {
-            let (block, rest) = text.split_at(text.floor_char_boundary(BLOCK_BYTES));
-            let len = u64::try_from(block.len()).map_err(|_| Error::Overflow)?;
-            blocks.push(Self::leaf(Arc::from(block), 0..len)?);
-            text = rest;
+// Perfect subtrees in decreasing height order, one per set bit of the block count.
+#[derive(Default)]
+struct Builder {
+    pending: Vec<Resident>,
+}
+
+impl Builder {
+    fn push(&mut self, block: &str) -> Result<(), Error> {
+        let mut tree = Resident::block(block)?;
+        while let Some(left) = self.pending.last()
+            && left.height() == tree.height()
+        {
+            tree = Resident::branch(left, &tree)?;
+            self.pending.pop();
         }
-        Self::balanced(&blocks)
+        self.pending.push(tree);
+        Ok(())
     }
 
-    fn balanced(blocks: &[Self]) -> Result<Self, Error> {
-        match blocks {
-            [] => Ok(Self::default()),
-            [only] => Ok(only.clone()),
-            _ => {
-                let (left, right) = blocks.split_at(blocks.len() / 2);
-                Self::branch(&Self::balanced(left)?, &Self::balanced(right)?)
-            }
+    fn finish(mut self) -> Result<Resident, Error> {
+        let mut tree = self.pending.pop().unwrap_or_default();
+        while let Some(left) = self.pending.pop() {
+            tree = left.concat(&tree)?;
         }
+        Ok(tree)
+    }
+}
+
+impl Resident {
+    fn block(text: &str) -> Result<Self, Error> {
+        let len = u64::try_from(text.len()).map_err(|_| Error::Overflow)?;
+        Self::leaf(Arc::from(text), 0..len)
+    }
+
+    pub(crate) fn from_text(mut text: &str) -> Result<Self, Error> {
+        if !text.is_empty() && text.len() <= BLOCK_BYTES {
+            return Self::block(text);
+        }
+        let mut builder = Builder::default();
+        while !text.is_empty() {
+            let (block, rest) = text.split_at(text.floor_char_boundary(BLOCK_BYTES));
+            builder.push(block)?;
+            text = rest;
+        }
+        builder.finish()
+    }
+
+    pub(crate) fn read(reader: impl Read, max_bytes: u64) -> io::Result<Self> {
+        let mut input = reader.take(max_bytes);
+        let mut builder = Builder::default();
+        let mut buffer = [0; BLOCK_BYTES];
+        let mut filled = 0;
+        let mut valid = 0;
+        loop {
+            let count = input.read(&mut buffer[filled..])?;
+            filled += count;
+            // Validate only new bytes and the incomplete scalar on short reads.
+            // At a block boundary validate the whole slice to borrow it as str.
+            let flush = count == 0 || filled == BLOCK_BYTES;
+            let start = if flush { 0 } else { valid };
+            let text = match str::from_utf8(&buffer[start..filled]) {
+                Ok(text) => text,
+                Err(error) if count != 0 && error.error_len().is_none() => {
+                    str::from_utf8(&buffer[start..start + error.valid_up_to()])
+                        .expect("valid UTF-8 prefix")
+                }
+                Err(_) => return Err(io::ErrorKind::InvalidData.into()),
+            };
+            valid = start + text.len();
+            if !flush {
+                continue;
+            }
+            if !text.is_empty() {
+                builder.push(text).map_err(|_| io::ErrorKind::InvalidData)?;
+            }
+            if count == 0 {
+                break;
+            }
+            // Carry at most three bytes into the next block.
+            buffer.copy_within(valid..filled, 0);
+            filled -= valid;
+            valid = 0;
+        }
+        if input.limit() == 0 && input.into_inner().read(&mut [0])? != 0 {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        builder
+            .finish()
+            .map_err(|_| io::ErrorKind::InvalidData.into())
     }
 
     // Validate the boundary without counting units when only slicing.

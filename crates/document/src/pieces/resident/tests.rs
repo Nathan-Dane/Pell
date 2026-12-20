@@ -1,5 +1,6 @@
 use super::*;
 use crate::TextSnapshot;
+use std::io::ErrorKind;
 
 #[test]
 fn exact_coordinates_and_ranges_match_snapshot() -> Result<(), Error> {
@@ -72,6 +73,117 @@ fn check(tree: &Resident) {
             check(left);
             check(right);
         }
+    }
+}
+
+struct ShortReads<'a> {
+    bytes: &'a [u8],
+    width: usize,
+}
+
+impl Read for ShortReads<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let len = buf.len().min(self.width);
+        self.bytes.read(&mut buf[..len])
+    }
+}
+
+#[test]
+fn short_reads_preserve_blocks_and_coordinates() -> Result<(), Error> {
+    for carry in 1..=3 {
+        let prefix = "a".repeat(BLOCK_BYTES - carry);
+        let text = format!("{prefix}😀\r\n\0é水\u{feff}");
+        let direct = Resident::from_text(&text)?;
+        for width in [1, 3, 257, BLOCK_BYTES] {
+            let input = ShortReads {
+                bytes: text.as_bytes(),
+                width,
+            };
+            let tree = Resident::read(input, u64::MAX).expect("valid stream");
+            check(&tree);
+            let seam = prefix.len() as u64;
+            assert_eq!(tree.len(), text.len() as u64);
+            assert!(
+                tree.chunks(0..tree.len())?
+                    .eq(direct.chunks(0..direct.len())?)
+            );
+            assert_eq!(tree.chunks(0..tree.len())?.next(), Some(prefix.as_str()));
+            assert_eq!(tree.byte_to_utf16(seam + 4), Ok(seam + 2));
+            assert_eq!(tree.utf16_to_byte(seam + 1), Err(Error::InvalidRange));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn stream_balances_many_blocks_and_retains_every_byte() -> Result<(), Error> {
+    let text = format!("\u{feff}{}\0", "é🦀\r\n".repeat(256 * BLOCK_BYTES / 8));
+    let tree = Resident::read(text.as_bytes(), text.len() as u64).expect("exact limit");
+    check(&tree);
+    assert_eq!(tree.chunks(0..tree.len())?.count(), 257);
+    assert_eq!(tree.chunks(0..tree.len())?.collect::<String>(), text);
+    Ok(())
+}
+
+#[test]
+fn stream_validates_before_probing_one_byte() -> io::Result<()> {
+    for limit in [0, u64::MAX] {
+        assert_eq!(Resident::read(io::empty(), limit)?.len(), 0);
+    }
+    for limit in [0, 4] {
+        let mut bytes = "😀xy".as_bytes();
+        let result = Resident::read(&mut bytes, limit);
+        assert_eq!(
+            result.err().expect("oversize").kind(),
+            ErrorKind::FileTooLarge
+        );
+        assert_eq!(bytes, &"😀xy".as_bytes()[limit as usize + 1..]);
+    }
+    for limit in 1..=3 {
+        let mut bytes = "😀".as_bytes();
+        let result = Resident::read(&mut bytes, limit);
+        assert_eq!(
+            result.err().expect("split scalar").kind(),
+            ErrorKind::InvalidData
+        );
+        assert_eq!(bytes.len() as u64, 4 - limit);
+    }
+    for malformed in [
+        b"a\xff".as_slice(),
+        b"\xc0\x80",
+        b"\xed\xa0\x80",
+        b"\xf0\x90",
+    ] {
+        let result = Resident::read(malformed, u64::MAX);
+        assert_eq!(
+            result.err().expect("invalid UTF-8").kind(),
+            ErrorKind::InvalidData
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn stream_propagates_interruptions_during_input_and_probe() {
+    struct Interrupted;
+    impl Read for Interrupted {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(ErrorKind::Interrupted.into())
+        }
+    }
+    for limit in [1, 2] {
+        let result = Resident::read(b"a".as_slice().chain(Interrupted), limit);
+        assert_eq!(
+            result.err().expect("read failed").kind(),
+            ErrorKind::Interrupted
+        );
+    }
+    for limit in [1, 2] {
+        let result = Resident::read(b"\xff".as_slice().chain(Interrupted), limit);
+        assert_eq!(
+            result.err().expect("malformed before next read").kind(),
+            ErrorKind::InvalidData
+        );
     }
 }
 

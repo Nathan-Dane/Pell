@@ -163,6 +163,44 @@ fn empty_native_results_and_late_callbacks_never_replace_the_selection() {
 }
 
 #[test]
+fn replacement_and_mark_selection_ignore_forged_display_offsets() {
+    let mut p = Presenter::untitled();
+    p.replace_source(&input(&p), "🌱ab").expect("seed");
+    let mut before = input(&p);
+    before.text = "abcd".into();
+    before.selection.head.byte = 0;
+    before.marked = Some(1..2);
+    assert_eq!(p.insert_source(&before, Some(1..2), "x"), Err(InvalidRange));
+    assert_eq!(
+        p.mark_source(&before, Some(0..1), "x", None),
+        Err(InvalidRange)
+    );
+    p.mark_source(&before, Some(2..3), "🌱日", None)
+        .expect("replace a");
+
+    let mut marked = input(&p);
+    let mut reversed = marked.selection;
+    reversed.head.byte = 8;
+    marked.text.clear();
+    marked.marked = None;
+    marked.selection.anchor.byte = 0;
+    assert_eq!(
+        p.mark_source(&marked, Some(2..3), "x", None),
+        Err(InvalidRange)
+    );
+    p.select_source(&marked, reversed)
+        .expect("select 日 backwards");
+    let mut current = input(&p);
+    assert_eq!(current.selection, reversed);
+    assert_eq!(current.text, "🌱🌱日b");
+    current.text.clear();
+    current.marked = Some(0..1);
+    p.insert_source(&current, Some(2..5), "愛")
+        .expect("replace whole mark");
+    assert_eq!(input(&p).text, "🌱愛b");
+}
+
+#[test]
 fn mark_relative_utf16_is_exact_and_commit_is_one_edit() {
     let mut p = source();
     p.mark_source(&input(&p), Some(2..3), "あ", None)

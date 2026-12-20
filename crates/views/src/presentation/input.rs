@@ -17,7 +17,7 @@ pub struct SourceInput {
     pub text: String,
     pub selection: Selection,
     pub marked: Option<Range<usize>>,
-    target: Arc<Target>,
+    pub(super) target: Arc<Target>,
 }
 
 pub enum SourceCommand {
@@ -115,17 +115,24 @@ impl Editor {
     ) -> Result<Selection, Rejection> {
         let mut selection = self.pane.source.selection();
         if let Some(utf16) = utf16 {
-            let current = self.input().ok_or(Rejection::Stale)?;
-            let range = bytes(&current.text, utf16)?;
-            if let Some(mark) = current.marked {
-                if range != mark {
+            let text = self.session.actions.document().content();
+            if let Some(mark) = self.pane.source.preedit(&self.session.actions) {
+                // Only the prefix has the same offsets in both projections.
+                let start = text.byte_to_utf16(selection.range().start)?;
+                if utf16 != (start..start + mark.text().encode_utf16().count()) {
                     return Err(Rejection::InvalidRange);
                 }
-            } else if range != current.selected() {
-                selection = Selection {
-                    anchor: anchor(range.start),
-                    head: anchor(range.end),
-                };
+            } else {
+                if utf16.start > utf16.end {
+                    return Err(Rejection::InvalidRange);
+                }
+                let range = text.utf16_to_byte(utf16.start)?..text.utf16_to_byte(utf16.end)?;
+                if range != selection.range() {
+                    selection = Selection {
+                        anchor: anchor(range.start),
+                        head: anchor(range.end),
+                    };
+                }
             }
         }
         let (snapshot, _) = self.pane.source.selection_target();
@@ -154,11 +161,20 @@ impl Presenter {
     }
 
     pub(super) fn checked_editor(&mut self, input: &SourceInput) -> Result<&mut Editor, Rejection> {
+        self.checked_target(&input.target)
+    }
+
+    pub(super) fn checked_target(
+        &mut self,
+        target: &Arc<Target>,
+    ) -> Result<&mut Editor, Rejection> {
         let Model::Editor(editor) = &mut self.0 else {
             return Err(Rejection::Stale);
         };
         let active = editor.pane.active.as_ref().ok_or(Rejection::Stale)?;
-        if !Arc::ptr_eq(active, &input.target) {
+        if !Arc::ptr_eq(active, target)
+            || editor.pane.source.selection_target().0 != editor.session.actions.snapshot()
+        {
             return Err(Rejection::Stale);
         }
         Ok(editor)
@@ -171,23 +187,26 @@ impl Presenter {
     ) -> Result<(), Rejection> {
         let editor = self.checked_editor(input)?;
         if let Some(composition) = &editor.pane.composition {
-            let current = editor.input().ok_or(Rejection::Stale)?;
-            let mark = current.marked.ok_or(Rejection::Stale)?;
+            let start = editor.pane.source.selection().range().start;
             let relative = |mut a: Anchor| {
-                a.byte = a
-                    .byte
-                    .checked_sub(mark.start)
-                    .ok_or(Rejection::InvalidRange)?;
+                a.byte = a.byte.checked_sub(start).ok_or(Rejection::InvalidRange)?;
                 Ok::<_, Rejection>(a)
             };
             let relative = Selection {
                 anchor: relative(selection.anchor)?,
                 head: relative(selection.head)?,
             };
+            let text = editor
+                .pane
+                .source
+                .preedit(&editor.session.actions)
+                .ok_or(Rejection::Stale)?
+                .text()
+                .to_owned();
             editor.pane.source.update_composition(
                 &editor.session.actions,
                 &composition.handle,
-                &current.text[mark],
+                &text,
                 relative,
             )?;
         } else {
@@ -224,14 +243,14 @@ impl Presenter {
             SourceCommand::LineEdge(direction, extend)
             | SourceCommand::DocumentEdge(direction, extend) => {
                 let current = editor.pane.source.selection();
-                let text = editor.session.text();
                 let bounds = if matches!(command, SourceCommand::LineEdge(..)) {
+                    let text = editor.session.text();
                     let row = super::source_rows(&text)
                         .find(|row| !row.precedes(current.head.byte))
                         .expect("final source row");
                     row.start..row.end
                 } else {
-                    0..text.len()
+                    0..editor.session.actions.document().content().len_bytes()
                 };
                 let head = anchor(match direction {
                     Direction::Previous => bounds.start,
@@ -336,7 +355,7 @@ impl Presenter {
             return Ok(());
         };
         let value = mark.text().to_owned();
-        self.commit_source(input, None, &value)
+        self.commit_source(&input.target, None, &value)
     }
 
     /// Native empty results can mean IME cancellation even without a mark.
@@ -354,20 +373,20 @@ impl Presenter {
             editor.pane.refresh_target();
             return result.map(|_| ());
         }
-        self.commit_source(input, range, value)
+        self.commit_source(&input.target, range, value)
     }
 
     pub fn replace_source(&mut self, input: &SourceInput, value: &str) -> Result<(), Rejection> {
-        self.commit_source(input, None, value)
+        self.commit_source(&input.target, None, value)
     }
 
-    fn commit_source(
+    pub(super) fn commit_source(
         &mut self,
-        input: &SourceInput,
+        target: &Arc<Target>,
         range: Option<Range<usize>>,
         value: &str,
     ) -> Result<(), Rejection> {
-        let editor = self.checked_editor(input)?;
+        let editor = self.checked_target(target)?;
         // Unlike a malformed preedit update, a refused terminal result ends
         // the composition. Never leave rejected text available to unmark.
         let selection = match editor.replacement(range, value) {

@@ -620,7 +620,7 @@ impl Layout {
                 window.paint_quad(fill(rect, rgb(self.palette.selection)));
             }
         }
-        self.paint_text(input, px(0.), self.bounds, window, cx);
+        self.paint_text(input, px(0.), window, cx);
         if let Some(mark) = &input.marked {
             for rect in self.rects(mark.clone()) {
                 window.paint_quad(fill(
@@ -640,17 +640,22 @@ impl Layout {
         }
     }
 
+    fn paint_rows(&self, clearance: Pixels) -> Range<usize> {
+        // The shifted mask clips passive glyphs. Narrowing the candidate span
+        // to that mask can drop a partial row when fractional origins round.
+        let first_top = self.origin(0).y + clearance;
+        visible_rows(self.bounds, first_top, self.height, self.rows.len())
+    }
+
     fn paint_text(
         &self,
         input: &SourceInput,
         clearance: Pixels,
-        clip: Bounds<Pixels>,
         window: &mut Window,
         cx: &mut App,
     ) {
         let shift = point(px(0.), clearance);
-        let first_top = self.origin(0).y + shift.y;
-        for i in visible_rows(clip, first_top, self.height, self.rows.len()) {
+        for i in self.paint_rows(clearance) {
             let source = self.rows[i].source;
             let text = &input.text[source.start..source.end];
             let (font_size, run) = row_style(input, self.palette.ink, text.len());
@@ -676,7 +681,7 @@ impl Layout {
         );
         let bounds = self.bounds.intersect(&shifted);
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            self.paint_text(input, self.paint_clearance, bounds, window, cx);
+            self.paint_text(input, self.paint_clearance, window, cx);
         });
     }
 }
@@ -766,6 +771,9 @@ mod tests {
         layout.height = height;
         layout.insets.start = px(89.);
         layout.offset.y = layout.insets.start + height * 101.;
+
+        let clearance = px(36.);
+        assert!(layout.paint_rows(clearance).contains(&100));
 
         let expected = (0..text.len())
             .map(|i| Bounds::new(layout.origin(i), size(px(6.), height)))

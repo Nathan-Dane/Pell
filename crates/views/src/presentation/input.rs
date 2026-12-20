@@ -39,7 +39,8 @@ impl std::ops::Deref for SourceInput {
 #[derive(Clone)]
 pub struct SourceCapture {
     pub(super) target: Arc<Target>,
-    snapshot: super::Snapshot,
+    binding: super::SourceBinding,
+    label: &'static str,
     viewport: super::Viewport,
     selection: Selection,
     // Committed bytes covered by the mark, and their visible replacement.
@@ -54,6 +55,26 @@ pub enum SourceChange {
 }
 
 impl SourceCapture {
+    pub fn binding(&self) -> super::SourceBinding {
+        self.binding
+    }
+
+    pub fn label(&self) -> &'static str {
+        self.label
+    }
+
+    /// Selected UTF-8 bytes in the visible text, including preedit.
+    pub fn selected(&self) -> Range<usize> {
+        self.selection.range()
+    }
+
+    /// Visible UTF-8 bytes of the mark, which may differ from the covered bytes.
+    pub fn marked(&self) -> Option<Range<usize>> {
+        self.mark
+            .as_ref()
+            .map(|(range, value)| range.start..range.start + value.as_str().len())
+    }
+
     pub fn viewport(&self) -> super::Viewport {
         self.viewport
     }
@@ -68,7 +89,7 @@ impl SourceCapture {
 
     /// Target retirement and viewport changes alone do not change native text.
     pub fn change_from(&self, before: &Self) -> SourceChange {
-        if self.snapshot != before.snapshot || self.mark != before.mark {
+        if self.binding.snapshot() != before.binding.snapshot() || self.mark != before.mark {
             SourceChange::Text
         } else if self.selection != before.selection {
             SourceChange::Selection
@@ -124,9 +145,7 @@ impl SourceInput {
     }
 
     pub fn selected(&self) -> Range<usize> {
-        let a = self.selection.anchor.byte;
-        let b = self.selection.head.byte;
-        a.min(b)..a.max(b)
+        self.selection.range()
     }
 }
 
@@ -155,23 +174,6 @@ impl Editor {
         });
         Some(SourceCapture {
             target,
-            snapshot: actions.snapshot(),
-            viewport,
-            selection,
-            mark,
-        })
-    }
-
-    pub(super) fn input(&self) -> Option<SourceInput> {
-        let capture = self.capture()?;
-        let mut text = self.session.text();
-        let marked = capture.mark.as_ref().map(|(range, value)| {
-            text.replace_range(range.clone(), value.as_str());
-            range.start..range.start + value.as_str().len()
-        });
-        Some(SourceInput {
-            viewport: capture.viewport,
-            selection: capture.selection,
             binding: super::SourceBinding::new(self.view_target()),
             label: if self.session.saved.is_some() {
                 en::SAVED_EDITOR
@@ -182,9 +184,26 @@ impl Editor {
             } else {
                 en::EDITOR
             },
+            viewport,
+            selection,
+            mark,
+        })
+    }
+
+    pub(super) fn input(&self) -> Option<SourceInput> {
+        let capture = self.capture()?;
+        let mut text = self.session.text();
+        if let Some((range, value)) = &capture.mark {
+            text.replace_range(range.clone(), value.as_str());
+        }
+        Some(SourceInput {
+            viewport: capture.viewport,
+            selection: capture.selection,
+            binding: capture.binding,
+            label: capture.label,
+            marked: capture.marked(),
             capture,
             text,
-            marked,
         })
     }
 

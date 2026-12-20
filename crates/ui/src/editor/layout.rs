@@ -27,13 +27,13 @@ fn nearest(
         .0
 }
 
-struct Row {
+pub(super) struct Row {
     source: SourceRow,
     // ShapedLine also embeds space for decorations, even on empty rows.
     line: Arc<LineLayout>,
 }
 
-struct RowMetrics {
+pub(super) struct RowMetrics {
     rows: Box<[Row]>,
     width: Pixels,
 }
@@ -48,7 +48,8 @@ impl RowMetrics {
         Self { rows, width }
     }
 
-    fn measure(input: &SourceInput, ink: u32, window: &Window) -> Self {
+    pub fn measure(input: &SourceInput, window: &Window) -> Rc<Self> {
+        let ink = crate::window_palette(window).ink;
         let rows = source_rows(&input.text)
             .map(|source| {
                 let text = &input.text[source.start..source.end];
@@ -59,7 +60,7 @@ impl RowMetrics {
                 Row { source, line }
             })
             .collect();
-        Self::new(rows)
+        Rc::new(Self::new(rows))
     }
 }
 
@@ -158,8 +159,8 @@ fn visible_rows(
     first.min(rows)..end.min(rows)
 }
 
-fn tracked_caret(tracking: bool, input: &SourceInput) -> Option<usize> {
-    (tracking || input.marked.is_some()).then_some(input.selection.head.byte)
+fn tracked_caret(tracking: bool, input: &SourceCapture) -> Option<usize> {
+    (tracking || input.is_marked()).then_some(input.selection().head.byte)
 }
 
 fn page_rows(visible: Pixels, height: Pixels) -> usize {
@@ -255,18 +256,18 @@ impl ReadingPosition {
     fn resolve(
         self,
         y: Pixels,
-        input: &SourceInput,
+        input: &SourceCapture,
         padding: Pixels,
         height: Pixels,
         mapped_row: impl FnOnce() -> usize,
     ) -> Pixels {
-        if self.binding.same_binding(input.binding) {
+        if self.binding.same_binding(input.binding()) {
             if self.height == height {
                 return y;
             }
             // The committed anchor can lag a page or drag until paint.
             self.restore(y, self.row, padding, height)
-        } else if input.marked.is_none() {
+        } else if !input.is_marked() {
             self.restore(y, mapped_row(), padding, height)
         } else {
             y
@@ -306,27 +307,34 @@ pub(super) struct Measured {
     pub layout: Rc<Layout>,
     pub metrics: ReadingPosition,
     pub reading: Anchor,
-    input: SourceCapture,
+    pub input: SourceCapture,
     tracking: bool,
     scale: f32,
     text_system: Rc<gpui::WindowTextSystem>,
 }
 
 impl Measured {
+    pub fn reusable_rows(&self, input: &SourceCapture, window: &Window) -> Option<Rc<RowMetrics>> {
+        (self.scale == window.scale_factor()
+            && Rc::ptr_eq(&self.text_system, window.text_system())
+            && same_rows(input, &self.input, self.metrics.binding))
+        .then(|| self.layout.rows.clone())
+    }
+
     pub fn new(
-        input: &SourceInput,
+        input: SourceCapture,
         bounds: Bounds<Pixels>,
         editor: &Editor,
         window: &Window,
-        previous: Option<&Measured>,
+        rows: Rc<RowMetrics>,
     ) -> Self {
-        let layout = Rc::new(Layout::for_editor(input, bounds, editor, window, previous));
-        let (metrics, reading) = layout.reading_position(input.binding);
+        let layout = Rc::new(Layout::for_editor(&input, bounds, editor, window, rows));
+        let (metrics, reading) = layout.reading_position(input.binding());
         Self {
             layout,
             metrics,
             reading,
-            input: (**input).clone(),
+            input,
             tracking: editor.track_caret,
             scale: window.scale_factor(),
             text_system: window.text_system().clone(),
@@ -363,9 +371,9 @@ impl Measured {
 
 // Selection and scrolling affect placement. The capture compares the exact
 // snapshot and any transient replacement, including its committed range.
-fn same_rows(input: &SourceInput, painted: &SourceCapture, binding: SourceBinding) -> bool {
-    input.binding.same_binding(binding)
-        && input.viewport.zoom == painted.viewport().zoom
+fn same_rows(input: &SourceCapture, painted: &SourceCapture, binding: SourceBinding) -> bool {
+    input.binding().same_binding(binding)
+        && input.viewport().zoom == painted.viewport().zoom
         && input.change_from(painted) != SourceChange::Text
 }
 
@@ -400,25 +408,31 @@ impl Layout {
         editor: &Editor,
         window: &Window,
     ) -> Self {
-        Self::for_editor(input, bounds, editor, window, None)
+        Self::for_editor(
+            input,
+            bounds,
+            editor,
+            window,
+            RowMetrics::measure(input, window),
+        )
     }
 
     fn for_editor(
-        input: &SourceInput,
+        input: &SourceCapture,
         bounds: Bounds<Pixels>,
         editor: &Editor,
         window: &Window,
-        previous: Option<&Measured>,
+        rows: Rc<RowMetrics>,
     ) -> Self {
         let insets = editor.insets;
-        let mut layout = Self::with_viewport(
+        let mut layout = Self::place(
             input,
             bounds,
             insets,
             editor.offset,
             editor.offset_metrics,
-            window,
-            previous,
+            crate::window_palette(window),
+            rows,
         );
         let caret = tracked_caret(editor.track_caret, input).map(|byte| layout.position(byte));
         layout.offset = scroll_position(
@@ -439,22 +453,20 @@ impl Layout {
         offset: Point<Pixels>,
         offset_metrics: Option<ReadingPosition>,
         window: &Window,
-        previous: Option<&Measured>,
     ) -> Self {
-        let palette = crate::window_palette(window);
-        let rows = previous
-            .filter(|frame| {
-                frame.scale == window.scale_factor()
-                    && Rc::ptr_eq(&frame.text_system, window.text_system())
-                    && same_rows(input, &frame.input, frame.metrics.binding)
-            })
-            .map(|frame| frame.layout.rows.clone())
-            .unwrap_or_else(|| Rc::new(RowMetrics::measure(input, palette.ink, window)));
-        Self::place(input, bounds, insets, offset, offset_metrics, palette, rows)
+        Self::place(
+            input,
+            bounds,
+            insets,
+            offset,
+            offset_metrics,
+            crate::window_palette(window),
+            RowMetrics::measure(input, window),
+        )
     }
 
     fn place(
-        input: &SourceInput,
+        input: &SourceCapture,
         bounds: Bounds<Pixels>,
         insets: Insets,
         offset: Point<Pixels>,
@@ -462,7 +474,7 @@ impl Layout {
         palette: Palette,
         rows: Rc<RowMetrics>,
     ) -> Self {
-        let height = line_height(input.viewport.zoom);
+        let height = line_height(input.viewport().zoom);
         let maximum = scroll_limit(bounds, insets, rows.width, rows.len(), height);
         let mut layout = Self {
             palette,
@@ -476,7 +488,7 @@ impl Layout {
         };
         if let Some(previous) = offset_metrics {
             layout.offset.y = previous.resolve(offset.y, input, insets.start, height, || {
-                layout.row(input.viewport.reading.byte)
+                layout.row(input.viewport().reading.byte)
             });
         }
         layout
@@ -676,7 +688,7 @@ impl Layout {
             .map(move |rect| rect.intersect(&clip))
     }
 
-    pub fn paint(&self, input: &SourceInput, active: bool, window: &mut Window, cx: &mut App) {
+    pub fn paint(&self, input: &SourceCapture, active: bool, window: &mut Window, cx: &mut App) {
         window.with_content_mask(
             Some(ContentMask {
                 bounds: self.bounds,
@@ -687,7 +699,7 @@ impl Layout {
         );
     }
 
-    fn paint_live(&self, input: &SourceInput, active: bool, window: &mut Window, cx: &mut App) {
+    fn paint_live(&self, input: &SourceCapture, active: bool, window: &mut Window, cx: &mut App) {
         let accent = rgb(self.palette.accent);
         if !input.selected().is_empty() {
             for rect in self.rects(input.selected()) {
@@ -695,8 +707,8 @@ impl Layout {
             }
         }
         self.paint_text(px(0.), window, cx);
-        if let Some(mark) = &input.marked {
-            for rect in self.rects(mark.clone()) {
+        if let Some(mark) = input.marked() {
+            for rect in self.rects(mark) {
                 window.paint_quad(fill(
                     Bounds::new(
                         point(rect.left(), rect.bottom() - px(2.)),
@@ -708,7 +720,7 @@ impl Layout {
         }
         if active {
             window.paint_quad(fill(
-                self.caret(input.selection.head.byte),
+                self.caret(input.selection().head.byte),
                 rgb(self.palette.ink),
             ));
         }
@@ -803,29 +815,59 @@ mod tests {
     }
 
     #[test]
+    fn reusable_frame_projects_only_for_accessibility_and_keeps_its_rows() {
+        let mut p = Presenter::untitled();
+        let initial = p.source_capture().expect("active");
+        p.insert_source(&initial, None, "a\rb").expect("seed");
+        let (rows, value) = super::super::frame_content(
+            None,
+            false,
+            || p.source_input().expect("cold"),
+            |full| newline_layout(&full.text, Bounds::default()).rows,
+        );
+        assert!(value.is_none());
+        let (warm, value) = super::super::frame_content(
+            Some(rows.clone()),
+            false,
+            || panic!("reused rows need no text"),
+            |_| panic!("unexpected measurement"),
+        );
+        assert!(Rc::ptr_eq(&warm, &rows));
+        assert!(value.is_none());
+        let (active, value) = super::super::frame_content(
+            Some(warm),
+            true,
+            || p.source_input().expect("activation"),
+            |_| panic!("activation can reuse the same rows"),
+        );
+        assert!(Rc::ptr_eq(&active, &rows));
+        assert_eq!(value.as_deref(), Some("a\nb"));
+    }
+
+    #[test]
     fn row_reuse_ignores_selection_but_checks_binding_revision_zoom_and_preedit() {
         let mut p = Presenter::untitled();
-        let empty = p.source_input().expect("empty");
+        let empty = p.source_capture().expect("empty");
         p.insert_source(&empty, None, "a\nb").expect("seed");
-        let input = p.source_input().expect("paint");
-        assert!(!same_rows(&input, &empty, empty.binding));
+        let input = p.source_capture().expect("paint");
+        assert!(!same_rows(&input, &empty, empty.binding()));
         p.select_source_utf16(&input, 0..0).expect("move");
-        let moved = p.source_input().expect("moved");
-        assert!(same_rows(&moved, &input, input.binding));
-        let other = Presenter::untitled().source_input().expect("other");
-        assert!(!same_rows(&moved, &input, other.binding));
-        let zoom = moved.viewport.zoom;
+        let moved = p.source_capture().expect("moved");
+        assert!(same_rows(&moved, &input, input.binding()));
+        let other = Presenter::untitled().source_capture().expect("other");
+        assert!(!same_rows(&moved, &input, other.binding()));
+        let zoom = moved.viewport().zoom;
         p.zoom_source(&moved, zoom.larger()).expect("zoom");
-        let zoomed = p.source_input().expect("zoomed");
-        assert!(!same_rows(&zoomed, &moved, moved.binding));
+        let zoomed = p.source_capture().expect("zoomed");
+        assert!(!same_rows(&zoomed, &moved, moved.binding()));
         p.zoom_source(&moved, zoom).expect("reset");
         p.mark_source(&moved, None, "中", None).expect("mark");
-        let mark = p.source_input().expect("marked");
-        assert!(!same_rows(&mark, &moved, moved.binding));
-        assert!(same_rows(&mark, &mark, mark.binding));
+        let mark = p.source_capture().expect("marked");
+        assert!(!same_rows(&mark, &moved, moved.binding()));
+        assert!(same_rows(&mark, &mark, mark.binding()));
         p.mark_source(&mark, None, "界", None).expect("replace");
-        let replaced = p.source_input().expect("replaced");
-        assert!(!same_rows(&replaced, &mark, mark.binding));
+        let replaced = p.source_capture().expect("replaced");
+        assert!(!same_rows(&replaced, &mark, mark.binding()));
     }
 
     #[test]

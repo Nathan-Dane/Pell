@@ -582,8 +582,7 @@ impl Host {
         let body = if matches!(view.content, Content::Gallery { .. }) {
             self.gallery_controls(p, view, window, cx)
         } else {
-            let input = presenter.source_input();
-            self.document_frame(p, view, input, window, cx)
+            self.document_frame(p, view, window, cx)
         };
         (body, p)
     }

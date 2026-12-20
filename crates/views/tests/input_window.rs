@@ -63,6 +63,11 @@ fn compare(p: &Presenter, input: &SourceCapture, full: &SourceInput, range: Rang
 fn compare_all(p: &Presenter) {
     let input = capture(p);
     let full = p.source_input().expect("projection");
+    assert_eq!(input.label(), full.label);
+    assert!(input.binding().same_binding(full.binding));
+    assert_eq!(input.selection(), full.selection);
+    assert_eq!(input.selected(), full.selected());
+    assert_eq!(input.marked(), full.marked);
     for byte in (0..=full.text.len() + 1).chain([usize::MAX]) {
         let expected = full.utf16_range(0..byte).map(|r| r.end).ok_or(InvalidRange);
         assert_eq!(p.source_utf16_offset(&input, byte), expected, "byte {byte}");
@@ -76,6 +81,24 @@ fn compare_all(p: &Presenter) {
     assert_eq!(p.source_window(&input, 0..usize::MAX, 0), Err(InvalidRange));
     assert_eq!(capture(p).change_from(&input), SourceChange::Unchanged);
     assert_eq!(capture(p).viewport(), input.viewport());
+}
+
+#[test]
+fn capture_distinguishes_committed_reading_from_projected_mark_bytes() {
+    let mut p = seeded("a\nbc");
+    let start = capture(&p);
+    p.select_source_utf16(&start, 2..3).expect("select");
+    let selected = capture(&p);
+    let reading = selected.selection().anchor;
+    p.remember_source_row(&selected, reading)
+        .expect("adopt row");
+    p.mark_source(&selected, None, "\u{1f331}x", Some(0..2))
+        .expect("mark");
+    let marked = capture(&p);
+    assert_eq!(marked.marked(), Some(2..7));
+    assert_eq!(marked.selected(), 2..6);
+    assert_eq!(p.remember_source_row(&marked, reading), Err(Stale));
+    assert_eq!(capture(&p).viewport().reading, reading);
 }
 
 #[test]

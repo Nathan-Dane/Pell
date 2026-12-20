@@ -10,12 +10,13 @@ use gpui::{
     MouseDownEvent, Pixels, Point, Role, ScrollEvent, Stateful, Window, canvas, div, prelude::*,
     px,
 };
-use layout::{Layout, Measured};
+use layout::{Layout, Measured, RowMetrics};
 use native::Native;
 use pell_views::presentation::{
     Affinity, Anchor, Direction, Presenter, Selection, SourceCapture, SourceChange, SourceCommand,
     SourceInput, Zoom, source_rows,
 };
+use std::{cell::LazyCell, rc::Rc};
 
 #[derive(Default)]
 pub(super) struct SavedViewport {
@@ -152,7 +153,7 @@ impl Editor {
 
     pub fn render(
         &mut self,
-        input: SourceInput,
+        presenter: &Presenter,
         insets: Insets,
         inert: bool,
         window: &Window,
@@ -167,24 +168,35 @@ impl Editor {
                 .clone()
         });
         let focus = self.focus.clone();
-        let label = input.label;
-        let selection = input.selection;
-        let value = gpui::SharedString::from(accessible_text(&input.text));
+        let input = presenter.source_capture().expect("active source");
+        let label = input.label();
+        let selection = input.selection();
+        // Keep the chosen rows with this capture even if the editor changes before prepaint.
+        let reused = self
+            .measured
+            .as_ref()
+            .filter(|_| handler.is_some())
+            .and_then(|frame| frame.reusable_rows(&input, window));
+        let (rows, value) = frame_content(
+            reused,
+            !inert && window.is_a11y_active(),
+            || presenter.source_input().expect("active source"),
+            |full| RowMetrics::measure(full, window),
+        );
         // The parent publishes synthetic children after canvas prepaint.
-        // Share this frame's shaped rows with paint, including scroll offsets.
-        let measured = std::rc::Rc::new(std::cell::OnceCell::new());
+        let measured = value.as_ref().map(|_| Rc::new(std::cell::OnceCell::new()));
         let access = measured.clone();
         let scale = window.scale_factor();
-        let live = handler.is_some();
         let surface = canvas(
             move |bounds, window, cx| {
                 let editor = &entity.read(cx).editor;
-                let previous = editor.measured.as_ref().filter(|_| live);
-                let frame = Measured::new(&input, bounds, editor, window, previous);
-                measured.get_or_init(|| frame.layout.clone());
-                (frame, entity, input)
+                let frame = Measured::new(input, bounds, editor, window, rows);
+                if let Some(measured) = measured {
+                    measured.get_or_init(|| frame.layout.clone());
+                }
+                (frame, entity)
             },
-            move |bounds, (frame, entity, input), window, cx| {
+            move |bounds, (frame, entity), window, cx| {
                 let registered = handler.as_ref().map(|h| h.entity_id());
                 if let Some(handler) = handler {
                     window.handle_input(&focus, ElementInputHandler::new(bounds, handler), cx);
@@ -201,14 +213,15 @@ impl Editor {
                 {
                     window.invalidate_character_coordinates();
                 }
-                layout.paint(&input, editor.active(window), window, cx);
+                layout.paint(&frame.input, editor.active(window), window, cx);
                 entity.update(cx, |host, _| {
                     host.editor.measured = None;
                     let reading = frame.reading;
-                    if input.marked.is_none()
-                        && input.viewport.reading != reading
+                    let input = &frame.input;
+                    if !input.is_marked()
+                        && input.viewport().reading != reading
                         && let Screen::Example(presenter) = &mut host.screen
-                        && presenter.remember_source_row(&input, reading).is_err()
+                        && presenter.remember_source_row(input, reading).is_err()
                     {
                         return;
                     }
@@ -231,15 +244,18 @@ impl Editor {
             .track(div().id("sample-editor"), &self.focus, cx)
             .role(Role::MultilineTextInput)
             .aria_label(label)
-            .aria_value(value.clone())
-            .a11y_synthetic_children(move |builder| {
-                report_selection(
-                    builder,
-                    &value,
-                    selection,
-                    access.get().map(AsRef::as_ref),
-                    scale,
-                )
+            .when_some(value.zip(access), |editor, (value, access)| {
+                editor
+                    .aria_value(value.clone())
+                    .a11y_synthetic_children(move |builder| {
+                        report_selection(
+                            builder,
+                            &value,
+                            selection,
+                            access.get().map(AsRef::as_ref),
+                            scale,
+                        )
+                    })
             })
             .size_full()
             .cursor(CursorStyle::IBeam)
@@ -261,7 +277,7 @@ impl Editor {
         div().size_full().overflow_hidden().child(
             canvas(
                 move |bounds, window, _| {
-                    Layout::with_viewport(&input, bounds, insets, offset, metrics, window, None)
+                    Layout::with_viewport(&input, bounds, insets, offset, metrics, window)
                         .clear_passive_caption(caption_mask)
                 },
                 |_, layout, window, cx| layout.paint_passive(window, cx),
@@ -269,6 +285,18 @@ impl Editor {
             .size_full(),
         )
     }
+}
+
+fn frame_content(
+    reused: Option<Rc<RowMetrics>>,
+    accessible: bool,
+    project: impl FnOnce() -> SourceInput,
+    measure: impl FnOnce(&SourceInput) -> Rc<RowMetrics>,
+) -> (Rc<RowMetrics>, Option<gpui::SharedString>) {
+    let full = LazyCell::new(project);
+    let rows = reused.unwrap_or_else(|| measure(&full));
+    let value = accessible.then(|| gpui::SharedString::from(accessible_text(&full.text)));
+    (rows, value)
 }
 
 // AccessKit recognizes LF and CRLF as hard breaks. Project lone CR as LF

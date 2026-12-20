@@ -1,4 +1,4 @@
-use super::{Anchor, Presenter, Rejection, Snapshot, SourceCapture, SourceInput, Zoom};
+use super::{Anchor, Presenter, Rejection, Snapshot, SourceCapture, Zoom};
 
 /// Native geometry survives a revision, but must be restored on reattachment.
 #[derive(Clone, Copy)]
@@ -7,6 +7,10 @@ pub struct SourceBinding(Snapshot, u64);
 impl SourceBinding {
     pub(super) fn new((snapshot, binding): (Snapshot, u64)) -> Self {
         Self(snapshot, binding)
+    }
+
+    pub(super) fn snapshot(self) -> Snapshot {
+        self.0
     }
 
     pub fn same_binding(self, other: Self) -> bool {
@@ -27,7 +31,7 @@ impl Presenter {
     /// The displayed row must be in committed byte coordinates.
     pub fn remember_source_row(
         &mut self,
-        input: &SourceInput,
+        input: &SourceCapture,
         reading: Anchor,
     ) -> Result<(), Rejection> {
         let editor = self.checked_editor(input)?;

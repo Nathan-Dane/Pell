@@ -11,6 +11,7 @@ use gpui::{
 use pell_views::presentation::{SourceBinding, SourceRow, source_rows};
 use std::{ops::Range, rc::Rc, sync::Arc};
 
+mod blocks;
 mod splice;
 
 // Include the trailing boundary in the same nearest-position comparison as
@@ -36,42 +37,22 @@ pub(super) struct Row {
     line: Arc<LineLayout>,
 }
 
+#[derive(Default)]
 pub(super) struct RowMetrics {
-    rows: Box<[Row]>,
+    blocks: Vec<blocks::Entry>,
+    len: usize,
+    bytes: usize,
     width: Pixels,
 }
 
 impl RowMetrics {
-    fn owner(&self, byte: usize) -> usize {
-        self.partition_point(|row| row.source.precedes(byte))
-    }
-
-    fn new(rows: Box<[Row]>) -> Self {
-        let width = rows
-            .iter()
-            .map(|row| row.line.width)
-            .max()
-            .unwrap_or_default();
-        Self { rows, width }
-    }
-
     pub fn measure(input: &SourceInput, window: &Window) -> Rc<Self> {
         let shape = row_shaper(input, window);
-        let rows = source_rows(&input.text)
-            .map(|source| Row {
-                source,
-                line: shape(&input.text[source.start..source.end]),
-            })
-            .collect();
-        Rc::new(Self::new(rows))
-    }
-}
-
-impl std::ops::Deref for RowMetrics {
-    type Target = [Row];
-
-    fn deref(&self) -> &[Row] {
-        &self.rows
+        let rows = source_rows(&input.text).map(|source| Row {
+            source,
+            line: shape(&input.text[source.start..source.end]),
+        });
+        Rc::new(Self::from_rows(rows))
     }
 }
 
@@ -542,7 +523,7 @@ impl Layout {
             self.height,
             self.rows.len() - 1,
         );
-        (position, at(self.rows[index].source.start))
+        (position, at(self.rows.at(index).source.start))
     }
 
     fn row(&self, byte: usize) -> usize {
@@ -550,7 +531,7 @@ impl Layout {
     }
 
     pub fn is_row_start(&self, byte: usize) -> bool {
-        self.rows[self.row(byte)].source.start == byte
+        self.rows.at(self.row(byte)).source.start == byte
     }
 
     fn origin(&self, row: usize) -> Point<Pixels> {
@@ -563,12 +544,12 @@ impl Layout {
 
     fn position(&self, byte: usize) -> Point<Pixels> {
         let index = self.row(byte);
-        let row = &self.rows[index];
+        let row = self.rows.at(index);
         self.origin(index) + point(row.line.x_for_index(row.source.column(byte)), px(0.))
     }
 
     fn closest(&self, index: usize, x: Pixels) -> usize {
-        let row = &self.rows[index];
+        let row = self.rows.at(index);
         let stops = row
             .line
             .runs
@@ -635,7 +616,7 @@ impl Layout {
     }
 
     pub(super) fn describe_row(&self, index: usize, node: &mut gpui::accesskit::Node, scale: f32) {
-        let row = &self.rows[index];
+        let row = self.rows.at(index);
         let glyphs = row
             .line
             .runs
@@ -685,7 +666,7 @@ impl Layout {
         let last = self.row(range.end);
         let visible = self.visible_rect_rows();
         (first.max(visible.start)..(last + 1).min(visible.end)).filter_map(move |i| {
-            let row = &self.rows[i];
+            let row = self.rows.at(i);
             if !range.is_empty() && range.end == row.source.start {
                 return None;
             }
@@ -761,7 +742,7 @@ impl Layout {
     fn paint_text(&self, clearance: Pixels, window: &mut Window, cx: &mut App) {
         let shift = point(px(0.), clearance);
         for i in self.paint_rows(clearance) {
-            let row = &self.rows[i];
+            let row = self.rows.at(i);
             row.line
                 .paint(
                     self.origin(i) + shift,

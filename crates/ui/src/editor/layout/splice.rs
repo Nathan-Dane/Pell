@@ -2,7 +2,7 @@ use super::{
     Arc, LineLayout, Presenter, Rc, Row, RowMetrics, SourceCapture, SourceRow, source_rows,
 };
 
-fn shift(row: SourceRow, from: usize, to: usize) -> Option<SourceRow> {
+pub(super) fn shift(row: SourceRow, from: usize, to: usize) -> Option<SourceRow> {
     let map = |byte: usize| to.checked_add(byte.checked_sub(from)?);
     Some(SourceRow {
         start: map(row.start)?,
@@ -40,25 +40,21 @@ impl RowMetrics {
         let section = presenter
             .source_window(current, lo..hi, end.checked_sub(start)?)
             .ok()?;
-        let suffix = &self[last + 1..];
-        let suffix_bytes = self.last()?.source.next.checked_sub(stop)?;
+        let has_suffix = last + 1 < self.len();
+        let suffix_bytes = self.bytes.checked_sub(stop)?;
         if section.byte_range != (start..end)
             || section.total_bytes != end.checked_add(suffix_bytes)?
             || (owner != 0 && !section.text.starts_with(['\r', '\n']))
-            || (!suffix.is_empty() && !section.text.ends_with(['\r', '\n']))
+            || (has_suffix && !section.text.ends_with(['\r', '\n']))
         {
             return None;
         }
 
-        // The suffix owns the local trailing sentinel, even at EOF. Count
-        // before allocating so adding one row cannot double a large buffer.
+        // The suffix owns the local trailing sentinel, even at EOF.
         let local_count = source_rows(&section.text)
             .count()
-            .checked_sub(usize::from(!suffix.is_empty()))?;
-        let capacity = first.checked_add(local_count)?.checked_add(suffix.len())?;
-        let mut rows = Vec::with_capacity(capacity);
-        rows.extend_from_slice(&self[..first]);
-        for local in source_rows(&section.text).take(local_count) {
+            .checked_sub(usize::from(has_suffix))?;
+        let rows = source_rows(&section.text).take(local_count).map(|local| {
             let mut source = shift(local, 0, start)?;
             // A change to the preceding break leaves its glyphs intact.
             let line = if local.start == 0
@@ -70,16 +66,10 @@ impl RowMetrics {
             } else {
                 shape(&section.text[local.start..local.end])
             };
-            rows.push(Row { source, line });
-        }
-        for row in suffix {
-            rows.push(Row {
-                source: shift(row.source, stop, end)?,
-                line: row.line.clone(),
-            });
-        }
-        debug_assert_eq!(rows.len(), capacity);
-        Some(Rc::new(Self::new(rows.into_boxed_slice())))
+            Some(Row { source, line })
+        });
+        self.replace(first..last + 1, local_count, rows, section.total_bytes)
+            .map(Rc::new)
     }
 }
 
@@ -124,7 +114,9 @@ mod tests {
         let expected = fresh(&input(p));
         assert_eq!(patched.len(), expected.len());
         assert_eq!(patched.width, expected.width);
-        for (row, full) in patched.iter().zip(expected.iter()) {
+        for i in 0..expected.len() {
+            let row = patched.at(i);
+            let full = expected.at(i);
             assert_eq!(row.source, full.source);
             assert_eq!(row.line.width, full.line.width);
         }
@@ -141,7 +133,7 @@ mod tests {
         let joined = compare(&p, &before, &rows);
         assert!(joined.width < rows.width);
         for (old, new) in [(0, 0), (1, 1), (3, 2), (4, 3)] {
-            assert!(Arc::ptr_eq(&rows[old].line, &joined[new].line));
+            assert!(Arc::ptr_eq(rows.at(old).line, joined.at(new).line));
         }
         let before = input(&p);
         p.source_command(&before, SourceCommand::Undo)
@@ -155,12 +147,12 @@ mod tests {
         let mut p = seeded(&format!("a\n{prefix}\rx\nz"));
         let before = input(&p);
         let rows = fresh(&before);
-        let byte = rows[2].source.start;
+        let byte = rows.at(2).source.start;
         let units = before.utf16_range(byte..byte).expect("after CR");
         p.insert_source(&before, Some(units), "\n").expect("join");
         let joined = compare(&p, &before, &rows);
-        assert!(Arc::ptr_eq(&rows[1].line, &joined[1].line));
-        assert_eq!(joined[1].source.next, byte + 1);
+        assert!(Arc::ptr_eq(rows.at(1).line, joined.at(1).line));
+        assert_eq!(joined.at(1).source.next, byte + 1);
     }
 
     #[test]
@@ -187,7 +179,7 @@ mod tests {
             .expect("grow");
         let grown = compare(&p, &before, &rows);
         assert_eq!(grown.len(), 4097);
-        assert!(Arc::ptr_eq(&rows[4095].line, &grown[4096].line));
+        assert!(Arc::ptr_eq(rows.at(4095).line, grown.at(4096).line));
     }
 
     #[test]
@@ -214,7 +206,7 @@ mod tests {
         let before = input(&p);
         p.mark_source(&before, None, "木", None).expect("update");
         let updated = compare(&p, &before, &rows);
-        assert!(!Arc::ptr_eq(&rows[1].line, &updated[1].line));
+        assert!(!Arc::ptr_eq(rows.at(1).line, updated.at(1).line));
         let before = input(&p);
         p.replace_source(&before, "🌱\r").expect("commit");
         compare(&p, &before, &updated);

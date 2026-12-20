@@ -175,9 +175,12 @@ impl Editor {
         let measured = std::rc::Rc::new(std::cell::OnceCell::new());
         let access = measured.clone();
         let scale = window.scale_factor();
+        let live = handler.is_some();
         let surface = canvas(
             move |bounds, window, cx| {
-                let frame = Measured::new(&input, bounds, &entity.read(cx).editor, window);
+                let editor = &entity.read(cx).editor;
+                let previous = editor.measured.as_ref().filter(|_| live);
+                let frame = Measured::new(&input, bounds, editor, window, previous);
                 measured.get_or_init(|| frame.layout.clone());
                 (frame, entity, input)
             },
@@ -258,9 +261,10 @@ impl Editor {
         div().size_full().overflow_hidden().child(
             canvas(
                 move |bounds, window, _| {
-                    let layout =
-                        Layout::with_viewport(&input, bounds, insets, offset, metrics, window)
-                            .clear_passive_caption(caption_mask);
+                    let layout = Layout::with_viewport(
+                        &input, bounds, insets, offset, metrics, window, None,
+                    )
+                    .clear_passive_caption(caption_mask);
                     (layout, input)
                 },
                 |_, (layout, input), window, cx| layout.paint_passive(&input, window, cx),

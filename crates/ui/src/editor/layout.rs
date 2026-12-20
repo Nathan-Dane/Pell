@@ -33,6 +33,44 @@ struct Row {
     line: Arc<LineLayout>,
 }
 
+struct RowMetrics {
+    rows: Box<[Row]>,
+    width: Pixels,
+}
+
+impl RowMetrics {
+    fn new(rows: Box<[Row]>) -> Self {
+        let width = rows
+            .iter()
+            .map(|row| row.line.width)
+            .max()
+            .unwrap_or_default();
+        Self { rows, width }
+    }
+
+    fn measure(input: &SourceInput, ink: u32, window: &Window) -> Self {
+        let rows = source_rows(&input.text)
+            .map(|source| {
+                let text = &input.text[source.start..source.end];
+                let (font_size, run) = row_style(input, ink, text.len());
+                let line = window
+                    .text_system()
+                    .layout_line(text, font_size, &[run], None);
+                Row { source, line }
+            })
+            .collect();
+        Self::new(rows)
+    }
+}
+
+impl std::ops::Deref for RowMetrics {
+    type Target = [Row];
+
+    fn deref(&self) -> &[Row] {
+        &self.rows
+    }
+}
+
 fn row_style(input: &SourceInput, ink: u32, len: usize) -> (Pixels, TextRun) {
     let family = if cfg!(target_os = "macos") {
         "Menlo"
@@ -243,7 +281,7 @@ impl ReadingPosition {
 
 pub(super) struct Layout {
     palette: Palette,
-    rows: Box<[Row]>,
+    rows: Rc<RowMetrics>,
     bounds: Bounds<Pixels>,
     insets: Insets,
     pub offset: Point<Pixels>,
@@ -270,8 +308,9 @@ impl Measured {
         bounds: Bounds<Pixels>,
         editor: &Editor,
         window: &Window,
+        previous: Option<&Measured>,
     ) -> Self {
-        let layout = Rc::new(Layout::new(input, bounds, editor, window));
+        let layout = Rc::new(Layout::for_editor(input, bounds, editor, window, previous));
         let (metrics, reading) = layout.reading_position(input.binding);
         Self {
             layout,
@@ -312,6 +351,14 @@ impl Measured {
     }
 }
 
+// Selection and scrolling affect placement. The capture compares the exact
+// snapshot and any transient replacement, including its committed range.
+fn same_rows(input: &SourceInput, painted: &SourceCapture, binding: SourceBinding) -> bool {
+    input.binding.same_binding(binding)
+        && input.viewport.zoom == painted.viewport().zoom
+        && input.change_from(painted) != SourceChange::Text
+}
+
 fn live_capture(
     presenter: &Presenter,
     painted: &SourceCapture,
@@ -343,6 +390,16 @@ impl Layout {
         editor: &Editor,
         window: &Window,
     ) -> Self {
+        Self::for_editor(input, bounds, editor, window, None)
+    }
+
+    fn for_editor(
+        input: &SourceInput,
+        bounds: Bounds<Pixels>,
+        editor: &Editor,
+        window: &Window,
+        previous: Option<&Measured>,
+    ) -> Self {
         let insets = editor.insets;
         let mut layout = Self::with_viewport(
             input,
@@ -351,6 +408,7 @@ impl Layout {
             editor.offset,
             editor.offset_metrics,
             window,
+            previous,
         );
         let caret = tracked_caret(editor.track_caret, input).map(|byte| layout.position(byte));
         layout.offset = scroll_position(
@@ -371,25 +429,31 @@ impl Layout {
         offset: Point<Pixels>,
         offset_metrics: Option<ReadingPosition>,
         window: &Window,
+        previous: Option<&Measured>,
     ) -> Self {
         let palette = crate::window_palette(window);
-        let rows = source_rows(&input.text)
-            .map(|source| {
-                let text = &input.text[source.start..source.end];
-                let (font_size, run) = row_style(input, palette.ink, text.len());
-                let line = window
-                    .text_system()
-                    .layout_line(text, font_size, &[run], None);
-                Row { source, line }
+        let rows = previous
+            .filter(|frame| {
+                frame.scale == window.scale_factor()
+                    && Rc::ptr_eq(&frame.text_system, window.text_system())
+                    && same_rows(input, &frame.input, frame.metrics.binding)
             })
-            .collect::<Box<[_]>>();
-        let width = rows
-            .iter()
-            .map(|row| row.line.width)
-            .max()
-            .unwrap_or_default();
+            .map(|frame| frame.layout.rows.clone())
+            .unwrap_or_else(|| Rc::new(RowMetrics::measure(input, palette.ink, window)));
+        Self::place(input, bounds, insets, offset, offset_metrics, palette, rows)
+    }
+
+    fn place(
+        input: &SourceInput,
+        bounds: Bounds<Pixels>,
+        insets: Insets,
+        offset: Point<Pixels>,
+        offset_metrics: Option<ReadingPosition>,
+        palette: Palette,
+        rows: Rc<RowMetrics>,
+    ) -> Self {
         let height = line_height(input.viewport.zoom);
-        let maximum = scroll_limit(bounds, insets, width, rows.len(), height);
+        let maximum = scroll_limit(bounds, insets, rows.width, rows.len(), height);
         let mut layout = Self {
             palette,
             rows,
@@ -694,12 +758,14 @@ mod tests {
     fn newline_layout(text: &str, bounds: Bounds<Pixels>) -> Layout {
         Layout {
             palette: Palette::for_scheme(crate::ColorScheme::Light),
-            rows: source_rows(text)
-                .map(|source| Row {
-                    source,
-                    line: Arc::default(),
-                })
-                .collect(),
+            rows: Rc::new(RowMetrics::new(
+                source_rows(text)
+                    .map(|source| Row {
+                        source,
+                        line: Arc::default(),
+                    })
+                    .collect(),
+            )),
             bounds,
             insets: Insets::default(),
             offset: Point::default(),
@@ -715,6 +781,69 @@ mod tests {
             size_of::<Row>(),
             size_of::<SourceRow>() + size_of::<usize>()
         );
+    }
+
+    #[test]
+    fn row_reuse_ignores_selection_but_checks_binding_revision_zoom_and_preedit() {
+        let mut p = Presenter::untitled();
+        let empty = p.source_input().expect("empty");
+        p.insert_source(&empty, None, "a\nb").expect("seed");
+        let input = p.source_input().expect("paint");
+        assert!(!same_rows(&input, &empty, empty.binding));
+        p.select_source_utf16(&input, 0..0).expect("move");
+        let moved = p.source_input().expect("moved");
+        assert!(same_rows(&moved, &input, input.binding));
+        let other = Presenter::untitled().source_input().expect("other");
+        assert!(!same_rows(&moved, &input, other.binding));
+        let zoom = moved.viewport.zoom;
+        p.zoom_source(&moved, zoom.larger()).expect("zoom");
+        let zoomed = p.source_input().expect("zoomed");
+        assert!(!same_rows(&zoomed, &moved, moved.binding));
+        p.zoom_source(&moved, zoom).expect("reset");
+        p.mark_source(&moved, None, "中", None).expect("mark");
+        let mark = p.source_input().expect("marked");
+        assert!(!same_rows(&mark, &moved, moved.binding));
+        assert!(same_rows(&mark, &mark, mark.binding));
+        p.mark_source(&mark, None, "界", None).expect("replace");
+        let replaced = p.source_input().expect("replaced");
+        assert!(!same_rows(&replaced, &mark, mark.binding));
+    }
+
+    #[test]
+    fn shared_rows_keep_offscreen_width_but_recompute_scroll_limits() {
+        let mut p = Presenter::untitled();
+        let empty = p.source_capture().expect("empty");
+        p.insert_source(&empty, None, "a\nb\nc\nwide")
+            .expect("seed");
+        let input = p.source_input().expect("paint");
+        let rows = Rc::new(RowMetrics::new(
+            source_rows(&input.text)
+                .map(|source| Row {
+                    source,
+                    line: Arc::new(LineLayout {
+                        width: px(if source.start == 6 { 401.5 } else { 8. }),
+                        ..Default::default()
+                    }),
+                })
+                .collect(),
+        ));
+        let place = |width| {
+            Layout::place(
+                &input,
+                Bounds::new(Point::default(), size(px(width), px(HEIGHT))),
+                Insets::default(),
+                point(px(12.), px(0.)),
+                None,
+                Palette::for_scheme(crate::ColorScheme::Light),
+                rows.clone(),
+            )
+        };
+        let narrow = place(100.);
+        let wide = place(600.);
+        assert!(Rc::ptr_eq(&narrow.rows, &wide.rows));
+        assert!(!narrow.paint_rows(px(0.)).contains(&3));
+        assert_eq!(narrow.maximum.x, px(401.5 + 2. + CLEAR - 100.));
+        assert_eq!(wide.maximum.x, px(0.));
     }
 
     #[test]

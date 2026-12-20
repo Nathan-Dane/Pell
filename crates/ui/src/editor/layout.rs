@@ -462,37 +462,38 @@ impl Layout {
         );
     }
 
-    pub fn rects(&self, range: Range<usize>) -> Vec<Bounds<Pixels>> {
+    // Keep full row bounds for painting so the mask clips the underline in place.
+    fn rects(&self, range: Range<usize>) -> impl Iterator<Item = Bounds<Pixels>> {
         let first = self.row(range.start);
         let last = self.row(range.end);
-        (first..=last)
-            .filter_map(|i| {
-                let row = &self.rows[i];
-                if !range.is_empty() && range.end == row.source.start {
-                    return None;
-                }
-                let start = row.source.column(range.start);
-                let x = row.line.x_for_index(start);
-                let end = if i < last {
-                    row.line.width + px(6.)
-                } else {
-                    row.line.x_for_index(row.source.column(range.end))
-                };
-                Some(Bounds::new(
-                    self.origin(i) + point(x.min(end), px(0.)),
-                    size((end - x).abs().max(px(2.)), self.height),
-                ))
-            })
-            .collect()
+        let visible = visible_rows(self.bounds, self.origin(0).y, self.height, self.rows.len());
+        (first.max(visible.start)..(last + 1).min(visible.end)).filter_map(move |i| {
+            let row = &self.rows[i];
+            if !range.is_empty() && range.end == row.source.start {
+                return None;
+            }
+            let start = row.source.column(range.start);
+            let x = row.line.x_for_index(start);
+            let end = if i < last {
+                row.line.width + px(6.)
+            } else {
+                row.line.x_for_index(row.source.column(range.end))
+            };
+            Some(Bounds::new(
+                self.origin(i) + point(x.min(end), px(0.)),
+                size((end - x).abs().max(px(2.)), self.height),
+            ))
+        })
     }
 
-    pub(super) fn visible_rects(&self, range: Range<usize>) -> Vec<Bounds<Pixels>> {
+    pub(super) fn visible_rects(
+        &self,
+        range: Range<usize>,
+    ) -> impl Iterator<Item = Bounds<Pixels>> {
         let clip = self.content_bounds();
         self.rects(range)
-            .into_iter()
-            .filter(|rect| rect.intersects(&clip))
-            .map(|rect| rect.intersect(&clip))
-            .collect()
+            .filter(move |rect| rect.intersects(&clip))
+            .map(move |rect| rect.intersect(&clip))
     }
 
     pub fn paint(&self, input: &SourceInput, active: bool, window: &mut Window, cx: &mut App) {
@@ -571,6 +572,51 @@ impl Layout {
 mod tests {
     use super::*;
     use pell_design::SOURCE_LINE_HEIGHT as HEIGHT;
+
+    #[test]
+    fn range_rects_visit_only_visible_rows_and_match_full_range_clipping() {
+        // Each newline occupies six pixels, with an empty final row after the last.
+        let text = "\n".repeat(10_000);
+        let bounds = Bounds::new(point(px(10.), px(20.)), size(px(80.), px(48.)));
+        let layout = Layout {
+            palette: Palette::for_scheme(crate::ColorScheme::Light),
+            rows: source_rows(&text)
+                .map(|source| Row {
+                    source,
+                    line: ShapedLine::default(),
+                })
+                .collect(),
+            bounds,
+            insets: Insets::default(),
+            offset: point(px(1.25), px(5000. * HEIGHT + 5.5)),
+            height: px(HEIGHT),
+            maximum: Point::default(),
+            paint_clearance: px(0.),
+        };
+        let all = 0..text.len();
+        let rects = layout.rects(all.clone());
+        assert_eq!(rects.size_hint().1, Some(3));
+        let painted = rects.collect::<Vec<_>>();
+        assert_eq!(painted.len(), 3);
+        assert!(painted[0].top() < bounds.top());
+        assert!(painted[2].bottom() > bounds.bottom());
+        assert_eq!(painted[2].size.width, px(6.));
+
+        for range in [all, 0..4999, 5003..text.len(), 0..5001, 5001..5001] {
+            let expected = (range.start..=range.end)
+                .filter(|&i| range.is_empty() || i != range.end)
+                .map(|i| {
+                    let width = if range.is_empty() { px(2.) } else { px(6.) };
+                    Bounds::new(layout.origin(i), size(width, layout.height))
+                })
+                .filter(|rect| rect.intersects(&bounds))
+                .map(|rect| rect.intersect(&bounds));
+            assert!(
+                layout.visible_rects(range.clone()).eq(expected),
+                "{range:?}"
+            );
+        }
+    }
 
     #[test]
     fn partial_rows_remain_visible_while_automatic_reveal_uses_clearance() {

@@ -192,7 +192,7 @@ impl EntityInputHandler for Native {
         {
             return Some(layout.caret(input.selection.head.byte));
         }
-        layout.visible_rects(bytes).into_iter().next()
+        layout.visible_rects(bytes).next()
     }
 
     fn selection_bounds_for_range(
@@ -208,7 +208,7 @@ impl EntityInputHandler for Native {
         let Some(bytes) = input.byte_range(range) else {
             return Vec::new();
         };
-        layout.visible_rects(bytes)
+        layout.visible_rects(bytes).collect()
     }
 
     fn character_index_for_point(

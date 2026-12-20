@@ -4,6 +4,7 @@ use super::{
 };
 use crate::source::Target;
 use pell_actions::HistoryCommand;
+use pell_navigation::lines;
 use std::{ops::Range, sync::Arc};
 
 /// Full text for layout and native queries. Use [Presenter::source_capture]
@@ -354,18 +355,13 @@ impl Presenter {
             SourceCommand::LineEdge(direction, extend)
             | SourceCommand::DocumentEdge(direction, extend) => {
                 let current = editor.pane.source.selection();
-                let bounds = if matches!(command, SourceCommand::LineEdge(..)) {
-                    let text = editor.session.text();
-                    let row = super::source_rows(&text)
-                        .find(|row| !row.precedes(current.head.byte))
-                        .expect("final source row");
-                    row.start..row.end
-                } else {
-                    0..editor.session.actions.document().content().len_bytes()
-                };
-                let head = anchor(match direction {
-                    Direction::Previous => bounds.start,
-                    Direction::Next => bounds.end,
+                let text = editor.session.actions.document().content();
+                let line = matches!(command, SourceCommand::LineEdge(..));
+                let head = anchor(match (line, direction) {
+                    (true, Direction::Previous) => lines::start(text, current.head.byte)?,
+                    (true, Direction::Next) => lines::end(text, current.head.byte)?,
+                    (false, Direction::Previous) => 0,
+                    (false, Direction::Next) => text.len_bytes(),
                 });
                 let anchor = if extend { current.anchor } else { head };
                 editor

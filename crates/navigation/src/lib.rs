@@ -1,5 +1,6 @@
 //! Source positions in UTF-8 bytes.
 pub mod grapheme;
+pub mod lines;
 
 use pell_document::{Delta, Rejection, TextSnapshot};
 

@@ -157,7 +157,7 @@ fn replace_with_writer<'a>(
         return Ok(expected.clone());
     }
 
-    let mut stage = stage_in(dir)?;
+    let (mut stage, mut cleanup) = stage_in(dir, Arc::clone(&expected.parent))?;
     #[cfg(windows)]
     if pell_file_metadata::metadata(stage.as_file())? != expected.security.as_ref() {
         return Err(ErrorKind::Unsupported.into());
@@ -167,15 +167,7 @@ fn replace_with_writer<'a>(
     preserve_mac_attributes(stage.as_file(), &captured.attributes)?;
     preserve_permissions(stage.as_file(), &captured.metadata)?;
     stage.as_file().sync_all()?;
-    let version = staged_version(
-        path,
-        dir,
-        text,
-        Arc::clone(&expected.parent),
-        &stage,
-        Some(expected),
-        before_publish,
-    )?;
+    let version = staged_version(path, dir, text, &cleanup, Some(expected), before_publish)?;
     capture(path, dir, &expected.parent, Some(&original))?;
     #[cfg(unix)]
     {
@@ -189,7 +181,7 @@ fn replace_with_writer<'a>(
     }
     #[cfg(not(unix))]
     fs::rename(stage.path(), path)?;
-    stage.disable_cleanup(true);
+    cleanup.published = true;
     Ok(version)
 }
 
@@ -217,11 +209,12 @@ fn publish_new(
     let dir = parent_path(path)?;
     let _save = serialize()?;
     let parent = Arc::new(directory(dir)?);
-    let mut stage = stage_in(dir)?;
+    let (mut stage, mut cleanup) = stage_in(dir, parent)?;
     write_stage(&mut stage, text)?;
     stage.as_file().sync_all()?;
-    let version = staged_version(path, dir, text, parent, &stage, None, before_publish)?;
+    let version = staged_version(path, dir, text, &cleanup, None, before_publish)?;
     stage.persist_noclobber(path).map_err(|error| error.error)?;
+    cleanup.published = true;
     Ok(version)
 }
 
@@ -631,36 +624,87 @@ fn capture(
     })
 }
 
-fn stage_in(dir: &Path) -> io::Result<tempfile::NamedTempFile> {
+struct StageCleanup {
+    path: PathBuf,
+    parent: Arc<Handle>,
+    written: Handle,
+    published: bool,
+}
+
+impl Drop for StageCleanup {
+    fn drop(&mut self) {
+        if !self.published {
+            // Preserve the save error and leave uncertain names alone.
+            let _ = self.remove_owned();
+        }
+    }
+}
+
+impl StageCleanup {
+    fn open_owned(&self) -> io::Result<Handle> {
+        let file = Handle::from_file(open_regular(&self.path, false)?)?;
+        if file != self.written {
+            return Err(ErrorKind::AlreadyExists.into());
+        }
+        Ok(file)
+    }
+
+    fn remove_owned(&self) -> io::Result<()> {
+        check_parent(parent_path(&self.path)?, &self.parent)?;
+        let _current = self.open_owned()?;
+        // The identity check and unlink are separate operations. Another
+        // writer can still swap the name in this interval.
+        #[cfg(unix)]
+        rustix::fs::unlinkat(
+            self.parent.as_file(),
+            self.path.file_name().ok_or(ErrorKind::InvalidInput)?,
+            rustix::fs::AtFlags::empty(),
+        )?;
+        #[cfg(not(unix))]
+        fs::remove_file(&self.path)?;
+        Ok(())
+    }
+}
+
+fn stage_in(
+    dir: &Path,
+    parent: Arc<Handle>,
+) -> io::Result<(tempfile::NamedTempFile, StageCleanup)> {
+    // TempPath would otherwise remove a substituted file by name, including
+    // when dropping the file returned in a persist_noclobber error.
+    let mut builder = tempfile::Builder::new();
+    builder.disable_cleanup(true);
     #[cfg(windows)]
-    {
+    let stage = {
         // A normal file remains normal when published using std::fs::rename.
-        tempfile::Builder::new().make_in(dir, |path| {
+        builder.make_in(dir, |path| {
             File::options()
                 .read(true)
                 .write(true)
                 .create_new(true)
                 .open(path)
-        })
-    }
+        })?
+    };
     #[cfg(not(windows))]
-    tempfile::NamedTempFile::new_in(dir)
+    let stage = builder.tempfile_in(dir)?;
+    let cleanup = StageCleanup {
+        path: stage.path().to_owned(),
+        parent,
+        written: Handle::from_file(stage.as_file().try_clone()?)?,
+        published: false,
+    };
+    Ok((stage, cleanup))
 }
 
 fn staged_version(
     path: &Path,
     dir: &Path,
     text: SaveText<'_>,
-    parent: Arc<Handle>,
-    stage: &tempfile::NamedTempFile,
+    stage: &StageCleanup,
     original: Option<&Version>,
     before_publish: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<Version> {
-    let written = Handle::from_file(stage.as_file().try_clone()?)?;
-    let file = Handle::from_file(open_regular(stage.path(), false)?)?;
-    if file != written {
-        return Err(ErrorKind::AlreadyExists.into());
-    }
+    let file = stage.open_owned()?;
     let access = access(&check_file(file.as_file())?);
     #[cfg(windows)]
     let security = pell_file_metadata::metadata(file.as_file())?;
@@ -688,8 +732,8 @@ fn staged_version(
         attributes: &attributes,
         text,
     };
-    before_publish(stage.path())?;
-    let verified = capture(stage.path(), dir, &parent, Some(&expected))?;
+    before_publish(&stage.path)?;
+    let verified = capture(&stage.path, dir, &stage.parent, Some(&expected))?;
     // Bind the receipt to the staged file. Reopening the destination after
     // publication could instead bind it to a subsequent writer's file.
     Ok(Version {
@@ -697,7 +741,7 @@ fn staged_version(
         text: std::str::from_utf8(&verified.bytes)
             .map_err(|_| ErrorKind::InvalidData)?
             .into(),
-        parent,
+        parent: Arc::clone(&stage.parent),
         access,
         #[cfg(windows)]
         security: security.into(),
@@ -778,21 +822,67 @@ mod tests {
     }
 
     #[test]
-    fn identical_snapshot_bytes_in_a_different_stage_are_refused() -> io::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().canonicalize()?.join("note.txt");
-        let moved = path.with_extension("moved");
+    fn failed_publication_leaves_substituted_stages_untouched() -> io::Result<()> {
         let document = Document::new("ours");
         let text = SaveText::Snapshot("", document.content());
-        let error = publish_new(&path, text, |stage| {
-            fs::rename(stage, &moved)?;
-            fs::copy(&moved, stage)?;
-            Ok(())
-        })
-        .expect_err("stage identity changed");
-        assert_eq!(error.kind(), ErrorKind::AlreadyExists);
-        assert!(!path.exists());
+        for replacing in [false, true] {
+            for hook_fails in [false, true] {
+                let dir = tempfile::tempdir()?;
+                let path = dir.path().canonicalize()?.join("note.txt");
+                let moved = path.with_extension("moved");
+                let mut substituted = PathBuf::new();
+                let swap = |stage: &Path| {
+                    substituted = stage.to_owned();
+                    fs::rename(stage, &moved)?;
+                    if hook_fails {
+                        fs::write(stage, "foreign")?;
+                        return Err(ErrorKind::TimedOut.into());
+                    }
+                    fs::copy(&moved, stage)?;
+                    Ok(())
+                };
+                let error = if replacing {
+                    let before = create(&path, "original")?;
+                    let result = replace_checked(&path, &before, text, swap);
+                    assert_eq!(fs::read(&path)?, b"original");
+                    result
+                } else {
+                    let result = publish_new(&path, text, swap);
+                    assert!(!path.exists());
+                    result
+                }
+                .expect_err("stage identity changed or hook failed");
+                assert_eq!(fs::read(moved)?, b"ours");
+                if hook_fails {
+                    assert_eq!(error.kind(), ErrorKind::TimedOut);
+                    assert_eq!(fs::read(substituted)?, b"foreign");
+                } else {
+                    assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+                    assert_eq!(fs::read(substituted)?, b"ours");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn failed_create_does_not_remove_a_substitute_on_error_drop() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let path = root.join("taken.txt");
+        fs::write(&path, "original")?;
+        let (mut stage, cleanup) = stage_in(&root, Arc::new(directory(&root)?))?;
+        stage.write_all(b"ours")?;
+        let error = stage.persist_noclobber(&path).expect_err("occupied name");
+        let name = error.file.path().to_owned();
+        let moved = root.join("moved");
+        fs::rename(&name, &moved)?;
+        fs::write(&name, "foreign")?;
+        drop(error);
+        drop(cleanup);
+        assert_eq!(fs::read(name)?, b"foreign");
         assert_eq!(fs::read(moved)?, b"ours");
+        assert_eq!(fs::read(path)?, b"original");
         Ok(())
     }
 

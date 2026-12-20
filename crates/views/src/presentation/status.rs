@@ -19,13 +19,13 @@ impl TextMetrics {
 
         let mut metrics = Self::default();
         let mut in_word = false;
-        for character in chunks.flat_map(str::chars) {
-            metrics.characters += 1;
-            let word_character = !character.is_whitespace();
-            if word_character && !in_word {
-                metrics.words += 1;
+        for chunk in chunks {
+            for character in chunk.chars() {
+                metrics.characters += 1;
+                let word_character = !character.is_whitespace();
+                metrics.words += usize::from(word_character && !in_word);
+                in_word = word_character;
             }
-            in_word = word_character;
         }
         #[cfg(test)]
         tests::SCALARS.set(tests::SCALARS.get() + metrics.characters);

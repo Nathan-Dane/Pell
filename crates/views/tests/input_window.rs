@@ -40,9 +40,17 @@ fn compare(p: &Presenter, input: &SourceCapture, full: &SourceInput, range: Rang
             .clone()
             .map(|r| full.utf16_range(r).expect("mark")),
     };
+    let window = p
+        .source_window(input, range.clone(), bytes.len())
+        .expect("window");
+    assert_eq!(window, expected);
     assert_eq!(
-        p.source_window(input, range.clone(), bytes.len()),
-        Ok(expected)
+        p.source_utf16_offset(input, window.byte_range.start),
+        Ok(range.start)
+    );
+    assert_eq!(
+        p.source_utf16_offset(input, window.byte_range.end),
+        Ok(range.end)
     );
     if !bytes.is_empty() {
         assert_eq!(
@@ -55,6 +63,10 @@ fn compare(p: &Presenter, input: &SourceCapture, full: &SourceInput, range: Rang
 fn compare_all(p: &Presenter) {
     let input = capture(p);
     let full = p.source_input().expect("projection");
+    for byte in (0..=full.text.len() + 1).chain([usize::MAX]) {
+        let expected = full.utf16_range(0..byte).map(|r| r.end).ok_or(InvalidRange);
+        assert_eq!(p.source_utf16_offset(&input, byte), expected, "byte {byte}");
+    }
     let past = full.text.encode_utf16().count() + 1;
     for start in 0..=past {
         for end in 0..=past {
@@ -182,12 +194,15 @@ fn stale_targets_fail_even_for_metadata_and_public_fields_confer_no_authority() 
     p.activate(p.present().modes[1].activation.expect("Source"));
     let stale = |p: &Presenter, input: &SourceCapture| {
         assert_eq!(p.source_window(input, 0..0, 0), Err(Stale));
+        assert_eq!(p.source_utf16_offset(input, 0), Err(Stale));
+        assert_eq!(p.source_utf16_offset(input, usize::MAX), Err(Stale));
     };
     let mut full = p.source_input().expect("projection");
     let original = p.source_window(&full, 0..1, 4).expect("first character");
     full.text.clear();
     full.marked = Some(0..usize::MAX);
     full.selection.anchor.byte = usize::MAX;
+    assert_eq!(p.source_utf16_offset(&full, original.byte_range.end), Ok(1));
     assert_eq!(p.source_window(&full, 0..1, 4), Ok(original));
     stale(&Presenter::untitled(), &full);
     p.activate(p.present().modes[0].activation.expect("Note"));

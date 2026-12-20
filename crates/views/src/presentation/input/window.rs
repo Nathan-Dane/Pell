@@ -1,4 +1,4 @@
-use super::{Model, Presenter, Range, Rejection, SourceCapture};
+use super::{Editor, Model, Presenter, Range, Rejection, SourceCapture};
 
 /// A read-only slice of the source including transient preedit. All offsets
 /// are absolute in that projection. Selection and mark extend beyond the
@@ -16,6 +16,45 @@ pub struct SourceWindow {
 }
 
 impl Presenter {
+    fn source_editor(&self, input: &SourceCapture) -> Result<&Editor, Rejection> {
+        let Model::Editor(editor) = &self.0 else {
+            return Err(Rejection::Stale);
+        };
+        editor.check_target(&input.target)?;
+        Ok(editor)
+    }
+
+    /// Convert an absolute projected byte boundary to UTF-16, including preedit.
+    /// Reject stale captures, scalar interiors and offsets past the projected end.
+    pub fn source_utf16_offset(
+        &self,
+        input: &SourceCapture,
+        byte: usize,
+    ) -> Result<usize, Rejection> {
+        let editor = self.source_editor(input)?;
+        let content = editor.session.actions.document().content();
+        let Some((covered, mark)) = &input.mark else {
+            return content.byte_to_utf16(byte);
+        };
+        if byte <= covered.start {
+            return content.byte_to_utf16(byte);
+        }
+
+        let start = content.byte_to_utf16(covered.start)?;
+        let local = byte - covered.start;
+        if local <= mark.as_str().len() {
+            return Ok(start + mark.byte_to_utf16(local)?);
+        }
+
+        // The visible suffix resumes at the end of the covered committed bytes.
+        let committed = covered
+            .end
+            .checked_add(local - mark.as_str().len())
+            .ok_or(Rejection::InvalidRange)?;
+        let suffix = content.byte_to_utf16(committed)? - content.byte_to_utf16(covered.end)?;
+        Ok(start + mark.len_utf16() + suffix)
+    }
+
     /// Read exactly the requested UTF-16 range, or reject it without truncation.
     /// Use 0..0 with a zero byte budget for metadata alone. Snapshot lookups
     /// are logarithmic and copying scales with the window. Each mark lookup
@@ -26,10 +65,7 @@ impl Presenter {
         range: Range<usize>,
         max_bytes: usize,
     ) -> Result<SourceWindow, Rejection> {
-        let Model::Editor(editor) = &self.0 else {
-            return Err(Rejection::Stale);
-        };
-        editor.check_target(&input.target)?;
+        let editor = self.source_editor(input)?;
         if range.start > range.end {
             return Err(Rejection::InvalidRange);
         }

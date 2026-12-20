@@ -100,7 +100,9 @@ impl History {
         // before advancing the revision or changing the visible root.
         let cursor = self.cursor + 1;
         if cursor == self.entries.len() {
-            self.entries.try_reserve(1).map_err(|_| Error::Unavailable)?;
+            self.entries
+                .try_reserve(1)
+                .map_err(|_| Error::Unavailable)?;
         }
         let outcome = self.advance(cursor, next.forward.clone())?;
         self.entries.truncate(self.cursor);

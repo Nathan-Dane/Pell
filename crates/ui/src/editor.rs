@@ -469,14 +469,29 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.change_focus(window, cx, |window, cx| {
+            window.focus(target, cx);
+        });
+    }
+
+    pub(super) fn change_focus(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut Window, &mut Context<Self>),
+    ) {
         #[cfg(windows)]
         let was_focused = self.editor.focus.is_focused(window);
-        window.focus(target, cx);
+        change(window, cx);
         // WM_CHAR can arrive without a key event to flush the focus change.
         // Reinstall input after dispatch releases the host and before the next
         // message. A blurred draw clears the slot even if on_blur hasn't run.
         #[cfg(windows)]
-        if (!was_focused || self.editor.handler.is_none()) && self.editor.focus.is_focused(window) {
+        if needs_input_draw(
+            was_focused,
+            self.editor.focus.is_focused(window),
+            self.editor.handler.is_some(),
+        ) {
             let focus = self.editor.focus.clone();
             window.defer(cx, move |window, cx| {
                 if window.is_window_active() && focus.is_focused(window) {
@@ -671,9 +686,25 @@ impl Host {
     }
 }
 
+#[cfg(any(windows, test))]
+fn needs_input_draw(was_focused: bool, focused: bool, registered: bool) -> bool {
+    focused && (!was_focused || !registered)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn traversal_back_to_editor_refreshes_even_a_retained_handler() {
+        for registered in [false, true] {
+            assert!(needs_input_draw(false, true, registered));
+            assert!(!needs_input_draw(true, false, registered));
+            assert!(!needs_input_draw(false, false, registered));
+        }
+        assert!(needs_input_draw(true, true, false));
+        assert!(!needs_input_draw(true, true, true));
+    }
 
     #[test]
     fn stationary_movement_reveals_the_caret_only_for_a_live_target() {

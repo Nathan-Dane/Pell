@@ -1,4 +1,6 @@
 //! One UTF-8 session. Ranges refer to bytes at the supplied revision.
+#[cfg(test)]
+mod pieces;
 mod text;
 use std::fmt;
 use std::io::{self, Read};

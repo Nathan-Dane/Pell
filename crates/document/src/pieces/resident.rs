@@ -1,4 +1,4 @@
-use super::{Error, Node, Resident, Span, Storage};
+use super::{Error, Resident, Span, Storage, View, WideBranch};
 use std::io::{self, Read};
 use std::ops::Range;
 use std::sync::Arc;
@@ -16,9 +16,44 @@ fn utf16_len(text: &str) -> Result<u64, Error> {
     u64::try_from(text.encode_utf16().count()).map_err(|_| Error::Overflow)
 }
 
+// Three bytes per total leave room for the height and enum tag. Wider
+// subtrees carry both full totals out of line, including on 32-bit hosts.
+#[derive(Clone, Copy)]
+pub(crate) struct U24([u8; 3]);
+
+impl TryFrom<u64> for U24 {
+    type Error = Error;
+
+    fn try_from(value: u64) -> Result<Self, Error> {
+        match value.to_le_bytes() {
+            [a, b, c, 0, 0, 0, 0, 0] => Ok(Self([a, b, c])),
+            _ => Err(Error::Overflow),
+        }
+    }
+}
+
+impl From<U24> for u64 {
+    fn from(value: U24) -> Self {
+        let [a, b, c] = value.0;
+        Self::from_le_bytes([a, b, c, 0, 0, 0, 0, 0])
+    }
+}
+
 impl Storage for str {
-    type Offset = u32;
+    type Offset = u16;
+    type LeafUnits = u16;
+    type Length = U24;
+    type Total = U24;
+    type Wide = Box<WideBranch<Self>>;
     type Summary = u64;
+
+    fn wide(branch: WideBranch<Self>) -> Result<Self::Wide, Error> {
+        Ok(Box::new(branch))
+    }
+
+    fn unpack(wide: &Self::Wide) -> &WideBranch<Self> {
+        wide
+    }
 
     fn same(&self, other: &Self) -> bool {
         // Spans always hold an entire nonempty block, even after a split.
@@ -38,9 +73,9 @@ impl Storage for str {
     }
 }
 
-impl Span<str> {
-    fn text(&self) -> &str {
-        slice(&self.backing, self.range()).expect("validated resident span")
+impl<'a> Span<'a, str> {
+    fn text(&self) -> &'a str {
+        slice(self.backing, self.range.clone()).expect("validated resident span")
     }
 
     fn byte_at_unit(&self, units: u64) -> Result<u64, Error> {
@@ -124,8 +159,8 @@ impl Resident {
         if value.len() >= RUN_BYTES {
             return Ok(None);
         }
-        match self.0.as_deref().expect("nonempty previous insertion") {
-            Node::Leaf(span) => {
+        match self.view().expect("nonempty previous insertion") {
+            View::Leaf(span) => {
                 let prefix = span.text();
                 if previous.end != span.len()
                     || prefix.len() != span.backing.len()
@@ -139,7 +174,7 @@ impl Resident {
                 run[prefix.len()..].copy_from_slice(value.as_bytes());
                 Self::block(str::from_utf8(run).expect("two complete UTF-8 strings")).map(Some)
             }
-            Node::Branch { left, right, .. } => {
+            View::Branch { left, right, .. } => {
                 // Replacing one leaf preserves height and every sibling.
                 let cut = left.len();
                 if previous.end <= cut {
@@ -167,11 +202,11 @@ impl Resident {
         if old.start == self.len() {
             return self.concat(&Self::block(value)?).map(Some);
         }
-        match self.0.as_deref().expect("nonempty edit target") {
-            Node::Leaf(span) => {
+        match self.view().expect("nonempty edit target") {
+            View::Leaf(span) => {
                 let mut edited = Self::block(value)?;
                 // Both relative offsets are bounded by the validated span.
-                let Range { start, end } = span.range();
+                let Range { start, end } = span.range;
                 if old.start != 0 {
                     let before = Self::leaf(span.backing.clone(), start..start + old.start)?;
                     edited = before.concat(&edited)?;
@@ -182,7 +217,7 @@ impl Resident {
                 }
                 Ok(Some(edited))
             }
-            Node::Branch { left, right, .. } => {
+            View::Branch { left, right, .. } => {
                 let cut = left.len();
                 if old.end <= cut {
                     left.splice_block(old, value)?
@@ -273,8 +308,8 @@ impl Resident {
             if byte == 0 || tree.len() == tree.summary() {
                 return Ok(skipped + byte);
             }
-            match tree.0.as_deref().expect("byte before EOF") {
-                Node::Leaf(span) => {
+            match tree.view().expect("byte before EOF") {
+                View::Leaf(span) => {
                     let at = usize::try_from(byte).map_err(|_| Error::Overflow)?;
                     let (prefix, suffix) = span
                         .text()
@@ -290,7 +325,7 @@ impl Resident {
                     };
                     return Ok(skipped + local);
                 }
-                Node::Branch { left, right, .. } => {
+                View::Branch { left, right, .. } => {
                     if byte < left.len() {
                         tree = left;
                     } else {
@@ -317,9 +352,9 @@ impl Resident {
         if units == 0 || self.summary() == self.len() {
             return Ok(units);
         }
-        match self.0.as_deref().expect("unit before EOF") {
-            Node::Leaf(span) => span.byte_at_unit(units),
-            Node::Branch { left, right, .. } => {
+        match self.view().expect("unit before EOF") {
+            View::Leaf(span) => span.byte_at_unit(units),
+            View::Branch { left, right, .. } => {
                 if units < left.summary() {
                     left.utf16_to_byte(units)
                 } else {
@@ -359,12 +394,12 @@ impl Resident {
         Ok(std::iter::from_fn(move || {
             let (mut tree, mut range) = current.take()?;
             loop {
-                match tree.0.as_deref().expect("nonempty interval") {
-                    Node::Leaf(span) => {
+                match tree.view().expect("nonempty interval") {
+                    View::Leaf(span) => {
                         current = overflow.pop().or_else(|| deferred.take());
                         return Some(slice(span.text(), range).expect("validated endpoints"));
                     }
-                    Node::Branch { left, right, .. } => {
+                    View::Branch { left, right, .. } => {
                         let cut = left.len();
                         if range.end <= cut {
                             tree = left;

@@ -1,3 +1,4 @@
+use super::super::Node;
 use super::*;
 use crate::TextSnapshot;
 use std::io::ErrorKind;
@@ -5,8 +6,80 @@ use std::io::ErrorKind;
 #[cfg(target_pointer_width = "64")]
 #[test]
 fn compact_node_sizes() {
-    assert_eq!(size_of::<Node<str>>(), 40);
+    assert_eq!(size_of::<Node<str>>(), 24);
     assert_eq!(size_of::<Node>(), 32);
+}
+
+#[test]
+fn compact_limit_promotes_and_demotes_without_changing_old_readers() -> Result<(), Error> {
+    const LIMIT: u64 = 0xff_ffff;
+    let mut power = Resident::from_text("x")?;
+    for _ in 0..24 {
+        power = power.join(&power)?;
+    }
+    let (compact, _) = power.split(LIMIT)?;
+    assert!(matches!(compact.0.as_deref(), Some(Node::Branch { .. })));
+    assert_eq!((compact.len(), compact.summary()), (LIMIT, LIMIT));
+    assert!(matches!(power.0.as_deref(), Some(Node::Wide(_))));
+    assert_eq!(power.summary(), LIMIT + 1);
+
+    // Bytes require the wide variant while UTF-16 still fits in three bytes.
+    let start = LIMIT - 3;
+    let wide = compact.splice(start..LIMIT, "\u{1f331}")?;
+    assert!(matches!(wide.0.as_deref(), Some(Node::Wide(_))));
+    assert_eq!(wide.len(), LIMIT + 1);
+    assert_eq!(wide.summary(), LIMIT - 1);
+    assert_eq!(wide.byte_to_utf16(start), Ok(start));
+    assert_eq!(wide.utf16_to_byte(start + 1), Err(Error::InvalidRange));
+    assert_eq!(wide.utf16_to_byte(start + 2), Ok(LIMIT + 1));
+    let (left, right) = wide.split(start)?;
+    assert!(matches!(left.0.as_deref(), Some(Node::Branch { .. })));
+    let restored = left.join(&right)?;
+    assert_eq!(
+        restored.reverse_chunks(start..LIMIT + 1)?.next(),
+        Some("\u{1f331}")
+    );
+    assert!(compact.chunks(start..LIMIT)?.eq(["x", "x", "x"]));
+    assert!(power.chunks(start..LIMIT + 1)?.eq(["x", "x", "x", "x"]));
+    Ok(())
+}
+
+#[test]
+fn maximum_resident_totals_are_exact_and_checked() -> Result<(), Error> {
+    let one = Resident::from_text("a")?;
+    let mut tree = one.clone();
+    for _ in 1..64 {
+        tree = tree.join(&tree)?.join(&one)?;
+    }
+    let end = u64::MAX;
+    assert_eq!((tree.len(), tree.summary()), (end, end));
+    assert_eq!(tree.byte_to_utf16(end), Ok(end));
+    assert_eq!(tree.utf16_to_byte(end), Ok(end));
+    assert!(matches!(tree.join(&one), Err(Error::Overflow)));
+    let (left, last) = tree.split(end - 1)?;
+    assert_eq!(left.summary(), end - 1);
+    assert_eq!(last.chunks(0..1)?.next(), Some("a"));
+    assert_eq!(left.join(&last)?.len(), end);
+    Ok(())
+}
+
+#[test]
+fn compact_leaf_checks_offsets_and_rejoins_the_same_backing() -> Result<(), Error> {
+    let block = Resident::from_text(&"x".repeat(BLOCK_BYTES))?;
+    let (left, right) = block.split(block.len() - 1)?;
+    let merged = left.join(&right)?;
+    assert!(matches!(merged.0.as_deref(), Some(Node::Leaf { .. })));
+    assert!(Arc::ptr_eq(
+        block.edge(true).expect("old").backing,
+        merged.edge(true).expect("rejoined").backing
+    ));
+    let end = u64::from(u16::MAX) + 1;
+    let oversized: Arc<str> = "x".repeat(65536).into();
+    assert!(matches!(
+        Resident::leaf(oversized, end - 1..end),
+        Err(Error::Overflow)
+    ));
+    Ok(())
 }
 
 #[test]
@@ -67,13 +140,13 @@ fn exact_coordinates_and_ranges_match_snapshot() -> Result<(), Error> {
 }
 
 fn check(tree: &Resident) {
-    match tree.0.as_deref().expect("nonempty fixture") {
-        Node::Leaf(span) => {
+    match tree.view().expect("nonempty fixture") {
+        View::Leaf(span) => {
             assert!((1..=BLOCK_BYTES).contains(&span.backing.len()));
             assert!(!span.text().is_empty());
             assert_eq!(span.summary, span.text().encode_utf16().count() as u64);
         }
-        Node::Branch { left, right, .. } => {
+        View::Branch { left, right, .. } => {
             assert!(left.height().abs_diff(right.height()) <= 1);
             assert_eq!(tree.height(), 1 + left.height().max(right.height()));
             assert_eq!(tree.len(), left.len() + right.len());
@@ -152,8 +225,8 @@ fn repeated_seam_edits_balance_and_deletion_rejoins_original_span() -> Result<()
     check(&restored);
     assert!(restored.chunks(0..7)?.eq(["水😀"]));
     assert!(Arc::ptr_eq(
-        &original.edge(true).expect("original").backing,
-        &restored.edge(true).expect("restored").backing
+        original.edge(true).expect("original").backing,
+        restored.edge(true).expect("restored").backing
     ));
     Ok(())
 }

@@ -40,7 +40,15 @@ pub(super) enum Backing {
 // The raw tree needs only byte lengths. Additional coordinates belong to
 // the backing that can validate them, including when a leaf is split.
 pub(super) trait Storage {
-    // Only offsets within a backing can be narrower than logical positions.
+    // Only the stored representation is compact. All arithmetic and views
+    // use full logical coordinates, including when rebuilding a split path.
+    type LeafUnits: Copy + TryFrom<Self::Summary> + Into<Self::Summary>;
+    type Length: Copy + TryFrom<u64> + Into<u64>;
+    type Total: Copy + TryFrom<Self::Summary> + Into<Self::Summary>;
+    type Wide;
+    fn wide(branch: WideBranch<Self>) -> Result<Self::Wide, Error>;
+    fn unpack(wide: &Self::Wide) -> &WideBranch<Self>;
+
     type Offset: Copy + TryFrom<u64> + Into<u64>;
     type Summary: Copy + Default;
 
@@ -52,6 +60,18 @@ pub(super) trait Storage {
 impl Storage for Backing {
     type Offset = u64;
     type Summary = ();
+    type LeafUnits = ();
+    type Length = u64;
+    type Total = ();
+    type Wide = std::convert::Infallible;
+
+    fn wide(_: WideBranch<Self>) -> Result<Self::Wide, Error> {
+        Err(Error::Overflow)
+    }
+
+    fn unpack(wide: &Self::Wide) -> &WideBranch<Self> {
+        match *wide {}
+    }
 
     fn summarize(&self, _: Range<u64>) -> Result<(), Error> {
         Ok(())
@@ -98,25 +118,22 @@ impl Backing {
     }
 }
 
-struct Span<B: Storage + ?Sized> {
-    backing: Arc<B>,
+// A borrowed projection avoids retaining a second backing handle or storing
+// the padding of a nested span in every node. Chunks borrow the root directly.
+struct Span<'a, B: Storage + ?Sized> {
+    backing: &'a Arc<B>,
     summary: B::Summary,
-    range: Range<B::Offset>,
+    range: Range<u64>,
 }
 
-impl<B: Storage + ?Sized> Span<B> {
-    fn range(&self) -> Range<u64> {
-        self.range.start.into()..self.range.end.into()
-    }
-
+impl<B: Storage + ?Sized> Span<'_, B> {
     fn len(&self) -> u64 {
-        let range = self.range();
-        range.end - range.start
+        self.range.end - self.range.start
     }
 }
 
-impl Span<Backing> {
-    fn prefix(&self, range: Range<u64>) -> Result<(Chunk<'_>, u64), Error> {
+impl<'a> Span<'a, Backing> {
+    fn prefix(&self, range: Range<u64>) -> Result<(Chunk<'a>, u64), Error> {
         debug_assert!(range.start < range.end && range.end <= self.len());
         // Both relative endpoints are bounded by the span length.
         let start = self.range.start + range.start;
@@ -134,12 +151,37 @@ impl Span<Backing> {
 }
 
 enum Node<B: Storage + ?Sized = Backing> {
-    Leaf(Span<B>),
+    Leaf {
+        backing: Arc<B>,
+        start: B::Offset,
+        end: B::Offset,
+        units: B::LeafUnits,
+    },
     Branch {
         left: Sequence<B>,
         right: Sequence<B>,
-        summary: B::Summary,
+        len: B::Length,
+        total: B::Total,
+        height: u8,
+    },
+    Wide(B::Wide),
+}
+
+pub(super) struct WideBranch<B: Storage + ?Sized> {
+    left: Sequence<B>,
+    right: Sequence<B>,
+    len: u64,
+    summary: B::Summary,
+    height: u8,
+}
+
+enum View<'a, B: Storage + ?Sized> {
+    Leaf(Span<'a, B>),
+    Branch {
+        left: &'a Sequence<B>,
+        right: &'a Sequence<B>,
         len: u64,
+        summary: B::Summary,
         height: u8,
     },
 }
@@ -186,39 +228,79 @@ impl<B: Storage + ?Sized> Sequence<B> {
         let summary = backing.summarize(range.clone())?;
         let start = B::Offset::try_from(range.start).map_err(|_| Error::Overflow)?;
         let end = B::Offset::try_from(range.end).map_err(|_| Error::Overflow)?;
-        Ok(Self(Some(Arc::new(Node::Leaf(Span {
+        let units = B::LeafUnits::try_from(summary).map_err(|_| Error::Overflow)?;
+        Ok(Self(Some(Arc::new(Node::Leaf {
             backing,
-            range: start..end,
-            summary,
-        })))))
+            start,
+            end,
+            units,
+        }))))
+    }
+
+    fn view(&self) -> Option<View<'_, B>> {
+        Some(match self.0.as_deref()? {
+            Node::Leaf {
+                backing,
+                start,
+                end,
+                units,
+            } => View::Leaf(Span {
+                backing,
+                range: (*start).into()..(*end).into(),
+                summary: (*units).into(),
+            }),
+            Node::Branch {
+                left,
+                right,
+                len,
+                total,
+                height,
+            } => View::Branch {
+                left,
+                right,
+                len: (*len).into(),
+                summary: (*total).into(),
+                height: *height,
+            },
+            Node::Wide(wide) => {
+                let branch = B::unpack(wide);
+                View::Branch {
+                    left: &branch.left,
+                    right: &branch.right,
+                    len: branch.len,
+                    summary: branch.summary,
+                    height: branch.height,
+                }
+            }
+        })
     }
 
     fn summary(&self) -> B::Summary {
-        match self.0.as_deref() {
+        match self.view() {
             None => B::Summary::default(),
-            Some(Node::Leaf(span)) => span.summary,
-            Some(Node::Branch { summary, .. }) => *summary,
+            Some(View::Leaf(span)) => span.summary,
+            Some(View::Branch { summary, .. }) => summary,
         }
     }
 
     pub(super) fn len(&self) -> u64 {
-        match self.0.as_deref() {
+        match self.view() {
             None => 0,
-            Some(Node::Leaf(span)) => span.len(),
-            Some(Node::Branch { len, .. }) => *len,
+            Some(View::Leaf(span)) => span.len(),
+            Some(View::Branch { len, .. }) => len,
         }
     }
 
     fn height(&self) -> u8 {
-        match self.0.as_deref() {
+        match self.view() {
             None => 0,
-            Some(Node::Leaf(_)) => 1,
-            Some(Node::Branch { height, .. }) => *height,
+            Some(View::Leaf(_)) => 1,
+            Some(View::Branch { height, .. }) => height,
         }
     }
 
     fn children(&self) -> (&Self, &Self) {
-        let Some(Node::Branch { left, right, .. }) = self.0.as_deref() else {
+        let Some(View::Branch { left, right, .. }) = self.view() else {
             unreachable!("an AVL subtree taller than one has children")
         };
         (left, right)
@@ -230,13 +312,24 @@ impl<B: Storage + ?Sized> Sequence<B> {
         let len = left.len().checked_add(right.len()).ok_or(Error::Overflow)?;
         // Even a tree of single-byte leaves has height < 100 at u64::MAX.
         let height = 1 + left.height().max(right.height());
-        Ok(Self(Some(Arc::new(Node::Branch {
-            left: left.clone(),
-            right: right.clone(),
-            len,
-            summary: B::combine(left.summary(), right.summary())?,
-            height,
-        }))))
+        let summary = B::combine(left.summary(), right.summary())?;
+        let node = match (B::Length::try_from(len), B::Total::try_from(summary)) {
+            (Ok(len), Ok(total)) => Node::Branch {
+                left: left.clone(),
+                right: right.clone(),
+                len,
+                total,
+                height,
+            },
+            _ => Node::Wide(B::wide(WideBranch {
+                left: left.clone(),
+                right: right.clone(),
+                len,
+                summary,
+                height,
+            })?),
+        };
+        Ok(Self(Some(Arc::new(node))))
     }
 
     // Descend the taller spine. On return its modified child has grown by
@@ -288,15 +381,15 @@ impl Tree {
         if old.start == 0 || old.end == self.len() {
             return Ok(None);
         }
-        match self.0.as_deref().expect("interior splice") {
-            Node::Leaf(span) => {
+        match self.view().expect("interior splice") {
+            View::Leaf(span) => {
                 let start = span.range.start;
                 let before = Self::leaf(span.backing.clone(), start..start + old.start)?;
                 let after = Self::leaf(span.backing.clone(), start + old.end..span.range.end)?;
                 let inserted = Self::added(bytes.clone())?;
                 Ok(Some(before.join(&inserted)?.join(&after)?))
             }
-            Node::Branch { left, right, .. } => {
+            View::Branch { left, right, .. } => {
                 let cut = left.len();
                 if old.end < cut {
                     left.splice_interior(old, bytes)?
@@ -326,17 +419,17 @@ impl<B: Storage + ?Sized> Sequence<B> {
         if at == self.len() {
             return Ok((self.clone(), Self::default()));
         }
-        match self.0.as_deref().expect("interior split") {
-            Node::Leaf(span) => {
+        match self.view().expect("interior split") {
+            View::Leaf(span) => {
                 // at is strictly inside the span, so mid cannot exceed end.
-                let range = span.range();
+                let range = span.range;
                 let mid = range.start + at;
                 Ok((
                     Self::leaf(span.backing.clone(), range.start..mid)?,
                     Self::leaf(span.backing.clone(), mid..range.end)?,
                 ))
             }
-            Node::Branch { left, right, .. } => {
+            View::Branch { left, right, .. } => {
                 if at < left.len() {
                     let (a, b) = left.split(at)?;
                     Ok((a, b.concat(right)?))
@@ -348,22 +441,22 @@ impl<B: Storage + ?Sized> Sequence<B> {
         }
     }
 
-    fn edge(&self, first: bool) -> Option<&Span<B>> {
-        match self.0.as_deref()? {
-            Node::Leaf(span) => Some(span),
-            Node::Branch { left, right, .. } => if first { left } else { right }.edge(first),
+    fn edge(&self, first: bool) -> Option<Span<'_, B>> {
+        match self.view()? {
+            View::Leaf(span) => Some(span),
+            View::Branch { left, right, .. } => if first { left } else { right }.edge(first),
         }
     }
 
     pub(super) fn join(&self, other: &Self) -> Result<Self, Error> {
         // Only this seam can be new. Merging it preserves both outer edges.
         if let (Some(a), Some(b)) = (self.edge(false), other.edge(true))
-            && a.range().end == b.range().start
-            && a.backing.same(&b.backing)
+            && a.range.end == b.range.start
+            && a.backing.same(b.backing)
         {
             let (before, _) = self.split(self.len() - a.len())?;
             let (_, after) = other.split(b.len())?;
-            let merged = Self::leaf(a.backing.clone(), a.range().start..b.range().end)?;
+            let merged = Self::leaf(a.backing.clone(), a.range.start..b.range.end)?;
             return before.concat(&merged)?.concat(&after);
         }
         self.concat(other)
@@ -395,8 +488,8 @@ impl Tree {
         if range.is_empty() {
             return Ok(());
         }
-        match self.0.as_deref().expect("nonempty interval") {
-            Node::Branch { left, right, .. } => {
+        match self.view().expect("nonempty interval") {
+            View::Branch { left, right, .. } => {
                 let cut = left.len();
                 if range.start < cut {
                     left.try_read(range.start..range.end.min(cut), visit)?;
@@ -405,7 +498,7 @@ impl Tree {
                     right.try_read(range.start.saturating_sub(cut)..range.end - cut, visit)?;
                 }
             }
-            Node::Leaf(span) => {
+            View::Leaf(span) => {
                 let mut start = range.start;
                 while start < range.end {
                     let (chunk, len) = span.prefix(start..range.end)?;

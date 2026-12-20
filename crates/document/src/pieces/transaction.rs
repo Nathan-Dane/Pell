@@ -1,4 +1,4 @@
-use super::{Chunk, Error, Node, Tree};
+use super::{Chunk, Error, Tree, View};
 use crate::Revision;
 use std::ops::Range;
 use std::sync::Arc;
@@ -294,9 +294,9 @@ impl Tree {
     // even when their leaf and backing block boundaries differ.
     fn prefix(&self, range: Range<u64>) -> Result<(Chunk<'_>, u64), Error> {
         debug_assert!(range.start < range.end && range.end <= self.len());
-        match self.0.as_deref().expect("nonempty interval") {
-            Node::Leaf(span) => span.prefix(range),
-            Node::Branch { left, right, .. } => {
+        match self.view().expect("nonempty interval") {
+            View::Leaf(span) => span.prefix(range),
+            View::Branch { left, right, .. } => {
                 let cut = left.len();
                 if range.start < cut {
                     left.prefix(range.start..range.end.min(cut))

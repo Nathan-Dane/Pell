@@ -34,13 +34,13 @@ fn bytes(tree: &Tree, range: Range<u64>) -> Vec<u8> {
 }
 
 fn check(tree: &Tree) -> usize {
-    match tree.0.as_deref() {
+    match tree.view() {
         None => 0,
-        Some(Node::Leaf(span)) => {
+        Some(View::Leaf(span)) => {
             assert!(span.range.start < span.range.end);
             1
         }
-        Some(Node::Branch {
+        Some(View::Branch {
             left,
             right,
             len,
@@ -48,12 +48,12 @@ fn check(tree: &Tree) -> usize {
             ..
         }) => {
             assert!(left.0.is_some() && right.0.is_some());
-            assert_eq!(Some(*len), left.len().checked_add(right.len()));
-            assert_eq!(*height, 1 + left.height().max(right.height()));
+            assert_eq!(Some(len), left.len().checked_add(right.len()));
+            assert_eq!(height, 1 + left.height().max(right.height()));
             assert!(left.height().abs_diff(right.height()) <= 1);
             let a = left.edge(false).expect("last");
             let b = right.edge(true).expect("first");
-            assert!(a.range.end != b.range.start || !a.backing.same(&b.backing));
+            assert!(a.range.end != b.range.start || !a.backing.same(b.backing));
             check(left) + check(right)
         }
     }
@@ -159,8 +159,8 @@ fn coalescing_requires_identity_generation_and_adjacency() {
     let distinct = a.join(&other).expect("distinct");
     assert_eq!(check(&distinct), 2);
     assert!(Arc::ptr_eq(
-        &distinct.edge(false).expect("suffix").backing,
-        &other.edge(true).expect("other").backing
+        distinct.edge(false).expect("suffix").backing,
+        other.edge(true).expect("other").backing
     ));
     let before = head.join(&a).expect("prefix");
     let after = b.join(&tail).expect("suffix");
@@ -183,8 +183,8 @@ fn independent_wrappers_coalesce_and_edits_reuse_backing() -> Result<(), Error> 
         ),
         (Tree::added(sealed.clone())?, Tree::added(sealed)?),
     ] {
-        let backing = &first.edge(true).expect("first").backing;
-        let other = &second.edge(true).expect("second").backing;
+        let backing = first.edge(true).expect("first").backing;
+        let other = second.edge(true).expect("second").backing;
         assert!(!Arc::ptr_eq(backing, other));
 
         let (head, tail) = first.split(2)?;
@@ -197,7 +197,7 @@ fn independent_wrappers_coalesce_and_edits_reuse_backing() -> Result<(), Error> 
         for tree in [&head, &tail, &merged, &edited] {
             for first_edge in [true, false] {
                 let span = tree.edge(first_edge).expect("edge");
-                assert!(Arc::ptr_eq(backing, &span.backing));
+                assert!(Arc::ptr_eq(backing, span.backing));
             }
         }
     }

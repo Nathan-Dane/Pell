@@ -173,15 +173,19 @@ impl EditorSession {
             return modified;
         }
         let baseline = self.baseline();
-        let changed = pane.delta_between(cached, snapshot).is_some_and(|delta| {
-            // Every delivered delta is effective. From dirty, a matching
-            // overwrite may still leave differences elsewhere.
-            !modified
-                || (delta.old.len() == delta.new.len()
-                    && self.actions.document().content().len_bytes() == baseline.len()
-                    && !self.range_matches(delta.new.clone(), baseline))
-        });
-        let modified = changed || !self.body_matches(baseline);
+        let modified = match pane.delta_between(cached, snapshot) {
+            // Every delivered delta is effective.
+            Some(_) if !modified => true,
+            Some(delta) if delta.old.len() == delta.new.len() => {
+                // Check the likely mismatch first, then only the untouched flanks.
+                let range = &delta.new;
+                self.actions.document().content().len_bytes() != baseline.len()
+                    || !self.range_matches(range.clone(), baseline)
+                    || !self.range_matches(0..range.start, baseline)
+                    || !self.range_matches(range.end..baseline.len(), baseline)
+            }
+            _ => !self.body_matches(baseline),
+        };
         *cache = (snapshot, modified);
         modified
     }
@@ -203,6 +207,9 @@ impl EditorSession {
     }
 
     fn range_matches(&self, range: std::ops::Range<usize>, baseline: &str) -> bool {
+        if range.is_empty() {
+            return true;
+        }
         // Current scalar boundaries may fall inside a baseline scalar.
         let mut remaining = &baseline.as_bytes()[range.clone()];
         let content = self.actions.document().content();
@@ -428,6 +435,26 @@ mod modified_tests {
                 .expect("overwrite");
             assert!(p.file_identity().expect("identity").modified);
             assert_eq!(COMPARED_BYTES.replace(0), compared);
+        }
+    }
+
+    #[test]
+    fn restoring_a_large_overwrite_compares_each_byte_once() {
+        let body = format!("a{}z", "x".repeat(8192));
+        let mut p = Presenter::temporary(b"", body.clone());
+        for (byte, modified) in [("y", true), ("x", false)] {
+            p.insert_source(
+                &p.source_capture().expect("source"),
+                Some(1..body.len() - 1),
+                &byte.repeat(8192),
+            )
+            .expect("overwrite");
+            COMPARED_BYTES.set(0);
+            assert_eq!(p.file_identity().expect("identity").modified, modified);
+            assert_eq!(
+                COMPARED_BYTES.replace(0),
+                if modified { 0 } else { body.len() }
+            );
         }
     }
 

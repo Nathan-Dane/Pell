@@ -214,7 +214,7 @@ impl Presenter {
     pub fn title(&self) -> &'static str {
         match &self.0 {
             Model::Editor(editor) if editor.session.is_untitled() => {
-                if editor.session.modified() {
+                if editor.modified() {
                     en::MODIFIED
                 } else {
                     en::UNTITLED

@@ -33,7 +33,7 @@ pub(super) struct EditorSession {
     pub(super) actions: Session,
     origin: Origin,
     pub(super) saved: Option<Arc<super::files::Saved>>,
-    modified_cache: Mutex<Option<(Snapshot, bool)>>,
+    modified_cache: Mutex<(Snapshot, bool)>,
     pub(super) write_gate: Arc<super::files::WriteGate>,
     pub(super) disk_changed: bool,
 }
@@ -111,10 +111,10 @@ impl Presenter {
 
     fn editor(session: Session, origin: Origin) -> Self {
         let session = EditorSession {
+            modified_cache: Mutex::new((session.snapshot(), false)),
             actions: session,
             origin,
             saved: None,
-            modified_cache: Mutex::default(),
             write_gate: Arc::default(),
             disk_changed: false,
         };
@@ -149,13 +149,13 @@ impl EditorSession {
         if let Origin::Copy(opening) = &mut self.origin {
             opening.body = String::new();
         }
+        // A late receipt establishes only the captured revision as clean.
+        self.modified_cache = Mutex::new((saved.snapshot, false));
         self.saved = Some(Arc::new(saved));
-        // A late receipt can change the baseline without changing the current revision.
-        self.modified_cache = Mutex::default();
     }
 
     /// Only committed bytes count. Undo can restore the baseline at a new revision.
-    pub(super) fn modified(&self) -> bool {
+    fn modified(&self, pane: &Pane) -> bool {
         let snapshot = self.actions.snapshot();
         if self
             .saved
@@ -168,13 +168,21 @@ impl EditorSession {
         let Ok(mut cache) = self.modified_cache.try_lock() else {
             return !self.body_matches(self.baseline());
         };
-        if let Some((cached, modified)) = *cache
-            && cached == snapshot
-        {
+        let (cached, modified) = *cache;
+        if cached == snapshot {
             return modified;
         }
-        let modified = !self.body_matches(self.baseline());
-        *cache = Some((snapshot, modified));
+        let baseline = self.baseline();
+        let changed = pane.delta_between(cached, snapshot).is_some_and(|delta| {
+            // Every delivered delta is effective. From dirty, a matching
+            // overwrite may still leave differences elsewhere.
+            !modified
+                || (delta.old.len() == delta.new.len()
+                    && self.actions.document().content().len_bytes() == baseline.len()
+                    && !self.range_matches(delta.new.clone(), baseline))
+        });
+        let modified = changed || !self.body_matches(baseline);
+        *cache = (snapshot, modified);
         modified
     }
 
@@ -189,16 +197,20 @@ impl EditorSession {
         }
     }
 
-    pub(super) fn body_matches(&self, mut remaining: &str) -> bool {
+    pub(super) fn body_matches(&self, baseline: &str) -> bool {
+        let len = self.actions.document().content().len_bytes();
+        len == baseline.len() && self.range_matches(0..len, baseline)
+    }
+
+    fn range_matches(&self, range: std::ops::Range<usize>, baseline: &str) -> bool {
+        // Current scalar boundaries may fall inside a baseline scalar.
+        let mut remaining = &baseline.as_bytes()[range.clone()];
         let content = self.actions.document().content();
-        if content.len_bytes() != remaining.len() {
-            return false;
-        }
-        let chunks = content
-            .chunks(0..content.len_bytes())
-            .expect("full document range");
+        let chunks = content.chunks(range).expect("committed range");
         for chunk in chunks {
-            let Some(rest) = remaining.strip_prefix(chunk) else {
+            #[cfg(test)]
+            modified_tests::COMPARED_BYTES.set(modified_tests::COMPARED_BYTES.get() + chunk.len());
+            let Some(rest) = remaining.strip_prefix(chunk.as_bytes()) else {
                 return false;
             };
             remaining = rest;
@@ -279,6 +291,10 @@ impl PaneState {
 }
 
 impl Editor {
+    pub(super) fn modified(&self) -> bool {
+        self.session.modified(&self.pane.source)
+    }
+
     // Retiring native input may restore a selection during a valid switch.
     pub(super) fn view_target(&self) -> (Snapshot, u64) {
         (self.session.actions.snapshot(), self.binding)
@@ -387,4 +403,55 @@ pub(super) fn note_available(mut text: &str) -> bool {
         }
     }
     text.is_empty()
+}
+
+#[cfg(test)]
+mod modified_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        pub(super) static COMPARED_BYTES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[test]
+    fn adjacent_overwrites_compare_only_changed_bytes_even_inside_a_baseline_scalar() {
+        let start = 8192;
+        let mut p = Presenter::temporary(b"", format!("{}é", "x".repeat(start)));
+        COMPARED_BYTES.set(0);
+        for (range, value, compared) in [
+            (start..start + 1, "ab", 0),
+            (start..start + 1, "c", 1),
+            (start + 1..start + 2, "d", 1),
+        ] {
+            p.insert_source(&p.source_capture().expect("source"), Some(range), value)
+                .expect("overwrite");
+            assert!(p.file_identity().expect("identity").modified);
+            assert_eq!(COMPARED_BYTES.replace(0), compared);
+        }
+    }
+
+    #[test]
+    fn skipped_revisions_and_busy_cache_use_exact_bytes() {
+        let mut p = Presenter::temporary(b"", "a".into());
+        let replace = |p: &mut Presenter, value| {
+            p.insert_source(&p.source_capture().expect("source"), Some(0..1), value)
+                .expect("overwrite");
+        };
+        replace(&mut p, "b");
+        replace(&mut p, "a");
+        COMPARED_BYTES.set(0);
+        assert!(!p.file_identity().expect("identity").modified);
+        assert_eq!(COMPARED_BYTES.replace(0), 1);
+
+        for (value, modified) in [("b", true), ("a", false)] {
+            replace(&mut p, value);
+            let Model::Editor(editor) = &p.0 else {
+                panic!("expected editor");
+            };
+            let _busy = editor.session.modified_cache.lock().expect("cache");
+            assert_eq!(editor.modified(), modified);
+            assert_eq!(COMPARED_BYTES.replace(0), 1);
+        }
+    }
 }

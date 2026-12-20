@@ -284,6 +284,32 @@ fn mismatched_write_result_cannot_replace_the_baseline() {
 }
 
 #[test]
+fn modified_tracks_disjoint_overwrites_through_restoration_and_history() {
+    let mut p = opened();
+    for (offset, value, status) in [
+        (0, "O", labels::MODIFIED),
+        (7, "L", labels::MODIFIED),
+        (7, "l", labels::MODIFIED),
+        (0, "o", labels::CLEAN),
+    ] {
+        p.insert_source(
+            &p.source_capture().expect("source"),
+            Some(offset..offset + 1),
+            value,
+        )
+        .expect("overwrite");
+        assert_eq!(p.save_status(), status);
+    }
+    p.source_command(&p.source_capture().expect("source"), SourceCommand::Undo)
+        .expect("undo restoration");
+    assert_eq!(p.save_status(), labels::MODIFIED);
+    p.source_command(&p.source_capture().expect("source"), SourceCommand::Redo)
+        .expect("redo restoration");
+    assert_eq!(p.save_status(), labels::CLEAN);
+    assert!(p.request_close().is_none());
+}
+
+#[test]
 fn late_save_keeps_the_second_bom_and_detects_same_length_edits() {
     let mut p = opened();
     assert_eq!(p.save_status(), labels::CLEAN);

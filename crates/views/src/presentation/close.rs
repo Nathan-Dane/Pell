@@ -219,7 +219,6 @@ impl Presenter {
             return Some(request);
         }
         editor.close = editor
-            .session
             .modified()
             .then(|| CloseRequest::new(snapshot, destination));
         if editor.close.is_some() && editor.pane.in_source() {

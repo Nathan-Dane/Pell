@@ -432,7 +432,7 @@ impl Presenter {
         if let Some(warning) = self.disk_warning() {
             warning
         } else if let Model::Editor(e) = &self.0 {
-            if e.session.modified() {
+            if e.modified() {
                 labels::MODIFIED
             } else if e.session.saved.is_some() {
                 labels::CLEAN
@@ -467,7 +467,7 @@ impl Presenter {
         if !e.session.source_only() {
             return None;
         }
-        let modified = e.session.modified();
+        let modified = e.modified();
         let name = self
             .destination()
             .and_then(Path::file_name)

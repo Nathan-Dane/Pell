@@ -3,6 +3,7 @@ use gpui::{
     Bounds, Context, EntityId, EntityInputHandler, Pixels, Point, UTF16Selection, WeakEntity,
     Window,
 };
+use pell_views::presentation::SourceWindow;
 use std::ops::Range;
 
 // The platform may retain a handler after focus changes. Its entity identity
@@ -21,6 +22,19 @@ fn accepts(active: bool, registered: Option<EntityId>, caller: EntityId) -> bool
     active && registered == Some(caller)
 }
 
+fn read_text(
+    presenter: &Presenter,
+    range: Range<usize>,
+    actual: &mut Option<Range<usize>>,
+) -> Option<String> {
+    // A BMP scalar needs at most three UTF-8 bytes, a pair at most four.
+    let budget = range.len().saturating_mul(3);
+    let input = presenter.source_capture()?;
+    let slice = presenter.source_window(&input, range, budget).ok()?;
+    *actual = Some(slice.utf16_range);
+    Some(slice.text)
+}
+
 impl Native {
     fn host<'a>(&self, window: &Window, cx: &'a Context<Self>) -> Option<&'a Host> {
         let host = self.0.upgrade()?.read(cx);
@@ -32,8 +46,11 @@ impl Native {
         accepts(host.editor.active(window), registered, cx.entity_id()).then_some(host)
     }
 
-    fn input(&self, window: &Window, cx: &Context<Self>) -> Option<SourceInput> {
-        self.host(window, cx)?.input(window)
+    fn metadata(&self, window: &Window, cx: &Context<Self>) -> Option<SourceWindow> {
+        let presenter = self.host(window, cx)?.input_presenter(window)?;
+        presenter
+            .source_window(&presenter.source_capture()?, 0..0, 0)
+            .ok()
     }
 
     fn update_input(
@@ -76,14 +93,12 @@ impl EntityInputHandler for Native {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<String> {
-        let input = self.input(window, cx)?;
-        let bytes = input.byte_range(range.clone())?;
-        *actual = Some(range);
-        Some(input.text[bytes].to_owned())
+        let presenter = self.host(window, cx)?.input_presenter(window)?;
+        read_text(presenter, range, actual)
     }
 
     fn text_length_utf16(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<usize> {
-        Some(self.input(window, cx)?.text.encode_utf16().count())
+        Some(self.metadata(window, cx)?.total_utf16)
     }
 
     fn selected_text_range(
@@ -92,10 +107,11 @@ impl EntityInputHandler for Native {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        let input = self.input(window, cx)?;
+        let input = self.metadata(window, cx)?;
+        let (anchor, head) = (input.anchor_utf16, input.head_utf16);
         Some(UTF16Selection {
-            range: input.utf16_range(input.selected())?,
-            reversed: input.selection.head.byte < input.selection.anchor.byte,
+            range: anchor.min(head)..anchor.max(head),
+            reversed: head < anchor,
         })
     }
 
@@ -115,8 +131,7 @@ impl EntityInputHandler for Native {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
-        let input = self.input(window, cx)?;
-        input.utf16_range(input.marked.clone()?)
+        self.metadata(window, cx)?.marked_utf16
     }
 
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -211,6 +226,27 @@ impl EntityInputHandler for Native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn actual_changes_only_for_exact_projected_utf16_reads() {
+        let mut p = Presenter::untitled();
+        let input = p.source_capture().expect("active source");
+        p.insert_source(&input, None, "a🌱b").expect("seed");
+        let input = p.source_capture().expect("typed");
+        let mark = "界".repeat(32_768);
+        p.mark_source(&input, Some(3..4), &mark, None)
+            .expect("mark");
+        let mut actual = Some(7..8);
+        for invalid in [1..2, 2..3, 0..usize::MAX] {
+            assert_eq!(read_text(&p, invalid, &mut actual), None);
+            assert_eq!(actual, Some(7..8));
+        }
+        let range = 3..3 + 32_768;
+        assert_eq!(read_text(&p, range.clone(), &mut actual), Some(mark));
+        assert_eq!(actual, Some(range));
+        assert_eq!(read_text(&p, 1..1, &mut actual), Some(String::new()));
+        assert_eq!(actual, Some(1..1));
+    }
 
     #[test]
     fn outside_press_then_refocus_before_paint_retires_once() {

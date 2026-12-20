@@ -32,6 +32,31 @@ fn edit(history: &mut History, changes: &[Splice]) -> Result<Outcome, Error> {
 }
 
 #[test]
+fn interior_edit_shares_the_opposite_branch_and_seam_edits_still_apply() -> Result<(), Error> {
+    let left = added(b"a").join(&added(b"b"))?;
+    let right = added(b"cde").join(&added(b"f"))?;
+    let mut history = History::new(left.join(&right)?);
+    let outcome = edit(&mut history, &[splice(3..4, b"XY")])?;
+    assert_eq!(
+        outcome.changes[0],
+        Delta {
+            old: 3..4,
+            new: 3..5
+        }
+    );
+    let edited = history.snapshot();
+    let (shared, _) = edited.entry.root.children();
+    assert!(Arc::ptr_eq(
+        shared.0.as_ref().expect("left branch"),
+        left.0.as_ref().expect("original branch")
+    ));
+    edit(&mut history, &[splice(3..3, b"!")])?;
+    assert_eq!(bytes(&history.snapshot())?, b"abc!XYef");
+    assert_eq!(bytes(&edited)?, b"abcXYef");
+    Ok(())
+}
+
+#[test]
 fn one_step_maps_ordered_changes_in_both_directions() -> Result<(), Error> {
     let mut history = History::new(added(b"abcdef"));
     let original = history.snapshot();
@@ -276,7 +301,7 @@ impl Source for Sparse {
 fn maximum_length_compares_shifted_holes_without_expanding_them() -> Result<(), Error> {
     let end = u64::MAX;
     let mut history = History::new(Tree::original(Arc::new(Sparse), 1, end));
-    for at in [0, end] {
+    for at in [0, end - 1, end] {
         assert_eq!(
             edit(&mut history, &[splice(at..at, &[1])]),
             Err(Error::Overflow)

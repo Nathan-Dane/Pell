@@ -165,6 +165,7 @@ impl Snapshot {
         let mut tail = original.clone();
         let mut root = Tree::default();
         let mut forward = Vec::with_capacity(splices.len());
+        let single = splices.len() == 1;
         let mut consumed = 0;
 
         // Only join completed output prefixes. A temporary insertion into
@@ -188,23 +189,35 @@ impl Snapshot {
                     if old.start < consumed || old.end < old.start || old.end > original.len() {
                         return Err(Error::InvalidRange);
                     }
-                    let (gap, rest) = tail.split(old.start - consumed)?;
-                    (_, tail) = rest.split(old.end - old.start)?;
-                    consumed = old.end;
-                    root = root.join(&gap)?;
-                    let start = root.len();
-                    for bytes in &splice.insert {
+                    let new = if single
+                        && let [bytes] = splice.insert.as_slice()
+                        && !bytes.is_empty()
+                        && let Some(edited) = original.splice_interior(old.clone(), bytes)?
+                    {
                         check()?;
-                        root = root.join(&Tree::added(bytes.clone())?)?;
-                    }
-                    forward.push(Delta {
-                        old,
-                        new: start..root.len(),
-                    });
+                        // The rebuilt path already includes the unchanged suffix.
+                        root = edited;
+                        tail = Tree::default();
+                        old.start..root.len() - (original.len() - old.end)
+                    } else {
+                        let (gap, rest) = tail.split(old.start - consumed)?;
+                        (_, tail) = rest.split(old.end - old.start)?;
+                        root = root.join(&gap)?;
+                        let start = root.len();
+                        for bytes in &splice.insert {
+                            check()?;
+                            root = root.join(&Tree::added(bytes.clone())?)?;
+                        }
+                        start..root.len()
+                    };
+                    consumed = old.end;
+                    forward.push(Delta { old, new });
                 }
             }
         }
-        root = root.join(&tail)?;
+        if tail.0.is_some() {
+            root = root.join(&tail)?;
+        }
 
         // Equality may short-circuit, but every inverse must be verified
         // through its last prefix, including for length-changing edits.

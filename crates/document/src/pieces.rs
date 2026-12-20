@@ -206,6 +206,39 @@ impl Tree {
         Self::branch(left, right)
     }
 
+    // Both flanks must survive so only the seams inside this leaf are new.
+    // Return None before allocating if the validated edit touches a boundary.
+    fn splice_interior(&self, old: Range<u64>, bytes: &Arc<[u8]>) -> Result<Option<Self>, Error> {
+        debug_assert!(old.start <= old.end && old.end <= self.len() && !bytes.is_empty());
+        if old.start == 0 || old.end == self.len() {
+            return Ok(None);
+        }
+        match self.0.as_deref().expect("interior splice") {
+            Node::Leaf(span) => {
+                let start = span.range.start;
+                let before = Self::leaf(span.backing.clone(), start..start + old.start);
+                let after = Self::leaf(span.backing.clone(), start + old.end..span.range.end);
+                let inserted = Self::added(bytes.clone())?;
+                Ok(Some(before.join(&inserted)?.join(&after)?))
+            }
+            Node::Branch { left, right, .. } => {
+                let cut = left.len();
+                if old.end < cut {
+                    left.splice_interior(old, bytes)?
+                        .map(|edited| edited.concat(right))
+                        .transpose()
+                } else if old.start > cut {
+                    right
+                        .splice_interior(old.start - cut..old.end - cut, bytes)?
+                        .map(|edited| left.concat(&edited))
+                        .transpose()
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+    }
+
     pub(super) fn split(&self, at: u64) -> Result<(Self, Self), Error> {
         if at > self.len() {
             return Err(Error::InvalidRange);

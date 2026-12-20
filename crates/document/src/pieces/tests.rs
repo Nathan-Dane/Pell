@@ -192,6 +192,30 @@ fn read_stops_before_a_gap_or_changed_chunk() {
 }
 
 #[test]
+fn interior_splices_balance_both_sides_and_decline_leaf_edges() -> Result<(), Error> {
+    let source = Arc::new(Island {
+        base: 0,
+        bytes: b"01234".to_vec(),
+        block: 1,
+    });
+    let (_, original) = Tree::original(source, 1, 5).split(1)?;
+    let tree = original.join(&added(b"5678"))?;
+    let payload: Arc<[u8]> = [0xff, 0].into();
+    for (old, expected) in [
+        (1..3, &b"1\xff\x0045678"[..]),
+        (6..6, &b"123456\xff\x0078"[..]),
+    ] {
+        let edited = tree.splice_interior(old, &payload)?.expect("inside leaf");
+        assert_eq!(check(&edited), 4);
+        assert_eq!(bytes(&edited, 0..edited.len()), expected);
+    }
+    for old in [0..1, 3..4, 4..4, 4..5, 3..5, 7..8] {
+        assert!(tree.splice_interior(old, &payload)?.is_none());
+    }
+    Ok(())
+}
+
+#[test]
 fn split_and_join_share_unmodified_subtrees() {
     let left = added(&[0, 1]).join(&added(&[2])).expect("left");
     let root = left.join(&added(&[3, 4])).expect("root");

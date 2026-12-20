@@ -82,6 +82,17 @@ impl TextSnapshot {
         Ok(self.slice(range)?.chunks())
     }
 
+    /// Borrow a scalar-aligned range from last chunk to first. Text within
+    /// each chunk stays in its original order.
+    pub fn reverse_chunks(
+        &self,
+        range: Range<usize>,
+    ) -> Result<impl Iterator<Item = &str>, Rejection> {
+        let slice = self.slice(range)?;
+        let (chunks, ..) = slice.chunks_at_byte(slice.len_bytes());
+        Ok(chunks.reversed())
+    }
+
     fn slice(&self, range: Range<usize>) -> Result<ropey::RopeSlice<'_>, Rejection> {
         self.rope
             .get_byte_slice(range)

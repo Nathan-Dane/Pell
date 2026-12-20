@@ -9,6 +9,9 @@ pub(super) enum Error {
     Pending,
     Changed,
     Unavailable,
+    Stale,
+    EmptyHistory,
+    RevisionExhausted,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -77,6 +80,22 @@ struct Span {
 impl Span {
     fn len(&self) -> u64 {
         self.range.end - self.range.start
+    }
+
+    fn prefix(&self, range: Range<u64>) -> Result<(Chunk<'_>, u64), Error> {
+        debug_assert!(range.start < range.end && range.end <= self.len());
+        // Both relative endpoints are bounded by the span length.
+        let start = self.range.start + range.start;
+        let end = self.range.start + range.end;
+        let chunk = self.backing.prefix(start..end)?;
+        let len = match chunk {
+            Chunk::Bytes(bytes) => u64::try_from(bytes.len()).map_err(|_| Error::Overflow)?,
+            Chunk::Hole(len) => len,
+        };
+        if len == 0 || len > end - start {
+            return Err(Error::Unavailable);
+        }
+        Ok((chunk, len))
     }
 }
 
@@ -262,20 +281,9 @@ impl Tree {
                 }
             }
             Node::Leaf(span) => {
-                // Both relative endpoints are bounded by span.len().
-                let mut start = span.range.start + range.start;
-                let end = span.range.start + range.end;
-                while start < end {
-                    let chunk = span.backing.prefix(start..end)?;
-                    let len = match &chunk {
-                        Chunk::Bytes(bytes) => {
-                            u64::try_from(bytes.len()).map_err(|_| Error::Overflow)?
-                        }
-                        Chunk::Hole(len) => *len,
-                    };
-                    if len == 0 || len > end - start {
-                        return Err(Error::Unavailable);
-                    }
+                let mut start = range.start;
+                while start < range.end {
+                    let (chunk, len) = span.prefix(start..range.end)?;
                     visit(chunk);
                     start += len;
                 }
@@ -286,3 +294,4 @@ impl Tree {
 }
 
 mod tests;
+mod transaction;

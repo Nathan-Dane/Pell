@@ -1,4 +1,4 @@
-use super::{Model, Presenter, Range, Rejection, SourceCapture, bytes};
+use super::{Model, Presenter, Range, Rejection, SourceCapture};
 
 /// A read-only slice of the source including transient preedit. All offsets
 /// are absolute in that projection. Selection and mark extend beyond the
@@ -18,8 +18,8 @@ pub struct SourceWindow {
 impl Presenter {
     /// Read exactly the requested UTF-16 range, or reject it without truncation.
     /// Use 0..0 with a zero byte budget for metadata alone. Snapshot lookups
-    /// are logarithmic and copying scales with the window. Mapping a live mark
-    /// also scans its text linearly under the existing preedit admission limit.
+    /// are logarithmic and copying scales with the window. Each mark lookup
+    /// scans at most one span after a binary search of its checkpoints.
     pub fn source_window(
         &self,
         input: &SourceCapture,
@@ -43,8 +43,8 @@ impl Presenter {
         if let Some((covered, mark)) = &input.mark {
             let start = content.byte_to_utf16(covered.start)?;
             let resume = content.byte_to_utf16(covered.end)?;
-            let end = start + mark.encode_utf16().count();
-            total_bytes = committed_bytes - covered.len() + mark.len();
+            let end = start + mark.len_utf16();
+            total_bytes = committed_bytes - covered.len() + mark.as_str().len();
             total_utf16 = end + (committed_utf16 - resume);
             if range.end > total_utf16 {
                 return Err(Rejection::InvalidRange);
@@ -57,16 +57,14 @@ impl Presenter {
             let within = |u: usize| u.clamp(start, end) - start;
             let after = |u: usize| content.utf16_to_byte(resume + u.saturating_sub(end));
             prefix = before(range.start)?..before(range.end)?;
-            let local = bytes(mark, within(range.start)..within(range.end))?;
+            let local = mark.byte_range(within(range.start)..within(range.end))?;
             suffix = after(range.start)?..after(range.end)?;
             origin = prefix.start + local.start + (suffix.start - covered.end);
-            middle = &mark[local];
+            middle = &mark.as_str()[local];
 
             // A composition confines both selection endpoints to its mark.
-            let selected =
-                |byte: usize| start + mark[..byte - covered.start].encode_utf16().count();
-            anchor_utf16 = selected(selection.anchor.byte);
-            head_utf16 = selected(selection.head.byte);
+            anchor_utf16 = start + mark.byte_to_utf16(selection.anchor.byte - covered.start)?;
+            head_utf16 = start + mark.byte_to_utf16(selection.head.byte - covered.start)?;
         } else {
             prefix = editor.committed_range(range.clone())?;
             origin = prefix.start;

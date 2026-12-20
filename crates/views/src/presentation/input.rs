@@ -4,7 +4,7 @@ use super::{
 };
 use crate::source::Target;
 use pell_actions::HistoryCommand;
-use pell_navigation::lines;
+use pell_navigation::{lines, utf16::IndexedText};
 use std::{ops::Range, sync::Arc};
 
 mod window;
@@ -43,7 +43,7 @@ pub struct SourceCapture {
     viewport: super::Viewport,
     selection: Selection,
     // Committed bytes covered by the mark, and their visible replacement.
-    mark: Option<(Range<usize>, Arc<str>)>,
+    mark: Option<(Range<usize>, Arc<IndexedText>)>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -151,7 +151,7 @@ impl Editor {
             selection = mark.selection();
             selection.anchor.byte += range.start;
             selection.head.byte += range.start;
-            (range, mark.shared_text())
+            (range, mark.shared_text().clone())
         });
         Some(SourceCapture {
             target,
@@ -166,8 +166,8 @@ impl Editor {
         let capture = self.capture()?;
         let mut text = self.session.text();
         let marked = capture.mark.as_ref().map(|(range, value)| {
-            text.replace_range(range.clone(), value);
-            range.start..range.start + value.len()
+            text.replace_range(range.clone(), value.as_str());
+            range.start..range.start + value.as_str().len()
         });
         Some(SourceInput {
             viewport: capture.viewport,
@@ -209,7 +209,7 @@ impl Editor {
                 // Only the prefix has the same offsets in both projections.
                 let text = self.session.actions.document().content();
                 let start = text.byte_to_utf16(selection.range().start)?;
-                if utf16 != (start..start + mark.text().encode_utf16().count()) {
+                if utf16 != (start..start + mark.shared_text().len_utf16()) {
                     return Err(Rejection::InvalidRange);
                 }
             } else {
@@ -290,7 +290,7 @@ impl Presenter {
                 .content()
                 .byte_to_utf16(covered.start)?;
             let local = |offset: usize| offset.checked_sub(prefix).ok_or(Rejection::InvalidRange);
-            let range = bytes(mark, local(utf16.start)?..local(utf16.end)?)?;
+            let range = mark.byte_range(local(utf16.start)?..local(utf16.end)?)?;
             covered.start + range.start..covered.start + range.end
         } else {
             editor.committed_range(utf16)?
@@ -326,7 +326,7 @@ impl Presenter {
             editor.pane.source.update_composition(
                 &editor.session.actions,
                 &composition.handle,
-                text,
+                text.as_str(),
                 relative,
             )?;
         } else {
@@ -469,7 +469,7 @@ impl Presenter {
             self.checked_editor(input)?;
             return Ok(());
         };
-        self.commit_source(&input.target, None, value)
+        self.commit_source(&input.target, None, value.as_str())
     }
 
     /// Native empty results can mean IME cancellation even without a mark.

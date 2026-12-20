@@ -126,6 +126,57 @@ fn distant_windows_keep_both_offscreen_selection_endpoints() {
 }
 
 #[test]
+fn long_marks_keep_exact_offsets_across_selection_and_equal_size_updates() {
+    let mut p = seeded("ø中🌊\r\n");
+    let mark = format!("{}🌱{}🌱", "a".repeat(255), "あ".repeat(4_000));
+    let end = 1 + mark.encode_utf16().count();
+    p.mark_source(&capture(&p), Some(1..2), &mark, None)
+        .expect("mark");
+    let first = capture(&p);
+    let full = p.source_input().expect("marked projection");
+    for range in [
+        0..0,
+        255..259,
+        256..257,
+        257..258,
+        end - 2..end,
+        end - 1..end,
+        end - 2..end + 2,
+        end..end + 4,
+        end + 1..end + 2,
+    ] {
+        compare(&p, &first, &full, range);
+    }
+    assert_eq!(p.select_source_utf16(&first, 257..end), Err(InvalidRange));
+    p.select_source_utf16(&first, 258..end - 2)
+        .expect("select inside mark");
+    let mut reversed = capture(&p).selection();
+    std::mem::swap(&mut reversed.anchor, &mut reversed.head);
+    p.select_source(&capture(&p), reversed).expect("reverse");
+    let selected = capture(&p);
+    assert_eq!(selected.change_from(&first), SourceChange::Selection);
+    assert_eq!(p.source_window(&first, 0..0, 0), Err(Stale));
+    compare(
+        &p,
+        &selected,
+        &p.source_input().expect("reversed projection"),
+        0..0,
+    );
+
+    let replacement = "b".repeat(mark.len());
+    p.mark_source(&selected, Some(1..end), &replacement, None)
+        .expect("update");
+    let updated = capture(&p);
+    assert_eq!(updated.change_from(&selected), SourceChange::Text);
+    assert_eq!(p.source_window(&selected, 0..0, 0), Err(Stale));
+    let end = 1 + replacement.len();
+    let full = p.source_input().expect("updated projection");
+    for range in [0..0, 256..259, end - 2..end + 2, end..end + 4] {
+        compare(&p, &updated, &full, range);
+    }
+}
+
+#[test]
 fn stale_targets_fail_even_for_metadata_and_public_fields_confer_no_authority() {
     let mut p = Presenter::sample(Session::new(SAMPLE.into()));
     p.activate(p.present().modes[1].activation.expect("Source"));

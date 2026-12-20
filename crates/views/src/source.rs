@@ -3,6 +3,7 @@ mod commands;
 
 pub use commands::{CommandError, Direction};
 use pell_actions::{Delta, Edit, EditOutcome, Rejection, Session, Snapshot};
+use pell_navigation::utf16::IndexedText;
 pub use pell_navigation::{Affinity, Anchor};
 use std::ops::Range;
 use std::sync::Arc;
@@ -58,17 +59,17 @@ pub struct Composition(Arc<Target>);
 
 pub struct Preedit {
     composition: Composition,
-    text: Arc<str>,
+    text: Arc<IndexedText>,
     selection: Selection,
 }
 
 impl Preedit {
     pub fn text(&self) -> &str {
-        &self.text
+        self.text.as_str()
     }
 
-    pub(crate) fn shared_text(&self) -> Arc<str> {
-        self.text.clone()
+    pub(crate) fn shared_text(&self) -> &Arc<IndexedText> {
+        &self.text
     }
 
     /// Directed UTF-8 byte offsets relative to the marked text.
@@ -240,8 +241,8 @@ impl Pane {
         {
             return Err(Rejection::InvalidRange);
         }
-        if mark.text.as_ref() != text {
-            mark.text = Arc::from(text);
+        if mark.text() != text {
+            mark.text = Arc::new(IndexedText::new(text));
         }
         mark.selection = selection.normalized();
         Ok(())

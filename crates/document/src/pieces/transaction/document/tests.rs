@@ -1,5 +1,5 @@
 use super::{Entry, HistoryRoot};
-use crate::pieces::{Error, Resident, ResidentDocument};
+use crate::pieces::{Error, ResidentDocument, TypingRoot};
 use crate::{Delta, EditOutcome, Revision};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
@@ -170,8 +170,8 @@ fn replacement_and_nonadjacent_insertions_start_new_runs() -> Result<(), Error> 
 fn only_a_changed_branch_detaches_redo() -> Result<(), Error> {
     let mut doc = ResidentDocument::new("aøz");
     let initial = doc.content();
-    assert_eq!(Resident::forward(&initial.entry.edge)?, None);
-    assert_eq!(Resident::inverse(&initial.entry.edge)?, None);
+    assert_eq!(TypingRoot::forward(&initial.entry.edge)?, None);
+    assert_eq!(TypingRoot::inverse(&initial.entry.edge)?, None);
     let (delete, _) = doc.replace(Revision(0), 1..3, "")?;
     assert_eq!(
         delete.delta,
@@ -243,7 +243,7 @@ fn only_a_changed_branch_detaches_redo() -> Result<(), Error> {
 fn saturated_retirement_preserves_history_until_worker_releases_the_branch() -> Result<(), Error> {
     struct Permit<'a> {
         busy: &'a AtomicBool,
-        detached: Weak<Entry<Resident>>,
+        detached: Weak<Entry<TypingRoot>>,
     }
 
     impl Drop for Permit<'_> {

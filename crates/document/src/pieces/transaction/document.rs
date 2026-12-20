@@ -1,16 +1,16 @@
 use super::{Entry, History, HistoryRoot, Outcome, Prepared, Retired, Snapshot};
-use crate::pieces::{Error, Resident};
+use crate::pieces::{Error, Resident, TypingRoot};
 use crate::{Delta, EditOutcome, Revision};
 use std::io::{self, Read};
 use std::ops::Range;
 use std::sync::Arc;
 
-pub(crate) struct ResidentDocument(History<Resident>);
+pub(crate) struct ResidentDocument(History<TypingRoot>);
 
 pub(crate) struct RetiredBranch<P = ()> {
     // Fields drop in declaration order. Release all branch references
     // before returning capacity to the caller.
-    entries: Retired<Resident>,
+    entries: Retired<TypingRoot>,
     _permit: Option<P>,
 }
 
@@ -20,12 +20,12 @@ impl<P> RetiredBranch<P> {
     }
 }
 
-impl Snapshot<Resident> {
+impl Snapshot<TypingRoot> {
     pub(crate) fn revision(&self) -> Revision {
         self.revision
     }
 
-    pub(crate) fn root(&self) -> &Resident {
+    pub(crate) fn root(&self) -> &TypingRoot {
         &self.entry.root
     }
 
@@ -66,7 +66,7 @@ impl ResidentEdge {
     }
 }
 
-impl HistoryRoot for Resident {
+impl HistoryRoot for TypingRoot {
     type Edge = ResidentEdge;
     type Changes = Option<Delta>;
 
@@ -91,16 +91,16 @@ impl From<Outcome<Option<Delta>>> for EditOutcome {
 impl ResidentDocument {
     pub(crate) fn new(text: &str) -> Self {
         let root = Resident::from_text(text).expect("a UTF-8 string fits resident coordinates");
-        Self(History::new(root))
+        Self(History::new(TypingRoot::from(root)))
     }
 
     pub(crate) fn from_reader(reader: impl Read, max_bytes: u64) -> io::Result<Self> {
         let root = Resident::read(reader, max_bytes)?;
         narrow(root.len()).map_err(|_| io::ErrorKind::FileTooLarge)?;
-        Ok(Self(History::new(root)))
+        Ok(Self(History::new(TypingRoot::from(root))))
     }
 
-    pub(crate) fn content(&self) -> Snapshot<Resident> {
+    pub(crate) fn content(&self) -> Snapshot<TypingRoot> {
         self.0.snapshot()
     }
 
@@ -116,7 +116,7 @@ impl ResidentDocument {
         !self.0.redo.is_empty()
     }
 
-    fn base(&self, expected: Revision) -> Result<Snapshot<Resident>, Error> {
+    fn base(&self, expected: Revision) -> Result<Snapshot<TypingRoot>, Error> {
         if expected != self.revision() {
             return Err(Error::Stale);
         }

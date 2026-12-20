@@ -514,4 +514,6 @@ impl Tree {
 mod resident;
 mod tests;
 mod transaction;
+mod typing;
 pub(crate) use transaction::ResidentDocument;
+pub(crate) use typing::TypingRoot;

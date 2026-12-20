@@ -2,6 +2,13 @@ use super::*;
 use crate::TextSnapshot;
 use std::io::ErrorKind;
 
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn compact_node_sizes() {
+    assert_eq!(size_of::<Node<str>>(), 40);
+    assert_eq!(size_of::<Node>(), 32);
+}
+
 #[test]
 fn exact_coordinates_and_ranges_match_snapshot() -> Result<(), Error> {
     for text in ["", "\u{feff}a\r\né水😀e\u{301}👩‍💻\0"] {
@@ -402,8 +409,8 @@ fn fragmented_ranges_keep_exact_chunks_across_deep_forks() -> Result<(), Error> 
 
 #[test]
 fn shared_blocks_keep_wide_coordinates() -> Result<(), Error> {
-    let mut tree = Resident::from_text("😀")?;
-    for _ in 0..61 {
+    let mut tree = Resident::from_text("😀😀")?;
+    for _ in 0..60 {
         tree = tree.join(&tree)?;
     }
     let end = 1_u64 << 63;
@@ -413,6 +420,12 @@ fn shared_blocks_keep_wide_coordinates() -> Result<(), Error> {
     assert_eq!(tree.utf16_to_byte(end / 2 - 1), Err(Error::InvalidRange));
     assert_eq!(tree.reverse_chunks(end - 4..end)?.next(), Some("😀"));
     assert!(matches!(tree.join(&tree), Err(Error::Overflow)));
+    let (left, right) = tree.split(end - 4)?;
+    assert_eq!(left.summary(), end / 2 - 2);
+    assert_eq!(right.chunks(0..4)?.next(), Some("😀"));
+    let restored = left.join(&right)?;
+    assert_eq!(restored.summary(), end / 2);
+    assert!(restored.chunks(end - 8..end)?.eq(["😀😀"]));
     Ok(())
 }
 

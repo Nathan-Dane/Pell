@@ -39,6 +39,8 @@ pub(super) enum Backing {
 // The raw tree needs only byte lengths. Additional coordinates belong to
 // the backing that can validate them, including when a leaf is split.
 pub(super) trait Storage {
+    // Only offsets within a backing can be narrower than logical positions.
+    type Offset: Copy + TryFrom<u64> + Into<u64>;
     type Summary: Copy + Default;
 
     fn same(&self, other: &Self) -> bool;
@@ -47,6 +49,7 @@ pub(super) trait Storage {
 }
 
 impl Storage for Backing {
+    type Offset = u64;
     type Summary = ();
 
     fn summarize(&self, _: Range<u64>) -> Result<(), Error> {
@@ -97,12 +100,17 @@ impl Backing {
 struct Span<B: Storage + ?Sized> {
     backing: Arc<B>,
     summary: B::Summary,
-    range: Range<u64>,
+    range: Range<B::Offset>,
 }
 
 impl<B: Storage + ?Sized> Span<B> {
+    fn range(&self) -> Range<u64> {
+        self.range.start.into()..self.range.end.into()
+    }
+
     fn len(&self) -> u64 {
-        self.range.end - self.range.start
+        let range = self.range();
+        range.end - range.start
     }
 }
 
@@ -175,9 +183,11 @@ impl<B: Storage + ?Sized> Sequence<B> {
     fn leaf(backing: Arc<B>, range: Range<u64>) -> Result<Self, Error> {
         debug_assert!(range.start < range.end);
         let summary = backing.summarize(range.clone())?;
+        let start = B::Offset::try_from(range.start).map_err(|_| Error::Overflow)?;
+        let end = B::Offset::try_from(range.end).map_err(|_| Error::Overflow)?;
         Ok(Self(Some(Arc::new(Node::Leaf(Span {
             backing,
-            range,
+            range: start..end,
             summary,
         })))))
     }
@@ -318,10 +328,11 @@ impl<B: Storage + ?Sized> Sequence<B> {
         match self.0.as_deref().expect("interior split") {
             Node::Leaf(span) => {
                 // at is strictly inside the span, so mid cannot exceed end.
-                let mid = span.range.start + at;
+                let range = span.range();
+                let mid = range.start + at;
                 Ok((
-                    Self::leaf(span.backing.clone(), span.range.start..mid)?,
-                    Self::leaf(span.backing.clone(), mid..span.range.end)?,
+                    Self::leaf(span.backing.clone(), range.start..mid)?,
+                    Self::leaf(span.backing.clone(), mid..range.end)?,
                 ))
             }
             Node::Branch { left, right, .. } => {
@@ -346,12 +357,12 @@ impl<B: Storage + ?Sized> Sequence<B> {
     pub(super) fn join(&self, other: &Self) -> Result<Self, Error> {
         // Only this seam can be new. Merging it preserves both outer edges.
         if let (Some(a), Some(b)) = (self.edge(false), other.edge(true))
-            && a.range.end == b.range.start
+            && a.range().end == b.range().start
             && a.backing.same(&b.backing)
         {
             let (before, _) = self.split(self.len() - a.len())?;
             let (_, after) = other.split(b.len())?;
-            let merged = Self::leaf(a.backing.clone(), a.range.start..b.range.end)?;
+            let merged = Self::leaf(a.backing.clone(), a.range().start..b.range().end)?;
             return before.concat(&merged)?.concat(&after);
         }
         self.concat(other)

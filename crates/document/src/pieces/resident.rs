@@ -17,6 +17,7 @@ fn utf16_len(text: &str) -> Result<u64, Error> {
 }
 
 impl Storage for str {
+    type Offset = u32;
     type Summary = u64;
 
     fn same(&self, other: &Self) -> bool {
@@ -39,7 +40,7 @@ impl Storage for str {
 
 impl Span<str> {
     fn text(&self) -> &str {
-        slice(&self.backing, self.range.clone()).expect("validated resident span")
+        slice(&self.backing, self.range()).expect("validated resident span")
     }
 
     fn byte_at_unit(&self, units: u64) -> Result<u64, Error> {
@@ -170,13 +171,13 @@ impl Resident {
             Node::Leaf(span) => {
                 let mut edited = Self::block(value)?;
                 // Both relative offsets are bounded by the validated span.
-                let start = span.range.start;
+                let Range { start, end } = span.range();
                 if old.start != 0 {
                     let before = Self::leaf(span.backing.clone(), start..start + old.start)?;
                     edited = before.concat(&edited)?;
                 }
                 if old.end != span.len() {
-                    let after = Self::leaf(span.backing.clone(), start + old.end..span.range.end)?;
+                    let after = Self::leaf(span.backing.clone(), start + old.end..end)?;
                     edited = edited.concat(&after)?;
                 }
                 Ok(Some(edited))

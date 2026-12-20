@@ -1,6 +1,6 @@
 use super::{Model, Presenter, Snapshot};
 use crate::en::status as labels;
-use pell_actions::{Delta, TextSnapshot};
+use pell_actions::{Delta, Session};
 use std::ops::Range;
 
 /// Counts in committed editor text.
@@ -13,13 +13,13 @@ pub struct TextMetrics {
 }
 
 impl TextMetrics {
-    fn count(characters: impl Iterator<Item = char>) -> Self {
+    fn count<'a>(chunks: impl Iterator<Item = &'a str>) -> Self {
         #[cfg(test)]
         tests::SCANS.set(tests::SCANS.get() + 1);
 
         let mut metrics = Self::default();
         let mut in_word = false;
-        for character in characters {
+        for character in chunks.flat_map(str::chars) {
             metrics.characters += 1;
             let word_character = !character.is_whitespace();
             if word_character && !in_word {
@@ -61,42 +61,30 @@ impl StatusMetrics {
 
 pub(super) struct CachedMetrics {
     snapshot: Snapshot,
-    content: TextSnapshot,
     document: TextMetrics,
     selection: Option<(Range<usize>, TextMetrics)>,
 }
 
 impl CachedMetrics {
-    fn updated_document(&self, current: &TextSnapshot, delta: &Delta) -> Option<TextMetrics> {
-        let old = &delta.old;
+    fn updated_document(&self, actions: &Session, delta: &Delta) -> Option<TextMetrics> {
+        let document = actions.document();
+        let current = document.content();
+        let old = document.last_removed_chunks(delta)?;
         let new = &delta.new;
-        if old.start != new.start
-            || old.start > old.end
-            || new.start > new.end
-            || self.content.len_bytes().checked_sub(old.end)?
-                != current.len_bytes().checked_sub(new.end)?
-        {
-            return None;
-        }
+        let inserted = current.chunks(new.clone()).ok()?;
 
         // The left scalar seeds the run state. The right scalar is the last
         // possible changed word start. Their own scalar counts cancel out.
         let left = current
             .reverse_chunks(0..new.start)
             .ok()?
-            .find_map(|chunk| chunk.chars().next_back());
+            .find_map(|chunk| chunk.get(chunk.char_indices().next_back()?.0..));
         let right = current
             .chunks(new.end..current.len_bytes())
             .ok()?
-            .find_map(|chunk| chunk.chars().next());
-        let window = |text: &TextSnapshot, range| {
-            let changed = text.chunks(range).ok()?.flat_map(str::chars);
-            Some(TextMetrics::count(
-                left.into_iter().chain(changed).chain(right),
-            ))
-        };
-        let removed = window(&self.content, old.clone())?;
-        let added = window(current, new.clone())?;
+            .find_map(|chunk| chunk.get(..chunk.chars().next()?.len_utf8()));
+        let removed = TextMetrics::count(left.into_iter().chain(old).chain(right));
+        let added = TextMetrics::count(left.into_iter().chain(inserted).chain(right));
         Some(TextMetrics {
             words: self
                 .document
@@ -122,52 +110,40 @@ impl Presenter {
         let snapshot = actions.snapshot();
         let content = actions.document().content();
         let full = 0..content.len_bytes();
-        let count = |range| {
-            TextMetrics::count(
-                content
-                    .chunks(range)
-                    .expect("committed range")
-                    .flat_map(str::chars),
-            )
-        };
+        let count = |range| TextMetrics::count(content.chunks(range).expect("committed range"));
 
         // A busy or poisoned cache must never delay or suppress exact counts.
         let mut guard = editor.status.try_lock().ok();
-        let mut fallback_selection = None;
-        let (document, selection_cache) = if let Some(cache) = guard.as_deref_mut() {
-            let previous = cache.take_if(|entry| entry.snapshot != snapshot);
-            let cached = cache.get_or_insert_with(|| {
-                let updated = previous.and_then(|entry| {
-                    let delta = editor.pane.source.delta_between(entry.snapshot, snapshot)?;
-                    entry.updated_document(content, delta)
-                });
-                CachedMetrics {
-                    snapshot,
-                    content: content.clone(),
-                    document: updated.unwrap_or_else(|| count(full.clone())),
-                    selection: None,
-                }
+        let mut fallback = None;
+        let cache = guard.as_deref_mut().unwrap_or(&mut fallback);
+        let previous = cache.take_if(|entry| entry.snapshot != snapshot);
+        let cached = cache.get_or_insert_with(|| {
+            let updated = previous.and_then(|entry| {
+                let delta = editor.pane.source.delta_between(entry.snapshot, snapshot)?;
+                entry.updated_document(actions, delta)
             });
-            (cached.document, &mut cached.selection)
-        } else {
-            (count(full.clone()), &mut fallback_selection)
-        };
+            CachedMetrics {
+                snapshot,
+                document: updated.unwrap_or_else(|| count(full.clone())),
+                selection: None,
+            }
+        });
         let range = editor.pane.original_selection().range();
         let selection = if !editor.pane.in_source() || range.is_empty() {
             None
         } else if range == full {
-            Some(document)
-        } else if let Some((key, metrics)) = selection_cache.as_ref()
+            Some(cached.document)
+        } else if let Some((key, metrics)) = &cached.selection
             && *key == range
         {
             Some(*metrics)
         } else {
             let metrics = count(range.clone());
-            *selection_cache = Some((range, metrics));
+            cached.selection = Some((range, metrics));
             Some(metrics)
         };
         Some(StatusMetrics {
-            document,
+            document: cached.document,
             selection,
         })
     }

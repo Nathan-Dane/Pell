@@ -1,4 +1,4 @@
-use pell_views::presentation::{Affinity, Anchor, Presenter, Selection, TextMetrics};
+use pell_views::presentation::{Affinity, Anchor, Content, Presenter, Selection, TextMetrics};
 
 fn selection(anchor: usize, head: usize) -> Selection {
     let at = |byte| Anchor {
@@ -141,7 +141,7 @@ fn committed_counts_use_utf8_ranges_and_stay_stable_during_preedit() {
 }
 
 #[test]
-fn same_length_edit_undo_and_ime_commit_refresh_both_counts() {
+fn same_length_edit_history_and_ime_commit_refresh_both_counts() {
     let mut presenter = Presenter::untitled();
     let capture = |p: &Presenter| p.source_capture().expect("active Source");
     let selected = |p: &mut Presenter| {
@@ -175,6 +175,21 @@ fn same_length_edit_undo_and_ime_commit_refresh_both_counts() {
         })
     );
 
+    presenter.activate(presenter.present().undo.activation.expect("undo"));
+    // An identical replacement before the next status read preserves the Undo delta.
+    presenter
+        .select_source(&capture(&presenter), selection(0, 3))
+        .expect("select restored prefix");
+    presenter
+        .replace_source(&capture(&presenter), "a b")
+        .expect("identical prefix");
+    assert_eq!(selected(&mut presenter), original);
+
+    let Content::Source { redo, .. } = presenter.present().content else {
+        panic!("expected Source");
+    };
+    presenter.activate(redo.activation.expect("redo"));
+    assert_eq!(selected(&mut presenter), edited);
     presenter.activate(presenter.present().undo.activation.expect("undo"));
     assert_eq!(selected(&mut presenter), original);
 

@@ -65,10 +65,16 @@ impl Change {
     }
 }
 
+enum Direction {
+    Forward,
+    Undo,
+}
+
 pub struct Document {
     text: TextSnapshot,
     history: Vec<Change>,
     cursor: usize,
+    last_direction: Option<Direction>,
 }
 
 impl fmt::Debug for Document {
@@ -96,6 +102,7 @@ impl Document {
             text,
             history: Vec::new(),
             cursor: 0,
+            last_direction: None,
         }
     }
 
@@ -110,6 +117,32 @@ impl Document {
     }
     pub fn can_redo(&self) -> bool {
         self.cursor < self.history.len()
+    }
+
+    /// Borrow the text removed by the latest effective edit, including Undo
+    /// and Redo. Identical replacements and refusals leave this edit intact.
+    /// Matching ranges alone cannot prove revision or session identity.
+    /// Callers must verify the exact transition before using these chunks.
+    pub fn last_removed_chunks(&self, delta: &Delta) -> Option<impl Iterator<Item = &str>> {
+        let (change, removed, inserted) = match self.last_direction.as_ref()? {
+            Direction::Forward => {
+                let change = self.history.get(self.cursor.checked_sub(1)?)?;
+                (change, &change.before, &change.after)
+            }
+            Direction::Undo => {
+                let change = self.history.get(self.cursor)?;
+                (change, &change.after, &change.before)
+            }
+        };
+        if delta.old.start != change.start
+            || delta.new.start != change.start
+            || delta.old.end != change.start.checked_add(removed.len())?
+            || delta.new.end != change.start.checked_add(inserted.len())?
+            || delta.new.end > self.text.len_bytes()
+        {
+            return None;
+        }
+        Some(std::iter::once(removed.as_str()))
     }
 
     fn check_revision(&self, expected: Revision) -> Result<(), Rejection> {
@@ -128,8 +161,9 @@ impl Document {
             .ok_or(Rejection::RevisionExhausted)
     }
 
-    fn finish(&mut self, revision: Revision, delta: Delta) -> EditOutcome {
+    fn finish(&mut self, revision: Revision, delta: Delta, direction: Direction) -> EditOutcome {
         self.text.revision = revision;
+        self.last_direction = Some(direction);
         EditOutcome {
             revision,
             delta: Some(delta),
@@ -159,7 +193,7 @@ impl Document {
         let delta = change.apply(&mut self.text);
         self.history.push(change);
         self.cursor += 1;
-        Ok(self.finish(next, delta))
+        Ok(self.finish(next, delta, Direction::Forward))
     }
 
     pub fn undo(&mut self, expected: Revision) -> Result<EditOutcome, Rejection> {
@@ -169,7 +203,7 @@ impl Document {
         let change = &self.history[index];
         let delta = change.undo(&mut self.text);
         self.cursor = index;
-        Ok(self.finish(next, delta))
+        Ok(self.finish(next, delta, Direction::Undo))
     }
 
     pub fn redo(&mut self, expected: Revision) -> Result<EditOutcome, Rejection> {
@@ -181,7 +215,7 @@ impl Document {
             .ok_or(Rejection::EmptyHistory)?;
         let delta = change.apply(&mut self.text);
         self.cursor += 1;
-        Ok(self.finish(next, delta))
+        Ok(self.finish(next, delta, Direction::Forward))
     }
 }
 

@@ -102,6 +102,51 @@ fn capture_distinguishes_committed_reading_from_projected_mark_bytes() {
 }
 
 #[test]
+fn frame_adoption_requires_the_original_target_and_viewport() {
+    let mut p = seeded("a\nb");
+    let initial = capture(&p);
+    p.select_source_utf16(&initial, 2..2).expect("second row");
+    let frame = capture(&p);
+    let first = frame.viewport().reading;
+    let second = frame.selection().head;
+    assert_ne!(first, second);
+    p.adopt_source_frame(&frame, first).expect("unchanged row");
+    p.adopt_source_frame(&frame, second).expect("scroll");
+    assert_eq!(p.adopt_source_frame(&frame, first), Err(Stale));
+    assert_eq!(capture(&p).viewport().reading, second);
+
+    let scrolled = capture(&p);
+    p.zoom_source(&scrolled, scrolled.viewport().zoom.larger())
+        .expect("zoom");
+    assert_eq!(p.adopt_source_frame(&scrolled, second), Err(Stale));
+    let zoomed = capture(&p);
+    p.cancel_source(&zoomed).expect("retire target");
+    assert_eq!(capture(&p).change_from(&zoomed), SourceChange::Unchanged);
+    assert_eq!(p.adopt_source_frame(&zoomed, second), Err(Stale));
+    let current = capture(&p);
+    p.insert_source(&current, Some(3..3), "x").expect("append");
+    assert_eq!(capture(&p).viewport().reading, second);
+    assert_eq!(p.adopt_source_frame(&current, second), Err(Stale));
+}
+
+#[test]
+fn only_live_marked_frames_can_adopt_geometry_without_moving_reading() {
+    let mut p = seeded("a");
+    let initial = capture(&p);
+    p.mark_source(&initial, None, "x\ny", None).expect("mark");
+    let marked = capture(&p);
+    let mut projected = marked.selection().head;
+    projected.byte = 3; // Second row starts inside the mark, beyond committed text.
+    p.adopt_source_frame(&marked, projected)
+        .expect("live preedit");
+    assert_eq!(capture(&p).viewport(), marked.viewport());
+    p.mark_source(&marked, None, "z\ny", None)
+        .expect("replace mark");
+    assert_eq!(p.adopt_source_frame(&marked, projected), Err(Stale));
+    assert_eq!(capture(&p).viewport(), marked.viewport());
+}
+
+#[test]
 fn exact_ranges_across_preedit_edges_match_full_projection() {
     compare_all(&Presenter::untitled());
     let mut p = seeded("🌱א\r\ne\u{301}🌊末");

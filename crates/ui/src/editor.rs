@@ -190,13 +190,14 @@ impl Editor {
         let surface = canvas(
             move |bounds, window, cx| {
                 let editor = &entity.read(cx).editor;
+                let scroll = (editor.offset, editor.track_caret);
                 let frame = Measured::new(input, bounds, editor, window, rows);
                 if let Some(measured) = measured {
                     measured.get_or_init(|| frame.layout.clone());
                 }
-                (frame, entity)
+                (frame, entity, scroll)
             },
-            move |bounds, (frame, entity), window, cx| {
+            move |bounds, (frame, entity, scroll), window, cx| {
                 let registered = handler.as_ref().map(|h| h.entity_id());
                 if let Some(handler) = handler {
                     window.handle_input(&focus, ElementInputHandler::new(bounds, handler), cx);
@@ -215,24 +216,29 @@ impl Editor {
                 }
                 layout.paint(&frame.input, editor.active(window), window, cx);
                 entity.update(cx, |host, _| {
-                    host.editor.measured = None;
-                    let reading = frame.reading;
-                    let input = &frame.input;
-                    if !input.is_marked()
-                        && input.viewport().reading != reading
-                        && let Screen::Example(presenter) = &mut host.screen
-                        && presenter.remember_source_row(input, reading).is_err()
+                    // Compare the scroll used for placement, before clamping or caret reveal.
+                    // A superseded canvas must leave even the newer native metrics alone.
+                    if scroll != (host.editor.offset, host.editor.track_caret)
+                        || host.editor.insets != insets
+                        || registered != host.editor.handler.as_ref().map(|h| h.entity_id())
+                        || inert != host.panel.is_some()
+                        || host.dialog.is_some()
+                        || registered.is_some() != host.input_presenter(window).is_some()
+                    {
+                        return;
+                    }
+                    let Screen::Example(presenter) = &mut host.screen else {
+                        return;
+                    };
+                    if presenter
+                        .adopt_source_frame(&frame.input, frame.reading)
+                        .is_err()
                     {
                         return;
                     }
                     host.editor.bounds = Some(bounds);
                     host.editor.adopt_offset(&frame.layout, frame.metrics);
-                    if registered.is_some()
-                        && registered == host.editor.handler.as_ref().map(|h| h.entity_id())
-                        && host.input_presenter(window).is_some()
-                    {
-                        host.editor.measured = Some(frame);
-                    }
+                    host.editor.measured = registered.is_some().then_some(frame);
                 });
             },
         )

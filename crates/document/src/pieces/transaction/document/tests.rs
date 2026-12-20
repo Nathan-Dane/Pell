@@ -1,0 +1,140 @@
+use crate::pieces::{Error, ResidentDocument};
+use crate::{Delta, EditOutcome, Revision};
+use std::sync::Arc;
+
+#[test]
+fn retained_snapshots_survive_unicode_seams_and_history() -> Result<(), Error> {
+    let prefix = "a".repeat(4095);
+    let text = format!("{prefix}🦀\r\n末");
+    let mut doc = ResidentDocument::from_reader(text.as_bytes(), 8192).expect("valid stream");
+    let original = doc.content();
+    let value = format!("{}🌍", "é".repeat(2047));
+    let old = 4094..4101;
+    let new = 4094..4094 + value.len();
+    let (edit, retired) = doc.replace(original.revision(), old.clone(), &value)?;
+    assert_eq!(retired.len(), 0);
+    assert_eq!(edit.revision, Revision(1));
+    assert_eq!(
+        edit.delta,
+        Some(Delta {
+            old: old.clone(),
+            new: new.clone()
+        })
+    );
+    let edited = doc.content();
+    let expected = format!("{}{}末", &prefix[..4094], value);
+    assert_eq!(
+        edited
+            .root()
+            .chunks(0..edited.root().len())?
+            .collect::<String>(),
+        expected
+    );
+    assert_eq!(
+        doc.undo(edit.revision)?,
+        EditOutcome {
+            revision: Revision(2),
+            delta: Some(Delta { old: new, new: old }),
+        }
+    );
+    assert!(Arc::ptr_eq(&original.entry, &doc.content().entry));
+    assert_eq!(doc.0.check(&original), Err(Error::Stale));
+    assert_eq!(doc.0.check(&edited), Err(Error::Stale));
+    assert_eq!(
+        doc.redo(Revision(2))?,
+        EditOutcome {
+            revision: Revision(3),
+            delta: edit.delta
+        }
+    );
+    assert!(Arc::ptr_eq(&edited.entry, &doc.content().entry));
+    assert_eq!(original.revision(), Revision(0));
+    assert_eq!(
+        original
+            .root()
+            .chunks(0..original.root().len())?
+            .collect::<String>(),
+        text
+    );
+    Ok(())
+}
+
+#[test]
+fn only_a_changed_branch_detaches_redo() -> Result<(), Error> {
+    let mut doc = ResidentDocument::new("aøz");
+    doc.replace(Revision(0), 1..3, "")?;
+    let deleted = Arc::downgrade(&doc.content().entry);
+    doc.replace(Revision(1), 1..1, "!")?;
+    doc.undo(Revision(2))?;
+    let revision = doc.undo(Revision(3))?.revision;
+    assert_eq!(doc.replace(Revision(0), 2..3, "").err(), Some(Error::Stale));
+    assert_eq!(doc.undo(Revision(0)), Err(Error::Stale));
+    assert_eq!(doc.redo(Revision(0)), Err(Error::Stale));
+    let reversed = std::ops::Range { start: 3, end: 1 };
+    for range in [2..3, 0..2, 2..2, 0..usize::MAX, reversed] {
+        assert_eq!(
+            doc.replace(revision, range, "test").err(),
+            Some(Error::InvalidRange)
+        );
+    }
+    let (same, retired) = doc.replace(revision, 1..3, "ø")?;
+    assert_eq!(
+        same,
+        EditOutcome {
+            revision,
+            delta: None
+        }
+    );
+    assert_eq!(retired.len(), 0);
+    assert!(!doc.can_undo() && doc.can_redo());
+    doc.redo(revision)?;
+    doc.undo(Revision(5))?;
+    let (branch, retired) = doc.replace(Revision(6), 1..3, "å")?;
+    assert_eq!(branch.revision, Revision(7));
+    assert!(doc.can_undo() && !doc.can_redo());
+    assert_eq!(doc.redo(branch.revision), Err(Error::EmptyHistory));
+    assert_eq!(retired.len(), 2);
+    assert!(deleted.upgrade().is_some());
+    drop(retired);
+    assert!(deleted.upgrade().is_none());
+    assert_eq!(
+        doc.content().root().chunks(0..4)?.collect::<String>(),
+        "aåz"
+    );
+    Ok(())
+}
+
+#[test]
+fn exhaustion_follows_validation_and_equality_but_precedes_empty_history() -> Result<(), Error> {
+    let mut doc = ResidentDocument::new("ø");
+    let max = Revision(u64::MAX);
+    doc.0.revision = max;
+    assert_eq!(doc.undo(max), Err(Error::RevisionExhausted));
+    assert_eq!(doc.redo(max), Err(Error::RevisionExhausted));
+    assert_eq!(doc.undo(Revision(0)), Err(Error::Stale));
+    assert_eq!(doc.redo(Revision(0)), Err(Error::Stale));
+
+    let mut doc = ResidentDocument::new("ø");
+    doc.0.revision = Revision(u64::MAX - 3);
+    doc.replace(doc.revision(), 2..2, "界")?;
+    doc.replace(doc.revision(), 0..5, "")?;
+    doc.undo(doc.revision())?;
+    let base = doc.content();
+    assert_eq!(doc.replace(Revision(0), 1..2, "").err(), Some(Error::Stale));
+    assert_eq!(doc.replace(max, 1..2, "").err(), Some(Error::InvalidRange));
+    assert_eq!(
+        doc.replace(max, 0..5, "ø界")?.0,
+        EditOutcome {
+            revision: max,
+            delta: None
+        }
+    );
+    assert_eq!(
+        doc.replace(max, 0..5, "ø海").err(),
+        Some(Error::RevisionExhausted)
+    );
+    assert_eq!(doc.undo(max), Err(Error::RevisionExhausted));
+    assert_eq!(doc.redo(max), Err(Error::RevisionExhausted));
+    assert!(doc.can_undo() && doc.can_redo());
+    doc.0.check(&base)
+}

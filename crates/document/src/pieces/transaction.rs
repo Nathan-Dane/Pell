@@ -24,59 +24,60 @@ struct Outcome {
 // Maps belong to the edge from the preceding entry. The first entry
 // has no predecessor and both maps are empty.
 #[derive(Default)]
-struct Entry {
-    root: Tree,
+struct Entry<Root = Tree> {
+    root: Root,
     forward: Arc<[Delta]>,
     inverse: Arc<[Delta]>,
 }
 
-struct History {
+struct History<Root = Tree> {
     // The current entry is always last. Undo moves it to the top of redo.
-    entries: Vec<Arc<Entry>>,
-    redo: Vec<Arc<Entry>>,
+    entries: Vec<Arc<Entry<Root>>>,
+    redo: Vec<Arc<Entry<Root>>>,
     revision: Revision,
 }
 
 // The caller owns disposal of a detached branch outside the commit path.
-type Retired = Vec<Arc<Entry>>;
+type Retired<Root = Tree> = Vec<Arc<Entry<Root>>>;
 
 #[derive(Clone)]
-struct Snapshot {
-    entry: Arc<Entry>,
+pub(crate) struct Snapshot<Root = Tree> {
+    entry: Arc<Entry<Root>>,
     revision: Revision,
 }
 
-struct Prepared {
-    base: Snapshot,
-    next: Option<Arc<Entry>>,
+struct Prepared<Root = Tree> {
+    base: Snapshot<Root>,
+    next: Option<Arc<Entry<Root>>>,
 }
 
-impl History {
-    fn new(root: Tree) -> Self {
+impl<Root> History<Root> {
+    fn new(root: Root) -> Self {
         Self {
             entries: vec![Arc::new(Entry {
                 root,
-                ..Entry::default()
+                forward: Arc::default(),
+                inverse: Arc::default(),
             })],
             redo: Vec::new(),
             revision: Revision::default(),
         }
     }
 
-    fn current(&self) -> &Arc<Entry> {
+    fn current(&self) -> &Arc<Entry<Root>> {
         self.entries
             .last()
             .expect("history retains its initial entry")
     }
 
-    fn snapshot(&self) -> Snapshot {
+    fn snapshot(&self) -> Snapshot<Root> {
         Snapshot {
             entry: self.current().clone(),
             revision: self.revision,
         }
     }
 
-    fn check(&self, base: &Snapshot) -> Result<(), Error> {
+    fn check(&self, base: &Snapshot<Root>) -> Result<(), Error> {
         // Even two empty trees have distinct entries. Undo can revisit
         // the very same entry, but never its previous revision.
         if self.revision != base.revision || !Arc::ptr_eq(self.current(), &base.entry) {
@@ -85,9 +86,17 @@ impl History {
         Ok(())
     }
 
+    fn next_revision(&self) -> Result<Revision, Error> {
+        self.revision
+            .0
+            .checked_add(1)
+            .map(Revision)
+            .ok_or(Error::RevisionExhausted)
+    }
+
     fn advance(&mut self, changes: Arc<[Delta]>) -> Result<Outcome, Error> {
         let previous = self.revision;
-        let revision = Revision(previous.0.checked_add(1).ok_or(Error::RevisionExhausted)?);
+        let revision = self.next_revision()?;
         self.revision = revision;
         Ok(Outcome {
             previous,
@@ -96,7 +105,7 @@ impl History {
         })
     }
 
-    fn commit(&mut self, prepared: Prepared) -> Result<(Outcome, Retired), Error> {
+    fn commit(&mut self, prepared: Prepared<Root>) -> Result<(Outcome, Retired<Root>), Error> {
         self.check(&prepared.base)?;
         let Some(next) = prepared.next else {
             return Ok((
@@ -116,7 +125,7 @@ impl History {
         Ok((outcome, std::mem::take(&mut self.redo)))
     }
 
-    fn undo(&mut self, base: &Snapshot) -> Result<Outcome, Error> {
+    fn undo(&mut self, base: &Snapshot<Root>) -> Result<Outcome, Error> {
         self.check(base)?;
         if self.entries.len() == 1 {
             return Err(Error::EmptyHistory);
@@ -127,7 +136,7 @@ impl History {
         Ok(outcome)
     }
 
-    fn redo(&mut self, base: &Snapshot) -> Result<Outcome, Error> {
+    fn redo(&mut self, base: &Snapshot<Root>) -> Result<Outcome, Error> {
         self.check(base)?;
         let next = self.redo.last().ok_or(Error::EmptyHistory)?;
         self.entries
@@ -336,4 +345,6 @@ fn equal_prefix(
     Ok(true)
 }
 
+mod document;
+pub(crate) use document::ResidentDocument;
 mod tests;

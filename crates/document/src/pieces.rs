@@ -409,3 +409,4 @@ impl Tree {
 mod resident;
 mod tests;
 mod transaction;
+pub(crate) use transaction::ResidentDocument;

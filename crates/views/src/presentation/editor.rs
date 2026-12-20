@@ -135,7 +135,7 @@ impl EditorSession {
         !matches!(self.origin, Origin::Sample)
     }
 
-    pub fn prefix(&self) -> &str {
+    pub fn prefix(&self) -> &'static str {
         match &self.origin {
             Origin::Copy(o) if !o.prefix.is_empty() => "\u{feff}",
             _ => "",

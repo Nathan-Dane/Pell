@@ -209,8 +209,12 @@ fn multichunk_open_and_save_preserve_exact_bytes_across_later_edits() {
     insert(&mut p, "first ");
     let expected = format!("{BOM}first {body}");
     let mut flow = FileLifecycle::default();
+    let frozen = p.draft().expect("capture before edit");
     let job = save(&mut flow, &p);
     insert(&mut p, "later ");
+    let first_read = frozen.text();
+    assert_eq!(first_read, expected);
+    assert!(std::ptr::eq(first_read, frozen.text()));
     assert!(matches!(
         finish(&mut flow, &mut p, job),
         FileCompletion::Saved
@@ -221,6 +225,32 @@ fn multichunk_open_and_save_preserve_exact_bytes_across_later_edits() {
     p.source_command(&p.source_input().expect("source"), SourceCommand::Undo)
         .expect("undo later edit");
     assert_eq!(p.draft().expect("restored draft").text(), expected);
+    assert_eq!(p.save_status(), labels::CLEAN);
+}
+
+#[test]
+fn mismatched_write_result_cannot_replace_the_baseline() {
+    let mut p = opened();
+    insert(&mut p, "a");
+    let mut flow = FileLifecycle::default();
+    let job = save(&mut flow, &p);
+    let mut files = FILES;
+    files.checked.as_mut().expect("checked files").replace =
+        |_, _, proposed| Ok(DiskVersion::new(proposed.replace('a', "b"), ()));
+    assert!(matches!(
+        flow.deliver_document(job.execute(files), &mut p),
+        Some(FileCompletion::Failed)
+    ));
+    assert!(matches!(
+        flow.phase(),
+        FilePhase::Failed {
+            error: FileError::Write,
+            ..
+        }
+    ));
+    assert_eq!(p.save_status(), labels::MODIFIED);
+    p.source_command(&p.source_input().expect("source"), SourceCommand::Undo)
+        .expect("restore opening bytes");
     assert_eq!(p.save_status(), labels::CLEAN);
 }
 

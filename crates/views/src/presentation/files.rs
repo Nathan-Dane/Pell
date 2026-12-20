@@ -1,12 +1,13 @@
 //! File authority and saved baselines belong to the editing session.
 use super::{CloseRequest, Inspection, Model, NoteIdentity, Presenter, ReadError, Snapshot, en};
 pub use crate::en::file as labels;
+use pell_actions::TextSnapshot;
 use std::{
     any::Any,
     io,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicU8, Ordering},
     },
 };
@@ -186,15 +187,29 @@ impl Drop for WriteLease {
 pub struct Draft {
     snapshot: Snapshot,
     decision: Option<CloseRequest>,
-    bytes: String,
+    prefix: &'static str,
+    content: TextSnapshot,
+    bytes: OnceLock<String>,
     prior: Option<Arc<Saved>>,
     gate: Arc<WriteGate>,
     pub(crate) disk_changed: bool,
 }
 
 impl Draft {
+    /// Materialize only when a writer or comparison needs the captured bytes.
     pub fn text(&self) -> &str {
-        &self.bytes
+        self.bytes.get_or_init(|| {
+            let len = self.content.len_bytes();
+            let mut bytes = String::with_capacity(self.prefix.len() + len);
+            bytes.push_str(self.prefix);
+            bytes.extend(self.content.chunks(0..len).expect("full document range"));
+            bytes
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_materialized(&self) -> bool {
+        self.bytes.get().is_some()
     }
 
     pub(crate) fn try_write(&self) -> Option<WriteLease> {
@@ -259,19 +274,12 @@ impl Presenter {
 
     pub fn draft(&self) -> Option<Draft> {
         let e = self.draft_editor()?;
-        let prefix = e.session.prefix();
-        let content = e.session.actions.document().content();
-        let mut bytes = String::with_capacity(prefix.len() + content.len_bytes());
-        bytes.push_str(prefix);
-        bytes.extend(
-            content
-                .chunks(0..content.len_bytes())
-                .expect("full document range"),
-        );
         Some(Draft {
             snapshot: e.session.actions.snapshot(),
             decision: e.close,
-            bytes,
+            prefix: e.session.prefix(),
+            content: e.session.actions.document().content().clone(),
+            bytes: OnceLock::new(),
             prior: e.session.saved.clone(),
             gate: e.session.write_gate.clone(),
             disk_changed: e.session.disk_changed,
@@ -327,12 +335,16 @@ impl Presenter {
         let Model::Editor(e) = &mut self.0 else {
             return false;
         };
+        // A successful writer must have read the proposed bytes before delivery.
+        let Some(bytes) = draft.bytes.into_inner() else {
+            return false;
+        };
         e.session.set_saved(Saved {
             path,
             snapshot: draft.snapshot,
             content: match version {
                 Some(version) => SavedContent::Checked(version),
-                None => SavedContent::Unversioned(draft.bytes),
+                None => SavedContent::Unversioned(bytes),
             },
         });
         e.session.write_gate.retire();

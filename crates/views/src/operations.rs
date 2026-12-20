@@ -436,6 +436,55 @@ impl Picker {
     }
 }
 
+#[test]
+fn canceled_save_as_and_open_leave_the_source_draft_unread() {
+    let mut p = Presenter::untitled();
+    p.insert_source(&p.source_input().expect("source"), None, "draft")
+        .expect("insert");
+    let source = FileSource::Document(&p);
+    let picker = Picker::start(1, source, true).expect("save as");
+    let Operation::Create(draft) = &picker.operation else {
+        panic!("save as must capture the document");
+    };
+    assert!(!draft.is_materialized());
+    assert!(picker.picked(1, source, Ok::<_, ()>(None)).is_none());
+
+    let files = Files {
+        inspect: |_| Inspection::new(|_| Err(ReadError::Failed)),
+        save_new: |_, _| unreachable!(),
+        checked: None,
+    };
+    let open = || {
+        Picker::start(2, source, false)
+            .expect("open")
+            .picked(2, source, Ok::<_, ()>(Some("note".into())))
+            .expect("current picker")
+            .expect("open job")
+    };
+    assert!(matches!(open().execute(files).result,
+        Completed::Read(ReadSource::Document(draft), Err(FileError::Read)) if !draft.is_materialized()));
+    assert!(
+        matches!(open().execute_with_tabs(files, 0, &[(1, "note".into())]).result,
+        Completed::Activate(ReadSource::Document(draft), 1) if !draft.is_materialized())
+    );
+}
+
+#[test]
+fn receipt_for_an_unread_draft_cannot_bind_a_destination() {
+    let mut p = Presenter::untitled();
+    for version in [None, Some(DiskVersion::new(String::new(), ()))] {
+        let draft = p.draft().expect("draft");
+        let receipt = CreateReceipt {
+            _lease: draft.try_write().expect("available gate"),
+            draft,
+            path: "unwritten".into(),
+            version,
+        };
+        assert!(!receipt.record(&mut p));
+        assert!(p.destination().is_none());
+    }
+}
+
 impl FileJob {
     pub fn path(&self) -> &Path {
         &self.path

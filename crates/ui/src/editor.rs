@@ -162,11 +162,11 @@ impl Editor {
         let moved = self.insets != insets;
         self.insets = insets;
         let entity = cx.entity();
-        let handler = (!inert && self.active(window)).then(|| {
-            self.handler
-                .get_or_insert_with(|| cx.new(|_| Native(entity.downgrade())))
-                .clone()
-        });
+        let eligible = !inert && self.active(window);
+        let registered = native::registration(&mut self.handler, eligible, || {
+            cx.new(|_| Native(entity.downgrade()))
+        })
+        .map(|handler| handler.entity_id());
         let focus = self.focus.clone();
         let input = presenter.source_capture().expect("active source");
         let label = input.label();
@@ -175,7 +175,7 @@ impl Editor {
         let reused = self
             .measured
             .as_ref()
-            .filter(|_| handler.is_some())
+            .filter(|_| registered.is_some())
             .and_then(|frame| frame.reusable_rows(presenter, &input, window));
         let (rows, value) = frame_content(
             reused,
@@ -198,24 +198,34 @@ impl Editor {
                 (frame, entity, scroll)
             },
             move |bounds, (frame, entity, scroll), window, cx| {
-                let registered = handler.as_ref().map(|h| h.entity_id());
-                if let Some(handler) = handler {
-                    window.handle_input(&focus, ElementInputHandler::new(bounds, handler), cx);
-                }
                 if !inert {
                     drag::listen(&entity, window);
                 }
-                let editor = &entity.read(cx).editor;
+                let host = entity.read(cx);
+                let editor = &host.editor;
+                let active = !inert && host.capture(window).is_some();
                 let layout = &frame.layout;
                 // Invalidation schedules a frame. Only request one when the
                 // registered editor's viewport actually moved or resized.
-                if editor.active(window)
+                if active
+                    && registered.is_some()
+                    && registered == editor.handler.as_ref().map(|h| h.entity_id())
                     && (moved || editor.bounds != Some(bounds) || editor.offset != layout.offset)
                 {
                     window.invalidate_character_coordinates();
                 }
-                layout.paint(&frame.input, editor.active(window), window, cx);
-                entity.update(cx, |host, _| {
+                layout.paint(&frame.input, active, window, cx);
+                entity.update(cx, |host, cx| {
+                    // A tab switch can retain focus while retiring this frame's handler.
+                    // Queue the live adapter, but keep the render identity for geometry.
+                    if let Some(handler) =
+                        native::registration(&mut host.editor.handler, active, || {
+                            cx.new(|_| Native(entity.downgrade()))
+                        })
+                        .cloned()
+                    {
+                        window.handle_input(&focus, ElementInputHandler::new(bounds, handler), cx);
+                    }
                     // Compare the scroll used for placement, before clamping or caret reveal.
                     // A superseded canvas must leave even the newer native metrics alone.
                     if scroll != (host.editor.offset, host.editor.track_caret)
@@ -459,12 +469,14 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(windows)]
+        let was_focused = self.editor.focus.is_focused(window);
         window.focus(target, cx);
         // WM_CHAR can arrive without a key event to flush the focus change.
-        // Install the new handler after event dispatch releases the host,
-        // before Windows delivers the next message. Never reuse the old one.
+        // Reinstall input after dispatch releases the host and before the next
+        // message. A blurred draw clears the slot even if on_blur hasn't run.
         #[cfg(windows)]
-        if self.editor.handler.is_none() && self.editor.focus.is_focused(window) {
+        if (!was_focused || self.editor.handler.is_none()) && self.editor.focus.is_focused(window) {
             let focus = self.editor.focus.clone();
             window.defer(cx, move |window, cx| {
                 if window.is_window_active() && focus.is_focused(window) {

@@ -10,6 +10,17 @@ use std::{ops::Range, rc::Rc};
 // lasts for one focus interval, independently of frames and pane revisions.
 pub(super) struct Native(pub WeakEntity<Host>);
 
+pub(super) fn registration<T>(
+    handler: &mut Option<T>,
+    eligible: bool,
+    create: impl FnOnce() -> T,
+) -> Option<&T> {
+    if !eligible {
+        return None;
+    }
+    Some(handler.get_or_insert_with(create))
+}
+
 // Drop registration before cancellation. A later blur for the same departure
 // must not cancel again.
 pub(super) fn retire<T>(handler: &mut Option<T>, cancel: impl FnOnce()) {
@@ -320,6 +331,50 @@ mod tests {
         assert_eq!(actual, Some(range));
         assert_eq!(read_text(&p, 1..1, &mut actual), Some(String::new()));
         assert_eq!(actual, Some(1..1));
+    }
+
+    #[test]
+    fn paint_uses_the_replacement_and_leaves_passive_surfaces_unregistered() {
+        let old = EntityId::from(1u64);
+        let new = EntityId::from(2u64);
+        let mut handler = Some(old);
+        let rendered = registration(&mut handler, true, || unreachable!()).copied();
+        retire(&mut handler, || {});
+        assert!(registration(&mut handler, false, || unreachable!()).is_none());
+        handler = Some(new);
+        assert!(registration(&mut handler, false, || unreachable!()).is_none());
+        let queued = registration(&mut handler, true, || unreachable!()).copied();
+        assert_ne!(queued, rendered);
+        assert_eq!(queued, Some(new));
+        assert!(!accepts(true, handler, old));
+    }
+
+    #[test]
+    fn tab_handoff_registers_fresh_input_without_carrying_preedit() {
+        let mut parked = Presenter::untitled();
+        let mut current = Presenter::untitled();
+        let input = parked.source_capture().expect("parked source");
+        parked
+            .mark_source(&input, None, "界", None)
+            .expect("start preedit");
+        let marked = parked.source_capture().expect("marked source");
+        let old = EntityId::from(1u64);
+        let mut handler = Some(old);
+        retire(&mut handler, || {
+            parked.cancel_source(&marked).expect("retire preedit")
+        });
+        let queued =
+            *registration(&mut handler, true, || EntityId::from(2u64)).expect("fresh handler");
+        assert!(!accepts(true, handler, old));
+        assert!(accepts(true, handler, queued));
+        assert!(current.insert_source(&marked, None, "!").is_err());
+        let input = current.source_capture().expect("current source");
+        current
+            .insert_source(&input, None, "🌱")
+            .expect("immediate input");
+        assert_eq!(current.source_input().expect("edited tab").text, "🌱");
+        assert_eq!(parked.source_input().expect("parked tab").text, "");
+        assert!(!parked.source_capture().expect("cancelled mark").is_marked());
     }
 
     #[test]

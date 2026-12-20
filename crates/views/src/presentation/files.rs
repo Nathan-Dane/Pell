@@ -210,23 +210,45 @@ impl Presenter {
         matches!(&self.0, Model::Editor(e) if e.session.source_only())
     }
 
-    pub(crate) fn can_capture_draft(&self) -> bool {
-        matches!(&self.0, Model::Editor(e) if e.session.source_only()
-            && e.pane.composition.is_none()
-            && e.close.is_none_or(|request| request.snapshot == e.session.actions.snapshot()))
-    }
-
-    pub fn draft(&self) -> Option<Draft> {
+    fn draft_editor(&self) -> Option<&super::Editor> {
         let Model::Editor(e) = &self.0 else {
             return None;
         };
-        if !self.can_capture_draft() {
-            return None;
-        }
+        (e.session.source_only()
+            && e.pane.composition.is_none()
+            && e.close
+                .is_none_or(|request| request.snapshot == e.session.actions.snapshot())
+            && e.session.actions.document().content().len_bytes() <= e.session.limit())
+        .then_some(e)
+    }
+
+    pub(crate) fn can_capture_draft(&self) -> bool {
+        self.draft_editor().is_some()
+    }
+
+    pub(super) fn draft_matches(&self, bytes: &str) -> bool {
+        self.draft_editor().is_some_and(|e| {
+            bytes
+                .strip_prefix(e.session.prefix())
+                .is_some_and(|body| e.session.body_matches(body))
+        })
+    }
+
+    pub fn draft(&self) -> Option<Draft> {
+        let e = self.draft_editor()?;
+        let prefix = e.session.prefix();
+        let content = e.session.actions.document().content();
+        let mut bytes = String::with_capacity(prefix.len() + content.len_bytes());
+        bytes.push_str(prefix);
+        bytes.extend(
+            content
+                .chunks(0..content.len_bytes())
+                .expect("full document range"),
+        );
         Some(Draft {
             snapshot: e.session.actions.snapshot(),
             decision: e.close,
-            bytes: format!("{}{}", e.session.prefix(), e.session.text()),
+            bytes,
             prior: e.session.saved.clone(),
             gate: e.session.write_gate.clone(),
             disk_changed: e.session.disk_changed,

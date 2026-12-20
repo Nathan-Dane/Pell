@@ -174,6 +174,57 @@ fn open_requires_exact_bytes_including_bom_and_keeps_edit_copy() {
 }
 
 #[test]
+fn multichunk_open_and_save_preserve_exact_bytes_across_later_edits() {
+    fn body() -> String {
+        "🌱\r\nø\rb\n".repeat(1024) + "tail"
+    }
+
+    let files = Files {
+        inspect: |_| {
+            Inspection::new(|_| {
+                let body = body();
+                Ok(SourcePage {
+                    offset: 0,
+                    more: false,
+                    spans: vec![SourceSpan::Text(format!("{BOM}{body}"))],
+                    editable: Some((BOM.as_bytes(), body)),
+                })
+            })
+        },
+        ..FILES
+    };
+    DISK.set(Disk::default());
+    let body = body();
+    let initial = format!("{BOM}{body}");
+    install("bound", &initial.replace("tail", "tall"));
+    assert!(matches!(
+        files.open("bound".into()),
+        Some(Opened::ReadOnly(_))
+    ));
+
+    install("bound", &initial);
+    let Some(Opened::Editable(mut p)) = files.open("bound".into()) else {
+        panic!("exact disk bytes should open editable");
+    };
+    insert(&mut p, "first ");
+    let expected = format!("{BOM}first {body}");
+    let mut flow = FileLifecycle::default();
+    let job = save(&mut flow, &p);
+    insert(&mut p, "later ");
+    assert!(matches!(
+        finish(&mut flow, &mut p, job),
+        FileCompletion::Saved
+    ));
+    let written = DISK.with_borrow(|disk| disk.probe(Path::new("bound")).expect("saved version"));
+    assert_eq!(written.text(), expected);
+    assert_eq!(p.save_status(), labels::MODIFIED);
+    p.source_command(&p.source_input().expect("source"), SourceCommand::Undo)
+        .expect("undo later edit");
+    assert_eq!(p.draft().expect("restored draft").text(), expected);
+    assert_eq!(p.save_status(), labels::CLEAN);
+}
+
+#[test]
 fn unchanged_save_checks_identity_and_blocks_same_path_save_as_after_conflict() {
     let mut p = opened();
     assert_eq!(p.present().notice, Some("No recovery"));

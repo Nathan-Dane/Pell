@@ -142,21 +142,24 @@ impl EditorSession {
 
     /// Only committed bytes count. Undo can restore the baseline at a new revision.
     pub(super) fn modified(&self) -> bool {
+        !self.body_matches(self.baseline())
+    }
+
+    pub(super) fn body_matches(&self, mut remaining: &str) -> bool {
         let content = self.actions.document().content();
-        let mut remaining = self.baseline();
         if content.len_bytes() != remaining.len() {
-            return true;
+            return false;
         }
         let chunks = content
             .chunks(0..content.len_bytes())
             .expect("full document range");
         for chunk in chunks {
             let Some(rest) = remaining.strip_prefix(chunk) else {
-                return true;
+                return false;
             };
             remaining = rest;
         }
-        !remaining.is_empty()
+        remaining.is_empty()
     }
 
     fn baseline(&self) -> &str {

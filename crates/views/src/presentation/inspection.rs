@@ -192,7 +192,7 @@ impl Inspection {
 
     pub(super) fn editable_matches(&self, bytes: &str) -> bool {
         matches!(&self.result, Some(Ok((_, Some(presenter))))
-            if presenter.draft().is_some_and(|draft| draft.text() == bytes))
+            if presenter.draft_matches(bytes))
     }
 
     pub(super) fn load_result(&self) -> Result<(), ReadError> {

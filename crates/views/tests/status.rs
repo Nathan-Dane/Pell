@@ -12,6 +12,54 @@ fn selection(anchor: usize, head: usize) -> Selection {
 }
 
 #[test]
+fn adjacent_edits_match_full_counts_at_word_and_document_boundaries() {
+    let metrics = |text: &str| TextMetrics {
+        words: text.split_whitespace().count(),
+        characters: text.chars().count(),
+    };
+    for (left, removed, added, right) in [
+        ("abc🌱", "\u{2003}", "", "😀def"),
+        ("abc🌱", "", "\u{a0}", "😀def"),
+        ("a", "\r\n", "🌱", "b"),
+        ("a\r", "", "中", "\nb"),
+        ("a\r", "中", "", "\nb"),
+        ("x ", "🌱", "\t", " z"),
+        ("", "🌱 ", "", "first"),
+        ("", "", "🌱 ", "first"),
+        ("last", "\r\n🌱", "", ""),
+        ("last", "", "\r\n🌱", ""),
+        ("", "🌱", "", ""),
+        ("a", "🌱", "🌱", "b"),
+    ] {
+        let mut presenter = Presenter::untitled();
+        let capture = |p: &Presenter| p.source_capture().expect("active Source");
+        let before = format!("{left}{removed}{right}");
+        let after = format!("{left}{added}{right}");
+        presenter
+            .replace_source(&capture(&presenter), &before)
+            .expect("fixture");
+        assert_eq!(
+            presenter.status_metrics().expect("metrics").document,
+            metrics(&before)
+        );
+        presenter
+            .select_source(
+                &capture(&presenter),
+                selection(left.len(), left.len() + removed.len()),
+            )
+            .expect("edit range");
+        presenter
+            .replace_source(&capture(&presenter), added)
+            .expect("replace");
+        assert_eq!(
+            presenter.status_metrics().expect("metrics").document,
+            metrics(&after),
+            "{before:?} -> {after:?}"
+        );
+    }
+}
+
+#[test]
 fn committed_counts_use_utf8_ranges_and_stay_stable_during_preedit() {
     let mut presenter = Presenter::untitled();
     let empty = presenter.status_metrics().expect("editor metrics");

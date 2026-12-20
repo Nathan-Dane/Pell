@@ -225,6 +225,56 @@ fn multichunk_open_and_save_preserve_exact_bytes_across_later_edits() {
 }
 
 #[test]
+fn late_save_keeps_the_second_bom_and_detects_same_length_edits() {
+    let mut p = opened();
+    assert_eq!(p.save_status(), labels::CLEAN);
+    insert(&mut p, BOM);
+    let mut flow = FileLifecycle::default();
+    let job = save(&mut flow, &p);
+    p.insert_source(&p.source_input().expect("source"), Some(1..2), "O")
+        .expect("replace the first letter after the editable BOM");
+    assert!(matches!(
+        finish(&mut flow, &mut p, job),
+        FileCompletion::Saved
+    ));
+    let written = DISK.with_borrow(|disk| disk.probe(Path::new("bound")).expect("saved version"));
+    assert_eq!(written.text(), format!("{BOM}{INITIAL}"));
+    assert_eq!(p.save_status(), labels::MODIFIED);
+    p.source_command(&p.source_input().expect("source"), SourceCommand::Undo)
+        .expect("undo same-length edit");
+    assert_eq!(p.save_status(), labels::CLEAN);
+    assert_eq!(p.draft().expect("restored draft").text(), written.text());
+}
+
+#[test]
+fn unversioned_save_keeps_a_typed_bom_without_granting_direct_save() {
+    let mut p = Presenter::untitled();
+    insert(&mut p, INITIAL);
+    let mut flow = FileLifecycle::default();
+    flow.open_menu();
+    let job = select(&mut flow, &p, "new");
+    let delivery = job.execute(Files {
+        checked: None,
+        save_new: |_, text| {
+            assert_eq!(text, INITIAL);
+            Ok(())
+        },
+        ..FILES
+    });
+    assert!(matches!(
+        flow.deliver_document(delivery, &mut p),
+        Some(FileCompletion::Saved)
+    ));
+    assert!(!p.can_save());
+    assert_eq!(p.save_status(), labels::CLEAN);
+    insert(&mut p, "later");
+    assert_eq!(p.save_status(), labels::MODIFIED);
+    p.source_command(&p.source_input().expect("source"), SourceCommand::Undo)
+        .expect("undo later edit");
+    assert_eq!(p.save_status(), labels::CLEAN);
+}
+
+#[test]
 fn unchanged_save_checks_identity_and_blocks_same_path_save_as_after_conflict() {
     let mut p = opened();
     assert_eq!(p.present().notice, Some("No recovery"));

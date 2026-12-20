@@ -140,9 +140,26 @@ impl EditorSession {
         }
     }
 
+    pub(super) fn set_saved(&mut self, saved: super::files::Saved) {
+        // The temporary copy's baseline is superseded, but its prefix and newline persist.
+        if let Origin::Copy(opening) = &mut self.origin {
+            opening.body = String::new();
+        }
+        self.saved = Some(Arc::new(saved));
+    }
+
     /// Only committed bytes count. Undo can restore the baseline at a new revision.
     pub(super) fn modified(&self) -> bool {
-        !self.body_matches(self.baseline())
+        if let Some(saved) = &self.saved {
+            return saved.snapshot != self.actions.snapshot()
+                && !self.body_matches(saved.body(self.prefix()));
+        }
+        let baseline = match &self.origin {
+            Origin::Sample => SAMPLE,
+            Origin::Untitled => "",
+            Origin::Copy(o) => &o.body,
+        };
+        !self.body_matches(baseline)
     }
 
     pub(super) fn body_matches(&self, mut remaining: &str) -> bool {
@@ -160,17 +177,6 @@ impl EditorSession {
             remaining = rest;
         }
         remaining.is_empty()
-    }
-
-    fn baseline(&self) -> &str {
-        if let Some(saved) = &self.saved {
-            return &saved.body;
-        }
-        match &self.origin {
-            Origin::Sample => SAMPLE,
-            Origin::Untitled => "",
-            Origin::Copy(o) => &o.body,
-        }
     }
 
     pub fn limit(&self) -> usize {

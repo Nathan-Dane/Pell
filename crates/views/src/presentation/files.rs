@@ -125,9 +125,32 @@ impl FileDetails<'_> {
 }
 
 pub(super) struct Saved {
-    pub path: PathBuf,
-    pub body: String,
-    version: Option<DiskVersion>,
+    path: PathBuf,
+    pub(super) snapshot: Snapshot,
+    content: SavedContent,
+}
+
+enum SavedContent {
+    Checked(DiskVersion),
+    Unversioned(String),
+}
+
+impl Saved {
+    fn version(&self) -> Option<&DiskVersion> {
+        match &self.content {
+            SavedContent::Checked(version) => Some(version),
+            SavedContent::Unversioned(_) => None,
+        }
+    }
+
+    pub(super) fn body(&self, prefix: &str) -> &str {
+        let text = match &self.content {
+            SavedContent::Checked(version) => version.text(),
+            SavedContent::Unversioned(bytes) => bytes.as_str(),
+        };
+        text.strip_prefix(prefix)
+            .expect("saved bytes include the immutable session prefix")
+    }
 }
 
 /// Each saved baseline has one nonblocking write gate. Retiring it invalidates
@@ -194,7 +217,7 @@ impl Draft {
     }
 
     pub(crate) fn version(&self) -> Option<&DiskVersion> {
-        self.prior.as_ref()?.version.as_ref()
+        self.prior.as_ref()?.version()
     }
 }
 
@@ -283,11 +306,11 @@ impl Presenter {
         let Model::Editor(e) = &mut self.0 else {
             unreachable!("inspection promotion creates an editor");
         };
-        e.session.saved = Some(Arc::new(Saved {
+        e.session.set_saved(Saved {
             path,
-            body: e.session.text(),
-            version: Some(version),
-        }));
+            snapshot: e.session.actions.snapshot(),
+            content: SavedContent::Checked(version),
+        });
     }
 
     pub(crate) fn record_save(
@@ -304,13 +327,14 @@ impl Presenter {
         let Model::Editor(e) = &mut self.0 else {
             return false;
         };
-        let mut body = draft.bytes;
-        body.drain(..e.session.prefix().len());
-        e.session.saved = Some(Arc::new(Saved {
+        e.session.set_saved(Saved {
             path,
-            body,
-            version,
-        }));
+            snapshot: draft.snapshot,
+            content: match version {
+                Some(version) => SavedContent::Checked(version),
+                None => SavedContent::Unversioned(draft.bytes),
+            },
+        });
         e.session.write_gate.retire();
         e.session.write_gate = Arc::default();
         e.session.disk_changed = false;
@@ -325,7 +349,7 @@ impl Presenter {
 
     pub fn can_save(&self) -> bool {
         matches!(&self.0, Model::Editor(e)
-            if e.session.saved.as_ref().is_some_and(|saved| saved.version.is_some()))
+            if e.session.saved.as_ref().is_some_and(|saved| saved.version().is_some()))
     }
 
     pub(crate) fn note_disk_conflict(&mut self, draft: &Draft) {

@@ -484,6 +484,56 @@ fn confirmation_is_version_bound_and_cancel_restores_the_comparison() {
 }
 
 #[test]
+fn late_receipt_during_composition_updates_the_baseline_without_closing() {
+    let mut p = opened();
+    insert(&mut p, "X");
+    let mut flow = FileLifecycle::default();
+    let Transition::Confirm(decision) = Decision::start(&mut p, Continuation::Close) else {
+        panic!("pending close");
+    };
+    let request = decision.request();
+    flow.set_decision(decision);
+    let receipt = save(&mut flow, &p).execute(FILES);
+    let before = p.source_capture().expect("committed target");
+    let counts = p.status_metrics().expect("committed counts");
+    assert_eq!(counts.document.words, 1);
+    assert_eq!(p.save_status(), labels::MODIFIED);
+
+    // Only the mark changes. The committed revision still matches the receipt.
+    p.mark_source(&before, Some(0..1), "日 ", None)
+        .expect("start composition");
+    let marked = p.source_capture().expect("composing target");
+    assert!(matches!(
+        flow.deliver_document(receipt, &mut p),
+        Some(FileCompletion::Failed)
+    ));
+    let written = DISK.with_borrow(|disk| disk.probe(Path::new("bound")).expect("saved version"));
+    assert_eq!(written.text(), format!("{BOM}Xoriginal\r\n"));
+    assert_eq!(p.save_status(), labels::CLEAN);
+    assert_eq!(p.status_metrics(), Some(counts));
+    assert!(p.draft().is_none());
+    assert_eq!(p.source_input().expect("marked").text, "日 original\r\n");
+    assert_eq!(
+        p.cancel_source(&before),
+        Err(pell_actions::Rejection::Stale)
+    );
+
+    let pending = flow.take_decision().expect("close did not proceed");
+    assert!(matches!(
+        pending.answer(&mut p, request, CloseAnswer::Cancel),
+        Transition::Stay
+    ));
+    p.unmark_source(&marked).expect("commit preserved mark");
+    assert_eq!(p.status_metrics().expect("edited").document.words, 2);
+    assert_eq!(p.save_status(), labels::MODIFIED);
+    p.source_command(&p.source_capture().expect("source"), SourceCommand::Undo)
+        .expect("undo composition");
+    assert_eq!(p.status_metrics(), Some(counts));
+    assert_eq!(p.save_status(), labels::CLEAN);
+    assert_eq!(p.draft().expect("restored draft").text(), written.text());
+}
+
+#[test]
 fn permission_failure_and_late_success_preserve_decision_and_undo_baseline() {
     let mut p = opened();
     insert(&mut p, "first ");

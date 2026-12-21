@@ -77,17 +77,26 @@ and final text against the committed range before changing the pane selection.
 Actions enforces the session's byte limit and raw-control admission on
 replacement, including through the in-process grant.
 
-Document keeps Ropey private. The Git pin includes fixes for backing
-storage layout and ordering. Revisit it when a reviewed stable release
-includes both fixes. Only SIMD is enabled. Byte ranges preserve the BOM
-and original line endings, and reject endpoints inside a UTF-8 scalar.
-Streamed construction requires an explicit byte limit and rejects malformed
-or excess input. It does not change read-only file inspection.
+Document owns a persistent piece tree and one revisioned history. The tree
+shares immutable UTF-8 blocks between revisions. Adjacent insertions can
+share a path while each effective edit keeps its own Undo step. Balancing,
+block sizes, UTF-16 summaries and insertion packing stay inside Document.
+Consumers must tolerate any chunk boundary between Unicode scalars.
 
-Borrow chunks from `Document::content()` for a checked range. Clone the
-`TextSnapshot` to retain that revision across edits. It shares unchanged
-storage and carries no session authority. Keep the actions snapshot for
-dispatch. History still owns the removed and inserted text of each edit.
+Byte ranges preserve the BOM and original line endings. Reject endpoints
+inside UTF-8 scalars or UTF-16 surrogate pairs. Streamed construction
+requires an explicit byte limit and rejects malformed or excess input.
+Read-only file inspection keeps its own admission policy.
+
+Borrow chunks from `Document::content()` for a checked range. A retained
+`TextSnapshot` shares storage and carries no session authority. Keep the
+Actions snapshot for dispatch. Before borrowing removed chunks, verify both
+ends of the session transition. Unrelated edits can have identical ranges.
+
+When an edit would discard Redo, `replace_with_reservation` lets the caller
+reserve cleanup capacity before mutation. Refusal leaves history unchanged.
+The caller owns the opaque discarded branch and chooses where to release it.
+Document has no dependency on a worker, application lifetime or file policy.
 
 A control accepts state and emits intent. Desktop and gallery route edit
 intents from their controls through views to shared actions. The standalone

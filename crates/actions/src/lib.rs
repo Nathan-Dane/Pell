@@ -1,6 +1,11 @@
 //! The shared mutation path. Callers must authorize access before dispatch.
+mod disposal;
+mod resources;
+
 pub use pell_document::{Delta, EDITABLE_LIMIT, Rejection, TextSnapshot, is_raw_control};
 use pell_document::{Document, Revision};
+use resources::OwnedDocument;
+pub use resources::{DocumentResources, SavedText};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -42,34 +47,39 @@ impl EditOutcome {
 
 pub struct Session {
     id: u64,
-    document: Document,
+    document: OwnedDocument,
     byte_limit: Option<usize>,
 }
 
 impl Session {
     /// Preserve the supplied text as-is. Replacements reject raw controls
-    /// even though this session has no byte limit.
+    /// even though this session has no byte limit. If disposal capacity is
+    /// full, the fresh session retries enrollment before building history.
     pub fn new(text: String) -> Self {
-        Self::with_document(Document::new(&text), None)
+        Self::with_document(OwnedDocument::fresh(&text), None)
     }
 
     /// Validate the initial text and enforce the same policy on replacements.
+    /// Returns Busy if the application cannot reserve a document slot.
     pub fn bounded(text: String, max_bytes: usize) -> Result<Self, Rejection> {
         check_size(text.len(), max_bytes)?;
         check_text(&text)?;
-        Ok(Self::with_document(Document::new(&text), Some(max_bytes)))
+        Ok(Self::with_document(
+            OwnedDocument::admit(&text)?,
+            Some(max_bytes),
+        ))
     }
 
     /// Apply a byte limit to a fresh session while retaining its snapshot.
     /// An existing limit remains in effect if it is stricter.
     pub fn try_bound_fresh(mut self, max_bytes: usize) -> Option<Self> {
-        if self.document.can_undo() || self.document.can_redo() {
+        if self.document().can_undo() || self.document().can_redo() {
             return None;
         }
         let limit = self
             .byte_limit
             .map_or(max_bytes, |limit| limit.min(max_bytes));
-        let content = self.document.content();
+        let content = self.document().content();
         let len = content.len_bytes();
         check_size(len, limit).ok()?;
         for chunk in content.chunks(0..len).ok()? {
@@ -79,7 +89,7 @@ impl Session {
         Some(self)
     }
 
-    fn with_document(document: Document, byte_limit: Option<usize>) -> Self {
+    fn with_document(document: OwnedDocument, byte_limit: Option<usize>) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = NEXT
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
@@ -99,12 +109,18 @@ impl Session {
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
             session: self.id,
-            revision: self.document.revision(),
+            revision: self.document().revision(),
         }
     }
 
     pub fn document(&self) -> &Document {
-        &self.document
+        self.document.get()
+    }
+
+    /// Retain the current text across edits. A full application lane returns
+    /// Busy before cloning the root. Clone the handle to share one reservation.
+    pub fn capture(&self) -> Result<SavedText, Rejection> {
+        self.document.capture()
     }
 
     /// Check the target, UTF-8 range and admission policy without mutating history.
@@ -117,7 +133,7 @@ impl Session {
         if expected != self.snapshot() {
             return Err(Rejection::Stale);
         }
-        let content = self.document.content();
+        let content = self.document().content();
         let removed = range.len();
         let _ = content.chunks(range)?;
         if let Some(limit) = self.byte_limit {
@@ -138,8 +154,8 @@ impl Session {
                 self.check_replace(expected, range.clone(), value)?;
                 self.document.replace(revision, range, value)
             }
-            Edit::Undo => self.document.undo(revision),
-            Edit::Redo => self.document.redo(revision),
+            Edit::Undo => self.document.get_mut().undo(revision),
+            Edit::Redo => self.document.get_mut().redo(revision),
         }?;
         Ok(EditOutcome {
             before: expected,

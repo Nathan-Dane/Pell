@@ -3680,6 +3680,7 @@ dependencies = [
 name = "pell-gallery"
 version = "0.0.0"
 dependencies = [
+ "pell-actions",
  "pell-ui",
  "pell-views",
 ]

@@ -424,4 +424,5 @@ impl Resident {
     }
 }
 
+#[cfg(test)]
 mod tests;

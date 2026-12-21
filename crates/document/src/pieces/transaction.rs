@@ -1,13 +1,18 @@
-use super::{Chunk, Error, Tree, View};
+use super::Error;
+#[cfg(test)]
+use super::{Chunk, Tree, View};
 use crate::Revision;
+#[cfg(test)]
 use std::ops::Range;
 use std::sync::Arc;
 
+#[cfg(test)]
 struct Splice {
     remove: Range<u64>,
     insert: Vec<Arc<[u8]>>,
 }
 
+#[cfg(test)]
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct Delta {
     old: Range<u64>,
@@ -15,7 +20,7 @@ pub(crate) struct Delta {
 }
 
 #[derive(Debug, Eq, PartialEq)]
-struct Outcome<Changes = Arc<[Delta]>> {
+struct Outcome<Changes> {
     previous: Revision,
     revision: Revision,
     changes: Changes,
@@ -30,12 +35,14 @@ pub(crate) trait HistoryRoot {
     fn inverse(edge: &Self::Edge) -> Result<Self::Changes, Error>;
 }
 
+#[cfg(test)]
 #[derive(Default)]
 pub(crate) struct Batch {
     forward: Arc<[Delta]>,
     inverse: Arc<[Delta]>,
 }
 
+#[cfg(test)]
 impl HistoryRoot for Tree {
     type Edge = Batch;
     type Changes = Arc<[Delta]>;
@@ -49,12 +56,12 @@ impl HistoryRoot for Tree {
     }
 }
 
-struct Entry<Root: HistoryRoot = Tree> {
+struct Entry<Root: HistoryRoot> {
     root: Root,
     edge: Root::Edge,
 }
 
-struct History<Root: HistoryRoot = Tree> {
+struct History<Root: HistoryRoot> {
     // The current entry is always last. Undo moves it to the top of redo.
     entries: Vec<Arc<Entry<Root>>>,
     redo: Vec<Arc<Entry<Root>>>,
@@ -62,16 +69,16 @@ struct History<Root: HistoryRoot = Tree> {
 }
 
 // The caller owns disposal of a detached branch outside the commit path.
-type Retired<Root = Tree> = Vec<Arc<Entry<Root>>>;
+type Retired<Root> = Vec<Arc<Entry<Root>>>;
 type Commit<Root> = (Outcome<<Root as HistoryRoot>::Changes>, Retired<Root>);
 
 #[derive(Clone)]
-pub(crate) struct Snapshot<Root: HistoryRoot = Tree> {
+pub(crate) struct Snapshot<Root: HistoryRoot> {
     entry: Arc<Entry<Root>>,
     revision: Revision,
 }
 
-struct Prepared<Root: HistoryRoot = Tree> {
+struct Prepared<Root: HistoryRoot> {
     base: Snapshot<Root>,
     next: Option<Arc<Entry<Root>>>,
 }
@@ -176,8 +183,9 @@ impl<Root: HistoryRoot> History<Root> {
     }
 }
 
-impl Snapshot {
-    fn prepare(self, splices: &[Splice]) -> Result<Prepared, Error> {
+#[cfg(test)]
+impl Snapshot<Tree> {
+    fn prepare(self, splices: &[Splice]) -> Result<Prepared<Tree>, Error> {
         self.prepare_cancellable(splices, || false)
     }
 
@@ -188,7 +196,7 @@ impl Snapshot {
         self,
         mut splices: &[Splice],
         mut cancelled: impl FnMut() -> bool,
-    ) -> Result<Prepared, Error> {
+    ) -> Result<Prepared<Tree>, Error> {
         let mut check = || {
             if cancelled() {
                 Err(Error::Cancelled)
@@ -289,6 +297,7 @@ impl Snapshot {
     }
 }
 
+#[cfg(test)]
 impl Tree {
     // Read one checked prefix so the two streams can advance together
     // even when their leaf and backing block boundaries differ.
@@ -344,8 +353,10 @@ impl Tree {
     }
 }
 
+#[cfg(test)]
 const COMPARE_BYTES: usize = 64 * 1024;
 
+#[cfg(test)]
 fn equal_prefix(
     left: Chunk<'_>,
     right: Chunk<'_>,
@@ -375,5 +386,6 @@ fn equal_prefix(
 }
 
 mod document;
-pub(crate) use document::ResidentDocument;
+pub(crate) use document::{ResidentDocument, RetiredBranch, narrow, offset};
+#[cfg(test)]
 mod tests;

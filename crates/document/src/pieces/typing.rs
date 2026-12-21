@@ -153,6 +153,7 @@ impl TypingRoot {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn summary(&self) -> u64 {
         match &self.context {
             None => self.tree.summary(),
@@ -160,6 +161,7 @@ impl TypingRoot {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn height(&self) -> u8 {
         self.context
             .as_ref()
@@ -261,4 +263,5 @@ impl TypingRoot {
     }
 }
 
+#[cfg(test)]
 mod tests;

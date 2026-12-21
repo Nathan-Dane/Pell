@@ -37,11 +37,11 @@ impl Snapshot<TypingRoot> {
     }
 }
 
-fn offset(byte: usize) -> Result<u64, Error> {
+pub(crate) fn offset(byte: usize) -> Result<u64, Error> {
     u64::try_from(byte).map_err(|_| Error::Overflow)
 }
 
-fn narrow(byte: u64) -> Result<usize, Error> {
+pub(crate) fn narrow(byte: u64) -> Result<usize, Error> {
     usize::try_from(byte).map_err(|_| Error::Overflow)
 }
 
@@ -81,6 +81,10 @@ impl HistoryRoot for TypingRoot {
 
 impl From<Outcome<Option<Delta>>> for EditOutcome {
     fn from(outcome: Outcome<Option<Delta>>) -> Self {
+        debug_assert_eq!(
+            outcome.previous != outcome.revision,
+            outcome.changes.is_some()
+        );
         Self {
             revision: outcome.revision,
             delta: outcome.changes,
@@ -114,6 +118,34 @@ impl ResidentDocument {
 
     pub(crate) fn can_redo(&self) -> bool {
         !self.0.redo.is_empty()
+    }
+
+    pub(crate) fn removed_chunks(
+        &self,
+        direction: &crate::Direction,
+        delta: &Delta,
+    ) -> Option<impl Iterator<Item = &str>> {
+        // Undo moves the source of the removed text to the redo stack.
+        let (current, earlier) = self.0.entries.split_last()?;
+        let (source, shape) = match direction {
+            crate::Direction::Forward => {
+                (earlier.last()?, TypingRoot::forward(&current.edge).ok()??)
+            }
+            crate::Direction::Undo => {
+                let undone = self.0.redo.last()?;
+                (undone, TypingRoot::inverse(&undone.edge).ok()??)
+            }
+        };
+        if shape != *delta {
+            return None;
+        }
+        let old = offset(shape.old.start).ok()?..offset(shape.old.end).ok()?;
+        source.root.chunks(old).ok()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_revision(&mut self, revision: Revision) {
+        self.0.revision = revision;
     }
 
     fn base(&self, expected: Revision) -> Result<Snapshot<TypingRoot>, Error> {
@@ -216,4 +248,5 @@ impl ResidentDocument {
     }
 }
 
+#[cfg(test)]
 mod tests;

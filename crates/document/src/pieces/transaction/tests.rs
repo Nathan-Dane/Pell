@@ -14,7 +14,7 @@ fn splice(remove: Range<u64>, bytes: &[u8]) -> Splice {
     }
 }
 
-fn bytes(snapshot: &Snapshot) -> Result<Vec<u8>, Error> {
+fn bytes(snapshot: &Snapshot<Tree>) -> Result<Vec<u8>, Error> {
     let root = &snapshot.entry.root;
     let mut result = Vec::new();
     root.read(0..root.len(), &mut |chunk| match chunk {
@@ -24,7 +24,7 @@ fn bytes(snapshot: &Snapshot) -> Result<Vec<u8>, Error> {
     Ok(result)
 }
 
-fn edit(history: &mut History, changes: &[Splice]) -> Result<Outcome, Error> {
+fn edit(history: &mut History<Tree>, changes: &[Splice]) -> Result<Outcome<Arc<[Delta]>>, Error> {
     let prepared = history.snapshot().prepare(changes)?;
     let (outcome, retired) = history.commit(prepared)?;
     drop(retired);

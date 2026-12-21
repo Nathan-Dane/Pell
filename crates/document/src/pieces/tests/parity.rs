@@ -1,25 +1,11 @@
-use crate::pieces::{Error, ResidentDocument, TypingRoot, transaction::Snapshot};
 use crate::{Delta, Document, EditOutcome, Rejection, Revision, TextSnapshot};
 
-fn check_reads(
-    text: &TextSnapshot,
-    snapshot: &Snapshot<TypingRoot>,
-    expected: &str,
-    revision: Revision,
-    at: usize,
-    case: &str,
-) {
-    let root = snapshot.root();
+fn check_reads(text: &TextSnapshot, expected: &str, revision: Revision, at: usize, case: &str) {
     let len = expected.len();
     assert_eq!(text.revision(), revision, "{case}");
-    assert_eq!(snapshot.revision(), revision, "{case}");
     assert_eq!(text.len_bytes(), len, "{case}");
-    assert_eq!(root.len(), len as u64, "{case}");
     let chunks = text.chunks(0..len).expect(case);
     assert!(chunks.flat_map(str::bytes).eq(expected.bytes()), "{case}");
-    let chunks = root.chunks(0..len as u64).expect(case);
-    assert!(chunks.flat_map(str::bytes).eq(expected.bytes()), "{case}");
-
     let start = expected.floor_char_boundary(at.saturating_sub(12));
     let end = expected.ceil_char_boundary(at + 12);
     let window = &expected[start..end];
@@ -30,25 +16,15 @@ fn check_reads(
             .eq(window.bytes().rev()),
         "{case}"
     );
-    let chunks = root.reverse_chunks(start as u64..end as u64).expect(case);
-    assert!(
-        chunks
-            .flat_map(|s| s.bytes().rev())
-            .eq(window.bytes().rev()),
-        "{case}"
-    );
-
     for byte in [at, len] {
         let units = expected[..byte].encode_utf16().count();
         assert_eq!(text.byte_to_utf16(byte), Ok(units), "{case}");
         assert_eq!(text.utf16_to_byte(units), Ok(byte), "{case}");
-        assert_eq!(root.byte_to_utf16(byte as u64), Ok(units as u64), "{case}");
-        assert_eq!(root.utf16_to_byte(units as u64), Ok(byte as u64), "{case}");
     }
 }
 
 #[test]
-fn seeded_resident_history_matches_document_and_flat_bytes() {
+fn seeded_document_history_matches_flat_bytes() {
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Action {
         Type,
@@ -79,7 +55,6 @@ fn seeded_resident_history_matches_document_and_flat_bytes() {
         // The first resident block ends between CR and LF.
         let initial = format!("{}\r\n🦀末{}", "a".repeat(4095), "b".repeat(128));
         let mut doc = Document::new(&initial);
-        let mut resident = ResidentDocument::new(&initial);
         let mut versions = vec![initial];
         let mut edges = Vec::<Delta>::new();
         let mut cursor = 0_usize;
@@ -90,7 +65,7 @@ fn seeded_resident_history_matches_document_and_flat_bytes() {
         for (step, &action) in actions.iter().enumerate() {
             let case = format!("seed {seed:#x}, step {step} {action:?}");
             let current = &versions[cursor];
-            let (actual, candidate, delta) = match action {
+            let (actual, delta) = match action {
                 Undo => {
                     cursor -= 1;
                     let edge = &edges[cursor];
@@ -98,18 +73,17 @@ fn seeded_resident_history_matches_document_and_flat_bytes() {
                         old: edge.new.clone(),
                         new: edge.old.clone(),
                     };
-                    (doc.undo(revision), resident.undo(revision), Some(undo))
+                    (doc.undo(revision), Some(undo))
                 }
                 Redo => {
                     let redo = edges[cursor].clone();
                     cursor += 1;
-                    (doc.redo(revision), resident.redo(revision), Some(redo))
+                    (doc.redo(revision), Some(redo))
                 }
                 Stale => {
                     let stale = Revision(revision.0 - 1);
                     let actual = doc.replace(stale, at..at, "!");
-                    let candidate = resident.replace(stale, at..at, "!").map(|r| r.0);
-                    (actual, candidate, None)
+                    (actual, None)
                 }
                 _ => {
                     let values = ["é", "界", "🦀", "e\u{301}"];
@@ -126,7 +100,6 @@ fn seeded_resident_history_matches_document_and_flat_bytes() {
                         }
                     };
                     let actual = doc.replace(revision, old.clone(), value);
-                    let candidate = resident.replace(revision, old.clone(), value).map(|r| r.0);
                     let delta = if &current[old.clone()] == value {
                         None
                     } else {
@@ -141,7 +114,7 @@ fn seeded_resident_history_matches_document_and_flat_bytes() {
                         cursor += 1;
                         Some(edge)
                     };
-                    (actual, candidate, delta)
+                    (actual, delta)
                 }
             };
             if let Some(change) = &delta {
@@ -150,34 +123,17 @@ fn seeded_resident_history_matches_document_and_flat_bytes() {
             }
             if action == Stale {
                 assert_eq!(actual, Err(Rejection::Stale), "{case}");
-                assert_eq!(candidate, Err(Error::Stale), "{case}");
             } else {
                 let expected = EditOutcome { revision, delta };
                 assert_eq!(actual.expect(&case), expected, "{case}");
-                assert_eq!(candidate.expect(&case), expected, "{case}");
             }
             assert_eq!(doc.revision(), revision, "{case}");
-            assert_eq!(resident.revision(), revision, "{case}");
             let availability = (cursor > 0, cursor < edges.len());
             assert_eq!((doc.can_undo(), doc.can_redo()), availability, "{case}");
-            assert_eq!(
-                (resident.can_undo(), resident.can_redo()),
-                availability,
-                "{case}"
-            );
-            let snapshot = resident.content();
-            check_reads(
-                doc.content(),
-                &snapshot,
-                &versions[cursor],
-                revision,
-                at,
-                &case,
-            );
+            check_reads(doc.content(), &versions[cursor], revision, at, &case);
             if matches!(step, 12 | 32) || action == Branch {
                 retained.push((
                     doc.content().clone(),
-                    snapshot,
                     versions[cursor].clone(),
                     revision,
                     at,
@@ -186,9 +142,8 @@ fn seeded_resident_history_matches_document_and_flat_bytes() {
             }
         }
         drop(doc);
-        drop(resident);
-        for (text, snapshot, flat, revision, at, case) in retained {
-            check_reads(&text, &snapshot, &flat, revision, at, &case);
+        for (text, flat, revision, at, case) in retained {
+            check_reads(&text, &flat, revision, at, &case);
         }
     }
 }

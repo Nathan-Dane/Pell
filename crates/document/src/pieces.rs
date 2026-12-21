@@ -6,9 +6,12 @@ use std::sync::Arc;
 pub(super) enum Error {
     InvalidRange,
     Overflow,
+    #[cfg(test)]
     Pending,
+    #[cfg(test)]
     Changed,
     Unavailable,
+    #[cfg(test)]
     Cancelled,
     Stale,
     EmptyHistory,
@@ -16,12 +19,14 @@ pub(super) enum Error {
     RetirementBusy,
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Chunk<'a> {
     Bytes(&'a [u8]),
     Hole(u64),
 }
 
+#[cfg(test)]
 /// One resident, nonempty prefix of the requested backing interval.
 /// The returned generation identifies the bytes actually observed. A source
 /// must never reuse a generation for different content or perform I/O here.
@@ -29,6 +34,7 @@ pub(super) trait Source: Send + Sync {
     fn prefix(&self, range: Range<u64>) -> Result<(u64, Chunk<'_>), Error>;
 }
 
+#[cfg(test)]
 pub(super) enum Backing {
     Original {
         source: Arc<dyn Source>,
@@ -57,6 +63,7 @@ pub(super) trait Storage {
     fn combine(left: Self::Summary, right: Self::Summary) -> Result<Self::Summary, Error>;
 }
 
+#[cfg(test)]
 impl Storage for Backing {
     type Offset = u64;
     type Summary = ();
@@ -99,6 +106,7 @@ impl Storage for Backing {
     }
 }
 
+#[cfg(test)]
 impl Backing {
     fn prefix(&self, range: Range<u64>) -> Result<Chunk<'_>, Error> {
         match self {
@@ -132,6 +140,7 @@ impl<B: Storage + ?Sized> Span<'_, B> {
     }
 }
 
+#[cfg(test)]
 impl<'a> Span<'a, Backing> {
     fn prefix(&self, range: Range<u64>) -> Result<(Chunk<'a>, u64), Error> {
         debug_assert!(range.start < range.end && range.end <= self.len());
@@ -150,7 +159,7 @@ impl<'a> Span<'a, Backing> {
     }
 }
 
-enum Node<B: Storage + ?Sized = Backing> {
+enum Node<B: Storage + ?Sized> {
     Leaf {
         backing: Arc<B>,
         start: B::Offset,
@@ -189,6 +198,7 @@ enum View<'a, B: Storage + ?Sized> {
 /// Empty only at the root. Branches always have two nonempty children.
 pub(super) struct Sequence<B: Storage + ?Sized>(Option<Arc<Node<B>>>);
 
+#[cfg(test)]
 pub(super) type Tree = Sequence<Backing>;
 pub(super) type Resident = Sequence<str>;
 
@@ -204,6 +214,7 @@ impl<B: Storage + ?Sized> Default for Sequence<B> {
     }
 }
 
+#[cfg(test)]
 impl Tree {
     pub(super) fn original(source: Arc<dyn Source>, generation: u64, len: u64) -> Self {
         Self::from_backing(Backing::Original { source, generation }, len)
@@ -373,6 +384,7 @@ impl<B: Storage + ?Sized> Sequence<B> {
     }
 }
 
+#[cfg(test)]
 impl Tree {
     // Both flanks must survive so only the seams inside this leaf are new.
     // Return None before allocating if the validated edit touches a boundary.
@@ -463,6 +475,7 @@ impl<B: Storage + ?Sized> Sequence<B> {
     }
 }
 
+#[cfg(test)]
 impl Tree {
     /// Visit a logical interval in order. An error stops the stream, so any
     /// chunks already delivered represent only a prefix of the request.
@@ -512,8 +525,9 @@ impl Tree {
 }
 
 mod resident;
+#[cfg(test)]
 mod tests;
 mod transaction;
 mod typing;
-pub(crate) use transaction::ResidentDocument;
+pub(crate) use transaction::{ResidentDocument, RetiredBranch, Snapshot, narrow, offset};
 pub(crate) use typing::TypingRoot;

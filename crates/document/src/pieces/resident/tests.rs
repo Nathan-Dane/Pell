@@ -7,7 +7,7 @@ use std::io::ErrorKind;
 #[test]
 fn compact_node_sizes() {
     assert_eq!(size_of::<Node<str>>(), 24);
-    assert_eq!(size_of::<Node>(), 32);
+    assert_eq!(size_of::<Node<crate::pieces::Backing>>(), 32);
 }
 
 #[test]

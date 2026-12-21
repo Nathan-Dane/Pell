@@ -1,7 +1,7 @@
 //! One UTF-8 session. Ranges refer to bytes at the supplied revision.
-#[cfg(test)]
 mod pieces;
 mod text;
+use pieces::{Error, ResidentDocument};
 use std::fmt;
 use std::io::{self, Read};
 use std::ops::Range;
@@ -27,6 +27,26 @@ pub enum Rejection {
     RawControl,
     EmptyHistory,
     RevisionExhausted,
+    /// The caller could not reserve capacity for a detached redo branch.
+    Busy,
+    /// History could not allocate space for the operation.
+    Unavailable,
+}
+
+impl From<Error> for Rejection {
+    fn from(error: Error) -> Self {
+        match error {
+            Error::Stale => Self::Stale,
+            Error::InvalidRange => Self::InvalidRange,
+            Error::Overflow => Self::TooLarge,
+            Error::Unavailable => Self::Unavailable,
+            Error::EmptyHistory => Self::EmptyHistory,
+            Error::RevisionExhausted => Self::RevisionExhausted,
+            Error::RetirementBusy => Self::Busy,
+            #[cfg(test)]
+            Error::Pending | Error::Changed | Error::Cancelled => Self::Unavailable,
+        }
+    }
 }
 
 /// Half-open UTF-8 byte ranges before and after a single edit.
@@ -42,28 +62,21 @@ pub struct EditOutcome {
     pub delta: Option<Delta>,
 }
 
-struct Change {
-    start: usize,
-    before: String,
-    after: String,
+/// Detached redo history. Dropping this releases the branch's shared entries.
+#[must_use = "release the detached history when ready"]
+pub struct RetiredBranch(pieces::RetiredBranch);
+
+impl RetiredBranch {
+    pub fn is_empty(&self) -> bool {
+        self.0.len() == 0
+    }
 }
 
-impl Change {
-    fn apply(&self, text: &mut TextSnapshot) -> Delta {
-        self.splice(text, &self.before, &self.after)
-    }
-
-    fn undo(&self, text: &mut TextSnapshot) -> Delta {
-        self.splice(text, &self.after, &self.before)
-    }
-
-    fn splice(&self, text: &mut TextSnapshot, before: &str, after: &str) -> Delta {
-        let old = self.start..self.start + before.len();
-        text.replace_range(old.clone(), after);
-        Delta {
-            old,
-            new: self.start..self.start + after.len(),
-        }
+impl fmt::Debug for RetiredBranch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RetiredBranch")
+            .field("is_empty", &self.is_empty())
+            .finish_non_exhaustive()
     }
 }
 
@@ -74,8 +87,7 @@ enum Direction {
 
 pub struct Document {
     text: TextSnapshot,
-    history: Vec<Change>,
-    cursor: usize,
+    history: ResidentDocument,
     last_direction: Option<Direction>,
 }
 
@@ -91,19 +103,18 @@ impl fmt::Debug for Document {
 
 impl Document {
     pub fn new(text: &str) -> Self {
-        Self::from_text(TextSnapshot::new(text))
+        Self::from_history(ResidentDocument::new(text))
     }
 
     /// Read strict UTF-8 through EOF, consuming at most one byte beyond the limit.
     pub fn from_reader(reader: impl Read, max_bytes: u64) -> io::Result<Self> {
-        TextSnapshot::read(reader, max_bytes).map(Self::from_text)
+        ResidentDocument::from_reader(reader, max_bytes).map(Self::from_history)
     }
 
-    fn from_text(text: TextSnapshot) -> Self {
+    fn from_history(history: ResidentDocument) -> Self {
         Self {
-            text,
-            history: Vec::new(),
-            cursor: 0,
+            text: TextSnapshot(history.content()),
+            history,
             last_direction: None,
         }
     }
@@ -111,14 +122,17 @@ impl Document {
     pub fn content(&self) -> &TextSnapshot {
         &self.text
     }
+
     pub fn revision(&self) -> Revision {
-        self.text.revision
+        self.history.revision()
     }
+
     pub fn can_undo(&self) -> bool {
-        self.cursor > 0
+        self.history.can_undo()
     }
+
     pub fn can_redo(&self) -> bool {
-        self.cursor < self.history.len()
+        self.history.can_redo()
     }
 
     /// Borrow the text removed by the latest effective edit, including Undo
@@ -126,105 +140,67 @@ impl Document {
     /// Matching ranges alone cannot prove revision or session identity.
     /// Callers must verify the exact transition before using these chunks.
     pub fn last_removed_chunks(&self, delta: &Delta) -> Option<impl Iterator<Item = &str>> {
-        let (change, removed, inserted) = match self.last_direction.as_ref()? {
-            Direction::Forward => {
-                let change = self.history.get(self.cursor.checked_sub(1)?)?;
-                (change, &change.before, &change.after)
-            }
-            Direction::Undo => {
-                let change = self.history.get(self.cursor)?;
-                (change, &change.after, &change.before)
-            }
-        };
-        if delta.old.start != change.start
-            || delta.new.start != change.start
-            || delta.old.end != change.start.checked_add(removed.len())?
-            || delta.new.end != change.start.checked_add(inserted.len())?
-            || delta.new.end > self.text.len_bytes()
-        {
-            return None;
+        self.history
+            .removed_chunks(self.last_direction.as_ref()?, delta)
+    }
+
+    fn publish(&mut self, outcome: EditOutcome, direction: Direction) -> EditOutcome {
+        if outcome.delta.is_some() {
+            self.text = TextSnapshot(self.history.content());
+            self.last_direction = Some(direction);
         }
-        Some(std::iter::once(removed.as_str()))
+        debug_assert_eq!(self.text.revision(), outcome.revision);
+        outcome
     }
 
-    fn check_revision(&self, expected: Revision) -> Result<(), Rejection> {
-        if self.text.revision != expected {
-            return Err(Rejection::Stale);
-        }
-        Ok(())
-    }
-
-    fn next_revision(&self) -> Result<Revision, Rejection> {
-        self.text
-            .revision
-            .0
-            .checked_add(1)
-            .map(Revision)
-            .ok_or(Rejection::RevisionExhausted)
-    }
-
-    fn finish(&mut self, revision: Revision, delta: Delta, direction: Direction) -> EditOutcome {
-        self.text.revision = revision;
-        self.last_direction = Some(direction);
-        EditOutcome {
-            revision,
-            delta: Some(delta),
-        }
-    }
-
+    /// Replace text and release any detached redo history synchronously.
     pub fn replace(
         &mut self,
         expected: Revision,
         range: Range<usize>,
         value: &str,
     ) -> Result<EditOutcome, Rejection> {
-        self.check_revision(expected)?;
-        if self.text.matches(range.clone(), value)? {
-            return Ok(EditOutcome {
-                revision: expected,
-                delta: None,
-            });
-        }
-        let next = self.next_revision()?;
-        let change = Change {
-            start: range.start,
-            before: self.text.chunks(range)?.collect(),
-            after: value.into(),
-        };
-        self.history.truncate(self.cursor);
-        let delta = change.apply(&mut self.text);
-        self.history.push(change);
-        self.cursor += 1;
-        Ok(self.finish(next, delta, Direction::Forward))
+        let (outcome, retired) = self.history.replace(expected, range, value)?;
+        drop(retired);
+        Ok(self.publish(outcome, Direction::Forward))
+    }
+
+    /// Call `try_reserve` only for an effective replacement that would discard redo.
+    /// Returning false rejects the edit with [`Rejection::Busy`] before mutation.
+    /// Keep any reservation until the returned branch is dropped, or release it
+    /// if the operation fails after reservation.
+    pub fn replace_with_reservation(
+        &mut self,
+        expected: Revision,
+        range: Range<usize>,
+        value: &str,
+        try_reserve: impl FnOnce() -> bool,
+    ) -> Result<(EditOutcome, RetiredBranch), Rejection> {
+        let (outcome, retired) =
+            self.history
+                .replace_with_reservation(expected, range, value, || try_reserve().then_some(()))?;
+        Ok((
+            self.publish(outcome, Direction::Forward),
+            RetiredBranch(retired),
+        ))
     }
 
     pub fn undo(&mut self, expected: Revision) -> Result<EditOutcome, Rejection> {
-        self.check_revision(expected)?;
-        let next = self.next_revision()?;
-        let index = self.cursor.checked_sub(1).ok_or(Rejection::EmptyHistory)?;
-        let change = &self.history[index];
-        let delta = change.undo(&mut self.text);
-        self.cursor = index;
-        Ok(self.finish(next, delta, Direction::Undo))
+        let outcome = self.history.undo(expected)?;
+        Ok(self.publish(outcome, Direction::Undo))
     }
 
     pub fn redo(&mut self, expected: Revision) -> Result<EditOutcome, Rejection> {
-        self.check_revision(expected)?;
-        let next = self.next_revision()?;
-        let change = self
-            .history
-            .get(self.cursor)
-            .ok_or(Rejection::EmptyHistory)?;
-        let delta = change.apply(&mut self.text);
-        self.cursor += 1;
-        Ok(self.finish(next, delta, Direction::Forward))
+        let outcome = self.history.redo(expected)?;
+        Ok(self.publish(outcome, Direction::Forward))
     }
 }
 
 #[test]
 fn exhausted_revision_allows_only_identical_replacements() {
-    let mut doc = Document::new("");
-    doc.text.revision = Revision(u64::MAX - 3);
+    let mut history = ResidentDocument::new("");
+    history.set_revision(Revision(u64::MAX - 3));
+    let mut doc = Document::from_history(history);
     let first = doc.replace(doc.revision(), 0..0, "ø").expect("insert");
     let second = doc.replace(first.revision, 2..2, "!").expect("append");
     doc.undo(second.revision).expect("leave redo available");
@@ -232,7 +208,7 @@ fn exhausted_revision_allows_only_identical_replacements() {
     let max = Revision(u64::MAX);
     let assert_unchanged = |doc: &Document| {
         assert_eq!(doc.content().len_bytes(), 2);
-        assert!(doc.content().matches(0..2, "ø").expect("range"));
+        assert!(doc.content().chunks(0..2).expect("range").eq(["ø"]));
         assert_eq!(doc.revision(), max);
         assert!(doc.can_undo() && doc.can_redo());
     };

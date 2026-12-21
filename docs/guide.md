@@ -1,0 +1,85 @@
+# Using Pell
+
+[Run the desktop app](../README.md#try-it-from-source) or start with an
+existing file. The gallery is a separate app for trying controls with sample
+data. Its examples do not describe what is stored on your computer.
+
+## Write and navigate
+
+Start typing in the blank note. Use **+** to create another note or open
+a file. Choose **Files** to return to an open tab. Each tab keeps its own
+place, selection and edit history. Opening the same recognized file again
+activates its tab.
+
+| Task | Windows and Linux | macOS |
+| --- | --- | --- |
+| New note | Ctrl+N | ⌘N |
+| Save | Ctrl+S | ⌘S |
+| Save As | Ctrl+Shift+S | ⇧⌘S |
+| Undo / Redo | Ctrl+Z / Ctrl+Shift+Z | ⌘Z / ⇧⌘Z |
+| Next / previous tab | Ctrl+Tab / Ctrl+Shift+Tab | Ctrl+Tab / Ctrl+Shift+Tab |
+| Close tab | Ctrl+W | ⌘W |
+
+**Outline** finds lines that start with one to six `#` signs, a space and a
+heading. For example, type `## Packing list` at the start of a line, then
+choose that heading to jump back. This works on plain text too.
+
+**Recent** remembers paths in this window. **Recover drafts** lists open
+tabs with unsaved changes. Neither restores discarded work after the app
+closes. If you see a prompt to discard changes, choose **Cancel** to return
+to the draft.
+
+## Decide whether a file can be edited
+
+| What you see | What it means | What to do |
+| --- | --- | --- |
+| Editable note | Pell read the complete text and checked a matching writable version. | Edit normally and use Save. |
+| Read-only with **Edit a copy** | The text fits, but direct editing of the original is unavailable. | Edit a separate copy and use Save As with a new name. |
+| Read-only pages | The file is too large or contains bytes that cannot be edited safely. | Use Next and Previous. Offsets count bytes from the start of the file. |
+| Open failed | Pell could not obtain a usable read. | Check the path and access, then reopen. |
+
+The editor accepts up to **131,072 UTF-8 bytes**. A leading byte order mark
+(BOM) uses three of them. Tabs, carriage returns and line feeds are allowed. Other control
+characters or invalid UTF-8 can lead to inspection. On mixed pages, quoted
+text and hexadecimal rows distinguish literal text from raw bytes. An
+extension hint such as CSV describes the filename only.
+
+If another program changes a file while you are paging through it, reopen
+it. Length and modification checks cannot detect every change.
+
+## Edit, select and count
+
+Undo reverses an edit. Redo restores it until you make a different edit.
+Scrolling, selecting and zooming leave the saved bytes alone. During input
+method composition, the marked text is provisional until committed.
+
+A word is a run of non-whitespace characters. Character counts use Unicode
+scalar values, including whitespace. A CRLF line ending counts as two.
+A visible character can contain several scalars and take several UTF-8 bytes,
+so the character count cannot tell you how much space remains.
+
+Copy and paste use plain text where the platform supports it. Cut removes
+the selection only after Pell verifies the clipboard contents. If an
+operation is refused, check the selection and size limit before retrying.
+
+## Save without losing either version
+
+Use **Save** for the current destination. An untitled note needs a file name.
+Use **Save As** to choose a different destination. Picking an existing file
+can require a separate replacement decision.
+
+- **Modified after saving?** If you kept typing while a save ran, the file
+  contains the earlier draft. Save again to include the newer edits.
+- **File changed on disk?** Compare the disk version with your draft.
+  Cancel leaves your edits open. Use Save As with a fresh name to keep both.
+- **Busy?** Wait briefly and retry. A refused edit was not applied. A refused
+  save leaves the draft in memory.
+- **Closing with unsaved edits?** Save and confirm that it succeeded, or
+  cancel. Discard gives up the unsaved changes.
+
+Save checks the destination again before replacement. Avoid simultaneous
+writes from other programs. A change between the last check and the rename
+can still race the save.
+
+[How files are handled](architecture.md#file-operations) ·
+[Report a sensitive problem privately](../SECURITY.md)

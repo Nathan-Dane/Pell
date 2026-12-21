@@ -405,7 +405,10 @@ fn unchanged_save_checks_identity_and_blocks_same_path_save_as_after_conflict() 
     flow.dismiss();
     flow.open_menu();
     assert!(flow.phase().is_busy());
-    assert!(flow.start_save(Document(&p)).is_none());
+    assert!(matches!(
+        flow.start_save(Document(&p)),
+        Err(FileError::Stale)
+    ));
     assert!(flow.start_picker(FileKind::SaveAs, Document(&p)).is_none());
     install("bound", INITIAL);
     assert!(matches!(
@@ -537,7 +540,7 @@ fn late_receipt_during_composition_updates_the_baseline_without_closing() {
     assert_eq!(written.text(), format!("{BOM}Xoriginal\r\n"));
     assert_eq!(p.save_status(), labels::CLEAN);
     assert_eq!(p.status_metrics(), Some(counts));
-    assert!(p.draft().is_none());
+    assert!(matches!(p.draft(), Err(pell_actions::Rejection::Stale)));
     assert_eq!(p.source_input().expect("marked").text, "日 original\r\n");
     assert_eq!(
         p.cancel_source(&before),

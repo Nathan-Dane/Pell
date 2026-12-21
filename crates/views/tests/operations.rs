@@ -214,7 +214,7 @@ fn file_shortcuts_survive_preedit_retirement_without_saving_the_mark() {
         .expect("preedit");
     let source = Document(&p);
     let shortcut = source.target(Background);
-    assert!(p.draft().is_none());
+    assert!(matches!(p.draft(), Err(pell_actions::Rejection::Stale)));
     for command in [New, Open, SaveAs] {
         assert!(shortcut.allows(command, source, Background));
     }

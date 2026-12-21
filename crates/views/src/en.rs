@@ -8,6 +8,8 @@ pub const REDO: &str = "Redo";
 pub const SAMPLE: &str = "Sample note";
 pub const SAMPLE_NOTICE: &str = "Changes stay in memory";
 pub const CONFLICT: &str = "The document changed. Please try again.";
+pub const EDIT_BUSY: &str = "Edit not applied. Try again shortly.";
+pub const EDIT_UNAVAILABLE: &str = "Edit unavailable. Your text is unchanged.";
 pub const TOO_LONG: &str = "This edit would exceed the sample size limit.";
 pub const COPY_FAILED: &str = "Could not confirm the copy. The text is unchanged.";
 pub const PASTE_FAILED: &str = "Could not paste. Copy plain text and try again.";
@@ -151,6 +153,8 @@ pub mod file {
     pub const OPENING: &str = "Opening…";
     pub const SAVING: &str = "Saving…";
     pub const ERROR: &str = "Could not open this file. Check access and try again.";
+    pub const SAVE_BUSY: &str = "Save busy. Try again shortly.";
+    pub const SAVE_UNAVAILABLE: &str = "Save unavailable. Your edits are still open.";
     pub const WRITE: &str = "Could not save. Choose a different location and try again.";
     pub const EXISTS: &str =
         "A file already exists at this location. Review it before replacing it.";

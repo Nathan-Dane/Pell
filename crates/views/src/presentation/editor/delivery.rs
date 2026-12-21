@@ -137,7 +137,7 @@ fn canceling_a_picker_preserves_the_decision_and_undo_invalidates_it() -> Result
             },
         });
     deliver_external_undo(&mut p)?;
-    assert!(p.draft().is_none());
+    assert!(matches!(p.draft(), Err(pell_actions::Rejection::Stale)));
     assert!(
         pending
             .picked(2, Document(&p), Ok::<_, ()>(Some("late".into())))

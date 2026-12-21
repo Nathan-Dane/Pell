@@ -75,7 +75,8 @@ impl Presenter {
     }
 
     pub fn untitled() -> Self {
-        let session = Session::bounded(String::new(), EDITABLE_LIMIT)
+        let session = Session::new(String::new())
+            .try_bound_fresh(EDITABLE_LIMIT)
             .expect("empty note fits its editing policy");
         Self::editor(session, Origin::Untitled)
     }
@@ -366,6 +367,16 @@ impl Editor {
             EditIntent::Toggle(_) if self.pane.in_source() => Err(Rejection::Stale),
             _ => Ok(()),
         }
+    }
+
+    pub(super) fn report_edit_failure(&mut self, error: Rejection) {
+        self.pane.message = Some(match error {
+            Rejection::Busy => en::EDIT_BUSY,
+            Rejection::Unavailable => en::EDIT_UNAVAILABLE,
+            Rejection::TooLarge => self.session.limit_message(),
+            Rejection::RawControl => en::UNSUPPORTED_CONTROL,
+            _ => return,
+        });
     }
 
     pub fn edit(&mut self, target: EditTarget, edit: EditIntent) -> Result<EditOutcome, Rejection> {

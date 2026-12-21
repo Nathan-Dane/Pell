@@ -249,9 +249,11 @@ fn feedback(phase: &FilePhase) -> Option<&'static str> {
             FileError::Exists => text::NAME_TAKEN,
             FileError::Invalid => text::UNSUPPORTED_CHARACTERS,
             FileError::Stale => text::DOCUMENT_CHANGED,
-            FileError::Conflict | FileError::UnsupportedFile | FileError::ChangedWhileOpening => {
-                error.message()
-            }
+            FileError::Busy
+            | FileError::Unavailable
+            | FileError::Conflict
+            | FileError::UnsupportedFile
+            | FileError::ChangedWhileOpening => error.message(),
         }),
         FilePhase::Idle | FilePhase::Menu | FilePhase::Picking(_) => None,
     }
@@ -633,13 +635,13 @@ impl Host {
                 if matches!(self.file_lifecycle.phase(), FilePhase::Failed { .. }) {
                     self.file_lifecycle.open_menu();
                 }
-                if let Some(job) = self.file_lifecycle.start_save(self.screen.file_source()) {
-                    self.restore_file_invoker(window, cx);
-                    self.spawn_file(job, files, window, cx);
-                } else if self.file_lifecycle.review().is_some() {
-                    self.focus_file_review(window, cx);
-                } else {
-                    self.cancel_panel(window, cx);
+                match self.file_lifecycle.start_save(self.screen.file_source()) {
+                    Ok(job) => {
+                        self.restore_file_invoker(window, cx);
+                        self.spawn_file(job, files, window, cx);
+                    }
+                    Err(FileError::Stale) => self.cancel_panel(window, cx),
+                    Err(_) => self.show_file_failure(window, cx),
                 }
             }
             return;
@@ -719,16 +721,8 @@ impl Host {
                 let job = match picked {
                     PickerCompletion::Job(job) => job,
                     PickerCompletion::Failed => {
-                        if host.file_lifecycle.review().is_some() {
-                            host.panel = panel;
-                            host.focus_file_review(window, cx);
-                        } else if let Some(panel) = panel {
-                            let panel = host.panel.insert(panel);
-                            window.focus(&panel.focus, cx);
-                        } else {
-                            host.focus_leave_save(window, cx);
-                        }
-                        cx.notify();
+                        host.panel = panel;
+                        host.show_file_failure(window, cx);
                         return;
                     }
                 };
@@ -754,6 +748,21 @@ impl Host {
             // Retiring preedit also retires the native input handler.
             self.focus_control(&focus, window, cx);
         }
+    }
+
+    fn show_file_failure(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.modal_press = None;
+        if self.file_lifecycle.review().is_some() {
+            self.focus_file_review(window, cx);
+        } else if let Some(panel) = &self.panel {
+            window.focus(&panel.focus, cx);
+        } else if self.dialog.is_some() {
+            self.focus_leave_save(window, cx);
+        } else {
+            self.file_failure = feedback(self.file_lifecycle.phase());
+            self.file_lifecycle.dismiss();
+        }
+        cx.notify();
     }
 
     pub(super) fn spawn_file(
@@ -785,19 +794,7 @@ impl Host {
         };
         cx.notify();
         match result {
-            FileCompletion::Failed => {
-                self.modal_press = None;
-                if self.file_lifecycle.review().is_some() {
-                    self.focus_file_review(window, cx);
-                } else if let Some(panel) = &self.panel {
-                    window.focus(&panel.focus, cx);
-                } else if self.dialog.is_some() {
-                    self.focus_leave_save(window, cx);
-                } else {
-                    self.file_failure = feedback(self.file_lifecycle.phase());
-                    self.file_lifecycle.dismiss();
-                }
-            }
+            FileCompletion::Failed => self.show_file_failure(window, cx),
             FileCompletion::Opened(next) => {
                 self.panel = None;
                 self.add_document(next, window, cx);
@@ -1764,6 +1761,11 @@ fn standard_menus_only_contain_supported_commands_and_compact_status() {
     assert_eq!(save_command(SaveAs, true), SaveAs);
     assert_eq!(feedback(&FilePhase::Menu), None);
     for (error, fragment) in [
+        (FileError::Busy, "Save busy. Try again shortly."),
+        (
+            FileError::Unavailable,
+            "Save unavailable. Your edits are still open.",
+        ),
         (FileError::Read, "Open failed · Check access"),
         (FileError::Write, "Save failed · Try another location"),
         (FileError::Exists, "Name taken · Choose a new name"),

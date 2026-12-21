@@ -253,11 +253,7 @@ impl Editor {
             .actions
             .check_replace(snapshot, selection.range(), value)
         {
-            match error {
-                Rejection::TooLarge => self.pane.message = Some(self.session.limit_message()),
-                Rejection::RawControl => self.pane.message = Some(en::UNSUPPORTED_CONTROL),
-                _ => {}
-            }
+            self.report_edit_failure(error);
             return Err(error);
         }
         Ok(selection)
@@ -454,12 +450,15 @@ impl Presenter {
                 limit,
             )?,
             SourceCommand::Delete(direction) => {
-                editor.pane.source.delete_grapheme(
-                    &mut editor.session.actions,
-                    &input.target,
-                    direction,
-                    limit,
-                )?;
+                editor
+                    .pane
+                    .source
+                    .delete_grapheme(&mut editor.session.actions, &input.target, direction, limit)
+                    .inspect_err(|error| {
+                        if let CommandError::Rejected(reason) = error {
+                            editor.report_edit_failure(*reason);
+                        }
+                    })?;
             }
             SourceCommand::Newline => {
                 let newline = editor.session.newline();
@@ -474,7 +473,9 @@ impl Presenter {
                 } else {
                     HistoryCommand::Redo
                 };
-                editor.edit(editor.edit_target(), EditIntent::History(history))?;
+                editor
+                    .edit(editor.edit_target(), EditIntent::History(history))
+                    .inspect_err(|&error| editor.report_edit_failure(error))?;
                 return Ok(());
             }
         }
@@ -606,6 +607,8 @@ impl Presenter {
                 .select(&editor.session.actions, original)?;
         }
         editor.pane.finish_input();
-        result.map(|_| ())
+        result
+            .inspect_err(|&error| editor.report_edit_failure(error))
+            .map(|_| ())
     }
 }

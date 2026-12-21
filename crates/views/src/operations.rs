@@ -1,6 +1,6 @@
 //! File operations retain their source and destination across native callbacks.
 use crate::presentation::{
-    CloseAnswer, CloseRequest, Inspection, Intent, Presenter, ReadError,
+    CloseAnswer, CloseRequest, Inspection, Intent, Presenter, ReadError, Rejection,
     files::{CheckedFiles, DiskVersion, Draft, DraftTarget, Files, Opened, WriteLease, labels},
 };
 use std::{
@@ -354,8 +354,10 @@ impl CreateReceipt {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileError {
+    Busy,
+    Unavailable,
     UnsupportedFile,
     ChangedWhileOpening,
     Read,
@@ -367,6 +369,15 @@ pub enum FileError {
 }
 
 impl FileError {
+    fn capture(error: Rejection) -> Self {
+        match error {
+            Rejection::Busy => Self::Busy,
+            Rejection::Unavailable => Self::Unavailable,
+            Rejection::Stale => Self::Stale,
+            _ => Self::Write,
+        }
+    }
+
     fn write(kind: ErrorKind) -> Self {
         match kind {
             ErrorKind::AlreadyExists => Self::Exists,
@@ -377,6 +388,8 @@ impl FileError {
 
     pub fn message(&self) -> &'static str {
         match self {
+            Self::Busy => labels::SAVE_BUSY,
+            Self::Unavailable => labels::SAVE_UNAVAILABLE,
             Self::Read => labels::ERROR,
             Self::UnsupportedFile => crate::en::UNSUPPORTED,
             Self::ChangedWhileOpening => crate::en::CHANGED,
@@ -437,7 +450,10 @@ impl Picker {
                 Operation::Read(source) => JobOperation::Read(source),
                 Operation::Create(_) => JobOperation::Write(WriteJob {
                     kind: FileKind::SaveAs,
-                    draft: current.document()?.draft()?,
+                    draft: match current.document()?.draft() {
+                        Ok(draft) => draft,
+                        Err(error) => return Some(Err(FileError::capture(error))),
+                    },
                     replace: None,
                 }),
             },
@@ -454,6 +470,10 @@ fn canceled_save_as_picker_errors_and_open_never_capture_a_draft() {
         .expect("insert");
     let source = FileSource::Document(&p);
     DRAFT_CAPTURES.set(0);
+    assert!(matches!(
+        FileLifecycle::default().start_save(source),
+        Err(FileError::Stale)
+    ));
     let picker = Picker::start(1, source, true).expect("save as");
     assert!(picker.picked(1, source, Ok::<_, ()>(None)).is_none());
     for (save, error) in [(true, FileError::Write), (false, FileError::Read)] {

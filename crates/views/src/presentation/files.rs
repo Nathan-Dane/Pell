@@ -1,7 +1,7 @@
 //! File authority and saved baselines belong to the editing session.
 use super::{CloseRequest, Inspection, Model, NoteIdentity, Presenter, ReadError, Snapshot, en};
 pub use crate::en::file as labels;
-use pell_actions::TextSnapshot;
+use pell_actions::{Rejection, SavedText, TextSnapshot};
 use std::{
     any::Any,
     io,
@@ -230,7 +230,7 @@ thread_local! {
 pub struct Draft {
     target: DraftTarget,
     prefix: &'static str,
-    content: TextSnapshot,
+    content: SavedText,
     bytes: OnceLock<String>,
     verified: Option<DiskVersion>,
     prior: Option<Arc<Saved>>,
@@ -239,7 +239,7 @@ pub struct Draft {
 
 impl Draft {
     pub(crate) fn parts(&self) -> (&str, &TextSnapshot) {
-        (self.prefix, &self.content)
+        (self.prefix, self.content.content())
     }
 
     /// Bind the worker's byte comparison to this draft and this exact capture.
@@ -247,9 +247,9 @@ impl Draft {
         let Some(mut remaining) = version.text().strip_prefix(self.prefix) else {
             return false;
         };
-        let chunks = self
-            .content
-            .chunks(0..self.content.len_bytes())
+        let (_, content) = self.parts();
+        let chunks = content
+            .chunks(0..content.len_bytes())
             .expect("full document range");
         for chunk in chunks {
             let Some(rest) = remaining.strip_prefix(chunk) else {
@@ -267,10 +267,11 @@ impl Draft {
     /// Materialize only when a writer or comparison needs the captured bytes.
     pub fn text(&self) -> &str {
         self.bytes.get_or_init(|| {
-            let len = self.content.len_bytes();
+            let (_, content) = self.parts();
+            let len = content.len_bytes();
             let mut bytes = String::with_capacity(self.prefix.len() + len);
             bytes.push_str(self.prefix);
-            bytes.extend(self.content.chunks(0..len).expect("full document range"));
+            bytes.extend(content.chunks(0..len).expect("full document range"));
             bytes
         })
     }
@@ -345,14 +346,14 @@ impl Presenter {
         self.draft_editor().map(DraftTarget::new)
     }
 
-    pub fn draft(&self) -> Option<Draft> {
-        let e = self.draft_editor()?;
+    pub fn draft(&self) -> Result<Draft, Rejection> {
+        let e = self.draft_editor().ok_or(Rejection::Stale)?;
         #[cfg(test)]
         DRAFT_CAPTURES.set(DRAFT_CAPTURES.get() + 1);
-        Some(Draft {
+        Ok(Draft {
             target: DraftTarget::new(e),
             prefix: e.session.prefix(),
-            content: e.session.actions.document().content().clone(),
+            content: e.session.actions.capture()?,
             bytes: OnceLock::new(),
             verified: None,
             prior: e.session.saved.clone(),

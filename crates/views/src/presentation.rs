@@ -234,8 +234,14 @@ impl Presenter {
                 editor.switch(value)
             }
             (Model::Editor(editor), Action::Edit(target, edit)) => {
-                if editor.close.is_some() || editor.edit(target, edit).is_err() {
+                let result = if editor.close.is_some() {
+                    Err(Rejection::Stale)
+                } else {
+                    editor.edit(target, edit)
+                };
+                if let Err(error) = result {
                     editor.pane.message = Some(en::CONFLICT);
+                    editor.report_edit_failure(error);
                 }
             }
             (Model::Gallery(state), action) => state.activate(action),

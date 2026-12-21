@@ -4,6 +4,9 @@ Start with a small example of something you want to do in a file. We welcome
 reproductions, documentation, accessibility feedback and code. Use synthetic
 examples that you have permission to share. See [security](SECURITY.md) for private reports.
 
+Use the [desktop guide](docs/guide.md) for current behavior and
+[implementation trails](docs/trails.md) to find the owner and a focused test.
+
 ## First ten minutes
 
 Install [rustup](https://rustup.rs/) and a native linker. Use Xcode Command
@@ -18,13 +21,18 @@ cargo test --locked -p pell-format-csv --test contract
 Rustup installs the pinned compiler, rustfmt and Clippy. Doctor checks Cargo
 and package ownership. For the native examples use Xcode with the Metal
 toolchain, MSVC with the Windows SDK shader compiler, or the Linux packages
-listed in [CI](.github/workflows/verify.yml).
+listed in [CI](.github/workflows/verify.yml). For the extended Windows
+caption path, follow [caption setup](docs/architecture.md#native-caption-overlays).
+System decorations are the fallback. Run these commands on a desktop with
+a graphical session. Use a disposable copy if you edit the example file.
 
 ```sh
 cargo run --locked -p pell-desktop
 cargo run --locked -p pell-desktop -- formats/adapters/csv/fixtures/sample.csv
 cargo run --locked -p pell-gallery
 ```
+
+## Check desktop workflows
 
 With no argument, type into an untitled note. Try Save (Ctrl+S or ⌘S)
 with a new name. Choose Open…, type and save again. Edit
@@ -34,7 +42,7 @@ and check that the external edit and your draft both survive. Use Save As
 replacement in Pell, verify the file is unchanged, then repeat and confirm.
 Use temporary examples for these checks.
 
-Pass a path or use + → Open… to edit a writable UTF-8 note up to 128 KiB.
+Pass a path or use + → Open… to edit an eligible UTF-8 note up to 128 KiB.
 Open a second note, switch back with Ctrl+Tab, and check that Undo still works.
 Reopen the first file to check it activates its existing tab. Check Files,
 Recent and the outline of a Markdown note. Close with Ctrl+W or ⌘W.
@@ -42,17 +50,45 @@ Use raw or larger files to check read-only inspection. Scroll in both axes
 to the pane edges behind the floating controls. On a file larger than 128 KiB,
 try Next and Previous with Space or Enter. Check the byte offsets. Pages
 containing raw bytes show quoted text and separate hexadecimal rows. Try an
-empty file and a missing path to compare their messages. Reopen after changes.
+empty file and a missing path to compare their messages. Check that a
+single-page raw file has no next or previous page.
+
+Change the inspected file externally. Opening the same path should
+activate the existing tab. Close that read-only tab, then open the path
+again to verify that Pell reads the new contents.
 The reader keeps the original handle and checks length and modification time
 between reads. These checks cannot detect every concurrent edit.
 
-In the gallery, compare both themes, tab between controls and activate them
-with Space or Enter. Undo is intentionally disabled in the gallery.
+## Try controls in isolation
+
+Run `cargo run --locked -p pell-gallery` with an optional argument after
+`--`. Choose one example at a time.
+
+| Argument | Exercise |
+| --- | --- |
+| None | Default gallery. Compare themes and check keyboard traversal past unavailable controls. |
+| `--source` | Sample editor. Try composition, selection and Undo. |
+| `--review` | Review a proposed edit and try its decisions. |
+| `--workspace` | Explore synthetic documents, library and search states. |
+
+For a native change, record the OS, scale, input method, expected behavior
+and what you actually observed. Distinguish keyboard tests, accessibility
+tree inspection and screen reader speech.
+
+## Check a format hint
 
 Try reading [the CSV fixture](formats/adapters/csv/fixtures/sample.csv).
-The leading zero and quoted comma should survive future cell edits. CSV and
+The source should retain the leading zeros and quoted comma. CSV and
 TSV currently provide hints only. See [architecture](docs/architecture.md)
 before extending a format.
+
+## Check documentation
+
+Keep user steps in [the desktop guide](docs/guide.md), ownership rules in
+[architecture](docs/architecture.md) and code paths in [the trails](docs/trails.md).
+After staging new files, run `python3 tools/docs.py` (or `python tools/docs.py`
+on Windows) and `git diff --cached --check`. The checker reads tracked paths.
+Follow section links manually and verify examples against the current CLI.
 
 ## Submit a change
 

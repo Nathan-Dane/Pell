@@ -1,7 +1,21 @@
 # How Pell fits together
 
-The desktop and gallery share a native kit and portable presentation API.
-See [decision 1](decisions/0001-desktop.md).
+Pell has two hosts. Desktop opens real files. Gallery exercises controls
+with sample data. Both use the same Rust editing code and GPUI kit.
+See [why GPUI](decisions/0001-desktop.md),
+[why one document history](decisions/0002-document.md) and the
+[implementation trails](trails.md) for code and checks.
+
+## Ownership map
+
+Follow an edit from UI through Views and Actions into Document. Follow a
+save from Views through the file adapter supplied by Desktop into Storage.
+Only the second path can change a file on disk.
+
+[Edits](#changes-have-one-owner) · [Input](#input-and-composition) ·
+[History](#document-history-and-lifetime) · [Files](#file-operations) ·
+[Native UI](#native-presentation) · [Clipboard](#plain-text-clipboard) ·
+[Formats](#extend-a-format) · [Checks](#pull-request-gates)
 
 | Package group | Responsibility |
 | --- | --- |
@@ -14,6 +28,7 @@ See [decision 1](decisions/0001-desktop.md).
 | views | Portable pane state, presentation, intent routing and file lifecycle |
 | design, ui | Portable tokens and placement rules in design, GPUI composition and controls in the kit |
 | platform | Activation, window geometry and native capabilities |
+| windows-caption, clipboard | Isolated native caption and plain-text clipboard bridges |
 | apps/desktop, apps/gallery | Product composition and isolated production control examples |
 | formats/core, families, adapters | Format identity, shared semantics and dialect defaults |
 
@@ -37,26 +52,22 @@ deletions an empty new range. Undo swaps the ranges and Redo restores their
 direction. If an accepted replacement is identical, it returns no delta and
 preserves the revision and redo history. Refusals leave text and history unchanged.
 
-The desktop presenter has one pane and switches between the available
-representations of its session. Capture a pane target when queuing a
-replacement. It binds the pane instance, selection generation and session
-snapshot. Movement invalidates queued input even after moving back.
-`SourceInput` is the kit's current input projection. Its text, selection
-and UTF-8/UTF-16 conversions include transient marked text. Its viewport
-anchor uses committed byte offsets. Read it again for each native event and
-keep the captured target for queued work.
+## Input and composition
 
-The standalone MCP crate provides a host-created grant that borrows one
-actions session in process. Desktop and gallery run without that grant.
-Its authority covers editing and history, with external access disabled and
-saving outside the grant. Before enabling a second writer,
-route accepted operations through the owning session and deliver each outcome
-exactly once and in order to every affected pane, including undo and redo.
-For a passive pane, each outcome must start at the pane's snapshot.
-Navigation checks scalar boundaries and maps anchors by byte offset. At an
-insertion or inside replaced text, affinity chooses the side. If endpoints
-meet or cross, keep one caret at the mapped head. A changed initiating edit ends at the new
-range's end. An identical replacement leaves both selections alone.
+Each editor has a pane. Capture the target for each event, even before a
+repaint. It binds the pane instance, selection generation and session
+snapshot. Moving away and back invalidates queued input.
+
+| Value | What it carries |
+| --- | --- |
+| `SourceCapture` | Event target, selection, viewport and any mark, without copying committed text |
+| `SourceInput` | Full display projection including the mark and the original capture |
+| `SourceWindow` | Requested text with absolute projected coordinates. Selection and mark can extend past its bounds. |
+
+Use the original capture to authorize a command. Native UTF-16 offsets
+include preedit. A reading anchor remains in committed UTF-8 bytes.
+
+### Composition and admission
 
 Each source pane can overlay its selection with transient marked text.
 Start composition against a captured target and retain the returned handle
@@ -69,13 +80,32 @@ gets a fresh handle, so late callbacks cannot affect the new mark.
 `Session::new` preserves the supplied text without imposing a byte limit.
 Undo can restore original controls. Both `Session::bounded` and
 `try_bound_fresh` check the entire initial text for size and raw controls.
-Views configures bounded actions sessions for the sample, untitled notes and
-temporary copies. A temporary copy reserves the original BOM outside the
+Views configures bounded actions sessions for the sample, untitled notes, opened
+notes and temporary copies. A temporary copy reserves the original BOM outside the
 editor's byte coordinates. Inspection offers a copy only after the complete
 first page matches an admitted session. The presenter checks proposed preedit
 and final text against the committed range before changing the pane selection.
 Actions enforces the session's byte limit and raw-control admission on
-replacement, including through the in-process grant.
+replacement, including through the in-process grant. The application limit
+is [defined in Document](../crates/document/src/lib.rs). It applies to the
+whole UTF-8 file, including the leading BOM. A standalone Document can
+accept other sizes.
+
+## In-process editing grant
+
+The standalone [MCP crate](../crates/mcp/src/lib.rs) provides a host-created grant that borrows one
+actions session in process. Desktop and gallery run without that grant.
+Its authority covers editing and history, with external access disabled and
+saving outside the grant. Before enabling a second writer,
+route accepted operations through the owning session and deliver each outcome
+exactly once and in order to every affected pane, including undo and redo.
+For a passive pane, each outcome must start at the pane's snapshot.
+Navigation checks scalar boundaries and maps anchors by byte offset. At an
+insertion or inside replaced text, affinity chooses the side. If endpoints
+meet or cross, keep one caret at the mapped head. A changed initiating edit ends at the new
+range's end. An identical replacement leaves both selections alone.
+
+## Document history and lifetime
 
 Document owns a persistent piece tree and one revisioned history. The tree
 shares immutable UTF-8 blocks between revisions. Adjacent insertions can
@@ -99,19 +129,15 @@ The caller owns the opaque discarded branch and chooses where to release it.
 Document has no dependency on a worker, application lifetime or file policy.
 
 Desktop and gallery start the Actions disposal worker before constructing
-sessions. A session, an escaping save reader or a detached branch consumes
-a reservation until destruction finishes. Session admission leaves slots
+sessions. An enrolled session, a shared save reader or a detached
+branch holds a reservation until destruction finishes. Session admission leaves slots
 for saves and branches. The UI kit depends only on Views for these workflows.
 Shutdown stops admission and joins the drain when all producers are gone.
-Surviving readers keep the worker alive until their last release.
-
-A control accepts state and emits intent. Desktop and gallery route edit
-intents from their controls through views to shared actions. The standalone
-in-process grant calls actions directly. Consent stays human-controlled. Keep
-shortcuts customizable and detect context conflicts. The gallery should
-exercise keyboard focus, screen readers, long labels, high contrast, reduced
-motion, narrow layouts and opaque fallback. Externalize English strings from
-the first control. Add Danish, Polish and Japanese as editing stabilizes.
+A surviving owner keeps the detached drain alive while the process runs.
+Reservations bound enrolled owners. History size remains uncapped.
+The application has 256 slots. New sessions leave eight available for
+captures and discarded branches. A fresh untitled session can retry
+enrollment before its first edit.
 
 ## File operations
 
@@ -121,6 +147,12 @@ decision survives cancellation or failure of a child Save As. The kit owns
 focus, press guards and scheduling. Desktop supplies storage-backed file I/O,
 which the kit schedules off the input thread. Views checks picker and worker
 replies against the current operation and source.
+
+A picker holds target metadata. Open needs no draft. Direct Save and an
+accepted Save As validate the target before capturing a reader. Clones of
+`SavedText` share one reservation. Writers borrow the prefix and snapshot
+for the duration of a checked write. A busy capture reports failure and
+preserves a still-valid comparison for retry. Cancellation has its own path.
 
 Desktop Open stages an editable session only when inspection admits the
 complete text and storage can bind the same bytes to a writable file version.
@@ -142,7 +174,7 @@ check and rename are separate filesystem operations. An unrelated writer
 can still race that interval. This does not guarantee directory durability
 on power loss. Storage rejects extended attributes on Linux. On macOS, bounded extended
 attributes must match the captured snapshot and survive staging exactly.
-On Windows only storage calls the file-metadata bridge. It rejects extra
+Storage alone calls the file-metadata bridge. On Windows it rejects extra
 streams and unsupported attributes and compares the owner, group and DACL
 with the empty sibling before writing any document data. The bridge denies
 unsafe code outside its platform query modules.
@@ -160,8 +192,8 @@ isolated example state and uses production controls. Views owns
 portable content and intent routing. Its `presentation` module supplies stable IDs,
 localized labels, selection and check state, and optional typed activations.
 An unavailable control has no activation. Preserve the activation from the
-displayed projection. The presenter checks the session and revision before
-resolving a unique task marker and submitting one edit through actions.
+displayed projection. The bundled task sample checks the session and revision before
+resolving a unique task marker and submitting one edit through Actions.
 
 Only UI consumes design and platform directly. Design owns tokens and pure
 placement calculations. The kit measures content and composes, paints and
@@ -174,37 +206,28 @@ Platform owns window lifetime, caption constraints, geometry and native
 capabilities. Query window and local backdrop support independently. Both
 currently use the kit's opaque fallback.
 
+Run `cargo run --locked -p pell-gallery -- --source` and switch to Note.
 At minimum window size, toggle one task and use the keyboard to undo it.
 When Undo becomes unavailable, Tab should reach Note. Redo the change and
 use Shift-Tab to reach the last task. Check that focus stays visible in both
 directions, switching windows preserves a focused available control, and
-the gallery's unavailable Undo is described and skipped during traversal.
+the default gallery skips its unavailable Undo during traversal.
 
-## Extend a format
+A control accepts state and emits intent. Desktop and gallery route edit
+intents from their controls through views to shared actions. The standalone
+in-process grant calls actions directly. Consent stays human-controlled. When adding a shortcut, check for conflicts in each context. The gallery should
+exercise keyboard focus, screen readers, long labels, high contrast, reduced
+motion, narrow layouts and opaque fallback. Externalize English strings from
+the first control. English labels live in Views.
 
-Desktop passes the final path extension and the CSV and TSV defaults to
-format core. Only a unique ASCII case-insensitive match supplies a hint.
-Views labels it as extension-only alongside byte offsets on nonempty text
-pages. A page with raw bytes omits the hint. The reader always provides
-source, even for misleading names. Hinting never parses or validates content.
+### Editor measurement
 
-Use one adapter package per format and group equivalent extensions together.
-Start from CSV or TSV. Supply Cargo.toml, format.toml, README.md, src/lib.rs,
-tests/contract.rs and a synthetic fixtures/sample file. Register the allowed
-edges in tools/xtask. The initial checker recognizes tabular hints only.
-Add shared behavior and tests at the family level before enabling new capabilities.
-Keep disk writes, independent undo and UI out of adapters.
-
-## Pull request gates
-
-`cargo xtask architecture` checks direct workspace and GPUI dependencies,
-including renamed and target-specific declarations. Only UI and platform may
-use GPUI, and only platform may use `gpui_platform`.
-Run `cargo test -p pell-ui --doc` for the public launch and private styling
-examples. Review semantic ownership, layout, indirect third-party dependencies,
-build scripts and licensing separately.
-CI checks local guide links and artwork, then runs Rust checks on code changes.
-Scheduled verification exercises all hosts. See [performance](performance.md).
+The kit shares immutable blocks of measured rows. A verified splice can
+rebuild just the affected rows. A changed long line can still require
+whole-line shaping. A click, drag or native query can reuse compatible
+rows with fresh placement for the current bounds. Always validate the live
+target separately. On Windows the editor may retain one displaced long
+line to help Undo. GPUI still decides whether the layout matches.
 
 ### Window composition
 
@@ -220,7 +243,7 @@ coordinates. Include overlay clearance in the scroll extent so the first and
 last items can be revealed without shrinking the viewport. Keep document
 bytes, history and command validation in the existing session layers.
 
-## Native caption overlays
+### Native caption overlays
 
 The kit mounts every renderer across the client. Only stationary controls and
 caret clearance use native exclusions. macOS keeps its traffic lights. On
@@ -228,7 +251,7 @@ Windows the platform asks AppWindow to extend the client and draws no buttons.
 The system manages their size, tracking and actions. The native window title
 remains available to assistive technology even with the title strip hidden.
 
-For Windows x64 MSVC builds, run `./crates/platform/windows/prepare.ps1`
+To enable extended captions on Windows x64 MSVC, run `./crates/platform/windows/prepare.ps1`
 in PowerShell before building. It verifies a pinned Microsoft Windows App SDK
 InteractiveExperiences package and caches build metadata under LocalAppData.
 Cargo invokes C++/WinRT from the Windows 11 SDK offline. The platform alone
@@ -260,3 +283,31 @@ the current selection until another application takes ownership or Pell
 exits. A second connection requests bounded text and checks the owner before
 and after conversion. Accept only plain text targets and selection metadata.
 Reject incremental transfers, invalid UTF-8 and timeouts. Wayland windows never use an ambient X display.
+
+## Extend a format
+
+Desktop passes the final path extension and the CSV and TSV defaults to
+format core. Only a unique ASCII case-insensitive match supplies a hint.
+Views labels it as extension-only alongside byte offsets on nonempty text
+pages. A page with raw bytes omits the hint. The reader always provides
+source, even for misleading names. Hinting never parses or validates content.
+
+Use one adapter package per format and group equivalent extensions together.
+Start from CSV or TSV. Supply Cargo.toml, format.toml, README.md, src/lib.rs,
+tests/contract.rs and a synthetic fixtures/sample file. Register the allowed
+edges in tools/xtask. The initial checker recognizes tabular hints only.
+Add shared behavior and tests at the family level before enabling new capabilities.
+Keep disk writes, independent undo and UI out of adapters.
+
+## Pull request gates
+
+`cargo xtask architecture` checks direct workspace and GPUI dependencies,
+including renamed and target-specific declarations. Only UI and platform may
+use GPUI, and only platform may use `gpui_platform`.
+Run `cargo test -p pell-ui --doc` for the public launch and private styling
+examples. Review semantic ownership, layout, indirect third-party dependencies,
+build scripts and licensing separately.
+[CI](../.github/workflows/verify.yml) checks local Markdown file links
+and SVG roots. PRs touching only the listed guides and artwork skip the Rust
+matrix. Adapter READMEs fall outside that list. Main pushes, scheduled runs
+and manual runs exercise the matrix on all three operating systems. See [performance](performance.md).

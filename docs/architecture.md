@@ -98,6 +98,13 @@ reserve cleanup capacity before mutation. Refusal leaves history unchanged.
 The caller owns the opaque discarded branch and chooses where to release it.
 Document has no dependency on a worker, application lifetime or file policy.
 
+Desktop and gallery start the Actions disposal worker before constructing
+sessions. A session, an escaping save reader or a detached branch consumes
+a reservation until destruction finishes. Session admission leaves slots
+for saves and branches. The UI kit depends only on Views for these workflows.
+Shutdown stops admission and joins the drain when all producers are gone.
+Surviving readers keep the worker alive until their last release.
+
 A control accepts state and emits intent. Desktop and gallery route edit
 intents from their controls through views to shared actions. The standalone
 in-process grant calls actions directly. Consent stays human-controlled. Keep

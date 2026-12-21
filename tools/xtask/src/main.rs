@@ -50,7 +50,7 @@ fn allowed(name: &str) -> Option<&'static str> {
         "views" => "navigation actions",
         "mcp" => "actions",
         "desktop" => "actions ui views storage format-core format-csv format-tsv",
-        "gallery" => "ui views",
+        "gallery" => "actions ui views",
         "format-tabular" => "format-core",
         "format-csv" | "format-tsv" => "format-core format-tabular",
         _ => return None,
@@ -213,6 +213,8 @@ fn architecture() -> Result<()> {
 #[test]
 fn boundaries() {
     assert!(check_edge("document", "gpui").is_err());
+    assert!(check_edge("gallery", "pell-actions").is_ok());
+    assert!(check_edge("gallery", "pell-document").is_err());
     assert!(check_edge("ui", "pell-actions").is_err());
     assert!(check_edge("format-tabular", "pell-format-csv").is_err());
     assert!(check_edge("format-tsv", "pell-format-tabular").is_ok());

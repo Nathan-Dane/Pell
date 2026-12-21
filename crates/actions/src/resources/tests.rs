@@ -24,13 +24,23 @@ fn admission_retries_and_late_readers_outlive_shutdown() -> io::Result<()> {
     let before = session.snapshot();
     assert_eq!(session.apply(before, insert("a")), Err(Rejection::Busy));
     assert_eq!(session.snapshot(), before);
-    drop(held.pop());
+    held.truncate(CAPACITY - TRANSIENT_SLOTS - 1);
     session.apply(before, insert("a")).expect("retry");
-    drop(held.pop());
+    assert_eq!(
+        Session::bounded(String::new(), 1).err(),
+        Some(Rejection::Busy)
+    );
+    // At the document limit both capture and an effective fork still work.
     let reader = session.capture().expect("reader");
     let last = reader.clone();
     drop(reader);
+    held.extend((1..TRANSIENT_SLOTS).map(|_| app.registration.lane.try_reserve().expect("slot")));
     assert!(matches!(session.capture(), Err(Rejection::Busy)));
+    drop(held.pop());
+    session.apply(session.snapshot(), Edit::Undo).expect("undo");
+    session
+        .apply(session.snapshot(), insert("c"))
+        .expect("fork");
     session
         .apply(session.snapshot(), insert("b"))
         .expect("reuse session ticket");

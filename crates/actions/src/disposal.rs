@@ -37,9 +37,13 @@ impl<T> Clone for Lane<T> {
 impl<T> Lane<T> {
     /// Refuse immediately when full or stopped, before changing owner state.
     pub(crate) fn try_reserve(&self) -> Option<Ticket<T>> {
+        self.try_reserve_leaving(0)
+    }
+
+    pub(crate) fn try_reserve_leaving(&self, spare: usize) -> Option<Ticket<T>> {
         self.free
             .try_update(Relaxed, Relaxed, |n| {
-                (1..CLOSED).contains(&n).then(|| n - 1)
+                (n > spare && n < CLOSED).then(|| n - 1)
             })
             .ok()?;
         Some(Ticket(Some(self.clone())))

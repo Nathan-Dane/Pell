@@ -8,6 +8,8 @@ use std::sync::{Arc, Mutex, Weak};
 
 // Each slot covers one live, queued or retiring owner across all windows.
 const CAPACITY: usize = 256;
+// Parked tabs must leave room to save or discard redo without closing a tab.
+const TRANSIENT_SLOTS: usize = 8;
 type Route = Arc<Lane<Payload>>;
 
 // Only the application owns the registration. Late readers retain just
@@ -73,8 +75,8 @@ fn active_lane() -> Option<Route> {
         .map(|app| app.lane.clone())
 }
 
-fn reserve(lane: Option<&Route>) -> Result<Option<Ticket<Payload>>, Rejection> {
-    lane.map(|lane| lane.try_reserve().ok_or(Rejection::Busy))
+fn reserve(lane: Option<&Route>, spare: usize) -> Result<Option<Ticket<Payload>>, Rejection> {
+    lane.map(|lane| lane.try_reserve_leaving(spare).ok_or(Rejection::Busy))
         .transpose()
 }
 
@@ -89,7 +91,9 @@ impl OwnedDocument {
         // This infallible path may leave just the initial root unreserved.
         // A replacement must enroll before the first history entry is added.
         let lane = active_lane();
-        let ticket = lane.as_ref().and_then(|lane| lane.try_reserve());
+        let ticket = lane
+            .as_ref()
+            .and_then(|lane| lane.try_reserve_leaving(TRANSIENT_SLOTS));
         Self {
             document: Some(Document::new(text)),
             ticket,
@@ -99,7 +103,7 @@ impl OwnedDocument {
 
     pub(super) fn admit(text: &str) -> Result<Self, Rejection> {
         let lane = active_lane();
-        let ticket = reserve(lane.as_ref())?;
+        let ticket = reserve(lane.as_ref(), TRANSIENT_SLOTS)?;
         Ok(Self {
             document: Some(Document::new(text)),
             ticket,
@@ -125,7 +129,10 @@ impl OwnedDocument {
             return self.get_mut().replace(revision, range, value);
         };
         if self.ticket.is_none() {
-            self.ticket = Some(lane.try_reserve().ok_or(Rejection::Busy)?);
+            self.ticket = Some(
+                lane.try_reserve_leaving(TRANSIENT_SLOTS)
+                    .ok_or(Rejection::Busy)?,
+            );
         }
 
         let mut ticket = None;
@@ -144,7 +151,7 @@ impl OwnedDocument {
     }
 
     pub(super) fn capture(&self) -> Result<SavedText, Rejection> {
-        let ticket = reserve(self.lane.as_ref())?;
+        let ticket = reserve(self.lane.as_ref(), 0)?;
         Ok(SavedText(Arc::new(Reader {
             text: Some(self.get().content().clone()),
             ticket,

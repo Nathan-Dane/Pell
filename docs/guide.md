@@ -14,6 +14,7 @@ activates its tab.
 | Task | Windows and Linux | macOS |
 | --- | --- | --- |
 | New note | Ctrl+N | ⌘N |
+| Open | Ctrl+O | ⌘O |
 | Save | Ctrl+S | ⌘S |
 | Save As | Ctrl+Shift+S | ⇧⌘S |
 | Undo / Redo | Ctrl+Z / Ctrl+Shift+Z | ⌘Z / ⇧⌘Z |
@@ -35,17 +36,19 @@ to the draft.
 | --- | --- | --- |
 | Editable note | Pell read the complete text and checked a matching writable version. | Edit normally and use Save. |
 | Read-only with **Edit a copy** | The text fits, but direct editing of the original is unavailable. | Edit a separate copy and use Save As with a new name. |
-| Read-only pages | The file is too large or contains bytes that cannot be edited safely. | Use Next and Previous. Offsets count bytes from the start of the file. |
+| Read-only pages | The file is too large or contains bytes that cannot be edited safely. | Next and Previous are available only when there is a page in that direction. Offsets count bytes from the start of the file. |
 | Open failed | Pell could not obtain a usable read. | Check the path and access, then reopen. |
 
 The editor accepts up to **131,072 UTF-8 bytes**. A leading byte order mark
-(BOM) uses three of them. Tabs, carriage returns and line feeds are allowed. Other control
-characters or invalid UTF-8 can lead to inspection. On mixed pages, quoted
+(BOM) uses three of them. Tabs, carriage returns and line feeds are allowed.
+Other control characters or invalid UTF-8 can lead to inspection. On mixed pages, quoted
 text and hexadecimal rows distinguish literal text from raw bytes. An
 extension hint such as CSV describes the filename only.
 
-If another program changes a file while you are paging through it, reopen
-it. Length and modification checks cannot detect every change.
+If another program changes the file during inspection, **close the
+read-only tab first**, then open the file again. Choosing Open while the
+tab is still there takes you back to that tab without rereading the file.
+Length and modification checks cannot detect every change.
 
 ## Edit, select and count
 

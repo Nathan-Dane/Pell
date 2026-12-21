@@ -50,7 +50,12 @@ Use raw or larger files to check read-only inspection. Scroll in both axes
 to the pane edges behind the floating controls. On a file larger than 128 KiB,
 try Next and Previous with Space or Enter. Check the byte offsets. Pages
 containing raw bytes show quoted text and separate hexadecimal rows. Try an
-empty file and a missing path to compare their messages. Reopen after changes.
+empty file and a missing path to compare their messages. Check that a
+single-page raw file has no next or previous page.
+
+Change the inspected file externally. Opening the same path should
+activate the existing tab. Close that read-only tab, then open the path
+again to verify that Pell reads the new contents.
 The reader keeps the original handle and checks length and modification time
 between reads. These checks cannot detect every concurrent edit.
 

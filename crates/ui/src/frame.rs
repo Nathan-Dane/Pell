@@ -1,316 +1,78 @@
-use super::{ControlId, Host, Icon, Palette, Screen, application, heading, island};
-use gpui::{
-    Bounds, ClickEvent, Context, Div, FocusHandle, FontWeight, MouseButton, Pixels, Size, Stateful,
-    Window, div, prelude::*, px, rgb, size,
-};
-use pell_design::{CONTROL_HEIGHT, ISLAND_INSET, NOTE_LINE_HEIGHT, NOTE_SIZE};
-use pell_views::presentation::{Content, Intent, Line, Presentation, Presenter, SourceInput};
+mod interaction;
+mod note;
+pub(super) mod status;
 
-const EDGE: f32 = 14.;
-pub(super) const TOP: f32 = 11.;
-const GAP: f32 = 10.;
-pub(super) use super::viewport::CLEAR;
-const NOTE_MEASURE: f32 = 596.;
-pub(super) const GROUP: f32 = CONTROL_HEIGHT + 2. * ISLAND_INSET;
-pub(super) const IDENTITY: f32 = 96.;
-const TASK_FOCUS_GAP: f32 = 4.;
-const MESSAGE_PAD: f32 = 10.;
-const MESSAGE_LINE: f32 = 16.;
-const MESSAGE_SIZE: f32 = 12.;
-const MESSAGE_INSET: f32 = 8.;
+use super::viewport::mount;
+pub(super) use super::viewport::{CLEAR, Insets};
+use super::{Host, Icon, Palette, Screen, application, island, surfaces};
+use gpui::{Bounds, Context, Div, Pixels, Stateful, Window, div, point, prelude::*, px, rgb, size};
+pub(super) use interaction::{AccessibleFocus, Press, document_button};
+pub(super) use note::NoteFocus;
+use pell_design::appearance::SurfaceRole;
+use pell_design::placement;
+pub(super) use pell_design::placement::{GROUP, TOP};
+use pell_design::{CONTROL_HEIGHT, ISLAND_INSET};
+use pell_views::operations::{FileMenu, FileTarget};
+use pell_views::presentation::{Content, Presentation};
+
 const HISTORY_WIDTH: f32 = 2. * CONTROL_HEIGHT + super::BUTTON_GAP + 2. * ISLAND_INSET;
 
-pub(super) use super::viewport::Insets;
-use super::viewport::mount;
-
-struct Frame {
-    insets: Insets,
-    history_left: Pixels,
-    history_bottom: Pixels,
+fn document_insets(width: f32, has_view: bool, lower: placement::LowerLayout) -> Insets {
+    let mut insets = placement::document(width, has_view, HISTORY_WIDTH, 0., 0.).insets;
+    lower.apply_clearance(&mut insets);
+    insets.into()
 }
 
-fn arrange(client: Size<Pixels>, has_view: bool, history: Pixels, message: Size<Pixels>) -> Frame {
-    let edge = px(EDGE);
-    let center = (client.width - history) / 2.;
-    let limit = client.width - edge - message.width - px(GAP) - history;
-    let (history_left, history_bottom) = if limit < edge {
-        (center, edge + message.height + px(GAP))
-    } else {
-        (center.min(limit), edge)
+fn caption_mask(
+    caption: pell_platform::Caption,
+    chrome: super::chrome::Chrome,
+    width: Pixels,
+) -> Option<Bounds<Pixels>> {
+    use pell_platform::Caption;
+    match caption {
+        Caption::System => None,
+        Caption::TrafficLights => Some(Bounds::new(
+            point(px(0.), px(0.)),
+            size(chrome.leading, chrome.depth),
+        )),
+        Caption::Overlay { right, height } => Some(Bounds::new(
+            point(width - right, px(0.)),
+            size(right, height),
+        )),
+    }
+}
+
+pub(super) fn passive_clearance(
+    caption: Option<Bounds<Pixels>>,
+    viewport: Bounds<Pixels>,
+    side: Pixels,
+    content_top: Pixels,
+) -> Pixels {
+    let Some(caption) = caption else {
+        return px(0.);
     };
-    let above = px(CLEAR) + if has_view { px(TOP + GROUP) } else { px(0.) };
-    let below = (history_bottom + px(GROUP)).max(edge + message.height) + px(CLEAR);
-    let start = (client.width * 0.085).clamp(px(89.), px(116.));
-    let end = px(132.);
-    // No panels or gutter. Measure from both window edges, never from
-    // the space left between caption controls.
-    let measure =
-        (client.width * if client.width <= px(930.) { 0.84 } else { 0.82 }).min(px(NOTE_MEASURE));
-    Frame {
-        insets: Insets {
-            side: (client.width - measure) / 2.,
-            start: start.max(above),
-            end: end.max(below),
-            above,
-            below,
-        },
-        history_left,
-        history_bottom,
+    if viewport.left() + side >= caption.right() || viewport.right() - side <= caption.left() {
+        return px(0.);
     }
-}
-
-fn label_width(window: &Window, text: &'static str, run: &gpui::TextRun) -> Pixels {
-    window
-        .text_system()
-        .shape_line(
-            text.into(),
-            px(MESSAGE_SIZE),
-            std::slice::from_ref(run),
-            None,
-        )
-        .width
-        .ceil()
-}
-
-fn fits_inline(width: Pixels, message: Pixels) -> bool {
-    message + px(EDGE + GAP) <= (width - px(HISTORY_WIDTH)) / 2.
-}
-
-fn measure_message(
-    window: &Window,
-    labels: [&'static str; 2],
-    status_weight: FontWeight,
-) -> (Size<Pixels>, bool) {
-    let style = window.text_style();
-    let mut runs = labels.map(|text| style.to_run(text.len()));
-    runs[0].font.weight = status_weight;
-    let pad = px(2. * MESSAGE_PAD);
-    let available = (window.viewport_size().width - px(2. * EDGE) - pad).max(px(1.));
-    let inline = label_width(window, labels[0], &runs[0])
-        + label_width(window, "·", &style.to_run("·".len()))
-        + label_width(window, labels[1], &runs[1])
-        + px(12.)
-        + pad;
-    if fits_inline(window.viewport_size().width, inline) {
-        return (size(inline, px(MESSAGE_LINE + 2. * MESSAGE_INSET)), true);
-    }
-    let mut width = px(0.);
-    let mut height = px(2. * MESSAGE_INSET);
-    for (text, run) in labels.into_iter().zip(&runs) {
-        let lines = window
-            .text_system()
-            .shape_text(
-                text.into(),
-                px(MESSAGE_SIZE),
-                std::slice::from_ref(run),
-                Some(available),
-                None,
-            )
-            .expect("shape document disclosure");
-        for line in lines {
-            let measured = line.size(px(MESSAGE_LINE));
-            width = width.max(measured.width.ceil().min(available));
-            height += measured.height;
-        }
-    }
-    (size(width + pad, height), false)
-}
-
-// GPUI retains mouse-down across frames but dispatches to the latest listener.
-// Keep the original intent until release, independently of the rendered button.
-pub(super) struct Press {
-    id: ControlId,
-    intent: Intent,
-}
-
-impl Press {
-    fn release(self, presenter: &Presenter, id: ControlId, focused: bool) -> Option<Intent> {
-        (focused && self.id == id && presenter.accepts_document_intent(self.intent))
-            .then_some(self.intent)
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum AccessibleFocus {
-    Application,
-    Source,
-    Button(Intent),
-}
-
-impl AccessibleFocus {
-    fn begin(
-        self,
-        presenter: &Presenter,
-        already_focused: bool,
-        press: &mut Option<Press>,
-    ) -> bool {
-        let available = match self {
-            Self::Application => presenter.is_editable(),
-            Self::Source => presenter.source_input().is_some(),
-            Self::Button(intent) => presenter.accepts_document_intent(intent),
-        };
-        if already_focused || !available {
-            return false;
-        }
-        // GPUI can coalesce a departure and return before blur observers run.
-        *press = None;
-        true
-    }
-
-    pub(super) fn track(
-        self,
-        element: Stateful<Div>,
-        focus: &FocusHandle,
-        cx: &Context<Host>,
-    ) -> Stateful<Div> {
-        let host = cx.weak_entity();
-        let focus = focus.clone();
-        element.track_focus(&focus).on_a11y_action(
-            gpui::accesskit::Action::Focus,
-            move |_, window, cx| {
-                let _ = host.update(cx, |host, cx| {
-                    if host.dialog.is_none()
-                        && host.panel.is_none()
-                        && let Screen::Example(presenter) = &host.screen
-                        && self.begin(presenter, focus.is_focused(window), &mut host.press)
-                    {
-                        // Even a return to Source can precede the previous blur.
-                        host.end_input(window, cx);
-                        // A matching action listener replaces GPUI's default Focus.
-                        host.focus_control(&focus, window, cx);
-                    }
-                });
-            },
-        )
-    }
-}
-
-#[derive(PartialEq)]
-pub(super) struct NoteFocus {
-    id: ControlId,
-    size: Size<Pixels>,
-    insets: Insets,
-}
-
-fn reveal_task(task: Bounds<Pixels>, client: Bounds<Pixels>, insets: Insets) -> Pixels {
-    let top = client.top() + insets.above;
-    let last_top = client.bottom() - insets.below - task.size.height;
-    task.top().clamp(top, last_top.max(top)) - task.top()
-}
-
-// Keep a surviving invoker. Otherwise choose a visible enabled neighbor.
-// None denotes the Source editor.
-fn focus_target(view: &Presentation, invoker: Option<ControlId>) -> Option<ControlId> {
-    let redo = match &view.content {
-        Content::Note { lines, redo, .. } => {
-            if lines.iter().any(|line| {
-                matches!(line, Line::Task(item) if Some(item.id) == invoker && item.activation.is_some())
-            }) {
-                return invoker;
-            }
-            redo
-        }
-        Content::Source { redo, .. } => redo,
-        Content::Gallery { .. } => return None,
-    };
-    for (item, counterpart) in [(&view.undo, redo), (redo, &view.undo)] {
-        if Some(item.id) == invoker {
-            if item.activation.is_some() {
-                return invoker;
-            }
-            if counterpart.activation.is_some() {
-                return Some(counterpart.id);
-            }
-        }
-    }
-    if matches!(view.content, Content::Note { .. }) {
-        return view
-            .view_destination()
-            .filter(|item| item.activation.is_some())
-            .map(|item| item.id);
-    }
-    None
+    let visible_top = content_top.max(viewport.top());
+    (caption.bottom() + px(4.) - visible_top).max(px(0.))
 }
 
 impl Host {
-    pub(super) fn focus_document(
-        &mut self,
-        view: &Presentation,
-        invoker: Option<ControlId>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(id) = focus_target(view, invoker) {
-            window.focus(self.button_focus(id, cx), cx);
-        } else {
-            self.focus_editor(window, cx);
-        }
-    }
-
-    pub(super) fn begin_press(
-        &mut self,
-        id: ControlId,
-        intent: Intent,
-        button: MouseButton,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.press = None;
-        if self.dialog.is_none()
-            && self.panel.is_none()
-            && let Screen::Example(presenter) = &self.screen
-            && presenter.accepts_document_intent(intent)
-        {
-            // Overlay presses are inside the full-client editor. Retire its
-            // handler before GPUI transfers focus in the bubble phase.
-            self.end_input(window, cx);
-            if button == MouseButton::Left {
-                self.press = Some(Press { id, intent });
-            }
-        } else {
-            window.prevent_default();
-            cx.stop_propagation();
-        }
-    }
-
-    pub(super) fn document_click(
-        &mut self,
-        id: ControlId,
-        intent: Intent,
-        event: &ClickEvent,
-        window: &Window,
-    ) -> Option<Intent> {
-        let Screen::Example(presenter) = &self.screen else {
-            return None;
-        };
-        let press = self.press.take();
-        match event {
-            ClickEvent::Mouse(click) => {
-                let focused = self.buttons.get(&id)?.is_focused(window);
-                if click.up.button != MouseButton::Left {
-                    return None;
-                }
-                press?.release(presenter, id, focused)
-            }
-            ClickEvent::Keyboard(_) | ClickEvent::Touch(_) => {
-                presenter.accepts_document_intent(intent).then_some(intent)
-            }
-        }
-    }
-
     pub(super) fn document_frame(
         &mut self,
         p: Palette,
         view: Presentation,
-        input: Option<SourceInput>,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let destination = view.view_destination();
+        let chrome = self.chrome(window);
         self.islands = super::chrome::Islands {
             new_note: view.new_note.is_some(),
-            identity: view.identity.is_some(),
+            identity: view.identity.is_some() && chrome.show_identity,
             view: destination.is_some(),
+            workspace: None,
         };
         let notice = view.notice.expect("editable document disclosure");
         let (lines, redo, status) = match view.content {
@@ -328,31 +90,83 @@ impl Host {
         } else {
             Icon::Source
         };
-        let (status_color, status_weight) = if view.status_is_refusal {
-            (p.ink, FontWeight::MEDIUM)
-        } else {
-            (p.quiet, FontWeight::NORMAL)
+        let Screen::Example(presenter) = &self.screen else {
+            unreachable!("inspection has its own surface");
         };
-        let (message, inline) = measure_message(window, [status, notice], status_weight);
-        let chrome = self.chrome(window);
-        let mut frame = arrange(
-            window.viewport_size(),
-            view.new_note.is_some() || destination.is_some(),
-            px(HISTORY_WIDTH),
-            message,
+        let metrics = presenter
+            .status_metrics()
+            .expect("editable document metrics");
+        let sheet_open = self.panel.is_some();
+        let file_feedback = self
+            .background_file_feedback()
+            .filter(|_| !view.status_is_refusal);
+        let (lower, status_island) = status::layout(
+            window,
+            p,
+            [file_feedback.unwrap_or(status), notice],
+            file_feedback.is_some() || view.status_is_refusal,
+            metrics,
+            lines.is_none(),
+            sheet_open,
         );
-        frame.insets.clear_top(chrome.depth);
+        let mut insets = document_insets(
+            window.viewport_size().width.into(),
+            view.new_note.is_some() || destination.is_some(),
+            lower,
+        );
+        insets.clear_top(chrome.depth);
+        let mut top = chrome.depth.max(px(TOP + GROUP)) + px(CLEAR);
+        let file_notices: Vec<_> = [
+            ("disk-warning", self.disk_warning()),
+            ("file-failure", self.file_failure),
+        ]
+        .into_iter()
+        .filter_map(|(id, message)| {
+            let (bottom, notice) = status::file_notice(window, p, id, message?, top);
+            insets.clear_top(bottom);
+            top = bottom + px(CLEAR);
+            Some(notice)
+        })
+        .collect();
+        if let Some(dialog) = &self.dialog {
+            let client = window.viewport_size();
+            let caption = caption_mask(self.caption, chrome, client.width);
+            let body = if let Some(lines) = lines {
+                self.note_paint_only(
+                    p,
+                    lines,
+                    insets,
+                    caption,
+                    Bounds::new(point(px(0.), px(0.)), client),
+                    dialog.note_backdrop_offset.clone(),
+                )
+                .into_any_element()
+            } else {
+                self.editor
+                    .paint_only(
+                        presenter.source_input().expect("current source"),
+                        insets,
+                        caption,
+                    )
+                    .into_any_element()
+            };
+            // Share the live frame's placement and clipping without mounting
+            // focus handles, status nodes or commands beneath the decision.
+            let root = surfaces::paint(
+                div().id("document-backdrop"),
+                surfaces::recipe(p, SurfaceRole::Window),
+            )
+            .size_full()
+            .text_color(rgb(p.ink))
+            .text_size(px(pell_design::BODY_SIZE));
+            return mount(root, body);
+        }
         let body = if let Some(lines) = lines {
-            self.note(p, lines, frame.insets, window, cx)
+            self.note(p, lines, insets, window, cx)
         } else {
             self.note_focus = None;
-            self.editor.render(
-                input.expect("active source"),
-                frame.insets,
-                self.panel.is_some(),
-                window,
-                cx,
-            )
+            self.editor
+                .render(presenter, insets, self.panel.is_some(), window, cx)
         };
         let root = AccessibleFocus::Application
             .track(application("document", p), &self.focus, cx)
@@ -365,70 +179,26 @@ impl Host {
             .new_note
             .as_ref()
             .and_then(|item| item.activation)
-            .filter(|_| self.files.is_some() && self.panel.is_none());
-        let file_id = ("file-state", 0);
+            .filter(|&intent| {
+                self.files.is_some()
+                    && self.panel.is_none()
+                    && !self.file_in_flight()
+                    && FileMenu::File
+                        .commands(
+                            FileTarget::displayed(intent),
+                            self.screen.file_source(),
+                            self.file_scope(),
+                        )
+                        .next()
+                        .is_some()
+            });
         mount(root, body)
             .when_some(view.new_note, |root, new| {
                 root.child(self.new_button(p, new, window, cx))
             })
             .when_some(
                 view.identity.filter(|_| chrome.show_identity),
-                |root, file| {
-                    root.child(
-                        super::button(
-                            self.tab_navigation,
-                            cx,
-                            p,
-                            ("file-state", self.file_serial),
-                            pell_views::presentation::files::labels::TITLE,
-                            if menu.is_some() {
-                                super::ButtonKind::Normal
-                            } else {
-                                super::ButtonKind::Disabled
-                            },
-                        )
-                        .absolute()
-                        .top(px(TOP))
-                        .right(chrome.trailing)
-                        .text_color(rgb(p.ink))
-                        .aria_description(file.title)
-                        .when_some(menu, |button, intent| {
-                            let focus = self.button_focus(file_id, cx);
-                            AccessibleFocus::Button(intent)
-                                .track(button, focus, cx)
-                                .capture_any_mouse_down(cx.listener(
-                                    move |host, event: &gpui::MouseDownEvent, window, cx| {
-                                        host.begin_press(file_id, intent, event.button, window, cx);
-                                    },
-                                ))
-                                .on_click(cx.listener(
-                                    move |host, event: &ClickEvent, window, cx| {
-                                        if let Some(original) =
-                                            host.document_click(file_id, intent, event, window)
-                                        {
-                                            host.activate(file_id, original, window, cx);
-                                        }
-                                    },
-                                ))
-                        })
-                        .h(px(GROUP))
-                        .w(px(IDENTITY))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(6.))
-                        .bg(rgb(p.card))
-                        .rounded(px(pell_design::ISLAND_RADIUS))
-                        .text_size(px(pell_design::LABEL_SIZE))
-                        .child(
-                            div()
-                                .size(px(6.))
-                                .rounded_full()
-                                .when(file.modified, |dot| dot.bg(rgb(p.accent))),
-                        )
-                        .child(div().min_w_0().truncate().child(file.name)),
-                    )
-                },
+                |root, file| root.child(self.file_button(p, file, menu, chrome, cx)),
             )
             .when_some(destination, |root, item| {
                 root.child(
@@ -443,131 +213,23 @@ impl Host {
                         ),
                 )
             })
-            .child(
-                island(p)
-                    .absolute()
-                    .left(frame.history_left)
-                    .bottom(frame.history_bottom)
-                    .flex_nowrap()
-                    .children(
-                        history
-                            .into_iter()
-                            .zip([Icon::Undo, Icon::Redo])
-                            .map(|(item, icon)| self.tracked_button(p, item, Some(icon), cx)),
-                    ),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .right(px(EDGE))
-                    .bottom(px(EDGE))
-                    .bg(rgb(p.card))
-                    .rounded(px(pell_design::ISLAND_RADIUS))
-                    .w(message.width)
-                    .flex()
-                    .py(px(MESSAGE_INSET))
-                    .px(px(MESSAGE_PAD))
-                    .when(inline, |el| el.items_center().gap(px(6.)))
-                    .when(!inline, |el| el.flex_col().items_end())
-                    .text_size(px(MESSAGE_SIZE))
-                    .line_height(px(MESSAGE_LINE))
-                    .child(
-                        div()
-                            .id("editor-feedback")
-                            .when(view.status_is_refusal && self.panel.is_none(), |el| {
-                                el.role(gpui::Role::Status)
-                                    .a11y_synthetic_children(|builder| {
-                                        builder
-                                            .parent_node()
-                                            .set_live(gpui::accesskit::Live::Polite);
-                                    })
-                            })
-                            .text_color(rgb(status_color))
-                            .font_weight(status_weight)
-                            .child(gpui::text!(id = "status", status)),
-                    )
-                    .when(inline, |el| {
-                        el.child(div().text_color(rgb(p.quiet)).child("·"))
-                    })
-                    .child(gpui::text!(id = "notice", notice)),
-            )
-    }
-
-    fn note(
-        &mut self,
-        p: Palette,
-        lines: Vec<Line>,
-        insets: Insets,
-        window: &Window,
-        cx: &Context<Self>,
-    ) -> Stateful<Div> {
-        let mut page = div()
-            .flex()
-            .flex_col()
-            .text_size(px(NOTE_SIZE))
-            .line_height(px(NOTE_LINE_HEIGHT))
-            .px(insets.side)
-            .pt(insets.start)
-            .pb(insets.end);
-        let mut focused = None;
-        for (index, line) in lines.into_iter().enumerate() {
-            page = match line {
-                Line::Heading(title) => page.child(
-                    heading(title)
-                        .mb_3()
-                        .line_height(px(40.))
-                        .text_size(px(32.))
-                        .font_weight(FontWeight::SEMIBOLD),
-                ),
-                Line::Task(item) => {
-                    if item.activation.is_some()
-                        && self.button_focus(item.id, cx).is_focused(window)
-                    {
-                        focused = Some((
-                            index,
-                            NoteFocus {
-                                id: item.id,
-                                size: window.viewport_size(),
-                                insets,
-                            },
-                        ));
-                    }
-                    page.child(
-                        self.tracked_button(p, item, None, cx)
-                            // Keep the checkbox flush with prose in every focus state.
-                            .pl(px(TASK_FOCUS_GAP))
-                            .ml(px(-2. - TASK_FOCUS_GAP))
-                            .flex_none(),
-                    )
-                }
-                Line::Paragraph(i, text) => {
-                    page.child(div().mb_3().child(gpui::text!(id = ("paragraph", i), text)))
-                }
-            };
-        }
-        // Reveal only on focus or geometry changes, leaving wheel reading alone.
-        let previous = self.note_focus.take();
-        if let Some((index, focus)) = focused {
-            if previous.as_ref() != Some(&focus) {
-                let scroll = self.note_scroll.clone();
-                page = page.on_children_prepainted(move |children, window, _| {
-                    let delta = reveal_task(children[index], scroll.bounds(), insets);
-                    if delta != px(0.) {
-                        let mut offset = scroll.offset();
-                        offset.y += delta;
-                        scroll.set_offset(offset);
-                        window.request_animation_frame();
-                    }
-                });
-            }
-            self.note_focus = Some(focus);
-        }
-        div()
-            .id("note-viewport")
-            .track_scroll(&self.note_scroll)
-            .size_full()
-            .overflow_y_scroll()
-            .child(page)
+            .when_some(lower.tools, |root, bounds| {
+                root.child(
+                    island(p)
+                        .absolute()
+                        .left(px(bounds.left))
+                        .bottom(px(bounds.bottom))
+                        .flex_nowrap()
+                        .children(
+                            history
+                                .into_iter()
+                                .zip([Icon::Undo, Icon::Redo])
+                                .map(|(item, icon)| self.tracked_button(p, item, Some(icon), cx)),
+                        ),
+                )
+            })
+            .children(status_island)
+            .children(file_notices)
     }
 }
 
@@ -576,222 +238,124 @@ mod tests {
     use super::*;
 
     #[test]
-    fn file_release_must_belong_to_the_original_focused_control() {
-        let p = Presenter::untitled();
-        let intent = p
-            .present()
-            .new_note
-            .expect("new")
-            .activation
-            .expect("available");
-        let id = ("file-state", 0);
-        let down = || Press { id, intent };
-        assert!(down().release(&p, ("new-note", 0), true).is_none());
-        assert!(down().release(&p, id, false).is_none());
-        assert!(down().release(&p, id, true).is_some());
-        assert!(down().release(&Presenter::untitled(), id, true).is_none());
-    }
-
-    #[test]
-    fn accessible_root_round_trip_retires_composition_before_repaint() {
-        let mut presenter = Presenter::source_fixture();
-        let input = presenter.source_input().expect("source");
-        presenter
-            .mark_source(&input, None, "文", None)
-            .expect("preedit");
-        let marked = presenter.source_input().expect("marked input");
-        let mut press = None;
-        assert!(!AccessibleFocus::Source.begin(&presenter, true, &mut press));
-        assert!(presenter.source_input().expect("source").marked.is_some());
-
-        // The root takes focus and Source returns without an intervening blur.
-        assert!(AccessibleFocus::Application.begin(&presenter, false, &mut press));
-        presenter
-            .cancel_source(&marked)
-            .expect("retire original input");
-        assert!(AccessibleFocus::Source.begin(&presenter, false, &mut press));
-        let fresh = presenter.source_input().expect("refocused source");
-        assert!(fresh.marked.is_none());
+    fn passive_clearance_translates_only_the_intersecting_content_column() {
+        let client = Bounds::new(point(px(0.), px(0.)), size(px(430.), px(390.)));
+        let caption = Some(Bounds::new(
+            point(px(300.), px(0.)),
+            size(px(130.), px(32.)),
+        ));
         assert_eq!(
-            presenter.replace_source(&marked, "late"),
-            Err(pell_views::presentation::Rejection::Stale)
+            passive_clearance(caption, client, px(16.), px(25.5)),
+            px(10.5)
         );
-        presenter.replace_source(&fresh, "!").expect("fresh input");
-    }
-
-    #[test]
-    fn accessible_focus_away_and_back_interrupts_only_the_held_press() {
-        let mut presenter = Presenter::source_fixture();
-        let input = presenter.source_input().expect("source");
-        presenter.replace_source(&input, "!").expect("edit");
-        let undo = presenter.present().undo;
-        let intent = undo.activation.expect("undo");
-        let button = AccessibleFocus::Button(intent);
-        let down = || {
-            Some(Press {
-                id: undo.id,
-                intent,
-            })
-        };
-        let mut press = down();
-        assert!(!button.begin(&presenter, true, &mut press));
-        assert!(press.is_some());
-        // No key, document change, or paint between the two Focus requests.
-        assert!(AccessibleFocus::Source.begin(&presenter, false, &mut press));
-        assert!(press.is_none());
-        assert!(button.begin(&presenter, false, &mut press));
-        let release = |press: Press| press.release(&presenter, undo.id, true);
-        assert!(press.take().and_then(release).is_none());
-        let fresh = down().and_then(release).expect("fresh click");
-        presenter.activate(fresh);
-        assert!(presenter.present().undo.activation.is_none());
-        assert!(!button.begin(&presenter, false, &mut press));
-    }
-
-    #[test]
-    fn stale_overlay_presses_do_not_retarget_the_latest_undo() {
-        let mut presenter = Presenter::source_fixture();
-        let note = presenter.present().view_destination().expect("note");
-        let view_press = Press {
-            id: note.id,
-            intent: note.activation.expect("note"),
-        };
-        let input = presenter.source_input().expect("source");
-        presenter.replace_source(&input, "!").expect("edit");
-        let undo = presenter.present().undo;
-        let press = Press {
-            id: undo.id,
-            intent: undo.activation.expect("undo"),
-        };
-        let input = presenter.source_input().expect("source");
-        presenter.replace_source(&input, "?").expect("second edit");
-        let current = presenter.present().undo;
-        assert!(current.activation.is_some());
-        assert!(press.release(&presenter, current.id, true).is_none());
-        assert!(view_press.release(&presenter, note.id, true).is_none());
-        let held = Press {
-            id: current.id,
-            intent: current.activation.expect("current undo"),
-        };
-        let input = presenter.source_input().expect("source");
-        presenter
-            .mark_source(&input, None, "文", None)
-            .expect("preedit");
-        assert!(held.release(&presenter, current.id, false).is_none());
-        assert!(presenter.source_input().expect("source").marked.is_some());
-    }
-
-    #[test]
-    fn focus_follows_the_view_and_exhausted_history() {
-        let mut p = Presenter::source_fixture();
-        let note = p.present().view_destination().expect("note");
-        p.activate(note.activation.expect("note"));
-        let view = p.present();
-        let source = view.view_destination().expect("source");
-        assert_eq!(focus_target(&view, Some(note.id)), Some(source.id));
-        let Content::Note { lines, .. } = view.content else {
-            unreachable!()
-        };
-        let task = lines
-            .into_iter()
-            .find_map(|line| match line {
-                Line::Task(item) => Some(item),
-                _ => None,
-            })
-            .expect("task");
-        p.activate(task.activation.expect("toggle"));
-        assert_eq!(focus_target(&p.present(), Some(task.id)), Some(task.id));
-        let undo = p.present().undo;
-        p.activate(undo.activation.expect("undo"));
-        let view = p.present();
-        let Content::Note { redo, .. } = &view.content else {
-            unreachable!()
-        };
-        assert_eq!(focus_target(&view, Some(undo.id)), Some(redo.id));
-        p.activate(redo.activation.expect("redo"));
-        assert_eq!(focus_target(&p.present(), Some(redo.id)), Some(undo.id));
-        p.activate(
-            p.present()
-                .view_destination()
-                .expect("source")
-                .activation
-                .expect("switch"),
+        assert_eq!(passive_clearance(caption, client, px(16.), px(37.)), px(0.));
+        assert_eq!(
+            passive_clearance(caption, client, px(140.), px(25.5)),
+            px(0.)
         );
-        assert_eq!(focus_target(&p.present(), Some(source.id)), None);
-    }
-
-    #[test]
-    fn note_task_reveal_clears_both_islands() {
-        let client = Bounds::new(gpui::point(px(0.), px(0.)), size(px(430.), px(390.)));
-        let insets = arrange(client.size, true, px(130.), size(px(220.), px(44.))).insets;
-        let delta = |y| {
-            reveal_task(
-                Bounds::new(gpui::point(px(16.), px(y)), size(px(180.), px(32.))),
-                client,
-                insets,
-            )
-        };
-        assert_eq!(delta(20.), px(47.));
-        assert_eq!(delta(200.), px(0.));
-        assert_eq!(delta(320.), px(-36.));
-    }
-
-    #[test]
-    fn notice_breaks_before_moving_centered_icon_history() {
-        assert_eq!(HISTORY_WIDTH, 74.);
-        assert!(fits_inline(px(740.), px(250.)));
-        assert!(!fits_inline(px(430.), px(250.)));
-        let compact = arrange(
-            size(px(430.), px(390.)),
-            true,
-            px(HISTORY_WIDTH),
-            size(px(148.), px(48.)),
+        assert_eq!(
+            passive_clearance(caption, client, px(16.), px(-20.5)),
+            px(36.)
         );
-        assert_eq!(compact.history_left, px(178.));
-        assert_eq!(compact.insets.below, px(78.));
+        assert_eq!(passive_clearance(None, client, px(16.), px(0.)), px(0.));
     }
 
     #[test]
-    fn history_shifts_before_stacking_and_keeps_the_last_line_clear() {
-        let frame = |width, message| {
-            arrange(
-                size(px(width), px(510.)),
-                true,
-                px(130.),
-                size(px(message), px(44.)),
-            )
-        };
-        let wide = frame(1440., 200.);
-        assert_eq!(wide.history_left, px(655.));
-        assert_eq!(wide.insets.side, px(422.));
-        assert_eq!(wide.insets.start, px(116.));
-        assert_eq!(wide.insets.end, px(132.));
-        assert_eq!(frame(740., 200.).insets.side, px(72.));
-        let shifted = frame(430., 200.);
-        assert_eq!(shifted.history_left, px(76.));
-        assert_eq!(shifted.history_bottom, px(14.));
-        assert_eq!(shifted.insets.start, px(89.));
-        let stacked = frame(430., 310.);
-        assert_eq!(stacked.history_left, px(150.));
-        assert_eq!(stacked.history_bottom, px(68.));
-        assert!(stacked.insets.end >= stacked.history_bottom + px(GROUP + CLEAR));
+    fn caption_exclusions_leave_the_full_client_measure_intact() {
+        use crate::chrome::Chrome;
+        use pell_platform::Caption;
+
+        for width in [430.5, 740.25, 5120.] {
+            let lower = status::lower(width, 148., None, true, false);
+            let base = document_insets(width, false, lower);
+            for caption in [
+                Caption::TrafficLights,
+                Caption::Overlay {
+                    right: px(138.5),
+                    height: px(80.25),
+                },
+            ] {
+                let chrome = Chrome::layout(caption, px(width));
+                let mut insets = base;
+                insets.clear_top(chrome.depth);
+                assert_eq!(insets.side, base.side);
+                assert_eq!(insets.above, chrome.depth + px(CLEAR));
+                assert_eq!(insets.start, base.start.max(insets.above));
+            }
+        }
     }
 
     #[test]
-    fn compact_clearance_tracks_only_present_groups() {
-        let compact = |has_view| {
-            arrange(
-                size(px(430.), px(390.)),
-                has_view,
-                px(130.),
-                size(px(220.), px(44.)),
-            )
-            .insets
-        };
-        assert_eq!(compact(true).start, px(89.));
-        assert_eq!(compact(false).start, px(89.));
-        assert!((compact(true).side - px(34.4)).abs() < px(0.01));
-        assert_eq!(compact(true).side, compact(false).side);
-        assert_eq!(compact(true).end, px(132.));
+    fn optional_document_metrics_fit_after_required_text() {
+        let fit = |room| status::fit_metrics(100., [40., 65.], |width| width <= room);
+        assert_eq!(fit(140.), 1);
+        assert_eq!(fit(139.75), 0);
+        assert_eq!(fit(205.), 2);
+    }
+
+    #[test]
+    fn selection_keeps_the_document_row_and_history_anchored() {
+        // Two 14 px margins, 74 px history, a 10 px gap, and a 224 px text budget.
+        for (width, stacked) in [
+            (335.75, true),
+            (336., false),
+            (336.25, false),
+            (740.25, false),
+        ] {
+            let mut idle = status::lower(width, 180., None, true, false);
+            let mut active = status::lower(width, 180., Some(500.), true, false);
+            assert_eq!(
+                idle.status
+                    .expect("idle status determines the lane")
+                    .stacked,
+                stacked
+            );
+            assert_eq!(
+                idle.status
+                    .expect("idle document status is visible")
+                    .shell
+                    .height,
+                32.
+            );
+            assert_eq!(
+                active
+                    .status
+                    .expect("selection status is visible")
+                    .shell
+                    .height,
+                59.
+            );
+            // A wrapped disclosure grows both layouts by the same amount.
+            status::grow_document(&mut idle, 40.);
+            status::grow_document(&mut active, 40.);
+            let idle_status = idle.status.expect("wrapped idle status is visible");
+            let selected = active.status.expect("wrapped selection status is visible");
+            assert_eq!(active.tools, idle.tools);
+            assert_eq!(selected.document, idle_status.document);
+            assert_eq!(selected.shell.bottom, idle_status.shell.bottom);
+            assert_eq!(selected.shell.height, idle_status.shell.height + 27.);
+            assert_eq!(
+                selected
+                    .selection
+                    .expect("selected text has an upper row")
+                    .bottom,
+                selected.document.bottom + selected.document.height + 1.
+            );
+            let insets = document_insets(width, true, active);
+            let clearance = px(selected.shell.bottom + selected.shell.height + CLEAR);
+            assert!(insets.below >= clearance);
+            assert!(insets.end >= clearance);
+        }
+    }
+
+    #[test]
+    fn a_sheet_keeps_required_status_and_suppresses_selection_details() {
+        let lower = status::lower(430., 180., Some(160.), true, true);
+        let status = lower
+            .status
+            .expect("document status remains visible behind the sheet");
+        assert_eq!(status.document.width, 180.);
+        assert_eq!(status.selection, None);
+        assert_eq!(status.shell.height, 32.);
     }
 }

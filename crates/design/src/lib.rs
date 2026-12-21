@@ -1,4 +1,7 @@
-//! Logical pixels and opaque sRGB colors shared by the kit.
+//! Portable appearance and placement shared by the kit.
+pub mod appearance;
+pub mod placement;
+
 pub const CONTROL_HEIGHT: f32 = 32.;
 pub const CONTROL_RADIUS: f32 = 8.;
 pub const ISLAND_INSET: f32 = 4.;
@@ -53,7 +56,7 @@ pub const DARK: Palette = Palette {
     line: 0x3c4b62,
     accent: 0xabcaff,
     on_accent: 0x142444,
-    focus: 0x91baff,
+    focus: 0xa5c7ff,
     hover: 0x2d394e,
     pressed: 0x354563,
     selected: 0x303f58,
@@ -77,7 +80,7 @@ mod tests {
         0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
     }
 
-    fn contrast(a: u32, b: u32, minimum: f64) {
+    pub(super) fn contrast(a: u32, b: u32, minimum: f64) {
         let (x, y) = (luminance(a), luminance(b));
         let ratio = (x.max(y) + 0.05) / (x.min(y) + 0.05);
         assert!(ratio >= minimum, "{a:06x} on {b:06x} has contrast {ratio}");

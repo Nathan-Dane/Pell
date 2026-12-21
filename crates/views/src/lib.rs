@@ -1,9 +1,23 @@
 //! Portable source panes and presentations of controlled samples. No general Markdown parsing.
 mod en;
-mod gallery_en;
+pub mod gallery_review {
+    //! Synthetic permission review for the native gallery.
+    pub use crate::presentation::gallery::review::{
+        ACTIVE_GRANTS, AFTER, Action, BEFORE, DISK_ACCESS, Decision, DocumentView, EditTarget,
+        Example, Operation, Preview, Report, ResultKind, Scope, TITLE, Target,
+    };
+}
+pub mod operations;
+pub mod patterns {
+    //! Synthetic gallery decisions. Keep one example per launcher to retain dismissed drafts.
+    pub use crate::presentation::gallery::patterns::{
+        Action, Choice, Decision, DraftId, Example, RecoveryDraft as Draft, RestoredCopy,
+        SAVE_LABELS, Sample, State, View,
+    };
+}
 pub mod presentation;
 pub mod source;
-use pell_actions::{Edit, EditOutcome, Rejection, Session, Snapshot};
+use pell_actions::{Edit, EditOutcome, HistoryCommand, Rejection, Session, Snapshot};
 
 pub const SAMPLE: &str = include_str!("weekend.md");
 const SAMPLE_LIMIT: usize = SAMPLE.len() * 2;
@@ -22,8 +36,7 @@ fn bounded_text(session: &Session, limit: usize) -> Result<String, Rejection> {
 
 #[derive(Clone, Copy)]
 enum EditIntent {
-    Undo,
-    Redo,
+    History(HistoryCommand),
     Toggle(&'static str),
 }
 
@@ -53,8 +66,7 @@ fn dispatch(
     intent: EditIntent,
 ) -> Result<EditOutcome, Rejection> {
     let edit = match intent {
-        EditIntent::Undo => Edit::Undo,
-        EditIntent::Redo => Edit::Redo,
+        EditIntent::History(command) => return command.execute(session, snapshot),
         EditIntent::Toggle(label) => {
             if session.snapshot() != snapshot {
                 return Err(Rejection::Stale);
@@ -103,10 +115,10 @@ mod tests {
             sample_text(&session).expect("sample"),
             text.replacen("- [ ]", "- [x]", 1)
         );
-        let restored =
-            dispatch(&mut session, toggled.snapshot(), EditIntent::Undo).expect("undo toggle");
+        let undo = EditIntent::History(HistoryCommand::Undo);
+        let restored = dispatch(&mut session, toggled.snapshot(), undo).expect("undo toggle");
         assert_eq!(sample_text(&session).expect("sample"), text);
-        dispatch(&mut session, restored.snapshot(), EditIntent::Undo).expect("undo prefix");
+        dispatch(&mut session, restored.snapshot(), undo).expect("undo prefix");
         assert_eq!(sample_text(&session).expect("sample"), SAMPLE);
     }
 

@@ -1,9 +1,29 @@
-use pell_views::presentation::{
-    CloseAnswer::{Cancel, Discard},
-    Presenter,
-    SourceCommand::{Redo, Undo},
-    SourceInput,
+mod support;
+
+use pell_views::{
+    operations::{Continuation, Decision, FileError, FileSource::Document, Picker, Transition},
+    presentation::{
+        CloseAnswer::{Cancel, Discard},
+        Presenter,
+        SourceCommand::{Redo, SelectAll, Undo},
+        SourceInput,
+        files::Files,
+    },
 };
+use std::path::Path;
+use support::{job, receipt};
+
+const FILES: Files = Files {
+    inspect: |_| panic!("Save As should not inspect"),
+    save_new: |_, _| Ok(()),
+    checked: None,
+};
+
+fn save(p: &mut Presenter) {
+    let delivery = job(1, Document(p), true, "saved.txt").execute(FILES);
+    assert!(receipt(delivery, 1, "saved.txt", p).record(p));
+}
+
 fn input(p: &Presenter) -> SourceInput {
     p.source_input().expect("active editor")
 }
@@ -66,18 +86,6 @@ fn new_cannot_be_retargeted_or_replayed_and_cancel_preserves_history() {
 }
 
 #[test]
-fn new_rechecks_revision_and_byte_limit() {
-    let mut p = Presenter::untitled();
-    type_text(&mut p, &"a".repeat(8192));
-    assert!(p.insert_source(&input(&p), None, "b").is_err());
-    assert_eq!(input(&p).text.len(), 8192);
-    let old = p.request_new().expect("dirty");
-    p.source_command(&input(&p), Undo).expect("undo");
-    assert!(!p.answer_new(&old, Discard));
-    assert!(p.request_new().is_none());
-}
-
-#[test]
 fn held_inspection_new_expires_on_page_change() {
     use pell_views::presentation::{Inspection, SourcePage, SourceSpan};
     let mut i = Inspection::new(|_| {
@@ -106,7 +114,7 @@ fn save_baseline_follows_bytes_without_resetting_history() {
     type_text(&mut p, "a🌱\r\nb");
     let draft = p.draft().expect("valid test fixture");
     assert_eq!(draft.text(), "a🌱\r\nb");
-    assert!(p.saved(draft, "saved.txt".into()));
+    save(&mut p);
     assert!(p.request_close().is_none());
     assert_eq!(
         p.file_identity().expect("valid test fixture").name,
@@ -121,49 +129,99 @@ fn save_baseline_follows_bytes_without_resetting_history() {
 }
 
 #[test]
-fn delayed_save_cannot_authorize_another_decision_revision_or_session() {
+fn selection_retires_input_but_preserves_the_saved_revision_and_redo() {
     let mut p = Presenter::untitled();
-    let mut other = Presenter::untitled();
-    assert!(!other.saved(p.draft().expect("valid test fixture"), "late".into()));
-    type_text(&mut p, "abc");
-    let old = p.draft().expect("valid test fixture");
-    type_text(&mut p, "d");
-    assert!(!p.saved(old, "late".into()));
-    let first = p.request_new().expect("valid test fixture");
-    let stale = p.draft().expect("valid test fixture");
-    assert!(!p.answer_new(&first, Cancel));
-    let second = p.request_close().expect("valid test fixture");
-    assert!(!p.saved(stale, "late".into()));
-    assert_eq!(
-        p.pending_close().expect("valid test fixture").id(),
-        second.id()
-    );
-    let current = p.draft().expect("valid test fixture");
-    assert!(p.saved(current, "ok.txt".into()));
-    assert!(p.pending_close().is_none());
-    assert!(!p.answer_close(&second, Discard));
+    type_text(&mut p, "a🌱");
+    save(&mut p);
+    type_text(&mut p, "b");
+    p.source_command(&input(&p), Undo).expect("undo");
+
+    let draft = p.draft().expect("back at saved bytes");
+    let before = input(&p);
+    p.source_command(&before, SelectAll).expect("select all");
+    assert_eq!(input(&p).selected(), 0.."a🌱".len());
+    assert!(p.insert_source(&before, None, "late").is_err());
+    assert!(p.accepts_draft(&draft));
+    assert!(!p.file_identity().expect("saved identity").modified);
+    assert!(p.request_close().is_none());
+
+    p.source_command(&input(&p), Redo).expect("redo");
+    assert_eq!(input(&p).text, "a🌱b");
+    assert!(p.file_identity().expect("saved identity").modified);
 }
 
 #[test]
-fn canceling_a_picker_preserves_the_decision_and_undo_invalidates_it() {
+fn same_length_change_and_undo_agree_across_title_identity_and_exit() {
     let mut p = Presenter::untitled();
-    type_text(&mut p, "a");
-    type_text(&mut p, "b");
-    let request = p.request_close().expect("dirty");
-    drop(p.draft().expect("start picker"));
-    assert_eq!(
-        p.pending_close().expect("still deciding").id(),
-        request.id()
+    let prefix = "\u{1f331}\r\n".repeat(1000);
+    type_text(&mut p, &format!("{prefix}a"));
+    save(&mut p);
+    let title = p.title();
+    p.source_command(&input(&p), SelectAll).expect("select all");
+    type_text(&mut p, &format!("{prefix}b"));
+    assert_ne!(p.title(), title);
+    assert!(p.file_identity().expect("saved identity").modified);
+    let request = p.request_close().expect("last byte changed");
+    assert!(!p.answer_close(&request, Cancel));
+    p.source_command(&input(&p), Undo).expect("undo");
+    assert_eq!(p.title(), title);
+    assert!(!p.file_identity().expect("saved identity").modified);
+    assert!(p.request_new().is_none());
+    assert!(p.request_close().is_none());
+}
+
+#[test]
+fn pending_close_requires_a_receipt_for_its_exact_decision_and_revision() {
+    let mut p = Presenter::untitled();
+    let other = Presenter::untitled();
+    let foreign = job(1, Document(&other), true, "foreign.txt").execute(FILES);
+    assert!(matches!(
+        foreign.finish(1, Some(Path::new("foreign.txt")), Document(&p)),
+        Some(Err(FileError::Stale))
+    ));
+
+    type_text(&mut p, "abc");
+    let picker = Picker::start(2, Document(&p), true).expect("picker before edit");
+    let old = job(3, Document(&p), true, "before-edit.txt").execute(FILES);
+    type_text(&mut p, "d");
+    assert!(
+        picker
+            .picked(2, Document(&p), Ok::<_, ()>(Some("late.txt".into())))
+            .is_none()
     );
-    assert_eq!(input(&p).text, "ab");
-    assert!(p.destination().is_none());
-    let pending = p.draft().expect("retry");
-    p.source_command(&input(&p), Undo)
-        .expect("intervening undo");
-    assert!(p.draft().is_none());
-    assert!(!p.saved(pending, "late".into()));
+
+    assert!(receipt(old, 3, "before-edit.txt", &p).record(&mut p));
+    assert!(p.file_identity().expect("saved identity").modified);
+
+    let first = p.request_new().expect("dirty New");
+    let picker = Picker::start(4, Document(&p), true).expect("New picker");
+    let stale = job(5, Document(&p), true, "from-new.txt").execute(FILES);
+    assert!(!p.answer_new(&first, Cancel));
+    let Transition::Confirm(close) = Decision::start(&mut p, Continuation::Close) else {
+        panic!("dirty Close");
+    };
+    let request = close.request();
+    assert!(
+        picker
+            .picked(4, Document(&p), Ok::<_, ()>(Some("late.txt".into())))
+            .is_none()
+    );
+
+    let stale = receipt(stale, 5, "from-new.txt", &p);
+    let Transition::Confirm(close) = close.written(&mut p, stale) else {
+        panic!("canceled New cannot complete Close");
+    };
+    assert!(p.pending_close() == Some(request));
+    assert!(!p.file_identity().expect("saved identity").modified);
+
+    let current = job(6, Document(&p), true, "ok.txt").execute(FILES);
+    let current = receipt(current, 6, "ok.txt", &p);
+    assert!(matches!(
+        close.written(&mut p, current),
+        Transition::Proceed(Continuation::Close)
+    ));
+    assert!(p.pending_close().is_none());
     assert!(!p.answer_close(&request, Discard));
-    assert_eq!(input(&p).text, "a");
 }
 
 #[test]

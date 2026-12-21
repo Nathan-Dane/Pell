@@ -1,11 +1,16 @@
 //! Bounded, read-only inspection without decoding or editing a whole document.
 
-pub const EDITABLE_LIMIT: usize = 8192;
 mod reader;
+pub use pell_document::EDITABLE_LIMIT;
+pub(crate) use pell_document::is_raw_control;
 pub use reader::{Failure, Reader};
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
+
+const LOOKAHEAD: usize = 3;
+const MIN_READ_LIMIT: usize = LOOKAHEAD + 1;
+const MAX_READ_LIMIT: usize = 65_536;
 
 /// Read from an already authorized, dedicated regular file. The caller must
 /// schedule this blocking operation off the input thread and discard stale pages.
@@ -21,6 +26,9 @@ use std::io::{self, Read, Seek, SeekFrom};
 /// truncation can mix versions even within a page. Continuation guarantees
 /// lossless traversal only while the underlying content remains unchanged.
 pub fn read_page(file: &mut File, offset: u64, limit: usize) -> io::Result<Page> {
+    if limit > MAX_READ_LIMIT {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
     if !file.metadata()?.is_file() {
         return Err(io::Error::other("inspection requires a regular file"));
     }
@@ -50,17 +58,24 @@ impl Page {
     /// Keep the prefix (one UTF-8 BOM or nothing) outside edit coordinates.
     /// This uses the inspected bytes without checking the file again.
     pub fn editable_copy(&self) -> Option<(&'static [u8], String)> {
-        if self.offset != 0 || self.more || self.stamped_len? != self.bytes.len() as u64 {
+        if self.offset != 0
+            || self.more
+            || self.bytes.len() > EDITABLE_LIMIT
+            || self.stamped_len? != self.bytes.len() as u64
+        {
             return None;
         }
-        let text = std::str::from_utf8(&self.bytes).ok()?;
-        if text.contains(is_raw_control) {
-            return None;
-        }
+        let text = self.safe_text()?;
         match text.strip_prefix('\u{feff}') {
             Some(body) => Some(("\u{feff}".as_bytes(), body.to_owned())),
             None => Some((&[], text.to_owned())),
         }
+    }
+
+    fn safe_text(&self) -> Option<&str> {
+        std::str::from_utf8(&self.bytes)
+            .ok()
+            .filter(|text| !text.contains(is_raw_control))
     }
 
     /// Absolute start of the next page, or None at observed EOF.
@@ -103,18 +118,18 @@ impl Page {
     }
 }
 
-pub(crate) fn is_raw_control(c: char) -> bool {
-    c.is_control() && !matches!(c, '\t' | '\r' | '\n')
-}
-
 fn read_from(source: &mut (impl Read + Seek), offset: u64, limit: usize) -> io::Result<Page> {
-    if !(4..=65536).contains(&limit) || offset.checked_add(limit as u64 + 3).is_none() {
+    if !(MIN_READ_LIMIT..=EDITABLE_LIMIT).contains(&limit) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let read_len = limit + LOOKAHEAD;
+    if offset.checked_add(read_len as u64).is_none() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     if source.seek(SeekFrom::Start(offset))? != offset {
         return Err(io::Error::other("seek returned an unexpected file offset"));
     }
-    let mut bytes = vec![0; limit + 3];
+    let mut bytes = vec![0; read_len];
     let mut filled = 0;
     while filled < bytes.len() {
         match source.read(&mut bytes[filled..]) {
@@ -140,7 +155,7 @@ fn read_from(source: &mut (impl Read + Seek), offset: u64, limit: usize) -> io::
 
 // Lookahead distinguishes a crossing scalar from malformed input.
 fn boundary(bytes: &[u8], limit: usize) -> usize {
-    for start in limit - 3..limit {
+    for start in limit - LOOKAHEAD..limit {
         if let Some(chunk) = bytes[start..].utf8_chunks().next()
             && let Some(first) = chunk.valid().chars().next()
             && start + first.len_utf8() > limit
@@ -168,7 +183,12 @@ mod tests {
     #[test]
     fn rejects_invalid_requests_before_seeking() {
         let mut source = Cursor::new(b"");
-        for (offset, limit) in [(1, 3), (1, 65537), (1, usize::MAX), (u64::MAX - 4, 4)] {
+        for (offset, limit) in [
+            (1, 3),
+            (1, EDITABLE_LIMIT + 1),
+            (1, usize::MAX),
+            (u64::MAX - 4, 4),
+        ] {
             assert_eq!(
                 read_from(&mut source, offset, limit)
                     .expect_err("invalid request")
@@ -182,7 +202,7 @@ mod tests {
     struct Stream {
         position: u64,
         fail_at: u64,
-        interrupt_once: bool,
+        interrupt_at: Option<u64>,
     }
 
     impl Seek for Stream {
@@ -197,7 +217,8 @@ mod tests {
 
     impl Read for Stream {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            if std::mem::take(&mut self.interrupt_once) {
+            if self.interrupt_at == Some(self.position) {
+                self.interrupt_at = None;
                 return Err(io::ErrorKind::Interrupted.into());
             }
             if self.position >= self.fail_at {
@@ -207,7 +228,9 @@ mod tests {
                 .len()
                 .min(7)
                 .min((self.fail_at - self.position) as usize);
-            buf[..n].fill(b'a');
+            for (i, byte) in buf[..n].iter_mut().enumerate() {
+                *byte = (self.position + i as u64) as u8;
+            }
             self.position += n as u64;
             Ok(n)
         }
@@ -218,29 +241,36 @@ mod tests {
         let mut source = Stream {
             position: 0,
             fail_at: 5,
-            interrupt_once: true,
+            interrupt_at: Some(5),
         };
         assert!(read_from(&mut source, 6, 4).is_err());
-        assert!(source.interrupt_once);
+        assert_eq!(source.interrupt_at, Some(5));
     }
 
     #[test]
     fn short_reads_stop_within_budget_or_propagate_failure() -> io::Result<()> {
         let offset = 1_u64 << 40;
-        for limit in [4096, 65536] {
+        for (limit, interrupt_after) in [(4096, 0), (65536, 7)] {
             let mut source = Stream {
                 position: 0,
                 fail_at: offset + limit as u64 + 3,
-                interrupt_once: true,
+                interrupt_at: Some(offset + interrupt_after),
             };
             let page = read_from(&mut source, offset, limit)?;
-            assert!(!source.interrupt_once);
+            assert_eq!(source.interrupt_at, None);
             assert_eq!(source.position, source.fail_at);
             assert_eq!(page.next_offset(), Some(offset + limit as u64));
-            assert_eq!(page.bytes, vec![b'a'; limit]);
+            assert!(
+                page.bytes
+                    .iter()
+                    .copied()
+                    .eq((0..=u8::MAX).cycle().take(limit))
+            );
 
             source.fail_at = offset + 13;
+            source.interrupt_at = Some(offset + 7);
             let error = read_from(&mut source, offset, limit).expect_err("read failure");
+            assert_eq!(source.interrupt_at, None);
             assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         }
         Ok(())

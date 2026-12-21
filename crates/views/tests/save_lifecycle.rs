@@ -1,0 +1,792 @@
+use pell_views::{
+    operations::{
+        Continuation, Decision, FileCommand, FileCompletion, FileError, FileJob, FileKind,
+        FileLifecycle, FilePhase, FileSource::Document, PickerCompletion, Transition,
+    },
+    presentation::{
+        CloseAnswer, Inspection, Presenter, SourceCommand, SourcePage, SourceSpan,
+        files::{CheckedFiles, DiskVersion, Files, Opened, labels},
+    },
+};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    io::{self, ErrorKind},
+    path::{Path, PathBuf},
+};
+
+const BOM: &str = "\u{feff}";
+const INITIAL: &str = "\u{feff}original\r\n";
+
+#[derive(Default)]
+struct Disk {
+    files: HashMap<PathBuf, (u64, String)>,
+    generation: u64,
+    writes: usize,
+    deny: bool,
+    deny_probe: bool,
+    deny_identity: bool,
+}
+
+impl Disk {
+    fn install(&mut self, path: &Path, text: &str) -> DiskVersion {
+        self.generation += 1;
+        self.files
+            .insert(path.to_owned(), (self.generation, text.into()));
+        DiskVersion::new(text.into(), self.generation)
+    }
+
+    fn probe(&self, path: &Path) -> io::Result<DiskVersion> {
+        if self.deny_probe {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        let (generation, text) = self.files.get(path).ok_or(ErrorKind::NotFound)?;
+        Ok(DiskVersion::new(text.clone(), *generation))
+    }
+}
+
+thread_local! {
+    static DISK: RefCell<Disk> = RefCell::default();
+}
+
+fn disk_path(path: &Path) -> &Path {
+    if path == Path::new("BOUND") {
+        Path::new("bound")
+    } else {
+        path
+    }
+}
+
+fn proposed_text((prefix, content): (&str, &pell_actions::TextSnapshot)) -> String {
+    let mut text = prefix.to_owned();
+    text.extend(content.chunks(0..content.len_bytes()).expect("full draft"));
+    text
+}
+
+const FILES: Files = Files {
+    inspect: |_| {
+        Inspection::new(|_| {
+            Ok(SourcePage {
+                offset: 0,
+                more: false,
+                spans: vec![SourceSpan::Text(INITIAL.into())],
+                editable: Some((BOM.as_bytes(), "original\r\n".into())),
+            })
+        })
+    },
+    save_new: |_, _| panic!("checked writes must use the checked adapter"),
+    checked: Some(CheckedFiles {
+        same_destination: |bound, selected| {
+            DISK.with_borrow(|disk| {
+                if disk.deny_identity {
+                    return Err(ErrorKind::PermissionDenied.into());
+                }
+                Ok(bound.as_os_str().eq_ignore_ascii_case(selected.as_os_str()))
+            })
+        },
+        probe: |path| DISK.with_borrow(|disk| disk.probe(disk_path(path))),
+        create: |path, parts| {
+            let path = disk_path(path);
+            DISK.with_borrow_mut(|disk| {
+                if disk.files.contains_key(path) {
+                    return Err(ErrorKind::AlreadyExists.into());
+                }
+                disk.writes += 1;
+                Ok(disk.install(path, &proposed_text(parts)))
+            })
+        },
+        replace: |path, expected, parts| {
+            let path = disk_path(path);
+            DISK.with_borrow_mut(|disk| {
+                let current = disk.probe(path)?;
+                if disk.deny {
+                    return Err(ErrorKind::PermissionDenied.into());
+                }
+                if current.token::<u64>() != expected.token::<u64>()
+                    || current.text() != expected.text()
+                {
+                    return Err(ErrorKind::AlreadyExists.into());
+                }
+                let proposed = proposed_text(parts);
+                if current.text() == proposed {
+                    return Ok(current);
+                }
+                disk.writes += 1;
+                Ok(disk.install(path, &proposed))
+            })
+        },
+    }),
+};
+
+fn install(path: &str, text: &str) {
+    DISK.with_borrow_mut(|disk| {
+        disk.install(Path::new(path), text);
+    });
+}
+
+fn opened() -> Presenter {
+    DISK.set(Disk::default());
+    install("bound", INITIAL);
+    let Some(Opened::Editable(p)) = FILES.open("bound".into()) else {
+        panic!("matched inspection and probe should open editable");
+    };
+    assert!(p.can_save());
+    p
+}
+
+fn insert(p: &mut Presenter, text: &str) {
+    p.insert_source(&p.source_input().expect("source"), None, text)
+        .expect("insert");
+}
+
+fn save(flow: &mut FileLifecycle, p: &Presenter) -> FileJob {
+    flow.open_menu();
+    flow.start_save(Document(p)).expect("authorized save")
+}
+
+fn select(flow: &mut FileLifecycle, p: &Presenter, path: &str) -> FileJob {
+    let source = Document(p);
+    let picker = flow.start_picker(FileKind::SaveAs, source).expect("picker");
+    let Some(PickerCompletion::Job(job)) =
+        flow.picked(picker, source, Ok::<_, ()>(Some(path.into())))
+    else {
+        panic!("expected save job");
+    };
+    job
+}
+
+fn finish(flow: &mut FileLifecycle, p: &mut Presenter, job: FileJob) -> FileCompletion {
+    flow.deliver_document(job.execute(FILES), p)
+        .expect("matching delivery")
+}
+
+#[test]
+fn open_requires_exact_bytes_including_bom_and_keeps_edit_copy() {
+    for version in [None, Some("original\r\n"), Some("\u{feff}changed\r\n")] {
+        DISK.set(Disk::default());
+        if let Some(text) = version {
+            install("bound", text);
+        }
+        let Some(Opened::ReadOnly(mut inspection)) = FILES.open("bound".into()) else {
+            panic!("uncertain versions must open in inspection");
+        };
+        let (offer, _) = inspection.present().edit_copy.expect("safe copy");
+        let p = inspection
+            .promote(offer.activation.expect("copy activation"))
+            .expect("temporary copy");
+        assert!(!p.can_save());
+        assert_eq!(p.destination(), None);
+        assert_eq!(p.draft().expect("copy bytes").text(), INITIAL);
+    }
+}
+
+#[test]
+fn multichunk_open_and_save_preserve_exact_bytes_across_later_edits() {
+    fn body() -> String {
+        "🌱\r\nø\rb\n".repeat(1024) + "tail"
+    }
+
+    let files = Files {
+        inspect: |_| {
+            Inspection::new(|_| {
+                let body = body();
+                Ok(SourcePage {
+                    offset: 0,
+                    more: false,
+                    spans: vec![SourceSpan::Text(format!("{BOM}{body}"))],
+                    editable: Some((BOM.as_bytes(), body)),
+                })
+            })
+        },
+        ..FILES
+    };
+    DISK.set(Disk::default());
+    let body = body();
+    let initial = format!("{BOM}{body}");
+    install("bound", &initial.replace("tail", "tall"));
+    assert!(matches!(
+        files.open("bound".into()),
+        Some(Opened::ReadOnly(_))
+    ));
+
+    install("bound", &initial);
+    let Some(Opened::Editable(mut p)) = files.open("bound".into()) else {
+        panic!("exact disk bytes should open editable");
+    };
+    insert(&mut p, "first ");
+    let expected = format!("{BOM}first {body}");
+    let mut flow = FileLifecycle::default();
+    let frozen = p.draft().expect("capture before edit");
+    let job = save(&mut flow, &p);
+    insert(&mut p, "later ");
+    let first_read = frozen.text();
+    assert_eq!(first_read, expected);
+    assert!(std::ptr::eq(first_read, frozen.text()));
+    assert!(matches!(
+        finish(&mut flow, &mut p, job),
+        FileCompletion::Saved
+    ));
+    let written = DISK.with_borrow(|disk| disk.probe(Path::new("bound")).expect("saved version"));
+    assert_eq!(written.text(), expected);
+    assert_eq!(p.save_status(), labels::MODIFIED);
+    p.source_command(&p.source_input().expect("source"), SourceCommand::Undo)
+        .expect("undo later edit");
+    assert_eq!(p.draft().expect("restored draft").text(), expected);
+    assert_eq!(p.save_status(), labels::CLEAN);
+}
+
+#[test]
+fn mismatched_write_result_cannot_replace_the_baseline() {
+    let mut p = opened();
+    insert(&mut p, &"a🌱".repeat(1024));
+    let mut flow = FileLifecycle::default();
+    let mut files = FILES;
+    let checked = files.checked.as_mut().expect("checked files");
+    checked.replace = |_, _, parts| {
+        let mut text = proposed_text(parts);
+        assert_eq!(text.pop(), Some('\n'));
+        text.push('!');
+        Ok(DiskVersion::new(text, ()))
+    };
+    checked.create = |path, parts| {
+        let mut text = proposed_text(parts);
+        if path == Path::new("suffix") {
+            text.push('!');
+        } else {
+            assert_eq!(text.remove(0), '\u{feff}');
+        }
+        Ok(DiskVersion::new(text, ()))
+    };
+    for path in ["bound", "suffix", "missing-prefix"] {
+        flow.open_menu();
+        let job = if path == "bound" {
+            flow.start_save(Document(&p)).expect("direct save")
+        } else {
+            select(&mut flow, &p, path)
+        };
+        assert!(matches!(
+            flow.deliver_document(job.execute(files), &mut p),
+            Some(FileCompletion::Failed)
+        ));
+        assert!(matches!(
+            flow.phase(),
+            FilePhase::Failed {
+                error: FileError::Write,
+                ..
+            }
+        ));
+        assert_eq!(p.destination(), Some(Path::new("bound")));
+        assert_eq!(p.save_status(), labels::MODIFIED);
+    }
+    p.source_command(&p.source_input().expect("source"), SourceCommand::Undo)
+        .expect("restore opening bytes");
+    assert_eq!(p.save_status(), labels::CLEAN);
+}
+
+#[test]
+fn modified_tracks_disjoint_overwrites_through_restoration_and_history() {
+    let mut p = opened();
+    for (offset, value, status) in [
+        (0, "O", labels::MODIFIED),
+        (7, "L", labels::MODIFIED),
+        (7, "l", labels::MODIFIED),
+        (0, "o", labels::CLEAN),
+    ] {
+        p.insert_source(
+            &p.source_capture().expect("source"),
+            Some(offset..offset + 1),
+            value,
+        )
+        .expect("overwrite");
+        assert_eq!(p.save_status(), status);
+    }
+    p.source_command(&p.source_capture().expect("source"), SourceCommand::Undo)
+        .expect("undo restoration");
+    assert_eq!(p.save_status(), labels::MODIFIED);
+    p.source_command(&p.source_capture().expect("source"), SourceCommand::Redo)
+        .expect("redo restoration");
+    assert_eq!(p.save_status(), labels::CLEAN);
+    assert!(p.request_close().is_none());
+}
+
+#[test]
+fn late_save_keeps_the_second_bom_and_detects_same_length_edits() {
+    let mut p = opened();
+    assert_eq!(p.save_status(), labels::CLEAN);
+    insert(&mut p, BOM);
+    let mut flow = FileLifecycle::default();
+    let job = save(&mut flow, &p);
+    p.insert_source(&p.source_input().expect("source"), Some(1..2), "O")
+        .expect("replace the first letter after the editable BOM");
+    assert!(matches!(
+        finish(&mut flow, &mut p, job),
+        FileCompletion::Saved
+    ));
+    let written = DISK.with_borrow(|disk| disk.probe(Path::new("bound")).expect("saved version"));
+    assert_eq!(written.text(), format!("{BOM}{INITIAL}"));
+    assert_eq!(p.save_status(), labels::MODIFIED);
+    p.source_command(&p.source_input().expect("source"), SourceCommand::Undo)
+        .expect("undo same-length edit");
+    assert_eq!(p.save_status(), labels::CLEAN);
+    assert_eq!(p.draft().expect("restored draft").text(), written.text());
+}
+
+#[test]
+fn late_save_invalidates_clean_comparison_without_a_new_edit() {
+    let mut p = opened();
+    p.insert_source(&p.source_input().expect("source"), Some(0..1), "O")
+        .expect("capitalize");
+    let mut flow = FileLifecycle::default();
+    let job = save(&mut flow, &p);
+    p.insert_source(&p.source_input().expect("source"), Some(0..1), "o")
+        .expect("restore opening bytes");
+    assert_eq!(p.save_status(), labels::CLEAN);
+    assert!(matches!(
+        finish(&mut flow, &mut p, job),
+        FileCompletion::Saved
+    ));
+    assert_eq!(p.save_status(), labels::MODIFIED);
+    p.source_command(&p.source_input().expect("source"), SourceCommand::SelectAll)
+        .expect("select all");
+    assert!(p.file_identity().expect("identity").modified);
+
+    p.source_command(&p.source_input().expect("source"), SourceCommand::Undo)
+        .expect("restore saved bytes");
+    assert_eq!(p.save_status(), labels::CLEAN);
+    p.source_command(&p.source_input().expect("source"), SourceCommand::SelectAll)
+        .expect("select all");
+    assert!(!p.file_identity().expect("identity").modified);
+    assert!(p.request_close().is_none());
+}
+
+#[test]
+fn unversioned_save_keeps_a_typed_bom_without_granting_direct_save() {
+    let mut p = Presenter::untitled();
+    insert(&mut p, INITIAL);
+    let mut flow = FileLifecycle::default();
+    flow.open_menu();
+    let job = select(&mut flow, &p, "new");
+    let delivery = job.execute(Files {
+        checked: None,
+        save_new: |_, text| {
+            assert_eq!(text, INITIAL);
+            Ok(())
+        },
+        ..FILES
+    });
+    assert!(matches!(
+        flow.deliver_document(delivery, &mut p),
+        Some(FileCompletion::Saved)
+    ));
+    assert!(!p.can_save());
+    assert_eq!(p.save_status(), labels::CLEAN);
+    insert(&mut p, "later");
+    assert_eq!(p.save_status(), labels::MODIFIED);
+    p.source_command(&p.source_input().expect("source"), SourceCommand::Undo)
+        .expect("undo later edit");
+    assert_eq!(p.save_status(), labels::CLEAN);
+}
+
+#[test]
+fn unchanged_save_checks_identity_and_blocks_same_path_save_as_after_conflict() {
+    let mut p = opened();
+    assert_eq!(p.present().notice, Some("No recovery"));
+    let mut flow = FileLifecycle::default();
+    let unchanged = save(&mut flow, &p);
+    assert!(matches!(
+        finish(&mut flow, &mut p, unchanged),
+        FileCompletion::Saved
+    ));
+    assert_eq!(DISK.with_borrow(|disk| disk.writes), 0);
+    assert_eq!(FileCommand::shortcut("s", false), Some(FileCommand::Save));
+    assert_eq!(FileCommand::shortcut("s", true), Some(FileCommand::SaveAs));
+
+    let replaced = save(&mut flow, &p);
+    flow.dismiss();
+    flow.open_menu();
+    assert!(flow.phase().is_busy());
+    assert!(matches!(
+        flow.start_save(Document(&p)),
+        Err(FileError::Stale)
+    ));
+    assert!(flow.start_picker(FileKind::SaveAs, Document(&p)).is_none());
+    install("bound", INITIAL);
+    assert!(matches!(
+        finish(&mut flow, &mut p, replaced),
+        FileCompletion::Failed
+    ));
+    let review = flow.review().expect("identity conflict");
+    assert_eq!(review.disk(), Some(INITIAL));
+    assert_eq!(review.proposed(), INITIAL);
+    assert!(!review.can_replace());
+
+    flow.dismiss();
+    insert(&mut p, "new ");
+    assert_eq!(p.disk_warning(), Some(labels::DISK_CHANGED));
+    assert_eq!(p.save_status(), labels::DISK_CHANGED);
+    flow.open_menu();
+    let same = select(&mut flow, &p, "bound");
+    assert!(matches!(
+        finish(&mut flow, &mut p, same),
+        FileCompletion::Failed
+    ));
+    assert!(flow.confirm_replace(Document(&p)).is_none());
+    assert_eq!(DISK.with_borrow(|disk| disk.writes), 0);
+
+    let fresh = select(&mut flow, &p, "fresh");
+    assert!(matches!(
+        finish(&mut flow, &mut p, fresh),
+        FileCompletion::Saved
+    ));
+    assert_eq!(p.disk_warning(), None);
+    assert_eq!(p.destination(), Some(Path::new("fresh")));
+    assert_eq!(p.save_status(), labels::CLEAN);
+}
+
+#[test]
+fn confirmation_is_version_bound_and_cancel_restores_the_comparison() {
+    let mut p = opened();
+    insert(&mut p, "edit ");
+    let mut flow = FileLifecycle::default();
+    install("other", "other bytes");
+    flow.open_menu();
+    let existing = select(&mut flow, &p, "other");
+    assert!(matches!(
+        finish(&mut flow, &mut p, existing),
+        FileCompletion::Failed
+    ));
+    let review = flow.review().expect("existing destination");
+    assert!(review.can_replace());
+    assert_eq!(review.path(), Path::new("other"));
+    assert_eq!(review.disk(), Some("other bytes"));
+    assert_eq!(review.proposed(), p.draft().expect("draft").text());
+
+    let previous_generation = flow.generation();
+    let picker = flow
+        .start_picker(FileKind::SaveAs, Document(&p))
+        .expect("another path");
+    assert!(
+        flow.picked(picker, Document(&p), Ok::<_, ()>(None))
+            .is_none()
+    );
+    assert_ne!(flow.generation(), previous_generation);
+    let replace = flow
+        .confirm_replace(Document(&p))
+        .expect("explicit replacement");
+    DISK.with_borrow_mut(|disk| disk.files.remove(Path::new("other")));
+    assert!(matches!(
+        finish(&mut flow, &mut p, replace),
+        FileCompletion::Failed
+    ));
+    assert!(matches!(
+        flow.phase(),
+        FilePhase::Failed {
+            error: FileError::Conflict,
+            ..
+        }
+    ));
+    assert_eq!(flow.review().expect("deletion comparison").disk(), None);
+    assert_eq!(p.destination(), Some(Path::new("bound")));
+    assert_eq!(DISK.with_borrow(|disk| disk.writes), 0);
+
+    assert_eq!(p.disk_warning(), None);
+
+    install("other", "a new file");
+    let retry = select(&mut flow, &p, "other");
+    assert!(matches!(
+        finish(&mut flow, &mut p, retry),
+        FileCompletion::Failed
+    ));
+    assert_eq!(
+        flow.review().expect("new review").disk(),
+        Some("a new file")
+    );
+    let replace = flow
+        .confirm_replace(Document(&p))
+        .expect("fresh confirmation");
+    assert!(matches!(
+        finish(&mut flow, &mut p, replace),
+        FileCompletion::Saved
+    ));
+    assert_eq!(p.destination(), Some(Path::new("other")));
+    assert_eq!(p.disk_warning(), None);
+}
+
+#[test]
+fn late_receipt_during_composition_updates_the_baseline_without_closing() {
+    let mut p = opened();
+    insert(&mut p, "X");
+    let mut flow = FileLifecycle::default();
+    let Transition::Confirm(decision) = Decision::start(&mut p, Continuation::Close) else {
+        panic!("pending close");
+    };
+    let request = decision.request();
+    flow.set_decision(decision);
+    let receipt = save(&mut flow, &p).execute(FILES);
+    let before = p.source_capture().expect("committed target");
+    let counts = p.status_metrics().expect("committed counts");
+    assert_eq!(counts.document.words, 1);
+    assert_eq!(p.save_status(), labels::MODIFIED);
+
+    // Only the mark changes. The committed revision still matches the receipt.
+    p.mark_source(&before, Some(0..1), "日 ", None)
+        .expect("start composition");
+    let marked = p.source_capture().expect("composing target");
+    assert!(matches!(
+        flow.deliver_document(receipt, &mut p),
+        Some(FileCompletion::Failed)
+    ));
+    let written = DISK.with_borrow(|disk| disk.probe(Path::new("bound")).expect("saved version"));
+    assert_eq!(written.text(), format!("{BOM}Xoriginal\r\n"));
+    assert_eq!(p.save_status(), labels::CLEAN);
+    assert_eq!(p.status_metrics(), Some(counts));
+    assert!(matches!(p.draft(), Err(pell_actions::Rejection::Stale)));
+    assert_eq!(p.source_input().expect("marked").text, "日 original\r\n");
+    assert_eq!(
+        p.cancel_source(&before),
+        Err(pell_actions::Rejection::Stale)
+    );
+
+    let pending = flow.take_decision().expect("close did not proceed");
+    assert!(matches!(
+        pending.answer(&mut p, request, CloseAnswer::Cancel),
+        Transition::Stay
+    ));
+    p.unmark_source(&marked).expect("commit preserved mark");
+    assert_eq!(p.status_metrics().expect("edited").document.words, 2);
+    assert_eq!(p.save_status(), labels::MODIFIED);
+    p.source_command(&p.source_capture().expect("source"), SourceCommand::Undo)
+        .expect("undo composition");
+    assert_eq!(p.status_metrics(), Some(counts));
+    assert_eq!(p.save_status(), labels::CLEAN);
+    assert_eq!(p.draft().expect("restored draft").text(), written.text());
+}
+
+#[test]
+fn permission_failure_and_late_success_preserve_decision_and_undo_baseline() {
+    let mut p = opened();
+    insert(&mut p, "first ");
+    let mut flow = FileLifecycle::default();
+    let Transition::Confirm(decision) = Decision::start(&mut p, Continuation::New) else {
+        panic!("pending New");
+    };
+    let request = decision.request();
+    flow.set_decision(decision);
+
+    let denied = save(&mut flow, &p);
+    DISK.with_borrow_mut(|disk| disk.deny = true);
+    assert!(matches!(
+        finish(&mut flow, &mut p, denied),
+        FileCompletion::Failed
+    ));
+    assert!(matches!(
+        flow.phase(),
+        FilePhase::Failed {
+            error: FileError::Write,
+            ..
+        }
+    ));
+    assert_eq!(DISK.with_borrow(|disk| disk.writes), 0);
+    assert_eq!(p.disk_warning(), None);
+    assert!(flow.decision().expect("preserved New").request() == request);
+
+    DISK.with_borrow_mut(|disk| disk.deny = false);
+    let captured = p.draft().expect("captured bytes").text().to_owned();
+    let retry = save(&mut flow, &p);
+    insert(&mut p, "later ");
+    assert!(matches!(
+        finish(&mut flow, &mut p, retry),
+        FileCompletion::Failed
+    ));
+    assert!(flow.decision().expect("preserved New").request() == request);
+    assert_eq!(p.save_status(), labels::MODIFIED);
+    let written = DISK.with_borrow(|disk| disk.probe(Path::new("bound")).expect("saved version"));
+    assert_eq!(written.text(), captured);
+    // History commands remain unavailable until the leave decision is dismissed.
+    let pending = flow.take_decision().expect("pending New");
+    assert!(matches!(
+        pending.answer(&mut p, request, CloseAnswer::Cancel),
+        Transition::Stay
+    ));
+    p.source_command(&p.source_input().expect("source"), SourceCommand::Undo)
+        .expect("undo");
+    assert_eq!(p.save_status(), labels::CLEAN);
+}
+#[test]
+fn replacing_a_review_requires_its_revision_and_session() {
+    let mut p = opened();
+    insert(&mut p, "before review ");
+    let mut flow = FileLifecycle::default();
+    install("other", "other bytes");
+    flow.open_menu();
+    let existing = select(&mut flow, &p, "other");
+    assert!(matches!(
+        finish(&mut flow, &mut p, existing),
+        FileCompletion::Failed
+    ));
+
+    let other_session = Presenter::untitled();
+    assert!(flow.confirm_replace(Document(&other_session)).is_none());
+    let picker = flow
+        .start_picker(FileKind::SaveAs, Document(&p))
+        .expect("alternate destination");
+    insert(&mut p, "after review ");
+    assert!(
+        flow.picked(picker, Document(&p), Ok::<_, ()>(None))
+            .is_none()
+    );
+    assert!(flow.review().is_none());
+    assert!(flow.confirm_replace(Document(&p)).is_none());
+    assert_eq!(DISK.with_borrow(|disk| disk.writes), 0);
+}
+
+#[test]
+fn aliased_save_as_never_refreshes_bound_authority() {
+    let mut p = opened();
+    insert(&mut p, "pending ");
+    let mut flow = FileLifecycle::default();
+    flow.open_menu();
+    install("bound", INITIAL);
+    let initial_alias = select(&mut flow, &p, "BOUND");
+    assert!(matches!(
+        finish(&mut flow, &mut p, initial_alias),
+        FileCompletion::Failed
+    ));
+    let replace = flow
+        .confirm_replace(Document(&p))
+        .expect("compare matching bytes");
+    assert_eq!(replace.path(), Path::new("bound"));
+    assert!(matches!(
+        finish(&mut flow, &mut p, replace),
+        FileCompletion::Failed
+    ));
+    assert_eq!(p.disk_warning(), Some(labels::DISK_CHANGED));
+
+    install("bound", "external");
+    let alias = select(&mut flow, &p, "BOUND");
+    assert!(matches!(
+        finish(&mut flow, &mut p, alias),
+        FileCompletion::Failed
+    ));
+    let review = flow.review().expect("alias conflict");
+    assert_eq!(review.disk(), Some("external"));
+    assert!(!review.can_replace());
+    assert_eq!(p.disk_warning(), Some(labels::DISK_CHANGED));
+    assert_eq!(DISK.with_borrow(|disk| disk.writes), 0);
+}
+
+#[test]
+fn uncertain_alias_check_and_inaccessible_same_path_probe_are_retryable() {
+    let mut p = opened();
+    let mut flow = FileLifecycle::default();
+    insert(&mut p, "pending ");
+    flow.open_menu();
+    let uncertain = select(&mut flow, &p, "BOUND");
+    DISK.with_borrow_mut(|disk| disk.deny_identity = true);
+    assert!(matches!(
+        finish(&mut flow, &mut p, uncertain),
+        FileCompletion::Failed
+    ));
+    assert!(matches!(
+        flow.phase(),
+        FilePhase::Failed {
+            error: FileError::Write,
+            ..
+        }
+    ));
+    assert_eq!(p.disk_warning(), None);
+
+    let denied = select(&mut flow, &p, "bound");
+    DISK.with_borrow_mut(|disk| {
+        disk.deny_identity = false;
+        disk.deny_probe = true;
+    });
+    assert!(matches!(
+        finish(&mut flow, &mut p, denied),
+        FileCompletion::Failed
+    ));
+    assert!(matches!(
+        flow.phase(),
+        FilePhase::Failed {
+            error: FileError::Write,
+            ..
+        }
+    ));
+    assert_eq!(p.disk_warning(), None);
+    assert_eq!(DISK.with_borrow(|disk| disk.writes), 0);
+
+    DISK.with_borrow_mut(|disk| disk.deny_probe = false);
+    let retry = save(&mut flow, &p);
+    assert!(matches!(
+        finish(&mut flow, &mut p, retry),
+        FileCompletion::Saved
+    ));
+}
+
+#[test]
+fn lifecycle_and_public_picker_share_the_write_gate() {
+    use pell_views::operations::Picker;
+
+    let mut p = opened();
+    let mut flow = FileLifecycle::default();
+    insert(&mut p, "pending ");
+    let save_as = |id, p: &Presenter| {
+        Picker::start(id, Document(p), true)
+            .expect("picker")
+            .picked(id, Document(p), Ok::<_, ()>(Some("separate".into())))
+            .expect("selection")
+            .expect("job")
+    };
+    let competing = save_as(1, &p);
+    let stale = save_as(2, &p);
+    let attempt = save(&mut flow, &p).execute(FILES);
+    let rejected = competing.execute(FILES);
+    assert!(matches!(
+        rejected.finish(1, Some(Path::new("separate")), Document(&p)),
+        Some(Err(FileError::Stale))
+    ));
+    assert!(matches!(
+        flow.deliver_document(attempt, &mut p),
+        Some(FileCompletion::Saved)
+    ));
+    let rejected = stale.execute(FILES);
+    assert!(matches!(
+        rejected.finish(2, Some(Path::new("separate")), Document(&p)),
+        Some(Err(FileError::Stale))
+    ));
+    assert_eq!(DISK.with_borrow(|disk| disk.writes), 1);
+}
+
+#[test]
+fn alias_of_another_open_tab_cannot_receive_a_write() {
+    let mut p = opened();
+    insert(&mut p, "edit");
+    let tabs = [(0, PathBuf::from("other")), (1, PathBuf::from("bound"))];
+    let mut flow = FileLifecycle::default();
+    flow.open_menu();
+    let job = select(&mut flow, &p, "OTHER");
+    let delivery = job.execute_with_tabs(FILES, 1, &tabs);
+    assert!(matches!(
+        flow.deliver_document(delivery, &mut p),
+        Some(FileCompletion::Failed)
+    ));
+    assert!(flow.review().is_none());
+    DISK.with_borrow(|disk| assert_eq!(disk.writes, 0));
+    flow.dismiss();
+    flow.open_menu();
+    let picker = flow
+        .start_picker(FileKind::Open, Document(&p))
+        .expect("open");
+    let Some(PickerCompletion::Job(job)) =
+        flow.picked(picker, Document(&p), Ok::<_, ()>(Some("BOUND".into())))
+    else {
+        panic!("selected")
+    };
+    DISK.with_borrow_mut(|d| d.files.clear());
+    let delivery = job.execute_with_tabs(FILES, 1, &tabs);
+    assert!(matches!(
+        flow.deliver_document(delivery, &mut p),
+        Some(FileCompletion::Activate(1))
+    ));
+    assert!(p.draft().expect("still open").text().contains("edit"));
+}

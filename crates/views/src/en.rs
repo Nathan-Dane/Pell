@@ -8,6 +8,8 @@ pub const REDO: &str = "Redo";
 pub const SAMPLE: &str = "Sample note";
 pub const SAMPLE_NOTICE: &str = "Changes stay in memory";
 pub const CONFLICT: &str = "The document changed. Please try again.";
+pub const EDIT_BUSY: &str = "Edit not applied. Try again shortly.";
+pub const EDIT_UNAVAILABLE: &str = "Edit unavailable. Your text is unchanged.";
 pub const TOO_LONG: &str = "This edit would exceed the sample size limit.";
 pub const COPY_FAILED: &str = "Could not confirm the copy. The text is unchanged.";
 pub const PASTE_FAILED: &str = "Could not paste. Copy plain text and try again.";
@@ -15,17 +17,32 @@ pub const PARTIAL_CHARACTER: &str = "Move the cursor or selection to a whole cha
 pub const SOURCE_ONLY: &str = "Note is unavailable until the sample text is restored.";
 pub const TITLE: &str = "Pell";
 pub const UNAVAILABLE: &str = "Unavailable";
-pub const DISCARD_CHANGES: &str = "Discard unsaved changes?";
-pub const CLOSE_WARNING: &str = "Closing this window will permanently discard your changes.";
+pub const SAVE_BEFORE_CLOSE: &str = "Save before closing?";
+pub const SAVE_BEFORE_NEW: &str = "Save before starting a new note?";
+pub const SAVE_BEFORE_OPEN: &str = "Save before opening another file?";
+pub const DISCARD_UNSAVED_CHANGES: &str = "Discard unsaved changes?";
+pub const CLOSE_WARNING: &str = "Discarding edits permanently loses your unsaved changes.";
+pub const FINAL_DISCARD_WARNING: &str = "This cannot be undone.";
+pub const LEAVE_SAVE_WARNING: &str = "Discarded edits cannot be recovered.";
+pub const UNSAVED_EDITS: &str = file::UNSAVED_EDITS;
+pub const TEMPORARY_COPY: &str = "Temporary copy · Unsaved edits";
+pub const SCROLL_LEAVE_DETAILS: &str = "Scroll file details · Page Up / Page Down";
 pub const CANCEL: &str = "Cancel";
 pub const DISCARD: &str = "Discard";
 
-pub const READ_ONLY: &str = "Source · Read only";
-pub const EDIT_COPY: &str = "Edit a temporary copy";
+pub const READ_ONLY: &str = "Read-only";
+pub const EDIT_COPY: &str = "Edit a copy";
+pub const INSPECTION_COPY: &str = "Edits apply to a separate copy.";
+pub const INSPECTION_PAGED: &str = "Too large to edit";
+pub const INSPECTION_RAW: &str = "Source contains raw bytes.";
+pub const INSPECTION_RESTRICTED: &str = "Source cannot be edited as text.";
+pub const INSPECTION_REASON: &str = "Inspecting the original source.";
 pub const COPY_NOTICE: &str = "Save As to keep a copy · No recovery";
 pub const COPY_TITLE: &str = "Source · Temporary copy";
 pub const COPY_EDITOR: &str = "Temporary copy source editor";
-pub const COPY_LIMIT: &str = "This edit would exceed 8,192 UTF-8 bytes.";
+pub const UNSUPPORTED_CONTROL: &str =
+    "Nothing inserted. The text contains an unsupported control character.";
+pub const COPY_LIMIT: &str = "This edit would exceed 131,072 UTF-8 bytes.";
 pub const CLIPBOARD_BUSY: &str = "Clipboard busy. Try again.";
 pub const CLIPBOARD_UNAVAILABLE: &str = "Clipboard unavailable on this system.";
 pub const LOADING: &str = "Loading…";
@@ -39,6 +56,10 @@ pub const RAW: &str = "Raw bytes (hex)";
 pub const TEXT: &str = "Text";
 pub const MIXED: &str = "Source with raw bytes";
 
+pub fn inspection_title(name: &str) -> String {
+    format!("{name} · {READ_ONLY} — Pell")
+}
+
 pub fn range(start: u64, end: u64, hint: Option<&str>) -> String {
     match hint {
         Some(id) => format!(
@@ -50,41 +71,115 @@ pub fn range(start: u64, end: u64, hint: Option<&str>) -> String {
 }
 
 pub const NEW: &str = "New or open a note";
-pub const SAVED_NOTICE: &str = "Save As creates a new file · No recovery";
+pub const SAVED_NOTICE: &str = "No recovery";
 pub const SAVED_EDITOR: &str = "Note editor";
 pub const UNTITLED_NAME: &str = "Untitled";
 pub const UNTITLED: &str = "Untitled — Pell";
 pub const MODIFIED: &str = "Untitled · Modified — Pell";
 pub const DRAFT_EDITOR: &str = "Untitled note editor";
-pub const DRAFT_STATUS: &str = "8,192 byte limit";
-pub const NEW_WARNING: &str = "Creating a new note will permanently discard your changes.";
-
+pub const DRAFT_STATUS: &str = "131,072 byte limit";
 pub const COPY_NAME: &str = "Copy";
 pub fn file_title(name: &str, modified: bool) -> String {
     if modified {
-        format!("{name} · Modified — Pell")
+        format!("{name} · {} — Pell", file::MODIFIED)
     } else {
         format!("{name} — Pell")
     }
 }
+
+pub(super) mod status {
+    pub fn words(count: usize) -> String {
+        let unit = if count == 1 { "word" } else { "words" };
+        format!("{count} {unit}")
+    }
+
+    pub fn characters(count: usize) -> String {
+        let unit = if count == 1 {
+            "character"
+        } else {
+            "characters"
+        };
+        format!("{count} {unit}")
+    }
+
+    pub fn document(words: usize, characters: usize) -> String {
+        format!(
+            "Document: {}, {}",
+            self::words(words),
+            self::characters(characters)
+        )
+    }
+
+    pub fn selection(words: usize, characters: usize) -> String {
+        format!(
+            "Selection: {}, {}",
+            self::words(words),
+            self::characters(characters)
+        )
+    }
+}
+
 pub mod file {
     pub const TITLE: &str = "File";
-    pub const NEW: &str = "New note";
+    pub fn button_name(name: &str) -> String {
+        format!("{TITLE}: {name}")
+    }
+    pub const START: &str = super::NEW;
+    pub const START_WITH_SAVE: &str = "New, Open, or Save As";
+    pub const MODIFIED: &str = "Modified";
+    pub const CLEAN: &str = "Saved";
+    pub const UNSAVED_EDITS: &str = "Unsaved edits";
+    pub const DRAFT: &str = "Unsaved draft";
+    pub const NO_DESTINATION: &str = "No saved destination";
+    pub const DESTINATION: &str = "Saved destination";
+    pub const SOURCE_PATH: &str = "Source path";
+    pub const DETAILS: &str = "File details";
+    pub const BACK: &str = "Back";
+    pub const NEW: &str = NEW_NOTE;
     pub const OPEN: &str = "Open…";
+    pub const OPEN_TABS: &str = "Open tabs";
+    pub const FILES: &str = "Files";
+    pub const RECENT: &str = "Recent";
+    pub const CLOSE_TAB: &str = "Close tab";
+    pub const NEW_NOTE: &str = "New note";
+    pub const RECOVER_DRAFTS: &str = "Recover drafts";
+    pub const OUTLINE: &str = "Outline";
+    pub const NO_HEADINGS: &str = "No headings";
+    pub const NO_RECENT: &str = "No recent files";
+    pub const NO_DRAFTS: &str = "No drafts";
+    pub const MORE_TABS: &str = "More tabs";
+    pub const SAVE_CURRENT: &str = "Save";
     pub const SAVE: &str = "Save As…";
-    pub const CANCEL: &str = "Cancel";
     pub const OPENING: &str = "Opening…";
     pub const SAVING: &str = "Saving…";
     pub const ERROR: &str = "Could not open this file. Check access and try again.";
+    pub const SAVE_BUSY: &str = "Save busy. Try again shortly.";
+    pub const SAVE_UNAVAILABLE: &str = "Save unavailable. Your edits are still open.";
     pub const WRITE: &str = "Could not save. Choose a different location and try again.";
-    pub const EXISTS: &str = "This name is taken. Save As requires a new name.";
+    pub const EXISTS: &str =
+        "A file already exists at this location. Review it before replacing it.";
+    pub const CONFLICT: &str =
+        "The destination changed on disk. Compare the files or choose another location.";
+    pub const DISK_CHANGED: &str = "Changed on disk";
+    pub const COMPARE: &str = "Compare";
+    pub const DISK_VERSION: &str = "On disk";
+    pub const PROPOSED_VERSION: &str = "Proposed";
+    pub const DISK_UNAVAILABLE: &str = "The disk version is unavailable.";
+    pub const REPLACE_TITLE: &str = "Replace this file?";
+    pub const REPLACE_MESSAGE: &str = "Review the disk version and your proposed text.";
+    pub const REPLACE_FILE: &str = "Replace File";
     pub const INVALID: &str = "Remove unsupported control characters before saving.";
     pub const STALE: &str = "The document changed. Check the destination before trying again.";
-    pub const REPLACE: &str = "Opening the selected file will discard your changes.";
-    pub const HINT: &str = "Save As creates a new file. Existing files are never replaced.";
-    pub const KEYS: [&str; 3] = if cfg!(target_os = "macos") {
-        ["⌘N", "⌘O", "⇧⌘S"]
+    pub const REPLACE: &str = super::CLOSE_WARNING;
+    pub const HINT: &str = "Save As creates a file or asks before replacing an existing file.";
+    pub const OPEN_FAILED: &str = "Open failed · Check access";
+    pub const SAVE_FAILED: &str = "Save failed · Try another location";
+    pub const NAME_TAKEN: &str = "Name taken · Choose a new name";
+    pub const UNSUPPORTED_CHARACTERS: &str = "Unsupported control characters";
+    pub const DOCUMENT_CHANGED: &str = "Document changed · Check destination";
+    pub const KEYS: [&[&str]; 4] = if cfg!(target_os = "macos") {
+        [&["⌘N"], &["⌘O"], &["⌘S"], &["⇧⌘S"]]
     } else {
-        ["Ctrl+N", "Ctrl+O", "Ctrl+Shift+S"]
+        [&["Ctrl+N"], &["Ctrl+O"], &["Ctrl+S"], &["Ctrl+Shift+S"]]
     };
 }

@@ -1,6 +1,32 @@
 use pell_storage::inspection::{Failure, Reader, Span};
+use pell_storage::save;
+use pell_views::presentation::files::{CheckedFiles, DiskVersion, Files};
 use pell_views::presentation::{Inspection, ReadError, SourcePage, SourceSpan};
 use std::path::PathBuf;
+
+fn version(snapshot: save::Version) -> DiskVersion {
+    DiskVersion::from_shared_text(snapshot.shared_text(), snapshot)
+}
+
+pub fn files() -> Files {
+    Files {
+        inspect,
+        save_new: save::save_new,
+        checked: Some(CheckedFiles {
+            same_destination: save::same_destination,
+            probe: |path| save::probe(path).map(version),
+            create: |path, (prefix, content)| {
+                save::create_snapshot(path, prefix, content).map(version)
+            },
+            replace: |path, expected, (prefix, content)| {
+                let snapshot = expected
+                    .token::<save::Version>()
+                    .ok_or(std::io::ErrorKind::InvalidInput)?;
+                save::replace_snapshot(path, snapshot, prefix, content).map(version)
+            },
+        }),
+    }
+}
 
 pub fn inspect(path: PathBuf) -> Inspection {
     let hint = pell_format_core::extension_hint(
@@ -10,6 +36,7 @@ pub fn inspect(path: PathBuf) -> Inspection {
             pell_format_tsv::DEFAULT.format,
         ],
     );
+    let source_path = std::path::absolute(&path).unwrap_or_else(|_| path.clone());
     let mut reader = None;
     Inspection::new(move |index| {
         if reader.is_none() {
@@ -39,6 +66,7 @@ pub fn inspect(path: PathBuf) -> Inspection {
             more: page.next_offset().is_some(),
         })
     })
+    .with_path(source_path)
     .with_extension_hint(hint.map(|format| format.id))
 }
 
@@ -53,6 +81,7 @@ fn classify(error: Failure) -> ReadError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pell_storage::inspection::EDITABLE_LIMIT;
     use std::{
         fs,
         io::{self, Write},
@@ -60,15 +89,16 @@ mod tests {
 
     #[test]
     fn picker_round_trip_and_failed_replacement() -> io::Result<()> {
-        use pell_views::presentation::files::{Files, Opened};
-        let files = Files {
-            inspect,
-            save_new: pell_storage::save::save_new,
-        };
-        let path = std::env::temp_dir().join(format!("pell-new-{}", std::process::id()));
+        use pell_views::presentation::files::Opened;
+        let files = files();
+        let path = std::env::temp_dir()
+            .canonicalize()?
+            .join(format!("pell-new-{}", std::process::id()));
         assert!(files.open(path.clone()).is_none());
-        let limit = "🌱".repeat(2048);
-        for text in ["", "\u{feff}日本\r\næ\rc\nz", &limit] {
+        let ordinary = format!("\u{feff}{}", "Row 🌱\r\n".repeat(10 * 1024));
+        assert_eq!(ordinary.len(), 100 * 1024 + "\u{feff}".len());
+        let limit = "🌱".repeat(EDITABLE_LIMIT / "🌱".len());
+        for text in ["", "\u{feff}日本\r\næ\rc\nz", &ordinary, &limit] {
             (files.save_new)(&path, text)?;
             let Some(Opened::Editable(mut editor)) = files.open(path.clone()) else {
                 panic!("expected editable file")
@@ -80,15 +110,151 @@ mod tests {
             assert_eq!(fs::read(&path)?, text.as_bytes());
             fs::remove_file(&path)?;
         }
-        for bytes in [vec![0xff], vec![b'a'; 8193]] {
+        for (bytes, paged) in [(vec![0xff], false), (vec![b'a'; EDITABLE_LIMIT + 1], true)] {
             fs::File::create_new(&path)?.write_all(&bytes)?;
-            assert!(matches!(
-                files.open(path.clone()),
-                Some(Opened::ReadOnly(_))
-            ));
+            let Some(Opened::ReadOnly(reader)) = files.open(path.clone()) else {
+                panic!("expected read-only file")
+            };
+            assert_eq!(reader.present().navigation[1].activation.is_some(), paged);
+            drop(reader);
             fs::remove_file(&path)?;
         }
         Ok(())
+    }
+
+    #[test]
+    fn checked_save_records_only_the_written_revision_and_refuses_external_edits() -> io::Result<()>
+    {
+        use pell_views::operations::{FileCompletion, FileLifecycle, FileSource};
+        use pell_views::presentation::SourceCommand;
+        use pell_views::presentation::files::Opened;
+
+        let files = files();
+        let path = std::env::temp_dir()
+            .canonicalize()?
+            .join(format!("pell-update-{}", std::process::id()));
+        let original = "\u{feff}港\r\n🌱\re\u{301}\n";
+        fs::File::create_new(&path)?.write_all(original.as_bytes())?;
+        {
+            let disk = (files.checked.expect("checked adapter").probe)(&path)?;
+            let stored = disk.token::<save::Version>().expect("storage token");
+            assert_eq!(disk.text(), original);
+            assert!(std::ptr::eq(disk.text(), stored.text()));
+        }
+        let Some(Opened::Editable(mut editor)) = files.open(path.clone()) else {
+            panic!("expected editable file")
+        };
+        let mut lifecycle = FileLifecycle::default();
+        let input = editor.source_input().expect("loaded");
+        editor
+            .source_command(&input, SourceCommand::Newline)
+            .expect("edit");
+        lifecycle.open_menu();
+        let save = lifecycle
+            .start_save(FileSource::Document(&editor))
+            .expect("save");
+        let input = editor.source_input().expect("saving");
+        editor
+            .source_command(&input, SourceCommand::Newline)
+            .expect("later edit");
+        let delivery = save.execute(files);
+        assert!(matches!(
+            lifecycle.deliver_document(delivery, &mut editor),
+            Some(FileCompletion::Saved)
+        ));
+        assert_eq!(
+            fs::read_to_string(&path)?,
+            format!("\u{feff}\r\n{}", &original[3..])
+        );
+        assert!(editor.file_identity().expect("identity").modified);
+        editor.activate(editor.present().undo.activation.expect("undo"));
+        assert!(!editor.file_identity().expect("saved").modified);
+        editor
+            .source_command(
+                &editor.source_input().expect("after undo"),
+                SourceCommand::Redo,
+            )
+            .expect("redo");
+        lifecycle.open_menu();
+        let save = lifecycle
+            .start_save(FileSource::Document(&editor))
+            .expect("second save");
+        fs::write(&path, "outside change")?;
+        assert!(matches!(
+            lifecycle.deliver_document(save.execute(files), &mut editor),
+            Some(FileCompletion::Failed)
+        ));
+        let review = lifecycle.review().expect("compare");
+        assert_eq!(review.disk(), Some("outside change"));
+        assert!(!review.can_replace());
+        lifecycle.dismiss();
+        assert!(editor.disk_warning().is_some());
+        assert_eq!(fs::read_to_string(&path)?, "outside change");
+        fs::remove_file(path)
+    }
+
+    #[test]
+    fn save_as_requires_a_fresh_choice_for_each_occupied_version() -> io::Result<()> {
+        use pell_views::operations::{
+            FileCompletion, FileKind, FileLifecycle, FileSource::Document, PickerCompletion,
+        };
+        use pell_views::presentation::{Presenter, SourceCommand};
+
+        let files = files();
+        let path = std::env::temp_dir()
+            .canonicalize()?
+            .join(format!("pell-occupied-{}", std::process::id()));
+        fs::File::create_new(&path)?.write_all(b"first")?;
+        let mut editor = Presenter::untitled();
+        let input = editor.source_input().expect("new note");
+        editor
+            .source_command(&input, SourceCommand::Newline)
+            .expect("edit");
+        let proposed = editor.draft().expect("draft").text().to_owned();
+        let mut lifecycle = FileLifecycle::default();
+        for expected in ["first", "second"] {
+            lifecycle.open_menu();
+            let picker = lifecycle
+                .start_picker(FileKind::SaveAs, Document(&editor))
+                .expect("Save As");
+            let PickerCompletion::Job(job) = lifecycle
+                .picked(picker, Document(&editor), Ok::<_, ()>(Some(path.clone())))
+                .expect("picker result")
+            else {
+                panic!("expected create attempt");
+            };
+            assert!(matches!(
+                lifecycle.deliver_document(job.execute(files), &mut editor),
+                Some(FileCompletion::Failed)
+            ));
+            let review = lifecycle.review().expect("replacement choice");
+            assert!(review.can_replace());
+            assert_eq!(review.disk(), Some(expected));
+            assert_eq!(review.proposed(), proposed);
+            assert_eq!(fs::read_to_string(&path)?, expected);
+            let replace = lifecycle
+                .confirm_replace(Document(&editor))
+                .expect("confirmed replacement");
+            if expected == "first" {
+                fs::write(&path, "second")?;
+                assert!(matches!(
+                    lifecycle.deliver_document(replace.execute(files), &mut editor),
+                    Some(FileCompletion::Failed)
+                ));
+                assert_eq!(fs::read_to_string(&path)?, "second");
+                assert!(editor.destination().is_none());
+                lifecycle.dismiss();
+            } else {
+                assert!(matches!(
+                    lifecycle.deliver_document(replace.execute(files), &mut editor),
+                    Some(FileCompletion::Saved)
+                ));
+                assert_eq!(editor.destination(), Some(path.as_path()));
+                assert!(editor.can_save());
+                assert_eq!(fs::read_to_string(&path)?, proposed);
+            }
+        }
+        fs::remove_file(path)
     }
 
     fn load(session: &mut Inspection) {
@@ -175,15 +341,17 @@ mod tests {
         assert!(inspection.present().edit_copy.is_none());
         load(&mut inspection);
         let (control, notice) = inspection.present().edit_copy.expect("complete UTF-8");
-        assert_eq!(control.label, "Edit a temporary copy");
-        assert_eq!(notice, "Save As to keep a copy · No recovery");
+        assert_eq!(control.label, "Edit a copy");
+        assert_eq!(notice, "Edits apply to a separate copy.");
+        assert!(inspection.file_details().is_some());
         let intent = control.activation.expect("offer");
         // A later disk change must neither supply nor receive editor content.
         fs::write(&path, "other version")?;
         let mut editor = inspection.promote(intent).expect("current ticket");
         assert!(inspection.promote(intent).is_none());
         assert!(inspection.take_read().is_none());
-        assert_eq!(editor.present().notice, Some(notice));
+        assert!(inspection.file_details().is_none());
+        assert!(editor.destination().is_none());
         let input = editor.source_input().expect("body");
         assert_eq!(input.text, &original[3..]);
         editor
@@ -211,8 +379,8 @@ mod tests {
         for (bytes, eligible) in [
             (vec![], true),
             ("\u{feff}".as_bytes().to_vec(), true),
-            (vec![b'a'; 8192], true),
-            (vec![b'a'; 8193], false),
+            (vec![b'a'; EDITABLE_LIMIT], true),
+            (vec![b'a'; EDITABLE_LIMIT + 1], false),
             (vec![0xff], false),
             (vec![0], false),
         ] {

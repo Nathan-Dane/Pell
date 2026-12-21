@@ -1,6 +1,11 @@
 //! The shared mutation path. Callers must authorize access before dispatch.
-pub use pell_document::{Delta, Rejection};
+mod disposal;
+mod resources;
+
+pub use pell_document::{Delta, EDITABLE_LIMIT, Rejection, TextSnapshot, is_raw_control};
 use pell_document::{Document, Revision};
+use resources::OwnedDocument;
+pub use resources::{DocumentResources, SavedText};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -9,6 +14,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub struct Snapshot {
     session: u64,
     revision: Revision,
+}
+
+impl Snapshot {
+    /// Compare ownership across revisions. Edits still require exact equality.
+    pub fn same_session(self, other: Self) -> bool {
+        self.session == other.session
+    }
 }
 
 /// The resulting session target and the change from the supplied snapshot.
@@ -35,30 +47,101 @@ impl EditOutcome {
 
 pub struct Session {
     id: u64,
-    document: Document,
+    document: OwnedDocument,
+    byte_limit: Option<usize>,
 }
 
 impl Session {
+    /// Preserve the supplied text as-is. Replacements reject raw controls
+    /// even though this session has no byte limit. If disposal capacity is
+    /// full, the fresh session retries enrollment before building history.
     pub fn new(text: String) -> Self {
+        Self::with_document(OwnedDocument::fresh(&text), None)
+    }
+
+    /// Validate the initial text and enforce the same policy on replacements.
+    /// Returns Busy if the application cannot reserve a document slot.
+    pub fn bounded(text: String, max_bytes: usize) -> Result<Self, Rejection> {
+        check_size(text.len(), max_bytes)?;
+        check_text(&text)?;
+        Ok(Self::with_document(
+            OwnedDocument::admit(&text)?,
+            Some(max_bytes),
+        ))
+    }
+
+    /// Apply a byte limit to a fresh session while retaining its snapshot.
+    /// An existing limit remains in effect if it is stricter.
+    pub fn try_bound_fresh(mut self, max_bytes: usize) -> Option<Self> {
+        if self.document().can_undo() || self.document().can_redo() {
+            return None;
+        }
+        let limit = self
+            .byte_limit
+            .map_or(max_bytes, |limit| limit.min(max_bytes));
+        let content = self.document().content();
+        let len = content.len_bytes();
+        check_size(len, limit).ok()?;
+        for chunk in content.chunks(0..len).ok()? {
+            check_text(chunk).ok()?;
+        }
+        self.byte_limit = Some(limit);
+        Some(self)
+    }
+
+    fn with_document(document: OwnedDocument, byte_limit: Option<usize>) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = NEXT
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .expect("session identifiers exhausted");
         Self {
             id,
-            document: Document::new(&text),
+            document,
+            byte_limit,
         }
+    }
+
+    /// The maximum UTF-8 byte length, including any BOM in the text.
+    pub fn byte_limit(&self) -> Option<usize> {
+        self.byte_limit
     }
 
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
             session: self.id,
-            revision: self.document.revision(),
+            revision: self.document().revision(),
         }
     }
 
     pub fn document(&self) -> &Document {
-        &self.document
+        self.document.get()
+    }
+
+    /// Retain the current text across edits. A full application lane returns
+    /// Busy before cloning the root. Clone the handle to share one reservation.
+    pub fn capture(&self) -> Result<SavedText, Rejection> {
+        self.document.capture()
+    }
+
+    /// Check the target, UTF-8 range and admission policy without mutating history.
+    pub fn check_replace(
+        &self,
+        expected: Snapshot,
+        range: Range<usize>,
+        value: &str,
+    ) -> Result<(), Rejection> {
+        if expected != self.snapshot() {
+            return Err(Rejection::Stale);
+        }
+        let content = self.document().content();
+        let removed = range.len();
+        let _ = content.chunks(range)?;
+        if let Some(limit) = self.byte_limit {
+            // Construction and every history entry satisfy the same limit.
+            let retained = content.len_bytes() - removed;
+            check_size(value.len(), limit - retained)?;
+        }
+        check_text(value)
     }
 
     pub fn apply(&mut self, expected: Snapshot, edit: Edit<'_>) -> Result<EditOutcome, Rejection> {
@@ -67,9 +150,12 @@ impl Session {
         }
         let revision = expected.revision;
         let outcome = match edit {
-            Edit::Replace { range, value } => self.document.replace(revision, range, value),
-            Edit::Undo => self.document.undo(revision),
-            Edit::Redo => self.document.redo(revision),
+            Edit::Replace { range, value } => {
+                self.check_replace(expected, range.clone(), value)?;
+                self.document.replace(revision, range, value)
+            }
+            Edit::Undo => self.document.get_mut().undo(revision),
+            Edit::Redo => self.document.get_mut().redo(revision),
         }?;
         Ok(EditOutcome {
             before: expected,
@@ -79,9 +165,56 @@ impl Session {
     }
 }
 
+fn check_size(bytes: usize, max_bytes: usize) -> Result<(), Rejection> {
+    if bytes > max_bytes {
+        return Err(Rejection::TooLarge);
+    }
+    Ok(())
+}
+
+fn check_text(value: &str) -> Result<(), Rejection> {
+    if value.chars().any(is_raw_control) {
+        return Err(Rejection::RawControl);
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 pub enum Edit<'a> {
     Replace { range: Range<usize>, value: &'a str },
     Undo,
     Redo,
+}
+
+/// A history intent to pair with the snapshot captured by the caller.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HistoryCommand {
+    Undo,
+    Redo,
+}
+
+impl HistoryCommand {
+    /// Reports whether the captured revision has history in this direction.
+    pub fn is_available(self, session: &Session, expected: Snapshot) -> Result<bool, Rejection> {
+        if expected != session.snapshot() {
+            return Err(Rejection::Stale);
+        }
+        Ok(match self {
+            Self::Undo => session.document().can_undo(),
+            Self::Redo => session.document().can_redo(),
+        })
+    }
+
+    /// Rechecks the original target even if availability was queried earlier.
+    pub fn execute(
+        self,
+        session: &mut Session,
+        expected: Snapshot,
+    ) -> Result<EditOutcome, Rejection> {
+        let edit = match self {
+            Self::Undo => Edit::Undo,
+            Self::Redo => Edit::Redo,
+        };
+        session.apply(expected, edit)
+    }
 }

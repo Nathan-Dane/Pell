@@ -1,14 +1,17 @@
 use pell_actions::Session;
 use pell_views::{
     SAMPLE,
+    operations::{Continuation, Decision, Transition},
     presentation::{
-        Affinity, Anchor, CommandError,
+        Affinity, Anchor, CloseAnswer, CommandError, Content,
         Direction::{Next, Previous},
         Presenter,
-        Rejection::{InvalidRange, Stale},
-        Selection,
+        Rejection::{InvalidRange, RawControl, Stale, TooLarge},
+        Selection, SourceCapture, SourceChange,
         SourceCommand::{Delete, Move, Newline, Redo, SelectAll, Undo},
-        SourceInput, source_rows,
+        SourceInput,
+        files::Opened,
+        source_rows,
     },
 };
 
@@ -20,6 +23,112 @@ fn source() -> Presenter {
 
 fn input(p: &Presenter) -> SourceInput {
     p.source_input().expect("active source")
+}
+
+fn capture(p: &Presenter) -> SourceCapture {
+    p.source_capture().expect("active source")
+}
+
+#[test]
+fn captures_distinguish_edits_selection_and_retired_targets() {
+    let mut p = Presenter::untitled();
+    let empty = capture(&p);
+    p.insert_source(&empty, None, "🌱a").expect("seed");
+    let typed = capture(&p);
+    assert_eq!(typed.change_from(&empty), SourceChange::Text);
+    let zoom = typed.viewport().zoom.larger();
+    p.zoom_source(&typed, zoom).expect("zoom");
+    let zoomed = capture(&p);
+    assert_eq!(zoomed.viewport().zoom, zoom);
+    assert_eq!(zoomed.change_from(&typed), SourceChange::Unchanged);
+    assert_eq!(p.select_source_utf16(&typed, 1..2), Err(InvalidRange));
+    assert_eq!(p.insert_source(&typed, None, "\0"), Err(RawControl));
+    assert_eq!(capture(&p).change_from(&typed), SourceChange::Unchanged);
+    p.select_source_utf16(&typed, 2..3).expect("select a");
+    let selected = capture(&p);
+    assert_eq!(selected.change_from(&typed), SourceChange::Selection);
+    let mut backwards = selected.selection();
+    std::mem::swap(&mut backwards.anchor, &mut backwards.head);
+    p.select_source(&selected, backwards).expect("reverse");
+    let reversed = capture(&p);
+    assert_eq!(reversed.change_from(&selected), SourceChange::Selection);
+    p.insert_source(&reversed, None, "a").expect("identical");
+    let same = capture(&p);
+    assert_eq!(same.change_from(&reversed), SourceChange::Unchanged);
+    assert_eq!(p.insert_source(&reversed, None, "!"), Err(Stale));
+    p.insert_source(&same, None, "b").expect("replace");
+    let replaced = capture(&p);
+    assert_eq!(replaced.change_from(&same), SourceChange::Text);
+    assert_eq!(input(&p).text, "🌱b");
+
+    assert_eq!(
+        p.insert_source(&replaced, Some(1..1), "!"),
+        Err(InvalidRange)
+    );
+    assert_eq!(capture(&p).change_from(&replaced), SourceChange::Unchanged);
+    p.insert_source(&replaced, Some(2..2), "!")
+        .expect("insert after emoji");
+    assert_eq!(input(&p).text, "🌱!b");
+}
+
+#[test]
+fn captures_keep_exact_mark_text_and_check_native_selection_inside_it() {
+    let mut p = Presenter::untitled();
+    p.insert_source(&capture(&p), None, "🌱ab").expect("seed");
+    let original = capture(&p);
+    p.mark_source(&original, Some(2..3), "🌱あ", None)
+        .expect("start");
+    let first = capture(&p);
+    p.mark_source(&first, Some(2..5), "🌱い", None)
+        .expect("update");
+    let second = capture(&p);
+    assert_eq!(second.selection(), first.selection());
+    assert_eq!(second.change_from(&first), SourceChange::Text);
+    assert_eq!(p.unmark_source(&first), Err(Stale));
+    for range in [0..2, 3..4, 4..6] {
+        assert_eq!(p.select_source_utf16(&second, range), Err(InvalidRange));
+    }
+    p.select_source_utf16(&second, 4..5).expect("select い");
+    let selected = capture(&p);
+    assert_eq!(selected.change_from(&second), SourceChange::Selection);
+    assert_eq!(selected.selection(), input(&p).selection);
+    assert_eq!(input(&p).selected(), 8..11);
+    p.cancel_source(&selected).expect("cancel");
+    let cancelled = capture(&p);
+    assert_eq!(cancelled.change_from(&selected), SourceChange::Text);
+    assert_eq!(cancelled.change_from(&original), SourceChange::Unchanged);
+    assert_eq!(input(&p).text, "🌱ab");
+}
+
+#[test]
+fn unsupported_controls_never_retarget_or_commit_a_replacement() {
+    let mut p = source();
+    p.source_command(&input(&p), Move(Next, false))
+        .expect("right");
+    p.source_command(&input(&p), Move(Previous, true))
+        .expect("reverse");
+    let before = input(&p);
+    for value in ["a\u{b}b", "\0", "\u{7f}", "\u{85}"] {
+        assert_eq!(p.insert_source(&before, Some(1..2), value), Err(RawControl));
+        assert_eq!(
+            p.mark_source(&before, Some(1..2), value, None),
+            Err(RawControl)
+        );
+        assert!(p.present().status_is_refusal);
+        assert_eq!(input(&p).selection, before.selection);
+        assert_eq!(input(&p).text, SAMPLE);
+        assert!(input(&p).marked.is_none());
+    }
+    p.mark_source(&before, Some(1..2), "x", None)
+        .expect("preedit");
+    let marked = input(&p);
+    assert_eq!(p.insert_source(&marked, None, "y\u{b}z"), Err(RawControl));
+    assert!(input(&p).marked.is_none());
+    assert_eq!(input(&p).selection, before.selection);
+    assert_eq!(input(&p).text, SAMPLE);
+    assert!(p.present().status_is_refusal);
+    assert!(p.present().undo.activation.is_none());
+    assert!(p.request_close().is_none());
 }
 
 #[test]
@@ -129,6 +238,44 @@ fn empty_native_results_and_late_callbacks_never_replace_the_selection() {
 }
 
 #[test]
+fn replacement_and_mark_selection_ignore_forged_display_offsets() {
+    let mut p = Presenter::untitled();
+    p.replace_source(&input(&p), "🌱ab").expect("seed");
+    let mut before = input(&p);
+    before.text = "abcd".into();
+    before.selection.head.byte = 0;
+    before.marked = Some(1..2);
+    assert_eq!(p.insert_source(&before, Some(1..2), "x"), Err(InvalidRange));
+    assert_eq!(
+        p.mark_source(&before, Some(0..1), "x", None),
+        Err(InvalidRange)
+    );
+    p.mark_source(&before, Some(2..3), "🌱日", None)
+        .expect("replace a");
+
+    let mut marked = input(&p);
+    let mut reversed = marked.selection;
+    reversed.head.byte = 8;
+    marked.text.clear();
+    marked.marked = None;
+    marked.selection.anchor.byte = 0;
+    assert_eq!(
+        p.mark_source(&marked, Some(2..3), "x", None),
+        Err(InvalidRange)
+    );
+    p.select_source(&marked, reversed)
+        .expect("select 日 backwards");
+    let mut current = input(&p);
+    assert_eq!(current.selection, reversed);
+    assert_eq!(current.text, "🌱🌱日b");
+    current.text.clear();
+    current.marked = Some(0..1);
+    p.insert_source(&current, Some(2..5), "愛")
+        .expect("replace whole mark");
+    assert_eq!(input(&p).text, "🌱愛b");
+}
+
+#[test]
 fn mark_relative_utf16_is_exact_and_commit_is_one_edit() {
     let mut p = source();
     p.mark_source(&input(&p), Some(2..3), "あ", None)
@@ -163,7 +310,7 @@ fn mark_relative_utf16_is_exact_and_commit_is_one_edit() {
     invalid.head.byte = 3;
     assert_eq!(p.select_source(&mark, invalid), Err(InvalidRange));
     let large = "x".repeat(SAMPLE.len() + 2);
-    assert_eq!(p.mark_source(&mark, None, &large, None), Err(InvalidRange));
+    assert_eq!(p.mark_source(&mark, None, &large, None), Err(TooLarge));
     assert_eq!(input(&p).text, mark.text);
     assert!(p.present().undo.activation.is_none());
     let mut reversed = mark.selection;
@@ -212,21 +359,110 @@ fn identical_commit_and_blur_retire_handles_without_history() {
     assert!(p.present().undo.activation.is_none());
 }
 
-fn directed_source() -> (Presenter, Selection) {
-    let mut p = source();
-    let original = Selection {
+fn directed_selection(offset: usize) -> Selection {
+    Selection {
         anchor: Anchor {
-            byte: 6,
+            byte: offset + 6,
             affinity: Affinity::Before,
         },
         head: Anchor {
-            byte: 4,
+            byte: offset + 4,
             affinity: Affinity::After,
         },
-    };
+    }
+}
+
+fn directed_source() -> (Presenter, Selection) {
+    let mut p = source();
+    let original = directed_selection(0);
     p.select_source(&input(&p), original)
         .expect("backwards selection");
     (p, original)
+}
+
+#[test]
+fn pending_decisions_block_both_history_commands_until_cancel() {
+    for next in [
+        Continuation::Close,
+        Continuation::New,
+        Continuation::Open(Opened::Editable(Presenter::untitled())),
+    ] {
+        let mut p = Presenter::untitled();
+        p.replace_source(&input(&p), "a🌱").expect("first edit");
+        p.replace_source(&input(&p), "!").expect("second edit");
+        p.source_command(&input(&p), Undo).expect("undo second");
+        let Transition::Confirm(decision) = Decision::start(&mut p, next) else {
+            panic!("dirty document must prompt");
+        };
+        let request = decision.request();
+        let pending = input(&p);
+        let draft = p.draft().expect("pending revision");
+        for command in [Undo, Redo] {
+            let view = p.present();
+            assert!(view.undo.activation.is_none());
+            assert!(
+                matches!(view.content, Content::Source { redo, .. } if redo.activation.is_none())
+            );
+            assert_eq!(
+                p.source_command(&pending, command),
+                Err(CommandError::Rejected(Stale))
+            );
+            assert!(p.pending_close() == Some(request));
+            assert!(p.accepts_draft(&draft));
+            assert_eq!(input(&p).text, "a🌱");
+            assert_eq!(input(&p).selection, pending.selection);
+            assert!(!p.present().status_is_refusal);
+        }
+        assert!(matches!(
+            decision.answer(&mut p, request, CloseAnswer::Cancel),
+            Transition::Stay
+        ));
+        assert!(p.pending_close().is_none());
+        let view = p.present();
+        assert!(view.undo.activation.is_some());
+        assert!(matches!(view.content, Content::Source { redo, .. } if redo.activation.is_some()));
+        p.source_command(&pending, Redo).expect("same live input");
+        assert_eq!(input(&p).text, "a🌱!");
+        p.source_command(&input(&p), Undo).expect("fresh undo");
+        assert_eq!(input(&p).text, "a🌱");
+    }
+}
+
+#[test]
+fn preedit_blocks_both_history_routes_without_consuming_redo() {
+    let mut p = Presenter::untitled();
+    p.replace_source(&input(&p), "a🌱").expect("first edit");
+    p.replace_source(&input(&p), "!").expect("second edit");
+    p.source_command(&input(&p), Undo).expect("undo second");
+    let view = p.present();
+    let Content::Source { redo, .. } = view.content else {
+        panic!("source");
+    };
+    let undo = view.undo.activation.expect("undo first");
+    let redo = redo.activation.expect("redo second");
+    p.mark_source(&input(&p), Some(0..1), "日", None)
+        .expect("mark");
+    let pending = input(&p);
+    let view = p.present();
+    assert!(view.undo.activation.is_none());
+    assert!(matches!(view.content, Content::Source { redo, .. } if redo.activation.is_none()));
+    for (intent, command) in [(undo, Undo), (redo, Redo)] {
+        assert!(!p.accepts_document_intent(intent));
+        p.activate(intent);
+        assert_eq!(
+            p.source_command(&pending, command),
+            Err(CommandError::Composing)
+        );
+        let current = input(&p);
+        assert_eq!(current.text, "日🌱");
+        assert_eq!(current.marked, pending.marked);
+        assert_eq!(current.selection, pending.selection);
+    }
+    p.cancel_source(&pending).expect("same live mark");
+    assert_eq!(input(&p).text, "a🌱");
+    assert_eq!(input(&p).selected(), 5..5);
+    p.source_command(&input(&p), Redo).expect("preserved redo");
+    assert_eq!(input(&p).text, "a🌱!");
 }
 
 #[test]
@@ -263,17 +499,17 @@ fn temporary_replacement_ranges_never_redirect_the_next_key() {
 #[test]
 fn refused_terminal_result_retires_mark_before_unmark() {
     let large = "x".repeat(SAMPLE.len() + 2);
-    for (range, value) in [
-        (None, large.as_str()),
-        (Some(0..1), "x"),
-        (Some(0..1), ""),
-        (Some(0..2), "x"),
+    for (range, value, error) in [
+        (None, large.as_str(), TooLarge),
+        (Some(0..1), "x", InvalidRange),
+        (Some(0..1), "", InvalidRange),
+        (Some(0..2), "x", InvalidRange),
     ] {
         let (mut p, original) = directed_source();
         p.mark_source(&input(&p), Some(0..1), "🌱x", None)
             .expect("mark");
         let mark = input(&p);
-        assert_eq!(p.insert_source(&mark, range, value), Err(InvalidRange));
+        assert_eq!(p.insert_source(&mark, range, value), Err(error));
         assert_eq!(p.unmark_source(&mark), Err(Stale));
         p.unmark_source(&input(&p)).expect("late unmark");
         assert!(input(&p).marked.is_none());

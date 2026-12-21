@@ -114,3 +114,68 @@ fn equal_revisions_do_not_redirect_input() {
     assert_text(&b, "B");
     assert!(!b.document().can_undo());
 }
+
+#[test]
+fn grant_refusals_preserve_text_and_history_with_and_without_a_limit() {
+    let original = "ø";
+    let replacement = "🌱\t\r\n";
+    let bounded = Session::bounded(original.into(), replacement.len()).expect("bounded");
+    for (mut session, over_limit_control) in [
+        (Session::new(original.into()), Rejection::RawControl),
+        (bounded, Rejection::TooLarge),
+    ] {
+        let initial = session.snapshot();
+        let written = EditGrant::for_session(&mut session)
+            .invoke(
+                initial,
+                Edit::Replace {
+                    range: 0..original.len(),
+                    value: replacement,
+                },
+            )
+            .expect("allowed Unicode and whitespace");
+        assert_text(&session, replacement);
+        let undone = EditGrant::for_session(&mut session)
+            .invoke(written.snapshot(), Edit::Undo)
+            .expect("undo granted edit");
+        let target = undone.snapshot();
+        for (snapshot, range, value, rejection) in [
+            (initial, 1..2, "\0", Rejection::Stale),
+            (target, 1..2, "\0", Rejection::InvalidRange),
+            (target, 0..3, "\0", Rejection::InvalidRange),
+            (target, 0..2, "\0", Rejection::RawControl),
+            (target, 0..2, "a\u{85}b", Rejection::RawControl),
+            (target, 0..2, "1234567\0", over_limit_control),
+        ] {
+            assert_eq!(
+                EditGrant::for_session(&mut session)
+                    .invoke(snapshot, Edit::Replace { range, value }),
+                Err(rejection)
+            );
+            assert_eq!(session.snapshot(), target);
+            assert_text(&session, original);
+            assert!(!session.document().can_undo());
+            assert!(session.document().can_redo());
+        }
+        EditGrant::for_session(&mut session)
+            .invoke(target, Edit::Redo)
+            .expect("redo after refusals");
+        assert_text(&session, replacement);
+        let current = session.snapshot();
+        let result = EditGrant::for_session(&mut session).invoke(
+            current,
+            Edit::Replace {
+                range: 0..replacement.len(),
+                value: "12345678",
+            },
+        );
+        if session.byte_limit().is_some() {
+            assert_eq!(result, Err(Rejection::TooLarge));
+            assert_eq!(session.snapshot(), current);
+            assert_text(&session, replacement);
+        } else {
+            result.expect("valid text without a size budget");
+            assert_text(&session, "12345678");
+        }
+    }
+}

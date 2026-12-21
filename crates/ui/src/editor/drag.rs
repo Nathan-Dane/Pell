@@ -1,24 +1,31 @@
 //! Only the editor hitbox can start a drag. Once started, track the
 //! captured pointer across floating controls until release or focus loss.
-use super::{Host, Layout, Screen, Selection, SourceInput, at};
+use super::{Host, Layout, Presenter, Screen, Selection, SourceCapture, at};
 use gpui::{
     Bounds, Context, Entity, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Point, Window,
     point, px,
 };
 
 pub(super) struct Drag {
-    input: SourceInput,
+    input: SourceCapture,
     pointer: Option<Point<Pixels>>,
     scheduled: Option<std::rc::Rc<()>>,
 }
 
 impl Drag {
-    pub fn new(input: SourceInput) -> Self {
-        Self {
+    pub fn new(input: SourceCapture) -> Option<Self> {
+        (!input.is_marked()).then_some(Self {
             input,
             pointer: None,
             scheduled: None,
-        }
+        })
+    }
+
+    fn placement_input(&self, presenter: &Presenter) -> Option<SourceCapture> {
+        // Byte zero is always a boundary. Check the retained target before layout,
+        // then read the current viewport, which can change without retiring it.
+        presenter.source_utf16_offset(&self.input, 0).ok()?;
+        presenter.source_capture()
     }
 }
 
@@ -82,39 +89,42 @@ impl Host {
         let Some(mut drag) = self.editor.drag.take() else {
             return;
         };
-        let Some(bounds) = self.editor.bounds else {
+        let Some(presenter) = self.input_presenter(window) else {
             return;
         };
-        if !self.editor.active(window) || self.panel.is_some() || self.dialog.is_some() {
-            return;
-        }
-        let Screen::Example(presenter) = &mut self.screen else {
+        let Some(input) = drag.placement_input(presenter) else {
             return;
         };
-        let mut layout = Layout::new(&drag.input, bounds, &self.editor, window);
-        let delta = step(bounds, pos);
+        let Some(mut layout) = Layout::for_interaction(presenter, &input, &self.editor, window)
+        else {
+            return;
+        };
+        let delta = step(layout.content_bounds(), pos);
         let next = super::layout::clamp_offset(layout.offset + delta, layout.maximum);
         if tick {
             layout.offset = next;
         }
         let selection = Selection {
-            anchor: drag.input.selection.anchor,
+            anchor: drag.input.selection().anchor,
             head: at(layout.drag_hit(pos)),
         };
         // Apply against the last accepted target, never a freshly retargeted selection.
+        let Screen::Example(presenter) = &mut self.screen else {
+            return;
+        };
         if presenter.select_source(&drag.input, selection).is_err() {
             return;
         }
-        let Some(after) = presenter.source_input() else {
+        let Some(after) = presenter.source_capture() else {
             return;
         };
-        if selection != drag.input.selection {
+        if selection != drag.input.selection() {
             self.editor.clipboard = None;
             window.notify_text_selection_changed(&self.editor.focus);
         }
         self.editor.track_caret = false;
-        if self.editor.offset != layout.offset {
-            self.editor.offset = layout.offset;
+        let (metrics, _) = layout.reading_position(input.binding());
+        if self.editor.adopt_offset(&layout, metrics) {
             window.invalidate_character_coordinates();
         }
         drag.input = after;
@@ -148,6 +158,44 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drag_rejects_reattachment_even_with_identical_selection() {
+        let mut p = Presenter::source_fixture();
+        let drag = Drag::new(p.source_capture().expect("source")).expect("drag");
+        for _ in 0..2 {
+            let view = p.present().view_destination().expect("view");
+            p.activate(view.activation.expect("switch"));
+        }
+        let returned = p.source_capture().expect("returned");
+        assert_eq!(returned.selection(), drag.input.selection());
+        assert!(!returned.binding().same_binding(drag.input.binding()));
+        assert!(drag.placement_input(&p).is_none());
+    }
+
+    #[test]
+    fn drag_reads_live_viewport_until_the_target_retires() {
+        let mut p = Presenter::untitled();
+        let empty = p.source_capture().expect("empty");
+        p.insert_source(&empty, None, "a\nb").expect("seed");
+        let drag = Drag::new(p.source_capture().expect("source")).expect("drag");
+        p.remember_source_row(&drag.input, at(2)).expect("scroll");
+        let zoom = drag.input.viewport().zoom.larger();
+        p.zoom_source(&drag.input, zoom).expect("zoom");
+        let live = drag.placement_input(&p).expect("live");
+        assert_eq!(live.viewport().reading, at(2));
+        assert_eq!(live.viewport().zoom, zoom);
+
+        p.select_source(&drag.input, drag.input.selection())
+            .expect("same selection");
+        assert!(drag.placement_input(&p).is_none());
+        let current = p.source_capture().expect("renewed");
+        let drag = Drag::new(current.clone()).expect("drag");
+        p.mark_source(&current, None, "界", None).expect("mark");
+        assert!(drag.placement_input(&p).is_none());
+        assert!(Drag::new(p.source_capture().expect("marked")).is_none());
+    }
+
     #[test]
     fn drag_scroll_starts_at_edges_and_stays_bounded_outside() {
         let bounds = Bounds::new(point(px(10.), px(20.)), gpui::size(px(430.), px(390.)));

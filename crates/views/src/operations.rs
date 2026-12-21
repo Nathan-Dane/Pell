@@ -1,0 +1,1017 @@
+//! File operations retain their source and destination across native callbacks.
+use crate::presentation::{
+    CloseAnswer, CloseRequest, Inspection, Intent, Presenter, ReadError, Rejection,
+    files::{CheckedFiles, DiskVersion, Draft, DraftTarget, Files, Opened, WriteLease, labels},
+};
+use std::{
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
+
+mod lifecycle;
+pub use lifecycle::{FileCompletion, FileKind, FileLifecycle, FilePhase, PickerCompletion};
+
+#[derive(Clone, Copy)]
+pub enum FileSource<'a> {
+    Document(&'a Presenter),
+    Inspection(&'a Inspection),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FileScope {
+    Background,
+    Panel(u64, Option<CloseRequest>),
+    Confirmation(CloseRequest),
+    Busy,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileCommand {
+    New,
+    Open,
+    Save,
+    SaveAs,
+}
+
+impl FileCommand {
+    pub const ALL: [Self; 4] = [Self::New, Self::Open, Self::Save, Self::SaveAs];
+
+    pub fn index(self) -> usize {
+        self as usize
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::New => "new",
+            Self::Open => "open",
+            Self::Save => "save",
+            Self::SaveAs => "save-as",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::New => labels::NEW,
+            Self::Open => labels::OPEN,
+            Self::Save => labels::SAVE_CURRENT,
+            Self::SaveAs => labels::SAVE,
+        }
+    }
+
+    pub fn shortcut_labels(self) -> &'static [&'static str] {
+        labels::KEYS[self.index()]
+    }
+
+    pub fn accessible_shortcuts(self) -> &'static str {
+        match (self, cfg!(target_os = "macos")) {
+            (Self::New, true) => "Meta+N",
+            (Self::Open, true) => "Meta+O",
+            (Self::Save, true) => "Meta+S",
+            (Self::SaveAs, true) => "Meta+Shift+S",
+            (Self::New, false) => "Control+N",
+            (Self::Open, false) => "Control+O",
+            (Self::Save, false) => "Control+S",
+            (Self::SaveAs, false) => "Control+Shift+S",
+        }
+    }
+
+    /// Decode the key after the host has checked its platform's primary modifier.
+    pub fn shortcut(key: &str, shift: bool) -> Option<Self> {
+        match (key, shift) {
+            ("n", false) => Some(Self::New),
+            ("o", false) => Some(Self::Open),
+            ("s", false) => Some(Self::Save),
+            ("s", true) => Some(Self::SaveAs),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileMenu {
+    Leading,
+    LeadingFallback,
+    File,
+}
+
+impl FileMenu {
+    pub fn leading(file_visible: bool) -> Self {
+        if file_visible {
+            Self::Leading
+        } else {
+            Self::LeadingFallback
+        }
+    }
+
+    pub fn commands(
+        self,
+        target: FileTarget,
+        source: FileSource<'_>,
+        scope: FileScope,
+    ) -> impl Iterator<Item = FileCommand> {
+        FileCommand::ALL.into_iter().filter(move |&command| {
+            let belongs = match self {
+                Self::Leading => matches!(command, FileCommand::New | FileCommand::Open),
+                Self::LeadingFallback => true,
+                Self::File => matches!(command, FileCommand::Save | FileCommand::SaveAs),
+            };
+            belongs && target.allows(command, source, scope)
+        })
+    }
+}
+
+/// The New control already carries the displayed session snapshot or page.
+/// A confirmation instead binds Save As to its particular pending request.
+#[derive(Clone, Copy)]
+pub struct FileTarget {
+    scope: FileScope,
+    intent: Option<Intent>,
+}
+
+impl FileTarget {
+    pub fn displayed(intent: Intent) -> Self {
+        Self {
+            scope: FileScope::Background,
+            intent: Some(intent),
+        }
+    }
+
+    pub fn allows(self, command: FileCommand, current: FileSource<'_>, scope: FileScope) -> bool {
+        if self.scope != scope {
+            return false;
+        }
+        match scope {
+            FileScope::Busy => false,
+            FileScope::Confirmation(request) | FileScope::Panel(_, Some(request)) => {
+                matches!(command, FileCommand::Save | FileCommand::SaveAs)
+                    && matches!(current, FileSource::Document(p)
+                        if p.pending_close() == Some(request) && p.can_capture_draft()
+                            && (command != FileCommand::Save || p.can_save()))
+            }
+            FileScope::Background | FileScope::Panel(_, None) => {
+                let Some(intent) = self.intent.filter(|i| i.is_new()) else {
+                    return false;
+                };
+                match current {
+                    FileSource::Document(p) => {
+                        // A shortcut can retire preedit before Picker captures its target.
+                        // The bundled sample has no file identity even after retirement.
+                        p.accepts_document_intent(intent)
+                            && match command {
+                                FileCommand::New => true,
+                                FileCommand::Open | FileCommand::SaveAs => p.supports_files(),
+                                FileCommand::Save => p.can_save(),
+                            }
+                    }
+                    FileSource::Inspection(i) => {
+                        matches!(command, FileCommand::New | FileCommand::Open)
+                            && i.accepts_new(intent)
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl<'a> FileSource<'a> {
+    pub fn target(self, scope: FileScope) -> FileTarget {
+        let intent = match scope {
+            FileScope::Background | FileScope::Panel(_, None) => match self {
+                Self::Document(p) => p.new_intent(),
+                Self::Inspection(i) => i.new_note().activation,
+            },
+            _ => None,
+        };
+        FileTarget { scope, intent }
+    }
+
+    fn document(self) -> Option<&'a Presenter> {
+        match self {
+            Self::Document(p) => Some(p),
+            Self::Inspection(_) => None,
+        }
+    }
+
+    fn owns(self, draft: &Draft) -> bool {
+        matches!(self, Self::Document(p) if p.owns_baseline(draft))
+    }
+
+    fn owns_session(self, draft: &Draft) -> bool {
+        matches!(self, Self::Document(p) if p.owns_draft(draft))
+    }
+
+    fn accepts(self, draft: &Draft) -> bool {
+        matches!(self, Self::Document(p) if p.accepts_draft(draft))
+    }
+}
+
+enum ReadSource {
+    Document(DraftTarget),
+    Page(u64),
+}
+
+impl ReadSource {
+    fn matches(&self, current: FileSource<'_>) -> bool {
+        match self {
+            Self::Document(target) => current.document().is_some_and(|p| p.accepts_target(target)),
+            Self::Page(id) => matches!(current, FileSource::Inspection(i) if *id == i.page_id()),
+        }
+    }
+}
+
+enum Operation {
+    Read(ReadSource),
+    Create(DraftTarget),
+}
+
+pub struct Picker {
+    id: u64,
+    operation: Operation,
+}
+
+pub struct FileJob {
+    id: u64,
+    path: PathBuf,
+    operation: JobOperation,
+}
+
+pub struct FileDelivery {
+    id: u64,
+    path: PathBuf,
+    result: Completed,
+}
+
+enum JobOperation {
+    Read(ReadSource),
+    Write(WriteJob),
+}
+
+struct WriteJob {
+    kind: FileKind,
+    draft: Draft,
+    replace: Option<DiskVersion>,
+}
+
+enum Completed {
+    Activate(ReadSource, usize),
+    Read(ReadSource, Result<Opened, FileError>),
+    Write(WriteJob, WriteResult, Option<WriteLease>),
+}
+
+pub enum FileOutcome {
+    Read(Opened),
+    Written(CreateReceipt),
+}
+
+enum DeliveryOutcome {
+    Activate(usize),
+    Finished(FileOutcome),
+    Review(FileReview),
+}
+
+/// Captured comparison shown before a checked replace or after a conflict.
+pub struct FileReview {
+    kind: FileKind,
+    path: PathBuf,
+    draft: Draft,
+    disk: Option<DiskVersion>,
+    expected: Option<DiskVersion>,
+    bound_conflict: bool,
+    lease: Option<WriteLease>,
+}
+
+impl FileReview {
+    pub fn can_replace(&self) -> bool {
+        self.expected.is_some()
+    }
+
+    fn error(&self) -> FileError {
+        if self.can_replace() {
+            FileError::Exists
+        } else {
+            FileError::Conflict
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn disk(&self) -> Option<&str> {
+        self.disk.as_ref().map(DiskVersion::text)
+    }
+
+    pub fn proposed(&self) -> &str {
+        self.draft.text()
+    }
+}
+
+enum WriteResult {
+    Saved(Option<DiskVersion>),
+    Review {
+        disk: Option<DiskVersion>,
+        expected: Option<DiskVersion>,
+        bound_conflict: bool,
+    },
+    Failed(FileError),
+}
+
+impl WriteResult {
+    fn conflict(checked: CheckedFiles, path: &Path, bound_conflict: bool) -> Self {
+        Self::Review {
+            disk: (checked.probe)(path).ok(),
+            expected: None,
+            bound_conflict,
+        }
+    }
+
+    fn written(result: std::io::Result<DiskVersion>, draft: &mut Draft) -> Self {
+        match result {
+            Ok(version) if draft.verify_write(&version) => Self::Saved(Some(version)),
+            Ok(_) => Self::Failed(FileError::Write),
+            Err(error) => Self::Failed(FileError::write(error.kind())),
+        }
+    }
+}
+
+/// Single-use proof of the bytes saved for a captured session and baseline.
+pub struct CreateReceipt {
+    draft: Draft,
+    path: PathBuf,
+    version: Option<DiskVersion>,
+    _lease: WriteLease,
+}
+
+impl CreateReceipt {
+    /// Record the baseline without consuming any pending decision.
+    #[must_use]
+    pub fn record(self, presenter: &mut Presenter) -> bool {
+        self.record_for_decision(presenter, false)
+    }
+
+    fn record_for_decision(self, presenter: &mut Presenter, exact: bool) -> bool {
+        presenter.record_save(self.draft, self.path, self.version, exact)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileError {
+    Busy,
+    Unavailable,
+    UnsupportedFile,
+    ChangedWhileOpening,
+    Read,
+    Write,
+    Exists,
+    Conflict,
+    Invalid,
+    Stale,
+}
+
+impl FileError {
+    fn capture(error: Rejection) -> Self {
+        match error {
+            Rejection::Busy => Self::Busy,
+            Rejection::Unavailable => Self::Unavailable,
+            Rejection::Stale => Self::Stale,
+            _ => Self::Write,
+        }
+    }
+
+    fn write(kind: ErrorKind) -> Self {
+        match kind {
+            ErrorKind::AlreadyExists => Self::Exists,
+            ErrorKind::InvalidData => Self::Invalid,
+            _ => Self::Write,
+        }
+    }
+
+    pub fn message(&self) -> &'static str {
+        match self {
+            Self::Busy => labels::SAVE_BUSY,
+            Self::Unavailable => labels::SAVE_UNAVAILABLE,
+            Self::Read => labels::ERROR,
+            Self::UnsupportedFile => crate::en::UNSUPPORTED,
+            Self::ChangedWhileOpening => crate::en::CHANGED,
+            Self::Write => labels::WRITE,
+            Self::Exists => labels::EXISTS,
+            Self::Conflict => labels::CONFLICT,
+            Self::Invalid => labels::INVALID,
+            Self::Stale => labels::STALE,
+        }
+    }
+}
+
+impl Picker {
+    fn kind(&self) -> FileKind {
+        match self.operation {
+            Operation::Read(_) => FileKind::Open,
+            Operation::Create(_) => FileKind::SaveAs,
+        }
+    }
+
+    pub fn start(id: u64, source: FileSource<'_>, save: bool) -> Option<Self> {
+        let operation = match source {
+            FileSource::Document(p) if save => Operation::Create(p.draft_target()?),
+            FileSource::Document(p) if p.pending_close().is_none() => {
+                Operation::Read(ReadSource::Document(p.draft_target()?))
+            }
+            FileSource::Inspection(i) if !save => Operation::Read(ReadSource::Page(i.page_id())),
+            _ => return None,
+        };
+        Some(Self { id, operation })
+    }
+
+    /// Cancellation and superseded pickers leave the restored window alone.
+    pub fn picked<E>(
+        self,
+        current_id: u64,
+        current: FileSource<'_>,
+        selected: Result<Option<PathBuf>, E>,
+    ) -> Option<Result<FileJob, FileError>> {
+        if self.id != current_id {
+            return None;
+        }
+        let failure = match &self.operation {
+            Operation::Read(source) if source.matches(current) => FileError::Read,
+            Operation::Create(target) if current.document()?.accepts_target(target) => {
+                FileError::Write
+            }
+            _ => return None,
+        };
+        let path = match selected {
+            Ok(path) => path?,
+            Err(_) => return Some(Err(failure)),
+        };
+        Some(Ok(FileJob {
+            id: self.id,
+            path,
+            operation: match self.operation {
+                Operation::Read(source) => JobOperation::Read(source),
+                Operation::Create(_) => JobOperation::Write(WriteJob {
+                    kind: FileKind::SaveAs,
+                    draft: match current.document()?.draft() {
+                        Ok(draft) => draft,
+                        Err(error) => return Some(Err(FileError::capture(error))),
+                    },
+                    replace: None,
+                }),
+            },
+        }))
+    }
+}
+
+#[test]
+fn canceled_save_as_picker_errors_and_open_never_capture_a_draft() {
+    use crate::presentation::files::DRAFT_CAPTURES;
+
+    let mut p = Presenter::untitled();
+    p.insert_source(&p.source_input().expect("source"), None, "draft")
+        .expect("insert");
+    let source = FileSource::Document(&p);
+    DRAFT_CAPTURES.set(0);
+    assert!(matches!(
+        FileLifecycle::default().start_save(source),
+        Err(FileError::Stale)
+    ));
+    let picker = Picker::start(1, source, true).expect("save as");
+    assert!(picker.picked(1, source, Ok::<_, ()>(None)).is_none());
+    for (save, error) in [(true, FileError::Write), (false, FileError::Read)] {
+        let picker = Picker::start(1, source, save).expect("picker");
+        assert!(matches!(picker.picked(1, source, Err(())), Some(Err(e)) if e == error));
+    }
+
+    let files = Files {
+        inspect: |_| Inspection::new(|_| Err(ReadError::Failed)),
+        save_new: |_, _| unreachable!(),
+        checked: None,
+    };
+    let open = || {
+        Picker::start(2, source, false)
+            .expect("open")
+            .picked(2, source, Ok::<_, ()>(Some("note".into())))
+            .expect("current picker")
+            .expect("open job")
+    };
+    let path = Some(Path::new("note"));
+    assert!(matches!(
+        open().execute(files).finish(2, path, source),
+        Some(Err(FileError::Read))
+    ));
+    assert!(matches!(
+        open()
+            .execute_with_tabs(files, 0, &[(1, "note".into())])
+            .finish_for_lifecycle(2, path, source),
+        Some(Ok(DeliveryOutcome::Activate(1)))
+    ));
+    assert_eq!(DRAFT_CAPTURES.get(), 0);
+}
+
+#[test]
+fn composition_started_after_picker_creation_blocks_save_as_and_open_delivery() {
+    use crate::presentation::files::DRAFT_CAPTURES;
+
+    let mut p = Presenter::untitled();
+    let source = FileSource::Document(&p);
+    DRAFT_CAPTURES.set(0);
+    let save = Picker::start(1, source, true).expect("save as");
+    let selected = || Ok::<_, ()>(Some("note".into()));
+    let delivery = Picker::start(2, source, false)
+        .expect("open")
+        .picked(2, source, selected())
+        .expect("current picker")
+        .expect("open job")
+        .execute(Files {
+            inspect: |_| Inspection::new(|_| Err(ReadError::Failed)),
+            save_new: |_, _| unreachable!(),
+            checked: None,
+        });
+
+    p.mark_source(&p.source_input().expect("input"), None, "日", None)
+        .expect("preedit");
+    let current = FileSource::Document(&p);
+    assert!(save.picked(1, current, selected()).is_none());
+    assert!(matches!(
+        delivery.finish(2, Some(Path::new("note")), current),
+        Some(Err(FileError::Stale))
+    ));
+    assert_eq!(DRAFT_CAPTURES.get(), 0);
+}
+
+#[test]
+fn checked_writes_only_materialize_the_draft_for_review() {
+    use crate::presentation::files::DRAFT_CAPTURES;
+
+    let mut p = Presenter::untitled();
+    p.insert_source(&p.source_input().expect("source"), None, "draft")
+        .expect("insert");
+    let mut files = Files {
+        inspect: |_| unreachable!(),
+        save_new: |_, _| unreachable!(),
+        checked: Some(CheckedFiles {
+            same_destination: |a, b| Ok(a == b),
+            probe: |_| Ok(DiskVersion::new("outside".into(), ())),
+            create: |_, _| Ok(DiskVersion::new("draft".into(), ())),
+            replace: |_, _, _| Ok(DiskVersion::new("draft".into(), ())),
+        }),
+    };
+    let mut flow = FileLifecycle::default();
+    flow.open_menu();
+    let source = FileSource::Document(&p);
+    DRAFT_CAPTURES.set(0);
+    let stale = Picker::start(1, source, true).expect("earlier picker");
+    let picker = flow.start_picker(FileKind::SaveAs, source).expect("picker");
+    assert_eq!(DRAFT_CAPTURES.get(), 0);
+    let Some(PickerCompletion::Job(create)) =
+        flow.picked(picker, source, Ok::<_, ()>(Some("note".into())))
+    else {
+        panic!("save as job");
+    };
+    assert_eq!(DRAFT_CAPTURES.get(), 1);
+    let deliver = |flow: &mut FileLifecycle, p: &mut Presenter, job: FileJob| {
+        let delivery = job.execute(files);
+        assert!(matches!(&delivery.result,
+            Completed::Write(job, WriteResult::Saved(Some(_)), Some(_)) if !job.draft.is_materialized()));
+        assert!(matches!(
+            flow.deliver_document(delivery, p),
+            Some(FileCompletion::Saved)
+        ));
+    };
+    deliver(&mut flow, &mut p, create);
+    // Recording the save retires the baseline without changing the revision.
+    let selected = Ok::<_, ()>(Some("other".into()));
+    assert!(
+        stale
+            .picked(1, FileSource::Document(&p), selected)
+            .is_none()
+    );
+    assert_eq!(DRAFT_CAPTURES.get(), 1);
+    let replace = flow
+        .start_save(FileSource::Document(&p))
+        .expect("direct save");
+    deliver(&mut flow, &mut p, replace);
+
+    files.checked.as_mut().expect("checked").replace =
+        |_, _, _| Err(ErrorKind::AlreadyExists.into());
+    let conflict = flow
+        .start_save(FileSource::Document(&p))
+        .expect("direct save")
+        .execute(files);
+    assert!(matches!(&conflict.result,
+        Completed::Write(job, WriteResult::Review { .. }, Some(_)) if job.draft.is_materialized()));
+    // Both targets still have the current revision when the bound conflict arrives.
+    let source = FileSource::Document(&p);
+    DRAFT_CAPTURES.set(0);
+    let save_as = Picker::start(3, source, true).expect("pending Save As");
+    let activation = Picker::start(4, source, false)
+        .expect("pending Open")
+        .picked(4, source, Ok::<_, ()>(Some("other".into())))
+        .expect("current picker")
+        .expect("open job")
+        .execute_with_tabs(files, 0, &[(1, "other".into())]);
+    assert!(matches!(activation.result, Completed::Activate(_, 1)));
+    assert!(matches!(
+        flow.deliver_document(conflict, &mut p),
+        Some(FileCompletion::Failed)
+    ));
+    assert_eq!(flow.review().expect("comparison").proposed(), "draft");
+    assert!(p.disk_warning().is_some());
+    let current = FileSource::Document(&p);
+    assert!(
+        save_as
+            .picked(3, current, Ok::<_, ()>(Some("copy".into())))
+            .is_none()
+    );
+    assert!(matches!(
+        activation.finish_for_lifecycle(4, Some(Path::new("other")), current),
+        Some(Err(FileError::Stale))
+    ));
+    assert_eq!(DRAFT_CAPTURES.get(), 0);
+}
+
+#[test]
+fn receipt_for_an_unread_draft_cannot_bind_a_destination() {
+    let mut p = Presenter::untitled();
+    for version in [None, Some(DiskVersion::new(String::new(), ()))] {
+        let draft = p.draft().expect("draft");
+        let receipt = CreateReceipt {
+            _lease: draft.try_write().expect("available gate"),
+            draft,
+            path: "unwritten".into(),
+            version,
+        };
+        assert!(!receipt.record(&mut p));
+        assert!(p.destination().is_none());
+    }
+}
+
+#[test]
+fn review_text_and_a_different_capture_cannot_prove_a_checked_write() {
+    let mut p = Presenter::untitled();
+    let mut draft = p.draft().expect("draft");
+    assert_eq!(draft.text(), "");
+    assert!(draft.verify_write(&DiskVersion::new(String::new(), ())));
+    let receipt = CreateReceipt {
+        _lease: draft.try_write().expect("available gate"),
+        draft,
+        path: "unwritten".into(),
+        version: Some(DiskVersion::new(String::new(), ())),
+    };
+    assert!(!receipt.record(&mut p));
+    assert!(p.destination().is_none());
+}
+
+impl FileJob {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn replace(id: u64, kind: FileKind, draft: Draft, path: PathBuf, version: DiskVersion) -> Self {
+        Self {
+            id,
+            path,
+            operation: JobOperation::Write(WriteJob {
+                kind,
+                draft,
+                replace: Some(version),
+            }),
+        }
+    }
+
+    pub fn execute(self, files: Files) -> FileDelivery {
+        self.execute_with_tabs(files, 0, &[])
+    }
+
+    /// The caller holds tab order fixed until delivery. Resolve aliases on the
+    /// worker, before a Save As can claim another document's destination.
+    pub fn execute_with_tabs(
+        self,
+        files: Files,
+        active: usize,
+        tabs: &[(usize, PathBuf)],
+    ) -> FileDelivery {
+        let existing = tabs.iter().find_map(|(slot, path)| {
+            (path == &self.path
+                || files
+                    .checked
+                    .is_some_and(|c| (c.same_destination)(path, &self.path).unwrap_or(false)))
+            .then_some(*slot)
+        });
+        let result = match self.operation {
+            JobOperation::Read(source) => match existing {
+                Some(slot) => Completed::Activate(source, slot),
+                None => Completed::Read(
+                    source,
+                    files
+                        .open_checked(self.path.clone())
+                        .map_err(|error| match error {
+                            ReadError::Failed => FileError::Read,
+                            ReadError::Unsupported => FileError::UnsupportedFile,
+                            ReadError::Changed => FileError::ChangedWhileOpening,
+                        }),
+                ),
+            },
+            JobOperation::Write(mut job) => {
+                let lease = job.draft.try_write();
+                let result = if existing.is_some_and(|slot| slot != active) {
+                    WriteResult::Failed(FileError::Exists)
+                } else if lease.is_some() {
+                    job.execute(files, &self.path)
+                } else {
+                    WriteResult::Failed(FileError::Stale)
+                };
+                if matches!(result, WriteResult::Review { .. }) {
+                    // Prepare the comparison before handing it to the UI.
+                    job.draft.text();
+                }
+                Completed::Write(job, result, lease)
+            }
+        };
+        FileDelivery {
+            id: self.id,
+            path: self.path,
+            result,
+        }
+    }
+}
+
+impl WriteJob {
+    fn is_bound_destination(&self, checked: CheckedFiles, path: &Path) -> Result<bool, FileError> {
+        let Some(bound) = self.draft.destination() else {
+            return Ok(false);
+        };
+        (checked.same_destination)(bound, path)
+            .map(|same| same || bound == path)
+            .map_err(|error| FileError::write(error.kind()))
+    }
+
+    fn review(&self, checked: CheckedFiles, path: &Path, bound: bool) -> WriteResult {
+        use WriteResult::{Failed, Review};
+        if bound && self.draft.version().is_none() {
+            return Failed(FileError::Write);
+        }
+        let disk = match (checked.probe)(path) {
+            Ok(disk) => disk,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Review {
+                    disk: None,
+                    expected: None,
+                    bound_conflict: bound,
+                };
+            }
+            Err(error) => return Failed(FileError::write(error.kind())),
+        };
+        // A probe supplies comparison text, but only the captured version
+        // authorizes replacement of the bound destination.
+        let expected = if bound {
+            self.draft
+                .version()
+                .filter(|prior| !self.draft.disk_changed && prior.text() == disk.text())
+                .cloned()
+        } else {
+            Some(disk.clone())
+        };
+        Review {
+            bound_conflict: bound && expected.is_none(),
+            disk: Some(disk),
+            expected,
+        }
+    }
+
+    fn execute(&mut self, files: Files, path: &Path) -> WriteResult {
+        use WriteResult::{Failed, Saved};
+        let Some(checked) = files.checked else {
+            if self.replace.is_some() || self.draft.version().is_some() {
+                return Failed(FileError::Write);
+            }
+            return match (files.save_new)(path, self.draft.text()) {
+                Ok(()) => Saved(None),
+                Err(error) => Failed(FileError::write(error.kind())),
+            };
+        };
+        let bound = if self.kind == FileKind::Save {
+            true
+        } else {
+            match self.is_bound_destination(checked, path) {
+                Ok(bound) => bound,
+                Err(error) => return Failed(error),
+            }
+        };
+        if let Some(expected) = &self.replace {
+            if bound && self.draft.disk_changed {
+                return self.review(checked, path, bound);
+            }
+            if bound
+                && self
+                    .draft
+                    .version()
+                    .is_none_or(|prior| !prior.same_capture(expected))
+            {
+                return Failed(FileError::Stale);
+            }
+            let result = (checked.replace)(path, expected, self.draft.parts());
+            if matches!(&result, Err(error) if matches!(error.kind(), ErrorKind::AlreadyExists | ErrorKind::NotFound))
+            {
+                return WriteResult::conflict(checked, path, bound);
+            }
+            return WriteResult::written(result, &mut self.draft);
+        }
+        if bound {
+            return self.review(checked, path, bound);
+        }
+        match (checked.create)(path, self.draft.parts()) {
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                match self.is_bound_destination(checked, path) {
+                    Ok(bound) => self.review(checked, path, bound),
+                    Err(error) => Failed(error),
+                }
+            }
+            result => WriteResult::written(result, &mut self.draft),
+        }
+    }
+}
+
+impl FileDelivery {
+    fn kind(&self) -> FileKind {
+        match self.result {
+            Completed::Read(..) | Completed::Activate(..) => FileKind::Open,
+            Completed::Write(ref job, ..) => job.kind,
+        }
+    }
+
+    /// Only a different operation keeps its busy state. A rejected result for
+    /// this operation must leave the panel available for retry or cancellation.
+    pub fn finish(
+        self,
+        id: u64,
+        path: Option<&Path>,
+        current: FileSource<'_>,
+    ) -> Option<Result<FileOutcome, FileError>> {
+        self.finish_for_lifecycle(id, path, current)
+            .map(|result| match result? {
+                DeliveryOutcome::Activate(_) => Err(FileError::Stale),
+                DeliveryOutcome::Finished(outcome) => Ok(outcome),
+                DeliveryOutcome::Review(review) => Err(review.error()),
+            })
+    }
+
+    fn finish_for_lifecycle(
+        self,
+        id: u64,
+        path: Option<&Path>,
+        current: FileSource<'_>,
+    ) -> Option<Result<DeliveryOutcome, FileError>> {
+        if id != self.id {
+            return None;
+        }
+        if path != Some(self.path.as_path()) {
+            return Some(Err(FileError::Stale));
+        }
+        Some(match self.result {
+            Completed::Activate(source, slot) if source.matches(current) => {
+                Ok(DeliveryOutcome::Activate(slot))
+            }
+            Completed::Read(source, result) if source.matches(current) => {
+                result.map(|opened| DeliveryOutcome::Finished(FileOutcome::Read(opened)))
+            }
+            Completed::Write(job, result, lease) => match result {
+                WriteResult::Saved(version) if current.owns(&job.draft) => Ok(
+                    DeliveryOutcome::Finished(FileOutcome::Written(CreateReceipt {
+                        draft: job.draft,
+                        path: self.path,
+                        version,
+                        _lease: lease.expect("a successful write owns its gate"),
+                    })),
+                ),
+                WriteResult::Review {
+                    disk,
+                    expected,
+                    bound_conflict,
+                } if current.owns(&job.draft)
+                    && (expected.is_none() || current.accepts(&job.draft)) =>
+                {
+                    // A spelling alias never changes the path tied to the
+                    // original authority. Show and submit that exact path.
+                    let path = match (job.draft.version(), &expected) {
+                        (Some(prior), Some(token)) if prior.same_capture(token) => job
+                            .draft
+                            .destination()
+                            .expect("a bound version has a path")
+                            .to_owned(),
+                        _ => self.path,
+                    };
+                    Ok(DeliveryOutcome::Review(FileReview {
+                        kind: job.kind,
+                        path,
+                        draft: job.draft,
+                        disk,
+                        expected,
+                        bound_conflict,
+                        lease,
+                    }))
+                }
+                WriteResult::Failed(error) if current.accepts(&job.draft) => Err(error),
+                _ => Err(FileError::Stale),
+            },
+            _ => Err(FileError::Stale),
+        })
+    }
+}
+
+pub enum Continuation {
+    Close,
+    New,
+    Open(Opened),
+}
+
+pub struct Decision {
+    request: CloseRequest,
+    next: Continuation,
+}
+
+#[must_use]
+pub enum Transition {
+    Proceed(Continuation),
+    Confirm(Decision),
+    Stay,
+}
+
+impl Decision {
+    /// A presenter supplied at launch can already be awaiting Close or New.
+    pub fn at_launch(presenter: &mut Presenter) -> Option<Self> {
+        let request = presenter.pending_close()?;
+        // Only the original decision owns the staged document. A presenter
+        // launched without it must keep its current document.
+        if request.is_open() {
+            let _ = presenter.answer_open(&request, CloseAnswer::Cancel);
+            return None;
+        }
+        let next = if request.is_new() {
+            Continuation::New
+        } else {
+            Continuation::Close
+        };
+        Some(Self { request, next })
+    }
+
+    pub fn start(presenter: &mut Presenter, next: Continuation) -> Transition {
+        // A repeated Close must leave the existing decision (including Open) intact.
+        if presenter.pending_close().is_some() {
+            return Transition::Stay;
+        }
+        let request = match next {
+            Continuation::Close => presenter.request_close(),
+            Continuation::New => presenter.request_new(),
+            Continuation::Open(_) => presenter.request_open(),
+        };
+        match request {
+            Some(request) => Transition::Confirm(Self { request, next }),
+            None => Transition::Proceed(next),
+        }
+    }
+
+    pub fn request(&self) -> CloseRequest {
+        self.request
+    }
+
+    pub fn is_replacement(&self) -> bool {
+        !matches!(self.next, Continuation::Close)
+    }
+
+    pub fn warning(&self) -> &'static str {
+        self.request.warning()
+    }
+
+    pub fn answer(
+        self,
+        presenter: &mut Presenter,
+        request: CloseRequest,
+        answer: CloseAnswer,
+    ) -> Transition {
+        if request != self.request || presenter.pending_close() != Some(request) {
+            return Transition::Confirm(self);
+        }
+        let leave = match self.next {
+            Continuation::Close => presenter.answer_close(&request, answer),
+            Continuation::New => presenter.answer_new(&request, answer),
+            Continuation::Open(_) => presenter.answer_open(&request, answer),
+        };
+        if leave {
+            Transition::Proceed(self.next)
+        } else {
+            Transition::Stay
+        }
+    }
+
+    /// A successful write can outlive both the displayed revision and its prompt.
+    pub fn written(self, presenter: &mut Presenter, receipt: CreateReceipt) -> Transition {
+        let exact = presenter.pending_close() == Some(self.request)
+            && presenter.accepts_draft(&receipt.draft);
+        let recorded = receipt.record_for_decision(presenter, exact);
+        if recorded && exact {
+            Transition::Proceed(self.next)
+        } else {
+            Transition::Confirm(self)
+        }
+    }
+}

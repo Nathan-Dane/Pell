@@ -14,38 +14,99 @@
 //! use pell_ui::control;
 //! ```
 //! ```compile_fail
-//! use pell_ui::LIGHT;
-//! ```
-//! ```compile_fail
-//! use pell_ui::DARK;
-//! ```
-//! ```compile_fail
 //! use pell_ui::Palette;
 //! ```
 mod chrome;
 mod close;
+mod controls;
+mod desktop;
 mod editor;
+mod field;
 mod files;
 mod frame;
+mod gallery;
 mod icon;
 mod inspection;
+mod modal;
 mod new_note;
+mod surfaces;
 mod viewport;
-use gpui::{
-    ClickEvent, Context, Div, FocusHandle, FontWeight, Render, Role, Stateful, Toggled, Window,
-    div, prelude::*, px, rgb,
+#[cfg(windows)]
+use controls::is_button_space;
+use controls::{
+    BUTTON_GAP, BUTTON_PADDING, ButtonKind, button, clear_focus_cues, control, control_face,
+    is_traversal, pointer_focus, repeated_activation,
 };
+use gpui::{Context, Div, FocusHandle, Render, Role, Stateful, Window, div, prelude::*, px, rgb};
 use icon::Icon;
-use pell_design::{DARK, LIGHT, Palette};
-use pell_platform::{Backdrop, Surface};
-use pell_views::presentation::{Content, Control, Inspection, Intent, Presenter, State};
+use pell_design::appearance::{ColorScheme, SurfaceRole, Theme};
+use pell_views::presentation::{Content, Control, Inspection, Intent, Presentation, Presenter};
+
+#[derive(Clone, Copy)]
+pub(crate) struct Palette {
+    theme: Theme,
+    colors: pell_design::Palette,
+    scale_factor: f32,
+}
+
+impl Palette {
+    fn new(theme: Theme) -> Self {
+        Self {
+            theme,
+            colors: theme.palette(),
+            scale_factor: 1.,
+        }
+    }
+
+    fn for_scheme(scheme: ColorScheme) -> Self {
+        Self::new(Theme {
+            scheme,
+            ..Theme::default()
+        })
+    }
+}
+
+impl std::ops::Deref for Palette {
+    type Target = pell_design::Palette;
+
+    fn deref(&self) -> &Self::Target {
+        &self.colors
+    }
+}
 
 pub fn run(presenter: Presenter) {
-    launch(presenter.title(), Screen::Example(presenter), None);
+    launch(presenter.title(), Screen::Example(presenter), None, None);
+}
+
+pub fn run_workspace() {
+    launch_gallery(
+        pell_views::presentation::gallery_documents::WORKSPACE,
+        GalleryScene::Workspace,
+    );
+}
+
+pub fn run_review() {
+    launch_gallery(pell_views::gallery_review::TITLE, GalleryScene::Review);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GalleryScene {
+    Workspace,
+    Review,
+}
+
+fn launch_gallery(title: &'static str, scene: GalleryScene) {
+    let presenter = Presenter::gallery(Default::default());
+    launch(title, Screen::Example(presenter), None, Some(scene));
 }
 
 pub fn inspect(session: Inspection) {
-    launch(session.present().title, Screen::Inspection(session), None);
+    launch(
+        session.present().title,
+        Screen::Inspection(session),
+        None,
+        None,
+    );
 }
 
 enum Screen {
@@ -55,19 +116,23 @@ enum Screen {
 
 use pell_views::presentation::files::Files;
 
-pub fn desktop(files: Files, initial: Option<Inspection>) {
-    let screen = initial.map_or_else(
-        || Screen::Example(Presenter::untitled()),
-        Screen::Inspection,
+pub fn desktop(files: Files, initial: Option<std::path::PathBuf>) {
+    let presenter = Presenter::untitled();
+    launch(
+        presenter.title(),
+        Screen::Example(presenter),
+        Some((files, initial)),
+        None,
     );
-    let title = match &screen {
-        Screen::Example(p) => p.title(),
-        Screen::Inspection(i) => i.present().title,
-    };
-    launch(title, screen, Some(files));
 }
 
-fn launch(title: &'static str, screen: Screen, files: Option<Files>) {
+fn launch(
+    title: &'static str,
+    screen: Screen,
+    desktop: Option<(Files, Option<std::path::PathBuf>)>,
+    scene: Option<GalleryScene>,
+) {
+    let (files, initial) = desktop.map_or((None, None), |(files, path)| (Some(files), path));
     pell_platform::run(title, move |window, cx: &mut Context<Host>| {
         if files.is_some()
             || matches!(&screen, Screen::Example(presenter) if presenter.is_editable())
@@ -81,6 +146,14 @@ fn launch(title: &'static str, screen: Screen, files: Option<Files>) {
         cx.on_focus_lost(window, Host::restore_focus).detach();
         cx.observe_window_activation(window, Host::restore_focus)
             .detach();
+        let workspace = scene == Some(GalleryScene::Workspace);
+        cx.observe_window_bounds(window, |host, window, cx| {
+            if let Some(scene) = &mut host.workspace {
+                scene.interrupt_drag(window, cx);
+                cx.notify();
+            }
+        })
+        .detach();
         let mut host = Host {
             #[cfg(target_os = "macos")]
             lights: None,
@@ -90,13 +163,20 @@ fn launch(title: &'static str, screen: Screen, files: Option<Files>) {
             caption_key: None,
             last_title: title.into(),
             files,
+            tabs: Default::default(),
             panel: None,
-            staged: None,
-            file_serial: 0,
+            file_lifecycle: Default::default(),
+            file_failure: None,
             tab_navigation: false,
             dialog: None,
             buttons: Default::default(),
             press: None,
+            modal_press: None,
+            patterns: None,
+            workspace: workspace.then(|| Box::new(gallery::workspace::Workspace::new(cx))),
+            workspace_visible: workspace,
+            review: (scene == Some(GalleryScene::Review))
+                .then(|| Box::new(gallery::review::Scene::new())),
             note_focus: None,
             note_scroll: gpui::ScrollHandle::new(),
             focus,
@@ -104,15 +184,21 @@ fn launch(title: &'static str, screen: Screen, files: Option<Files>) {
             editor: editor::Editor::new(window, cx),
             scroll: gpui::ScrollHandle::new(),
         };
-        if let Screen::Example(presenter) = &host.screen
-            && let Some(request) = presenter.pending_close()
+        if let Screen::Example(presenter) = &mut host.screen
+            && let Some(decision) = pell_views::operations::Decision::at_launch(presenter)
         {
-            host.show_confirmation(request, window, cx);
-        } else if matches!(&host.screen, Screen::Example(presenter) if presenter.source_input().is_some())
+            host.show_confirmation(decision, window, cx);
+        } else if matches!(&host.screen, Screen::Example(presenter) if presenter.source_capture().is_some())
         {
             host.focus_editor(window, cx);
         }
-        host.schedule_read(cx);
+        host.tabs.pristine = matches!(&host.screen,Screen::Example(p) if p.destination().is_none());
+        host.remember_current();
+        if let Some(path) = initial {
+            host.start_open(path, window, cx);
+        } else {
+            host.schedule_read(cx);
+        }
         host
     });
 }
@@ -126,9 +212,10 @@ struct Host {
     caption_key: Option<chrome::CaptionKey>,
     last_title: String,
     files: Option<Files>,
+    tabs: desktop::Tabs,
     panel: Option<files::Panel>,
-    staged: Option<pell_views::presentation::files::Opened>,
-    file_serial: u64,
+    file_failure: Option<&'static str>,
+    file_lifecycle: pell_views::operations::FileLifecycle,
     #[cfg(target_os = "macos")]
     lights: Option<gpui::Pixels>,
     tab_navigation: bool,
@@ -137,6 +224,11 @@ struct Host {
     // handles so cancellation can return to the exact invoking control.
     buttons: std::collections::HashMap<ControlId, FocusHandle>,
     press: Option<frame::Press>,
+    modal_press: Option<modal::Press>,
+    patterns: Option<Box<gallery::patterns::Gallery>>,
+    workspace: Option<Box<gallery::workspace::Workspace>>,
+    workspace_visible: bool,
+    review: Option<Box<gallery::review::Scene>>,
     note_focus: Option<frame::NoteFocus>,
     note_scroll: gpui::ScrollHandle,
     focus: FocusHandle,
@@ -146,18 +238,40 @@ struct Host {
 }
 
 impl Host {
+    fn showing_workspace(&self) -> bool {
+        self.workspace_visible && !self.showing_pattern()
+    }
+
     fn restore_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !window.is_window_active() {
             self.press = None;
+            self.modal_press = None;
+            if let Some(review) = &mut self.review {
+                review.clear_press();
+            }
+            if let Some(workspace) = &mut self.workspace {
+                workspace.interrupt_drag(window, cx);
+            }
             return;
         }
         if window
             .focused(cx)
             .is_none_or(|handle| !handle.is_rendered(window))
         {
-            if let Some(panel) = &self.panel {
+            if self.showing_workspace()
+                && let Some(workspace) = &self.workspace
+            {
+                window.focus(workspace.default_focus(), cx);
+            } else if let Some(focus) = self.patterns.as_ref().and_then(|g| g.default_focus()) {
+                self.modal_press = None;
+                window.focus(focus, cx);
+            } else if let Some(focus) = self.file_review_focus() {
+                let focus = focus.clone();
+                self.modal_press = None;
+                window.focus(&focus, cx);
+            } else if let Some(panel) = &self.panel {
                 window.focus(
-                    if panel.busy {
+                    if self.file_lifecycle.phase().is_busy() {
                         &self.focus
                     } else {
                         &panel.focus
@@ -179,306 +293,55 @@ impl Host {
 
 fn window_palette(window: &Window) -> Palette {
     use gpui::WindowAppearance::*;
-    match window.appearance() {
-        Light | VibrantLight => LIGHT,
-        Dark | VibrantDark => DARK,
-    }
-}
-
-fn backdrop(p: Palette, surface: Surface) -> gpui::Rgba {
-    let color = match surface {
-        Surface::Window => p.paper,
-        Surface::Local => p.card,
+    let scheme = match window.appearance() {
+        Light | VibrantLight => ColorScheme::Light,
+        Dark | VibrantDark => ColorScheme::Dark,
     };
-    match pell_platform::backdrop(surface) {
-        Backdrop::Opaque => rgb(color),
+    Palette {
+        scale_factor: window.scale_factor(),
+        ..Palette::for_scheme(scheme)
     }
 }
 
-fn surface(p: Palette, focus: &FocusHandle) -> Stateful<Div> {
-    named_surface("surface", p, focus)
+fn effective_palette(native: Palette, view: &Presentation) -> Palette {
+    if let Content::Gallery { appearance, .. } = &view.content {
+        Palette {
+            scale_factor: native.scale_factor,
+            ..Palette::new(gallery::appearance::theme(appearance.profile))
+        }
+    } else {
+        native
+    }
 }
 
-fn named_surface(id: impl Into<gpui::ElementId>, p: Palette, focus: &FocusHandle) -> Stateful<Div> {
-    application(id, p)
-        .track_focus(focus)
-        .overflow_y_scroll()
-        .p_6()
-        .pt(px(60.))
-        .flex()
-        .flex_col()
-        .gap_5()
+#[test]
+fn effective_gallery_palette_keeps_the_native_window_scale() {
+    let native = Palette {
+        scale_factor: 4.,
+        ..Palette::for_scheme(ColorScheme::Dark)
+    };
+    let view = Presenter::gallery(Default::default()).present();
+    let effective = effective_palette(native, &view);
+    assert_eq!(effective.theme.scheme, ColorScheme::Light);
+    assert_eq!(effective.scale_factor, 4.);
 }
 
 fn application(id: impl Into<gpui::ElementId>, p: Palette) -> Stateful<Div> {
-    div()
-        .id(id)
+    surfaces::paint(div().id(id), surfaces::recipe(p, SurfaceRole::Window))
         .role(Role::Application)
         .size_full()
-        .bg(backdrop(p, Surface::Window))
         .text_color(rgb(p.ink))
         .text_size(px(pell_design::BODY_SIZE))
 }
 
-const BUTTON_PADDING: f32 = 9.;
-const BUTTON_GAP: f32 = 2.;
-
 fn island(p: Palette) -> Div {
-    div()
+    let recipe = surfaces::recipe(p, SurfaceRole::Island);
+    surfaces::paint(div(), recipe)
         .flex()
         .flex_wrap()
         .items_center()
         .gap(px(BUTTON_GAP))
-        .p(px(pell_design::ISLAND_INSET))
-        .rounded(px(pell_design::ISLAND_RADIUS))
-        .bg(backdrop(p, Surface::Local))
-        .shadow_sm()
-}
-
-enum ButtonKind {
-    Normal,
-    Selected,
-    Destructive,
-    Disabled,
-}
-
-// Buttons block pointer hits on the surface, so both share this capture hook.
-fn pointer_focus(element: Stateful<Div>, cx: &Context<Host>) -> Stateful<Div> {
-    element.capture_any_mouse_down(cx.listener(clear_focus_cues))
-}
-
-fn clear_focus_cues(
-    host: &mut Host,
-    _: &gpui::MouseDownEvent,
-    _: &mut Window,
-    cx: &mut Context<Host>,
-) {
-    if std::mem::take(&mut host.tab_navigation) {
-        cx.notify();
-    }
-}
-
-fn button(
-    tab_navigation: bool,
-    cx: &Context<Host>,
-    p: Palette,
-    id: impl Into<gpui::ElementId>,
-    label: &'static str,
-    kind: ButtonKind,
-) -> Stateful<Div> {
-    let base = div()
-        .id(id)
-        .block_mouse_except_scroll()
-        .role(Role::Button)
-        .aria_label(label)
-        .flex()
-        .items_center()
-        .justify_center()
-        .gap(px(7.))
-        .min_h(px(pell_design::CONTROL_HEIGHT))
-        .min_w(px(pell_design::CONTROL_HEIGHT))
-        .rounded(px(pell_design::CONTROL_RADIUS))
-        .border_2()
-        .border_color(gpui::transparent_black())
-        .px(px(BUTTON_PADDING))
-        .text_size(px(pell_design::LABEL_SIZE));
-    let base = pointer_focus(base, cx);
-    let enabled = match kind {
-        ButtonKind::Disabled => {
-            return base
-                .capture_any_mouse_down(|_, window, _| window.prevent_default())
-                .text_color(rgb(p.disabled))
-                .aria_description(pell_views::presentation::UNAVAILABLE)
-                .a11y_synthetic_children(|builder| builder.parent_node().set_disabled());
-        }
-        ButtonKind::Normal => base.text_color(rgb(p.ink)),
-        ButtonKind::Selected => base
-            .bg(rgb(p.selected))
-            .text_color(rgb(p.accent))
-            .font_weight(FontWeight::SEMIBOLD)
-            .shadow_sm(),
-        ButtonKind::Destructive => base.text_color(rgb(p.danger)),
-    };
-    enabled
-        .focusable()
-        .tab_stop(true)
-        .cursor_pointer()
-        .when(tab_navigation, |el| {
-            el.focus(|style| style.border_color(rgb(p.focus)))
-        })
-        .hover(|style| style.bg(rgb(p.hover)))
-        .active(|style| style.bg(rgb(p.pressed)))
-}
-
-fn gallery_reset_target(presenter: &Presenter) -> Option<(&'static str, usize)> {
-    if presenter.is_editable() {
-        return None;
-    }
-    let Content::Gallery { task, discard, .. } = presenter.present().content else {
-        return None;
-    };
-    discard.activation?;
-    task.activation?;
-    Some(task.id)
-}
-
-// A queued click after reset must not steal focus from another control.
-fn reset_gallery(presenter: &mut Presenter, intent: Intent) -> Option<(&'static str, usize)> {
-    let target = gallery_reset_target(presenter)?;
-    presenter.activate(intent);
-    Some(target)
-}
-
-fn gallery_discard(
-    tab_navigation: bool,
-    p: Palette,
-    item: Control,
-    cx: &Context<Host>,
-) -> Stateful<Div> {
-    // GPUI focuses the button (or its focusable parent) on mouse down, before
-    // click. The old enabled hitbox can still receive a press before redraw.
-    let Some(intent) = item.activation else {
-        return button(
-            tab_navigation,
-            cx,
-            p,
-            item.id,
-            item.label,
-            ButtonKind::Disabled,
-        )
-        .child(item.label);
-    };
-    button(
-        tab_navigation,
-        cx,
-        p,
-        item.id,
-        item.label,
-        ButtonKind::Destructive,
-    )
-    .capture_any_mouse_down(cx.listener(|host, _, window, _| {
-        if let Screen::Example(presenter) = &host.screen
-            && gallery_reset_target(presenter).is_none()
-        {
-            window.prevent_default();
-        }
-    }))
-    .on_click(cx.listener(move |host, _, window, cx| {
-        if host.dialog.is_none()
-            && let Screen::Example(presenter) = &mut host.screen
-            && let Some(id) = reset_gallery(presenter, intent)
-        {
-            // Discard leaves the tab order on this redraw.
-            if let Some(task) = host.buttons.get(&id) {
-                window.focus(task, cx);
-            }
-            cx.notify();
-        }
-    }))
-    .child(item.label)
-}
-
-fn control(tab_navigation: bool, p: Palette, item: Control, cx: &Context<Host>) -> Stateful<Div> {
-    control_face(tab_navigation, p, item, None, cx)
-}
-
-fn control_face(
-    tab_navigation: bool,
-    p: Palette,
-    item: Control,
-    icon: Option<Icon>,
-    cx: &Context<Host>,
-) -> Stateful<Div> {
-    let Control {
-        id,
-        label,
-        state,
-        activation,
-    } = item;
-    let kind = if activation.is_none() {
-        ButtonKind::Disabled
-    } else if matches!(state, State::Selected(true)) {
-        ButtonKind::Selected
-    } else {
-        ButtonKind::Normal
-    };
-    let button =
-        button(tab_navigation, cx, p, id, label, kind).when_some(activation, |el, intent| {
-            el.when(intent.is_document(), |el| {
-                el.capture_any_mouse_down(cx.listener(
-                    move |host, event: &gpui::MouseDownEvent, window, cx| {
-                        host.begin_press(id, intent, event.button, window, cx);
-                    },
-                ))
-            })
-            .on_click(cx.listener(move |host, event: &ClickEvent, window, cx| {
-                let intent = if intent.is_document() {
-                    let Some(current) = host.document_click(id, intent, event, window) else {
-                        return;
-                    };
-                    current
-                } else {
-                    intent
-                };
-                host.activate(id, intent, window, cx)
-            }))
-        });
-    if let Some(icon) = icon {
-        return icon.decorate(button, p, label, activation.is_some());
-    }
-    let toggled = |value| if value { Toggled::True } else { Toggled::False };
-    match state {
-        State::Checked(done) => {
-            return button
-                .px_0()
-                .gap(px(10.))
-                .items_start()
-                .justify_start()
-                .text_size(px(pell_design::NOTE_SIZE))
-                .line_height(px(pell_design::NOTE_LINE_HEIGHT))
-                .role(Role::CheckBox)
-                .aria_toggled(toggled(done))
-                .child(
-                    div()
-                        .flex_none()
-                        .size(px(16.))
-                        .mt(px((pell_design::NOTE_LINE_HEIGHT - 16.) / 2.))
-                        .text_size(px(12.))
-                        .line_height(px(14.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(5.))
-                        .border_1()
-                        .border_color(rgb(p.accent))
-                        .when(done, |el| {
-                            el.bg(rgb(p.accent)).text_color(rgb(p.on_accent)).child("✓")
-                        }),
-                )
-                .child(
-                    div()
-                        .min_w(px(0.))
-                        .when(done, |el| el.text_color(rgb(p.quiet)).line_through())
-                        .child(label),
-                );
-        }
-        State::Selected(active) => button.aria_toggled(toggled(active)),
-        _ => button,
-    }
-    .child(label)
-}
-
-fn group(
-    tab_navigation: bool,
-    p: Palette,
-    controls: impl IntoIterator<Item = Control>,
-    cx: &Context<Host>,
-) -> Div {
-    island(p).children(
-        controls
-            .into_iter()
-            .map(|item| control(tab_navigation, p, item, cx)),
-    )
+        .p(px(recipe.geometry.inset))
 }
 
 fn heading(title: &'static str) -> Stateful<Div> {
@@ -500,61 +363,153 @@ impl Render for Host {
         #[cfg(target_os = "macos")]
         if !window.is_fullscreen() {
             let left = self.chrome(window).edge
-                + px(if window.viewport_size().width <= px(630.) {
-                    5.
-                } else {
-                    8.
-                });
+                + px(
+                    if window.viewport_size().width <= px(pell_design::placement::COMPACT_WIDTH) {
+                        5.
+                    } else {
+                        8.
+                    },
+                );
             if self.lights != Some(left) {
                 self.lights = Some(left);
                 window.set_traffic_light_position(gpui::point(left, px(24.)));
             }
         }
-        let content = pointer_focus(self.content(window, cx), cx)
+        let (body, p, workspace_decision) = if self.showing_workspace() {
+            let p = self.workspace_palette(window_palette(window));
+            let (body, decision) = self.gallery_workspace(p, window, cx);
+            (body, p, decision)
+        } else if self.workspace_visible && self.showing_pattern() {
+            let p = self.workspace_palette(window_palette(window));
+            let body = self.gallery_pattern(p, window, cx);
+            (body, p, None)
+        } else {
+            let (body, p) = self.content(window, cx);
+            (body, p, None)
+        };
+        let (interactive, backdrop) = if let Some(review) = self.save_review(p, window, cx) {
+            (review, Some(body))
+        } else if let Some(dialog) = &self.dialog {
+            (self.confirm_close(p, dialog, window, cx), Some(body))
+        } else if let Some(decision) = workspace_decision {
+            // Keep the passive workspace below the native caption masks.
+            (decision, Some(body))
+        } else if self.showing_pattern() {
+            (
+                body.absolute().inset_0(),
+                Some(div().id("pattern-backdrop").size_full()),
+            )
+        } else {
+            (body, None)
+        };
+        let content = pointer_focus(interactive, cx)
             // Native caption presses fall outside the client hitbox.
             .on_mouse_down_out(cx.listener(clear_focus_cues))
             .on_key_down(cx.listener(|host, event: &gpui::KeyDownEvent, window, cx| {
                 let key = &event.keystroke;
-                if host.new_shortcut(event, window, cx) {
+                // Let the focused button arm first. On Windows, propagating
+                // Space to TranslateMessage can queue a character behind the
+                // release that restores the editor.
+                #[cfg(windows)]
+                if is_button_space(key)
+                    && (host.panel.is_some()
+                        || (host.showing_workspace()
+                            && host
+                                .workspace
+                                .as_ref()
+                                .is_some_and(|scene| scene.has_control_focus(window)))
+                        || host.dialog.is_some()
+                        || (host.showing_pattern() && !host.pattern_field_focused(window))
+                        || host
+                            .buttons
+                            .values()
+                            .any(|button| button.is_focused(window)))
+                {
+                    cx.stop_propagation();
+                    return;
+                }
+                if host.workspace.is_none()
+                    && host.review.is_none()
+                    && host.patterns.is_none()
+                    && host.new_shortcut(event, window, cx)
+                {
                     return;
                 }
                 if !is_traversal(key) {
                     return;
                 }
+                host.leave_pattern_field(window, cx);
+                host.modal_press = None;
+                if let Some(review) = &mut host.review {
+                    review.leave_input(window, cx);
+                    review.clear_press();
+                }
+                if host.showing_workspace()
+                    && let Some(scene) = &mut host.workspace
+                {
+                    scene.clear_press();
+                }
                 host.tab_navigation = true;
-                if key.modifiers.shift {
-                    window.focus_prev(cx);
-                } else {
-                    window.focus_next(cx);
+                let reverse = key.modifiers.shift;
+                if !(host.showing_workspace()
+                    && host
+                        .workspace
+                        .as_ref()
+                        .is_some_and(|scene| scene.traverse_overflow(reverse, window, cx)))
+                {
+                    host.change_focus(window, cx, |window, cx| {
+                        if reverse {
+                            window.focus_prev(cx);
+                        } else {
+                            window.focus_next(cx);
+                        }
+                    });
                 }
                 cx.notify();
                 cx.stop_propagation();
             }));
         #[cfg(windows)]
         self.sync_caption(window, cx);
-        chrome::window(content, window, self.caption, self.islands)
+        if let Some(backdrop) = backdrop {
+            // Put the decision above the caption paint. The full-client
+            // overlay is nonblocking outside its own controls.
+            chrome::window(backdrop, window, self.caption, self.islands, p).child(content)
+        } else {
+            chrome::window(content, window, self.caption, self.islands, p)
+        }
     }
 }
 
-fn is_traversal(key: &gpui::Keystroke) -> bool {
-    let mods = key.modifiers;
-    key.key == "tab" && !mods.control && !mods.platform && !mods.alt
-}
-
 impl Host {
-    fn content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> (Stateful<Div>, Palette) {
         let p = window_palette(window);
-        let body = if self.panel.is_some() && self.dialog.is_some() {
-            application("waiting", p).track_focus(&self.focus)
-        } else {
-            self.screen_content(p, window, cx)
-        };
-        if let Some(panel) = &self.panel {
-            let overlay = self.file_panel(p, panel, window, cx);
-            body.child(overlay)
-                .capture_key_down(cx.listener(Host::panel_key))
+        if self.review.is_some() {
+            return (self.gallery_review(p, window, cx), p);
+        }
+        let (body, p) = self.screen_content(p, window, cx);
+        let body = if self.files.is_some()
+            && self.dialog.is_none()
+            && self.file_lifecycle.review().is_none()
+        {
+            self.desktop_header(body, p, window, cx)
         } else {
             body
+        };
+        if self.tabs.menu.is_some() {
+            return (self.desktop_menu(body, p, window, cx), p);
+        }
+        if let Some(panel) = &self.panel
+            && self.dialog.is_none()
+            && self.file_lifecycle.review().is_none()
+        {
+            let overlay = self.file_panel(p, panel, window, cx);
+            (
+                body.child(overlay)
+                    .capture_key_down(cx.listener(Host::panel_key)),
+                p,
+            )
+        } else {
+            (body, p)
         }
     }
 
@@ -563,14 +518,24 @@ impl Host {
         p: Palette,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> (Stateful<Div>, Palette) {
         let presenter = match &self.screen {
             Screen::Example(presenter) => presenter,
             Screen::Inspection(session) => {
-                self.islands.new_note = true;
+                let chrome = self.chrome(window);
+                let identity = session.file_details().map(|details| details.identity);
                 let view = session.present();
-                // Rekey the tree across pickers to retire held presses, but keep
-                // the focus targets alive for a canceled Open.
+                self.islands.new_note = true;
+                self.islands.identity = chrome.show_identity && identity.is_some();
+                let title = identity
+                    .as_ref()
+                    .map_or(view.title, |file| file.title.as_str());
+                if self.last_title != title {
+                    window.set_window_title(title);
+                    self.last_title = title.to_owned();
+                }
+                // Keep focus targets alive for a canceled Open. Action elements
+                // are rekeyed separately to retire presses on stale pages.
                 for id in std::iter::once(inspection::LISTING).chain(
                     view.navigation
                         .iter()
@@ -582,12 +547,28 @@ impl Host {
                         .entry(id)
                         .or_insert_with(|| cx.focus_handle().tab_stop(true));
                 }
-                let root = self.inspection(p, view, cx);
-                let new = session.new_note();
                 let page = session.page_id();
-                return root.child(
-                    self.new_button(p, new, window, cx)
-                        .id(("inspection-new", page)),
+                let root = self.inspection(p, view, page, window, cx);
+                let new = session.new_note();
+                let generation = self.file_lifecycle.generation();
+                let menu = new.activation.filter(|_| {
+                    self.files.is_some() && self.panel.is_none() && !self.file_in_flight()
+                });
+                return (
+                    root.child(
+                        self.new_button(p, new, window, cx)
+                            .id(inspection::action_id("inspection-new", page, generation)),
+                    )
+                    .when_some(
+                        identity.filter(|_| chrome.show_identity),
+                        |root, file| {
+                            root.child(
+                                self.file_button(p, file, menu, chrome, cx)
+                                    .id(inspection::action_id("inspection-file", page, generation)),
+                            )
+                        },
+                    ),
+                    p,
                 );
             }
         };
@@ -598,55 +579,14 @@ impl Host {
             window.set_window_title(&title);
             self.last_title = title;
         }
-        if let Some(dialog) = &self.dialog {
-            return self.confirm_close(p, dialog, cx);
-        }
         let view = presenter.present();
-        let Content::Gallery {
-            title,
-            themes,
-            help,
-            commands,
-            example,
-            task,
-            discard,
-        } = view.content
-        else {
-            let input = presenter.source_input();
-            return self.document_frame(p, view, input, window, cx);
+        let p = effective_palette(p, &view);
+        let body = if matches!(view.content, Content::Gallery { .. }) {
+            self.gallery_controls(p, view, window, cx)
+        } else {
+            self.document_frame(p, view, window, cx)
         };
-        let p = if view.dark { DARK } else { LIGHT };
-        let root = surface(p, &self.focus);
-        let row = div().flex().flex_wrap().justify_between().gap_2();
-        let section = |id: &'static str, label: &'static str| {
-            div()
-                .text_size(px(pell_design::LABEL_SIZE))
-                .text_color(rgb(p.quiet))
-                .child(gpui::text!(id = id, label))
-        };
-        root.child(
-            row.items_center()
-                .child(heading(title).text_size(px(28.)))
-                .child(group(self.tab_navigation, p, *themes, cx)),
-        )
-        .child(section("help", help))
-        .child(section("commands", commands))
-        .child(div().flex().child(group(
-            self.tab_navigation,
-            p,
-            view.modes.into_iter().chain([view.undo]),
-            cx,
-        )))
-        .child(section("example", example))
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .child(self.tracked_button(p, task, None, cx))
-                .child(island(p).child(gallery_discard(self.tab_navigation, p, discard, cx))),
-        )
+        (body, p)
     }
 }
 
@@ -658,12 +598,12 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.dialog.is_some() || self.panel.is_some() {
+        if self.dialog.is_some() || self.panel.is_some() || self.showing_pattern() {
             return;
         }
         if intent.is_new() {
             if self.files.is_some() {
-                self.open_menu(intent, window, cx);
+                self.open_menu(id, intent, window, cx);
             } else {
                 self.request_new(intent, window, cx);
             }
@@ -681,8 +621,9 @@ impl Host {
                 window.set_window_title(&self.last_title);
                 self.screen = Screen::Example(presenter);
                 self.focus_editor(window, cx);
-            } else {
-                session.activate(intent);
+            } else if inspection::navigate(session, intent) {
+                // Both navigation buttons are unavailable while the page loads.
+                window.focus(&self.buttons[&inspection::LISTING], cx);
                 self.schedule_read(cx);
             }
             cx.notify();
@@ -690,13 +631,13 @@ impl Host {
         }
         self.end_input(window, cx);
         if let Screen::Example(presenter) = &mut self.screen {
-            let before = presenter.source_input();
+            let before = presenter.source_capture();
             presenter.activate(intent);
             if !presenter.is_editable() {
                 cx.notify();
                 return;
             }
-            let after = presenter.source_input();
+            let after = presenter.source_capture();
             if let (Some(before), Some(after)) = (&before, &after) {
                 self.editor.reveal_change(before, after);
             }
@@ -728,10 +669,16 @@ impl Host {
         }
         let id = item.id;
         let activation = item.activation;
-        control_face(self.tab_navigation, p, item, icon, cx).when_some(
+        let kind = controls::control_kind(&item, icon);
+        let tab_navigation = self.tab_navigation;
+        // The contour-free checkbox row keeps its edge cue clear of the glyph.
+        let edge_focus = kind == ButtonKind::Checkbox;
+        control_face(tab_navigation && edge_focus, p, item, icon, cx).when_some(
             activation,
             |button, intent| {
                 let focus = self.button_focus(id, cx);
+                let button =
+                    controls::keyboard_cue(button, tab_navigation && !edge_focus, p, kind, focus);
                 if intent.is_document() {
                     frame::AccessibleFocus::Button(intent).track(button, focus, cx)
                 } else {
@@ -739,44 +686,5 @@ impl Host {
                 }
             },
         )
-    }
-}
-
-#[test]
-fn gallery_reset_targets_the_enabled_task_only_while_discard_is_available() {
-    use pell_views::presentation::Gallery;
-
-    let mut presenter = Presenter::gallery(Gallery::default());
-    let Content::Gallery { task, .. } = presenter.present().content else {
-        unreachable!()
-    };
-    presenter.activate(task.activation.expect("toggle task"));
-    let Content::Gallery { discard, .. } = presenter.present().content else {
-        unreachable!()
-    };
-    let intent = discard.activation.expect("discard changes");
-    assert_eq!(gallery_reset_target(&presenter), Some(task.id));
-    assert_eq!(reset_gallery(&mut presenter, intent), Some(task.id));
-    // A second mouse down can precede the disabled button's first frame.
-    assert_eq!(gallery_reset_target(&presenter), None);
-    assert_eq!(reset_gallery(&mut presenter, intent), None);
-    let Content::Gallery { task: reset, .. } = presenter.present().content else {
-        unreachable!()
-    };
-    assert_eq!(reset.id, task.id);
-    assert!(reset.activation.is_some());
-}
-
-#[test]
-fn only_forward_and_reverse_tab_enable_focus_cues() {
-    for key in ["tab", "shift-tab"] {
-        assert!(is_traversal(
-            &gpui::Keystroke::parse(key).expect("valid test key")
-        ));
-    }
-    for key in ["enter", "space", "a", "ctrl-tab", "alt-tab"] {
-        assert!(!is_traversal(
-            &gpui::Keystroke::parse(key).expect("valid test key")
-        ));
     }
 }

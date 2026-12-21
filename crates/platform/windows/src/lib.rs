@@ -14,6 +14,8 @@ pub struct Band {
     pub bottom: i32,
     pub leading_start: i32,
     pub leading_end: i32,
+    pub gap_start: i32,
+    pub gap_end: i32,
     pub trailing_start: i32,
     pub trailing_end: i32,
 }

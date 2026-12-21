@@ -1,31 +1,37 @@
 //! The kit can project content and return an activation, without access to the session.
 mod clipboard;
 mod close;
+pub mod desktop;
 mod editor;
+pub mod field;
 pub mod files;
+pub(crate) mod gallery;
 mod input;
 mod inspection;
 mod lines;
+mod status;
+mod viewport;
 pub use super::en::UNAVAILABLE;
-pub use super::source::{Affinity, Anchor, CommandError, Direction, Selection};
-use super::{EditIntent, SAMPLE, en, gallery_en as gallery, task_marker};
+pub use super::source::{Affinity, Anchor, CommandError, Direction, Selection, Viewport, Zoom};
+use super::{EditIntent, SAMPLE, en, task_marker};
 pub use clipboard::{ClipboardCommand, ClipboardReply, ClipboardRequest};
 pub use close::{CloseAnswer, CloseRequest};
 use editor::Editor;
-pub use input::{SourceCommand, SourceInput};
+pub use gallery::Gallery;
+pub use gallery::appearance as gallery_appearance;
+pub use gallery::documents as gallery_documents;
+pub use gallery::find as gallery_find;
+pub use gallery::library as gallery_library;
+pub use gallery::patterns::{COPY_NAME_BYTES, COPY_NAME_EMPTY, COPY_NAME_ERROR, COPY_NAME_LABEL};
+pub use input::{SourceCapture, SourceChange, SourceCommand, SourceInput, SourceWindow};
 pub use inspection::{
     Delivery, Inspection, InspectionView, ReadEffect, ReadError, SourcePage, SourceSpan,
 };
 pub use lines::{SourceRow, source_rows};
 pub use pell_actions::Rejection;
-use pell_actions::Snapshot;
-
-#[derive(Default)]
-pub struct Gallery {
-    pub dark: bool,
-    pub source: bool,
-    pub done: bool,
-}
+use pell_actions::{HistoryCommand, Snapshot};
+pub use status::{StatusMetrics, TextMetrics};
+pub use viewport::SourceBinding;
 
 pub struct Presenter(Model);
 
@@ -56,13 +62,13 @@ impl Intent {
 
 #[derive(Clone, Copy)]
 enum Action {
-    New(Snapshot),
+    New((Snapshot, u64)),
     NewInspection(u64),
-    Source(Option<Snapshot>, bool),
-    Edit(Snapshot, EditIntent),
-    Dark(bool),
+    Source(Option<(Snapshot, u64)>, bool),
+    Edit(editor::EditTarget, EditIntent),
+    Appearance(gallery_appearance::Change),
     ExampleTask,
-    DiscardExample,
+    DiscardExample(usize),
     EditCopy(u64),
     Page { ticket: u64, index: u64 },
 }
@@ -98,7 +104,6 @@ pub struct NoteIdentity {
 }
 
 pub struct Presentation {
-    pub dark: bool,
     pub modes: Vec<Control>,
     pub new_note: Option<Control>,
     pub identity: Option<NoteIdentity>,
@@ -117,18 +122,18 @@ pub enum Content {
         status: &'static str,
     },
     Source {
-        text: String,
         redo: Control,
         status: &'static str,
     },
     Gallery {
         title: &'static str,
-        themes: Box<[Control; 2]>,
+        appearance: Box<gallery_appearance::Appearance>,
         help: &'static str,
         commands: &'static str,
         example: &'static str,
         task: Control,
         discard: Control,
+        discard_generation: Option<usize>,
     },
 }
 
@@ -175,164 +180,129 @@ impl Presenter {
         let Model::Editor(editor) = &self.0 else {
             return false;
         };
-        let snapshot = match action {
-            Action::Source(Some(snapshot), source) if source != editor.in_source() => snapshot,
-            Action::Edit(_, EditIntent::Toggle(_)) if editor.in_source() => return false,
-            Action::New(snapshot) | Action::Edit(snapshot, _) => snapshot,
-            _ => return false,
-        };
-        editor.close.is_none() && snapshot == editor.session.snapshot()
+        if editor.close.is_some() {
+            return false;
+        }
+        match action {
+            Action::Source(Some(target), source) => {
+                source != editor.pane.in_source() && target == editor.view_target()
+            }
+            Action::Edit(target, edit) => editor.check_edit(target, edit).is_ok(),
+            Action::New(target) => target == editor.view_target(),
+            _ => false,
+        }
     }
 
     pub fn gallery(state: Gallery) -> Self {
         Self(Model::Gallery(state))
     }
 
+    /// Validate a displayed appearance reset before moving native focus.
+    pub fn accepts_appearance_reset(&self, Intent(action): Intent) -> bool {
+        matches!((&self.0, action),
+            (Model::Gallery(state), Action::Appearance(gallery_appearance::Change::Reset(revision)))
+                if state.appearance.accepts_reset(revision))
+    }
+
+    /// Validate a displayed example reset before moving native focus or discarding edits.
+    pub fn accepts_example_reset(&self, Intent(action): Intent) -> bool {
+        matches!((&self.0, action),
+            (Model::Gallery(state), Action::DiscardExample(generation))
+                if state.discard_generation() == Some(generation))
+    }
+
     pub fn title(&self) -> &'static str {
         match &self.0 {
-            Model::Editor(editor) if editor.is_untitled() => {
-                if editor.text() == editor.baseline() {
-                    en::UNTITLED
-                } else {
+            Model::Editor(editor) if editor.session.is_untitled() => {
+                if editor.modified() {
                     en::MODIFIED
+                } else {
+                    en::UNTITLED
                 }
             }
-            Model::Editor(editor) if editor.source_only() => en::COPY_TITLE,
+            Model::Editor(editor) if editor.session.source_only() => en::COPY_TITLE,
             Model::Editor(_) => en::TITLE,
-            Model::Gallery(_) => gallery::TITLE,
+            Model::Gallery(_) => Gallery::TITLE,
         }
     }
 
     pub fn activate(&mut self, Intent(action): Intent) {
         match (&mut self.0, action) {
-            (Model::Editor(editor), Action::Source(Some(snapshot), value))
-                if snapshot == editor.session.snapshot() =>
+            (Model::Editor(editor), Action::Source(Some(target), value))
+                if editor.close.is_none() && target == editor.view_target() =>
             {
                 editor.switch(value)
             }
-            (Model::Editor(editor), Action::Edit(snapshot, edit)) => {
-                if editor.edit(snapshot, edit).is_err() {
-                    editor.message = Some(en::CONFLICT);
+            (Model::Editor(editor), Action::Edit(target, edit)) => {
+                let result = if editor.close.is_some() {
+                    Err(Rejection::Stale)
+                } else {
+                    editor.edit(target, edit)
+                };
+                if let Err(error) = result {
+                    editor.pane.message = Some(en::CONFLICT);
+                    editor.report_edit_failure(error);
                 }
             }
-            (Model::Gallery(state), Action::Source(None, value)) => state.source = value,
-            (Model::Gallery(state), Action::Dark(value)) => state.dark = value,
-            (Model::Gallery(state), Action::ExampleTask) => state.done = !state.done,
-            (Model::Gallery(state), Action::DiscardExample) => {
-                state.source = false;
-                state.done = false;
-            }
+            (Model::Gallery(state), action) => state.activate(action),
             _ => {}
         }
     }
 
     pub fn present(&self) -> Presentation {
-        let modes = |source: bool, snapshot| {
-            vec![
-                Control::new(
-                    "note",
-                    en::NOTE,
-                    State::Selected(!source),
-                    Some(Action::Source(snapshot, false)),
-                ),
-                Control::new(
-                    "source",
-                    en::SOURCE,
-                    State::Selected(source),
-                    Some(Action::Source(snapshot, true)),
-                ),
-            ]
-        };
         match &self.0 {
-            Model::Gallery(state) => Presentation {
-                new_note: None,
-                identity: None,
-                status_is_refusal: false,
-                notice: None,
-                dark: state.dark,
-                modes: modes(state.source, None),
-                undo: Control::new("undo", en::UNDO, State::Normal, None),
-                content: Content::Gallery {
-                    title: gallery::CONTROLS,
-                    themes: Box::new([
-                        Control::new(
-                            "light",
-                            gallery::LIGHT,
-                            State::Selected(!state.dark),
-                            Some(Action::Dark(false)),
-                        ),
-                        Control::new(
-                            "dark",
-                            gallery::DARK,
-                            State::Selected(state.dark),
-                            Some(Action::Dark(true)),
-                        ),
-                    ]),
-                    help: gallery::HELP,
-                    commands: gallery::ISLAND,
-                    example: gallery::CHECKBOX,
-                    discard: Control::new(
-                        "discard-example",
-                        gallery::DISCARD,
-                        State::Normal,
-                        (state.source || state.done).then_some(Action::DiscardExample),
-                    ),
-                    task: Control::new(
-                        "task",
-                        gallery::TASK,
-                        State::Checked(state.done),
-                        Some(Action::ExampleTask),
-                    ),
-                },
-            },
+            Model::Gallery(state) => state.present(),
             Model::Editor(editor) => {
-                let snapshot = editor.session.snapshot();
-                let doc = editor.session.document();
-                let text = editor.text();
-                let available = !editor.source_only() && editor::note_available(&text);
-                let modes = if editor.source_only() {
-                    Vec::new()
-                } else {
-                    let mut controls = modes(editor.in_source(), Some(snapshot));
+                let sample_text = (!editor.session.source_only()).then(|| editor.session.text());
+                let available = sample_text.as_deref().is_some_and(editor::note_available);
+                let modes = if sample_text.is_some() {
+                    let mut controls = modes(editor.pane.in_source(), Some(editor.view_target()));
                     if !available {
                         controls[0].activation = None;
                     }
                     controls
+                } else {
+                    Vec::new()
                 };
-                let history = |id, label, available: bool, edit| {
+                let target = editor.edit_target();
+                let history = |id, label, command| {
+                    let action = Action::Edit(target, EditIntent::History(command));
                     Control::new(
                         id,
                         label,
                         State::Normal,
-                        available.then_some(Action::Edit(snapshot, edit)),
+                        self.accepts_document_intent(Intent(action))
+                            .then_some(action),
                     )
                 };
-                let redo = history("redo", en::REDO, doc.can_redo(), EditIntent::Redo);
+                let redo = history("redo", en::REDO, HistoryCommand::Redo);
                 let status = editor.status(available);
                 Presentation {
-                    dark: false,
                     new_note: Some(Control::new(
                         "new-note",
                         en::NEW,
                         State::Normal,
-                        Some(Action::New(snapshot)),
+                        Some(Action::New(editor.view_target())),
                     )),
                     identity: self.file_identity(),
-                    status_is_refusal: editor.message.is_some(),
-                    notice: Some(if editor.saved.is_some() {
+                    status_is_refusal: editor.pane.message.is_some(),
+                    notice: Some(if editor.session.saved.is_some() {
                         en::SAVED_NOTICE
-                    } else if editor.source_only() {
+                    } else if editor.session.source_only() {
                         en::COPY_NOTICE
                     } else {
                         en::SAMPLE_NOTICE
                     }),
                     modes,
-                    undo: history("undo", en::UNDO, doc.can_undo(), EditIntent::Undo),
-                    content: if editor.in_source() {
-                        Content::Source { text, redo, status }
+                    undo: history("undo", en::UNDO, HistoryCommand::Undo),
+                    content: if editor.pane.in_source() {
+                        Content::Source { redo, status }
                     } else {
                         Content::Note {
-                            lines: lines(&text, snapshot),
+                            lines: lines(
+                                sample_text.as_deref().expect("Note requires a sample"),
+                                target,
+                            ),
                             redo,
                             status,
                         }
@@ -343,7 +313,7 @@ impl Presenter {
     }
 }
 
-fn lines(text: &str, snapshot: Snapshot) -> Vec<Line> {
+fn lines(text: &str, target: editor::EditTarget) -> Vec<Line> {
     SAMPLE
         .lines()
         .enumerate()
@@ -357,13 +327,30 @@ fn lines(text: &str, snapshot: Snapshot) -> Vec<Line> {
                     label,
                     state: State::Checked(marker.is_some_and(|(_, checked)| checked)),
                     activation: marker
-                        .map(|_| Intent(Action::Edit(snapshot, EditIntent::Toggle(label)))),
+                        .map(|_| Intent(Action::Edit(target, EditIntent::Toggle(label)))),
                 }))
             } else {
                 (!line.is_empty()).then_some(Line::Paragraph(i, line))
             }
         })
         .collect()
+}
+
+fn modes(source: bool, target: Option<(Snapshot, u64)>) -> Vec<Control> {
+    vec![
+        Control::new(
+            "note",
+            en::NOTE,
+            State::Selected(!source),
+            Some(Action::Source(target, false)),
+        ),
+        Control::new(
+            "source",
+            en::SOURCE,
+            State::Selected(source),
+            Some(Action::Source(target, true)),
+        ),
+    ]
 }
 
 #[cfg(test)]
@@ -409,59 +396,15 @@ mod tests {
             State::Checked(false)
         ));
         presenter.activate(presenter.present().modes[1].activation.expect("source"));
-        let Content::Source { text, .. } = presenter.present().content else {
-            unreachable!()
-        };
-        assert_eq!(text, SAMPLE);
+        assert_eq!(presenter.source_input().expect("source").text, SAMPLE);
         presenter.activate(presenter.present().undo.activation.expect("undo"));
-        let Content::Source { text, redo, .. } = presenter.present().content else {
+        let Content::Source { redo, .. } = presenter.present().content else {
             unreachable!()
         };
-        assert_eq!(text, SAMPLE.replacen("- [ ]", "- [x]", 1));
+        assert_eq!(
+            presenter.source_input().expect("source after undo").text,
+            SAMPLE.replacen("- [ ]", "- [x]", 1)
+        );
         assert!(redo.activation.is_some());
-    }
-
-    #[test]
-    fn gallery_actions_are_independent_of_labels() {
-        let mut presenter = Presenter::gallery(Gallery::default());
-        let view = presenter.present();
-        assert!(view.undo.activation.is_none());
-        let Content::Gallery {
-            mut themes,
-            task,
-            discard,
-            ..
-        } = view.content
-        else {
-            unreachable!()
-        };
-        assert!(discard.activation.is_none());
-        presenter.activate(view.modes[1].activation.expect("source"));
-        themes[1].label = themes[0].label;
-        assert_ne!(themes[0].id, themes[1].id);
-        presenter.activate(themes[1].activation.expect("dark"));
-        presenter.activate(task.activation.expect("example"));
-        let updated = presenter.present();
-        let Content::Gallery {
-            themes,
-            task,
-            discard,
-            ..
-        } = updated.content
-        else {
-            unreachable!()
-        };
-        assert!(updated.dark);
-        assert!(matches!(themes[1].state, State::Selected(true)));
-        assert!(matches!(task.state, State::Checked(true)));
-        presenter.activate(discard.activation.expect("discard example"));
-        let reset = presenter.present();
-        assert!(reset.dark);
-        assert!(matches!(reset.modes[0].state, State::Selected(true)));
-        let Content::Gallery { task, discard, .. } = reset.content else {
-            unreachable!()
-        };
-        assert!(matches!(task.state, State::Checked(false)));
-        assert!(discard.activation.is_none());
     }
 }

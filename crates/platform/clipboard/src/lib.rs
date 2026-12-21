@@ -1,5 +1,5 @@
 //! Only bounded values cross the native boundary. No borrowed pointers.
-const MAX: usize = 8192;
+const MAX: usize = 128 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
@@ -56,7 +56,9 @@ fn decode(output: &Text, limit: usize) -> Result<String, Error> {
         return Err(Error::TooLarge);
     }
     let value = std::str::from_utf8(&output.data[..len]).map_err(|_| Error::Failed)?;
-    if value.contains(['\0', char::REPLACEMENT_CHARACTER]) {
+    // Length-delimited reads can contain NUL. Keep the whole value so the
+    // editor can explain its refusal. Writes still reject NUL in packet().
+    if value.contains(char::REPLACEMENT_CHARACTER) {
         return Err(Error::Failed);
     }
     Ok(value.to_owned())
@@ -91,6 +93,16 @@ fn native(_: isize, _: usize, _: Text) -> Result<Text, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn embedded_nul_reaches_paste_validation_but_cannot_be_written() {
+        let mut data = packet(None, MAX).expect("read");
+        data.data[..3].copy_from_slice(b"a\0b");
+        data.len = 3;
+        assert_eq!(decode(&data, 3).as_deref(), Ok("a\0b"));
+        assert_eq!(decode(&data, 2), Err(Error::TooLarge));
+        assert!(matches!(packet(Some("a\0b"), MAX), Err(Error::Failed)));
+    }
+
     #[test]
     fn exact_bytes_and_limits_without_native_access() {
         let value = "🌱\r\nø\r\t";

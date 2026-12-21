@@ -1,0 +1,190 @@
+# Implementation trails
+
+Start with the symptom. Each trail follows one operation across its owners
+and ends at a focused check. Paths are relative to the repository root.
+Read [AGENTS.md](../AGENTS.md) for workflow rules and
+[architecture](architecture.md) for the contracts behind the steps.
+
+| Symptom or change | Trail |
+| --- | --- |
+| Wrong tab, heading, or startup file | [Window and tabs](#window-and-tabs) |
+| Unexpected read-only mode, raw bytes or format label | [Open and inspect](#open-and-inspect) |
+| Wrong caret, composition, selection or pasted text | [Input and clipboard](#input-and-clipboard) |
+| Undo, stale commands, corrupted chunks or retained memory | [Edits and history](#edits-and-history) |
+| Wrong counts or Modified indicator | [Status and saved state](#status-and-saved-state) |
+| Save, conflict, picker, close or file permissions | [Save and close](#save-and-close) |
+| Rendering, hit testing, focus, captions or screen readers | [Native presentation](#native-presentation) |
+| New component, sample, dependency or CI failure | [Gallery and workspace](#gallery-and-workspace) |
+
+Run one relevant check from the root. For a linked integration test such as
+[save_busy.rs](../crates/views/tests/save_busy.rs), use
+`cargo test --locked -p pell-views --test save_busy`. Append a test name to
+narrow it further. For tests inside a module, use `--lib` and a name filter.
+Confirm the intended test actually ran.
+
+## Window and tabs
+
+The window keeps inactive notes alive. Returning to a tab should restore its
+history and viewport without accepting input meant for the previous tab.
+
+1. [Desktop entry](../apps/desktop/src/main.rs) starts document resources
+   and accepts zero or one path. [Kit launch](../crates/ui/src/lib.rs)
+   connects the window to the supplied file operations.
+2. [Desktop host](../crates/ui/src/desktop.rs) switches tabs and builds the
+   Files menu. Check active input retirement in [editor](../crates/ui/src/editor.rs).
+3. [Heading extraction](../crates/views/src/presentation/desktop.rs) returns
+   UTF-8 byte offsets. Check `outline_keeps_native_newlines_and_utf8_offsets`
+   in `pell-views`. Check [file operations](../crates/views/tests/operations.rs)
+   for pending Open decisions and [save lifecycle](../crates/views/tests/save_lifecycle.rs)
+   for aliases of another tab.
+
+## Open and inspect
+
+Reading bytes, offering a temporary copy and authorizing an update to disk
+are three different decisions.
+
+1. [Desktop adapter](../apps/desktop/src/source.rs) supplies the extension
+   hint and maps [reader pages](../crates/storage/src/inspection/reader.rs)
+   into text and raw spans. Check [page boundaries](../crates/storage/src/inspection.rs)
+   if bytes disappear at a seam.
+2. [Inspection](../crates/views/src/presentation/inspection.rs) decides
+   whether a complete editable copy is possible. In
+   [Files::open_checked](../crates/views/src/presentation/files.rs), trace
+   the disk probe and exact match before promotion.
+3. For hints follow [format core](../formats/core/src/lib.rs) to
+   [tabular defaults](../formats/families/tabular/src/lib.rs) and the
+   [CSV](../formats/adapters/csv/README.md) or [TSV](../formats/adapters/tsv/README.md)
+   adapter. An extension grants no write permission.
+
+Check [reader](../crates/storage/tests/reader.rs),
+[temporary copy](../crates/views/tests/temporary_copy.rs) or
+`cargo test --locked -p pell-desktop --test utf8_admission`. Include a BOM,
+a scalar crossing a read boundary and a file one byte over the limit.
+
+## Input and clipboard
+
+The displayed text can include an uncommitted input method mark. A callback
+must still refer to the pane, selection and composition that created it.
+
+1. [Native handler](../crates/ui/src/editor/native.rs) supplies UTF-16
+   positions. Follow [source windows](../crates/views/src/presentation/input/window.rs)
+   and [input routing](../crates/views/src/presentation/input.rs) into
+   [pane state](../crates/views/src/source.rs). Window offsets are absolute.
+2. [Navigation](../crates/navigation/src/lib.rs) owns anchor mapping.
+   Check [graphemes](../crates/navigation/src/grapheme.rs),
+   [line movement](../crates/navigation/src/lines.rs) or
+   [UTF-16](../crates/navigation/src/utf16.rs) before changing offsets.
+3. For paste or cut follow the [UI request](../crates/ui/src/editor/clipboard.rs),
+   [portable checks](../crates/views/src/presentation/clipboard.rs) and
+   [platform bridge](../crates/platform/clipboard/src/lib.rs). A late or
+   unverified clipboard write must never delete text.
+
+Check [input](../crates/views/tests/input.rs),
+[input windows](../crates/views/tests/input_window.rs) or
+[clipboard](../crates/views/tests/clipboard.rs). Try a reversed selection,
+a split surrogate and a late callback after switching tabs.
+
+## Edits and history
+
+One session owns mutation. Undo restores text from an earlier root while the
+revision advances. A retained text snapshot alone cannot authorize an edit.
+
+1. [Session::apply](../crates/actions/src/lib.rs) checks identity and policy.
+   The [in-process grant](../crates/mcp/src/lib.rs) borrows this same path.
+2. [Document](../crates/document/src/lib.rs) publishes outcomes and
+   [TextSnapshot](../crates/document/src/text.rs) exposes borrowed reads.
+   Keep the following representation details inside this crate.
+3. Follow [resident edits](../crates/document/src/pieces/transaction/document.rs)
+   to [history](../crates/document/src/pieces/transaction.rs),
+   [adjacent typing](../crates/document/src/pieces/typing.rs),
+   [resident spans](../crates/document/src/pieces/resident.rs) and
+   [tree operations](../crates/document/src/pieces.rs).
+4. For a slow close or busy fork, check [owner reservations](../crates/actions/src/resources.rs)
+   and [worker disposal](../crates/actions/src/disposal.rs). Trace the
+   last reader as well as the session. Return a used slot only after destruction.
+
+Check [history](../crates/document/tests/history.rs),
+[flat-text parity](../crates/document/src/pieces/tests/parity.rs),
+[splice oracle](../crates/document/tests/splice_oracle.rs) or
+`cargo test --locked -p pell-actions --lib resources::tests`.
+Retain an old reader, undo, branch and verify the reader still sees its bytes.
+
+## Status and saved state
+
+A count follows committed text. Modified answers whether the current body
+differs from the saved body, even if revisions differ.
+
+1. [Status](../crates/views/src/presentation/status.rs) updates counts
+   using a verified transition and the removed chunks. A skipped transition
+   requires a recount. Check selection edges and whitespace across chunks.
+2. [Editor](../crates/views/src/presentation/editor.rs) tracks the saved
+   baseline. A local mismatch proves a change. A possible restoration needs
+   exact equality across the body. Keep the original BOM outside this range.
+3. Check [status](../crates/views/tests/status.rs) and
+   [save lifecycle](../crates/views/tests/save_lifecycle.rs). Restore two
+   disjoint edits one at a time and test a save receipt after further typing.
+
+## Save and close
+
+The picker remembers its target. The save job holds the actual bytes.
+A successful write can update the baseline even when a pending close is stale.
+
+1. [File UI](../crates/ui/src/files.rs) schedules work and restores focus.
+   [Lifecycle](../crates/views/src/operations/lifecycle.rs) owns pending
+   decisions. [Operations](../crates/views/src/operations.rs) validates
+   generations and destinations before accepting results.
+2. [Presenter::draft](../crates/views/src/presentation/files.rs) captures
+   one shared reader. Follow its prefix and chunks through the
+   [desktop adapter](../apps/desktop/src/source.rs) to
+   [checked publication](../crates/storage/src/save.rs) and
+   [metadata checks](../crates/storage/metadata/src/lib.rs).
+3. Follow a conflict into [review](../crates/ui/src/files/review.rs) or
+   a pending decision into [close](../crates/views/src/presentation/close.rs).
+   Busy must preserve the draft and any still-valid comparison.
+
+Check [busy retry](../crates/views/tests/save_busy.rs),
+[close](../crates/views/tests/close.rs) or
+`cargo test --locked -p pell-storage --lib snapshot_round_trip`.
+Use disposable paths and compare exact bytes on success and refusal.
+
+## Native presentation
+
+Views describes the state. Design decides what fits. UI measures, paints
+and handles input. Platform supplies native capabilities.
+
+1. Start at [frame](../crates/ui/src/frame.rs), [placement](../crates/design/src/placement.rs)
+   and [viewport](../crates/ui/src/viewport.rs). For captions follow
+   [platform](../crates/platform/src/lib.rs) to the
+   [Windows bridge](../crates/platform/windows/src/lib.rs).
+2. For caret or row drift follow [layout](../crates/ui/src/editor/layout.rs)
+   through [splice](../crates/ui/src/editor/layout/splice.rs),
+   [row blocks](../crates/ui/src/editor/layout/blocks.rs) and
+   [glyph lookup](../crates/ui/src/editor/layout/glyphs.rs). Compare against
+   a fresh layout at the same bounds, scale, zoom and mark.
+3. Check [drag](../crates/ui/src/editor/drag.rs) and native callbacks before
+   repaint. For long-line Undo inspect [Windows layout retention](../crates/ui/src/editor/layout/retention.rs).
+   Reuse can avoid reshaping a known line. A new line can still be expensive.
+
+Run `cargo test --locked -p pell-ui --lib editor::layout` or filter on
+`native_endpoints_match_projected_ranges`. Check focus, screen reader names,
+IME placement and the last visible row on the affected platform.
+See [performance review](performance.md) for measurement boundaries.
+
+## Gallery and workspace
+
+The gallery isolates controls from real files. Its synthetic workflows let
+you test states such as replacement confirmation without risking a document.
+
+- Follow [gallery startup](../apps/gallery/src/main.rs) to
+  [portable examples](../crates/views/src/presentation/gallery.rs) and
+  [native controls](../crates/ui/src/gallery.rs). Check
+  [review](../crates/views/tests/gallery_review.rs) or
+  [patterns](../crates/views/tests/patterns.rs).
+- Check [workspace dependencies](../Cargo.toml), [ownership rules](../tools/xtask/src/main.rs)
+  and [CI](../.github/workflows/verify.yml) when a package edge changes.
+  Run `cargo xtask architecture`. Preferences and configurable layout have
+  reserved crates. Current placement belongs to Design.
+- For guide changes, stage new files before running
+  `python3 tools/docs.py`. The [checker](../tools/docs.py) reads tracked
+  files and verifies local file links and SVG roots. Check headings, examples
+  and external links separately.

@@ -1,5 +1,49 @@
 use super::{Model, Presenter, Snapshot, en};
+use std::ffi::OsStr;
+use std::fmt::Write as _;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Destination {
+    Close,
+    New,
+    Open,
+}
+
+fn escape_native_character(c: char) -> bool {
+    // Controls, Unicode format characters, line and paragraph separators,
+    // and default-ignorable characters outside the format category.
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{034F}'
+                | '\u{0600}'..='\u{0605}'
+                | '\u{061C}'
+                | '\u{06DD}'
+                | '\u{070F}'
+                | '\u{0890}'..='\u{0891}'
+                | '\u{08E2}'
+                | '\u{115F}'..='\u{1160}'
+                | '\u{17B4}'..='\u{17B5}'
+                | '\u{180B}'..='\u{180F}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{3164}'
+                | '\u{FE00}'..='\u{FE0F}'
+                | '\u{FEFF}'
+                | '\u{FFA0}'
+                | '\u{FFF0}'..='\u{FFFB}'
+                | '\u{110BD}'
+                | '\u{110CD}'
+                | '\u{13430}'..='\u{1343F}'
+                | '\u{1BCA0}'..='\u{1BCA3}'
+                | '\u{1D173}'..='\u{1D17A}'
+                | '\u{E0000}'..='\u{E0FFF}'
+        )
+}
 
 /// Keep the request from the displayed confirmation, including across redraws.
 /// A new request at the same snapshot has a different identity.
@@ -7,7 +51,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub struct CloseRequest {
     pub(super) snapshot: Snapshot,
     id: u64,
-    new_note: bool,
+    destination: Destination,
 }
 
 #[derive(Clone, Copy)]
@@ -17,7 +61,7 @@ pub enum CloseAnswer {
 }
 
 impl CloseRequest {
-    fn new(snapshot: Snapshot, new_note: bool) -> Self {
+    fn new(snapshot: Snapshot, destination: Destination) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = NEXT
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
@@ -25,7 +69,7 @@ impl CloseRequest {
         Self {
             snapshot,
             id,
-            new_note,
+            destination,
         }
     }
 
@@ -36,19 +80,73 @@ impl CloseRequest {
     }
 
     pub fn is_new(&self) -> bool {
-        self.new_note
+        self.destination == Destination::New
     }
-    pub fn warning(&self) -> &'static str {
-        if self.new_note {
-            en::NEW_WARNING
-        } else {
-            Self::WARNING
+
+    pub(crate) fn is_open(&self) -> bool {
+        self.destination == Destination::Open
+    }
+
+    pub fn title(&self, can_save: bool) -> &'static str {
+        if !can_save {
+            return en::DISCARD_UNSAVED_CHANGES;
+        }
+        match self.destination {
+            Destination::Close => en::SAVE_BEFORE_CLOSE,
+            Destination::New => en::SAVE_BEFORE_NEW,
+            Destination::Open => en::SAVE_BEFORE_OPEN,
         }
     }
-    pub const TITLE: &str = en::DISCARD_CHANGES;
-    pub const WARNING: &str = en::CLOSE_WARNING;
+
+    pub fn warning(&self) -> &'static str {
+        en::CLOSE_WARNING
+    }
+
+    pub fn summary(&self, can_save: bool) -> &'static str {
+        if can_save {
+            en::LEAVE_SAVE_WARNING
+        } else {
+            self.warning()
+        }
+    }
+
+    /// Display a native name or path without merging different byte sequences.
+    pub fn native_label(value: &OsStr) -> String {
+        const PREFIX: &str = r"\!";
+        if let Some(text) = value.to_str()
+            && !text.chars().any(escape_native_character)
+        {
+            return if text.starts_with(PREFIX) {
+                format!("{PREFIX}{text}")
+            } else {
+                text.to_owned()
+            };
+        }
+
+        // Reserve the prefix for escaped labels. Literal backslashes in the
+        // payload are doubled, so the payload cannot start with that prefix.
+        let mut label = PREFIX.to_owned();
+        for chunk in value.as_encoded_bytes().utf8_chunks() {
+            for c in chunk.valid().chars() {
+                if c == '\\' {
+                    label.push_str(r"\\");
+                } else if escape_native_character(c) {
+                    write!(label, r"\u{{{:X}}}", u32::from(c)).expect("writing to a String");
+                } else {
+                    label.push(c);
+                }
+            }
+            for byte in chunk.invalid() {
+                write!(label, r"\x{byte:02X}").expect("writing to a String");
+            }
+        }
+        label
+    }
+
     pub const CANCEL: &str = en::CANCEL;
     pub const DISCARD: &str = en::DISCARD;
+    pub const FINAL_DISCARD_WARNING: &str = en::FINAL_DISCARD_WARNING;
+    pub const SCROLL_DETAILS: &str = en::SCROLL_LEAVE_DETAILS;
 }
 
 impl Presenter {
@@ -63,34 +161,69 @@ impl Presenter {
         }
     }
 
+    /// The current name, unsaved state and native path, independent of any
+    /// staged replacement or path chosen in a child Save As.
+    pub fn close_item(
+        &self,
+        request: &CloseRequest,
+    ) -> Option<(String, &'static str, Option<&Path>)> {
+        let Model::Editor(editor) = &self.0 else {
+            return None;
+        };
+        if editor.close != Some(*request) {
+            return None;
+        }
+        if let Some(path) = self.destination() {
+            let name = path.file_name().unwrap_or(path.as_os_str());
+            return Some((
+                CloseRequest::native_label(name),
+                en::UNSAVED_EDITS,
+                Some(path),
+            ));
+        }
+        let (name, state) = if editor.session.is_untitled() {
+            (en::UNTITLED_NAME, en::UNSAVED_EDITS)
+        } else if editor.session.source_only() {
+            (en::COPY_NAME, en::TEMPORARY_COPY)
+        } else {
+            (en::SAMPLE, en::UNSAVED_EDITS)
+        };
+        Some((name.into(), state, None))
+    }
+
     /// Only a clean document can close immediately. Compare committed bytes
     /// here, outside the input path, independently of undo depth or preedit.
     #[must_use = "a pending confirmation must keep the window open"]
     pub fn request_close(&mut self) -> Option<CloseRequest> {
-        self.request_exit(false)
+        self.request_exit(Destination::Close)
     }
 
     /// A pending choice keeps its original destination, even across repeated commands.
     #[must_use]
     pub fn request_new(&mut self) -> Option<CloseRequest> {
-        self.request_exit(true)
+        self.request_exit(Destination::New)
     }
 
-    fn request_exit(&mut self, new_note: bool) -> Option<CloseRequest> {
+    pub(crate) fn request_open(&mut self) -> Option<CloseRequest> {
+        self.request_exit(Destination::Open)
+    }
+
+    fn request_exit(&mut self, destination: Destination) -> Option<CloseRequest> {
         let Model::Editor(editor) = &mut self.0 else {
             return None;
         };
-        let snapshot = editor.session.snapshot();
+        let snapshot = editor.session.actions.snapshot();
         if let Some(request) = editor.close
             && request.snapshot == snapshot
         {
             return Some(request);
         }
-        editor.close =
-            (editor.text() != editor.baseline()).then(|| CloseRequest::new(snapshot, new_note));
-        if editor.close.is_some() && editor.in_source() {
+        editor.close = editor
+            .modified()
+            .then(|| CloseRequest::new(snapshot, destination));
+        if editor.close.is_some() && editor.pane.in_source() {
             editor.cancel_mark();
-            editor.refresh_target();
+            editor.pane.refresh_target();
         }
         editor.close
     }
@@ -98,12 +231,16 @@ impl Presenter {
     /// Consume only this request. A late reply cannot dismiss a newer prompt.
     #[must_use]
     pub fn answer_close(&mut self, request: &CloseRequest, answer: CloseAnswer) -> bool {
-        !request.is_new() && self.confirm(request, answer)
+        request.destination == Destination::Close && self.confirm(request, answer)
     }
 
     #[must_use]
     pub fn answer_new(&mut self, request: &CloseRequest, answer: CloseAnswer) -> bool {
         request.is_new() && self.confirm(request, answer)
+    }
+
+    pub(crate) fn answer_open(&mut self, request: &CloseRequest, answer: CloseAnswer) -> bool {
+        request.is_open() && self.confirm(request, answer)
     }
 
     fn confirm(&mut self, request: &CloseRequest, answer: CloseAnswer) -> bool {
@@ -114,6 +251,7 @@ impl Presenter {
             return false;
         }
         editor.close = None;
-        matches!(answer, CloseAnswer::Discard) && request.snapshot == editor.session.snapshot()
+        matches!(answer, CloseAnswer::Discard)
+            && request.snapshot == editor.session.actions.snapshot()
     }
 }

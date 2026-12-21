@@ -1,4 +1,5 @@
-use super::{Action, Control, Intent, Presenter, State, en};
+use super::{Action, Control, Intent, Presenter, State, en, files::FileDetails};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -16,20 +17,19 @@ pub struct SourcePage {
 }
 
 impl SourcePage {
-    fn matches_copy(&self, prefix: &[u8], body: &str) -> bool {
+    fn copy_body(&self, prefix: &[u8]) -> Option<&str> {
         if self.more || self.offset != 0 {
-            return false;
+            return None;
         }
         let text: &str = match self.spans.as_slice() {
             [] => "",
             [SourceSpan::Text(text)] => text,
-            _ => return false,
+            _ => return None,
         };
-        text.len() <= super::editor::LIMIT
-            && match text.strip_prefix('\u{feff}') {
-                Some(rest) => prefix == "\u{feff}".as_bytes() && rest == body,
-                None => prefix.is_empty() && text == body,
-            }
+        match text.strip_prefix('\u{feff}') {
+            Some(rest) => (prefix == "\u{feff}".as_bytes()).then_some(rest),
+            None => prefix.is_empty().then_some(text),
+        }
     }
 }
 
@@ -51,17 +51,22 @@ pub struct ReadEffect {
     read: Read,
 }
 
-pub struct Delivery(ReadEffect, ResultPage);
+type InspectedPage = (SourcePage, Option<Presenter>);
+
+pub struct Delivery(ReadEffect, Result<InspectedPage, ReadError>);
 
 impl ReadEffect {
     pub fn execute(mut self) -> Delivery {
-        let mut result = (self.read)(self.index);
-        if let Ok(page) = &mut result
-            && let Some((prefix, body)) = &page.editable
-            && (self.index != 0 || !page.matches_copy(prefix, body))
-        {
-            page.editable = None;
-        }
+        let result = (self.read)(self.index).map(|mut page| {
+            let copy = page.editable.take().and_then(|(prefix, body)| {
+                if self.index != 0 {
+                    return None;
+                }
+                let displayed = page.copy_body(prefix)?;
+                Presenter::admit_copy(prefix, body, displayed)
+            });
+            (page, copy)
+        });
         Delivery(self, result)
     }
 }
@@ -70,15 +75,18 @@ pub struct Inspection {
     ticket: u64,
     index: u64,
     read: Option<Read>,
-    result: Option<ResultPage>,
+    result: Option<Result<InspectedPage, ReadError>>,
     extension_hint: Option<&'static str>,
+    path: Option<PathBuf>,
 }
 
 pub struct InspectionView<'a> {
     pub edit_copy: Option<(Control, &'static str)>,
     pub title: &'static str,
+    pub reason: Option<&'static str>,
     pub navigation: [Control; 2],
     pub status: String,
+    pub failed: bool,
     pub spans: &'a [SourceSpan],
     pub text_label: &'static str,
     pub mixed_label: &'static str,
@@ -115,7 +123,17 @@ impl Inspection {
             read: Some(Box::new(read)),
             result: None,
             extension_hint: None,
+            path: None,
         }
+    }
+
+    pub fn with_path(mut self, path: PathBuf) -> Self {
+        self.path = Some(path);
+        self
+    }
+
+    pub fn file_details(&self) -> Option<FileDetails<'_>> {
+        self.path.as_deref().map(FileDetails::inspection)
     }
 
     pub fn with_extension_hint(mut self, hint: Option<&'static str>) -> Self {
@@ -164,14 +182,26 @@ impl Inspection {
         if current != self.ticket {
             return None;
         }
-        let (prefix, body) = self.result.as_mut()?.as_mut().ok()?.editable.take()?;
+        let (_, copy) = self.result.as_mut()?.as_mut().ok()?;
+        let presenter = copy.take()?;
         self.ticket = ticket();
         self.read = None;
-        Some(Presenter::temporary(prefix, body))
+        self.path = None;
+        Some(presenter)
     }
 
-    pub(super) fn loaded(&self) -> bool {
-        matches!(self.result, Some(Ok(_)))
+    pub(super) fn editable_matches(&self, bytes: &str) -> bool {
+        matches!(&self.result, Some(Ok((_, Some(presenter))))
+            if presenter.draft_matches(bytes))
+    }
+
+    pub(super) fn load_result(&self) -> Result<(), ReadError> {
+        match self.result {
+            Some(Ok(_)) => Ok(()),
+            Some(Err(ReadError::Unsupported)) => Err(ReadError::Unsupported),
+            Some(Err(ReadError::Changed)) => Err(ReadError::Changed),
+            _ => Err(ReadError::Failed),
+        }
     }
 
     pub fn present(&self) -> InspectionView<'_> {
@@ -183,8 +213,8 @@ impl Inspection {
             Some(Err(ReadError::Unsupported)) => en::UNSUPPORTED.into(),
             Some(Err(ReadError::Changed)) => en::CHANGED.into(),
             Some(Err(ReadError::Failed)) => en::READ_ERROR.into(),
-            Some(Ok(page)) if page.spans.is_empty() => en::EMPTY.into(),
-            Some(Ok(page)) => {
+            Some(Ok((page, _))) if page.spans.is_empty() => en::EMPTY.into(),
+            Some(Ok((page, _))) => {
                 spans = &page.spans;
                 previous = self.index.checked_sub(1);
                 if page.more {
@@ -214,9 +244,24 @@ impl Inspection {
                 }),
             )
         };
+        let reason = match &self.result {
+            Some(Err(_)) => None,
+            Some(Ok((_, Some(_)))) => Some(en::INSPECTION_REASON),
+            Some(Ok((page, _))) if page.more || self.index > 0 => Some(en::INSPECTION_PAGED),
+            Some(Ok((page, _)))
+                if page
+                    .spans
+                    .iter()
+                    .any(|span| matches!(span, SourceSpan::Raw(_))) =>
+            {
+                Some(en::INSPECTION_RAW)
+            }
+            Some(Ok(_)) => Some(en::INSPECTION_RESTRICTED),
+            None => Some(en::INSPECTION_REASON),
+        };
         InspectionView {
             edit_copy: self.result.as_ref().and_then(|result| {
-                result.as_ref().ok()?.editable.as_ref()?;
+                result.as_ref().ok()?.1.as_ref()?;
                 Some((
                     Control::new(
                         "edit-copy",
@@ -224,15 +269,17 @@ impl Inspection {
                         State::Normal,
                         Some(Action::EditCopy(self.ticket)),
                     ),
-                    en::COPY_NOTICE,
+                    en::INSPECTION_COPY,
                 ))
             }),
             title: en::READ_ONLY,
+            reason,
             navigation: [
                 button("previous", en::PREVIOUS, previous),
                 button("next", en::NEXT, next),
             ],
             status,
+            failed: matches!(self.result, Some(Err(_))),
             spans,
             text_label: en::TEXT,
             raw_label: en::RAW,
@@ -244,6 +291,77 @@ impl Inspection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pell_actions::EDITABLE_LIMIT;
+
+    #[test]
+    fn named_inspection_retains_escaped_identity_through_read_failure() {
+        let parent = PathBuf::from("parent");
+        let path = parent.join("note\u{202E}.txt");
+        let mut inspection = Inspection::new(|_| Err(ReadError::Changed)).with_path(path.clone());
+        let loading = inspection.present();
+        assert_eq!(loading.status, en::LOADING);
+        assert!(!loading.failed);
+
+        let result = inspection.take_read().expect("initial read").execute();
+        assert!(inspection.deliver(result));
+        let view = inspection.present();
+        assert_eq!(view.title, en::READ_ONLY);
+        assert_eq!(view.status, en::CHANGED);
+        assert_eq!(view.reason, None);
+        assert!(view.failed);
+        assert!(view.edit_copy.is_none());
+        assert!(
+            view.navigation
+                .iter()
+                .all(|action| action.activation.is_none())
+        );
+
+        let details = inspection.file_details().expect("source identity");
+        assert_eq!(details.identity.name, r"\!note\u{202E}.txt");
+        assert_eq!(details.origin().as_deref(), Some("parent"));
+        assert_eq!(details.state(), en::READ_ONLY);
+        assert_eq!(
+            details.destination_label(),
+            super::super::CloseRequest::native_label(path.as_os_str())
+        );
+    }
+
+    #[test]
+    fn matching_text_and_copy_payload_with_controls_stays_read_only() {
+        let text = "a\u{85}b";
+        let mut inspection = Inspection::new(move |_| {
+            Ok(SourcePage {
+                editable: Some((&[], text.into())),
+                offset: 0,
+                spans: vec![SourceSpan::Text(text.into())],
+                more: false,
+            })
+        });
+        let page = inspection.take_read().expect("initial").execute();
+        assert!(inspection.deliver(page));
+        let view = inspection.present();
+        assert!(view.edit_copy.is_none());
+        assert_eq!(view.spans, &[SourceSpan::Text(text.into())]);
+    }
+
+    #[test]
+    fn copy_admission_counts_the_bom_even_on_a_complete_page() {
+        let bom = "\u{feff}";
+        for extra in [0, 1] {
+            let mut inspection = Inspection::new(move |_| {
+                let body = "a".repeat(EDITABLE_LIMIT - bom.len() + extra);
+                Ok(SourcePage {
+                    offset: 0,
+                    spans: vec![SourceSpan::Text(format!("{bom}{body}"))],
+                    editable: Some((bom.as_bytes(), body)),
+                    more: false,
+                })
+            });
+            let page = inspection.take_read().expect("initial").execute();
+            assert!(inspection.deliver(page));
+            assert_eq!(inspection.present().edit_copy.is_some(), extra == 0);
+        }
+    }
 
     #[test]
     fn obsolete_delivery_and_navigation_cannot_replace_the_current_page() {

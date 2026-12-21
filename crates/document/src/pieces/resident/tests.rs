@@ -1,6 +1,6 @@
 use super::super::Node;
 use super::*;
-use crate::TextSnapshot;
+
 use std::io::ErrorKind;
 
 #[cfg(target_pointer_width = "64")]
@@ -83,18 +83,17 @@ fn compact_leaf_checks_offsets_and_rejoins_the_same_backing() -> Result<(), Erro
 }
 
 #[test]
-fn exact_coordinates_and_ranges_match_snapshot() -> Result<(), Error> {
+fn exact_coordinates_and_ranges_match_flat_text() -> Result<(), Error> {
     for text in ["", "\u{feff}a\r\né水😀e\u{301}👩‍💻\0"] {
         let resident = Resident::from_text(text)?;
-        let baseline = TextSnapshot::new(text);
+
         for byte in 0..=text.len() + 1 {
             let at = byte as u64;
             assert_eq!(
                 resident.byte_to_utf16(at),
-                baseline
-                    .byte_to_utf16(byte)
-                    .map(|n| n as u64)
-                    .map_err(|_| Error::InvalidRange)
+                text.get(..byte)
+                    .map(|s| s.encode_utf16().count() as u64)
+                    .ok_or(Error::InvalidRange)
             );
             if text.is_char_boundary(byte) {
                 let (left, right) = resident.split(at)?;
@@ -127,13 +126,7 @@ fn exact_coordinates_and_ranges_match_snapshot() -> Result<(), Error> {
             }
         }
         for units in 0..=text.encode_utf16().count() + 1 {
-            assert_eq!(
-                resident.utf16_to_byte(units as u64),
-                baseline
-                    .utf16_to_byte(units)
-                    .map(|n| n as u64)
-                    .map_err(|_| Error::InvalidRange)
-            );
+            assert_eq!(resident.utf16_to_byte(units as u64), flat_byte(text, units));
         }
     }
     Ok(())
@@ -393,10 +386,10 @@ fn ascii_identity_checks_wide_bounds_before_returning() -> Result<(), Error> {
 }
 
 #[test]
-fn middle_lookups_match_snapshot_after_splitting_mixed_blocks() -> Result<(), Error> {
+fn middle_lookups_match_flat_text_after_splitting_mixed_blocks() -> Result<(), Error> {
     let text = format!("{}abc😀z", "a水é🦀".repeat(900));
     let (_, tree) = Resident::from_text(&format!("前{text}"))?.split(3)?;
-    let baseline = TextSnapshot::new(&text);
+
     let mut seed = 0x9e37_79b9_u32;
     for _ in 0..512 {
         seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -404,18 +397,14 @@ fn middle_lookups_match_snapshot_after_splitting_mixed_blocks() -> Result<(), Er
         let unit = seed as usize % tree.summary() as usize;
         assert_eq!(
             tree.byte_to_utf16(byte as u64),
-            baseline
-                .byte_to_utf16(byte)
-                .map(|n| n as u64)
-                .map_err(|_| Error::InvalidRange),
+            text.get(..byte)
+                .map(|s| s.encode_utf16().count() as u64)
+                .ok_or(Error::InvalidRange),
             "byte {byte}"
         );
         assert_eq!(
             tree.utf16_to_byte(unit as u64),
-            baseline
-                .utf16_to_byte(unit)
-                .map(|n| n as u64)
-                .map_err(|_| Error::InvalidRange),
+            flat_byte(&text, unit),
             "unit {unit}"
         );
     }
@@ -549,4 +538,17 @@ fn seams_and_retained_blocks_survive_split_and_join() -> Result<(), Error> {
         assert!(std::ptr::eq(a, b));
     }
     Ok(())
+}
+fn flat_byte(text: &str, mut units: usize) -> Result<u64, Error> {
+    for (byte, ch) in text.char_indices() {
+        if units == 0 {
+            return Ok(byte as u64);
+        }
+        units = units
+            .checked_sub(ch.len_utf16())
+            .ok_or(Error::InvalidRange)?;
+    }
+    (units == 0)
+        .then_some(text.len() as u64)
+        .ok_or(Error::InvalidRange)
 }

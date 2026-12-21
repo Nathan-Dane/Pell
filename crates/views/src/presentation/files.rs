@@ -1,12 +1,13 @@
 //! File authority and saved baselines belong to the editing session.
-use super::{CloseRequest, Inspection, Model, NoteIdentity, Presenter, Snapshot, en};
+use super::{CloseRequest, Inspection, Model, NoteIdentity, Presenter, ReadError, Snapshot, en};
 pub use crate::en::file as labels;
+use pell_actions::{Rejection, SavedText, TextSnapshot};
 use std::{
     any::Any,
     io,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicU8, Ordering},
     },
 };
@@ -24,8 +25,9 @@ pub struct CheckedFiles {
     /// Determine whether another spelling identifies the bound destination.
     pub same_destination: fn(&Path, &Path) -> io::Result<bool>,
     pub probe: fn(&Path) -> io::Result<DiskVersion>,
-    pub create: fn(&Path, &str) -> io::Result<DiskVersion>,
-    pub replace: fn(&Path, &DiskVersion, &str) -> io::Result<DiskVersion>,
+    /// Write the immutable prefix followed by the captured document chunks.
+    pub create: fn(&Path, (&str, &TextSnapshot)) -> io::Result<DiskVersion>,
+    pub replace: fn(&Path, &DiskVersion, (&str, &TextSnapshot)) -> io::Result<DiskVersion>,
 }
 
 /// Exact UTF-8 bytes (including any BOM) and a host-owned identity token.
@@ -33,12 +35,17 @@ pub struct CheckedFiles {
 pub struct DiskVersion(Arc<DiskContents>);
 
 struct DiskContents {
-    text: String,
+    text: Arc<str>,
     token: Box<dyn Any + Send + Sync>,
 }
 
 impl DiskVersion {
     pub fn new(text: String, token: impl Any + Send + Sync) -> Self {
+        Self::from_shared_text(text.into(), token)
+    }
+
+    /// Each capture has its own identity even when the host reuses the same bytes.
+    pub fn from_shared_text(text: Arc<str>, token: impl Any + Send + Sync) -> Self {
         Self(Arc::new(DiskContents {
             text,
             token: Box::new(token),
@@ -56,6 +63,16 @@ impl DiskVersion {
     pub fn token<T: Any>(&self) -> Option<&T> {
         self.0.token.downcast_ref()
     }
+}
+
+#[test]
+fn shared_text_does_not_identify_a_capture() {
+    let text: Arc<str> = "\u{feff}note\r\n".into();
+    let first = DiskVersion::from_shared_text(Arc::clone(&text), ());
+    let second = DiskVersion::from_shared_text(text, ());
+    assert!(std::ptr::eq(first.text(), second.text()));
+    assert!(first.same_capture(&first.clone()));
+    assert!(!first.same_capture(&second));
 }
 
 pub struct FileDetails<'a> {
@@ -84,6 +101,10 @@ impl FileDetails<'_> {
         } else {
             labels::CLEAN
         }
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.destination
     }
 
     pub fn destination_label(&self) -> String {
@@ -121,9 +142,32 @@ impl FileDetails<'_> {
 }
 
 pub(super) struct Saved {
-    pub path: PathBuf,
-    pub body: String,
-    version: Option<DiskVersion>,
+    path: PathBuf,
+    pub(super) snapshot: Snapshot,
+    content: SavedContent,
+}
+
+enum SavedContent {
+    Checked(DiskVersion),
+    Unversioned(String),
+}
+
+impl Saved {
+    fn version(&self) -> Option<&DiskVersion> {
+        match &self.content {
+            SavedContent::Checked(version) => Some(version),
+            SavedContent::Unversioned(_) => None,
+        }
+    }
+
+    pub(super) fn body(&self, prefix: &str) -> &str {
+        let text = match &self.content {
+            SavedContent::Checked(version) => version.text(),
+            SavedContent::Unversioned(bytes) => bytes.as_str(),
+        };
+        text.strip_prefix(prefix)
+            .expect("saved bytes include the immutable session prefix")
+    }
 }
 
 /// Each saved baseline has one nonblocking write gate. Retiring it invalidates
@@ -156,22 +200,90 @@ impl Drop for WriteLease {
     }
 }
 
-pub struct Draft {
+/// A pending picker needs identity without retaining text or saved bytes.
+pub(crate) struct DraftTarget {
     snapshot: Snapshot,
     decision: Option<CloseRequest>,
-    bytes: String,
-    prior: Option<Arc<Saved>>,
     gate: Arc<WriteGate>,
+}
+
+impl DraftTarget {
+    fn new(e: &super::Editor) -> Self {
+        Self {
+            snapshot: e.session.actions.snapshot(),
+            decision: e.close,
+            gate: e.session.write_gate.clone(),
+        }
+    }
+
+    fn owns_baseline(&self, e: &super::Editor) -> bool {
+        self.snapshot.same_session(e.session.actions.snapshot())
+            && Arc::ptr_eq(&self.gate, &e.session.write_gate)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static DRAFT_CAPTURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub struct Draft {
+    target: DraftTarget,
+    prefix: &'static str,
+    content: SavedText,
+    bytes: OnceLock<String>,
+    verified: Option<DiskVersion>,
+    prior: Option<Arc<Saved>>,
     pub(crate) disk_changed: bool,
 }
 
 impl Draft {
+    pub(crate) fn parts(&self) -> (&str, &TextSnapshot) {
+        (self.prefix, self.content.content())
+    }
+
+    /// Bind the worker's byte comparison to this draft and this exact capture.
+    pub(crate) fn verify_write(&mut self, version: &DiskVersion) -> bool {
+        let Some(mut remaining) = version.text().strip_prefix(self.prefix) else {
+            return false;
+        };
+        let (_, content) = self.parts();
+        let chunks = content
+            .chunks(0..content.len_bytes())
+            .expect("full document range");
+        for chunk in chunks {
+            let Some(rest) = remaining.strip_prefix(chunk) else {
+                return false;
+            };
+            remaining = rest;
+        }
+        if !remaining.is_empty() {
+            return false;
+        }
+        self.verified = Some(version.clone());
+        true
+    }
+
+    /// Materialize only when a writer or comparison needs the captured bytes.
     pub fn text(&self) -> &str {
-        &self.bytes
+        self.bytes.get_or_init(|| {
+            let (_, content) = self.parts();
+            let len = content.len_bytes();
+            let mut bytes = String::with_capacity(self.prefix.len() + len);
+            bytes.push_str(self.prefix);
+            bytes.extend(content.chunks(0..len).expect("full document range"));
+            bytes
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_materialized(&self) -> bool {
+        self.bytes.get().is_some()
     }
 
     pub(crate) fn try_write(&self) -> Option<WriteLease> {
-        self.gate
+        self.target
+            .gate
             .0
             .compare_exchange(
                 WriteGate::AVAILABLE,
@@ -181,7 +293,7 @@ impl Draft {
             )
             .ok()?;
         Some(WriteLease {
-            gate: self.gate.clone(),
+            gate: self.target.gate.clone(),
         })
     }
 
@@ -190,7 +302,7 @@ impl Draft {
     }
 
     pub(crate) fn version(&self) -> Option<&DiskVersion> {
-        self.prior.as_ref()?.version.as_ref()
+        self.prior.as_ref()?.version()
     }
 }
 
@@ -206,62 +318,80 @@ impl Presenter {
         matches!(&self.0, Model::Editor(e) if e.session.source_only())
     }
 
-    pub(crate) fn can_capture_draft(&self) -> bool {
-        matches!(&self.0, Model::Editor(e) if e.session.source_only()
-            && e.pane.composition.is_none()
-            && e.close.is_none_or(|request| request.snapshot == e.session.actions.snapshot()))
-    }
-
-    pub fn draft(&self) -> Option<Draft> {
+    fn draft_editor(&self) -> Option<&super::Editor> {
         let Model::Editor(e) = &self.0 else {
             return None;
         };
-        if !self.can_capture_draft() {
-            return None;
-        }
-        Some(Draft {
-            snapshot: e.session.actions.snapshot(),
-            decision: e.close,
-            bytes: format!("{}{}", e.session.prefix(), e.session.text()),
+        (e.session.source_only()
+            && e.pane.composition.is_none()
+            && e.close
+                .is_none_or(|request| request.snapshot == e.session.actions.snapshot())
+            && e.session.actions.document().content().len_bytes() <= e.session.limit())
+        .then_some(e)
+    }
+
+    pub(crate) fn can_capture_draft(&self) -> bool {
+        self.draft_editor().is_some()
+    }
+
+    pub(super) fn draft_matches(&self, bytes: &str) -> bool {
+        self.draft_editor().is_some_and(|e| {
+            bytes
+                .strip_prefix(e.session.prefix())
+                .is_some_and(|body| e.session.body_matches(body))
+        })
+    }
+
+    pub(crate) fn draft_target(&self) -> Option<DraftTarget> {
+        self.draft_editor().map(DraftTarget::new)
+    }
+
+    pub fn draft(&self) -> Result<Draft, Rejection> {
+        let e = self.draft_editor().ok_or(Rejection::Stale)?;
+        #[cfg(test)]
+        DRAFT_CAPTURES.set(DRAFT_CAPTURES.get() + 1);
+        Ok(Draft {
+            target: DraftTarget::new(e),
+            prefix: e.session.prefix(),
+            content: e.session.actions.capture()?,
+            bytes: OnceLock::new(),
+            verified: None,
             prior: e.session.saved.clone(),
-            gate: e.session.write_gate.clone(),
             disk_changed: e.session.disk_changed,
         })
     }
 
     pub(crate) fn owns_draft(&self, draft: &Draft) -> bool {
         matches!(&self.0, Model::Editor(e)
-            if draft.snapshot.same_session(e.session.actions.snapshot()))
+            if draft.target.snapshot.same_session(e.session.actions.snapshot()))
     }
 
     pub(crate) fn owns_baseline(&self, draft: &Draft) -> bool {
-        matches!(&self.0, Model::Editor(e)
-            if self.owns_draft(draft) && Arc::ptr_eq(&e.session.write_gate, &draft.gate))
+        matches!(&self.0, Model::Editor(e) if draft.target.owns_baseline(e))
+    }
+
+    pub(crate) fn accepts_target(&self, target: &DraftTarget) -> bool {
+        self.draft_editor().is_some_and(|e| {
+            target.owns_baseline(e)
+                && target.snapshot == e.session.actions.snapshot()
+                && target.decision == e.close
+        })
     }
 
     /// Recheck before starting I/O and before resuming a continuation.
     pub fn accepts_draft(&self, draft: &Draft) -> bool {
-        let Model::Editor(e) = &self.0 else {
-            return false;
-        };
-        self.owns_baseline(draft)
-            && draft.snapshot == e.session.actions.snapshot()
-            && draft.decision == e.close
-            && draft
-                .decision
-                .is_none_or(|request| request.snapshot == draft.snapshot)
-            && e.pane.composition.is_none()
+        self.accepts_target(&draft.target)
     }
 
     fn initialize_opened_baseline(&mut self, path: PathBuf, version: DiskVersion) {
         let Model::Editor(e) = &mut self.0 else {
             unreachable!("inspection promotion creates an editor");
         };
-        e.session.saved = Some(Arc::new(Saved {
+        e.session.set_saved(Saved {
             path,
-            body: e.session.text(),
-            version: Some(version),
-        }));
+            snapshot: e.session.actions.snapshot(),
+            content: SavedContent::Checked(version),
+        });
     }
 
     pub(crate) fn record_save(
@@ -278,13 +408,23 @@ impl Presenter {
         let Model::Editor(e) = &mut self.0 else {
             return false;
         };
-        let mut body = draft.bytes;
-        body.drain(..e.session.prefix().len());
-        e.session.saved = Some(Arc::new(Saved {
+        let content = match (version, draft.verified) {
+            (Some(version), Some(verified)) if verified.same_capture(&version) => {
+                SavedContent::Checked(version)
+            }
+            (None, None) => {
+                let Some(bytes) = draft.bytes.into_inner() else {
+                    return false;
+                };
+                SavedContent::Unversioned(bytes)
+            }
+            _ => return false,
+        };
+        e.session.set_saved(Saved {
             path,
-            body,
-            version,
-        }));
+            snapshot: draft.target.snapshot,
+            content,
+        });
         e.session.write_gate.retire();
         e.session.write_gate = Arc::default();
         e.session.disk_changed = false;
@@ -299,7 +439,7 @@ impl Presenter {
 
     pub fn can_save(&self) -> bool {
         matches!(&self.0, Model::Editor(e)
-            if e.session.saved.as_ref().is_some_and(|saved| saved.version.is_some()))
+            if e.session.saved.as_ref().is_some_and(|saved| saved.version().is_some()))
     }
 
     pub(crate) fn note_disk_conflict(&mut self, draft: &Draft) {
@@ -321,7 +461,7 @@ impl Presenter {
         if let Some(warning) = self.disk_warning() {
             warning
         } else if let Model::Editor(e) = &self.0 {
-            if e.session.modified() {
+            if e.modified() {
                 labels::MODIFIED
             } else if e.session.saved.is_some() {
                 labels::CLEAN
@@ -356,7 +496,7 @@ impl Presenter {
         if !e.session.source_only() {
             return None;
         }
-        let modified = e.session.modified();
+        let modified = e.modified();
         let name = self
             .destination()
             .and_then(Path::file_name)
@@ -388,23 +528,30 @@ pub enum Opened {
 impl Files {
     /// Run off the input thread. A failed read has no replacement to offer.
     pub fn open(self, path: PathBuf) -> Option<Opened> {
+        self.open_checked(path).ok()
+    }
+
+    pub(crate) fn open_checked(self, path: PathBuf) -> Result<Opened, ReadError> {
         let mut i = (self.inspect)(path.clone());
-        let read = i.take_read()?;
-        if !i.deliver(read.execute()) || !i.loaded() {
-            return None;
+        let read = i.take_read().ok_or(ReadError::Failed)?;
+        if !i.deliver(read.execute()) {
+            return Err(ReadError::Failed);
         }
+        i.load_result()?;
         let Some((control, _)) = i.present().edit_copy else {
-            return Some(Opened::ReadOnly(i.with_path(path)));
+            return Ok(Opened::ReadOnly(i.with_path(path)));
         };
         let Some(version) = self
             .checked
             .and_then(|checked| (checked.probe)(&path).ok())
             .filter(|version| i.editable_matches(version.text()))
         else {
-            return Some(Opened::ReadOnly(i.with_path(path)));
+            return Ok(Opened::ReadOnly(i.with_path(path)));
         };
-        let mut p = i.promote(control.activation?)?;
+        let mut p = i
+            .promote(control.activation.ok_or(ReadError::Failed)?)
+            .ok_or(ReadError::Failed)?;
         p.initialize_opened_baseline(path, version);
-        Some(Opened::Editable(p))
+        Ok(Opened::Editable(p))
     }
 }

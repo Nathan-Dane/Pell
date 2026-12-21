@@ -1,4 +1,5 @@
 use pell_actions::{Edit, Rejection, Session};
+use pell_views::presentation::{Presenter, SourceCommand::LineEdge, source_rows};
 use pell_views::source::{
     Affinity::{After, Before},
     Anchor, CommandError,
@@ -11,6 +12,85 @@ fn after(byte: usize) -> Anchor {
         byte,
         affinity: After,
     }
+}
+
+fn check_line_edges(p: &mut Presenter) -> Result<(), CommandError> {
+    let text = p.source_input().expect("source").text;
+    let rows = source_rows(&text).collect::<Vec<_>>();
+    for byte in text.char_indices().map(|(i, _)| i).chain([text.len()]) {
+        let row = rows[rows.partition_point(|row| row.precedes(byte))];
+        for (direction, expected) in [(Previous, row.start), (Next, row.end)] {
+            let input = p.source_capture().expect("source");
+            p.select_source(&input, Selection::caret(after(byte)))?;
+            let target = p.source_capture().expect("selected");
+            p.source_command(&target, LineEdge(direction, false))?;
+            assert_eq!(
+                p.source_capture().expect("moved").selection(),
+                Selection::caret(after(expected)),
+                "{direction:?} at {byte}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn logical_edges_match_projected_rows_at_every_scalar_across_edits() -> Result<(), CommandError> {
+    let mut p = Presenter::untitled();
+    check_line_edges(&mut p)?;
+    let text = "\r🌱e\u{301}\r\n\n界\u{2028}x\r\r\n".repeat(160);
+    p.insert_source(&p.source_capture().expect("source"), None, &text)?;
+    check_line_edges(&mut p)?;
+    p.insert_source(&p.source_capture().expect("source"), Some(1..3), "\n")?;
+    check_line_edges(&mut p)
+}
+
+#[test]
+fn extending_from_inside_crlf_keeps_the_anchor_and_retires_the_target() -> Result<(), CommandError>
+{
+    let mut p = Presenter::untitled();
+    p.insert_source(&p.source_capture().expect("source"), None, "a\n🌱\r\nb")?;
+    let anchor = Anchor {
+        byte: 9,
+        affinity: Before,
+    };
+    p.select_source(
+        &p.source_capture().expect("source"),
+        Selection {
+            anchor,
+            head: after(7),
+        },
+    )?;
+    let inside = p.source_capture().expect("inside CRLF");
+    p.source_command(&inside, LineEdge(Next, true))?;
+    let moved = p.source_capture().expect("end");
+    assert_eq!(
+        moved.selection(),
+        Selection {
+            anchor,
+            head: after(6)
+        }
+    );
+    assert_eq!(
+        p.source_command(&inside, LineEdge(Previous, true)),
+        Err(CommandError::Rejected(Rejection::Stale))
+    );
+    p.source_command(&moved, LineEdge(Previous, true))?;
+    let home = p.source_capture().expect("start");
+    assert_eq!(
+        home.selection(),
+        Selection {
+            anchor,
+            head: after(2)
+        }
+    );
+    p.mark_source(&home, None, "日", None)?;
+    let mark = p.source_capture().expect("composing");
+    assert_eq!(
+        p.source_command(&mark, LineEdge(Next, false)),
+        Err(CommandError::Composing)
+    );
+    Ok(())
 }
 
 #[test]

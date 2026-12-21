@@ -1,6 +1,12 @@
 use pell_views::presentation::{Gallery, Presenter};
 
 fn main() {
+    let resources = pell_actions::DocumentResources::start().expect("start document disposal");
+    run();
+    resources.shutdown().expect("drain document disposal");
+}
+
+fn run() {
     let arg = std::env::args_os().nth(1);
     if arg.as_deref().is_some_and(|arg| arg == "--review") {
         pell_ui::run_review();

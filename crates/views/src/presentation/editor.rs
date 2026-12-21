@@ -2,7 +2,7 @@ use super::{Model, Presenter};
 use crate::source::{Composition, Pane, Selection, Target};
 use crate::{EditIntent, SAMPLE, dispatch, en, sample_text};
 use pell_actions::{EDITABLE_LIMIT, EditOutcome, Rejection, Session, Snapshot};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 #[cfg(test)]
 mod delivery;
@@ -16,6 +16,7 @@ pub(super) struct Mark {
 pub(super) struct Editor {
     pub(super) session: EditorSession,
     pub(super) pane: PaneState,
+    pub(super) status: Mutex<Option<super::status::CachedMetrics>>,
     // Counts bindings within this session, even when the previous pane returns.
     binding: u64,
     pub(super) close: Option<super::CloseRequest>,
@@ -32,6 +33,7 @@ pub(super) struct EditorSession {
     pub(super) actions: Session,
     origin: Origin,
     pub(super) saved: Option<Arc<super::files::Saved>>,
+    modified_cache: Mutex<(Snapshot, bool)>,
     pub(super) write_gate: Arc<super::files::WriteGate>,
     pub(super) disk_changed: bool,
 }
@@ -73,7 +75,8 @@ impl Presenter {
     }
 
     pub fn untitled() -> Self {
-        let session = Session::bounded(String::new(), EDITABLE_LIMIT)
+        let session = Session::new(String::new())
+            .try_bound_fresh(EDITABLE_LIMIT)
             .expect("empty note fits its editing policy");
         Self::editor(session, Origin::Untitled)
     }
@@ -109,6 +112,7 @@ impl Presenter {
 
     fn editor(session: Session, origin: Origin) -> Self {
         let session = EditorSession {
+            modified_cache: Mutex::new((session.snapshot(), false)),
             actions: session,
             origin,
             saved: None,
@@ -119,6 +123,7 @@ impl Presenter {
         Self(Model::Editor(Box::new(Editor {
             session,
             pane,
+            status: Mutex::default(),
             binding: 0,
             close: None,
         })))
@@ -133,41 +138,92 @@ impl EditorSession {
         !matches!(self.origin, Origin::Sample)
     }
 
-    pub fn prefix(&self) -> &str {
+    pub fn prefix(&self) -> &'static str {
         match &self.origin {
             Origin::Copy(o) if !o.prefix.is_empty() => "\u{feff}",
             _ => "",
         }
     }
 
+    pub(super) fn set_saved(&mut self, saved: super::files::Saved) {
+        // The temporary copy's baseline is superseded, but its prefix and newline persist.
+        if let Origin::Copy(opening) = &mut self.origin {
+            opening.body = String::new();
+        }
+        // A late receipt establishes only the captured revision as clean.
+        self.modified_cache = Mutex::new((saved.snapshot, false));
+        self.saved = Some(Arc::new(saved));
+    }
+
     /// Only committed bytes count. Undo can restore the baseline at a new revision.
-    pub(super) fn modified(&self) -> bool {
-        let content = self.actions.document().content();
-        let mut remaining = self.baseline();
-        if content.len_bytes() != remaining.len() {
-            return true;
+    fn modified(&self, pane: &Pane) -> bool {
+        let snapshot = self.actions.snapshot();
+        if self
+            .saved
+            .as_ref()
+            .is_some_and(|saved| saved.snapshot == snapshot)
+        {
+            return false;
         }
-        let chunks = content
-            .chunks(0..content.len_bytes())
-            .expect("full document range");
-        for chunk in chunks {
-            let Some(rest) = remaining.strip_prefix(chunk) else {
-                return true;
-            };
-            remaining = rest;
+        // Never wait on another reader. An unavailable cache just costs a comparison.
+        let Ok(mut cache) = self.modified_cache.try_lock() else {
+            return !self.body_matches(self.baseline());
+        };
+        let (cached, modified) = *cache;
+        if cached == snapshot {
+            return modified;
         }
-        !remaining.is_empty()
+        let baseline = self.baseline();
+        let modified = match pane.delta_between(cached, snapshot) {
+            // Every delivered delta is effective.
+            Some(_) if !modified => true,
+            Some(delta) if delta.old.len() == delta.new.len() => {
+                // Check the likely mismatch first, then only the untouched flanks.
+                let range = &delta.new;
+                self.actions.document().content().len_bytes() != baseline.len()
+                    || !self.range_matches(range.clone(), baseline)
+                    || !self.range_matches(0..range.start, baseline)
+                    || !self.range_matches(range.end..baseline.len(), baseline)
+            }
+            _ => !self.body_matches(baseline),
+        };
+        *cache = (snapshot, modified);
+        modified
     }
 
     fn baseline(&self) -> &str {
         if let Some(saved) = &self.saved {
-            return &saved.body;
+            return saved.body(self.prefix());
         }
         match &self.origin {
             Origin::Sample => SAMPLE,
             Origin::Untitled => "",
             Origin::Copy(o) => &o.body,
         }
+    }
+
+    pub(super) fn body_matches(&self, baseline: &str) -> bool {
+        let len = self.actions.document().content().len_bytes();
+        len == baseline.len() && self.range_matches(0..len, baseline)
+    }
+
+    fn range_matches(&self, range: std::ops::Range<usize>, baseline: &str) -> bool {
+        if range.is_empty() {
+            return true;
+        }
+        // Current scalar boundaries may fall inside a baseline scalar.
+        let mut remaining = &baseline.as_bytes()[range.clone()];
+        let content = self.actions.document().content();
+        let chunks = content.chunks(range).expect("committed range");
+        for chunk in chunks {
+            #[cfg(test)]
+            modified_tests::COMPARED_BYTES.set(modified_tests::COMPARED_BYTES.get() + chunk.len());
+            let Some(rest) = remaining.strip_prefix(chunk.as_bytes()) else {
+                return false;
+            };
+            remaining = rest;
+        }
+        remaining.is_empty()
     }
 
     pub fn limit(&self) -> usize {
@@ -243,6 +299,10 @@ impl PaneState {
 }
 
 impl Editor {
+    pub(super) fn modified(&self) -> bool {
+        self.session.modified(&self.pane.source)
+    }
+
     // Retiring native input may restore a selection during a valid switch.
     pub(super) fn view_target(&self) -> (Snapshot, u64) {
         (self.session.actions.snapshot(), self.binding)
@@ -309,6 +369,16 @@ impl Editor {
         }
     }
 
+    pub(super) fn report_edit_failure(&mut self, error: Rejection) {
+        self.pane.message = Some(match error {
+            Rejection::Busy => en::EDIT_BUSY,
+            Rejection::Unavailable => en::EDIT_UNAVAILABLE,
+            Rejection::TooLarge => self.session.limit_message(),
+            Rejection::RawControl => en::UNSUPPORTED_CONTROL,
+            _ => return,
+        });
+    }
+
     pub fn edit(&mut self, target: EditTarget, edit: EditIntent) -> Result<EditOutcome, Rejection> {
         self.check_edit(target, edit)?;
         let outcome = dispatch(&mut self.session.actions, target.snapshot, edit)?;
@@ -351,4 +421,75 @@ pub(super) fn note_available(mut text: &str) -> bool {
         }
     }
     text.is_empty()
+}
+
+#[cfg(test)]
+mod modified_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        pub(super) static COMPARED_BYTES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[test]
+    fn adjacent_overwrites_compare_only_changed_bytes_even_inside_a_baseline_scalar() {
+        let start = 8192;
+        let mut p = Presenter::temporary(b"", format!("{}é", "x".repeat(start)));
+        COMPARED_BYTES.set(0);
+        for (range, value, compared) in [
+            (start..start + 1, "ab", 0),
+            (start..start + 1, "c", 1),
+            (start + 1..start + 2, "d", 1),
+        ] {
+            p.insert_source(&p.source_capture().expect("source"), Some(range), value)
+                .expect("overwrite");
+            assert!(p.file_identity().expect("identity").modified);
+            assert_eq!(COMPARED_BYTES.replace(0), compared);
+        }
+    }
+
+    #[test]
+    fn restoring_a_large_overwrite_compares_each_byte_once() {
+        let body = format!("a{}z", "x".repeat(8192));
+        let mut p = Presenter::temporary(b"", body.clone());
+        for (byte, modified) in [("y", true), ("x", false)] {
+            p.insert_source(
+                &p.source_capture().expect("source"),
+                Some(1..body.len() - 1),
+                &byte.repeat(8192),
+            )
+            .expect("overwrite");
+            COMPARED_BYTES.set(0);
+            assert_eq!(p.file_identity().expect("identity").modified, modified);
+            assert_eq!(
+                COMPARED_BYTES.replace(0),
+                if modified { 0 } else { body.len() }
+            );
+        }
+    }
+
+    #[test]
+    fn skipped_revisions_and_busy_cache_use_exact_bytes() {
+        let mut p = Presenter::temporary(b"", "a".into());
+        let replace = |p: &mut Presenter, value| {
+            p.insert_source(&p.source_capture().expect("source"), Some(0..1), value)
+                .expect("overwrite");
+        };
+        replace(&mut p, "b");
+        replace(&mut p, "a");
+        COMPARED_BYTES.set(0);
+        assert!(!p.file_identity().expect("identity").modified);
+        assert_eq!(COMPARED_BYTES.replace(0), 1);
+
+        for (value, modified) in [("b", true), ("a", false)] {
+            replace(&mut p, value);
+            let Model::Editor(editor) = &p.0 else {
+                panic!("expected editor");
+            };
+            let _busy = editor.session.modified_cache.lock().expect("cache");
+            assert_eq!(editor.modified(), modified);
+            assert_eq!(COMPARED_BYTES.replace(0), 1);
+        }
+    }
 }

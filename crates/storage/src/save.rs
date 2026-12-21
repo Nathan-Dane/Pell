@@ -1,9 +1,12 @@
 //! Checked disk versions for bounded UTF-8 notes.
 use crate::inspection::{EDITABLE_LIMIT, is_raw_control};
+use pell_document::TextSnapshot;
 use same_file::Handle;
+#[cfg(target_os = "macos")]
+use std::ffi::CString;
 use std::fmt;
 use std::fs::{self, File, Metadata, OpenOptions};
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{self, BufWriter, ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
@@ -55,12 +58,19 @@ pub struct Version {
     file: Arc<Handle>,
     #[cfg(windows)]
     security: Arc<[u8]>,
+    #[cfg(target_os = "macos")]
+    attributes: Arc<MacAttributes>,
     access: Access,
 }
 
 impl Version {
     pub fn text(&self) -> &str {
         &self.text
+    }
+
+    /// Share the captured bytes without copying them or granting write authority.
+    pub fn shared_text(&self) -> Arc<str> {
+        Arc::clone(&self.text)
     }
 }
 
@@ -75,17 +85,19 @@ impl fmt::Debug for Version {
 pub fn probe(path: &Path) -> io::Result<Version> {
     let dir = parent_path(path)?;
     let parent = Arc::new(directory(dir)?);
-    let (bytes, file, metadata) = capture(path, dir, &parent, None)?;
-    let text = String::from_utf8(bytes).map_err(|_| ErrorKind::InvalidData)?;
-    validate_text(&text)?;
+    let captured = capture(path, dir, &parent, None)?;
+    let text = String::from_utf8(captured.bytes).map_err(|_| ErrorKind::InvalidData)?;
+    SaveText::Flat(&text).validate()?;
     Ok(Version {
         path: path.into(),
         text: text.into(),
         parent,
         #[cfg(windows)]
-        security: pell_file_metadata::metadata(file.as_file())?.into(),
-        file: Arc::new(file),
-        access: access(&metadata),
+        security: pell_file_metadata::metadata(captured.file.as_file())?.into(),
+        #[cfg(target_os = "macos")]
+        attributes: Arc::new(captured.attributes),
+        file: Arc::new(captured.file),
+        access: access(&captured.metadata),
     })
 }
 
@@ -93,47 +105,75 @@ pub fn probe(path: &Path) -> io::Result<Version> {
 /// save still checks disk. A changed save syncs a sibling file, then publishes
 /// it by rename. The last check and rename are separate OS operations, so an
 /// external writer can still race between them. Directory durability and
-/// preservation of extended metadata such as ACLs are outside this contract.
+/// ACL preservation are outside this contract. On macOS, the replacement
+/// must retain the exact extended attributes visible on the original.
 pub fn replace(path: &Path, expected: &Version, text: &str) -> io::Result<Version> {
+    replace_checked(path, expected, SaveText::Flat(text), |_| Ok(()))
+}
+
+/// Like [replace], with an empty or UTF-8 BOM prefix and frozen document chunks.
+pub fn replace_snapshot(
+    path: &Path,
+    expected: &Version,
+    prefix: &str,
+    content: &TextSnapshot,
+) -> io::Result<Version> {
+    let text = SaveText::Snapshot(prefix, content);
     replace_checked(path, expected, text, |_| Ok(()))
 }
 
 fn replace_checked(
     path: &Path,
     expected: &Version,
-    text: &str,
+    text: SaveText<'_>,
     before_publish: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<Version> {
-    validate_text(text)?;
+    replace_with_writer(path, expected, text, write_stage, before_publish)
+}
+
+fn write_stage(stage: &mut impl Write, text: SaveText<'_>) -> io::Result<()> {
+    let mut chunks = text.chunks()?;
+    let mut writer = BufWriter::with_capacity(text.len_bytes().min(8192), stage);
+    let result = chunks
+        .try_for_each(|chunk| writer.write_all(chunk.as_bytes()))
+        .and_then(|()| writer.flush());
+    // Drop must not retry a failed write of buffered bytes.
+    let _ = writer.into_parts();
+    result
+}
+
+fn replace_with_writer<'a>(
+    path: &Path,
+    expected: &Version,
+    text: SaveText<'a>,
+    write: impl FnOnce(&mut tempfile::NamedTempFile, SaveText<'a>) -> io::Result<()>,
+    before_publish: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<Version> {
+    text.validate()?;
     let dir = parent_path(path)?;
     if path != expected.path.as_path() {
         return Err(ErrorKind::AlreadyExists.into());
     }
     let _save = serialize()?;
-    let (_, _, metadata) = capture(path, dir, &expected.parent, Some(expected))?;
-    if text == expected.text() {
+    let original = Expected::original(expected);
+    let captured = capture(path, dir, &expected.parent, Some(&original))?;
+    drop(captured.bytes);
+    if text.matches(expected.text().as_bytes())? {
         return Ok(expected.clone());
     }
 
-    let mut stage = stage_in(dir)?;
+    let (mut stage, mut cleanup) = stage_in(dir, Arc::clone(&expected.parent))?;
     #[cfg(windows)]
     if pell_file_metadata::metadata(stage.as_file())? != expected.security.as_ref() {
         return Err(ErrorKind::Unsupported.into());
     }
-    stage.write_all(text.as_bytes())?;
-    preserve_permissions(stage.as_file(), &metadata)?;
+    write(&mut stage, text)?;
+    #[cfg(target_os = "macos")]
+    preserve_mac_attributes(stage.as_file(), &captured.attributes)?;
+    preserve_permissions(stage.as_file(), &captured.metadata)?;
     stage.as_file().sync_all()?;
-    let version = staged_version(path, text, Arc::clone(&expected.parent), &stage)?;
-    if version.access != expected.access {
-        return Err(ErrorKind::PermissionDenied.into());
-    }
-    #[cfg(windows)]
-    if version.security != expected.security {
-        return Err(ErrorKind::PermissionDenied.into());
-    }
-    before_publish(stage.path())?;
-    capture(stage.path(), dir, &expected.parent, Some(&version))?;
-    capture(path, dir, &expected.parent, Some(expected))?;
+    let version = staged_version(path, dir, text, &cleanup, Some(expected), before_publish)?;
+    capture(path, dir, &expected.parent, Some(&original))?;
     #[cfg(unix)]
     {
         let parent = expected.parent.as_file();
@@ -146,14 +186,18 @@ fn replace_checked(
     }
     #[cfg(not(unix))]
     fs::rename(stage.path(), path)?;
-    stage.disable_cleanup(true);
+    cleanup.published = true;
     Ok(version)
 }
 
 /// Publish exact bytes to a new name. An existing destination is never replaced.
 pub fn create(path: &Path, text: &str) -> io::Result<Version> {
-    validate_text(text)?;
-    publish_new(path, text, |_| Ok(()))
+    publish_new(path, SaveText::Flat(text), |_| Ok(()))
+}
+
+/// Like [create], with an empty or UTF-8 BOM prefix and frozen document chunks.
+pub fn create_snapshot(path: &Path, prefix: &str, content: &TextSnapshot) -> io::Result<Version> {
+    publish_new(path, SaveText::Snapshot(prefix, content), |_| Ok(()))
 }
 
 /// Create-only Save As for callers that do not need a disk version.
@@ -163,19 +207,19 @@ pub fn save_new(path: &Path, text: &str) -> io::Result<()> {
 
 fn publish_new(
     path: &Path,
-    text: &str,
+    text: SaveText<'_>,
     before_publish: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<Version> {
+    text.validate()?;
     let dir = parent_path(path)?;
     let _save = serialize()?;
     let parent = Arc::new(directory(dir)?);
-    let mut stage = stage_in(dir)?;
-    stage.write_all(text.as_bytes())?;
+    let (mut stage, mut cleanup) = stage_in(dir, parent)?;
+    write_stage(&mut stage, text)?;
     stage.as_file().sync_all()?;
-    let version = staged_version(path, text, Arc::clone(&parent), &stage)?;
-    before_publish(stage.path())?;
-    capture(stage.path(), dir, &parent, Some(&version))?;
+    let version = staged_version(path, dir, text, &cleanup, None, before_publish)?;
     stage.persist_noclobber(path).map_err(|error| error.error)?;
+    cleanup.published = true;
     Ok(version)
 }
 
@@ -185,11 +229,58 @@ fn serialize() -> io::Result<MutexGuard<'static, ()>> {
         .map_err(|_| io::Error::other("save lock poisoned"))
 }
 
-fn validate_text(text: &str) -> io::Result<()> {
-    if text.len() > EDITABLE_LIMIT || text.contains(is_raw_control) {
-        return Err(ErrorKind::InvalidData.into());
+#[derive(Clone, Copy)]
+enum SaveText<'a> {
+    Flat(&'a str),
+    Snapshot(&'a str, &'a TextSnapshot),
+}
+
+impl<'a> SaveText<'a> {
+    fn chunks(self) -> io::Result<impl Iterator<Item = &'a str>> {
+        let (first, rest) = match self {
+            Self::Flat(text) => (text, None),
+            Self::Snapshot(prefix, content) => (
+                prefix,
+                Some(
+                    content
+                        .chunks(0..content.len_bytes())
+                        .map_err(|_| ErrorKind::InvalidData)?,
+                ),
+            ),
+        };
+        Ok(std::iter::once(first).chain(rest.into_iter().flatten()))
     }
-    Ok(())
+
+    fn len_bytes(self) -> usize {
+        match self {
+            Self::Flat(text) => text.len(),
+            Self::Snapshot(prefix, content) => prefix.len().saturating_add(content.len_bytes()),
+        }
+    }
+
+    fn validate(self) -> io::Result<()> {
+        if let Self::Snapshot(prefix, _) = self
+            && !matches!(prefix, "" | "\u{feff}")
+        {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        if self.len_bytes() > EDITABLE_LIMIT
+            || self.chunks()?.any(|chunk| chunk.contains(is_raw_control))
+        {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        Ok(())
+    }
+
+    fn matches(self, mut bytes: &[u8]) -> io::Result<bool> {
+        for chunk in self.chunks()? {
+            let Some(rest) = bytes.strip_prefix(chunk.as_bytes()) else {
+                return Ok(false);
+            };
+            bytes = rest;
+        }
+        Ok(bytes.is_empty())
+    }
 }
 
 fn parent_path(path: &Path) -> io::Result<&Path> {
@@ -303,14 +394,12 @@ fn open_regular(path: &Path, write: bool) -> io::Result<File> {
 fn check_file(file: &File) -> io::Result<Metadata> {
     let metadata = file.metadata()?;
     regular(&metadata)?;
-    // Publishing a new inode would discard named attributes, including
-    // resource forks and Linux extended ACLs. Require a plain file.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        pell_file_metadata::check_unix(file)?;
-        if rustix::fs::flistxattr_query(file)? != 0 {
-            return Err(ErrorKind::Unsupported.into());
-        }
+    pell_file_metadata::check_unix(file)?;
+    // Linux xattrs can include extended ACLs. Require a plain file.
+    #[cfg(target_os = "linux")]
+    if rustix::fs::flistxattr_query(file)? != 0 {
+        return Err(ErrorKind::Unsupported.into());
     }
     #[cfg(unix)]
     {
@@ -330,7 +419,7 @@ fn check_file(file: &File) -> io::Result<Metadata> {
 }
 
 #[cfg(unix)]
-type Access = (u32, u32, u32);
+type Access = (u32, u32, u32, u32);
 #[cfg(not(unix))]
 type Access = bool;
 
@@ -338,7 +427,11 @@ fn access(metadata: &Metadata) -> Access {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        (metadata.mode(), metadata.uid(), metadata.gid())
+        #[cfg(target_os = "macos")]
+        let flags = std::os::macos::fs::MetadataExt::st_flags(metadata);
+        #[cfg(not(target_os = "macos"))]
+        let flags = 0;
+        (metadata.mode(), metadata.uid(), metadata.gid(), flags)
     }
     #[cfg(not(unix))]
     metadata.permissions().readonly()
@@ -355,6 +448,8 @@ fn preserve_permissions(file: &File, metadata: &Metadata) -> io::Result<()> {
             fchown(file, owner, group)?;
         }
     }
+    #[cfg(target_os = "macos")]
+    pell_file_metadata::preserve_flags(file, access(metadata).3)?;
     file.set_permissions(metadata.permissions())
 }
 
@@ -379,12 +474,109 @@ fn stamp(metadata: &Metadata) -> io::Result<Stamp> {
     })
 }
 
+#[cfg(target_os = "macos")]
+type MacAttributes = Vec<(CString, Vec<u8>)>;
+
+#[cfg(target_os = "macos")]
+fn mac_attributes(file: &File) -> io::Result<MacAttributes> {
+    use rustix::fs::{fgetxattr, fgetxattr_query, flistxattr, flistxattr_query};
+
+    // Inspection and save are bounded even when a small note has a large
+    // resource fork or other metadata.
+    const LIMIT: usize = 1024 * 1024;
+    const MAX_ATTRIBUTES: usize = 256;
+    let names_len = flistxattr_query(file)?;
+    let mut left = LIMIT.checked_sub(names_len).ok_or(ErrorKind::Unsupported)?;
+    // A nonempty buffer even for an empty list/value distinguishes a read
+    // from a size query if an attribute grows between the two calls.
+    let mut names = vec![0; names_len.max(1)];
+    if flistxattr(file, names.as_mut_slice())? != names_len {
+        return Err(ErrorKind::AlreadyExists.into());
+    }
+    let mut attributes = Vec::new();
+    for name in names[..names_len].split_inclusive(|&byte| byte == 0) {
+        if attributes.len() == MAX_ATTRIBUTES {
+            return Err(ErrorKind::Unsupported.into());
+        }
+        let name = std::ffi::CStr::from_bytes_with_nul(name).map_err(|_| ErrorKind::InvalidData)?;
+        if name.is_empty() {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        let len = fgetxattr_query(file, name)?;
+        left = left.checked_sub(len).ok_or(ErrorKind::Unsupported)?;
+        let mut value = vec![0; len.max(1)];
+        if fgetxattr(file, name, value.as_mut_slice())? != len {
+            return Err(ErrorKind::AlreadyExists.into());
+        }
+        value.truncate(len);
+        attributes.push((name.to_owned(), value));
+    }
+    attributes.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+    if attributes.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    Ok(attributes)
+}
+
+#[cfg(target_os = "macos")]
+fn preserve_mac_attributes(file: &File, original: &MacAttributes) -> io::Result<()> {
+    use rustix::fs::{XattrFlags, fsetxattr};
+
+    // The system can supply attributes when creating the sibling. Leave an
+    // exact match intact, and let the final comparison reject unexpected ones.
+    let staged = mac_attributes(file)?;
+    for (name, value) in original {
+        if staged
+            .binary_search_by(|(candidate, _)| candidate.cmp(name))
+            .is_ok_and(|index| staged[index].1 == *value)
+        {
+            continue;
+        }
+        fsetxattr(file, name.as_c_str(), value, XattrFlags::empty())?;
+    }
+    Ok(())
+}
+
+struct Captured {
+    bytes: Vec<u8>,
+    file: Handle,
+    metadata: Metadata,
+    #[cfg(target_os = "macos")]
+    attributes: MacAttributes,
+}
+
+// A stage has identity and metadata before the hook, but its text is only
+// eligible for a Version after the checked readback.
+struct Expected<'a> {
+    file: &'a Handle,
+    access: Access,
+    #[cfg(windows)]
+    security: &'a [u8],
+    #[cfg(target_os = "macos")]
+    attributes: &'a MacAttributes,
+    text: SaveText<'a>,
+}
+
+impl<'a> Expected<'a> {
+    fn original(version: &'a Version) -> Self {
+        Self {
+            file: &version.file,
+            access: version.access,
+            #[cfg(windows)]
+            security: &version.security,
+            #[cfg(target_os = "macos")]
+            attributes: &version.attributes,
+            text: SaveText::Flat(version.text()),
+        }
+    }
+}
+
 fn capture(
     path: &Path,
     dir: &Path,
     parent: &Handle,
-    expected: Option<&Version>,
-) -> io::Result<(Vec<u8>, Handle, Metadata)> {
+    expected: Option<&Expected<'_>>,
+) -> io::Result<Captured> {
     check_parent(dir, parent)?;
     let source = Handle::from_file(open_regular(path, true)?)?;
     let metadata = check_file(source.as_file())?;
@@ -394,13 +586,7 @@ fn capture(
     {
         return Err(ErrorKind::AlreadyExists.into());
     }
-    let mut bytes = Vec::new();
-    if before.len <= EDITABLE_LIMIT as u64 {
-        source
-            .as_file()
-            .take(EDITABLE_LIMIT as u64 + 1)
-            .read_to_end(&mut bytes)?;
-    } else {
+    if before.len > EDITABLE_LIMIT as u64 {
         return Err(if expected.is_some() {
             ErrorKind::AlreadyExists
         } else {
@@ -408,10 +594,16 @@ fn capture(
         }
         .into());
     }
+    // One extra byte detects growth even if the file shrinks again before the recheck.
+    let limit = before.len + 1;
+    let mut bytes = Vec::with_capacity(limit as usize);
+    source.as_file().take(limit).read_to_end(&mut bytes)?;
     let current = Handle::from_file(open_regular(path, false)?)?;
+    #[cfg(target_os = "macos")]
+    let attributes = mac_attributes(source.as_file())?;
     #[cfg(windows)]
     if let Some(expected) = expected
-        && pell_file_metadata::metadata(current.as_file())? != expected.security.as_ref()
+        && pell_file_metadata::metadata(current.as_file())? != expected.security
     {
         return Err(ErrorKind::AlreadyExists.into());
     }
@@ -419,49 +611,155 @@ fn capture(
     if source != current
         || stamp(&check_file(current.as_file())?)? != before
         || bytes.len() as u64 != before.len
-        || expected.is_some_and(|expected| bytes != expected.text().as_bytes())
     {
         return Err(ErrorKind::AlreadyExists.into());
     }
-    Ok((bytes, current, metadata))
+    if let Some(expected) = expected
+        && !expected.text.matches(&bytes)?
+    {
+        return Err(ErrorKind::AlreadyExists.into());
+    }
+    #[cfg(target_os = "macos")]
+    if expected.is_some_and(|expected| attributes != *expected.attributes) {
+        return Err(ErrorKind::AlreadyExists.into());
+    }
+    Ok(Captured {
+        bytes,
+        file: current,
+        metadata,
+        #[cfg(target_os = "macos")]
+        attributes,
+    })
 }
 
-fn stage_in(dir: &Path) -> io::Result<tempfile::NamedTempFile> {
+struct StageCleanup {
+    path: PathBuf,
+    parent: Arc<Handle>,
+    written: Handle,
+    published: bool,
+}
+
+impl Drop for StageCleanup {
+    fn drop(&mut self) {
+        if !self.published {
+            // Preserve the save error and leave uncertain names alone.
+            let _ = self.remove_owned();
+        }
+    }
+}
+
+impl StageCleanup {
+    fn open_owned(&self) -> io::Result<Handle> {
+        let file = Handle::from_file(open_regular(&self.path, false)?)?;
+        if file != self.written {
+            return Err(ErrorKind::AlreadyExists.into());
+        }
+        Ok(file)
+    }
+
+    fn remove_owned(&self) -> io::Result<()> {
+        check_parent(parent_path(&self.path)?, &self.parent)?;
+        let _current = self.open_owned()?;
+        // The identity check and unlink are separate operations. Another
+        // writer can still swap the name in this interval.
+        #[cfg(unix)]
+        rustix::fs::unlinkat(
+            self.parent.as_file(),
+            self.path.file_name().ok_or(ErrorKind::InvalidInput)?,
+            rustix::fs::AtFlags::empty(),
+        )?;
+        #[cfg(not(unix))]
+        fs::remove_file(&self.path)?;
+        Ok(())
+    }
+}
+
+fn stage_in(
+    dir: &Path,
+    parent: Arc<Handle>,
+) -> io::Result<(tempfile::NamedTempFile, StageCleanup)> {
+    // TempPath would otherwise remove a substituted file by name, including
+    // when dropping the file returned in a persist_noclobber error.
+    let mut builder = tempfile::Builder::new();
+    builder.disable_cleanup(true);
     #[cfg(windows)]
-    {
+    let stage = {
         // A normal file remains normal when published using std::fs::rename.
-        tempfile::Builder::new().make_in(dir, |path| {
+        builder.make_in(dir, |path| {
             File::options()
                 .read(true)
                 .write(true)
                 .create_new(true)
                 .open(path)
-        })
-    }
+        })?
+    };
     #[cfg(not(windows))]
-    tempfile::NamedTempFile::new_in(dir)
+    let stage = builder.tempfile_in(dir)?;
+    let cleanup = StageCleanup {
+        path: stage.path().to_owned(),
+        parent,
+        written: Handle::from_file(stage.as_file().try_clone()?)?,
+        published: false,
+    };
+    // Creation uses the directory name. Verify the binding while the stage
+    // is still empty, before any private bytes can reach a substituted parent.
+    check_parent(dir, &cleanup.parent)?;
+    let _current = cleanup.open_owned()?;
+    check_parent(dir, &cleanup.parent)?;
+    Ok((stage, cleanup))
 }
 
 fn staged_version(
     path: &Path,
-    text: &str,
-    parent: Arc<Handle>,
-    stage: &tempfile::NamedTempFile,
+    dir: &Path,
+    text: SaveText<'_>,
+    stage: &StageCleanup,
+    original: Option<&Version>,
+    before_publish: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<Version> {
-    let written = Handle::from_file(stage.as_file().try_clone()?)?;
-    let file = Handle::from_file(open_regular(stage.path(), false)?)?;
-    if file != written {
-        return Err(ErrorKind::AlreadyExists.into());
+    let file = stage.open_owned()?;
+    let access = access(&check_file(file.as_file())?);
+    #[cfg(windows)]
+    let security = pell_file_metadata::metadata(file.as_file())?;
+    #[cfg(target_os = "macos")]
+    let attributes = mac_attributes(file.as_file())?;
+    if let Some(original) = original {
+        if access != original.access {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        #[cfg(windows)]
+        if security != original.security.as_ref() {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        #[cfg(target_os = "macos")]
+        if attributes != *original.attributes {
+            return Err(ErrorKind::Unsupported.into());
+        }
     }
+    let expected = Expected {
+        file: &file,
+        access,
+        #[cfg(windows)]
+        security: &security,
+        #[cfg(target_os = "macos")]
+        attributes: &attributes,
+        text,
+    };
+    before_publish(&stage.path)?;
+    let verified = capture(&stage.path, dir, &stage.parent, Some(&expected))?;
     // Bind the receipt to the staged file. Reopening the destination after
     // publication could instead bind it to a subsequent writer's file.
     Ok(Version {
         path: path.into(),
-        text: text.into(),
-        parent,
-        access: access(&check_file(file.as_file())?),
+        text: std::str::from_utf8(&verified.bytes)
+            .map_err(|_| ErrorKind::InvalidData)?
+            .into(),
+        parent: Arc::clone(&stage.parent),
+        access,
         #[cfg(windows)]
-        security: pell_file_metadata::metadata(file.as_file())?.into(),
+        security: security.into(),
+        #[cfg(target_os = "macos")]
+        attributes: Arc::new(attributes),
         file: Arc::new(file),
     })
 }
@@ -470,6 +768,178 @@ fn staged_version(
 mod tests {
     use super::*;
     use crate::inspection::Reader;
+    use pell_document::Document;
+
+    #[test]
+    fn snapshot_round_trip_preserves_prefix_and_all_chunks() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().canonicalize()?.join("note.txt");
+        let bom = "\u{feff}";
+        let body = format!("{bom}{}end", "日\r\n🌱\te\u{301}\r".repeat(1500));
+        let document = Document::new(&body);
+        let content = document.content();
+        assert!(content.chunks(0..body.len()).expect("full range").count() > 1);
+        let first = create_snapshot(&path, bom, content)?;
+        assert_eq!(first.text(), format!("{bom}{body}"));
+        assert_eq!(fs::read(&path)?, first.text().as_bytes());
+        let unchanged = replace_snapshot(&path, &first, bom, content)?;
+        assert_eq!(unchanged.file, first.file);
+        let changed = replace_snapshot(&path, &first, "", content)?;
+        assert_ne!(changed.file, first.file);
+        assert_eq!(changed.text(), body);
+        assert_eq!(probe(&path)?.text(), body);
+        fs::write(&path, "external")?;
+        assert_eq!(
+            replace_snapshot(&path, &changed, "", content)
+                .expect_err("stale no-op")
+                .kind(),
+            ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(path)?, b"external");
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_admission_counts_prefix_and_checks_late_controls_before_io() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().canonicalize()?.join("note.txt");
+        let bom = "\u{feff}";
+        let body = "x".repeat(EDITABLE_LIMIT - bom.len());
+        let document = Document::new(&body);
+        let missing = path.join("missing");
+        for prefix in ["x", "\u{feff}\u{feff}"] {
+            assert_eq!(
+                create_snapshot(&missing, prefix, document.content())
+                    .expect_err("prefix")
+                    .kind(),
+                ErrorKind::InvalidInput
+            );
+        }
+        for (prefix, suffix) in [(bom, "x"), ("", "\0"), ("", "\u{85}")] {
+            let invalid = Document::new(&format!("{body}{suffix}"));
+            assert_eq!(
+                create_snapshot(&missing, prefix, invalid.content())
+                    .expect_err("invalid text")
+                    .kind(),
+                ErrorKind::InvalidData
+            );
+        }
+        let full = create_snapshot(&path, bom, document.content())?;
+        assert_eq!(full.text(), format!("{bom}{body}"));
+        let empty = Document::new("");
+        let prefix_only = replace_snapshot(&path, &full, bom, empty.content())?;
+        assert_eq!(prefix_only.text(), bom);
+        replace_snapshot(&path, &prefix_only, "", empty.content())?;
+        assert!(fs::read(path)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn mismatched_stage_parent_is_refused_before_writing_draft_bytes() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let original = root.join("original");
+        let substitute = root.join("substitute");
+        fs::create_dir(&original)?;
+        fs::create_dir(&substitute)?;
+        let parent = Arc::new(directory(&original)?);
+        let error = stage_in(&substitute, parent)
+            .and_then(|(mut stage, _cleanup)| stage.write_all(b"private draft"))
+            .expect_err("the directory no longer matches the captured parent");
+        assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(original.read_dir()?.count(), 0);
+        // Cleanup cannot claim the name in the other directory.
+        let mut entries = substitute.read_dir()?;
+        let stage = entries.next().expect("empty stage retained")?;
+        assert!(fs::read(stage.path())?.is_empty());
+        assert!(entries.next().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_publication_leaves_substituted_stages_untouched() -> io::Result<()> {
+        let document = Document::new("ours");
+        let text = SaveText::Snapshot("", document.content());
+        for replacing in [false, true] {
+            for hook_fails in [false, true] {
+                let dir = tempfile::tempdir()?;
+                let path = dir.path().canonicalize()?.join("note.txt");
+                let moved = path.with_extension("moved");
+                let mut substituted = PathBuf::new();
+                let swap = |stage: &Path| {
+                    substituted = stage.to_owned();
+                    fs::rename(stage, &moved)?;
+                    if hook_fails {
+                        fs::write(stage, "foreign")?;
+                        return Err(ErrorKind::TimedOut.into());
+                    }
+                    fs::copy(&moved, stage)?;
+                    Ok(())
+                };
+                let error = if replacing {
+                    let before = create(&path, "original")?;
+                    let result = replace_checked(&path, &before, text, swap);
+                    assert_eq!(fs::read(&path)?, b"original");
+                    result
+                } else {
+                    let result = publish_new(&path, text, swap);
+                    assert!(!path.exists());
+                    result
+                }
+                .expect_err("stage identity changed or hook failed");
+                assert_eq!(fs::read(moved)?, b"ours");
+                if hook_fails {
+                    assert_eq!(error.kind(), ErrorKind::TimedOut);
+                    assert_eq!(fs::read(substituted)?, b"foreign");
+                } else {
+                    assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+                    assert_eq!(fs::read(substituted)?, b"ours");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn failed_create_does_not_remove_a_substitute_on_error_drop() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let path = root.join("taken.txt");
+        fs::write(&path, "original")?;
+        let (mut stage, cleanup) = stage_in(&root, Arc::new(directory(&root)?))?;
+        stage.write_all(b"ours")?;
+        let error = stage.persist_noclobber(&path).expect_err("occupied name");
+        let name = error.file.path().to_owned();
+        let moved = root.join("moved");
+        fs::rename(&name, &moved)?;
+        fs::write(&name, "foreign")?;
+        drop(error);
+        drop(cleanup);
+        assert_eq!(fs::read(name)?, b"foreign");
+        assert_eq!(fs::read(moved)?, b"ours");
+        assert_eq!(fs::read(path)?, b"original");
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_stage_must_match_through_exhaustion() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().canonicalize()?.join("note.txt");
+        let base = "x".repeat(12000);
+        let document = Document::new(&format!("{base}a"));
+        let text = SaveText::Snapshot("\u{feff}", document.content());
+        let before = create(&path, "original")?;
+        for tail in ["", "b", "ab"] {
+            let error = replace_checked(&path, &before, text, |stage| {
+                fs::write(stage, format!("\u{feff}{base}{tail}"))
+            })
+            .expect_err("changed stage");
+            assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+            assert_eq!(fs::read(&path)?, b"original");
+            assert_eq!(dir.path().read_dir()?.count(), 1);
+        }
+        Ok(())
+    }
 
     #[test]
     fn destination_aliases_do_not_renew_authority() -> io::Result<()> {
@@ -548,13 +1018,13 @@ mod tests {
         assert!(save_new(&path, &"x".repeat(EDITABLE_LIMIT + 1)).is_err());
         assert!(save_new(&path, "x\0").is_err());
         assert!(
-            publish_new(&path, "ours", |_| {
+            publish_new(&path, SaveText::Flat("ours"), |_| {
                 Err(io::Error::other("publication interrupted"))
             })
             .is_err()
         );
         assert_eq!(dir.path().read_dir()?.count(), 0);
-        let race = publish_new(&path, "ours", |_| {
+        let race = publish_new(&path, SaveText::Flat("ours"), |_| {
             fs::File::create_new(&path)?.write_all(b"theirs")
         });
         assert!(race.is_err());
@@ -562,6 +1032,105 @@ mod tests {
         assert_eq!(fs::read(path)?, b"theirs");
         assert_eq!(dir.path().read_dir()?.count(), 1);
         Ok(())
+    }
+
+    #[test]
+    fn interrupted_stage_write_resumes_without_losing_bytes() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().canonicalize()?.join("note.txt");
+        let before = create(&path, "original")?;
+        let text = "\u{feff}new\r\n日";
+        let after = replace_with_writer(
+            &path,
+            &before,
+            SaveText::Flat(text),
+            |stage, text| {
+                let mut writer = ShortWriter {
+                    stage,
+                    calls: 0,
+                    fail: false,
+                };
+                write_stage(&mut writer, text)?;
+                assert!(writer.calls > 2);
+                Ok(())
+            },
+            |_| Ok(()),
+        )?;
+        assert_eq!(after.text(), text);
+        assert_eq!(fs::read(path)?, text.as_bytes());
+        Ok(())
+    }
+
+    struct ShortWriter<'a> {
+        stage: &'a mut tempfile::NamedTempFile,
+        calls: usize,
+        fail: bool,
+    }
+
+    impl Write for ShortWriter<'_> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.calls += 1;
+            match self.calls {
+                2 => Err(ErrorKind::Interrupted.into()),
+                3 if self.fail => Err(ErrorKind::StorageFull.into()),
+                _ => {
+                    let n = bytes.len().min(2);
+                    self.stage.write_all(&bytes[..n])?;
+                    Ok(n)
+                }
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.stage.flush()
+        }
+    }
+
+    #[test]
+    fn failed_stage_writes_and_late_errors_preserve_the_destination() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().canonicalize()?.join("note.txt");
+        let before = create(&path, "original")?;
+        let check_original = || -> io::Result<()> {
+            assert_eq!(fs::read(&path)?, b"original");
+            assert_eq!(probe(&path)?.file, before.file);
+            assert_eq!(dir.path().read_dir()?.count(), 1);
+            Ok(())
+        };
+        let document = Document::new(&"replacement".repeat(1500));
+        for text in [
+            SaveText::Flat("replacement"),
+            SaveText::Snapshot("", document.content()),
+        ] {
+            let error = replace_with_writer(
+                &path,
+                &before,
+                text,
+                |stage, text| {
+                    let mut writer = ShortWriter {
+                        stage,
+                        calls: 0,
+                        fail: true,
+                    };
+                    let result = write_stage(&mut writer, text);
+                    assert_eq!(writer.calls, 3);
+                    assert_eq!(fs::read(stage.path())?, b"re");
+                    result
+                },
+                |_| panic!("partial write reached publication"),
+            )
+            .expect_err("stage ran out of space");
+            assert_eq!(error.kind(), ErrorKind::StorageFull);
+            check_original()?;
+        }
+
+        let error = replace_checked(&path, &before, SaveText::Flat("replacement"), |stage| {
+            assert_eq!(fs::read(stage)?, b"replacement");
+            Err(ErrorKind::TimedOut.into())
+        })
+        .expect_err("failure after sync");
+        assert_eq!(error.kind(), ErrorKind::TimedOut);
+        check_original()
     }
 
     #[test]
@@ -598,8 +1167,10 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().canonicalize()?.join("note.txt");
         let before = create(&path, "old")?;
-        let error = replace_checked(&path, &before, "ours", |_| fs::write(&path, "new"))
-            .expect_err("the other writer changed the bytes");
+        let error = replace_checked(&path, &before, SaveText::Flat("ours"), |_| {
+            fs::write(&path, "new")
+        })
+        .expect_err("the other writer changed the bytes");
         assert_eq!(error.kind(), ErrorKind::AlreadyExists);
         assert_eq!(fs::read(&path)?, b"new");
         assert_eq!(
@@ -617,8 +1188,10 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().canonicalize()?.join("note.txt");
         let before = create(&path, "old")?;
-        let error = replace_checked(&path, &before, "ours", |_| fs::remove_file(&path))
-            .expect_err("the destination disappeared");
+        let error = replace_checked(&path, &before, SaveText::Flat("ours"), |_| {
+            fs::remove_file(&path)
+        })
+        .expect_err("the destination disappeared");
         assert_eq!(error.kind(), ErrorKind::NotFound);
         assert!(!path.exists());
 
@@ -638,7 +1211,7 @@ mod tests {
         let permissions = fs::metadata(&path)?.permissions();
         let mut read_only = permissions.clone();
         read_only.set_readonly(true);
-        let result = replace_checked(&path, &before, "ours", |_| {
+        let result = replace_checked(&path, &before, SaveText::Flat("ours"), |_| {
             fs::set_permissions(&path, read_only)
         });
         fs::set_permissions(&path, permissions)?;
@@ -656,10 +1229,10 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().canonicalize()?.join("note.txt");
         let tamper = |stage: &Path| fs::write(stage, "new");
-        assert!(publish_new(&path, "old", tamper).is_err());
+        assert!(publish_new(&path, SaveText::Flat("old"), tamper).is_err());
         assert!(!path.exists());
         let before = create(&path, "old")?;
-        assert!(replace_checked(&path, &before, "ours", tamper).is_err());
+        assert!(replace_checked(&path, &before, SaveText::Flat("ours"), tamper).is_err());
         assert_eq!(fs::read(path)?, b"old");
         assert_eq!(dir.path().read_dir()?.count(), 1);
         Ok(())
@@ -713,6 +1286,89 @@ mod tests {
         );
         assert_eq!(fs::read(real_path)?, b"original");
         assert!(!real_dir.join("fresh.txt").exists());
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_save_preserves_extended_attributes() -> io::Result<()> {
+        use rustix::fs::{XattrFlags, fsetxattr};
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().canonicalize()?.join("note.txt");
+        create(&path, "old")?;
+        let file = open_regular(&path, true)?;
+        let tags = concat!(
+            "<?xml version=\"1.0\"?>",
+            "<plist version=\"1.0\"><array><string>Test</string></array></plist>"
+        );
+        let quarantine = "0081;00000000;Pell;00000000-0000-0000-0000-000000000000";
+        for (name, value) in [
+            ("com.apple.metadata:_kMDItemUserTags", tags.as_bytes()),
+            ("com.apple.quarantine", quarantine.as_bytes()),
+            ("org.pell.synthetic", &b"\x00\xff"[..]),
+            ("org.pell.empty", &b""[..]),
+        ] {
+            fsetxattr(&file, name, value, XattrFlags::empty())?;
+        }
+        let original = mac_attributes(&file)?;
+        let original_flags = access(&file.metadata()?).3;
+        let before = probe(&path)?;
+        let saved = replace(&path, &before, "new\r\n")?;
+        assert_eq!(fs::read(&path)?, b"new\r\n");
+        assert_eq!(mac_attributes(&open_regular(&path, false)?)?, original);
+        assert_eq!(probe(&path)?.attributes, saved.attributes);
+        assert_eq!(access(&path.metadata()?).3, original_flags);
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_attribute_changes_on_source_or_stage_conflict() -> io::Result<()> {
+        use rustix::fs::{XattrFlags, fsetxattr};
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().canonicalize()?.join("note.txt");
+        create(&path, "old")?;
+        for change_stage in [true, false] {
+            let before = probe(&path)?;
+            let error = replace_checked(&path, &before, SaveText::Flat("new"), |stage| {
+                let target = if change_stage { stage } else { &path };
+                let file = open_regular(target, true)?;
+                fsetxattr(&file, "org.pell.synthetic", b"changed", XattrFlags::empty())?;
+                Ok(())
+            })
+            .expect_err("attribute changes invalidate the captured version");
+            assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+            assert_eq!(fs::read(&path)?, b"old");
+            assert_eq!(dir.path().read_dir()?.count(), 1);
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_extended_acl_refuses_probe_and_replacement() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().canonicalize()?.join("note.txt");
+        let before = create(&path, "old")?;
+        assert!(
+            std::process::Command::new("/bin/chmod")
+                .args(["+a", "everyone allow read"])
+                .arg(&path)
+                .status()?
+                .success()
+        );
+        assert_eq!(
+            probe(&path).expect_err("extended ACL").kind(),
+            ErrorKind::Unsupported
+        );
+        assert_eq!(
+            replace(&path, &before, "new")
+                .expect_err("extended ACL")
+                .kind(),
+            ErrorKind::Unsupported
+        );
+        assert_eq!(fs::read(path)?, b"old");
         Ok(())
     }
 }

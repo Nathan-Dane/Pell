@@ -27,15 +27,19 @@ cargo run --locked -p pell-gallery
 ```
 
 With no argument, type into an untitled note. Try Save (Ctrl+S or ⌘S)
-with a new name. Choose Open for editing, type and save again. Edit
+with a new name. Choose Open…, type and save again. Edit
 the file separately on disk and try Save. Compare the versions, cancel
 and check that the external edit and your draft both survive. Use Save As
 (Ctrl+Shift+S or ⇧⌘S) to choose a different, disposable file. Cancel
 replacement in Pell, verify the file is unchanged, then repeat and confirm.
 Use temporary examples for these checks.
 
-Pass one path to inspect a regular file read-only. Tab to the source and use
-arrow keys to scroll, including across long lines. On a file larger than 8 KiB,
+Pass a path or use + → Open… to edit a writable UTF-8 note up to 128 KiB.
+Open a second note, switch back with Ctrl+Tab, and check that Undo still works.
+Reopen the first file to check it activates its existing tab. Check Files,
+Recent and the outline of a Markdown note. Close with Ctrl+W or ⌘W.
+Use raw or larger files to check read-only inspection. Scroll in both axes
+to the pane edges behind the floating controls. On a file larger than 128 KiB,
 try Next and Previous with Space or Enter. Check the byte offsets. Pages
 containing raw bytes show quoted text and separate hexadecimal rows. Try an
 empty file and a missing path to compare their messages. Reopen after changes.

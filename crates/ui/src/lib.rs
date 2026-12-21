@@ -19,6 +19,7 @@
 mod chrome;
 mod close;
 mod controls;
+mod desktop;
 mod editor;
 mod field;
 mod files;
@@ -115,19 +116,23 @@ enum Screen {
 
 use pell_views::presentation::files::Files;
 
-pub fn desktop(files: Files, initial: Option<Inspection>) {
-    let screen = initial.map_or_else(
-        || Screen::Example(Presenter::untitled()),
-        Screen::Inspection,
+pub fn desktop(files: Files, initial: Option<std::path::PathBuf>) {
+    let presenter = Presenter::untitled();
+    launch(
+        presenter.title(),
+        Screen::Example(presenter),
+        Some((files, initial)),
+        None,
     );
-    let title = match &screen {
-        Screen::Example(p) => p.title(),
-        Screen::Inspection(i) => i.present().title,
-    };
-    launch(title, screen, Some(files), None);
 }
 
-fn launch(title: &'static str, screen: Screen, files: Option<Files>, scene: Option<GalleryScene>) {
+fn launch(
+    title: &'static str,
+    screen: Screen,
+    desktop: Option<(Files, Option<std::path::PathBuf>)>,
+    scene: Option<GalleryScene>,
+) {
+    let (files, initial) = desktop.map_or((None, None), |(files, path)| (Some(files), path));
     pell_platform::run(title, move |window, cx: &mut Context<Host>| {
         if files.is_some()
             || matches!(&screen, Screen::Example(presenter) if presenter.is_editable())
@@ -158,6 +163,7 @@ fn launch(title: &'static str, screen: Screen, files: Option<Files>, scene: Opti
             caption_key: None,
             last_title: title.into(),
             files,
+            tabs: Default::default(),
             panel: None,
             file_lifecycle: Default::default(),
             file_failure: None,
@@ -182,11 +188,17 @@ fn launch(title: &'static str, screen: Screen, files: Option<Files>, scene: Opti
             && let Some(decision) = pell_views::operations::Decision::at_launch(presenter)
         {
             host.show_confirmation(decision, window, cx);
-        } else if matches!(&host.screen, Screen::Example(presenter) if presenter.source_input().is_some())
+        } else if matches!(&host.screen, Screen::Example(presenter) if presenter.source_capture().is_some())
         {
             host.focus_editor(window, cx);
         }
-        host.schedule_read(cx);
+        host.tabs.pristine = matches!(&host.screen,Screen::Example(p) if p.destination().is_none());
+        host.remember_current();
+        if let Some(path) = initial {
+            host.start_open(path, window, cx);
+        } else {
+            host.schedule_read(cx);
+        }
         host
     });
 }
@@ -200,6 +212,7 @@ struct Host {
     caption_key: Option<chrome::CaptionKey>,
     last_title: String,
     files: Option<Files>,
+    tabs: desktop::Tabs,
     panel: Option<files::Panel>,
     file_failure: Option<&'static str>,
     file_lifecycle: pell_views::operations::FileLifecycle,
@@ -444,11 +457,13 @@ impl Render for Host {
                         .as_ref()
                         .is_some_and(|scene| scene.traverse_overflow(reverse, window, cx)))
                 {
-                    if reverse {
-                        window.focus_prev(cx);
-                    } else {
-                        window.focus_next(cx);
-                    }
+                    host.change_focus(window, cx, |window, cx| {
+                        if reverse {
+                            window.focus_prev(cx);
+                        } else {
+                            window.focus_next(cx);
+                        }
+                    });
                 }
                 cx.notify();
                 cx.stop_propagation();
@@ -472,6 +487,17 @@ impl Host {
             return (self.gallery_review(p, window, cx), p);
         }
         let (body, p) = self.screen_content(p, window, cx);
+        let body = if self.files.is_some()
+            && self.dialog.is_none()
+            && self.file_lifecycle.review().is_none()
+        {
+            self.desktop_header(body, p, window, cx)
+        } else {
+            body
+        };
+        if self.tabs.menu.is_some() {
+            return (self.desktop_menu(body, p, window, cx), p);
+        }
         if let Some(panel) = &self.panel
             && self.dialog.is_none()
             && self.file_lifecycle.review().is_none()
@@ -558,8 +584,7 @@ impl Host {
         let body = if matches!(view.content, Content::Gallery { .. }) {
             self.gallery_controls(p, view, window, cx)
         } else {
-            let input = presenter.source_input();
-            self.document_frame(p, view, input, window, cx)
+            self.document_frame(p, view, window, cx)
         };
         (body, p)
     }
@@ -606,13 +631,13 @@ impl Host {
         }
         self.end_input(window, cx);
         if let Screen::Example(presenter) = &mut self.screen {
-            let before = presenter.source_input();
+            let before = presenter.source_capture();
             presenter.activate(intent);
             if !presenter.is_editable() {
                 cx.notify();
                 return;
             }
-            let after = presenter.source_input();
+            let after = presenter.source_capture();
             if let (Some(before), Some(after)) = (&before, &after) {
                 self.editor.reveal_change(before, after);
             }

@@ -24,6 +24,12 @@ use support::{job, receipt};
 const FILES: Files = Files {
     inspect: |path| {
         Inspection::new(move |_| {
+            if path == Path::new("directory") {
+                return Err(ReadError::Unsupported);
+            }
+            if path == Path::new("changed") {
+                return Err(ReadError::Changed);
+            }
             if path == Path::new("missing") {
                 return Err(ReadError::Failed);
             }
@@ -208,7 +214,7 @@ fn file_shortcuts_survive_preedit_retirement_without_saving_the_mark() {
         .expect("preedit");
     let source = Document(&p);
     let shortcut = source.target(Background);
-    assert!(p.draft().is_none());
+    assert!(matches!(p.draft(), Err(pell_actions::Rejection::Stale)));
     for command in [New, Open, SaveAs] {
         assert!(shortcut.allows(command, source, Background));
     }
@@ -440,6 +446,14 @@ fn reverse_reads_keep_only_the_selected_destination_and_generation() {
             .finish(3, path, source),
         Some(Err(FileError::Stale))
     ));
+    for (name, expected) in [
+        ("directory", FileError::UnsupportedFile),
+        ("changed", FileError::ChangedWhileOpening),
+    ] {
+        assert!(
+            matches!(job(4, source, false, name).execute(FILES).finish(4,Some(Path::new(name)),source),Some(Err(e)) if e==expected)
+        );
+    }
     assert!(matches!(
         job(4, source, false, "missing").execute(FILES).finish(
             4,
@@ -559,10 +573,13 @@ fn revision_twelve_written_before_edit_thirteen_sets_only_the_body_baseline() {
         checked: Some(CheckedFiles {
             same_destination: |bound, path| Ok(bound == path),
             probe: |_| Ok(DiskVersion::new("\u{feff}start".into(), ())),
-            create: |path, text| {
+            create: |path, (prefix, content)| {
                 assert_eq!(path, Path::new("fresh"));
+                assert_eq!(prefix, "\u{feff}");
+                let mut text = prefix.to_owned();
+                text.extend(content.chunks(0..content.len_bytes()).expect("full draft"));
                 assert_eq!(text, "\u{feff}\u{feff}123456789ab");
-                Ok(DiskVersion::new(text.into(), ()))
+                Ok(DiskVersion::new(text, ()))
             },
             replace: |_, _, _| unreachable!(),
         }),

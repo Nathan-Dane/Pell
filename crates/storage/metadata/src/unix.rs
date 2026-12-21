@@ -67,6 +67,25 @@ fn read_flags(file: &File) -> io::Result<u32> {
 }
 
 #[cfg(target_os = "macos")]
+pub fn preserve_flags(file: &File, flags: u32) -> io::Result<()> {
+    check_flags(flags)?;
+    let previous = read_flags(file)?;
+    check_flags(previous)?;
+    if previous == flags {
+        return Ok(());
+    }
+    // SAFETY: File owns the live descriptor. Only the supported flags above
+    // are passed to fchflags, on the newly created staging file.
+    if unsafe { libc::fchflags(file.as_raw_fd(), flags) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if read_flags(file)? != flags {
+        return Err(unsupported("file flags changed"));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
 fn require_no_acl(file: &File) -> io::Result<()> {
     // Darwin's sys/acl.h declares these functions. acl_get_fd queries the
     // extended ACL on macOS, and libc does not expose these bindings.
@@ -78,7 +97,8 @@ fn require_no_acl(file: &File) -> io::Result<()> {
     // SAFETY: File keeps the descriptor open throughout the query.
     let acl = unsafe { acl_get_fd(file.as_raw_fd()) };
     if acl.is_null() {
-        // Darwin reports an absent extended ACL as ENOENT on a live descriptor.
+        // Darwin's acl_get_fd_np uses fstatx_np and filesec_get_property.
+        // The latter returns ENOENT when FILESEC_ACL is absent.
         let error = io::Error::last_os_error();
         return if error.raw_os_error() == Some(libc::ENOENT) {
             Ok(())

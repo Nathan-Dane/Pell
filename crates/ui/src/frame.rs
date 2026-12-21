@@ -13,7 +13,7 @@ use pell_design::placement;
 pub(super) use pell_design::placement::{GROUP, TOP};
 use pell_design::{CONTROL_HEIGHT, ISLAND_INSET};
 use pell_views::operations::{FileMenu, FileTarget};
-use pell_views::presentation::{Content, Presentation, SourceInput};
+use pell_views::presentation::{Content, Presentation};
 
 const HISTORY_WIDTH: f32 = 2. * CONTROL_HEIGHT + super::BUTTON_GAP + 2. * ISLAND_INSET;
 
@@ -63,7 +63,6 @@ impl Host {
         &mut self,
         p: Palette,
         view: Presentation,
-        input: Option<SourceInput>,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
@@ -144,7 +143,11 @@ impl Host {
                 .into_any_element()
             } else {
                 self.editor
-                    .paint_only(input.expect("current source"), insets, caption)
+                    .paint_only(
+                        presenter.source_input().expect("current source"),
+                        insets,
+                        caption,
+                    )
                     .into_any_element()
             };
             // Share the live frame's placement and clipping without mounting
@@ -162,13 +165,8 @@ impl Host {
             self.note(p, lines, insets, window, cx)
         } else {
             self.note_focus = None;
-            self.editor.render(
-                input.expect("active source"),
-                insets,
-                self.panel.is_some(),
-                window,
-                cx,
-            )
+            self.editor
+                .render(presenter, insets, self.panel.is_some(), window, cx)
         };
         let root = AccessibleFocus::Application
             .track(application("document", p), &self.focus, cx)

@@ -1,4 +1,4 @@
-use super::{MAX_READ_LIMIT, MIN_READ_LIMIT, Page, boundary, read_page};
+use super::{EDITABLE_LIMIT, MAX_READ_LIMIT, MIN_READ_LIMIT, Page, boundary, read_from};
 use std::fs::{self, File};
 use std::path::Path;
 use std::time::SystemTime;
@@ -55,6 +55,7 @@ impl Reader {
 
     /// Zero-based pages. Adjacent windows overlap by three bytes, so each
     /// can independently recover the same scalar boundary in either direction.
+    /// A complete first page can hold up to the edit limit for safe UTF-8.
     pub fn page(&mut self, index: u64) -> Result<Page, Failure> {
         let start = index
             .checked_mul((WINDOW - OVERLAP) as u64)
@@ -62,7 +63,7 @@ impl Reader {
         if stamp(&self.file)? != self.stamp {
             return Err(Failure::Changed);
         }
-        let mut page = read_page(&mut self.file, start, WINDOW)?;
+        let mut page = self.read(index, start)?;
         if stamp(&self.file)? != self.stamp {
             return Err(Failure::Changed);
         }
@@ -76,6 +77,20 @@ impl Reader {
         }
         page.stamped_len = Some(self.stamp.0);
         Ok(page)
+    }
+
+    fn read(&mut self, index: u64, start: u64) -> Result<Page, Failure> {
+        let len = self.stamp.0;
+        if index == 0 && len > WINDOW as u64 && len <= EDITABLE_LIMIT as u64 {
+            let complete = read_from(&mut self.file, 0, len as usize)?;
+            if !complete.more
+                && complete.bytes.len() as u64 == len
+                && complete.safe_text().is_some()
+            {
+                return Ok(complete);
+            }
+        }
+        Ok(read_from(&mut self.file, start, WINDOW)?)
     }
 }
 

@@ -121,6 +121,8 @@ pub struct DragBand {
     pub bottom: gpui::Pixels,
     pub leading_start: gpui::Pixels,
     pub leading_end: gpui::Pixels,
+    /// Draggable interval between the leading tools and centered tabs.
+    pub gap: Option<(gpui::Pixels, gpui::Pixels)>,
     pub trailing_start: gpui::Pixels,
     pub trailing_end: gpui::Pixels,
 }
@@ -145,6 +147,8 @@ pub fn extend_caption(window: &Window, band: DragBand) -> Caption {
             bottom: start(band.bottom),
             leading_start: start(band.leading_start),
             leading_end: end(band.leading_end),
+            gap_start: band.gap.map_or(0, |(left, _)| end(left)),
+            gap_end: band.gap.map_or(0, |(_, right)| start(right)),
             trailing_start: start(band.trailing_start),
             trailing_end: end(band.trailing_end),
         },

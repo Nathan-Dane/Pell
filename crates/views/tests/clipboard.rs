@@ -249,6 +249,79 @@ fn retired_targets_and_compositions_never_reach_the_clipboard() {
 }
 
 #[test]
+fn copy_joins_only_the_selected_chunks() {
+    let mut p = Presenter::untitled();
+    let selected = "🌱e\u{301}\r\n".repeat(1024);
+    p.replace_source(&input(&p), &format!("a{selected}b"))
+        .expect("seed");
+    let mut selection = input(&p).selection;
+    selection.anchor.byte = 1;
+    selection.head.byte = 1 + selected.len();
+    p.select_source(&input(&p), selection)
+        .expect("select middle");
+    let request = p
+        .begin_clipboard(&input(&p), Copy)
+        .expect("copy")
+        .expect("selection");
+    assert_eq!(request.write(), Some(selected.as_str()));
+}
+
+#[test]
+fn paste_uses_the_live_budget_and_expires_when_selection_direction_changes() {
+    let mut p = Presenter::untitled();
+    p.replace_source(&input(&p), "a🌱").expect("seed");
+    p.source_command(&input(&p), Move(Direction::Previous, true))
+        .expect("select emoji backwards");
+    let mut projected = input(&p);
+    let mut forward = projected.selection;
+    std::mem::swap(&mut forward.anchor, &mut forward.head);
+    projected.text.clear();
+    projected.selection.anchor = projected.selection.head;
+    let request = p
+        .begin_clipboard(&projected, Paste)
+        .expect("paste")
+        .expect("request");
+    assert_eq!(request.write(), None);
+    assert_eq!(request.byte_limit(), pell_actions::EDITABLE_LIMIT - 1);
+    p.select_source(&projected, forward)
+        .expect("reverse selection");
+    assert_eq!(
+        p.finish_clipboard(request, ClipboardReply::Read("x".into())),
+        Err(CommandError::Rejected(Rejection::Stale))
+    );
+    assert_eq!(input(&p).selection, forward);
+    assert_eq!(input(&p).text, "a🌱");
+}
+
+#[test]
+fn compact_clipboard_capture_expires_on_blur_with_unchanged_text_and_selection() {
+    let mut p = Presenter::untitled();
+    p.replace_source(&input(&p), "🌱").expect("seed");
+    p.source_command(&input(&p), SelectAll).expect("select");
+    let selection = p.source_capture().expect("source");
+    let cut = p
+        .begin_clipboard(&selection, Cut)
+        .expect("cut")
+        .expect("write");
+    assert_eq!(cut.write(), Some("🌱"));
+    p.cancel_source(&selection).expect("blur");
+    let fresh = p.source_capture().expect("refocus");
+    assert_eq!(fresh.selection(), selection.selection());
+    assert_eq!(
+        p.finish_clipboard(cut, ClipboardReply::Written("🌱".into())),
+        Err(CommandError::Rejected(Rejection::Stale))
+    );
+    assert_eq!(input(&p).text, "🌱");
+    let paste = p
+        .begin_clipboard(&fresh, Paste)
+        .expect("paste")
+        .expect("read");
+    p.finish_clipboard(paste, ClipboardReply::Read("a".into()))
+        .expect("live paste");
+    assert_eq!(input(&p).text, "a");
+}
+
+#[test]
 fn failed_write_with_identical_old_text_and_late_cut_never_delete() {
     let mut p = Presenter::untitled();
     let value = "é\r\n🌱";

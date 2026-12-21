@@ -67,6 +67,70 @@ fn debug_omits_current_and_deleted_text() {
     }
 }
 
+fn assert_removed(doc: &Document, delta: &Delta, expected: &str) {
+    assert!(
+        doc.last_removed_chunks(delta)
+            .expect("latest edit")
+            .flat_map(str::bytes)
+            .eq(expected.bytes())
+    );
+}
+
+#[test]
+fn removed_chunks_follow_direction_even_with_identical_ranges() -> Result<(), Rejection> {
+    let mut doc = Document::new("one");
+    let shape = Delta {
+        old: 0..3,
+        new: 0..3,
+    };
+    assert!(doc.last_removed_chunks(&shape).is_none());
+    doc.replace(doc.revision(), 0..3, "two")?;
+    assert_removed(&doc, &shape, "one");
+    doc.replace(doc.revision(), 0..3, "三")?;
+    assert_removed(&doc, &shape, "two");
+    doc.undo(doc.revision())?;
+    assert_removed(&doc, &shape, "三");
+
+    assert!(doc.replace(doc.revision(), 0..3, "two")?.delta.is_none());
+    assert_eq!(doc.redo(Revision(0)), Err(Rejection::Stale));
+    assert_removed(&doc, &shape, "三");
+    doc.redo(doc.revision())?;
+    assert_removed(&doc, &shape, "two");
+
+    doc.undo(doc.revision())?;
+    doc.replace(doc.revision(), 0..3, "new")?;
+    assert!(!doc.can_redo());
+    assert_removed(&doc, &shape, "two");
+    doc.undo(doc.revision())?;
+    assert_removed(&doc, &shape, "new");
+    Ok(())
+}
+
+#[test]
+fn removed_chunks_require_both_ranges_of_the_latest_edit() -> Result<(), Rejection> {
+    let mut doc = Document::new("a🌱b");
+    let edit = doc.replace(doc.revision(), 1..5, "ø")?.delta.expect("edit");
+    assert_removed(&doc, &edit, "🌱");
+    for (old, new) in [
+        (0..4, 0..2),
+        (0..5, 1..3),
+        (1..5, 0..3),
+        (1..4, 1..3),
+        (1..5, 1..4),
+        (1..usize::MAX, 1..3),
+        (1..5, 1..usize::MAX),
+    ] {
+        assert!(doc.last_removed_chunks(&Delta { old, new }).is_none());
+    }
+    let undo = doc.undo(doc.revision())?.delta.expect("undo");
+    assert!(doc.last_removed_chunks(&edit).is_none());
+    assert_removed(&doc, &undo, "ø");
+    doc.redo(doc.revision())?;
+    assert!(doc.last_removed_chunks(&undo).is_none());
+    assert_removed(&doc, &edit, "🌱");
+    Ok(())
+}
+
 #[test]
 fn round_trip_preserves_unrelated_bytes() {
     let source = "\u{feff}Orø\r\n- [ ] 0042\nend  ";
@@ -136,6 +200,49 @@ fn refused_and_identical_edits_preserve_redo() {
 }
 
 #[test]
+fn reservation_only_guards_effective_branches() -> Result<(), Rejection> {
+    let mut doc = Document::new("ø");
+    let unexpected = || -> bool { panic!("no branch to retire") };
+    let (edit, empty) = doc.replace_with_reservation(Revision(0), 0..2, "界", unexpected)?;
+    assert!(empty.is_empty());
+    let retained = doc.content().clone();
+    let undo = doc.undo(edit.revision)?;
+    let revision = undo.revision;
+    let removed = undo.delta.expect("undo delta");
+
+    assert_eq!(
+        doc.replace_with_reservation(edit.revision, 1..2, "", unexpected)
+            .expect_err("stale revision"),
+        Rejection::Stale
+    );
+    assert_eq!(
+        doc.replace_with_reservation(revision, 1..2, "", unexpected)
+            .expect_err("split scalar"),
+        Rejection::InvalidRange
+    );
+    let (same, empty) = doc.replace_with_reservation(revision, 0..2, "ø", unexpected)?;
+    assert!(same.delta.is_none() && empty.is_empty());
+    assert_eq!(
+        doc.replace_with_reservation(revision, 0..2, "new", || false)
+            .expect_err("reservation refused"),
+        Rejection::Busy
+    );
+    assert!(doc.can_redo() && !doc.can_undo());
+    assert_eq!(doc.revision(), revision);
+    assert_text(&doc, "ø");
+    assert_removed(&doc, &removed, "界");
+
+    let (branch, retired) = doc.replace_with_reservation(revision, 0..2, "new", || true)?;
+    assert!(!retired.is_empty());
+    drop(retired);
+    assert!(retained.chunks(0..3)?.eq(["界"]));
+    assert!(!doc.can_redo());
+    assert_removed(&doc, &branch.delta.expect("branch delta"), "ø");
+    assert_text(&doc, "new");
+    Ok(())
+}
+
+#[test]
 fn cross_chunk_splice_keeps_old_content_and_exact_history() {
     let middle = "🌱日ø\r\n".repeat(1024);
     let source = format!("\u{feff}a\r{middle}\nb");
@@ -165,6 +272,7 @@ fn cross_chunk_splice_keeps_old_content_and_exact_history() {
         })
     );
     assert_text(&doc, "\u{feff}a\r海\nb");
+    assert_removed(&doc, edit.delta.as_ref().expect("edit"), &middle);
     assert_eq!(original.revision(), Revision(0));
     assert!(
         original
@@ -174,8 +282,10 @@ fn cross_chunk_splice_keeps_old_content_and_exact_history() {
             .eq(middle.bytes())
     );
     let undo = doc.undo(edit.revision).expect("restore chunks");
+    assert_removed(&doc, undo.delta.as_ref().expect("undo"), "海");
     assert_text(&doc, &source);
     assert_eq!(doc.redo(undo.revision).expect("redo").delta, edit.delta);
+    assert_removed(&doc, edit.delta.as_ref().expect("redo"), &middle);
     assert_text(&doc, "\u{feff}a\r海\nb");
 }
 

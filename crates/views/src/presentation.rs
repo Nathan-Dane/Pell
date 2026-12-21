@@ -1,6 +1,7 @@
 //! The kit can project content and return an activation, without access to the session.
 mod clipboard;
 mod close;
+pub mod desktop;
 mod editor;
 pub mod field;
 pub mod files;
@@ -22,7 +23,7 @@ pub use gallery::documents as gallery_documents;
 pub use gallery::find as gallery_find;
 pub use gallery::library as gallery_library;
 pub use gallery::patterns::{COPY_NAME_BYTES, COPY_NAME_EMPTY, COPY_NAME_ERROR, COPY_NAME_LABEL};
-pub use input::{SourceCommand, SourceInput};
+pub use input::{SourceCapture, SourceChange, SourceCommand, SourceInput, SourceWindow};
 pub use inspection::{
     Delivery, Inspection, InspectionView, ReadEffect, ReadError, SourcePage, SourceSpan,
 };
@@ -213,7 +214,7 @@ impl Presenter {
     pub fn title(&self) -> &'static str {
         match &self.0 {
             Model::Editor(editor) if editor.session.is_untitled() => {
-                if editor.session.modified() {
+                if editor.modified() {
                     en::MODIFIED
                 } else {
                     en::UNTITLED
@@ -233,8 +234,14 @@ impl Presenter {
                 editor.switch(value)
             }
             (Model::Editor(editor), Action::Edit(target, edit)) => {
-                if editor.close.is_some() || editor.edit(target, edit).is_err() {
+                let result = if editor.close.is_some() {
+                    Err(Rejection::Stale)
+                } else {
+                    editor.edit(target, edit)
+                };
+                if let Err(error) = result {
                     editor.pane.message = Some(en::CONFLICT);
+                    editor.report_edit_failure(error);
                 }
             }
             (Model::Gallery(state), action) => state.activate(action),

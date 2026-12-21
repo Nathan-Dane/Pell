@@ -3638,9 +3638,6 @@ dependencies = [
 [[package]]
 name = "pell-document"
 version = "0.0.0"
-dependencies = [
- "ropey",
-]
 
 [[package]]
 name = "pell-file-metadata"
@@ -3683,6 +3680,7 @@ dependencies = [
 name = "pell-gallery"
 version = "0.0.0"
 dependencies = [
+ "pell-actions",
  "pell-ui",
  "pell-views",
 ]
@@ -4335,15 +4333,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ropey"
-version = "1.6.1"
-source = "git+https://github.com/cessen/ropey.git?rev=1992665990964e5eee68a42a1aed2bd7abcfda87#1992665990964e5eee68a42a1aed2bd7abcfda87"
-dependencies = [
- "smallvec",
- "str_indices",
-]
-
-[[package]]
 name = "roxmltree"
 version = "0.21.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4774,12 +4763,6 @@ name = "static_assertions"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
-
-[[package]]
-name = "str_indices"
-version = "0.4.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d08889ec5408683408db66ad89e0e1f93dff55c73a4ccc71c427d5b277ee47e6"
 
 [[package]]
 name = "strict-num"

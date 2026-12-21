@@ -192,11 +192,16 @@ impl Inspection {
 
     pub(super) fn editable_matches(&self, bytes: &str) -> bool {
         matches!(&self.result, Some(Ok((_, Some(presenter))))
-            if presenter.draft().is_some_and(|draft| draft.text() == bytes))
+            if presenter.draft_matches(bytes))
     }
 
-    pub(super) fn loaded(&self) -> bool {
-        matches!(self.result, Some(Ok(_)))
+    pub(super) fn load_result(&self) -> Result<(), ReadError> {
+        match self.result {
+            Some(Ok(_)) => Ok(()),
+            Some(Err(ReadError::Unsupported)) => Err(ReadError::Unsupported),
+            Some(Err(ReadError::Changed)) => Err(ReadError::Changed),
+            _ => Err(ReadError::Failed),
+        }
     }
 
     pub fn present(&self) -> InspectionView<'_> {

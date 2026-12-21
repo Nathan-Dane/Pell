@@ -9,5 +9,6 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+pell-actions = { path = "../../crates/actions" }
 pell-ui = { path = "../../crates/ui" }
 pell-views = { path = "../../crates/views" }

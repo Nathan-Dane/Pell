@@ -23,8 +23,9 @@ An actions session owns the document and binds its revision to a session
 identity. Document owns the text and history. Views resolves semantic targets
 against the current session. Actions checks the expected session identity and
 passes the expected revision to document for Replace, Undo and Redo.
-For bounded sessions, actions preflights replacements against the expected
-snapshot, UTF-8 range and admission policy. Callers authorize access before
+For every replacement, actions checks the expected snapshot, the UTF-8 range
+and any byte limit before scanning the incoming text for raw controls.
+Tabs, carriage returns and line feeds are allowed. Callers authorize access before
 dispatch. The pane owns selection, a reading anchor, zoom and transient
 composition. Changing views leaves bytes, dirty state and history intact.
 
@@ -33,8 +34,8 @@ as a snapshot in actions and in-process MCP. A delta describes the full
 replacement in half-open UTF-8 byte ranges. Read `old` against the supplied
 snapshot and `new` against the result. Insertions have an empty old range,
 deletions an empty new range. Undo swaps the ranges and Redo restores their
-direction. An identical replacement succeeds without a delta and preserves
-the revision and redo history. Refusals leave text and history unchanged.
+direction. If an accepted replacement is identical, it returns no delta and
+preserves the revision and redo history. Refusals leave text and history unchanged.
 
 The desktop presenter has one pane and switches between the available
 representations of its session. Capture a pane target when queuing a
@@ -65,6 +66,9 @@ Only commit submits the final text through the checked replacement path.
 Even an identical commit retires the handle. A restart at the same target
 gets a fresh handle, so late callbacks cannot affect the new mark.
 
+`Session::new` preserves the supplied text without imposing a byte limit.
+Undo can restore original controls. Both `Session::bounded` and
+`try_bound_fresh` check the entire initial text for size and raw controls.
 Views configures bounded actions sessions for the sample, untitled notes and
 temporary copies. A temporary copy reserves the original BOM outside the
 editor's byte coordinates. Inspection offers a copy only after the complete
@@ -73,17 +77,33 @@ and final text against the committed range before changing the pane selection.
 Actions enforces the session's byte limit and raw-control admission on
 replacement, including through the in-process grant.
 
-Document keeps Ropey private. The Git pin includes fixes for backing
-storage layout and ordering. Revisit it when a reviewed stable release
-includes both fixes. Only SIMD is enabled. Byte ranges preserve the BOM
-and original line endings, and reject endpoints inside a UTF-8 scalar.
-Streamed construction requires an explicit byte limit and rejects malformed
-or excess input. It does not change read-only file inspection.
+Document owns a persistent piece tree and one revisioned history. The tree
+shares immutable UTF-8 blocks between revisions. Adjacent insertions can
+share a path while each effective edit keeps its own Undo step. Balancing,
+block sizes, UTF-16 summaries and insertion packing stay inside Document.
+Consumers must tolerate any chunk boundary between Unicode scalars.
 
-Borrow chunks from `Document::content()` for a checked range. Clone the
-`TextSnapshot` to retain that revision across edits. It shares unchanged
-storage and carries no session authority. Keep the actions snapshot for
-dispatch. History still owns the removed and inserted text of each edit.
+Byte ranges preserve the BOM and original line endings. Reject endpoints
+inside UTF-8 scalars or UTF-16 surrogate pairs. Streamed construction
+requires an explicit byte limit and rejects malformed or excess input.
+Read-only file inspection keeps its own admission policy.
+
+Borrow chunks from `Document::content()` for a checked range. A retained
+`TextSnapshot` shares storage and carries no session authority. Keep the
+Actions snapshot for dispatch. Before borrowing removed chunks, verify both
+ends of the session transition. Unrelated edits can have identical ranges.
+
+When an edit would discard Redo, `replace_with_reservation` lets the caller
+reserve cleanup capacity before mutation. Refusal leaves history unchanged.
+The caller owns the opaque discarded branch and chooses where to release it.
+Document has no dependency on a worker, application lifetime or file policy.
+
+Desktop and gallery start the Actions disposal worker before constructing
+sessions. A session, an escaping save reader or a detached branch consumes
+a reservation until destruction finishes. Session admission leaves slots
+for saves and branches. The UI kit depends only on Views for these workflows.
+Shutdown stops admission and joins the drain when all producers are gone.
+Surviving readers keep the worker alive until their last release.
 
 A control accepts state and emits intent. Desktop and gallery route edit
 intents from their controls through views to shared actions. The standalone
@@ -104,8 +124,9 @@ replies against the current operation and source.
 
 Desktop Open stages an editable session only when inspection admits the
 complete text and storage can bind the same bytes to a writable file version.
-Other readable inputs stay in inspection. Launching with a path still opens
-inspection. Editing a separate copy grants no authority over the source.
+Other readable inputs stay in inspection. Launch paths use the same eligibility checks as Open.
+The active tab owns native input. Parked tabs retain their sessions, histories
+and viewport state. Recent paths are kept only in the current window. Editing a separate copy grants no authority over the source.
 
 Storage owns the file identity and version. Desktop supplies the adapter
 that carries this opaque token alongside the exact bytes, including any BOM.
@@ -119,7 +140,8 @@ Storage serializes writes within the process. It syncs a sibling temporary
 file and rechecks the staged bytes and destination before rename. The last
 check and rename are separate filesystem operations. An unrelated writer
 can still race that interval. This does not guarantee directory durability
-on power loss. Storage rejects extended attributes on Linux and macOS.
+on power loss. Storage rejects extended attributes on Linux. On macOS, bounded extended
+attributes must match the captured snapshot and survive staging exactly.
 On Windows only storage calls the file-metadata bridge. It rejects extra
 streams and unsupported attributes and compares the owner, group and DACL
 with the empty sibling before writing any document data. The bridge denies
@@ -133,7 +155,7 @@ captured revision and decision.
 
 ## Native presentation
 
-Desktop launches with an untitled note or a path to inspect. Gallery supplies
+Desktop launches with an untitled note or a path to open. Gallery supplies
 isolated example state and uses production controls. Views owns
 portable content and intent routing. Its `presentation` module supplies stable IDs,
 localized labels, selection and check state, and optional typed activations.
@@ -224,7 +246,7 @@ Views captures a single-use pane target and computes the paste budget after
 subtracting retained text and the original BOM. The kit retires pending work on
 focus or document changes. Only platform calls the isolated clipboard bridge.
 It uses one by-value native declaration and the existing C/C++ build toolchain.
-The transfer holds at most 8,192 UTF-8 bytes. External providers and the OS can
+The transfer holds at most 128 KiB of UTF-8. External providers and the OS can
 materialize larger data before returning a native handle or data object. Run
 that work off the UI thread and check its length before copying.
 

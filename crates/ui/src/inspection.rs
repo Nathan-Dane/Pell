@@ -1,8 +1,11 @@
-use super::{Host, Palette, Screen, application, control, controls, frame, island, viewport};
+use super::{
+    Host, Palette, Screen, application, control, controls, frame, island, surfaces, viewport,
+};
 use gpui::{
     Context, Div, ElementId, Pixels, Role, Stateful, Window, div, font, prelude::*, px, rgb,
 };
-use pell_design::placement::{COMPACT_WIDTH, INSPECTION};
+use pell_design::appearance::{Color, Stroke};
+use pell_design::placement::{COMPACT_WIDTH, INSPECTION, Insets};
 use pell_views::presentation::{Inspection, InspectionView, Intent, SourceSpan};
 use std::fmt::Write;
 
@@ -13,7 +16,7 @@ pub(super) fn action_id(name: &'static str, page: u64, generation: u64) -> Eleme
 }
 
 const FOCUS_BORDER: f32 = 2.;
-const LISTING_PADDING: f32 = 6.;
+const LISTING_SIDE: f32 = INSPECTION.side + 6.;
 const HEX_FONT: &str = if cfg!(target_os = "macos") {
     "Menlo"
 } else if cfg!(windows) {
@@ -23,13 +26,22 @@ const HEX_FONT: &str = if cfg!(target_os = "macos") {
 };
 const HEX_SAMPLE: &str = "01 23 45 67 89 AB CD EF 01 23 45 67 89 AB CD EF";
 
-fn page_step(height: Pixels) -> Pixels {
-    let row = px(pell_design::SOURCE_LINE_HEIGHT);
-    (height - row).max(row)
+fn listing_insets(caption_depth: Pixels, lower_clearance: f32) -> Insets {
+    let start = INSPECTION.start + FOCUS_BORDER;
+    let end = lower_clearance + FOCUS_BORDER;
+    let mut insets = Insets {
+        side: LISTING_SIDE,
+        start,
+        end,
+        above: start,
+        below: end,
+    };
+    insets.clear_top(caption_depth.into());
+    insets
 }
 
 fn hex_columns(client_width: Pixels, wide_row: Pixels) -> usize {
-    let available = client_width - px(2. * (INSPECTION.side + LISTING_PADDING));
+    let available = client_width - px(2. * LISTING_SIDE);
     if client_width > px(COMPACT_WIDTH) && available >= wide_row {
         16
     } else {
@@ -62,11 +74,16 @@ impl Host {
         let Some(effect) = session.take_read() else {
             return;
         };
+        let ticket = session.page_id();
         let pending = cx.background_spawn(async move { effect.execute() });
         cx.spawn(async move |host, cx| {
             let response = pending.await;
             // Closing the window drops the host and its pending result.
             let _ = host.update(cx, |host, cx| {
+                if !matches!(&host.screen,Screen::Inspection(i) if i.page_id()==ticket) {
+                    host.tabs.deliver_page(ticket, response);
+                    return;
+                }
                 if let Screen::Inspection(session) = &mut host.screen
                     && session.deliver(response)
                 {
@@ -146,30 +163,43 @@ impl Host {
         });
         let mount =
             |listing: Stateful<Div>| viewport::mount(root, listing).child(notice).children(tools);
+        let insets = listing_insets(self.chrome(window).depth, lower.clearance);
+        let focus = &self.buttons[&LISTING];
         let listing = div()
             .id("inspection")
             .role(Role::Group)
-            .when(self.panel.is_none(), |el| {
-                el.track_focus(&self.buttons[&LISTING])
-            })
-            .border(px(FOCUS_BORDER))
-            .border_color(gpui::transparent_black())
-            .when(self.tab_navigation, |el| {
-                el.focus(|el| el.border_color(rgb(p.focus)))
-            })
+            .when(self.panel.is_none(), |el| el.track_focus(focus))
             .absolute()
-            .top(px(INSPECTION.start))
-            .bottom(px(lower.clearance))
+            .inset_0()
+            .overflow_hidden();
+        let focus_cue = || {
+            surfaces::focus_cue(
+                focus,
+                0.,
+                Stroke {
+                    color: Color {
+                        rgb: p.focus,
+                        alpha: 1.,
+                    },
+                    width: FOCUS_BORDER,
+                },
+            )
+            .top(px(insets.start - FOCUS_BORDER))
+            .bottom(px(insets.end - FOCUS_BORDER))
             .left(px(INSPECTION.side - FOCUS_BORDER))
             .right(px(INSPECTION.side - FOCUS_BORDER))
-            .overflow_hidden();
+        };
         if view.spans.is_empty() {
             // Keep the listing focus mounted across a slow read. Completion must
             // not steal focus if the user moved elsewhere while waiting.
             if self.panel.is_some() || !self.buttons[&LISTING].is_focused(window) {
                 return mount(div().id("inspection-empty").size_full());
             }
-            return mount(listing.aria_label(view.title));
+            return mount(
+                listing
+                    .aria_label(view.title)
+                    .when(self.tab_navigation, |el| el.child(focus_cue())),
+            );
         }
         let (label, body, show_heading, hex) = match view.spans {
             [SourceSpan::Text(text)] => (view.text_label, text.clone(), true, false),
@@ -190,7 +220,7 @@ impl Host {
             }
         };
         let listing = listing.aria_label(label).on_key_down(cx.listener(
-            |host, event: &gpui::KeyDownEvent, _, cx| {
+            move |host, event: &gpui::KeyDownEvent, _, cx| {
                 if host.panel.is_some() {
                     return;
                 }
@@ -200,14 +230,17 @@ impl Host {
                     return;
                 }
                 let mut pos = host.scroll.offset();
-                let height = page_step(host.scroll.bounds().size.height);
+                let page = px(insets.page_step(
+                    host.scroll.bounds().size.height.into(),
+                    pell_design::SOURCE_LINE_HEIGHT,
+                ));
                 match key.key.as_str() {
                     "up" => pos.y += px(pell_design::SOURCE_LINE_HEIGHT),
                     "down" => pos.y -= px(pell_design::SOURCE_LINE_HEIGHT),
                     "left" => pos.x += px(48.),
                     "right" => pos.x -= px(48.),
-                    "pageup" => pos.y += height,
-                    "pagedown" => pos.y -= height,
+                    "pageup" => pos.y += page,
+                    "pagedown" => pos.y -= page,
                     "home" => pos = Default::default(),
                     "end" => pos.y = -host.scroll.max_offset().y,
                     _ => return,
@@ -224,7 +257,10 @@ impl Host {
             .min_w(px(0.))
             .overflow_scroll()
             .track_scroll(&self.scroll)
-            .px(px(LISTING_PADDING))
+            // Clearance travels with the listing while the clip stays at the client edges.
+            .px(px(insets.side))
+            .pt(px(insets.start))
+            .pb(px(insets.end))
             .flex()
             .flex_col()
             .items_start()
@@ -246,7 +282,13 @@ impl Host {
                     .line_height(px(pell_design::SOURCE_LINE_HEIGHT))
                     .child(gpui::text!(body)),
             );
-        mount(listing.child(scroll))
+        mount(
+            listing
+                .child(scroll)
+                .when(self.tab_navigation && self.panel.is_none(), |el| {
+                    el.child(focus_cue())
+                }),
+        )
     }
 }
 
@@ -307,9 +349,16 @@ fn literal_escapes_and_labels_cannot_create_raw_rows() {
 }
 
 #[test]
-fn inspection_pages_overlap_between_controls() {
-    assert_eq!(page_step(px(250.)), px(226.));
-    assert_eq!(page_step(px(20.)), px(24.));
+fn inspection_scroll_clearance_preserves_spacing_and_page_overlap() {
+    let insets = listing_insets(px(32.), 78.);
+    assert_eq!((insets.side, insets.start, insets.end), (22., 70., 80.));
+    let row = pell_design::SOURCE_LINE_HEIGHT;
+    assert_eq!(insets.page_step(400., row), 226.);
+    assert_eq!(insets.page_step(170., row), row);
+
+    let deeper_caption = listing_insets(px(64.), 118.);
+    assert_eq!((deeper_caption.start, deeper_caption.end), (80., 120.));
+    assert_eq!(deeper_caption.page_step(400., row), 176.);
 }
 
 #[test]

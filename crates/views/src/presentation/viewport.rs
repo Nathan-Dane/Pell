@@ -1,4 +1,4 @@
-use super::{Anchor, Presenter, Rejection, Snapshot, SourceInput, Zoom};
+use super::{Anchor, Presenter, Rejection, Snapshot, SourceCapture, Zoom};
 
 /// Native geometry survives a revision, but must be restored on reattachment.
 #[derive(Clone, Copy)]
@@ -9,13 +9,17 @@ impl SourceBinding {
         Self(snapshot, binding)
     }
 
+    pub(super) fn snapshot(self) -> Snapshot {
+        self.0
+    }
+
     pub fn same_binding(self, other: Self) -> bool {
         self.0.same_session(other.0) && self.1 == other.1
     }
 }
 
 impl Presenter {
-    pub fn zoom_source(&mut self, input: &SourceInput, zoom: Zoom) -> Result<(), Rejection> {
+    pub fn zoom_source(&mut self, input: &SourceCapture, zoom: Zoom) -> Result<(), Rejection> {
         let editor = self.checked_editor(input)?;
         let session = &editor.session.actions;
         let pane = &mut editor.pane.source;
@@ -24,10 +28,28 @@ impl Presenter {
         pane.set_viewport(session, viewport)
     }
 
+    /// Validate the frame before adopting native geometry, even when the reading
+    /// anchor stays put. Rows in preedit have no committed byte coordinates.
+    pub fn adopt_source_frame(
+        &mut self,
+        input: &SourceCapture,
+        reading: Anchor,
+    ) -> Result<(), Rejection> {
+        let editor = self.checked_editor(input)?;
+        let viewport = editor.pane.source.viewport(&editor.session.actions)?;
+        if viewport != input.viewport() {
+            return Err(Rejection::Stale);
+        }
+        if input.is_marked() || viewport.reading == reading {
+            return Ok(());
+        }
+        self.remember_source_row(input, reading)
+    }
+
     /// The displayed row must be in committed byte coordinates.
     pub fn remember_source_row(
         &mut self,
-        input: &SourceInput,
+        input: &SourceCapture,
         reading: Anchor,
     ) -> Result<(), Rejection> {
         let editor = self.checked_editor(input)?;

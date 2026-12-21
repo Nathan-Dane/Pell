@@ -1,7 +1,7 @@
 //! File operations retain their source and destination across native callbacks.
 use crate::presentation::{
-    CloseAnswer, CloseRequest, Inspection, Intent, Presenter,
-    files::{CheckedFiles, DiskVersion, Draft, Files, Opened, WriteLease, labels},
+    CloseAnswer, CloseRequest, Inspection, Intent, Presenter, ReadError, Rejection,
+    files::{CheckedFiles, DiskVersion, Draft, DraftTarget, Files, Opened, WriteLease, labels},
 };
 use std::{
     io::ErrorKind,
@@ -154,7 +154,7 @@ impl FileTarget {
                 };
                 match current {
                     FileSource::Document(p) => {
-                        // A shortcut can retire preedit before Picker captures the draft.
+                        // A shortcut can retire preedit before Picker captures its target.
                         // The bundled sample has no file identity even after retirement.
                         p.accepts_document_intent(intent)
                             && match command {
@@ -173,7 +173,7 @@ impl FileTarget {
     }
 }
 
-impl FileSource<'_> {
+impl<'a> FileSource<'a> {
     pub fn target(self, scope: FileScope) -> FileTarget {
         let intent = match scope {
             FileScope::Background | FileScope::Panel(_, None) => match self {
@@ -183,6 +183,13 @@ impl FileSource<'_> {
             _ => None,
         };
         FileTarget { scope, intent }
+    }
+
+    fn document(self) -> Option<&'a Presenter> {
+        match self {
+            Self::Document(p) => Some(p),
+            Self::Inspection(_) => None,
+        }
     }
 
     fn owns(self, draft: &Draft) -> bool {
@@ -199,27 +206,27 @@ impl FileSource<'_> {
 }
 
 enum ReadSource {
-    Document(Draft),
+    Document(DraftTarget),
     Page(u64),
 }
 
 impl ReadSource {
     fn matches(&self, current: FileSource<'_>) -> bool {
         match self {
-            Self::Document(draft) => current.accepts(draft),
+            Self::Document(target) => current.document().is_some_and(|p| p.accepts_target(target)),
             Self::Page(id) => matches!(current, FileSource::Inspection(i) if *id == i.page_id()),
         }
     }
 }
 
-enum Operation<T> {
+enum Operation {
     Read(ReadSource),
-    Create(T),
+    Create(DraftTarget),
 }
 
 pub struct Picker {
     id: u64,
-    operation: Operation<Draft>,
+    operation: Operation,
 }
 
 pub struct FileJob {
@@ -246,6 +253,7 @@ struct WriteJob {
 }
 
 enum Completed {
+    Activate(ReadSource, usize),
     Read(ReadSource, Result<Opened, FileError>),
     Write(WriteJob, WriteResult, Option<WriteLease>),
 }
@@ -256,6 +264,7 @@ pub enum FileOutcome {
 }
 
 enum DeliveryOutcome {
+    Activate(usize),
     Finished(FileOutcome),
     Review(FileReview),
 }
@@ -316,9 +325,9 @@ impl WriteResult {
         }
     }
 
-    fn written(result: std::io::Result<DiskVersion>, proposed: &str) -> Self {
+    fn written(result: std::io::Result<DiskVersion>, draft: &mut Draft) -> Self {
         match result {
-            Ok(version) if version.text() == proposed => Self::Saved(Some(version)),
+            Ok(version) if draft.verify_write(&version) => Self::Saved(Some(version)),
             Ok(_) => Self::Failed(FileError::Write),
             Err(error) => Self::Failed(FileError::write(error.kind())),
         }
@@ -345,8 +354,12 @@ impl CreateReceipt {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileError {
+    Busy,
+    Unavailable,
+    UnsupportedFile,
+    ChangedWhileOpening,
     Read,
     Write,
     Exists,
@@ -356,6 +369,15 @@ pub enum FileError {
 }
 
 impl FileError {
+    fn capture(error: Rejection) -> Self {
+        match error {
+            Rejection::Busy => Self::Busy,
+            Rejection::Unavailable => Self::Unavailable,
+            Rejection::Stale => Self::Stale,
+            _ => Self::Write,
+        }
+    }
+
     fn write(kind: ErrorKind) -> Self {
         match kind {
             ErrorKind::AlreadyExists => Self::Exists,
@@ -366,7 +388,11 @@ impl FileError {
 
     pub fn message(&self) -> &'static str {
         match self {
+            Self::Busy => labels::SAVE_BUSY,
+            Self::Unavailable => labels::SAVE_UNAVAILABLE,
             Self::Read => labels::ERROR,
+            Self::UnsupportedFile => crate::en::UNSUPPORTED,
+            Self::ChangedWhileOpening => crate::en::CHANGED,
             Self::Write => labels::WRITE,
             Self::Exists => labels::EXISTS,
             Self::Conflict => labels::CONFLICT,
@@ -386,9 +412,9 @@ impl Picker {
 
     pub fn start(id: u64, source: FileSource<'_>, save: bool) -> Option<Self> {
         let operation = match source {
-            FileSource::Document(p) if save => Operation::Create(p.draft()?),
+            FileSource::Document(p) if save => Operation::Create(p.draft_target()?),
             FileSource::Document(p) if p.pending_close().is_none() => {
-                Operation::Read(ReadSource::Document(p.draft()?))
+                Operation::Read(ReadSource::Document(p.draft_target()?))
             }
             FileSource::Inspection(i) if !save => Operation::Read(ReadSource::Page(i.page_id())),
             _ => return None,
@@ -408,7 +434,9 @@ impl Picker {
         }
         let failure = match &self.operation {
             Operation::Read(source) if source.matches(current) => FileError::Read,
-            Operation::Create(draft) if current.accepts(draft) => FileError::Write,
+            Operation::Create(target) if current.document()?.accepts_target(target) => {
+                FileError::Write
+            }
             _ => return None,
         };
         let path = match selected {
@@ -420,14 +448,217 @@ impl Picker {
             path,
             operation: match self.operation {
                 Operation::Read(source) => JobOperation::Read(source),
-                Operation::Create(draft) => JobOperation::Write(WriteJob {
+                Operation::Create(_) => JobOperation::Write(WriteJob {
                     kind: FileKind::SaveAs,
-                    draft,
+                    draft: match current.document()?.draft() {
+                        Ok(draft) => draft,
+                        Err(error) => return Some(Err(FileError::capture(error))),
+                    },
                     replace: None,
                 }),
             },
         }))
     }
+}
+
+#[test]
+fn canceled_save_as_picker_errors_and_open_never_capture_a_draft() {
+    use crate::presentation::files::DRAFT_CAPTURES;
+
+    let mut p = Presenter::untitled();
+    p.insert_source(&p.source_input().expect("source"), None, "draft")
+        .expect("insert");
+    let source = FileSource::Document(&p);
+    DRAFT_CAPTURES.set(0);
+    assert!(matches!(
+        FileLifecycle::default().start_save(source),
+        Err(FileError::Stale)
+    ));
+    let picker = Picker::start(1, source, true).expect("save as");
+    assert!(picker.picked(1, source, Ok::<_, ()>(None)).is_none());
+    for (save, error) in [(true, FileError::Write), (false, FileError::Read)] {
+        let picker = Picker::start(1, source, save).expect("picker");
+        assert!(matches!(picker.picked(1, source, Err(())), Some(Err(e)) if e == error));
+    }
+
+    let files = Files {
+        inspect: |_| Inspection::new(|_| Err(ReadError::Failed)),
+        save_new: |_, _| unreachable!(),
+        checked: None,
+    };
+    let open = || {
+        Picker::start(2, source, false)
+            .expect("open")
+            .picked(2, source, Ok::<_, ()>(Some("note".into())))
+            .expect("current picker")
+            .expect("open job")
+    };
+    let path = Some(Path::new("note"));
+    assert!(matches!(
+        open().execute(files).finish(2, path, source),
+        Some(Err(FileError::Read))
+    ));
+    assert!(matches!(
+        open()
+            .execute_with_tabs(files, 0, &[(1, "note".into())])
+            .finish_for_lifecycle(2, path, source),
+        Some(Ok(DeliveryOutcome::Activate(1)))
+    ));
+    assert_eq!(DRAFT_CAPTURES.get(), 0);
+}
+
+#[test]
+fn composition_started_after_picker_creation_blocks_save_as_and_open_delivery() {
+    use crate::presentation::files::DRAFT_CAPTURES;
+
+    let mut p = Presenter::untitled();
+    let source = FileSource::Document(&p);
+    DRAFT_CAPTURES.set(0);
+    let save = Picker::start(1, source, true).expect("save as");
+    let selected = || Ok::<_, ()>(Some("note".into()));
+    let delivery = Picker::start(2, source, false)
+        .expect("open")
+        .picked(2, source, selected())
+        .expect("current picker")
+        .expect("open job")
+        .execute(Files {
+            inspect: |_| Inspection::new(|_| Err(ReadError::Failed)),
+            save_new: |_, _| unreachable!(),
+            checked: None,
+        });
+
+    p.mark_source(&p.source_input().expect("input"), None, "日", None)
+        .expect("preedit");
+    let current = FileSource::Document(&p);
+    assert!(save.picked(1, current, selected()).is_none());
+    assert!(matches!(
+        delivery.finish(2, Some(Path::new("note")), current),
+        Some(Err(FileError::Stale))
+    ));
+    assert_eq!(DRAFT_CAPTURES.get(), 0);
+}
+
+#[test]
+fn checked_writes_only_materialize_the_draft_for_review() {
+    use crate::presentation::files::DRAFT_CAPTURES;
+
+    let mut p = Presenter::untitled();
+    p.insert_source(&p.source_input().expect("source"), None, "draft")
+        .expect("insert");
+    let mut files = Files {
+        inspect: |_| unreachable!(),
+        save_new: |_, _| unreachable!(),
+        checked: Some(CheckedFiles {
+            same_destination: |a, b| Ok(a == b),
+            probe: |_| Ok(DiskVersion::new("outside".into(), ())),
+            create: |_, _| Ok(DiskVersion::new("draft".into(), ())),
+            replace: |_, _, _| Ok(DiskVersion::new("draft".into(), ())),
+        }),
+    };
+    let mut flow = FileLifecycle::default();
+    flow.open_menu();
+    let source = FileSource::Document(&p);
+    DRAFT_CAPTURES.set(0);
+    let stale = Picker::start(1, source, true).expect("earlier picker");
+    let picker = flow.start_picker(FileKind::SaveAs, source).expect("picker");
+    assert_eq!(DRAFT_CAPTURES.get(), 0);
+    let Some(PickerCompletion::Job(create)) =
+        flow.picked(picker, source, Ok::<_, ()>(Some("note".into())))
+    else {
+        panic!("save as job");
+    };
+    assert_eq!(DRAFT_CAPTURES.get(), 1);
+    let deliver = |flow: &mut FileLifecycle, p: &mut Presenter, job: FileJob| {
+        let delivery = job.execute(files);
+        assert!(matches!(&delivery.result,
+            Completed::Write(job, WriteResult::Saved(Some(_)), Some(_)) if !job.draft.is_materialized()));
+        assert!(matches!(
+            flow.deliver_document(delivery, p),
+            Some(FileCompletion::Saved)
+        ));
+    };
+    deliver(&mut flow, &mut p, create);
+    // Recording the save retires the baseline without changing the revision.
+    let selected = Ok::<_, ()>(Some("other".into()));
+    assert!(
+        stale
+            .picked(1, FileSource::Document(&p), selected)
+            .is_none()
+    );
+    assert_eq!(DRAFT_CAPTURES.get(), 1);
+    let replace = flow
+        .start_save(FileSource::Document(&p))
+        .expect("direct save");
+    deliver(&mut flow, &mut p, replace);
+
+    files.checked.as_mut().expect("checked").replace =
+        |_, _, _| Err(ErrorKind::AlreadyExists.into());
+    let conflict = flow
+        .start_save(FileSource::Document(&p))
+        .expect("direct save")
+        .execute(files);
+    assert!(matches!(&conflict.result,
+        Completed::Write(job, WriteResult::Review { .. }, Some(_)) if job.draft.is_materialized()));
+    // Both targets still have the current revision when the bound conflict arrives.
+    let source = FileSource::Document(&p);
+    DRAFT_CAPTURES.set(0);
+    let save_as = Picker::start(3, source, true).expect("pending Save As");
+    let activation = Picker::start(4, source, false)
+        .expect("pending Open")
+        .picked(4, source, Ok::<_, ()>(Some("other".into())))
+        .expect("current picker")
+        .expect("open job")
+        .execute_with_tabs(files, 0, &[(1, "other".into())]);
+    assert!(matches!(activation.result, Completed::Activate(_, 1)));
+    assert!(matches!(
+        flow.deliver_document(conflict, &mut p),
+        Some(FileCompletion::Failed)
+    ));
+    assert_eq!(flow.review().expect("comparison").proposed(), "draft");
+    assert!(p.disk_warning().is_some());
+    let current = FileSource::Document(&p);
+    assert!(
+        save_as
+            .picked(3, current, Ok::<_, ()>(Some("copy".into())))
+            .is_none()
+    );
+    assert!(matches!(
+        activation.finish_for_lifecycle(4, Some(Path::new("other")), current),
+        Some(Err(FileError::Stale))
+    ));
+    assert_eq!(DRAFT_CAPTURES.get(), 0);
+}
+
+#[test]
+fn receipt_for_an_unread_draft_cannot_bind_a_destination() {
+    let mut p = Presenter::untitled();
+    for version in [None, Some(DiskVersion::new(String::new(), ()))] {
+        let draft = p.draft().expect("draft");
+        let receipt = CreateReceipt {
+            _lease: draft.try_write().expect("available gate"),
+            draft,
+            path: "unwritten".into(),
+            version,
+        };
+        assert!(!receipt.record(&mut p));
+        assert!(p.destination().is_none());
+    }
+}
+
+#[test]
+fn review_text_and_a_different_capture_cannot_prove_a_checked_write() {
+    let mut p = Presenter::untitled();
+    let mut draft = p.draft().expect("draft");
+    assert_eq!(draft.text(), "");
+    assert!(draft.verify_write(&DiskVersion::new(String::new(), ())));
+    let receipt = CreateReceipt {
+        _lease: draft.try_write().expect("available gate"),
+        draft,
+        path: "unwritten".into(),
+        version: Some(DiskVersion::new(String::new(), ())),
+    };
+    assert!(!receipt.record(&mut p));
+    assert!(p.destination().is_none());
 }
 
 impl FileJob {
@@ -448,17 +679,51 @@ impl FileJob {
     }
 
     pub fn execute(self, files: Files) -> FileDelivery {
+        self.execute_with_tabs(files, 0, &[])
+    }
+
+    /// The caller holds tab order fixed until delivery. Resolve aliases on the
+    /// worker, before a Save As can claim another document's destination.
+    pub fn execute_with_tabs(
+        self,
+        files: Files,
+        active: usize,
+        tabs: &[(usize, PathBuf)],
+    ) -> FileDelivery {
+        let existing = tabs.iter().find_map(|(slot, path)| {
+            (path == &self.path
+                || files
+                    .checked
+                    .is_some_and(|c| (c.same_destination)(path, &self.path).unwrap_or(false)))
+            .then_some(*slot)
+        });
         let result = match self.operation {
-            JobOperation::Read(source) => {
-                Completed::Read(source, files.open(self.path.clone()).ok_or(FileError::Read))
-            }
-            JobOperation::Write(job) => {
+            JobOperation::Read(source) => match existing {
+                Some(slot) => Completed::Activate(source, slot),
+                None => Completed::Read(
+                    source,
+                    files
+                        .open_checked(self.path.clone())
+                        .map_err(|error| match error {
+                            ReadError::Failed => FileError::Read,
+                            ReadError::Unsupported => FileError::UnsupportedFile,
+                            ReadError::Changed => FileError::ChangedWhileOpening,
+                        }),
+                ),
+            },
+            JobOperation::Write(mut job) => {
                 let lease = job.draft.try_write();
-                let result = if lease.is_some() {
+                let result = if existing.is_some_and(|slot| slot != active) {
+                    WriteResult::Failed(FileError::Exists)
+                } else if lease.is_some() {
                     job.execute(files, &self.path)
                 } else {
                     WriteResult::Failed(FileError::Stale)
                 };
+                if matches!(result, WriteResult::Review { .. }) {
+                    // Prepare the comparison before handing it to the UI.
+                    job.draft.text();
+                }
                 Completed::Write(job, result, lease)
             }
         };
@@ -513,14 +778,13 @@ impl WriteJob {
         }
     }
 
-    fn execute(&self, files: Files, path: &Path) -> WriteResult {
+    fn execute(&mut self, files: Files, path: &Path) -> WriteResult {
         use WriteResult::{Failed, Saved};
-        let proposed = self.draft.text();
         let Some(checked) = files.checked else {
             if self.replace.is_some() || self.draft.version().is_some() {
                 return Failed(FileError::Write);
             }
-            return match (files.save_new)(path, proposed) {
+            return match (files.save_new)(path, self.draft.text()) {
                 Ok(()) => Saved(None),
                 Err(error) => Failed(FileError::write(error.kind())),
             };
@@ -545,24 +809,24 @@ impl WriteJob {
             {
                 return Failed(FileError::Stale);
             }
-            let result = (checked.replace)(path, expected, proposed);
+            let result = (checked.replace)(path, expected, self.draft.parts());
             if matches!(&result, Err(error) if matches!(error.kind(), ErrorKind::AlreadyExists | ErrorKind::NotFound))
             {
                 return WriteResult::conflict(checked, path, bound);
             }
-            return WriteResult::written(result, proposed);
+            return WriteResult::written(result, &mut self.draft);
         }
         if bound {
             return self.review(checked, path, bound);
         }
-        match (checked.create)(path, proposed) {
+        match (checked.create)(path, self.draft.parts()) {
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {
                 match self.is_bound_destination(checked, path) {
                     Ok(bound) => self.review(checked, path, bound),
                     Err(error) => Failed(error),
                 }
             }
-            result => WriteResult::written(result, proposed),
+            result => WriteResult::written(result, &mut self.draft),
         }
     }
 }
@@ -570,7 +834,7 @@ impl WriteJob {
 impl FileDelivery {
     fn kind(&self) -> FileKind {
         match self.result {
-            Completed::Read(..) => FileKind::Open,
+            Completed::Read(..) | Completed::Activate(..) => FileKind::Open,
             Completed::Write(ref job, ..) => job.kind,
         }
     }
@@ -585,6 +849,7 @@ impl FileDelivery {
     ) -> Option<Result<FileOutcome, FileError>> {
         self.finish_for_lifecycle(id, path, current)
             .map(|result| match result? {
+                DeliveryOutcome::Activate(_) => Err(FileError::Stale),
                 DeliveryOutcome::Finished(outcome) => Ok(outcome),
                 DeliveryOutcome::Review(review) => Err(review.error()),
             })
@@ -603,6 +868,9 @@ impl FileDelivery {
             return Some(Err(FileError::Stale));
         }
         Some(match self.result {
+            Completed::Activate(source, slot) if source.matches(current) => {
+                Ok(DeliveryOutcome::Activate(slot))
+            }
             Completed::Read(source, result) if source.matches(current) => {
                 result.map(|opened| DeliveryOutcome::Finished(FileOutcome::Read(opened)))
             }

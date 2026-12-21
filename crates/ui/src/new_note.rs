@@ -58,6 +58,9 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.files.is_some() && self.desktop_key(event, window, cx) {
+            return true;
+        }
         let Some(command) = file_shortcut(event) else {
             return false;
         };

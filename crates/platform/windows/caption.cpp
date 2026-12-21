@@ -39,6 +39,7 @@ struct Metrics { int right, height; };
 struct Band {
     int top, bottom;
     int leading_start, leading_end;
+    int gap_start, gap_end;
     int trailing_start, trailing_end;
 };
 }
@@ -80,7 +81,7 @@ extern "C" Metrics pell_caption(INT_PTR handle, Band band) noexcept {
             bar.ResetToDefault();
             return {};
         }
-        Windows::Graphics::RectInt32 regions[5];
+        Windows::Graphics::RectInt32 regions[6];
         int count = 0;
         auto add = [&](int x, int y, int end, int bottom) {
             if (end > x && bottom > y)
@@ -88,6 +89,8 @@ extern "C" Metrics pell_caption(INT_PTR handle, Band band) noexcept {
         };
         add(0, 0, right, band.top);
         add(0, band.top, band.leading_start, band.bottom);
+        if (band.gap_start >= band.leading_start && band.gap_end <= band.leading_end)
+            add(band.gap_start, band.top, band.gap_end, band.bottom);
         add(band.leading_end, band.top, right - band.trailing_end, band.bottom);
         add(right - band.trailing_start, band.top, right, band.bottom);
         add(right, bounds.height, client.right, band.bottom);

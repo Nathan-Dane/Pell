@@ -1,5 +1,8 @@
 //! One modal operation per window. Keep the old screen until a replacement is ready.
 mod glyph;
+pub(super) fn folder_icon(ink: u32) -> impl gpui::IntoElement {
+    glyph::Glyph::Folder.element(18., ink)
+}
 mod placement;
 mod review;
 
@@ -246,7 +249,11 @@ fn feedback(phase: &FilePhase) -> Option<&'static str> {
             FileError::Exists => text::NAME_TAKEN,
             FileError::Invalid => text::UNSUPPORTED_CHARACTERS,
             FileError::Stale => text::DOCUMENT_CHANGED,
-            FileError::Conflict => error.message(),
+            FileError::Busy
+            | FileError::Unavailable
+            | FileError::Conflict
+            | FileError::UnsupportedFile
+            | FileError::ChangedWhileOpening => error.message(),
         }),
         FilePhase::Idle | FilePhase::Menu | FilePhase::Picking(_) => None,
     }
@@ -437,6 +444,10 @@ impl Host {
         if self.files.is_none() || self.file_in_flight() {
             return;
         }
+        if invoker != FILE_BUTTON && self.retire_for_file(target, FileCommand::New, window, cx) {
+            self.show_desktop_menu(super::desktop::Page::Start, window, cx);
+            return;
+        }
         if invoker == FILE_BUTTON {
             if !file_visible {
                 return;
@@ -482,7 +493,12 @@ impl Host {
             .is_some_and(|handle| handle.is_focused(window))
     }
 
-    fn begin_panel(&mut self, menu: FileMenu, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn begin_panel(
+        &mut self,
+        menu: FileMenu,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // The window's input handlers own focus cues across the panel and its
         // invoker. Pointer presses clear them before opening or dismissing it.
         self.file_lifecycle.open_menu();
@@ -552,6 +568,7 @@ impl Host {
     }
 
     pub(super) fn cancel_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.hide_desktop_menu();
         if self.file_in_flight() {
             return;
         }
@@ -599,11 +616,16 @@ impl Host {
         if matches!(command, FileCommand::New) {
             if self.retire_for_file(target, command, window, cx) {
                 self.file_lifecycle.dismiss();
-                let previous = self
-                    .panel
-                    .take()
-                    .map(|panel| self.panel_return_focus(&panel, window).clone());
-                self.request_leave(Continuation::New, previous, window, cx);
+                self.panel = None;
+                if self.files.is_some() {
+                    self.add_document(
+                        Opened::Editable(pell_views::presentation::Presenter::untitled()),
+                        window,
+                        cx,
+                    );
+                } else {
+                    self.request_leave(Continuation::New, None, window, cx);
+                }
             }
             return;
         }
@@ -613,13 +635,13 @@ impl Host {
                 if matches!(self.file_lifecycle.phase(), FilePhase::Failed { .. }) {
                     self.file_lifecycle.open_menu();
                 }
-                if let Some(job) = self.file_lifecycle.start_save(self.screen.file_source()) {
-                    self.restore_file_invoker(window, cx);
-                    self.spawn_file(job, files, window, cx);
-                } else if self.file_lifecycle.review().is_some() {
-                    self.focus_file_review(window, cx);
-                } else {
-                    self.cancel_panel(window, cx);
+                match self.file_lifecycle.start_save(self.screen.file_source()) {
+                    Ok(job) => {
+                        self.restore_file_invoker(window, cx);
+                        self.spawn_file(job, files, window, cx);
+                    }
+                    Err(FileError::Stale) => self.cancel_panel(window, cx),
+                    Err(_) => self.show_file_failure(window, cx),
                 }
             }
             return;
@@ -699,16 +721,8 @@ impl Host {
                 let job = match picked {
                     PickerCompletion::Job(job) => job,
                     PickerCompletion::Failed => {
-                        if host.file_lifecycle.review().is_some() {
-                            host.panel = panel;
-                            host.focus_file_review(window, cx);
-                        } else if let Some(panel) = panel {
-                            let panel = host.panel.insert(panel);
-                            window.focus(&panel.focus, cx);
-                        } else {
-                            host.focus_leave_save(window, cx);
-                        }
-                        cx.notify();
+                        host.panel = panel;
+                        host.show_file_failure(window, cx);
                         return;
                     }
                 };
@@ -736,7 +750,22 @@ impl Host {
         }
     }
 
-    fn spawn_file(
+    fn show_file_failure(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.modal_press = None;
+        if self.file_lifecycle.review().is_some() {
+            self.focus_file_review(window, cx);
+        } else if let Some(panel) = &self.panel {
+            window.focus(&panel.focus, cx);
+        } else if self.dialog.is_some() {
+            self.focus_leave_save(window, cx);
+        } else {
+            self.file_failure = feedback(self.file_lifecycle.phase());
+            self.file_lifecycle.dismiss();
+        }
+        cx.notify();
+    }
+
+    pub(super) fn spawn_file(
         &mut self,
         job: FileJob,
         files: pell_views::presentation::files::Files,
@@ -745,7 +774,9 @@ impl Host {
     ) {
         self.file_failure = None;
         cx.notify();
-        let job = cx.background_spawn(async move { job.execute(files) });
+        let paths = self.tab_paths();
+        let active = self.tabs.active;
+        let job = cx.background_spawn(async move { job.execute_with_tabs(files, active, &paths) });
         cx.spawn_in(window, async move |host, cx| {
             let result = job.await;
             let _ = host.update_in(cx, |host, window, cx| host.file_result(result, window, cx));
@@ -763,30 +794,23 @@ impl Host {
         };
         cx.notify();
         match result {
-            FileCompletion::Failed => {
-                self.modal_press = None;
-                if self.file_lifecycle.review().is_some() {
-                    self.focus_file_review(window, cx);
-                } else if let Some(panel) = &self.panel {
-                    window.focus(&panel.focus, cx);
-                } else if self.dialog.is_some() {
-                    self.focus_leave_save(window, cx);
-                } else {
-                    self.file_failure = feedback(self.file_lifecycle.phase());
-                    self.file_lifecycle.dismiss();
-                }
-            }
+            FileCompletion::Failed => self.show_file_failure(window, cx),
             FileCompletion::Opened(next) => {
-                let panel = self.panel.take().expect("accepted delivery has a panel");
-                let previous = self.panel_return_focus(&panel, window).clone();
-                self.request_leave(Continuation::Open(next), Some(previous), window, cx);
+                self.panel = None;
+                self.add_document(next, window, cx);
+            }
+            FileCompletion::Activate(slot) => {
+                self.panel = None;
+                self.switch_tab(slot, window, cx);
             }
             FileCompletion::Saved => {
+                self.remember_current();
                 if self.dialog.is_some() {
                     self.focus_leave_save(window, cx);
                 }
             }
             FileCompletion::Proceed(next) => {
+                self.remember_current();
                 self.panel = None;
                 self.dialog = None;
                 self.proceed(next, window, cx);
@@ -1169,12 +1193,6 @@ impl Host {
         let label = command.label();
         let kind = file_row_kind(command);
         let focus = &panel.actions[command.index()];
-        let glyph = match command {
-            FileCommand::New => Glyph::New,
-            FileCommand::Open => Glyph::Folder,
-            FileCommand::Save => Glyph::Note,
-            FileCommand::SaveAs => Glyph::Duplicate,
-        };
         let shortcut = command.shortcut_labels()[0];
         let ink = style.palette.theme.menu_row(kind).foreground.rgb;
         let row =
@@ -1183,7 +1201,7 @@ impl Host {
                 .line_height(style.file_line_height)
                 .font_weight(FontWeight::MEDIUM)
                 .aria_keyshortcuts(command.accessible_shortcuts())
-                .child(glyph.element(ICON_SIZES[0], ink))
+                .child(command_icon(command, ink))
                 .child(
                     div()
                         .min_w_0()
@@ -1743,6 +1761,11 @@ fn standard_menus_only_contain_supported_commands_and_compact_status() {
     assert_eq!(save_command(SaveAs, true), SaveAs);
     assert_eq!(feedback(&FilePhase::Menu), None);
     for (error, fragment) in [
+        (FileError::Busy, "Save busy. Try again shortly."),
+        (
+            FileError::Unavailable,
+            "Save unavailable. Your edits are still open.",
+        ),
         (FileError::Read, "Open failed · Check access"),
         (FileError::Write, "Save failed · Try another location"),
         (FileError::Exists, "Name taken · Choose a new name"),
@@ -1855,4 +1878,14 @@ fn popup_tracks_its_invoker_and_stays_inside_the_client() {
             assert!(plus.right() < identity.left());
         }
     }
+}
+
+pub(super) fn command_icon(command: FileCommand, ink: u32) -> impl gpui::IntoElement {
+    let glyph = match command {
+        FileCommand::New => Glyph::New,
+        FileCommand::Open => Glyph::Folder,
+        FileCommand::Save => Glyph::Note,
+        FileCommand::SaveAs => Glyph::Duplicate,
+    };
+    glyph.element(ICON_SIZES[0], ink)
 }

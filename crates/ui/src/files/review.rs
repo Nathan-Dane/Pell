@@ -87,6 +87,13 @@ impl Host {
         } else {
             text::CONFLICT
         };
+        let summary = match self.file_lifecycle.phase() {
+            super::FilePhase::Failed {
+                error: error @ (super::FileError::Busy | super::FileError::Unavailable),
+                ..
+            } => format!("{} {summary}", error.message()),
+            _ => summary.to_owned(),
+        };
         let cancel = self.save_review_button(p, panel, Action::Cancel, cx);
         let footer = decision::footer(
             cancel,
@@ -143,7 +150,7 @@ impl Host {
                                     .flex_col()
                                     .gap_3()
                                     .whitespace_normal()
-                                    .child(gpui::Text::new_inaccessible(summary.into()))
+                                    .child(gpui::Text::new_inaccessible(summary.clone().into()))
                                     .child(gpui::text!(id = "review-destination", path))
                                     .child(versions),
                             ),

@@ -3,6 +3,7 @@ mod commands;
 
 pub use commands::{CommandError, Direction};
 use pell_actions::{Delta, Edit, EditOutcome, Rejection, Session, Snapshot};
+use pell_navigation::utf16::IndexedText;
 pub use pell_navigation::{Affinity, Anchor};
 use std::ops::Range;
 use std::sync::Arc;
@@ -58,12 +59,16 @@ pub struct Composition(Arc<Target>);
 
 pub struct Preedit {
     composition: Composition,
-    text: String,
+    text: Arc<IndexedText>,
     selection: Selection,
 }
 
 impl Preedit {
     pub fn text(&self) -> &str {
+        self.text.as_str()
+    }
+
+    pub(crate) fn shared_text(&self) -> &Arc<IndexedText> {
         &self.text
     }
 
@@ -102,6 +107,7 @@ pub struct Pane {
     target: Target,
     selection: Selection,
     preedit: Option<Preedit>,
+    last_edit: Option<(Snapshot, Snapshot, Delta)>,
 }
 
 impl Pane {
@@ -116,6 +122,7 @@ impl Pane {
                 zoom: Zoom::default(),
             },
             preedit: None,
+            last_edit: None,
             target: Target {
                 pane: Arc::new(()),
                 generation: 0,
@@ -202,7 +209,7 @@ impl Pane {
         let composition = Composition(Arc::new(target.clone()));
         self.preedit = Some(Preedit {
             composition: composition.clone(),
-            text: String::new(),
+            text: Arc::default(),
             selection: Selection::caret(Anchor {
                 byte: 0,
                 affinity: Affinity::After,
@@ -236,7 +243,9 @@ impl Pane {
         {
             return Err(Rejection::InvalidRange);
         }
-        text.clone_into(&mut mark.text);
+        if mark.text() != text {
+            mark.text = Arc::new(IndexedText::new(text));
+        }
         mark.selection = selection.normalized();
         Ok(())
     }
@@ -284,13 +293,11 @@ impl Pane {
         self.check_target(session, target)?;
         let outcome = session.apply(target.snapshot, Edit::Replace { range, value })?;
         if let Some(delta) = outcome.delta() {
-            self.viewport.reading = self.viewport.reading.remap(delta)?;
-            self.selection = Selection::caret(Anchor {
+            let caret = Selection::caret(Anchor {
                 byte: delta.new.end,
                 affinity: Affinity::After,
             });
-            self.target.snapshot = outcome.snapshot();
-            self.preedit = None;
+            self.advance(outcome.snapshot(), delta, caret)?;
         }
         Ok(outcome)
     }
@@ -310,12 +317,27 @@ impl Pane {
             return Err(Rejection::Stale);
         }
         if let Some(delta) = outcome.delta() {
-            let selection = selection.remap(delta)?;
-            self.viewport.reading = self.viewport.reading.remap(delta)?;
-            self.selection = selection;
-            self.target.snapshot = outcome.snapshot();
-            self.preedit = None;
+            self.advance(outcome.snapshot(), delta, selection.remap(delta)?)?;
         }
         Ok(())
+    }
+
+    fn advance(
+        &mut self,
+        snapshot: Snapshot,
+        delta: &Delta,
+        selection: Selection,
+    ) -> Result<(), Rejection> {
+        self.viewport.reading = self.viewport.reading.remap(delta)?;
+        self.selection = selection;
+        self.last_edit = Some((self.target.snapshot, snapshot, delta.clone()));
+        self.target.snapshot = snapshot;
+        self.preedit = None;
+        Ok(())
+    }
+
+    pub(crate) fn delta_between(&self, before: Snapshot, current: Snapshot) -> Option<&Delta> {
+        let (from, to, delta) = self.last_edit.as_ref()?;
+        (*from == before && *to == current).then_some(delta)
     }
 }

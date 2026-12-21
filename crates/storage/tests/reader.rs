@@ -13,7 +13,7 @@ fn only_a_complete_stamped_first_page_can_be_copied() -> io::Result<()> {
 
     let mut reader = Reader::open(&path).expect("regular file");
     let first = reader.page(0).expect("exact window");
-    writer.write_all(b"b")?;
+    writer.write_all(b"\xff")?;
     assert!(matches!(reader.page(0), Err(Failure::Changed)));
     let (prefix, body) = first.editable_copy().expect("original page");
     assert!(prefix.is_empty());
@@ -21,11 +21,15 @@ fn only_a_complete_stamped_first_page_can_be_copied() -> io::Result<()> {
     drop(reader);
     drop(writer);
 
-    let mut reader = Reader::open(&path).expect("8193 bytes");
+    let mut reader = Reader::open(&path).expect("raw byte after the first window");
     assert!(reader.page(0).expect("partial").editable_copy().is_none());
     let last = reader.page(1).expect("later page");
     assert_eq!(last.next_offset(), None);
     assert!(last.editable_copy().is_none());
+    assert_eq!(
+        last.spans().collect::<Vec<_>>(),
+        [(8192, Span::Raw(b"\xff"))]
+    );
     drop(reader);
     fs::remove_file(path)
 }

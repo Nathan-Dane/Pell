@@ -129,6 +129,8 @@ pub enum ResultKind {
     Stale,
     WrongTarget,
     InvalidPreview,
+    Busy,
+    Unavailable,
     DiskRefused,
 }
 
@@ -182,7 +184,8 @@ impl Default for Example {
     fn default() -> Self {
         Self {
             documents: Target::ALL.map(|target| Document {
-                session: Session::bounded(copy::initial_text(target).into(), PREVIEW_LIMIT)
+                session: Session::new(copy::initial_text(target).into())
+                    .try_bound_fresh(PREVIEW_LIMIT)
                     .expect("synthetic review fixture fits the preview limit"),
                 granted: false,
             }),
@@ -444,8 +447,7 @@ impl Example {
                 let session = &mut document.session;
                 session
                     .apply(session.snapshot(), Edit::Undo)
-                    .expect("current undo targets a synthetic session with an edit");
-                ResultKind::Undone
+                    .map_or_else(edit_rejection, |_| ResultKind::Undone)
             }
         }
     }
@@ -454,6 +456,8 @@ impl Example {
 fn edit_rejection(rejection: Rejection) -> ResultKind {
     match rejection {
         Rejection::Stale => ResultKind::Stale,
+        Rejection::Busy => ResultKind::Busy,
+        Rejection::Unavailable => ResultKind::Unavailable,
         _ => ResultKind::InvalidPreview,
     }
 }
@@ -532,6 +536,8 @@ mod copy {
                 "Tried {}. This decision applies to {target}. Nothing changed.",
                 report.recipient.label(),
             ),
+            ResultKind::Busy => crate::en::EDIT_BUSY.into(),
+            ResultKind::Unavailable => crate::en::EDIT_UNAVAILABLE.into(),
             ResultKind::InvalidPreview => format!("The edited preview for {target} is invalid."),
             ResultKind::DiskRefused => format!("Disk access refused for {target}."),
         }

@@ -5,7 +5,7 @@ use pell_views::presentation::{Inspection, ReadError, SourcePage, SourceSpan};
 use std::path::PathBuf;
 
 fn version(snapshot: save::Version) -> DiskVersion {
-    DiskVersion::new(snapshot.text().to_owned(), snapshot)
+    DiskVersion::from_shared_text(snapshot.shared_text(), snapshot)
 }
 
 pub fn files() -> Files {
@@ -15,12 +15,14 @@ pub fn files() -> Files {
         checked: Some(CheckedFiles {
             same_destination: save::same_destination,
             probe: |path| save::probe(path).map(version),
-            create: |path, text| save::create(path, text).map(version),
-            replace: |path, expected, text| {
+            create: |path, (prefix, content)| {
+                save::create_snapshot(path, prefix, content).map(version)
+            },
+            replace: |path, expected, (prefix, content)| {
                 let snapshot = expected
                     .token::<save::Version>()
                     .ok_or(std::io::ErrorKind::InvalidInput)?;
-                save::replace(path, snapshot, text).map(version)
+                save::replace_snapshot(path, snapshot, prefix, content).map(version)
             },
         }),
     }
@@ -79,6 +81,7 @@ fn classify(error: Failure) -> ReadError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pell_storage::inspection::EDITABLE_LIMIT;
     use std::{
         fs,
         io::{self, Write},
@@ -92,8 +95,10 @@ mod tests {
             .canonicalize()?
             .join(format!("pell-new-{}", std::process::id()));
         assert!(files.open(path.clone()).is_none());
-        let limit = "🌱".repeat(2048);
-        for text in ["", "\u{feff}日本\r\næ\rc\nz", &limit] {
+        let ordinary = format!("\u{feff}{}", "Row 🌱\r\n".repeat(10 * 1024));
+        assert_eq!(ordinary.len(), 100 * 1024 + "\u{feff}".len());
+        let limit = "🌱".repeat(EDITABLE_LIMIT / "🌱".len());
+        for text in ["", "\u{feff}日本\r\næ\rc\nz", &ordinary, &limit] {
             (files.save_new)(&path, text)?;
             let Some(Opened::Editable(mut editor)) = files.open(path.clone()) else {
                 panic!("expected editable file")
@@ -105,12 +110,13 @@ mod tests {
             assert_eq!(fs::read(&path)?, text.as_bytes());
             fs::remove_file(&path)?;
         }
-        for bytes in [vec![0xff], vec![b'a'; 8193]] {
+        for (bytes, paged) in [(vec![0xff], false), (vec![b'a'; EDITABLE_LIMIT + 1], true)] {
             fs::File::create_new(&path)?.write_all(&bytes)?;
-            assert!(matches!(
-                files.open(path.clone()),
-                Some(Opened::ReadOnly(_))
-            ));
+            let Some(Opened::ReadOnly(reader)) = files.open(path.clone()) else {
+                panic!("expected read-only file")
+            };
+            assert_eq!(reader.present().navigation[1].activation.is_some(), paged);
+            drop(reader);
             fs::remove_file(&path)?;
         }
         Ok(())
@@ -129,6 +135,12 @@ mod tests {
             .join(format!("pell-update-{}", std::process::id()));
         let original = "\u{feff}港\r\n🌱\re\u{301}\n";
         fs::File::create_new(&path)?.write_all(original.as_bytes())?;
+        {
+            let disk = (files.checked.expect("checked adapter").probe)(&path)?;
+            let stored = disk.token::<save::Version>().expect("storage token");
+            assert_eq!(disk.text(), original);
+            assert!(std::ptr::eq(disk.text(), stored.text()));
+        }
         let Some(Opened::Editable(mut editor)) = files.open(path.clone()) else {
             panic!("expected editable file")
         };
@@ -367,8 +379,8 @@ mod tests {
         for (bytes, eligible) in [
             (vec![], true),
             ("\u{feff}".as_bytes().to_vec(), true),
-            (vec![b'a'; 8192], true),
-            (vec![b'a'; 8193], false),
+            (vec![b'a'; EDITABLE_LIMIT], true),
+            (vec![b'a'; EDITABLE_LIMIT + 1], false),
             (vec![0xff], false),
             (vec![0], false),
         ] {

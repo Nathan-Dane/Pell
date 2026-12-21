@@ -1,4 +1,4 @@
-use pell_actions::Session;
+use pell_actions::{EDITABLE_LIMIT, Session};
 use pell_views::{
     SAMPLE,
     presentation::{
@@ -105,7 +105,7 @@ fn enter_uses_the_opening_break_and_history_restores_exact_bytes() {
 fn bom_and_preedit_count_towards_the_limit_before_effect() {
     let (mut inspection, intent) = offer(BOM, "é");
     let mut editor = inspection.promote(intent).expect("editor");
-    let exact = "a".repeat(8192 - BOM.len() - "é".len());
+    let exact = "a".repeat(EDITABLE_LIMIT - BOM.len() - "é".len());
     let over = format!("{exact}x");
     let before = input(&editor);
     assert_eq!(
@@ -114,11 +114,11 @@ fn bom_and_preedit_count_towards_the_limit_before_effect() {
     );
     assert_eq!(input(&editor).text, "é");
     assert!(input(&editor).marked.is_none());
-    assert!(status(&editor).contains("8,192"));
+    assert!(status(&editor).contains("131,072"));
     editor
         .mark_source(&before, None, &exact, None)
         .expect("exact preedit");
-    assert_eq!(input(&editor).text.len() + BOM.len(), 8192);
+    assert_eq!(input(&editor).text.len() + BOM.len(), EDITABLE_LIMIT);
     assert!(editor.request_close().is_none());
     editor.unmark_source(&input(&editor)).expect("commit");
     let full = input(&editor);
@@ -126,7 +126,7 @@ fn bom_and_preedit_count_towards_the_limit_before_effect() {
         editor.insert_source(&full, None, "x"),
         Err(Rejection::TooLarge)
     );
-    assert!(status(&editor).contains("8,192"));
+    assert!(status(&editor).contains("131,072"));
     assert_eq!(input(&editor).text, full.text);
     editor
         .source_command(&full, SourceCommand::SelectAll)
@@ -189,11 +189,12 @@ fn paste_budget_counts_the_bom_and_credit_for_replaced_text() {
         .begin_clipboard(&input(&p), ClipboardCommand::Paste)
         .expect("start")
         .expect("read");
-    assert_eq!(request.byte_limit(), 8192 - 3 - 4);
+    let body_limit = EDITABLE_LIMIT - BOM.len();
+    assert_eq!(request.byte_limit(), body_limit - "🌱".len());
     assert_eq!(
         p.finish_clipboard(
             request,
-            pell_views::presentation::ClipboardReply::Read("x".repeat(8186))
+            pell_views::presentation::ClipboardReply::Read("x".repeat(body_limit - "🌱".len() + 1))
         ),
         Err(pell_views::presentation::CommandError::Rejected(
             Rejection::TooLarge
@@ -206,11 +207,11 @@ fn paste_budget_counts_the_bom_and_credit_for_replaced_text() {
         .begin_clipboard(&input(&p), ClipboardCommand::Paste)
         .expect("start")
         .expect("read");
-    assert_eq!(request.byte_limit(), 8189);
+    assert_eq!(request.byte_limit(), body_limit);
     p.finish_clipboard(
         request,
-        pell_views::presentation::ClipboardReply::Read("x".repeat(8189)),
+        pell_views::presentation::ClipboardReply::Read("x".repeat(body_limit)),
     )
     .expect("fits");
-    assert_eq!(p.draft().expect("draft").text().len(), 8192);
+    assert_eq!(p.draft().expect("draft").text().len(), EDITABLE_LIMIT);
 }

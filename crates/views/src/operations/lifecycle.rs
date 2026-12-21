@@ -54,6 +54,7 @@ pub enum PickerCompletion {
 
 #[must_use]
 pub enum FileCompletion {
+    Activate(usize),
     Failed,
     Opened(Opened),
     Saved,
@@ -127,18 +128,31 @@ impl FileLifecycle {
         }
     }
 
-    pub fn start_save(&mut self, source: FileSource<'_>) -> Option<FileJob> {
+    pub fn start_save(&mut self, source: FileSource<'_>) -> Result<FileJob, FileError> {
         if !matches!(self.phase, FilePhase::Idle | FilePhase::Menu) {
-            return None;
+            return Err(FileError::Stale);
         }
-        let FileSource::Document(presenter) = source else {
-            return None;
+        let presenter = source
+            .document()
+            .filter(|p| p.can_save())
+            .ok_or(FileError::Stale)?;
+        let path = presenter.destination().ok_or(FileError::Stale)?.to_owned();
+        let draft = match presenter.draft().map_err(FileError::capture) {
+            Ok(draft) => draft,
+            Err(FileError::Stale) => return Err(FileError::Stale),
+            Err(error) => {
+                self.generation = next_generation();
+                self.phase = FilePhase::Failed {
+                    kind: FileKind::Save,
+                    path: Some(path),
+                    error,
+                };
+                return Err(error);
+            }
         };
-        let draft = presenter.draft()?;
-        let path = draft.destination()?.to_owned();
-        let version = draft.version()?.clone();
+        let version = draft.version().ok_or(FileError::Stale)?.clone();
         let job = FileJob::replace(next_generation(), FileKind::Save, draft, path, version);
-        Some(self.start_job(job, FileKind::Save))
+        Ok(self.start_job(job, FileKind::Save))
     }
 
     pub fn confirm_replace(&mut self, source: FileSource<'_>) -> Option<FileJob> {
@@ -197,6 +211,10 @@ impl FileLifecycle {
         }
         match picker.picked(self.generation, source, selected) {
             Some(Ok(job)) => Some(PickerCompletion::Job(self.start_job(job, kind))),
+            Some(Err(error @ (FileError::Busy | FileError::Unavailable))) => {
+                self.restore_review(source, Some(error));
+                Some(PickerCompletion::Failed)
+            }
             Some(Err(error)) => {
                 self.review = None;
                 self.phase = FilePhase::Failed {
@@ -207,26 +225,37 @@ impl FileLifecycle {
                 Some(PickerCompletion::Failed)
             }
             None => {
-                self.phase = match &self.review {
-                    Some(review)
-                        if (review.can_replace() && source.accepts(&review.draft))
-                            || (!review.can_replace() && source.owns_session(&review.draft)) =>
-                    {
-                        FilePhase::Failed {
-                            kind: review.kind,
-                            path: Some(review.path.clone()),
-                            error: review.error(),
-                        }
-                    }
-                    _ => {
-                        self.review = None;
-                        FilePhase::Idle
-                    }
-                };
-                self.generation = next_generation();
+                self.restore_review(source, None);
                 None
             }
         }
+    }
+
+    fn restore_review(&mut self, source: FileSource<'_>, failure: Option<FileError>) {
+        self.generation = next_generation();
+        self.phase = match &self.review {
+            Some(review)
+                if (review.can_replace() && source.accepts(&review.draft))
+                    || (!review.can_replace() && source.owns_session(&review.draft)) =>
+            {
+                FilePhase::Failed {
+                    kind: review.kind,
+                    path: Some(review.path.clone()),
+                    error: failure.unwrap_or_else(|| review.error()),
+                }
+            }
+            _ => {
+                self.review = None;
+                match failure {
+                    Some(error) => FilePhase::Failed {
+                        kind: FileKind::SaveAs,
+                        path: None,
+                        error,
+                    },
+                    None => FilePhase::Idle,
+                }
+            }
+        };
     }
 
     /// Consume the matching delivery once, including a stale result for this
@@ -272,6 +301,7 @@ impl FileLifecycle {
             unreachable!("only accepted file work can deliver a result");
         };
         let completion = match result {
+            Ok(DeliveryOutcome::Activate(slot)) => Ok(FileCompletion::Activate(slot)),
             Ok(DeliveryOutcome::Finished(FileOutcome::Read(opened))) => {
                 Ok(FileCompletion::Opened(opened))
             }

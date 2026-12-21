@@ -1,5 +1,7 @@
-use super::{CommandError, Presenter, Rejection, SourceInput, en};
+use super::{CommandError, Presenter, Rejection, SourceCapture, en};
+use crate::source::Target;
 use pell_navigation::grapheme;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ClipboardCommand {
@@ -10,14 +12,15 @@ pub enum ClipboardCommand {
 
 /// A single-use capability tied to the exact pane, revision and selection.
 pub struct ClipboardRequest {
-    input: SourceInput,
+    target: Arc<Target>,
+    write: Option<String>,
     command: ClipboardCommand,
     limit: usize,
 }
 
 impl ClipboardRequest {
     pub fn write(&self) -> Option<&str> {
-        (self.command != ClipboardCommand::Paste).then(|| &self.input.text[self.input.selected()])
+        self.write.as_deref()
     }
 
     pub fn byte_limit(&self) -> usize {
@@ -42,7 +45,7 @@ fn ambiguous(text: &str) -> bool {
 impl Presenter {
     pub fn begin_clipboard(
         &mut self,
-        input: &SourceInput,
+        input: &SourceCapture,
         command: ClipboardCommand,
     ) -> Result<Option<ClipboardRequest>, CommandError> {
         let editor = self.checked_editor(input)?;
@@ -64,21 +67,25 @@ impl Presenter {
             return Err(CommandError::PartialGrapheme);
         }
         // Never trust the caller's public display fields as clipboard data.
-        let input = editor.input().ok_or(Rejection::Stale)?;
-        let retained = text.len_bytes() - input.selected().len();
-        let request = ClipboardRequest {
-            input,
+        let range = selection.range();
+        let retained = text.len_bytes() - range.len();
+        let write = if command == ClipboardCommand::Paste {
+            None
+        } else {
+            let mut value = String::with_capacity(range.len());
+            value.extend(text.chunks(range)?);
+            if ambiguous(&value) || value.contains('\0') {
+                editor.pane.message = Some(en::COPY_FAILED);
+                return Err(Rejection::InvalidRange.into());
+            }
+            Some(value)
+        };
+        Ok(Some(ClipboardRequest {
+            target: input.target.clone(),
+            write,
             command,
             limit: limit - retained,
-        };
-        if request
-            .write()
-            .is_some_and(|text| ambiguous(text) || text.contains('\0'))
-        {
-            editor.pane.message = Some(en::COPY_FAILED);
-            return Err(Rejection::InvalidRange.into());
-        }
-        Ok(Some(request))
+        }))
     }
 
     pub fn finish_clipboard(
@@ -87,7 +94,7 @@ impl Presenter {
         reply: ClipboardReply,
     ) -> Result<(), CommandError> {
         use ClipboardReply::*;
-        let editor = self.checked_editor(&request.input)?;
+        let editor = self.checked_target(&request.target)?;
         if editor.pane.composition.is_some() {
             return Err(CommandError::Composing);
         }
@@ -99,7 +106,7 @@ impl Presenter {
                 if value.len() > request.limit || !ambiguous(&value) =>
             {
                 return self
-                    .replace_source(&request.input, &value)
+                    .commit_source(&request.target, None, &value)
                     .map_err(Into::into);
             }
             (ClipboardCommand::Paste, TooLarge) => {
@@ -110,7 +117,7 @@ impl Presenter {
             (command, Written(value)) if request.write() == Some(value.as_str()) => {
                 editor.pane.message = None;
                 if command == ClipboardCommand::Cut {
-                    self.replace_source(&request.input, "")?;
+                    self.commit_source(&request.target, None, "")?;
                 }
                 return Ok(());
             }

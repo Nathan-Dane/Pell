@@ -383,7 +383,8 @@ fn centered_tabs_leave_drag_space_between_controls() {
 
 #[test]
 fn document_header_drags_beside_every_island_and_clears_native_buttons() {
-    for width in [430., 630., 630.25, 930., 1080., 5120.] {
+    use placement::{browser, panels};
+    for width in [430., 630., 630.25, 735., 930., 1080., 5120.] {
         let client = px(width);
         for caption in [
             Caption::System,
@@ -402,18 +403,17 @@ fn document_header_drags_beside_every_island_and_clears_native_buttons() {
                 (&[120.][..], 0., None),
                 (&[212., 185., 185.][..], 40., None),
                 (&[212.; 120][..], 43., None),
-                (&[120.][..], 0., Some(252.)),
-                (&[212., 185., 185.][..], 40., Some(252.)),
-                (&[212.; 120][..], 43., Some(252.)),
+                (&[120.][..], 0., Some(panels::MAX_WIDTH)),
+                (&[212., 185., 185.][..], 40., Some(panels::MAX_WIDTH)),
+                (&[212.; 120][..], 43., Some(panels::MAX_WIDTH)),
             ] {
-                let pane = placement::panels::fit(
-                    width,
-                    0.,
-                    docked,
-                    None,
-                    placement::panels::Side::Leading,
-                )
-                .editor;
+                // At 735 the widest dock leaves the narrowest pane.
+                let whole = panels::Bounds {
+                    start: 0.,
+                    end: width,
+                };
+                let pane =
+                    docked.map_or(whole, |saved| browser::place((width, 720.), 0., saved).pane);
                 let header = frame.document_header(client, pane, true, tabs, 0, overflow);
                 let trailing = header.trailing;
                 let islands = Islands {

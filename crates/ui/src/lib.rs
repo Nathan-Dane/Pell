@@ -301,7 +301,10 @@ impl Host {
                 let focus = focus.clone();
                 self.modal_press = None;
                 window.focus(&focus, cx);
-            } else if let Some(focus) = self.tab_list_fallback(window, cx) {
+            } else if let Some(focus) = self
+                .tab_list_fallback(cx)
+                .or_else(|| self.sidebar_fallback(window, cx))
+            {
                 window.focus(&focus, cx);
             } else if let Some(panel) = &self.panel {
                 window.focus(
@@ -314,10 +317,10 @@ impl Host {
                 );
             } else if let Some(dialog) = &self.dialog {
                 window.focus(&dialog.cancel, cx);
-            } else if let Some(focus) = self.hidden_tab_focus(window).or_else(|| {
-                let focused = window.focused(cx)?;
-                self.folded_focus(&focused)
-            }) {
+            } else if let Some(focus) = window
+                .focused(cx)
+                .and_then(|focused| self.header_fallback(&focused, window))
+            {
                 window.focus(&focus, cx);
             } else if let Some(Screen::Example(presenter)) = self.sessions.active()
                 && presenter.is_editable()
@@ -470,6 +473,9 @@ impl Render for Host {
                     cx.stop_propagation();
                     return;
                 }
+                if host.hold_popup_key(event, window, cx) {
+                    return;
+                }
                 if host.workspace.is_none()
                     && host.review.is_none()
                     && host.patterns.is_none()
@@ -554,6 +560,7 @@ impl Host {
         };
         // Decisions keep the header, and with it the title.
         let body = if self.files.is_some() {
+            let body = self.sidebar_backdrop(body, cx);
             self.desktop_header(body, p, controls, window, cx)
         } else {
             let chrome = self.chrome(window);
@@ -625,7 +632,7 @@ impl Host {
                 let new = session.new_note();
                 let generation = self.file_lifecycle.generation();
                 let menu = new.activation.filter(|_| {
-                    self.files.is_some() && !self.modal_open() && !self.file_in_flight()
+                    self.files.is_some() && !self.menu_open() && !self.file_in_flight()
                 });
                 let plus = div()
                     .id(inspection::action_id("inspection-new", page, generation))
@@ -672,7 +679,7 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.dialog.is_some() || self.modal_open() || self.showing_pattern() {
+        if self.dialog.is_some() || self.control_blocked(intent) || self.showing_pattern() {
             return;
         }
         if intent.is_new() {
@@ -735,7 +742,11 @@ impl Host {
         icon: Option<Icon>,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        if self.modal_open() {
+        let blocked = match item.activation {
+            Some(intent) => self.control_blocked(intent),
+            None => self.modal_open(),
+        };
+        if blocked {
             let enabled = item.activation.take().is_some();
             if let Some(icon) = icon {
                 let face = button(false, cx, p, item.id, item.label, ButtonKind::Disabled);

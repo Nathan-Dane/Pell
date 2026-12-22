@@ -163,14 +163,7 @@ pub fn pick_file(
 ) -> impl Future<Output = Result<Option<std::path::PathBuf>, PickerFailed>> + use<> {
     let save_rx =
         save.then(|| cx.prompt_for_new_path(&std::env::home_dir().unwrap_or_default(), None));
-    let open_rx = (!save).then(|| {
-        cx.prompt_for_paths(gpui::PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: None,
-        })
-    });
+    let open = (!save).then(|| pick_existing(cx, false));
     async move {
         if let Some(rx) = save_rx {
             return rx
@@ -178,8 +171,29 @@ pub fn pick_file(
                 .map_err(|_| PickerFailed)?
                 .map_err(|_| PickerFailed);
         }
-        match open_rx
-            .ok_or(PickerFailed)?
+        open.ok_or(PickerFailed)?.await
+    }
+}
+
+/// Like [`pick_file`], for one existing folder.
+pub fn pick_folder(
+    cx: &App,
+) -> impl Future<Output = Result<Option<std::path::PathBuf>, PickerFailed>> + use<> {
+    pick_existing(cx, true)
+}
+
+fn pick_existing(
+    cx: &App,
+    folder: bool,
+) -> impl Future<Output = Result<Option<std::path::PathBuf>, PickerFailed>> + use<> {
+    let paths = cx.prompt_for_paths(gpui::PathPromptOptions {
+        files: !folder,
+        directories: folder,
+        multiple: false,
+        prompt: None,
+    });
+    async move {
+        match paths
             .await
             .map_err(|_| PickerFailed)?
             .map_err(|_| PickerFailed)?

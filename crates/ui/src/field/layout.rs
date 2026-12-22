@@ -6,7 +6,6 @@ use gpui::{
 use pell_views::presentation::field::Projection;
 use std::ops::Range;
 
-const FONT_SIZE: Pixels = px(14.);
 const LINE_HEIGHT: Pixels = px(20.);
 
 pub(super) struct Layout {
@@ -25,10 +24,10 @@ impl Layout {
         window: &Window,
     ) -> Self {
         let run = style.to_run(input.text.len());
-        let line =
-            window
-                .text_system()
-                .shape_line(input.text.clone().into(), FONT_SIZE, &[run], None);
+        let size = style.font_size.to_pixels(window.rem_size());
+        let line = window
+            .text_system()
+            .shape_line(input.text.clone().into(), size, &[run], None);
         let head = line.x_for_index(input.selection.head.byte);
         let usable = (bounds.size.width - px(2.)).max(px(0.));
         let offset = offset

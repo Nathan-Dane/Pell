@@ -415,8 +415,10 @@ fn at(byte: usize) -> Anchor {
 }
 
 impl Host {
+    /// Focus the text, or Files while it covers the text.
     pub(super) fn focus_editor(&self, window: &mut Window, cx: &mut Context<Self>) {
-        self.focus_control(&self.editor.focus, window, cx);
+        let cover = self.cover_focus(cx);
+        self.focus_control(cover.as_ref().unwrap_or(&self.editor.focus), window, cx);
     }
 
     pub(super) fn end_input(&mut self, _: &mut Window, cx: &mut Context<Self>) {

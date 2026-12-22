@@ -1,10 +1,11 @@
 use super::*;
 use crate::tests::contrast;
 
-const ROLES: [SurfaceRole; 14] = [
+const ROLES: [SurfaceRole; 15] = [
     SurfaceRole::Window,
     SurfaceRole::Island,
     SurfaceRole::Space,
+    SurfaceRole::SpaceSheet,
     SurfaceRole::Panel,
     SurfaceRole::Dock(DockSide::Right),
     SurfaceRole::Sheet,
@@ -24,6 +25,7 @@ fn samples_backdrop(role: SurfaceRole) -> bool {
         SurfaceRole::Window
             | SurfaceRole::Island
             | SurfaceRole::Space
+            | SurfaceRole::SpaceSheet
             | SurfaceRole::Panel
             | SurfaceRole::Dock(_)
             | SurfaceRole::Sheet
@@ -360,6 +362,7 @@ fn solid_fallback_uses_the_effective_fills_and_sizes() {
         (Window, 0., 0., 0xeef1f6, 0x1b1f27),
         (Island, 12., 4., 0xffffff, 0x333a46),
         (Space, 12., 5., 0xf6f7f8, 0x2d343f),
+        (SpaceSheet, 12., 5., 0xf7f9fd, 0x2c333e),
         (Dock(DockSide::Left), 0., 12., 0xf8faff, 0x202630),
         (Sheet, 0., 12., 0xf8faff, 0x2b323e),
         (Popup, 12., 12., 0xf8faff, 0x2b323e),
@@ -394,6 +397,12 @@ fn translucent_backdrops_keep_the_window_glass_and_frost_distinct() {
         (SurfaceRole::Window, Color::new(0xf6f8fb, 0.77), 30., 0.78),
         (SurfaceRole::Island, Color::new(0xffffff, 0.68), 14., 0.90),
         (SurfaceRole::Panel, Color::new(0xf9fafc, 0.61), 20., 0.90),
+        (
+            SurfaceRole::SpaceSheet,
+            Color::new(0xf7fafd, 0.83),
+            20.,
+            0.90,
+        ),
         (SurfaceRole::Menu, Color::new(0xf6f8fb, 0.76), 24., 0.85),
         (SurfaceRole::Popup, Color::new(0xf6f8fb, 0.87), 24., 0.85),
         (SurfaceRole::Sheet, Color::new(0xf6f8fb, 0.87), 24., 0.85),
@@ -502,14 +511,54 @@ fn the_sidebar_changes_only_the_tint_and_inset_of_an_island() {
                 island
             );
             assert_eq!(space.geometry.radius, island.geometry.radius);
+            let sheet = theme.surface(SurfaceRole::SpaceSheet);
+            assert_ne!(sheet.fill, space.fill);
+            assert_eq!(
+                SurfaceRecipe {
+                    fill: space.fill,
+                    ..sheet
+                },
+                space
+            );
             if borders == BorderPolicy::HighContrast {
                 let edge = space.border.expect("high contrast edge");
                 assert_eq!(edge.color, Color::opaque(theme.palette().ink));
             }
             // The filter and hovered rows share this wash over the sidebar.
-            let wash = composite(theme.control(ControlRole::Quiet).hover, space.fill.rgb);
-            contrast(theme.palette().quiet, wash, 4.5);
-            contrast(theme.palette().ink, wash, 4.5);
+            for face in [space, sheet] {
+                let wash = composite(theme.control(ControlRole::Quiet).hover, face.fill.rgb);
+                contrast(theme.palette().quiet, wash, 4.5);
+                contrast(theme.palette().ink, wash, 4.5);
+            }
+        }
+    }
+}
+
+#[test]
+fn files_secondary_is_its_own_dark_tone_and_stays_readable() {
+    for (scheme, secondary, quiet) in [
+        (ColorScheme::Light, 0x4c5d76, 0x4c5d76),
+        (ColorScheme::Dark, 0xc1cde0, 0xb8c6dc),
+    ] {
+        let theme = Theme {
+            scheme,
+            ..Theme::default()
+        };
+        assert_eq!(theme.files_secondary(), Color::opaque(secondary));
+        // Quiet text everywhere else keeps its tone.
+        assert_eq!(theme.palette().quiet, quiet);
+        let row = theme.control(ControlRole::Quiet);
+        for role in [
+            SurfaceRole::Space,
+            SurfaceRole::SpaceSheet,
+            SurfaceRole::Menu,
+        ] {
+            let rest = theme.surface(role).fill.rgb;
+            for state in [row.fill, row.hover] {
+                contrast(secondary, composite(state, rest), 4.5);
+            }
+            // Only icons use it on a pressed row. The name there is in ink.
+            contrast(secondary, composite(row.pressed, rest), 3.);
         }
     }
 }
@@ -522,7 +571,11 @@ fn list_details_and_scroll_indicators_stay_visible_in_both_themes() {
             ..Theme::default()
         };
         let row = theme.control(ControlRole::Quiet);
-        for role in [SurfaceRole::Space, SurfaceRole::Menu] {
+        for role in [
+            SurfaceRole::Space,
+            SurfaceRole::SpaceSheet,
+            SurfaceRole::Menu,
+        ] {
             let rest = theme.surface(role).fill.rgb;
             for state in [row.fill, row.hover, row.pressed] {
                 contrast(theme.file_row_detail().rgb, composite(state, rest), 4.5);

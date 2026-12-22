@@ -107,6 +107,8 @@ pub enum SurfaceRole {
     Island,
     /// The inset sidebar. Quieter than an island, with the same edge and shadow.
     Space,
+    /// The sidebar while it covers the document. It keeps the edge and shadow.
+    SpaceSheet,
     /// Flush left-hand panel. Use Dock to choose the side explicitly.
     Panel,
     Dock(DockSide),
@@ -360,7 +362,7 @@ impl Theme {
                 Some(BorderRole::Surface),
                 Elevation::Island,
             ),
-            Space => (
+            Space | SpaceSheet => (
                 self.shape.surface_radius,
                 SPACE_INSET,
                 Some(BorderRole::Surface),
@@ -410,7 +412,7 @@ impl Theme {
         let border_placement = match role {
             Panel => BorderPlacement::DockRule(DockSide::Left),
             Dock(side) => BorderPlacement::DockRule(side),
-            Island | Space | Sheet | Popup | Menu | Dialog => BorderPlacement::Outside,
+            Island | Space | SpaceSheet | Sheet | Popup | Menu | Dialog => BorderPlacement::Outside,
             _ => BorderPlacement::Inset,
         };
         let border = match (self.borders, role) {
@@ -473,6 +475,15 @@ impl Theme {
     /// button. Both need the same pressed-state contrast as file details.
     pub fn blurred_island_detail(self) -> Color {
         self.file_row_detail()
+    }
+
+    /// Icons, hints and captions in Files. Its dark surfaces use a lighter tone
+    /// than quiet text elsewhere.
+    pub fn files_secondary(self) -> Color {
+        Color::opaque(match self.scheme {
+            ColorScheme::Light => self.palette().quiet,
+            ColorScheme::Dark => 0xc1cde0,
+        })
     }
 
     pub fn selected_tab_foreground(self) -> Color {
@@ -542,6 +553,8 @@ impl Theme {
             (Dark, Island) => (0x333a46, 0.885, 0x333a46, 14., 0.90),
             (Light, Space) => (0xf6f7f8, 0.68, 0xf6f7f8, 14., 0.90),
             (Dark, Space) => (0x2d343f, 0.885, 0x2d343f, 14., 0.90),
+            (Light, SpaceSheet) => (0xf7fafd, 0.83, 0xf7f9fd, 20., 0.90),
+            (Dark, SpaceSheet) => (0x2c333e, 0.96, 0x2c333e, 20., 0.90),
             (Light, Panel | Dock(_)) => (0xf9fafc, 0.61, 0xf8faff, 20., 0.90),
             (Dark, Panel | Dock(_)) => (0x202630, 214. / 255., 0x202630, 20., 0.90),
             (Light, Menu) => (0xf6f8fb, 0.76, 0xf8faff, 24., 0.85),

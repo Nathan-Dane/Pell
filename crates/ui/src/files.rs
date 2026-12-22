@@ -1,14 +1,10 @@
 //! Writes run one at a time. Reads continue in the background.
-mod glyph;
+pub(super) mod glyph;
 pub(super) fn folder_icon(ink: u32) -> impl gpui::IntoElement {
     glyph::Glyph::Folder.element(18., ink)
 }
 pub(super) fn note_icon(ink: u32) -> impl gpui::IntoElement {
     glyph::Glyph::Note.element(ICON_SIZES[0], ink)
-}
-/// The magnifier in front of a name filter.
-pub(super) fn filter_icon(ink: u32) -> impl gpui::IntoElement {
-    glyph::Glyph::Filter.element(14., ink)
 }
 mod placement;
 mod review;
@@ -695,15 +691,15 @@ impl Host {
             window.draw(cx).clear(cx);
             let _ = host.update(cx, |host, cx| {
                 if host.file_lifecycle.generation() != generation
-                    || host.modal_open()
+                    || host.menu_open()
                     || host.dialog.is_some()
                 {
                     return;
                 }
                 if focus.is_rendered(window) {
                     host.focus_control(&focus, window, cx);
-                } else if let Some(more) = host.folded_focus(&focus) {
-                    host.focus_control(&more, window, cx);
+                } else if let Some(control) = host.header_fallback(&focus, window) {
+                    host.focus_control(&control, window, cx);
                 } else if let Some(Screen::Example(presenter)) = host.sessions.active() {
                     let view = presenter.present();
                     host.focus_document(&view, None, window, cx);

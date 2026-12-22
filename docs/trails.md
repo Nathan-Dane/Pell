@@ -10,6 +10,7 @@ Read [AGENTS.md](../AGENTS.md) for workflow rules and
 | Wrong tab, heading, or startup file | [Window and tabs](#window-and-tabs) |
 | Unexpected read-only mode, raw bytes or format label | [Open and inspect](#open-and-inspect) |
 | Missing folder entries, followed links or a listing that looks complete too early | [List a folder](#list-a-folder) |
+| Lost folder rows, focus or filter matches, or a folder that never loads | [Browse a folder tree](#browse-a-folder-tree) |
 | Wrong caret, composition, selection or pasted text | [Input and clipboard](#input-and-clipboard) |
 | Undo, stale commands, corrupted chunks or retained memory | [Edits and history](#edits-and-history) |
 | Wrong counts, file size, encoding or Modified indicator | [Status and saved state](#status-and-saved-state) |
@@ -136,8 +137,9 @@ a scalar crossing a read boundary and a file one byte over the limit.
 
 ## List a folder
 
-Reading one level of a real folder is separate from the tree that will show
-it. The desktop does not call this code yet.
+Reading one level of a real folder is separate from the
+[tree](#browse-a-folder-tree) built from it. The desktop does not call this code
+yet.
 
 1. [Listing](../crates/storage/src/listing.rs) starts from a `Root`, the
    location the user chose. If an unchanged folder is refused, start at
@@ -157,6 +159,34 @@ cancellation and failure. Run `cargo test --locked -p pell-storage --test listin
 for real folders, link loops, denied access and folders exchanged for links.
 On Windows run `cargo test --locked -p pell-file-metadata folder` for native
 record parsing and folder identity.
+
+## Browse a folder tree
+
+Each window browses one picked folder. The model and its background jobs exist,
+but the desktop does not show the tree or open files from it yet. `Tree` in
+[shell](../crates/views/src/presentation/shell.rs) is a different model that only
+its own tests fill.
+
+1. [Actions](../crates/actions/src/browse.rs) hides storage behind `BrowseRoot`.
+   Start here if an error has the wrong kind or a native name is refused.
+   `ListedFile` names a file for a later checked Open and permits nothing itself.
+2. [Browser](../crates/views/src/window/browser.rs) owns the picker, location,
+   filter and job limits. If a folder never loads, check that the host delivers
+   every reply, then follow `next_job`. If a late reply changes something, start
+   at `deliver`.
+3. [Tree](../crates/views/src/window/browser/tree.rs) keeps folders, focus and
+   the displayed rows. `install` replaces a listing and repairs focus. Keys that
+   survive a refresh come from `arrange` in
+   [listing](../crates/views/src/window/browser/listing.rs).
+4. [Work](../crates/views/src/window/browser/work.rs) runs on a worker. `read`
+   takes one batch and `matches` applies the filter. The
+   [row types](../crates/views/src/presentation/sidebar.rs) are what a view draws.
+
+Run `cargo test --locked -p pell-actions --test browse` for real folders, links and
+a replaced root. Run `cargo test --locked -p pell-views --test sidebar` for late
+replies, refresh, limits, filtering and keyboard movement in scripted folders. Run
+`cargo test --locked -p pell-views --lib browser` for a very deep tree on a small
+stack and for a filter cancelled partway.
 
 ## Input and clipboard
 

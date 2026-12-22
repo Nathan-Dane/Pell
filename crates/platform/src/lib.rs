@@ -1,4 +1,7 @@
 //! Shared native window lifecycle for the desktop and component gallery.
+mod materials;
+pub use materials::{MaterialCapabilities, WindowMaterials};
+
 use gpui::{
     App, AppContext, Bounds, Context, Render, TitlebarOptions, Window, WindowBounds, WindowOptions,
     px, size,

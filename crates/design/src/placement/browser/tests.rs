@@ -74,26 +74,71 @@ fn panel_widths_are_whole_pixels() {
     ] {
         assert_eq!(limits(client, saved).width, reserved, "{client}");
     }
-    let limits = limits(1080., DEFAULT_WIDTH);
-    assert_eq!(limits.request(300.5), Some(301.));
-    assert_eq!(limits.request(274.4), None);
+    assert_eq!(resize(DEFAULT_WIDTH, 300.5), Some(301.));
+    assert_eq!(resize(DEFAULT_WIDTH, 274.4), None);
 }
 
 #[test]
-fn resizing_a_dock_or_sheet_saves_only_a_visible_change() {
+fn a_window_that_narrows_on_its_own_keeps_the_saved_width() {
+    let shown = [1080., 735., 734., 430., 1080.].map(|client| limits(client, MAX_WIDTH).width);
+    assert_eq!(shown, [420., 330., 420., 365., 420.]);
+}
+
+#[test]
+fn resize_limits_follow_the_window() {
     for (client, max) in [(430., 365.), (734., 420.), (735., 330.), (1080., 420.)] {
         let limits = limits(client, DEFAULT_WIDTH);
         assert_eq!((limits.width, limits.max), (DEFAULT_WIDTH, max));
-        assert_eq!(limits.request(0.), Some(MIN_WIDTH));
-        assert_eq!(limits.request(DEFAULT_WIDTH), None);
-        // The choice survives in full even where the window shows less.
-        assert_eq!(limits.request(f32::MAX), Some(MAX_WIDTH));
     }
-    // Pushing against the window's limit keeps the wider saved width.
-    let narrowed = limits(735., MAX_WIDTH);
-    assert_eq!(narrowed.width, 330.);
-    assert_eq!(narrowed.request(narrowed.width + RESIZE_STEP), None);
-    assert_eq!(narrowed.request(narrowed.width - RESIZE_STEP), Some(318.));
+}
+
+#[test]
+fn a_key_steps_from_the_visible_edge_even_when_it_cannot_move() {
+    // A dock, then a sheet. Both show less than the saved width.
+    for (client, visible, right, left) in [(735., 330., 342., 318.), (430., 365., 377., 353.)] {
+        let shown = limits(client, MAX_WIDTH).width;
+        assert_eq!(shown, visible);
+        assert_eq!(resize(MAX_WIDTH, shown + RESIZE_STEP), Some(right));
+        assert_eq!(limits(client, right).width, visible);
+        assert_eq!(limits(1080., right).width, right);
+        // Repeating the key has nothing more to save.
+        assert_eq!(resize(right, shown + RESIZE_STEP), None);
+
+        assert_eq!(resize(MAX_WIDTH, shown - RESIZE_STEP), Some(left));
+        assert_eq!(limits(client, left).width, left);
+    }
+    assert_eq!(resize(MAX_WIDTH, MAX_WIDTH + RESIZE_STEP), None);
+    assert_eq!(resize(MIN_WIDTH, MIN_WIDTH - RESIZE_STEP), None);
+}
+
+#[test]
+fn a_drag_is_measured_from_where_the_visible_edge_began() {
+    for (client, start) in [(735., 330.), (430., 365.)] {
+        let shown = limits(client, MAX_WIDTH).width;
+        assert_eq!(shown, start);
+        let mut saved = MAX_WIDTH;
+        for (moved, width) in [
+            // Movement along the edge saves what is visible.
+            (0., start),
+            (20.4, start + 20.),
+            (500., MAX_WIDTH),
+            (-20.4, start - 20.),
+            (-500., MIN_WIDTH),
+        ] {
+            assert_eq!(resize(saved, shown + moved), Some(width));
+            assert_eq!(resize(width, shown + moved), None);
+            saved = width;
+        }
+    }
+}
+
+#[test]
+fn reset_saves_the_default_once() {
+    for client in [430., 735., 1080.] {
+        assert_eq!(resize(MAX_WIDTH, DEFAULT_WIDTH), Some(DEFAULT_WIDTH));
+        assert_eq!(limits(client, DEFAULT_WIDTH).width, DEFAULT_WIDTH);
+    }
+    assert_eq!(resize(DEFAULT_WIDTH, DEFAULT_WIDTH), None);
 }
 
 #[test]

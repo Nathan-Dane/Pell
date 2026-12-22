@@ -138,13 +138,14 @@ pub fn limits(client_width: f32, saved: f32) -> Limits {
     }
 }
 
-impl Limits {
-    /// The width to save, or none if the visible edge would not move. It can
-    /// exceed `max`, which returns the rest of the width in a wider window.
-    pub fn request(self, width: f32) -> Option<f32> {
-        let saved = whole_width(width);
-        (saved.min(self.max) != self.width).then_some(saved)
-    }
+/// The width to save for a drag, key or reset, or none if it is already saved.
+/// Measure a drag or key step from the visible [`Limits::width`] and a drag's
+/// movement from where it began. The result can exceed [`Limits::max`], and a
+/// wider window then shows the rest. A window that narrows on its own never
+/// calls this, so the saved width returns with the space.
+pub fn resize(saved: f32, requested: f32) -> Option<f32> {
+    let width = whole_width(requested);
+    (width != saved).then_some(width)
 }
 
 fn docks(client: f32) -> bool {

@@ -633,7 +633,7 @@ impl Host {
             );
         }
         if let Some(files) = self.files
-            && let Some(source) = self.sessions.file_source()
+            && let source = self.sessions.file_source()
             && let Some(picker) = self.file_lifecycle.start_picker(FileKind::Open, source)
             && let Some(PickerCompletion::Job(job)) =
                 self.file_lifecycle
@@ -655,9 +655,7 @@ impl Host {
         self.hide_desktop_menu(window, cx);
         match action {
             Action::Command(cmd) => {
-                if let Some(target) = self.file_target() {
-                    self.run_file(target, cmd, window, cx);
-                }
+                self.run_file(self.file_target(), cmd, window, cx);
                 return;
             }
             Action::Open(path) => {
@@ -2041,11 +2039,11 @@ mod tests {
         let mut flow = FileLifecycle::default();
         flow.open_menu();
         let picker = flow
-            .start_picker(FileKind::SaveAs, sessions.file_source().expect("source"))
+            .start_picker(FileKind::SaveAs, sessions.file_source())
             .expect("picker");
         let Some(PickerCompletion::Job(job)) = flow.picked(
             picker,
-            sessions.file_source().expect("source"),
+            sessions.file_source(),
             Ok::<_, ()>(Some(path.clone())),
         ) else {
             panic!("save job")

@@ -47,7 +47,8 @@ impl<T> Workspace<T> {
     }
 
     /// None discards a foreign or abandoned result. A recheck retains its
-    /// slot and focus eligibility until the final delivery.
+    /// slot and focus eligibility until the final delivery. Without an active
+    /// item the first result to arrive takes focus, whichever was asked last.
     pub fn resolve_open(&mut self, generation: u64, recheck: bool) -> Option<bool> {
         let active = self.active_id();
         let jobs = &mut self.jobs;
@@ -55,7 +56,9 @@ impl<T> Workspace<T> {
             jobs.abandoned.retain(|key| *key != generation);
             return None;
         };
-        let focus = jobs.focus == Some((generation, active));
+        // No item closes while a read is pending, so this one began without
+        // an item too. Anything that arrives first ends its claim.
+        let focus = active.is_none() || jobs.focus == Some((generation, active));
         if !recheck {
             jobs.pending.swap_remove(index);
             if focus {

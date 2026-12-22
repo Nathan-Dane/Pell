@@ -71,10 +71,10 @@ impl WindowSessions {
         if !flow.working_on(&job, write.kind) {
             return Err(FileError::Stale);
         }
-        let (Some(owner), Some(source)) = (self.active_id(), self.file_source()) else {
+        let Some(owner) = self.active_id() else {
             return Err(flow.refuse(FileError::Stale));
         };
-        if !source.accepts(&write.draft) {
+        if !self.file_source().accepts(&write.draft) {
             return Err(flow.refuse(FileError::Stale));
         }
         if self.holds_review(owner) || !self.workspace.reserve_write(job.id) {
@@ -123,10 +123,7 @@ impl WindowSessions {
         let JobOperation::Read(source) = job.operation else {
             return Err(FileError::Stale);
         };
-        if self
-            .file_source()
-            .is_none_or(|current| !source.matches(current))
-        {
+        if !source.matches(self.file_source()) {
             return Err(flow.refuse(FileError::Stale));
         }
         if !self.workspace.reserve_open(job.id) {
@@ -169,10 +166,7 @@ impl WindowSessions {
                 loaded,
             });
         }
-        let focus = focus
-            && self
-                .file_source()
-                .is_some_and(|current| request.source.matches(current));
+        let focus = focus && request.source.unchanged(self.file_source());
         match outcome {
             Ok(ReadOutcome::Opened(opened)) => OpenResult::Opened(opened, focus),
             Ok(ReadOutcome::Activate(target)) => OpenResult::Activate(target, focus),

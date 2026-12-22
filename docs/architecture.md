@@ -171,7 +171,8 @@ the close sequence. Each desktop item contains an editor with its own session
 or a read-only inspection. Switching changes which item receives native input.
 Closing the last item leaves none active, and the kit then closes the window.
 Callers handle the missing item instead of assuming one, and never keep a blank
-document in its place. File commands and saves refuse without an active item.
+document in its place. File commands then name an explicit empty source, which
+allows only New and Open. Saves refuse without an active item.
 The first item added to an empty workspace becomes active, even in the background.
 Moving a tab names two open identities. The workspace refuses a retired one or
 a move during a close, and keeps the active item and pending jobs unchanged.
@@ -190,6 +191,10 @@ path still reaches the version check, even if a peer is offline.
 
 Actions tracks up to eight accepted Opens per workspace. Each has a separate generation. Only
 the latest request can take focus, and only while its source is still current.
+With no active item, the first result to arrive takes focus and later ones stay
+in the background. A picker opened then stays valid if a document arrives first.
+Before a picker reply changes anything, the host asks `FileLifecycle::awaits`
+whether its generation and kind are still current.
 If the set of file bindings changes before delivery, the worker checks the
 current paths and held versions again before installing any loaded session.
 A competing match activates the existing owner or leaves it parked.

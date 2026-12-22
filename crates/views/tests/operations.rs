@@ -173,6 +173,66 @@ fn desktop_file_triggers_group_commands_and_keep_save_as_reachable() {
 }
 
 #[test]
+fn an_empty_window_offers_only_new_and_open_for_its_own_target() {
+    use pell_views::operations::FileCommand;
+    let empty = FileSource::Empty;
+    let panel = Panel(1, None);
+    for scope in [Background, panel] {
+        let target = empty.target(scope);
+        assert_eq!(
+            FileCommand::ALL.map(|command| target.allows(command, empty, scope)),
+            [true, true, false, false]
+        );
+        assert!(!target.allows(Open, empty, Panel(2, None)));
+        assert!(!target.allows(Open, empty, Busy));
+        for visible in [true, false] {
+            assert_eq!(
+                FileMenu::leading(visible)
+                    .commands(target, empty, scope)
+                    .collect::<Vec<_>>(),
+                [New, Open]
+            );
+        }
+        assert!(
+            FileMenu::File
+                .commands(target, empty, scope)
+                .next()
+                .is_none()
+        );
+    }
+
+    // A target never crosses between a document and the empty window.
+    let mut p = note("original");
+    let inspection = (FILES.inspect)("first".into());
+    for source in [Document(&p), FileSource::Inspection(&inspection)] {
+        for command in [New, Open] {
+            assert!(source.target(panel).allows(command, source, panel));
+            assert!(!source.target(panel).allows(command, empty, panel));
+            assert!(!empty.target(panel).allows(command, source, panel));
+        }
+    }
+
+    // A pending request has no origin either, but it is not an empty window.
+    let request = open(&mut p).request();
+    for scope in [Confirmation(request), Panel(1, Some(request)), Busy] {
+        for target in [empty.target(scope), Document(&p).target(scope)] {
+            assert!(
+                FileCommand::ALL
+                    .iter()
+                    .all(|&c| !target.allows(c, empty, scope))
+            );
+        }
+    }
+    assert!(
+        !Document(&p)
+            .target(Background)
+            .allows(Open, empty, Background)
+    );
+    assert!(Picker::start(1, empty, true).is_none());
+    assert!(Picker::start(1, empty, false).is_some());
+}
+
+#[test]
 fn file_details_expose_saved_destination_and_modified_state() {
     let blank = Presenter::untitled();
     let draft = blank.file_details().expect("blank draft identity");

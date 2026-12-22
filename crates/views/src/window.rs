@@ -78,9 +78,9 @@ impl WindowSessions {
     pub fn active_id(&self) -> Option<OpenId> {
         self.workspace.active_id()
     }
-    /// File commands act on the active document. Without one there is no source.
-    pub fn file_source(&self) -> Option<FileSource<'_>> {
-        self.active().map(Screen::file_source)
+    /// File commands act on the active document, or on the empty window.
+    pub fn file_source(&self) -> FileSource<'_> {
+        self.active().map_or(FileSource::Empty, Screen::file_source)
     }
     pub fn active_index(&self) -> usize {
         self.workspace.active_index()

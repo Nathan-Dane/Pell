@@ -198,6 +198,13 @@ impl FileLifecycle {
         Some(picker)
     }
 
+    /// Whether the window still waits for this exact picker. A host checks it
+    /// before a reply can change the phase, a panel or focus.
+    pub fn awaits(&self, picker: &Picker) -> bool {
+        picker.id == self.generation
+            && matches!(self.phase, FilePhase::Picking(kind) if kind == picker.kind())
+    }
+
     /// Resolve the current picker. Cancellation restores a review only if its
     /// prior baseline still belongs to the underlying session.
     pub fn picked<E>(
@@ -206,12 +213,10 @@ impl FileLifecycle {
         source: FileSource<'_>,
         selected: Result<Option<PathBuf>, E>,
     ) -> Option<PickerCompletion> {
-        let FilePhase::Picking(kind) = self.phase else {
-            return None;
-        };
-        if picker.id != self.generation || picker.kind() != kind {
+        if !self.awaits(&picker) {
             return None;
         }
+        let kind = picker.kind();
         match picker.picked(self.generation, source, selected) {
             Some(Ok(job)) => Some(PickerCompletion::Job(self.start_job(job, kind))),
             Some(Err(error @ (FileError::Busy | FileError::Unavailable))) => {

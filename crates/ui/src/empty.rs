@@ -36,7 +36,7 @@ impl PickerReturn {
 }
 
 /// Center the buttons, moving down only for messages that would cover them.
-fn button_top(height: f32, messages: f32) -> f32 {
+pub(super) fn button_top(height: f32, messages: f32) -> f32 {
     let center = (height - CONTROL_HEIGHT) / 2.;
     let lowest = height - CONTROL_HEIGHT - CLEAR;
     center.max(messages + CLEAR).min(lowest)

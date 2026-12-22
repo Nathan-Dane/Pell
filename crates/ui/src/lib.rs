@@ -230,7 +230,7 @@ struct Host {
     panel: Option<files::Panel>,
     file_failure: Option<&'static str>,
     /// A named background failure survives automatic tab activation.
-    file_notice: Option<gpui::SharedString>,
+    file_notice: Option<frame::FileNotice>,
     /// An action was refused while file work is pending.
     file_hold: bool,
     file_lifecycle: pell_views::operations::FileLifecycle,

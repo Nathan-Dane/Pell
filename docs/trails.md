@@ -57,6 +57,9 @@ history and viewport without accepting input meant for the previous tab.
    messages. `show_empty_window` in the desktop host mounts it after the last
    tab closes. If a picker's answer disturbs a document that arrived behind it,
    start at `PickerReturn` there and run `cargo test -p pell-ui --lib empty`.
+   `CloseRoute` in the desktop host decides what the close shortcut ends. If a
+   long file name hides a message or a button, start at
+   [notice](../crates/ui/src/frame/notice.rs) and run `cargo test -p pell-ui --lib notice`.
 5. [Shell projections](../crates/views/src/presentation/shell.rs) qualify duplicate
    tab names and filter supplied listings. Run
    `cargo test -p pell-views --lib presentation::shell` for names and stale row targets.

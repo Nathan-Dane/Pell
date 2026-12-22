@@ -1,5 +1,6 @@
 mod interaction;
 mod note;
+mod notice;
 pub(super) mod status;
 
 pub(super) use super::viewport::{CLEAR, Insets};
@@ -11,6 +12,7 @@ use gpui::{
 };
 pub(super) use interaction::{AccessibleFocus, Press, document_button};
 pub(super) use note::NoteFocus;
+pub(super) use notice::FileNotice;
 use pell_design::appearance::SurfaceRole;
 use pell_design::placement;
 pub(super) use pell_design::placement::{GROUP, TOP};
@@ -61,8 +63,13 @@ pub(super) fn passive_clearance(
     (caption.bottom() + px(4.) - visible_top).max(px(0.))
 }
 
+/// Where file messages begin, below the header and any native buttons.
+pub(super) fn notices_top(depth: Pixels) -> Pixels {
+    depth.max(px(TOP + GROUP)) + px(CLEAR)
+}
+
 impl Host {
-    /// Messages about files, most urgent first.
+    /// Messages about files, most urgent first, with every name in full.
     pub(super) fn file_messages(
         &self,
         progress: Option<&'static str>,
@@ -70,7 +77,10 @@ impl Host {
         [
             ("disk-warning", self.disk_warning().map(Into::into)),
             ("file-failure", self.file_failure.map(Into::into)),
-            ("other-file", self.file_notice.clone()),
+            (
+                "other-file",
+                self.file_notice.as_ref().map(FileNotice::full),
+            ),
             ("file-hold", self.hold_feedback().map(Into::into)),
             ("file-progress", progress.map(Into::into)),
         ]
@@ -79,6 +89,7 @@ impl Host {
     }
 
     /// Stack file messages below the header and clear the text beneath them.
+    /// A long name is shortened on screen, so that it cannot hide its reason.
     pub(super) fn file_notices(
         &self,
         p: Palette,
@@ -88,10 +99,12 @@ impl Host {
         window: &Window,
         mut clear_top: impl FnMut(Pixels),
     ) -> Vec<Stateful<Div>> {
-        let mut top = depth.max(px(TOP + GROUP)) + px(CLEAR);
+        let mut top = notices_top(depth);
         self.file_messages(progress)
             .map(|(id, message)| {
-                let (bottom, notice) = status::file_notice(window, p, id, message, top, pane_width);
+                let named = self.file_notice.as_ref().filter(|_| id == "other-file");
+                let (bottom, notice) =
+                    status::file_notice(window, p, id, message, named, top, pane_width);
                 clear_top(bottom);
                 top = bottom + px(CLEAR);
                 notice

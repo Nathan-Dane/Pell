@@ -53,7 +53,10 @@ letters should go nowhere. Hold Ctrl+W or ⌘W on the last tab and check that th
 window survives until a fresh press. Repeat with unsaved edits and try Cancel,
 Discard and Save. Hold Enter on Discard too. It should not create a note. In the
 empty window, cancel Open and check that focus returns to it. Open an unreadable
-file, read the message and clear it with Escape. Start a slow Open,
+file, read the message and clear it with Escape. On Linux, repeat at 430 × 390 px
+with an unreadable file named with 240 tab characters. The reason and both
+buttons should stay visible, and a screen reader should read the whole name.
+Start a slow Open and close the window with Ctrl+W or ⌘W. Start a slow Open,
 choose Open… again and let the first file arrive behind the picker. Compose
 text in it if the picker leaves the window usable, then choose, cancel or fail
 the second. The text, composition and focus should stay put. Close during a

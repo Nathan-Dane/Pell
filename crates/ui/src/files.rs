@@ -994,7 +994,7 @@ impl Host {
             OpenResult::Failed(path, error) => {
                 let name = CloseRequest::native_label(path.file_name().unwrap_or(path.as_os_str()));
                 let message = failure(FileKind::Open, error);
-                self.file_notice = Some(format!("{name} · {message}").into());
+                self.file_notice = Some(frame::FileNotice::named(name, message));
             }
             OpenResult::Opened(opened, focus) => {
                 // The first document has nothing to interrupt, even while a

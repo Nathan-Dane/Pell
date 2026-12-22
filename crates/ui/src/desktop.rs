@@ -263,7 +263,7 @@ impl Host {
                     self.tabs.set_failure(owner, message);
                 }
                 if let (Some((name, _)), Some(message)) = (details, message) {
-                    self.file_notice = Some(format!("{name} · {message}").into());
+                    self.file_notice = Some(frame::FileNotice::named(name, message));
                 }
             }
             // A leave decision keeps its tab mounted. Reads never park here.
@@ -360,19 +360,43 @@ impl Host {
     }
 
     fn close_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.sessions.yield_focus();
-        if self.hold_file_work(cx) {
-            return;
-        }
-        if self.window_empty() {
-            // With no tab left, a fresh press closes the window itself.
-            self.request_close(window, cx);
-            return;
+        match CloseRoute::new(self.window_empty(), || self.hold_file_work(cx)) {
+            CloseRoute::Window => {
+                self.request_close(window, cx);
+                return;
+            }
+            CloseRoute::Held => {
+                self.sessions.yield_focus();
+                return;
+            }
+            CloseRoute::Tab => self.sessions.yield_focus(),
         }
         self.leave_sheet(window, cx);
         self.sessions.begin_tab_close();
         self.end_input(window, cx);
         self.request_leave(Continuation::Close, None, window, cx);
+    }
+}
+
+/// What Close tab does now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloseRoute {
+    Tab,
+    /// Pending file work keeps the tab and explains why.
+    Held,
+    /// No tab is left. Like the native button, this cancels pending Opens.
+    Window,
+}
+
+impl CloseRoute {
+    fn new(empty: bool, hold: impl FnOnce() -> bool) -> Self {
+        if empty {
+            Self::Window
+        } else if hold() {
+            Self::Held
+        } else {
+            Self::Tab
+        }
     }
 }
 
@@ -2031,6 +2055,14 @@ mod tests {
         let mut plain = press("w", false);
         plain.keystroke.modifiers = Default::default();
         assert_eq!(close_request(&plain, true), None);
+    }
+
+    #[test]
+    fn pending_opens_hold_a_tab_but_not_an_empty_window() {
+        assert_eq!(CloseRoute::new(false, || true), CloseRoute::Held);
+        assert_eq!(CloseRoute::new(false, || false), CloseRoute::Tab);
+        let route = CloseRoute::new(true, || panic!("nothing left to protect"));
+        assert_eq!(route, CloseRoute::Window);
     }
 
     #[test]

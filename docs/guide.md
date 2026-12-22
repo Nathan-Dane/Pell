@@ -24,10 +24,12 @@ Opening the same recognized file again activates its tab.
 Closing the last tab leaves the window open with **New note** and **Open…**.
 If that note has unsaved edits, Pell asks first, and Cancel returns to it.
 Choose a button or use its shortcut to continue. A file that is still opening
-or could not be opened shows a message there, and Escape clears a failure.
+or could not be opened shows a message there, and Escape clears a failure. The
+middle of a long file name is left out.
 Files is hidden until you have a note again. It then returns as you left it,
 with the same width and filter. Press Ctrl+W or ⌘W again to close the empty
-window. Holding the keys down after closing the last tab does not. The window's
+window, even while a file is opening. That file is then not opened. Holding the
+keys down after closing the last tab does not close the window. The window's
 own close button still closes the whole window, after asking about unsaved edits.
 
 Drag a tab onto another to put it in that place. The tabs between them move

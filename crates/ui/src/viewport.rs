@@ -1,8 +1,8 @@
-//! The renderer owns the entire clipped client and its own scrolling.
+//! The renderer owns its entire clipped pane and its own scrolling.
 //! Siblings added after mounting are stationary, never children of the scroller.
 use gpui::{Bounds, Div, Pixels, Stateful, Window, div, fill, point, prelude::*, px, rgb, size};
-use pell_design::placement;
 pub(super) use pell_design::placement::CLEAR;
+use pell_design::placement::{self, panels};
 
 #[derive(Clone, Copy, Default, PartialEq)]
 pub(super) struct Insets {
@@ -67,6 +67,40 @@ pub(super) fn paint_scroll_thumb(thumb: Bounds<Pixels>, quiet: u32, window: &mut
     window.paint_quad(fill(thumb, rgb(quiet).opacity(0.5)));
 }
 
+/// Horizontal bounds of the document in window coordinates. The document fills
+/// the client while no panel is docked.
+pub(super) fn document_pane(window: &Window) -> panels::Bounds {
+    panels::fit(
+        window.viewport_size().width.into(),
+        panels::MIN_EDITOR_WIDTH,
+        None,
+        None,
+        panels::Side::Leading,
+    )
+    .editor
+}
+
+/// The same pane as a window rectangle, for comparison with native controls.
+pub(super) fn pane_bounds(pane: panels::Bounds, height: Pixels) -> Bounds<Pixels> {
+    Bounds::new(
+        point(px(pane.start), px(0.)),
+        size(px(pane.width()), height),
+    )
+}
+
+/// Clip a renderer and its fixed controls to the document pane. This parent
+/// supplies the pane's offset, so place its children in pane coordinates.
+pub(super) fn in_pane(pane: panels::Bounds, renderer: impl IntoElement) -> Div {
+    div()
+        .absolute()
+        .top_0()
+        .left(px(pane.start))
+        .w(px(pane.width()))
+        .h_full()
+        .overflow_hidden()
+        .child(renderer)
+}
+
 pub(super) fn mount(root: Stateful<Div>, renderer: impl IntoElement) -> Stateful<Div> {
     root.relative().overflow_hidden().child(
         div()
@@ -94,4 +128,19 @@ fn captions_change_clearance_without_insetting_the_pane() {
     inset.start = px(116.);
     inset.clear_top(px(32.));
     assert_eq!(inset.start, px(116.));
+}
+
+#[test]
+fn only_the_pane_parent_carries_the_docked_offset() {
+    let fit = |leading| panels::fit(1080., 0., leading, None, panels::Side::Leading).editor;
+    for (leading, start, width) in [(None, 0., 1080.), (Some(252.), 252., 828.)] {
+        let pane = fit(leading);
+        let bounds = pane_bounds(pane, px(720.));
+        assert_eq!(bounds.origin, point(px(start), px(0.)));
+        assert_eq!(bounds.size, size(px(width), px(720.)));
+        let mut parent = in_pane(pane, div());
+        let style = parent.style();
+        assert_eq!(style.inset.left, Some(px(start).into()));
+        assert_eq!(style.size.width, Some(px(width).into()));
+    }
 }

@@ -58,9 +58,10 @@ history and viewport without accepting input meant for the previous tab.
    `cargo test -p pell-ui --lib tab_list` for keyboard order and list height.
 
 6. [Header placement](../crates/design/src/placement/shell.rs) centers the tabs
-   and plus between Files and the island with File and More. It also decides when
-   File and plus fold into More. [Chrome](../crates/ui/src/chrome.rs) turns the
-   same bounds into drag regions and the desktop host anchors its menus to them.
+   and plus on the document pane, between Files and the island with File and
+   More. It also decides when File and plus fold into More.
+   [Chrome](../crates/ui/src/chrome.rs) turns the same bounds into drag regions
+   and the desktop host anchors its menus to them.
    Run `cargo test -p pell-design placement::shell` for fitting and
    `cargo test -p pell-ui --lib chrome` for native button clearance.
    `actions` in the [desktop host](../crates/ui/src/desktop.rs) is the one list
@@ -207,6 +208,10 @@ and handles input. Platform supplies native capabilities.
    and [viewport](../crates/ui/src/viewport.rs). For captions follow
    [platform](../crates/platform/src/lib.rs) to the
    [Windows bridge](../crates/platform/windows/src/lib.rs).
+   If text, history, status or notices drift apart sideways, check that
+   `document_pane` supplied the width and that only `in_pane` added the offset.
+   Run `cargo test --locked -p pell-ui --lib` with the `docked` filter, then
+   `shift_once`. Both place the same controls in full and offset panes.
 2. For caret or row drift follow [layout](../crates/ui/src/editor/layout.rs)
    through [splice](../crates/ui/src/editor/layout/splice.rs),
    [row blocks](../crates/ui/src/editor/layout/blocks.rs) and

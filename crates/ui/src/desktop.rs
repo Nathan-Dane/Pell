@@ -1158,9 +1158,9 @@ impl Host {
             .map_or_else(|| self.plus_left(chrome), px)
     }
 
-    /// Place Files, the centered tabs with plus, then File and More. A folded
-    /// button is left out, and More lists its commands. Behind a leave decision
-    /// this paints the same faces without interaction.
+    /// Place Files, the tabs with plus centered on the document pane, then File
+    /// and More. A folded button is left out, and More lists its commands.
+    /// Behind a leave decision this paints the same faces without interaction.
     pub(super) fn desktop_header(
         &mut self,
         root: Stateful<Div>,
@@ -1188,6 +1188,7 @@ impl Host {
             .collect();
         let header = chrome.document_header(
             client,
+            super::viewport::document_pane(window),
             self.islands.identity,
             &widths,
             self.sessions.active_index(),

@@ -16,6 +16,8 @@ const MENU_MARGIN: f32 = 10.;
 
 pub struct HeaderInput<'a> {
     pub client: f32,
+    /// The document pane in client coordinates. The tabs center on it.
+    pub pane: Bounds,
     /// First position clear of native controls at the leading edge.
     pub leading: f32,
     /// Distance from the client's trailing edge, clear of native controls.
@@ -70,7 +72,7 @@ impl DocumentHeader {
     }
 }
 
-/// Center the strip in the client. Shift it only to keep a draggable gap
+/// Center the strip on the document pane. Shift it only to keep a draggable gap
 /// beside Files and the trailing island, then hide inactive tabs and shorten
 /// the active one. File folds into More next, followed by plus. The overflow
 /// count goes only when both are folded and the title still has no room.
@@ -164,7 +166,9 @@ pub fn document_header(input: HeaderInput<'_>) -> DocumentHeader {
         (run - GAP).max(0.)
     };
     let width = content + 2. * ISLAND_INSET;
-    let start = (0.5 * (input.client - width)).min(right - width).max(left);
+    let start = (0.5 * (input.pane.start + input.pane.end - width))
+        .min(right - width)
+        .max(left);
     let end = start + width;
     DocumentHeader {
         files,
@@ -190,6 +194,13 @@ pub fn menu_left(trigger: f32, width: f32, client: f32) -> f32 {
 mod tests {
     use super::*;
 
+    fn whole(client: f32) -> Bounds {
+        Bounds {
+            start: 0.,
+            end: client,
+        }
+    }
+
     fn fit(client: f32, leading: f32, trailing: f32, tabs: &[f32]) -> DocumentHeader {
         fit_counted(client, leading, trailing, tabs, 0.)
     }
@@ -203,6 +214,7 @@ mod tests {
     ) -> DocumentHeader {
         document_header(HeaderInput {
             client,
+            pane: whole(client),
             leading,
             trailing,
             file: true,
@@ -331,6 +343,48 @@ mod tests {
     }
 
     #[test]
+    fn tabs_center_on_an_offset_pane_until_a_neighbor_stops_them() {
+        use crate::placement::panels::{self, Side};
+
+        for (client, title, strip) in [
+            // Centered on the pane from 252 to 1080.
+            (1080., 120., (585., 747.)),
+            // The pane from 252 to 735 is centered at 493.5. File stops the strip.
+            (735., 300., (299., 639.)),
+            // The title takes all the room between Files and File.
+            (735., 900., (154., 639.)),
+        ] {
+            let docked = panels::fit(
+                client,
+                0.,
+                Some(panels::PREFERRED_WIDTH),
+                None,
+                Side::Leading,
+            );
+            assert_eq!(docked.editor.start, 252.);
+            let place = |pane| {
+                document_header(HeaderInput {
+                    client,
+                    pane,
+                    leading: 100.,
+                    trailing: header(client).edge,
+                    file: true,
+                    tabs: &[title],
+                    active: 0,
+                    overflow: 0.,
+                })
+            };
+            let (whole, offset) = (place(whole(client)), place(docked.editor));
+            assert_eq!((offset.strip.start, offset.strip.end), strip);
+            // Only the strip follows the pane. Fitting and the edges stay put.
+            assert_eq!(offset.tabs, whole.tabs);
+            assert_eq!(offset.files, whole.files);
+            assert_eq!(offset.trailing, whole.trailing);
+            assert_eq!((offset.file, offset.more), (whole.file, whole.more));
+        }
+    }
+
+    #[test]
     fn switching_tabs_keeps_every_control_in_place() {
         // The active tab's close control adds 27 px wherever it is.
         let faces = |active: usize| {
@@ -338,6 +392,7 @@ mod tests {
             tabs[active] += 27.;
             let header = document_header(HeaderInput {
                 client: 430.,
+                pane: whole(430.),
                 leading: 4.,
                 trailing: 141.25,
                 file: true,

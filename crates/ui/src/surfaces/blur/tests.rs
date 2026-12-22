@@ -15,7 +15,15 @@ fn render(x: f32, viewport: Bounds<f32>) -> Output {
     let mut grid =
         Grid::new(rect(0., 0., 60., 24.), viewport, 0xffffff, EFFECT.blur).expect("small island");
     grid.rect(rect(x, 6., 8., 12.), BLACK).expect("ink");
-    grid.finish(CLEAR, EFFECT, [0; 3], [255; 3])
+    grid.finish(
+        CLEAR,
+        EFFECT,
+        Limits {
+            low: [0; 3],
+            high: [255; 3],
+            span: 0.,
+        },
+    )
 }
 
 #[test]
@@ -55,24 +63,117 @@ fn padding_reaches_outside_island_but_never_outside_viewport() {
 #[test]
 fn saturation_then_rgb_limits_then_translucent_tint() {
     let red = [255., 0., 0.];
-    assert_eq!(tint(red, CLEAR, 0., [0; 3], [255; 3]), [54, 54, 54, 255]);
+    let limits = |low, high| Limits {
+        low,
+        high,
+        span: 0.,
+    };
+    // Paper on a limit leaves no room, so these show each stage exactly.
+    let at =
+        |paper, fill, saturation, low, high| tint(red, paper, fill, saturation, limits(low, high));
+    let half = Color {
+        rgb: 0xff00ff,
+        alpha: 0.5,
+    };
     assert_eq!(
-        tint(
-            red,
-            Color {
-                rgb: 0xff00ff,
-                alpha: 0.5
-            },
-            1.,
-            [0, 20, 40],
-            [205, 255, 255]
-        ),
+        at([205., 20., 40.], half, 1., [0, 20, 40], [205, 20, 40]),
         [148, 10, 230, 255]
     );
-    assert_eq!(
-        tint(red, CLEAR, 0., [10, 20, 70], [40, 80, 100]),
-        [70, 54, 40, 255]
-    );
+    // Without saturation red is a dark gray. Each channel eases into its room.
+    let [b, g, r, _] = at([10.; 3], CLEAR, 0., [10; 3], [40, 80, 255]);
+    assert!(10 < r && r < g && g < b && b < 55 && r < 40);
+}
+
+#[test]
+fn easing_keeps_paper_fixed_and_never_passes_a_limit() {
+    let limits = Limits {
+        low: [0; 3],
+        high: [43, 43, 49],
+        span: 44.,
+    };
+    let paper = [22., 28., 39.];
+    assert_eq!(limits.ease(paper, paper), paper);
+    let mut last = limits.ease([-255.; 3], paper);
+    assert!(last.iter().all(|v| *v >= 0.));
+    for value in -254..=510 {
+        let next = limits.ease([value as f32; 3], paper);
+        for c in 0..3 {
+            assert!(next[c] >= last[c] && next[c] <= limits.high[c] as f32);
+        }
+        last = next;
+    }
+}
+
+#[test]
+fn ordinary_ink_densities_reach_different_faces_through_the_whole_filter() {
+    use pell_design::appearance::{ColorScheme, SurfaceRole, Theme};
+    // Even ink wider than the filter, as prose looks at this radius. Values are
+    // RGB at 0, 5, 10, 15, 20, 30 and 100% ink.
+    let densities = [0., 0.05, 0.10, 0.15, 0.20, 0.30, 1.];
+    for (scheme, role, expected) in [
+        (
+            ColorScheme::Light,
+            SurfaceRole::Island,
+            [
+                0xfafcfd, 0xf7f8fa, 0xf4f5f7, 0xf0f2f4, 0xeeeff1, 0xececed, 0xebebeb,
+            ],
+        ),
+        (
+            ColorScheme::Dark,
+            SurfaceRole::Island,
+            [
+                0x2d3440, 0x2e3540, 0x2f3541, 0x303641, 0x313641, 0x313742, 0x313742,
+            ],
+        ),
+        (
+            ColorScheme::Light,
+            SurfaceRole::SpaceSheet,
+            [
+                0xf5f8fc, 0xf2f5f9, 0xeff2f6, 0xecf0f4, 0xeaedf1, 0xe8ebee, 0xe7eaec,
+            ],
+        ),
+        (
+            ColorScheme::Dark,
+            SurfaceRole::SpaceSheet,
+            [
+                0x282e39, 0x2a313b, 0x2c333d, 0x2e353f, 0x303641, 0x323842, 0x343943,
+            ],
+        ),
+    ] {
+        let theme = Theme {
+            scheme,
+            ..Theme::default()
+        };
+        let p = theme.palette();
+        let local = theme.local_surface(role).expect("standard contrast");
+        let effect = local.recipe.backdrop.expect("local filter");
+        let area = rect(0., 0., 300., 40.);
+        let faces = densities.map(|alpha| {
+            let view = area.dilate(200.);
+            let mut grid = Grid::new(area, view, p.paper, effect.blur).expect("island");
+            grid.rect(view, Color { rgb: p.ink, alpha }).expect("ink");
+            grid.touched = true;
+            let limits = Limits {
+                low: local.min_rgb,
+                high: local.max_rgb,
+                span: local.ink_span,
+            };
+            let Output::Image { bgra, .. } = grid.finish(local.recipe.fill, effect, limits) else {
+                panic!("missing tile")
+            };
+            let pixels = bgra.as_chunks::<4>().0;
+            assert!(pixels.iter().all(|p| *p == pixels[0]), "even ink");
+            let [b, g, r, _] = pixels[0];
+            u32::from_be_bytes([0, r, g, b])
+        });
+        assert_eq!(
+            faces.map(|v| format!("{v:06x}")),
+            expected.map(|v: u32| format!("{v:06x}")),
+            "{scheme:?} {role:?}"
+        );
+        // Up to 20% every step shows, even where a hard limit was flat from 10%.
+        assert!(faces[..5].windows(2).all(|pair| pair[0] != pair[1]));
+    }
 }
 
 #[test]

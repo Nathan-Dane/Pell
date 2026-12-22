@@ -56,14 +56,14 @@ impl Blur {
         paper: u32,
         fill: Color,
         backdrop: Backdrop,
-        low: [u8; 3],
-        high: [u8; 3],
+        limits: Limits,
         source: impl IntoIterator<Item = Primitive<'a>>,
     ) -> Output {
         if !self.budget.take_island()
             || !cfg!(target_os = "macos")
             || !(0.5..=4.).contains(&scale)
-            || (0..3).any(|i| low[i] > high[i])
+            || (0..3).any(|i| limits.low[i] > limits.high[i])
+            || !limits.span.is_finite()
             || !backdrop.saturation.is_finite()
             || !(0.0..=1.).contains(&fill.alpha)
         {
@@ -88,7 +88,7 @@ impl Blur {
         {
             return Output::Opaque;
         }
-        grid.finish(fill, backdrop, low, high)
+        grid.finish(fill, backdrop, limits)
     }
 }
 
@@ -103,11 +103,40 @@ fn mix(base: Rgb, top: Rgb, alpha: f32) -> Rgb {
     std::array::from_fn(|i| base[i] + alpha * (top[i] - base[i]))
 }
 
-fn tint(pixel: Rgb, fill: Color, saturation: f32, low: [u8; 3], high: [u8; 3]) -> [u8; 4] {
+/// Channel limits for the filtered image, and how fast ink approaches them.
+#[derive(Clone, Copy)]
+pub(crate) struct Limits {
+    pub low: [u8; 3],
+    pub high: [u8; 3],
+    pub span: f32,
+}
+
+impl Limits {
+    // Keep blank paper where it is and ease towards the limit on either side.
+    // A hard stop would paint all ordinary prose in one flat color.
+    fn ease(&self, value: Rgb, paper: Rgb) -> Rgb {
+        std::array::from_fn(|i| {
+            let (low, high) = (self.low[i] as f32, self.high[i] as f32);
+            let base = paper[i].clamp(low, high);
+            let moved = value[i] - base;
+            let room = if moved < 0. { base - low } else { high - base };
+            if room <= 0. {
+                return base;
+            }
+            let x = moved / room.max(self.span);
+            (base + room * x / (1. + x.powi(4)).powf(0.25)).clamp(low, high)
+        })
+    }
+}
+
+fn saturate(pixel: Rgb, saturation: f32) -> Rgb {
     let luma = pixel[0] * 0.2126 + pixel[1] * 0.7152 + pixel[2] * 0.0722;
-    let saturated = mix([luma; 3], pixel, saturation);
-    let adjusted = std::array::from_fn(|i| saturated[i].clamp(low[i] as f32, high[i] as f32));
-    let [r, g, b] = mix(adjusted, channels(fill.rgb), fill.alpha).map(|v| v.round() as u8);
+    mix([luma; 3], pixel, saturation)
+}
+
+fn tint(pixel: Rgb, paper: Rgb, fill: Color, saturation: f32, limits: Limits) -> [u8; 4] {
+    let eased = limits.ease(saturate(pixel, saturation), saturate(paper, saturation));
+    let [r, g, b] = mix(eased, channels(fill.rgb), fill.alpha).map(|v| v.round() as u8);
     [b, g, r, 255]
 }
 
@@ -172,6 +201,7 @@ struct Grid {
     y: Axis,
     clip: Bounds<f32>,
     regions: [Bounds<f32>; 2],
+    paper: Rgb,
     pixels: Vec<Rgb>,
     remaining: usize,
     touched: bool,
@@ -202,6 +232,7 @@ impl Grid {
             y,
             clip,
             regions: [clip, Bounds::default()],
+            paper: channels(paper),
             pixels: vec![channels(paper); cells],
             remaining: 64_000,
             touched: false,
@@ -290,7 +321,7 @@ impl Grid {
         Some(())
     }
 
-    fn finish(self, fill: Color, backdrop: Backdrop, low: [u8; 3], high: [u8; 3]) -> Output {
+    fn finish(self, fill: Color, backdrop: Backdrop, limits: Limits) -> Output {
         if !self.touched {
             return Output::Clear;
         }
@@ -305,7 +336,7 @@ impl Grid {
         let mut bgra = Vec::with_capacity(width * height * 4);
         for i in 0..width * height {
             let p = self.y.filter(&rows[i..], width);
-            bgra.extend(tint(p, fill, backdrop.saturation, low, high));
+            bgra.extend(tint(p, self.paper, fill, backdrop.saturation, limits));
         }
         Output::Image {
             width: width as u32,

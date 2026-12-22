@@ -247,6 +247,10 @@ pub struct LocalSurface {
     pub clear: Color,
     pub min_rgb: [u8; 3],
     pub max_rgb: [u8; 3],
+    /// How far ink moves a channel away from blank paper, in 8-bit levels,
+    /// before it has used the room up to its limit. A limit farther away than
+    /// this leaves ordinary ink unchanged.
+    pub ink_span: f32,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -293,7 +297,7 @@ impl Theme {
         self.surface_recipe(role, translucent)
     }
 
-    /// Clamp each blurred sRGB pixel to these bounds before painting the
+    /// Ease each blurred sRGB pixel into these bounds before painting the
     /// surface tint. Only islands and the Files sheet float over the editor.
     /// Use the opaque surface when local filtering is unavailable.
     pub fn local_surface(self, role: SurfaceRole) -> Option<LocalSurface> {
@@ -315,6 +319,13 @@ impl Theme {
             (Dark, SpaceSheet) => (0.80, 20., [0; 3], [82, 82, 88]),
             _ => return None,
         };
+        // Text on dark paper would pass the island's limit at a tenth of full
+        // ink. Spread about a fifth over that room, so denser prose still
+        // looks different from sparse prose.
+        let ink_span = match (self.scheme, role) {
+            (Dark, Island) => 44.,
+            _ => 0.,
+        };
         let mut recipe = self.surface_recipe(role, true);
         recipe.fill.alpha = alpha;
         recipe.backdrop.as_mut()?.blur = blur;
@@ -329,6 +340,7 @@ impl Theme {
             clear,
             min_rgb,
             max_rgb,
+            ink_span,
         })
     }
 

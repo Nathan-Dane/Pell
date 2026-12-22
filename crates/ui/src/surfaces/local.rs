@@ -2,7 +2,7 @@
 //! layer shared only with that render's shells. No source survives its closing canvas.
 use super::{
     Palette,
-    blur::{Blur, Output, Primitive},
+    blur::{Blur, Limits, Output, Primitive},
     color, contour, paint_shadow, recipe,
 };
 use crate::viewport::PaintArea;
@@ -118,8 +118,11 @@ impl Coverage {
             p.paper,
             local.recipe.fill,
             effect,
-            local.min_rgb,
-            local.max_rgb,
+            Limits {
+                low: local.min_rgb,
+                high: local.max_rgb,
+                span: local.ink_span,
+            },
             source.ink.iter().map(Ink::primitive),
         )
     }

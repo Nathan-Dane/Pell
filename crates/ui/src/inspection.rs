@@ -68,7 +68,7 @@ pub(super) fn navigate(session: &mut Inspection, intent: Intent) -> bool {
 
 impl Host {
     pub(super) fn schedule_read(&mut self, cx: &mut Context<Self>) {
-        let Screen::Inspection(session) = &mut self.screen else {
+        let Screen::Inspection(session) = self.sessions.active_mut() else {
             return;
         };
         let Some(effect) = session.take_read() else {
@@ -80,15 +80,15 @@ impl Host {
             let response = pending.await;
             // Closing the window drops the host and its pending result.
             let _ = host.update(cx, |host, cx| {
-                if !matches!(&host.screen,Screen::Inspection(i) if i.page_id()==ticket) {
-                    host.tabs.deliver_page(ticket, response);
+                let Some(id) = super::desktop::deliver_page(&mut host.sessions, ticket, response)
+                else {
                     return;
-                }
-                if let Screen::Inspection(session) = &mut host.screen
-                    && session.deliver(response)
-                {
+                };
+                if id == host.sessions.active_id() {
                     host.scroll.set_offset(Default::default());
                     cx.notify();
+                } else {
+                    host.tabs.reset_scroll(id);
                 }
             });
         })

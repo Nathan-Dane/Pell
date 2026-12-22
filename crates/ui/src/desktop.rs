@@ -6,86 +6,73 @@ use gpui::{
     px,
 };
 use pell_views::{
+    CloseStep, Workspace,
     operations::{Continuation, FileCommand, FileKind, FileMenu, OpenId, PickerCompletion},
     presentation::{
         Affinity, Anchor, CloseRequest, Delivery, Selection,
         files::{FileDetails, OpenTarget, Opened, labels as text},
     },
 };
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
-struct Parked {
-    id: OpenId,
-    screen: Screen,
+/// Window state that belongs to one tab. The mounted tab's copy lives in `Host`.
+#[derive(Default)]
+struct NativeState {
     viewport: editor::SavedViewport,
     scroll: ScrollHandle,
     failure: Option<&'static str>,
 }
 
+impl NativeState {
+    fn exchange(
+        &mut self,
+        scroll: &mut ScrollHandle,
+        failure: &mut Option<&'static str>,
+        viewport: impl FnOnce(&mut editor::SavedViewport),
+    ) {
+        std::mem::swap(&mut self.scroll, scroll);
+        std::mem::swap(&mut self.failure, failure);
+        viewport(&mut self.viewport);
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Tabs {
-    pub active: usize,
-    /// Identity of the mounted screen. Parked tabs carry their own.
-    id: OpenId,
-    others: Vec<Parked>,
+    /// Native state of every inactive tab. `Workspace` alone owns their order.
+    parked: HashMap<OpenId, NativeState>,
     recent: Vec<PathBuf>,
     epoch: u64,
     pub menu: Option<Menu>,
-    closing_one: bool,
-    return_tab: Option<usize>,
-    pending: Vec<usize>,
     pub pristine: bool,
 }
 
+/// Route a page to the tab that asked for it. Returns the tab that changed.
+pub(super) fn deliver_page(
+    workspace: &mut Workspace<Screen>,
+    ticket: u64,
+    response: Delivery,
+) -> Option<OpenId> {
+    let (id, reader) = workspace.iter_mut().find_map(|(id, screen)| match screen {
+        Screen::Inspection(i) if i.page_id() == ticket => Some((id, i)),
+        _ => None,
+    })?;
+    reader.deliver(response).then_some(id)
+}
+
 impl Tabs {
-    pub fn deliver_page(&mut self, ticket: u64, response: Delivery) {
-        if let Some(tab) = self
-            .others
-            .iter_mut()
-            .find(|t| matches!(&t.screen,Screen::Inspection(i) if i.page_id()==ticket))
-            && let Screen::Inspection(i) = &mut tab.screen
-            && i.deliver(response)
-        {
-            tab.scroll.set_offset(Default::default());
+    pub fn reset_scroll(&self, id: OpenId) {
+        if let Some(native) = self.parked.get(&id) {
+            native.scroll.set_offset(Default::default());
         }
     }
 
-    pub fn active_id(&self) -> OpenId {
-        self.id
-    }
-
-    /// The mounted content was replaced in place, so work addressed to the
-    /// previous document must no longer resolve.
-    pub fn renew_id(&mut self) {
-        self.id = OpenId::new();
-    }
-
-    fn id_at(&self, slot: usize) -> OpenId {
-        if slot == self.active {
-            self.id
-        } else {
-            self.others[self.parked_index(slot)].id
-        }
-    }
-
-    /// Positions are valid only until the next tab change.
-    pub fn position(&self, id: OpenId) -> Option<usize> {
-        (0..=self.others.len()).find(|&slot| self.id_at(slot) == id)
-    }
-
-    fn parked_index(&self, slot: usize) -> usize {
-        slot - usize::from(slot > self.active)
-    }
-
-    fn unpark(&mut self, slot: usize) -> Parked {
-        self.others.remove(self.parked_index(slot))
-    }
-
-    /// Park the previously mounted tab at its old position and select `slot`.
-    fn park_previous(&mut self, slot: usize, tab: Parked) {
-        let from = self.active;
-        self.others.insert(from - usize::from(from > slot), tab);
-        self.active = slot;
+    fn unpark(&mut self, id: OpenId) -> NativeState {
+        self.parked
+            .remove(&id)
+            .expect("inactive tab keeps its native state")
     }
 
     fn remember(&mut self, path: &Path) {
@@ -105,33 +92,35 @@ impl Screen {
     fn path(&self) -> Option<PathBuf> {
         self.details()?.path().map(Path::to_owned)
     }
-    fn dirty(&self) -> bool {
+    pub(super) fn dirty(&self) -> bool {
         self.details().is_some_and(|d| d.identity.modified)
+    }
+    fn label(&self, origin: bool) -> String {
+        let Some(details) = self.details() else {
+            return text::TITLE.into();
+        };
+        let mut name = details.identity.name.clone();
+        if origin && let Some(parent) = details.origin() {
+            name.push_str(" · ");
+            name.push_str(&parent);
+        }
+        if details.identity.modified {
+            name.push_str(" •");
+        }
+        name
     }
 }
 
 impl Host {
-    fn tab_screen(&self, slot: usize) -> &Screen {
-        if slot == self.tabs.active {
-            &self.screen
-        } else {
-            &self.tabs.others[self.tabs.parked_index(slot)].screen
-        }
-    }
-
     pub(super) fn tab_paths(&self) -> Vec<(OpenId, OpenTarget)> {
-        (0..=self.tabs.others.len())
-            .filter_map(|i| {
-                Some((
-                    self.tabs.id_at(i),
-                    self.tab_screen(i).details()?.open_target()?,
-                ))
-            })
+        self.sessions
+            .items()
+            .filter_map(|(id, screen)| Some((id, screen.details()?.open_target()?)))
             .collect()
     }
 
     pub(super) fn remember_current(&mut self) {
-        if let Some(path) = self.screen.path() {
+        if let Some(path) = self.sessions.active().path() {
             self.tabs.remember(&path)
         }
     }
@@ -144,7 +133,7 @@ impl Host {
         self.note_focus = None;
         self.file_lifecycle.dismiss();
         self.remember_current();
-        match self.screen {
+        match self.sessions.active() {
             Screen::Example(_) => self.focus_editor(window, cx),
             Screen::Inspection(_) => {
                 window.focus(self.button_focus(super::inspection::LISTING, cx), cx)
@@ -153,25 +142,27 @@ impl Host {
         cx.notify();
     }
 
-    pub(super) fn switch_tab(&mut self, slot: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if slot > self.tabs.others.len() || self.file_in_flight() || self.dialog.is_some() {
+    pub(super) fn switch_tab(&mut self, id: OpenId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sessions.position(id).is_none() || self.file_in_flight() || self.dialog.is_some() {
             return;
         }
+        // Retire input against the outgoing document before it is parked.
         self.end_input(window, cx);
-        if slot != self.tabs.active {
-            let mut tab = self.tabs.unpark(slot);
-            self.exchange(&mut tab);
-            self.tabs.park_previous(slot, tab);
+        let previous = self.sessions.active_id();
+        if id != previous && self.sessions.activate(id) {
+            let native = self.tabs.unpark(id);
+            let outgoing = self.exchange(native);
+            self.tabs.parked.insert(previous, outgoing);
         }
         self.mounted(window, cx);
     }
 
-    fn exchange(&mut self, tab: &mut Parked) {
-        std::mem::swap(&mut self.tabs.id, &mut tab.id);
-        std::mem::swap(&mut self.screen, &mut tab.screen);
-        std::mem::swap(&mut self.scroll, &mut tab.scroll);
-        std::mem::swap(&mut self.file_failure, &mut tab.failure);
-        self.editor.exchange(&mut tab.viewport);
+    /// Mount a tab's native state and return the state it displaced.
+    fn exchange(&mut self, mut native: NativeState) -> NativeState {
+        native.exchange(&mut self.scroll, &mut self.file_failure, |viewport| {
+            self.editor.exchange(viewport)
+        });
+        native
     }
 
     pub(super) fn add_document(
@@ -181,60 +172,59 @@ impl Host {
         cx: &mut Context<Self>,
     ) {
         self.end_input(window, cx);
+        let current = self.sessions.active();
         let replace = self.tabs.pristine
-            && !self.screen.dirty()
-            && self.screen.path().is_none()
-            && self.tabs.others.is_empty();
-        let mut tab = Parked {
-            id: OpenId::new(),
-            screen: match opened {
-                Opened::Editable(p) => Screen::Example(p),
-                Opened::ReadOnly(i) => Screen::Inspection(i),
-            },
-            viewport: Default::default(),
-            scroll: ScrollHandle::new(),
-            failure: None,
+            && !current.dirty()
+            && current.path().is_none()
+            && self.sessions.count() == 1;
+        let screen = match opened {
+            Opened::Editable(p) => Screen::Example(p),
+            Opened::ReadOnly(i) => Screen::Inspection(i),
         };
-        self.exchange(&mut tab);
-        if !replace {
-            self.tabs.others.insert(self.tabs.active, tab);
-            self.tabs.active = self.tabs.others.len();
+        let outgoing = self.exchange(NativeState::default());
+        if replace {
+            self.sessions.replace_active(screen);
+        } else {
+            let previous = self.sessions.active_id();
+            self.sessions.add(screen);
+            self.tabs.parked.insert(previous, outgoing);
         }
         self.editor.reset_viewport();
         self.mounted(window, cx);
     }
 
-    pub(super) fn begin_window_close(&mut self) {
-        self.tabs.closing_one = false;
-        self.tabs.return_tab = Some(self.tabs.active);
-        self.tabs.pending = (0..=self.tabs.others.len())
-            .rev()
-            .filter(|&i| i != self.tabs.active && self.tab_screen(i).dirty())
-            .collect();
-    }
-
     pub(super) fn finish_desktop_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if std::mem::take(&mut self.tabs.closing_one) && !self.tabs.others.is_empty() {
-            let next = self.tabs.active.min(self.tabs.others.len() - 1);
-            self.end_input(window, cx);
-            let mut next_tab = self.tabs.others.remove(next);
-            self.exchange(&mut next_tab);
-            self.tabs.active = next;
-            self.mounted(window, cx);
-        } else if let Some(slot) = self.tabs.pending.pop() {
-            self.switch_tab(slot, window, cx);
-            self.request_leave(Continuation::Close, None, window, cx);
-        } else {
-            pell_platform::close(window);
+        // The outgoing document must still be active when its input retires.
+        self.end_input(window, cx);
+        match self.sessions.finish_close() {
+            CloseStep::Window => pell_platform::close(window),
+            CloseStep::Review(id) => {
+                self.switch_tab(id, window, cx);
+                self.request_leave(Continuation::Close, None, window, cx);
+            }
+            CloseStep::Removed(_) => {
+                // The successor is active. The displaced state was the closed tab's.
+                let native = self.tabs.unpark(self.sessions.active_id());
+                drop(self.exchange(native));
+                self.mounted(window, cx);
+            }
+            CloseStep::Stale => {
+                self.focus_screen(window, cx);
+                cx.notify();
+            }
         }
     }
 
     pub(super) fn cancel_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.tabs.pending.clear();
-        self.tabs.closing_one = false;
-        if let Some(slot) = self.tabs.return_tab.take() {
-            self.switch_tab(slot, window, cx);
-        } else if matches!(self.screen, Screen::Example(_)) {
+        if let Some(id) = self.sessions.cancel_close() {
+            self.switch_tab(id, window, cx);
+        } else {
+            self.focus_screen(window, cx);
+        }
+    }
+
+    fn focus_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.sessions.active(), Screen::Example(_)) {
             self.focus_editor(window, cx);
         } else {
             window.focus(&self.focus, cx);
@@ -242,7 +232,7 @@ impl Host {
     }
 
     fn close_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.tabs.closing_one = true;
+        self.sessions.begin_tab_close();
         self.end_input(window, cx);
         self.request_leave(Continuation::Close, None, window, cx);
     }
@@ -260,7 +250,7 @@ pub(super) enum Page {
 enum Action {
     Page(Page),
     Command(FileCommand),
-    Switch(usize),
+    Switch(OpenId),
     Close,
     Open(PathBuf),
     Heading(usize),
@@ -285,20 +275,6 @@ impl Host {
             self.modal_press = None;
         }
     }
-    fn tab_label(&self, slot: usize, origin: bool) -> String {
-        let Some(details) = self.tab_screen(slot).details() else {
-            return text::TITLE.into();
-        };
-        let mut name = details.identity.name.clone();
-        if origin && let Some(parent) = details.origin() {
-            name.push_str(" · ");
-            name.push_str(&parent);
-        }
-        if details.identity.modified {
-            name.push_str(" •");
-        }
-        name
-    }
 
     pub(super) fn start_open(
         &mut self,
@@ -316,10 +292,10 @@ impl Host {
         if let Some(files) = self.files
             && let Some(picker) = self
                 .file_lifecycle
-                .start_picker(FileKind::Open, self.screen.file_source())
+                .start_picker(FileKind::Open, self.sessions.active().file_source())
             && let Some(PickerCompletion::Job(job)) = self.file_lifecycle.picked(
                 picker,
-                self.screen.file_source(),
+                self.sessions.active().file_source(),
                 Ok::<_, ()>(Some(path)),
             )
         {
@@ -339,7 +315,11 @@ impl Host {
         self.hide_desktop_menu();
         match action {
             Action::Command(cmd) => {
-                let target = self.screen.file_source().target(self.file_scope());
+                let target = self
+                    .sessions
+                    .active()
+                    .file_source()
+                    .target(self.file_scope());
                 self.run_file(target, cmd, window, cx);
                 return;
             }
@@ -353,10 +333,10 @@ impl Host {
         self.panel = None;
         self.file_lifecycle.dismiss();
         match action {
-            Action::Switch(i) => self.switch_tab(i, window, cx),
+            Action::Switch(id) => self.switch_tab(id, window, cx),
             Action::Close => self.close_tab(window, cx),
             Action::Heading(byte) => {
-                if let Screen::Example(p) = &mut self.screen
+                if let Screen::Example(p) = self.sessions.active_mut()
                     && let Some(input) = p.source_input()
                 {
                     let _ = p.select_source(
@@ -403,8 +383,10 @@ impl Host {
             for cmd in [FileCommand::New, FileCommand::Open] {
                 row(cmd.label().into(), Action::Command(cmd));
             }
-            if !self.chrome(window).show_identity && matches!(&self.screen, Screen::Example(_)) {
-                if matches!(&self.screen,Screen::Example(p) if p.can_save()) {
+            if !self.chrome(window).show_identity
+                && matches!(self.sessions.active(), Screen::Example(_))
+            {
+                if matches!(self.sessions.active(),Screen::Example(p) if p.can_save()) {
                     row(
                         text::SAVE_CURRENT.into(),
                         Action::Command(FileCommand::Save),
@@ -440,9 +422,9 @@ impl Host {
                 }
             }
             Page::Tabs | Page::Drafts => {
-                for slot in 0..=self.tabs.others.len() {
-                    if page == Page::Tabs || self.tab_screen(slot).dirty() {
-                        row(self.tab_label(slot, true), Action::Switch(slot));
+                for (id, screen) in self.sessions.items() {
+                    if page == Page::Tabs || screen.dirty() {
+                        row(screen.label(true), Action::Switch(id));
                     }
                 }
                 if page == Page::Tabs {
@@ -450,7 +432,7 @@ impl Host {
                 }
             }
             Page::Outline => {
-                if let Screen::Example(p) = &self.screen
+                if let Screen::Example(p) = self.sessions.active()
                     && let Some(input) = p.source_input()
                 {
                     for (byte, name) in pell_views::presentation::desktop::headings(&input.text) {
@@ -490,9 +472,12 @@ impl Host {
                 self.close_tab(window, cx);
             }
         } else if m.control && !m.alt && k.key == "tab" {
-            let n = self.tabs.others.len() + 1;
+            let n = self.sessions.count();
             let delta = if m.shift { n - 1 } else { 1 };
-            self.switch_tab((self.tabs.active + delta) % n, window, cx);
+            let next = (self.sessions.active_index() + delta) % n;
+            if let Some((id, _)) = self.sessions.at(next) {
+                self.switch_tab(id, window, cx);
+            }
         } else {
             return false;
         }
@@ -565,7 +550,7 @@ impl Host {
             .role(Role::Menu).aria_label(if start{text::START}else{text::FILES})
             .a11y_synthetic_children(|b|b.parent_node().set_modal())
             .children(menu.rows.iter().enumerate().map(|(i,(label,action,focus))|{
-                let selected=matches!(action,Action::Switch(slot) if *slot==self.tabs.active)||matches!(action,Action::Page(page) if *page==menu.page);
+                let selected=matches!(action,Action::Switch(id) if *id==self.sessions.active_id())||matches!(action,Action::Page(page) if *page==menu.page);
                 let kind=if selected{ButtonKind::Selected}else{ButtonKind::Quiet};
                 let command = match action { Action::Command(cmd)=>Some(*cmd), _=>None };
                 let row=button(self.tab_navigation,cx,p,("nav-row",i),text::FILES,kind)
@@ -620,10 +605,14 @@ impl Host {
             width - chrome.edge
         };
         let epoch = self.tabs.epoch;
-        let count = self.tabs.others.len() + 1;
-        let active = self.tabs.active;
+        let count = self.sessions.count();
+        let active = self.sessions.active_index();
         let disabled = self.file_in_flight() || self.panel.is_some();
-        let labels: Vec<_> = (0..count).map(|i| self.tab_label(i, false)).collect();
+        let tabs: Vec<_> = self
+            .sessions
+            .items()
+            .map(|(id, screen)| (id, screen.label(false)))
+            .collect();
         let mut control = |id: usize, label: String, action: Action, selected: bool| {
             let focus = self.button_focus(("desktop", id), cx).clone();
             let kind = if disabled {
@@ -682,12 +671,12 @@ impl Host {
                 } else {
                     (available - 80.).min(168.)
                 };
-                for (i, label) in labels.into_iter().enumerate() {
+                for (i, (id, label)) in tabs.into_iter().enumerate() {
                     if !all && i != active {
                         continue;
                     }
                     strip = strip.child(
-                        control(3 + i, label.clone(), Action::Switch(i), i == active)
+                        control(3 + i, label.clone(), Action::Switch(id), i == active)
                             .w(px(w))
                             .child(
                                 div()
@@ -761,46 +750,59 @@ mod tests {
         );
     }
 
+    fn untitled() -> Screen {
+        Screen::Example(pell_views::presentation::Presenter::untitled())
+    }
+
     #[test]
-    fn open_identity_follows_tabs_and_retires_with_the_document() {
-        let mut tabs = Tabs::default();
-        let first = tabs.active_id();
-        let [second, third] = [OpenId::new(), OpenId::new()];
-        for id in [second, third] {
-            tabs.others.push(Parked {
-                id,
-                screen: Screen::Example(pell_views::presentation::Presenter::untitled()),
-                scroll: ScrollHandle::new(),
-                viewport: Default::default(),
-                failure: None,
+    fn native_state_follows_its_tab_and_retires_with_it() {
+        // Stand in for the fields `Host` mounts, which need a window to build.
+        fn mount(mounted: &mut NativeState, mut next: NativeState) -> NativeState {
+            next.exchange(&mut mounted.scroll, &mut mounted.failure, |viewport| {
+                std::mem::swap(viewport, &mut mounted.viewport)
             });
+            next
         }
-        // Mirror the identity half of the host exchange, which needs a window.
-        let switch = |tabs: &mut Tabs, slot| {
-            let mut tab = tabs.unpark(slot);
-            std::mem::swap(&mut tabs.id, &mut tab.id);
-            tabs.park_previous(slot, tab);
-        };
-        for slot in [2, 0, 1] {
-            switch(&mut tabs, slot);
-            assert_eq!(tabs.active_id(), [first, second, third][slot]);
-            for (at, id) in [first, second, third].into_iter().enumerate() {
-                assert_eq!(tabs.position(id), Some(at));
-            }
-        }
+        let at = |y| gpui::point(px(0.), px(y));
+        let mut workspace = Workspace::new(untitled());
+        let mut tabs = Tabs::default();
+        let mut mounted = NativeState::default();
+        let first = workspace.active_id();
+        mounted.viewport.offset = at(120.);
+        mounted.scroll.set_offset(at(-40.));
+        mounted.failure = Some("first");
 
-        // Removing an earlier tab moves the target. Its identity still resolves.
-        tabs.unpark(0);
-        tabs.active = 0;
-        assert_eq!(tabs.position(first), None);
-        assert_eq!(tabs.position(second), Some(0));
-        assert_eq!(tabs.position(third), Some(1));
+        // A new tab starts clean and leaves the previous state parked.
+        let second = workspace.add(untitled());
+        let outgoing = mount(&mut mounted, NativeState::default());
+        tabs.parked.insert(first, outgoing);
+        assert_eq!(mounted.viewport.offset, at(0.));
+        assert_eq!(mounted.scroll.offset(), at(0.));
+        assert_eq!(mounted.failure, None);
+        mounted.viewport.offset = at(7.);
+        mounted.viewport.follow = true;
+        mounted.scroll.set_offset(at(-9.));
 
-        // Replacing content at the same position must not inherit its identity.
-        tabs.renew_id();
-        assert_eq!(tabs.position(second), None);
-        assert_eq!(tabs.position(tabs.active_id()), Some(0));
-        assert_eq!(tabs.position(third), Some(1));
+        assert!(workspace.activate(first));
+        let next = tabs.unpark(first);
+        let outgoing = mount(&mut mounted, next);
+        tabs.parked.insert(second, outgoing);
+        assert_eq!(mounted.viewport.offset, at(120.));
+        assert!(!mounted.viewport.follow);
+        assert_eq!(mounted.scroll.offset(), at(-40.));
+        assert_eq!(mounted.failure, Some("first"));
+
+        // Closing the mounted tab restores its successor and keeps nothing else.
+        workspace.begin_tab_close();
+        assert!(matches!(workspace.finish_close(), CloseStep::Removed(id) if id == first));
+        assert_eq!(workspace.active_id(), second);
+        let next = tabs.unpark(second);
+        drop(mount(&mut mounted, next));
+        assert_eq!(mounted.viewport.offset, at(7.));
+        assert!(mounted.viewport.follow);
+        assert_eq!(mounted.scroll.offset(), at(-9.));
+        assert_eq!(mounted.failure, None);
+        assert!(tabs.parked.is_empty());
     }
 
     #[test]
@@ -816,21 +818,30 @@ mod tests {
         });
         let ticket = reader.page_id();
         let reply = reader.take_read().expect("page").execute();
-        let parked = |screen| Parked {
-            id: OpenId::new(),
-            screen,
-            scroll: ScrollHandle::new(),
-            viewport: Default::default(),
-            failure: None,
-        };
+        let mut workspace = Workspace::new(untitled());
+        let previous = workspace.add(untitled());
+        let target = workspace.add(Screen::Inspection(reader));
+        assert!(workspace.activate(previous));
+        workspace.begin_tab_close();
+        assert!(matches!(workspace.finish_close(), CloseStep::Removed(id) if id == previous));
+        // Deliver to a parked reader, after its position changed.
+        let (first, _) = workspace.at(0).expect("remaining tab");
+        assert!(workspace.activate(first));
         let mut tabs = Tabs::default();
-        tabs.others.push(parked(Screen::Example(
-            pell_views::presentation::Presenter::untitled(),
-        )));
-        tabs.others.push(parked(Screen::Inspection(reader)));
-        tabs.others.remove(0);
-        tabs.deliver_page(ticket, reply);
-        let Screen::Inspection(reader) = &tabs.others[0].screen else {
+        let scroll = ScrollHandle::new();
+        scroll.set_offset(gpui::point(px(0.), px(-30.)));
+        tabs.parked.insert(
+            target,
+            NativeState {
+                scroll: scroll.clone(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(deliver_page(&mut workspace, ticket, reply), Some(target));
+        tabs.reset_scroll(target);
+        assert_eq!(scroll.offset(), Default::default());
+        assert!(workspace.activate(target));
+        let Screen::Inspection(reader) = workspace.active() else {
             panic!("reader")
         };
         assert_eq!(reader.present().spans, &[SourceSpan::Text("ready".into())]);

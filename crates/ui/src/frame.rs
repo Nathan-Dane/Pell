@@ -90,7 +90,7 @@ impl Host {
         } else {
             Icon::Source
         };
-        let Screen::Example(presenter) = &self.screen else {
+        let Screen::Example(presenter) = self.sessions.active() else {
             unreachable!("inspection has its own surface");
         };
         let metrics = presenter
@@ -186,7 +186,7 @@ impl Host {
                     && FileMenu::File
                         .commands(
                             FileTarget::displayed(intent),
-                            self.screen.file_source(),
+                            self.sessions.active().file_source(),
                             self.file_scope(),
                         )
                         .next()

@@ -20,9 +20,9 @@ use std::{cell::LazyCell, rc::Rc};
 
 #[derive(Default)]
 pub(super) struct SavedViewport {
-    offset: Point<Pixels>,
+    pub(super) offset: Point<Pixels>,
     metrics: Option<layout::ReadingPosition>,
-    follow: bool,
+    pub(super) follow: bool,
 }
 
 pub(super) struct Editor {
@@ -251,7 +251,7 @@ impl Editor {
                     {
                         return;
                     }
-                    let Screen::Example(presenter) = &mut host.screen else {
+                    let Screen::Example(presenter) = host.sessions.active_mut() else {
                         return;
                     };
                     if presenter
@@ -418,7 +418,7 @@ impl Host {
         self.editor.preferred_x = None;
         self.editor.clipboard = None;
         native::retire(&mut self.editor.handler, || {
-            if let Screen::Example(presenter) = &mut self.screen
+            if let Screen::Example(presenter) = self.sessions.active_mut()
                 && let Some(input) = presenter.source_capture()
             {
                 presenter
@@ -431,7 +431,7 @@ impl Host {
     }
 
     fn input_presenter(&self, window: &Window) -> Option<&Presenter> {
-        let Screen::Example(presenter) = &self.screen else {
+        let Screen::Example(presenter) = self.sessions.active() else {
             return None;
         };
         if self.panel.is_some() || self.dialog.is_some() || !self.editor.active(window) {
@@ -453,7 +453,7 @@ impl Host {
         let Some(input) = self.capture(window) else {
             return;
         };
-        let Screen::Example(presenter) = &mut self.screen else {
+        let Screen::Example(presenter) = self.sessions.active_mut() else {
             return;
         };
         change(presenter, &input);
@@ -615,7 +615,7 @@ impl Host {
         }
         if shortcut && let Some(zoom) = zoom_key(input.viewport().zoom, &key.key) {
             if zoom != input.viewport().zoom
-                && let Screen::Example(presenter) = &mut self.screen
+                && let Screen::Example(presenter) = self.sessions.active_mut()
                 && presenter.zoom_source(&input, zoom).is_ok()
             {
                 #[cfg(windows)]
@@ -684,7 +684,7 @@ impl Host {
         } else {
             return;
         };
-        let Screen::Example(presenter) = &mut self.screen else {
+        let Screen::Example(presenter) = self.sessions.active_mut() else {
             return;
         };
         let reveal = dispatch_key_command(presenter, &input, command);

@@ -51,7 +51,7 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Screen::Example(presenter) = &mut self.screen else {
+        let Screen::Example(presenter) = self.sessions.active_mut() else {
             return;
         };
         let Ok(Some(request)) = presenter.begin_clipboard(input, command) else {

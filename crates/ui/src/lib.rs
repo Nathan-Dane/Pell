@@ -40,7 +40,10 @@ use controls::{
 use gpui::{Context, Div, FocusHandle, Render, Role, Stateful, Window, div, prelude::*, px, rgb};
 use icon::Icon;
 use pell_design::appearance::{ColorScheme, SurfaceRole, Theme};
-use pell_views::presentation::{Content, Control, Inspection, Intent, Presentation, Presenter};
+use pell_views::{
+    Workspace,
+    presentation::{Content, Control, Inspection, Intent, Presentation, Presenter},
+};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Palette {
@@ -180,19 +183,22 @@ fn launch(
             note_focus: None,
             note_scroll: gpui::ScrollHandle::new(),
             focus,
-            screen,
+            sessions: Workspace::new(screen),
             editor: editor::Editor::new(window, cx),
             scroll: gpui::ScrollHandle::new(),
         };
-        if let Screen::Example(presenter) = &mut host.screen
+        if let Screen::Example(presenter) = host.sessions.active_mut()
             && let Some(decision) = pell_views::operations::Decision::at_launch(presenter)
         {
+            // The supplied presenter may already be waiting to close.
+            host.sessions.begin_window_close(Screen::dirty);
             host.show_confirmation(decision, window, cx);
-        } else if matches!(&host.screen, Screen::Example(presenter) if presenter.source_capture().is_some())
+        } else if matches!(host.sessions.active(), Screen::Example(presenter) if presenter.source_capture().is_some())
         {
             host.focus_editor(window, cx);
         }
-        host.tabs.pristine = matches!(&host.screen,Screen::Example(p) if p.destination().is_none());
+        host.tabs.pristine =
+            matches!(host.sessions.active(),Screen::Example(p) if p.destination().is_none());
         host.remember_current();
         if let Some(path) = initial {
             host.start_open(path, window, cx);
@@ -232,7 +238,8 @@ struct Host {
     note_focus: Option<frame::NoteFocus>,
     note_scroll: gpui::ScrollHandle,
     focus: FocusHandle,
-    screen: Screen,
+    /// Owns the open documents, their order and any pending close.
+    sessions: Workspace<Screen>,
     editor: editor::Editor,
     scroll: gpui::ScrollHandle,
 }
@@ -280,7 +287,7 @@ impl Host {
                 );
             } else if let Some(dialog) = &self.dialog {
                 window.focus(&dialog.cancel, cx);
-            } else if let Screen::Example(presenter) = &self.screen
+            } else if let Screen::Example(presenter) = self.sessions.active()
                 && presenter.is_editable()
             {
                 self.focus_document(&presenter.present(), None, window, cx);
@@ -519,7 +526,7 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> (Stateful<Div>, Palette) {
-        let presenter = match &self.screen {
+        let presenter = match self.sessions.active() {
             Screen::Example(presenter) => presenter,
             Screen::Inspection(session) => {
                 let chrome = self.chrome(window);
@@ -610,7 +617,7 @@ impl Host {
             return;
         }
         if intent.is_inspection() {
-            let Screen::Inspection(session) = &mut self.screen else {
+            let Screen::Inspection(session) = self.sessions.active_mut() else {
                 return;
             };
             if let Some(presenter) = session.promote(intent) {
@@ -620,8 +627,7 @@ impl Host {
                 self.last_title = presenter.title().into();
                 window.set_window_title(&self.last_title);
                 // The copy has no disk identity. Retire work for the inspection.
-                self.tabs.renew_id();
-                self.screen = Screen::Example(presenter);
+                self.sessions.replace_active(Screen::Example(presenter));
                 self.focus_editor(window, cx);
             } else if inspection::navigate(session, intent) {
                 // Both navigation buttons are unavailable while the page loads.
@@ -632,7 +638,7 @@ impl Host {
             return;
         }
         self.end_input(window, cx);
-        if let Screen::Example(presenter) = &mut self.screen {
+        if let Screen::Example(presenter) = self.sessions.active_mut() {
             let before = presenter.source_capture();
             presenter.activate(intent);
             if !presenter.is_editable() {

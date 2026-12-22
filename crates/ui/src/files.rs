@@ -339,6 +339,46 @@ fn save_command(command: FileCommand, authorized: bool) -> FileCommand {
     }
 }
 
+/// Place the File face in its island. The caller decides whether it responds.
+pub(super) fn file_face(
+    button: Stateful<Div>,
+    p: Palette,
+    file: NoteIdentity,
+    warning: bool,
+    ink: u32,
+    chrome: super::chrome::Chrome,
+) -> Div {
+    let button = button
+        .relative()
+        .flex_none()
+        .h(px(pell_design::CONTROL_HEIGHT))
+        .min_w(chrome.file_face)
+        .w(chrome.file_face)
+        .px(px(if chrome.compact_file { 0. } else { 6. }))
+        .gap(px(5.))
+        .child(Glyph::Note.element(ICON_SIZES[1], ink))
+        .when(!chrome.compact_file, |el| {
+            el.child(filename_line(file.name))
+        })
+        .when(file.modified || warning, |el| {
+            el.child(
+                div()
+                    .flex_none()
+                    .size(px(5.))
+                    .rounded_full()
+                    .bg(rgb(if warning { p.danger } else { p.accent }))
+                    .when(chrome.compact_file, |dot| {
+                        dot.absolute().top(px(2.)).right(px(1.))
+                    }),
+            )
+        });
+    island(p)
+        .absolute()
+        .top(px(frame::TOP))
+        .right(chrome.trailing)
+        .child(button)
+}
+
 impl Host {
     pub(super) fn file_button(
         &mut self,
@@ -382,13 +422,6 @@ impl Host {
             |description| format!("{} · {description}", file.title),
         );
         let button = super::button(false, cx, p, FILE_BUTTON, text::TITLE, kind)
-            .relative()
-            .flex_none()
-            .h(px(pell_design::CONTROL_HEIGHT))
-            .min_w(chrome.file_face)
-            .w(chrome.file_face)
-            .px(px(if chrome.compact_file { 0. } else { 6. }))
-            .gap(px(5.))
             .aria_label(text::button_name(&file.name))
             .when_some(description, |el, description| {
                 el.aria_description(description)
@@ -407,31 +440,9 @@ impl Host {
                             host.activate(FILE_BUTTON, intent, window, cx)
                         }))
                 }
-            })
-            .child(Glyph::Note.element(
-                ICON_SIZES[1],
-                if menu.is_some() { p.ink } else { p.disabled },
-            ))
-            .when(!chrome.compact_file, |el| {
-                el.child(filename_line(file.name))
-            })
-            .when(file.modified || warning, |el| {
-                el.child(
-                    div()
-                        .flex_none()
-                        .size(px(5.))
-                        .rounded_full()
-                        .bg(rgb(if warning { p.danger } else { p.accent }))
-                        .when(chrome.compact_file, |dot| {
-                            dot.absolute().top(px(2.)).right(px(1.))
-                        }),
-                )
             });
-        island(p)
-            .absolute()
-            .top(px(frame::TOP))
-            .right(chrome.trailing)
-            .child(button)
+        let ink = if menu.is_some() { p.ink } else { p.disabled };
+        file_face(button, p, file, warning, ink, chrome)
     }
 
     pub(super) fn file_scope(&self) -> FileScope {

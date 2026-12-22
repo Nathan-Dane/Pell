@@ -495,8 +495,8 @@ impl Host {
             return (self.gallery_review(p, window, cx), p);
         }
         let (body, p, plus) = self.screen_content(p, window, cx);
-        // A save comparison keeps the disabled header, and with it the title.
-        let body = if self.files.is_some() && self.dialog.is_none() {
+        // Decisions keep the header, and with it the title.
+        let body = if self.files.is_some() {
             self.desktop_header(body, p, plus, window, cx)
         } else {
             let left = self.chrome(window).new_left();

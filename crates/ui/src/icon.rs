@@ -40,6 +40,12 @@ impl Icon {
         label: &'static str,
         enabled: bool,
     ) -> Stateful<Div> {
+        self.face(button, p, enabled)
+            .tooltip(move |_, cx| cx.new(|_| Hint(p, label.into())).into())
+    }
+
+    /// Size the button and draw its glyph without adding any interaction.
+    pub(super) fn face(self, button: Stateful<Div>, p: Palette, enabled: bool) -> Stateful<Div> {
         let side = if matches!(self, Self::New) { 20. } else { 18. };
         let scale = side / 24.;
         let glyph = canvas(
@@ -110,7 +116,6 @@ impl Icon {
             .px_0()
             .size(px(CONTROL_HEIGHT))
             .flex_none()
-            .tooltip(move |_, cx| cx.new(|_| Hint(p, label.into())).into())
             .child(glyph)
     }
 }

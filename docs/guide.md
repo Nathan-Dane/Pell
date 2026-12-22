@@ -10,8 +10,10 @@ Start typing in the blank note. Its name appears in a tab at the top of the
 window, even when it is the only one. A dot marks unsaved edits. Use **+** after
 the tabs to create another note or open a file. Choose **Files** at the left to
 return to an open tab. When tabs run out of room, the arrow beside **+** opens
-the same list. It counts the hidden tabs if there is space beside the title. Each tab keeps its own place, selection and edit history. When
-two files share a name, their tabs include the parent folder where available.
+the same list. It counts the hidden tabs if there is space beside the title.
+Each tab keeps its own place, selection and edit history. When two files share
+a name, their tabs include the parent folder where available. Hover over a tab
+for its full name and path. An unsaved draft shows **No saved destination**.
 Opening the same recognized file again activates its tab. Closing the only tab
 closes the window.
 
@@ -55,7 +57,7 @@ to the draft.
 | --- | --- | --- |
 | Editable note | Pell read the complete text and checked a matching writable version. | Edit normally and use Save. |
 | Read-only with **Edit a copy** | The text fits, but direct editing of the original is unavailable. | Edit a separate copy and use Save As with a new name. |
-| Read-only pages | The file is too large or contains bytes that cannot be edited safely. | Next and Previous are available only when there is a page in that direction. Offsets count bytes from the start of the file. |
+| Read-only pages | The file is too large, or contains bytes that cannot be edited safely. Even a small file can span several pages. | Next and Previous are available only when there is a page in that direction. Offsets count bytes from the start of the file. |
 | Open failed | Pell could not obtain a usable read. | Check the path and access, then reopen. |
 
 The editor accepts up to **131,072 UTF-8 bytes**. A leading byte order mark
@@ -75,7 +77,7 @@ Choose **File**, then **File details**. Scroll with Page Up and Page Down.
 
 | Detail | What it reports |
 | --- | --- |
-| Format | Plain text for anything you can edit. A CSV or TSV hint comes from the extension only. After Save As with a different extension, reopen the file to refresh the hint. |
+| Format | Plain text for anything you can edit. A CSV or TSV hint comes from the extension only. After Save As with a different extension, close the tab and open the file again to refresh the hint. |
 | Encoding | UTF-8, and whether the text starts with a BOM. Shows Not determined unless the whole file was read as text. |
 | Size | UTF-8 bytes in the open text, including any BOM and unsaved edits. A read-only file shows More than until you reach its last page. |
 | Edit limit | The most bytes the editor accepts. |

@@ -1,7 +1,9 @@
 //! Desktop tabs own independent presenters, undo histories and viewports.
 //! Only the mounted document receives native input. Saves follow their owner.
 use super::{
-    ButtonKind, Host, Palette, Screen, button, editor, frame, icon::Hint, island, modal, surfaces,
+    ButtonKind, Host, Palette, Screen, button, editor, frame,
+    icon::{Hint, Icon},
+    island, modal, surfaces,
 };
 use gpui::{
     AnyElement, Context, Div, FocusHandle, FontWeight, KeyDownEvent, Pixels, Role, ScrollHandle,
@@ -684,7 +686,8 @@ impl Host {
     }
 
     /// Place Files, the centered tabs and plus. The document surface paints
-    /// File at the trailing edge using the same bounds.
+    /// File at the trailing edge using the same bounds. Behind a leave
+    /// decision this paints every face, including File, without interaction.
     pub(super) fn desktop_header(
         &mut self,
         root: Stateful<Div>,
@@ -721,9 +724,37 @@ impl Host {
             self.caption,
             client,
         ));
-        let disabled = self.file_locked() || self.panel.is_some();
+        let state = HeaderState::new(
+            self.dialog.is_some(),
+            self.file_locked() || self.panel.is_some(),
+        );
+        let passive = state == HeaderState::Passive;
+        let (plus, file) = if passive {
+            let face = |id, label| passive_face(button(false, cx, p, id, label, ButtonKind::Quiet));
+            let plus = Icon::New
+                .face(face("passive-new", text::START), p, true)
+                .min_w(chrome.button)
+                .w(chrome.button)
+                .into_any_element();
+            let file = header
+                .file
+                .and_then(|_| self.sessions.active().details())
+                .map(|details| {
+                    super::files::file_face(
+                        face("passive-file", text::TITLE),
+                        p,
+                        details.identity,
+                        self.disk_warning().is_some(),
+                        p.ink,
+                        chrome,
+                    )
+                });
+            (Some(plus), file)
+        } else {
+            (plus, None)
+        };
         let shown = match &header.tabs {
-            Fit::Visible { tabs, .. } if !disabled => tabs.clone(),
+            Fit::Visible { tabs, .. } if state == HeaderState::Live => tabs.clone(),
             _ => 0..0,
         };
         // Only a visible, available tab offers its full name and location.
@@ -735,8 +766,7 @@ impl Host {
             .collect::<Vec<_>>()
             .into_iter();
         let mut control = |id: usize, label: String, action: Action| {
-            let focus = self.button_focus(("desktop", id), cx).clone();
-            let kind = if disabled {
+            let kind = if state == HeaderState::Disabled {
                 ButtonKind::Disabled
             } else {
                 ButtonKind::Quiet
@@ -752,9 +782,12 @@ impl Host {
             .aria_label(label)
             .flex_none()
             .px(px(TAB_PADDING));
-            if disabled {
-                return el;
+            match state {
+                HeaderState::Live => {}
+                HeaderState::Disabled => return el,
+                HeaderState::Passive => return passive_face(el),
             }
+            let focus = self.button_focus(("desktop", id), cx).clone();
             self.guarded_action(
                 el,
                 modal::Target::Desktop(epoch, id),
@@ -784,8 +817,9 @@ impl Host {
             } => {
                 let mut row = div()
                     .id("document-tabs")
-                    .role(Role::TabList)
-                    .aria_label(text::OPEN_TABS)
+                    .when(!passive, |el| {
+                        el.role(Role::TabList).aria_label(text::OPEN_TABS)
+                    })
                     .flex()
                     .flex_none()
                     .items_center()
@@ -801,8 +835,7 @@ impl Host {
                     let ink = tab_ink(p, tab.active);
                     let hint = hints.next().flatten();
                     let select = control(3 + index, label, Action::Switch(tab.id))
-                        .role(Role::Tab)
-                        .aria_selected(tab.active)
+                        .when(!passive, |el| el.role(Role::Tab).aria_selected(tab.active))
                         .min_w_0()
                         .w(px(width - if tab.active { TAB_CLOSE } else { 0. }))
                         .justify_start()
@@ -889,7 +922,44 @@ impl Host {
                 .child(files),
         )
         .child(strip.children(plus))
+        .children(file)
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeaderState {
+    Live,
+    Disabled,
+    /// Painted behind a leave decision, which owns all input.
+    Passive,
+}
+
+impl HeaderState {
+    /// A save started by the decision must not change the faces behind it.
+    fn new(deciding: bool, unavailable: bool) -> Self {
+        if deciding {
+            Self::Passive
+        } else if unavailable {
+            Self::Disabled
+        } else {
+            Self::Live
+        }
+    }
+}
+
+/// Keep only the style of a button that has no children yet. Focus, listeners,
+/// its accessible role and its hit area all stay behind.
+fn passive_face(mut button: Stateful<Div>) -> Stateful<Div> {
+    let id = button
+        .interactivity()
+        .element_id
+        .take()
+        .expect("buttons have an ID");
+    let mut face = div().id(id);
+    *face.style() = std::mem::take(button.style());
+    // A cursor style alone would create a hit area.
+    face.style().mouse_cursor = None;
+    face
 }
 
 const TAB_PADDING: f32 = 4.;
@@ -994,6 +1064,34 @@ mod tests {
         // The title's button stops at 185 px. The close control adds its own width.
         assert_eq!(tab_width(900., true, false), 185.);
         assert_eq!(tab_width(900., true, true), 212.);
+    }
+
+    #[test]
+    fn a_decision_keeps_the_header_passive_through_its_own_save() {
+        assert_eq!(HeaderState::new(false, false), HeaderState::Live);
+        assert_eq!(HeaderState::new(false, true), HeaderState::Disabled);
+        for saving in [false, true] {
+            assert_eq!(HeaderState::new(true, saving), HeaderState::Passive);
+        }
+    }
+
+    #[test]
+    fn a_passive_face_keeps_the_style_without_a_role_or_cursor() {
+        let mut live = div()
+            .id("tab")
+            .role(Role::Tab)
+            .aria_label("Notes")
+            .w(px(185.))
+            .text_size(px(TAB_TITLE_SIZE))
+            .cursor_pointer();
+        assert_eq!(gpui::Element::a11y_role(&live), Some(Role::Tab));
+        let mut expected = live.style().clone();
+        assert!(expected.mouse_cursor.is_some());
+        expected.mouse_cursor = None;
+
+        let mut passive = passive_face(live);
+        assert_eq!(gpui::Element::a11y_role(&passive), None);
+        assert_eq!(*passive.style(), expected);
     }
 
     #[test]

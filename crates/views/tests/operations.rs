@@ -360,6 +360,34 @@ fn inspection_facts_never_extend_one_page_to_the_whole_file() {
 }
 
 #[test]
+fn small_paged_sources_are_not_described_as_too_large() {
+    let mut i = Inspection::new(|page| {
+        Ok(SourcePage {
+            offset: page,
+            more: page == 0,
+            spans: vec![SourceSpan::Raw(vec![0xff])],
+            editable: None,
+        })
+    });
+    for last in [false, true] {
+        let read = i.take_read().expect("page").execute();
+        assert!(i.deliver(read));
+        let view = i.present();
+        assert_eq!(view.reason, Some("Read-only pages"));
+        assert_eq!(view.navigation[1].activation.is_none(), last);
+        if let Some(next) = view.navigation[1].activation {
+            i.activate(next);
+        }
+    }
+}
+
+#[test]
+fn an_empty_unsaved_list_uses_the_name_of_its_page() {
+    assert_eq!(labels::RECOVER_DRAFTS, "Unsaved tabs");
+    assert_eq!(labels::NO_DRAFTS, "No unsaved tabs");
+}
+
+#[test]
 fn file_shortcuts_survive_preedit_retirement_without_saving_the_mark() {
     let mut p = note("original");
     p.mark_source(&p.source_input().expect("input"), None, "日", None)

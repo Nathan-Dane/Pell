@@ -14,6 +14,8 @@ use rustix::io::Errno;
 
 use super::{Entry, Kind};
 
+pub(super) type Folder = File;
+
 /// The device and inode.
 pub(super) type Identity = (u64, u64);
 
@@ -40,6 +42,37 @@ pub(super) fn open_child(folder: &File, name: &OsStr) -> io::Result<File> {
         Err(Errno::LOOP) => Err(Errno::NOTDIR.into()),
         Err(error) => Err(error.into()),
     }
+}
+
+/// Open one direct child that is a regular file, and read which file it is.
+pub(super) fn open_file(folder: &Folder, name: &OsStr) -> io::Result<(File, Identity)> {
+    // Opening a device can already have an effect, so look before opening.
+    let stat = statat(folder, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    let file = open_after_preflight(folder, name)?;
+    let identity = identity(&file)?;
+    Ok((file, identity))
+}
+
+/// Another object can take the name before this opens it. Refuse a link, and do
+/// not wait for a pipe's writer or acquire a controlling terminal.
+fn open_after_preflight(folder: &File, name: &OsStr) -> io::Result<File> {
+    const LEAF: OFlags = OFlags::RDONLY
+        .union(OFlags::CLOEXEC)
+        .union(OFlags::NOFOLLOW)
+        .union(OFlags::NONBLOCK)
+        .union(OFlags::NOCTTY);
+    let file: File = match openat(folder, name, LEAF, Mode::empty()) {
+        Ok(file) => file.into(),
+        Err(Errno::LOOP) => return Err(io::ErrorKind::Unsupported.into()),
+        Err(error) => return Err(error.into()),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    Ok(file)
 }
 
 /// Read from the open folder. `path` only labels the entries.
@@ -80,4 +113,34 @@ pub(super) fn read(
             }));
         }
     }))
+}
+
+#[cfg(test)]
+#[test]
+fn an_object_that_takes_the_name_after_preflight_is_refused() -> io::Result<()> {
+    use std::process::Command;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir()?;
+    let fifo = dir.path().join("fifo");
+    assert!(Command::new("mkfifo").arg(&fifo).status()?.success());
+    std::fs::write(dir.path().join("note"), "outside")?;
+    std::os::unix::fs::symlink("note", dir.path().join("link"))?;
+
+    for name in ["fifo", "link"] {
+        let folder = open_root(dir.path())?;
+        let (send, receive) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = send.send(open_after_preflight(&folder, OsStr::new(name)));
+        });
+        let result = receive.recv_timeout(Duration::from_secs(5));
+        if result.is_err() {
+            // Release a regressed blocking open without ever blocking the test.
+            let _ = open(&fifo, OFlags::WRONLY | OFlags::NONBLOCK, Mode::empty());
+        }
+        let error = result.expect("no wait for a writer").expect_err(name);
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+    }
+    Ok(())
 }

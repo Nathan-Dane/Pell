@@ -1,4 +1,5 @@
 pub mod folder;
+pub mod identity;
 
 use std::fs::File;
 use std::io;

@@ -1,5 +1,4 @@
 use super::*;
-use windows_sys::Win32::Storage::FileSystem::FILE_ID_128;
 
 const NAME: usize = offset_of!(FILE_FULL_DIR_INFO, FileName);
 
@@ -59,6 +58,8 @@ fn only_one_component_can_be_opened() {
     for name in ["", ".", "..", "a\\b", "a/b", "a:b", "a\0"] {
         let error = folder.open_child(OsStr::new(name)).err().expect(name);
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        let error = folder.open_file(OsStr::new(name)).expect_err(name);
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     }
     let long = "a".repeat(40_000);
     let error = folder.open_child(OsStr::new(&long)).err();
@@ -66,30 +67,6 @@ fn only_one_component_can_be_opened() {
         error.map(|error| error.kind()),
         Some(io::ErrorKind::InvalidInput)
     );
-}
-
-#[test]
-fn identity_uses_the_volume_and_all_128_bits() {
-    let identity = |volume: u64, low: u64, high: u64| {
-        let mut bytes = [0; 16];
-        bytes[..8].copy_from_slice(&low.to_le_bytes());
-        bytes[8..].copy_from_slice(&high.to_le_bytes());
-        FolderIdentity::new(&FILE_ID_INFO {
-            VolumeSerialNumber: volume,
-            FileId: FILE_ID_128 { Identifier: bytes },
-        })
-    };
-    let first = identity(1, 7, 0).expect("identity");
-    assert_eq!(first, identity(1, 7, 0).expect("same folder"));
-    // ReFS can give two live folders the same low half.
-    assert_ne!(first, identity(1, 7, 1).expect("other high half"));
-    assert_ne!(first, identity(1, 8, 0).expect("other low half"));
-    assert_ne!(first, identity((1 << 32) | 1, 7, 0).expect("other volume"));
-
-    for missing in [0, u64::MAX] {
-        let error = identity(1, missing, missing).expect_err("no identifier");
-        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
-    }
 }
 
 #[test]

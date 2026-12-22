@@ -1,6 +1,8 @@
 //! Desktop tabs own independent presenters, undo histories and viewports.
 //! Only the mounted document receives native input. Saves follow their owner.
-use super::{ButtonKind, Host, Palette, Screen, button, editor, frame, island, modal, surfaces};
+use super::{
+    ButtonKind, Host, Palette, Screen, button, editor, frame, icon::Hint, island, modal, surfaces,
+};
 use gpui::{
     AnyElement, Context, Div, FocusHandle, FontWeight, KeyDownEvent, Pixels, Role, ScrollHandle,
     Stateful, Window, div, prelude::*, px,
@@ -16,7 +18,7 @@ use pell_views::{
     },
     presentation::{
         Affinity, Anchor, CloseRequest, Selection,
-        files::{Opened, labels as text},
+        files::{FileDetails, Opened, labels as text},
         shell::{self, Tab},
     },
 };
@@ -720,6 +722,18 @@ impl Host {
             client,
         ));
         let disabled = self.file_locked() || self.panel.is_some();
+        let shown = match &header.tabs {
+            Fit::Visible { tabs, .. } if !disabled => tabs.clone(),
+            _ => 0..0,
+        };
+        // Only a visible, available tab offers its full name and location.
+        let mut hints = shown
+            .map(|index| {
+                let (_, screen) = self.sessions.at(index)?;
+                Some(gpui::SharedString::from(tab_hint(&screen.details()?)))
+            })
+            .collect::<Vec<_>>()
+            .into_iter();
         let mut control = |id: usize, label: String, action: Action| {
             let focus = self.button_focus(("desktop", id), cx).clone();
             let kind = if disabled {
@@ -784,7 +798,8 @@ impl Host {
                         widths[index]
                     };
                     let label = text::tab_name(title, tab.modified);
-                    let ink = if tab.active { p.ink } else { p.quiet };
+                    let ink = tab_ink(p, tab.active);
+                    let hint = hints.next().flatten();
                     let select = control(3 + index, label, Action::Switch(tab.id))
                         .role(Role::Tab)
                         .aria_selected(tab.active)
@@ -794,10 +809,9 @@ impl Host {
                         .gap_0()
                         .text_size(px(TAB_TITLE_SIZE))
                         .font_weight(TAB_TITLE_WEIGHT)
-                        .text_color(if tab.active {
-                            surfaces::color(p.theme.selected_tab_foreground())
-                        } else {
-                            gpui::rgb(p.quiet).into()
+                        .text_color(gpui::rgb(ink))
+                        .when_some(hint, |el, hint| {
+                            el.tooltip(move |_, cx| cx.new(|_| Hint(p, hint.clone())).into())
                         })
                         .when(icons, |el| {
                             el.child(
@@ -889,7 +903,7 @@ const TAB_MARK: f32 = 14.;
 const TAB_CLOSE_FACE: f32 = 24.;
 const TAB_CLOSE: f32 = TAB_CLOSE_FACE + 3.;
 const MIN_TAB: f32 = 52.;
-const MAX_TAB: f32 = 160.;
+const MAX_TAB: f32 = 185.;
 
 fn title_width(window: &Window, title: &str) -> f32 {
     let mut run = window.text_style().to_run(title.len());
@@ -947,6 +961,25 @@ fn tab_title(tab: &Tab) -> String {
     clean.label()
 }
 
+/// The title and its icon share one ink. Selected ink is opaque in every theme.
+fn tab_ink(p: Palette, active: bool) -> u32 {
+    if active {
+        p.theme.selected_tab_foreground().rgb
+    } else {
+        p.quiet
+    }
+}
+
+/// The full name, then the complete path or the lack of a saved destination.
+fn tab_hint(details: &FileDetails<'_>) -> String {
+    let file = &details.identity;
+    format!(
+        "{}\n{}",
+        text::tab_name(&file.name, file.modified),
+        details.destination_label()
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -958,7 +991,48 @@ mod tests {
         assert_eq!(tab_width(60., true, true), 133.);
         assert_eq!(tab_width(60., false, true), 113.);
         assert_eq!(tab_width(1., false, false), MIN_TAB);
-        assert_eq!(tab_width(900., true, true), MAX_TAB + TAB_CLOSE);
+        // The title's button stops at 185 px. The close control adds its own width.
+        assert_eq!(tab_width(900., true, false), 185.);
+        assert_eq!(tab_width(900., true, true), 212.);
+    }
+
+    #[test]
+    fn the_selected_icon_uses_the_title_ink_in_both_schemes() {
+        use pell_design::appearance::ColorScheme;
+        for scheme in [ColorScheme::Light, ColorScheme::Dark] {
+            let p = Palette::for_scheme(scheme);
+            let selected = p.theme.selected_tab_foreground();
+            assert_eq!(selected.alpha, 1.);
+            assert_eq!(tab_ink(p, true), selected.rgb);
+            assert_eq!(tab_ink(p, false), p.quiet);
+        }
+    }
+
+    #[test]
+    fn a_tab_hint_keeps_the_full_name_and_location() {
+        use pell_views::presentation::Inspection;
+        let name = format!("{}.txt", "long-name-".repeat(12));
+        let path = Path::new("projects").join("renovation").join(&name);
+        let reader =
+            Inspection::new(|_| unreachable!("the hint reads nothing")).with_path(path.clone());
+        let screen = Screen::Inspection(reader);
+        let details = screen.details().expect("file details");
+        let location = CloseRequest::native_label(path.as_os_str());
+        assert_eq!(tab_hint(&details), format!("{name}\n{location}"));
+
+        let screen = untitled();
+        let mut details = screen.details().expect("draft details");
+        let draft = details.identity.name.clone();
+        assert_eq!(
+            tab_hint(&details),
+            format!("{draft}\n{}", text::NO_DESTINATION)
+        );
+        details.identity.modified = true;
+        let edited = text::tab_name(&draft, true);
+        assert_eq!(
+            tab_hint(&details),
+            format!("{edited}\n{}", text::NO_DESTINATION)
+        );
     }
 
     #[test]

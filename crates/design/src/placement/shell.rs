@@ -239,7 +239,7 @@ mod tests {
     fn controls_stay_ordered_with_drag_gaps_at_every_width() {
         for client in [430., 630., 630.25, 735., 930., 930.25, 1080., 5120.] {
             for (leading, trailing) in [(4., 4.), (104., 14.), (4., 141.25)] {
-                for tabs in [&[90.][..], &[187.], &[187., 160.], &[187.; 40]] {
+                for tabs in [&[90.][..], &[212.], &[212., 185.], &[212.; 40]] {
                     let header = fit(client, leading, trailing, tabs);
                     let file = header.file.expect("File");
                     assert!(header.strip.start - header.files.end >= DRAG_GAP);

@@ -1,7 +1,7 @@
 use super::Palette;
 use gpui::{
-    Context, Div, LineCap, LineJoin, PathBuilder, PathStyle, Render, Stateful, StrokeOptions,
-    Window, canvas, div, point, prelude::*, px, rgb,
+    Context, Div, LineCap, LineJoin, PathBuilder, PathStyle, Render, SharedString, Stateful,
+    StrokeOptions, Window, canvas, div, point, prelude::*, px, rgb,
 };
 use pell_design::CONTROL_HEIGHT;
 
@@ -14,7 +14,7 @@ pub(super) enum Icon {
     Redo,
 }
 
-struct Hint(Palette, &'static str);
+pub(super) struct Hint(pub Palette, pub SharedString);
 
 impl Render for Hint {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -23,9 +23,11 @@ impl Render for Hint {
             .text_color(rgb(self.0.paper))
             .text_size(px(pell_design::LABEL_SIZE))
             .rounded(px(pell_design::CONTROL_RADIUS))
+            .max_w(px(280.))
+            .whitespace_normal()
             .px_2()
             .py_1()
-            .child(self.1)
+            .child(self.1.clone())
     }
 }
 
@@ -108,7 +110,7 @@ impl Icon {
             .px_0()
             .size(px(CONTROL_HEIGHT))
             .flex_none()
-            .tooltip(move |_, cx| cx.new(|_| Hint(p, label)).into())
+            .tooltip(move |_, cx| cx.new(|_| Hint(p, label.into())).into())
             .child(glyph)
     }
 }

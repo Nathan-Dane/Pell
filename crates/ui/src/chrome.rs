@@ -372,7 +372,7 @@ fn document_header_drags_beside_every_island_and_clears_native_buttons() {
                 _ => px(0.),
             };
             let frame = Chrome::layout(caption, client);
-            for tabs in [&[120.][..], &[187., 160., 160.]] {
+            for tabs in [&[120.][..], &[212., 185., 185.]] {
                 let header = frame.document_header(client, true, tabs, 0, 40.);
                 let file = header.file.expect("File");
                 let islands = Islands {

@@ -9,7 +9,7 @@ pub(super) fn note_icon(ink: u32) -> impl gpui::IntoElement {
 mod placement;
 mod review;
 
-use super::{ButtonKind, Host, Palette, Screen, controls, frame, island, modal};
+use super::{ButtonKind, Host, Palette, Screen, controls, frame, modal};
 use glyph::Glyph;
 use gpui::{
     Bounds, Context, Div, FocusHandle, FontWeight, Pixels, Render, Role, ScrollHandle, Size,
@@ -339,7 +339,7 @@ fn save_command(command: FileCommand, authorized: bool) -> FileCommand {
     }
 }
 
-/// Place the File face in its island. The caller decides whether it responds.
+/// Draw the File face. The caller places it and decides whether it responds.
 pub(super) fn file_face(
     button: Stateful<Div>,
     p: Palette,
@@ -347,8 +347,8 @@ pub(super) fn file_face(
     warning: bool,
     ink: u32,
     chrome: super::chrome::Chrome,
-) -> Div {
-    let button = button
+) -> Stateful<Div> {
+    button
         .relative()
         .flex_none()
         .h(px(pell_design::CONTROL_HEIGHT))
@@ -371,12 +371,7 @@ pub(super) fn file_face(
                         dot.absolute().top(px(2.)).right(px(1.))
                     }),
             )
-        });
-    island(p)
-        .absolute()
-        .top(px(frame::TOP))
-        .right(chrome.trailing)
-        .child(button)
+        })
 }
 
 impl Host {
@@ -387,7 +382,7 @@ impl Host {
         menu: Option<Intent>,
         chrome: super::chrome::Chrome,
         cx: &Context<Self>,
-    ) -> Div {
+    ) -> Stateful<Div> {
         let kind = if menu.is_some() {
             ButtonKind::Quiet
         } else {
@@ -657,6 +652,8 @@ impl Host {
                 }
                 if focus.is_rendered(window) {
                     host.focus_control(&focus, window, cx);
+                } else if let Some(more) = host.folded_focus(&focus) {
+                    host.focus_control(&more, window, cx);
                 } else if let Screen::Example(presenter) = host.sessions.active() {
                     let view = presenter.present();
                     host.focus_document(&view, None, window, cx);
@@ -1275,7 +1272,7 @@ impl Host {
         let chrome = self.chrome(window);
         let fit = placement::Fit::new(
             client,
-            menu_trigger(chrome, client.width, trailing, self.plus_left(chrome)),
+            menu_trigger(self.menu_face(trailing, chrome)),
             trailing,
             caption_bounds(self.caption, chrome, client.width),
         );
@@ -2041,21 +2038,14 @@ fn caption_bounds(
     }
 }
 
-fn menu_trigger(
-    chrome: super::chrome::Chrome,
-    client: Pixels,
-    trailing: bool,
-    plus_left: Pixels,
-) -> Bounds<Pixels> {
+/// The hit area of a header button, given its horizontal edges.
+fn menu_trigger(button: pell_design::placement::panels::Bounds) -> Bounds<Pixels> {
     use pell_design::ISLAND_INSET;
 
-    let (left, width) = if trailing {
-        let width = chrome.file_island_width();
-        (client - chrome.trailing - width, width)
-    } else {
-        (plus_left, chrome.button + px(2. * ISLAND_INSET))
-    };
-    let face = pell_design::placement::menu::header_trigger(left.into(), width.into());
+    let face = pell_design::placement::menu::header_trigger(
+        button.start - ISLAND_INSET,
+        button.width() + 2. * ISLAND_INSET,
+    );
     Bounds::new(
         point(px(face.left), px(face.top)),
         size(px(face.right - face.left), px(face.bottom - face.top)),
@@ -2203,17 +2193,20 @@ fn popup_tracks_its_invoker_and_stays_inside_the_client() {
         ] {
             let client = size(px(width), px(380.));
             let frame = super::chrome::Chrome::layout(native, client.width);
-            let plus = menu_trigger(frame, client.width, false, frame.new_left());
-            let identity = menu_trigger(frame, client.width, true, frame.new_left());
+            let header = frame.document_header(client.width, true, &[120.], 0, 0.);
+            let plus = menu_trigger(header.menu_face(false));
+            let identity = menu_trigger(header.menu_face(true));
             let caption = caption_bounds(native, frame, client.width);
             let start = placement::Fit::new(client, plus, false, caption);
             let end = placement::Fit::new(client, identity, true, caption);
             assert_eq!(start.width(), px(220.));
             assert_eq!(end.width(), px(220.));
-            assert_eq!(
-                start.origin(px(180.)),
-                point(plus.left().max(px(10.)), px(53.))
-            );
+            // A menu under plus can reach the caption buttons and drops below them.
+            let left = plus.left().min(client.width - px(230.));
+            let top = caption
+                .filter(|native| left < native.right() && left + px(220.) > native.left())
+                .map_or(px(53.), |native| native.bottom().max(px(53.)));
+            assert_eq!(start.origin(px(180.)), point(left, top));
             assert_eq!(
                 end.origin(px(180.)),
                 point(
@@ -2226,9 +2219,17 @@ fn popup_tracks_its_invoker_and_stays_inside_the_client() {
                 assert_eq!(face.bottom(), px(47.));
             }
             assert_eq!(plus.size.width, frame.button);
-            assert_eq!(identity.size.width, frame.file_face);
+            assert_eq!(identity.size.width, frame.button);
             assert_eq!(frame.compact_file, width <= 630.);
             assert!(plus.right() < identity.left());
+
+            // Folded controls open their menus from More, clear of the caption.
+            let crowded = frame.document_header(client.width, false, &[212.; 120], 0, 43.);
+            let more = menu_trigger(crowded.menu_face(true));
+            let fit = placement::Fit::new(client, more, true, caption);
+            assert_eq!(more, menu_trigger(crowded.more));
+            assert!(more.right() < client.width - frame.trailing);
+            assert!(fit.origin(px(180.)).x + fit.width() <= more.right());
         }
     }
 }

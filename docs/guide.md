@@ -38,8 +38,18 @@ followed by Save, Save As, **File details** and Close tab. Details shows the ful
 path and [what Pell knows about the file](#check-file-details). A dot on the
 icon marks unsaved edits, or a file that changed on disk in the
 warning color. On Windows, File is hidden in full screen and when the system
-draws the title bar. Use **+** for Save, Save As and File details there. Back
-from the details opens the rest of the File menu.
+draws the title bar. Use **More** or **+** for Save, Save As and File details
+there. Back from the details opens the rest of the File menu.
+
+**More**, the three dots at the far right, is always there. Choose **All
+actions** to see everything the current note or file supports, including Undo,
+**Outline** and your open tabs. Actions that cannot run now are left out.
+When the window gets too narrow for the active title, inactive tabs hide first.
+File then moves into More, followed by **+**. More lists the commands of each
+hidden button, and keyboard shortcuts keep working. The dot on File is hidden
+with it, but the tab still marks unsaved edits and a file that changed on disk
+still shows its message. Escape closes the menu and returns to More. Undo and
+Redo return to the text.
 
 You can open another file while the first loads. Keep typing or switch
 tabs and the incoming files will open in the background. Up to eight
@@ -59,9 +69,10 @@ original tab.
 | Move the focused tab | Alt+Left / Alt+Right | ⌥← / ⌥→ |
 | Close tab | Ctrl+W | ⌘W |
 
-**Outline** finds lines that start with one to six `#` signs, a space and a
-heading. For example, type `## Packing list` at the start of a line, then
-choose that heading to jump back. This works on plain text too.
+**Outline**, in Files and More, finds lines that start with one to six `#`
+signs, a space and a heading. For example, type `## Packing list` at the start
+of a line, then choose that heading to jump back. This works on plain text
+too.
 
 **Recent** remembers paths in this window. **Unsaved tabs** lists open
 tabs with unsaved changes. Neither restores discarded work after the app

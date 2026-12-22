@@ -20,7 +20,7 @@ pub struct HeaderInput<'a> {
     pub leading: f32,
     /// Distance from the client's trailing edge, clear of native controls.
     pub trailing: f32,
-    /// Whether File has its own control at the trailing edge.
+    /// Whether File may have its own control beside More.
     pub file: bool,
     /// Full measured widths in tab order. The active one includes its close control.
     pub tabs: &'a [f32],
@@ -44,51 +44,87 @@ pub struct DocumentHeader {
     pub strip: Bounds,
     pub tabs: Fit,
     pub overflow: Option<Overflow>,
-    /// The plus button inside the strip.
-    pub plus: Bounds,
+    /// The plus button inside the strip, unless it folded into More.
+    pub plus: Option<Bounds>,
+    /// The island holding File and More.
+    pub trailing: Bounds,
+    /// The File button inside the trailing island, unless it folded into More.
     pub file: Option<Bounds>,
+    /// The More button, which is always present.
+    pub more: Bounds,
 }
 
 impl DocumentHeader {
     /// Leading edge of the overflow control while tabs are hidden.
     pub fn overflow_start(&self) -> Option<f32> {
-        self.overflow
-            .map(|overflow| self.plus.start - GAP - overflow.width)
+        let end = self
+            .plus
+            .map_or(self.strip.end - ISLAND_INSET, |plus| plus.start - GAP);
+        self.overflow.map(|overflow| end - overflow.width)
+    }
+
+    /// The button a file menu opens from. More stands in for a folded one.
+    pub fn menu_face(&self, trailing: bool) -> Bounds {
+        let face = if trailing { self.file } else { self.plus };
+        face.unwrap_or(self.more)
     }
 }
 
 /// Center the strip in the client. Shift it only to keep a draggable gap
-/// beside Files and File, then shorten tabs. The overflow count goes
-/// before the active title does. Plus never folds away.
+/// beside Files and the trailing island, then hide inactive tabs and shorten
+/// the active one. File folds into More next, followed by plus. The overflow
+/// count goes only when both are folded and the title still has no room.
 pub fn document_header(input: HeaderInput<'_>) -> DocumentHeader {
     let button = header(input.client).button;
-    let island = button + 2. * ISLAND_INSET;
     let files = Bounds {
         start: input.leading,
-        end: input.leading + island,
+        end: input.leading + button + 2. * ISLAND_INSET,
     };
-    let trailing = input.client - input.trailing;
-    let file = input.file.then_some(Bounds {
-        start: trailing - island,
-        end: trailing,
-    });
     let left = files.end + DRAG_GAP;
-    let right = file.map_or(trailing, |file| file.start - DRAG_GAP);
+    let trailing = |file: bool| {
+        let end = input.client - input.trailing;
+        let buttons = if file { 2. * button + GAP } else { button };
+        Bounds {
+            start: end - buttons - 2. * ISLAND_INSET,
+            end,
+        }
+    };
+    // Room inside the strip for the tabs and any overflow control.
+    let room = |file: bool, plus: bool| {
+        let plus = if plus { GAP + button } else { 0. };
+        trailing(file).start - DRAG_GAP - left - 2. * ISLAND_INSET - plus
+    };
+    let counted_width = input.overflow.max(button);
+    let several = input.tabs.len() > 1;
+    let reserve = if several { counted_width + GAP } else { 0. };
+    let total = input.tabs.iter().sum::<f32>() + GAP * input.tabs.len().saturating_sub(1) as f32;
+    // Use the same shortest title for every tab. Folding must not depend on
+    // which one is active, or controls would move when switching tabs.
+    let (file, plus) = [(input.file, true), (false, true)]
+        .into_iter()
+        .find(|&(file, plus)| {
+            let room = room(file, plus);
+            total <= room || room - reserve >= MIN_ACTIVE_TAB
+        })
+        .unwrap_or((false, false));
+    let room = room(file, plus);
+    let trailing = trailing(file);
+    let more = Bounds {
+        start: trailing.end - ISLAND_INSET - button,
+        end: trailing.end - ISLAND_INSET,
+    };
+    let file = file.then_some(Bounds {
+        start: trailing.start + ISLAND_INSET,
+        end: trailing.start + ISLAND_INSET + button,
+    });
+    let right = trailing.start - DRAG_GAP;
     let minimum = input
         .tabs
         .get(input.active)
         .map_or(MIN_ACTIVE_TAB, |width| width.min(MIN_ACTIVE_TAB));
     let fit = |overflow: f32| {
-        tabs::fit_open(
-            input.tabs,
-            input.active,
-            minimum,
-            right - left - island - GAP,
-            GAP,
-            overflow + GAP,
-        )
+        tabs::fit_open(input.tabs, input.active, minimum, room, GAP, overflow + GAP)
     };
-    let counted_width = input.overflow.max(button);
     let counted_fit = fit(counted_width);
     let counted = counted_fit != Fit::OverflowOnly;
     let (tabs, overflow_width) = if counted {
@@ -106,7 +142,7 @@ pub fn document_header(input: HeaderInput<'_>) -> DocumentHeader {
         hidden,
         counted,
     });
-    // Every item before plus carries one trailing gap.
+    // Every item here carries one trailing gap, which plus needs.
     let run = match &tabs {
         Fit::Hidden | Fit::OverflowOnly => 0.,
         Fit::Visible {
@@ -122,7 +158,12 @@ pub fn document_header(input: HeaderInput<'_>) -> DocumentHeader {
             shown.sum::<f32>()
         }
     } + overflow.map_or(0., |overflow| overflow.width + GAP);
-    let width = island + run;
+    let content = if plus {
+        run + button
+    } else {
+        (run - GAP).max(0.)
+    };
+    let width = content + 2. * ISLAND_INSET;
     let start = (0.5 * (input.client - width)).min(right - width).max(left);
     let end = start + width;
     DocumentHeader {
@@ -130,11 +171,13 @@ pub fn document_header(input: HeaderInput<'_>) -> DocumentHeader {
         strip: Bounds { start, end },
         tabs,
         overflow,
-        plus: Bounds {
+        plus: plus.then_some(Bounds {
             start: end - ISLAND_INSET - button,
             end: end - ISLAND_INSET,
-        },
+        }),
+        trailing,
         file,
+        more,
     }
 }
 
@@ -175,8 +218,10 @@ mod tests {
         let bounds = |start, end| Bounds { start, end };
         assert_eq!(header.files, bounds(100., 140.));
         assert_eq!(header.strip, bounds(459., 621.));
-        assert_eq!(header.plus, bounds(585., 617.));
-        assert_eq!(header.file, Some(bounds(1026., 1066.)));
+        assert_eq!(header.plus, Some(bounds(585., 617.)));
+        assert_eq!(header.trailing, bounds(992., 1066.));
+        assert_eq!(header.file, Some(bounds(996., 1028.)));
+        assert_eq!(header.more, bounds(1030., 1062.));
         assert_eq!(
             header.tabs,
             Fit::Visible {
@@ -191,19 +236,24 @@ mod tests {
     fn compact_native_buttons_shift_the_strip_before_the_title_shortens() {
         // Caption buttons and their gap occupy 141.25 px.
         let short = fit(430., 4., 141.25, &[110.]);
-        assert_eq!(short.strip.end, 238.75);
+        assert_eq!(short.strip.end, 210.75);
         assert_eq!(short.strip.width(), 146.);
         let long = fit(430., 4., 141.25, &[300.]);
-        assert_eq!((long.strip.start, long.strip.end), (54., 238.75));
+        assert_eq!((long.strip.start, long.strip.end), (54., 210.75));
+        assert!(short.file.is_some() && long.file.is_some());
         assert_eq!(
             long.tabs,
             Fit::Visible {
                 tabs: 0..1,
-                active_width: 148.75,
+                active_width: 120.75,
                 overflow: false,
             }
         );
+        // A second tab needs the overflow control, so File gives up its place.
         let crowded = fit(430., 4., 141.25, &[180., 180.]);
+        assert_eq!(crowded.file, None);
+        assert!(crowded.plus.is_some());
+        assert_eq!(crowded.strip.end, 238.75);
         assert_eq!(
             crowded.tabs,
             Fit::Visible {
@@ -215,12 +265,18 @@ mod tests {
     }
 
     #[test]
-    fn overflow_drops_its_count_before_the_active_title_gets_too_short() {
-        let at = |width| fit_counted(430., 4., 141.25, &[180.; 12], width);
-        for (width, active, expected, counted) in
-            [(42., 104.75, 42., true), (43., 120.75, 26., false)]
-        {
-            let header = at(width);
+    fn file_then_plus_fold_before_the_overflow_loses_its_count() {
+        // Wider native buttons leave less room than any supported caption.
+        for (trailing, width, active, expected, counted, plus) in [
+            (141.25, 42., 104.75, 42., true, true),
+            (141.25, 43., 131.75, 43., true, false),
+            (180., 43., 110., 26., false, false),
+        ] {
+            let header = fit_counted(430., 4., trailing, &[180.; 12], width);
+            assert_eq!(header.file, None);
+            assert_eq!(header.plus.is_some(), plus);
+            assert_eq!(header.menu_face(true), header.more);
+            assert_eq!(header.menu_face(false), header.plus.unwrap_or(header.more));
             assert_eq!(
                 header.tabs,
                 Fit::Visible {
@@ -237,7 +293,8 @@ mod tests {
                     counted,
                 })
             );
-            assert_eq!((header.strip.start, header.strip.end), (54., 238.75));
+            let end = 430. - trailing - 34. - DRAG_GAP;
+            assert_eq!((header.strip.start, header.strip.end), (54., end));
             // Its menu starts under the control, after the active tab.
             let after_tab = 54. + ISLAND_INSET + active + GAP;
             assert_eq!(header.overflow_start(), Some(after_tab));
@@ -253,17 +310,46 @@ mod tests {
             for (leading, trailing) in [(4., 4.), (104., 14.), (4., 141.25)] {
                 for tabs in [&[90.][..], &[212.], &[212., 185.], &[212.; 40]] {
                     let header = fit(client, leading, trailing, tabs);
-                    let file = header.file.expect("File");
                     assert!(header.strip.start - header.files.end >= DRAG_GAP);
-                    assert!(file.start - header.strip.end >= DRAG_GAP - 0.01);
-                    assert_eq!(file.end, client - trailing);
-                    assert!(header.plus.start >= header.strip.start + ISLAND_INSET);
+                    assert!(header.trailing.start - header.strip.end >= DRAG_GAP - 0.01);
+                    assert_eq!(header.trailing.end, client - trailing);
+                    assert_eq!(header.more.end, header.trailing.end - ISLAND_INSET);
+                    if let Some(file) = header.file {
+                        assert_eq!(file.start, header.trailing.start + ISLAND_INSET);
+                        assert!((header.more.start - file.end - GAP).abs() < 0.01);
+                    }
+                    if let Some(plus) = header.plus {
+                        assert!(plus.start >= header.strip.start + ISLAND_INSET);
+                    }
                     let Fit::Visible { active_width, .. } = header.tabs else {
                         panic!("active title folded away at {client}");
                     };
                     assert!(active_width >= tabs[0].min(MIN_ACTIVE_TAB));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn switching_tabs_keeps_every_control_in_place() {
+        // The active tab's close control adds 27 px wherever it is.
+        let faces = |active: usize| {
+            let mut tabs = [52., 185., 90., 185.];
+            tabs[active] += 27.;
+            let header = document_header(HeaderInput {
+                client: 430.,
+                leading: 4.,
+                trailing: 141.25,
+                file: true,
+                tabs: &tabs,
+                active,
+                overflow: 26.,
+            });
+            assert!(matches!(header.tabs, Fit::Visible { .. }));
+            (header.file, header.plus.is_some(), header.more)
+        };
+        for active in 1..4 {
+            assert_eq!(faces(active), faces(0));
         }
     }
 

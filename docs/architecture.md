@@ -271,11 +271,12 @@ the same text, including when a new location empties the filter. A keyboard
 move, a row that moved or a new number of visible rows brings the focused row
 into view. Other redraws leave the scroll position alone.
 
-`sidebar::popup` owns the two menus inside Files, for sorting and browsing and
-for one folder. An open one takes input from everything behind it, including
-window and document shortcuts, and returns focus to the control or tree it
-opened from. It closes when the window changes size, when its folder leaves the
-tree or when another surface takes over.
+`sidebar::popup` owns the three menus inside Files, for sorting and browsing, for
+the folders to browse and for one folder. An open one takes input from everything
+behind it, including window and document shortcuts, and returns focus to the
+control or tree it opened from. It closes when the window changes size, when its
+folder leaves the tree, when the location changes under its list of folders or
+when another surface takes over.
 
 `sidebar::resize` changes the saved width of a dock or a sheet by drag, key or
 accessibility action. Each request starts from the visible edge and is saved
@@ -474,6 +475,12 @@ the location, up to eight earlier ones, expansion, focus, selection and the name
 filter. Its only way to a new root is the answer to its own latest folder picker.
 The current location stays until the new one has opened. Entering a listed folder
 keeps the same root.
+
+So does visiting a place. `places` names the picked folder and the current one
+inside it, never an earlier location or pick. `visit_place` accepts only a target
+issued for the current location and starts a new tree from the same root. Storage
+checks that root again when it lists, so a replaced folder reports itself. The
+current place changes nothing.
 
 The host takes jobs from `next_work`, runs each on a worker and passes every reply
 to `deliver`, even after the window has moved on. A job keeps its slot until then.

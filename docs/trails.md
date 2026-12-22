@@ -250,7 +250,8 @@ its own tests fill.
 2. [Browser](../crates/views/src/window/browser.rs) owns the picker, location,
    filter and job limits. If a folder never loads, check that the host delivers
    every reply, then follow `next_job`. If a late reply changes something, start
-   at `deliver`.
+   at `deliver`. If the list of folders is wrong or a visit is refused, start at
+   `places` and `visit_place`.
 3. [Tree](../crates/views/src/window/browser/tree.rs) keeps folders, focus and
    the displayed rows. `install` replaces a listing and repairs focus. Keys that
    survive a refresh come from `arrange` in
@@ -263,22 +264,25 @@ its own tests fill.
    `deliver_browse`. If the focused row is out of view, start at `hold_row`, or at
    `apply_filter` after a search. If a message is missing, start at `empty_message`
    for the tree and `folder_notices` for the document.
-6. [Its menus](../crates/ui/src/sidebar/popup.rs) list Sort and browse and a
-   folder's options. If a menu stays open too long, start at `settle_popup`. If a
-   shortcut acts behind one, start at `reaches_window`. If its rows, rule or
-   caption are misplaced, start at `layout`, or at `caption_lines` when a long
-   folder name wraps. A press that reaches the
-   wrong row starts at `Target` in [modal](../crates/ui/src/modal.rs).
+6. [Its menus](../crates/ui/src/sidebar/popup.rs) list Sort and browse, the folders
+   to browse and a folder's options. If a menu stays open too long, start at
+   `settle_popup`. If a shortcut acts behind one, start at `reaches_window`. If its
+   rows, rule or caption are misplaced, start at `layout`, or at `wrapped_lines`
+   when a long folder name wraps in a caption or a row. A press that reaches the
+   wrong row starts at `Target` in [modal](../crates/ui/src/modal.rs). If the
+   folder's name above the search is missing, start at `location_parts` in
+   [sidebar](../crates/ui/src/sidebar.rs).
 
 Run `cargo test --locked -p pell-ui --lib sidebar::tree` for rows, messages, focus and
 the search over real folders, and `cargo test --locked -p pell-ui --lib sidebar::popup`
-for menu items and keys. Follow the manual steps in
+for menu items and keys. `cargo test --locked -p pell-ui --lib sidebar::tests` covers
+the name above the search. Follow the manual steps in
 [Contributing](../CONTRIBUTING.md) for focus and scrolling in a window.
 
 Run `cargo test --locked -p pell-actions --features test-support --test browse` for
 real folders, links, a replaced root and shared names in deep listings. Run
 `cargo test --locked -p pell-views --test sidebar` for late replies, refresh,
-limits, filtering, keyboard movement and the file behind a real row. Run
+places, limits, filtering, keyboard movement and the file behind a real row. Run
 `cargo test --locked -p pell-views --lib browser` for a very deep tree on a small
 stack and for a filter cancelled partway.
 

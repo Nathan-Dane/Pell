@@ -226,9 +226,17 @@ and brackets, starting once with each language. The lines should follow the name
 order, and a number should stay beside the same words as in a single line. A screen
 reader should read each name once and in one piece.
 
+Name a folder مرحبا بكم 2026-12-22 نهاية and compare it in its options, where it fits
+on one line, with a longer name in **Browse folders…** where the line breaks just
+before the date. The date should run the same way in both. Repeat with 50% and #7,
+then with Hebrew and English words instead of Arabic, which keep the date in order.
+Try brackets that open on one line and close on the next. No line should show a box
+or extra space where its direction changes.
+
 Give both folders names of 235 to 240 letters and make the window 400 px high. Open
 **Browse folders…** and press End. **Open folder…** should show whole, with the same
-space below it as in a menu that fits. Home should return to the title and the space
+5 px below it as in a menu that fits, from both buttons in windows 430, 740 and
+1080 px wide and in the full sidebar. Home should return to the title and the space
 above it. Up and Down should bring each row into view, and Escape should return the
 focus to the button. Enter on **Open folder…** should open the system's picker.
 

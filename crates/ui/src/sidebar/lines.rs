@@ -61,6 +61,8 @@ fn divide(
     mut first_break: impl FnMut(&str, f32) -> usize,
     mut measure: impl FnMut(&SharedString) -> f32,
 ) -> Vec<SharedString> {
+    let reading = Reading::new(name);
+    let painted = |line| painted(name, reading.as_ref(), line);
     let mut lines = Vec::new();
     let mut start = 0;
     loop {
@@ -75,7 +77,7 @@ fn divide(
             }
             let next = first_break(rest, room);
             let fits =
-                next <= end || next < over && measure(&painted(name, start..start + next)) <= width;
+                next <= end || next < over && measure(&painted(start..start + next)) <= width;
             if fits {
                 end = end.max(next);
                 low = room;
@@ -85,7 +87,7 @@ fn divide(
             }
             room = f32::midpoint(low, high);
         }
-        lines.push(painted(name, start..start + end));
+        lines.push(painted(start..start + end));
         start += end;
         if start >= name.len() {
             return lines;
@@ -94,66 +96,271 @@ fn divide(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Direction {
+enum Side {
     Left,
     Right,
 }
 
-impl Direction {
-    /// The direction a character sets, if it sets one.
-    fn of(character: char) -> Option<Self> {
-        let right = matches!(character,
-            '\u{590}'..='\u{8ff}'
-            | '\u{fb1d}'..='\u{fdff}'
+/// What a character does to the direction of the text around it. These follow
+/// the Unicode Bidirectional Algorithm, for the characters names commonly have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Class {
+    Left,
+    Right,
+    /// Right to left, and digits after it order their signs that way too.
+    Arabic,
+    /// A digit, which takes its direction from the letters before it.
+    Digit,
+    ArabicDigit,
+    /// A sign that belongs to the digits beside it, such as # and %.
+    Sign,
+    Neutral,
+}
+
+impl Class {
+    fn of(character: char) -> Self {
+        match character {
+            '0'..='9' | '\u{6f0}'..='\u{6f9}' | '\u{ff10}'..='\u{ff19}' => Self::Digit,
+            '\u{660}'..='\u{669}' | '\u{66b}' | '\u{66c}' => Self::ArabicDigit,
+            '#'
+            | '$'
+            | '%'
+            | '\u{a2}'..='\u{a5}'
+            | '\u{b0}'
+            | '\u{b1}'
+            | '\u{66a}'
+            | '\u{2030}'..='\u{2034}'
+            | '\u{20a0}'..='\u{20cf}' => Self::Sign,
+            _ if !character.is_alphabetic() => Self::Neutral,
+            '\u{600}'..='\u{7bf}'
+            | '\u{860}'..='\u{8ff}'
+            | '\u{fb50}'..='\u{fdff}'
             | '\u{fe70}'..='\u{feff}'
+            | '\u{10d00}'..='\u{10d3f}'
+            | '\u{1ec70}'..='\u{1ecbf}'
+            | '\u{1ed00}'..='\u{1ed4f}'
+            | '\u{1ee00}'..='\u{1eeff}' => Self::Arabic,
+            '\u{590}'..='\u{85f}'
+            | '\u{fb1d}'..='\u{fb4f}'
             | '\u{10800}'..='\u{10fff}'
-            | '\u{1e800}'..='\u{1efff}');
-        character
-            .is_alphabetic()
-            .then_some(if right { Self::Right } else { Self::Left })
+            | '\u{1e800}'..='\u{1efff}' => Self::Right,
+            _ => Self::Left,
+        }
     }
 
-    fn first(text: &str) -> Option<Self> {
-        text.chars().find_map(Self::of)
-    }
-
-    /// An invisible character that sets this direction.
-    fn mark(self) -> char {
+    /// The direction of a letter. Nothing else sets one on its own.
+    fn side(self) -> Option<Side> {
         match self {
-            Self::Left => '\u{200e}',
-            Self::Right => '\u{200f}',
+            Self::Left => Some(Side::Left),
+            Self::Right | Self::Arabic => Some(Side::Right),
+            _ => None,
         }
     }
 }
 
+impl Side {
+    fn class(self) -> Class {
+        match self {
+            Self::Left => Class::Left,
+            Self::Right => Class::Right,
+        }
+    }
+}
+
+/// An invisible character that acts as a letter of this class.
+fn mark(letter: Class) -> char {
+    match letter {
+        Class::Arabic => '\u{61c}',
+        Class::Right => '\u{200f}',
+        _ => '\u{200e}',
+    }
+}
+
+struct Character {
+    at: usize,
+    character: char,
+    class: Class,
+    /// The direction it gives to neutral characters beside it.
+    side: Option<Side>,
+    /// The other bracket of a pair.
+    pair: Option<usize>,
+}
+
+/// How a whole name reads, if any of it reads from right to left.
+struct Reading {
+    base: Side,
+    characters: Vec<Character>,
+}
+
+impl Reading {
+    fn new(name: &str) -> Option<Self> {
+        let mut characters: Vec<_> = name
+            .char_indices()
+            .map(|(at, character)| Character {
+                at,
+                character,
+                class: Class::of(character),
+                side: None,
+                pair: None,
+            })
+            .collect();
+        let right =
+            |c: &Character| matches!(c.class, Class::Right | Class::Arabic | Class::ArabicDigit);
+        if !characters.iter().any(right) {
+            return None;
+        }
+        let base = characters.iter().find_map(|c| c.class.side());
+        let base = base.unwrap_or(Side::Left);
+        let mut letters = base;
+        let mut open: Vec<(usize, char)> = Vec::new();
+        for at in 0..characters.len() {
+            let Character {
+                character, class, ..
+            } = characters[at];
+            if let Some(side) = class.side() {
+                letters = side;
+            }
+            characters[at].side = match class {
+                Class::Digit => Some(letters),
+                Class::ArabicDigit => Some(Side::Right),
+                _ => class.side(),
+            };
+            let closing = match character {
+                '(' => ')',
+                '[' => ']',
+                '{' => '}',
+                _ => {
+                    let first = open.iter().rposition(|(_, closing)| *closing == character);
+                    if let Some(first) = first {
+                        let (start, _) = open[first];
+                        open.truncate(first);
+                        characters[start].pair = Some(at);
+                        characters[at].pair = Some(start);
+                    }
+                    continue;
+                }
+            };
+            open.push((at, closing));
+        }
+        let mut reading = Self { base, characters };
+        reading.join_brackets();
+        Some(reading)
+    }
+
+    /// Both brackets of a pair take one direction. It is the name's own if
+    /// anything between them has that, and otherwise that of the text before.
+    fn join_brackets(&mut self) {
+        for start in 0..self.characters.len() {
+            let Some(end) = self.characters[start].pair.filter(|end| *end > start) else {
+                continue;
+            };
+            let inside = self.characters[start + 1..end].iter();
+            let mut inside = inside.filter(|c| c.pair.is_none()).filter_map(|c| c.side);
+            let Some(first) = inside.next() else {
+                continue;
+            };
+            let side = if first == self.base || inside.any(|side| side == self.base) {
+                self.base
+            } else {
+                self.before(start)
+            };
+            self.characters[start].side = Some(side);
+            self.characters[end].side = Some(side);
+        }
+    }
+
+    /// The direction that neutral text after the characters up to here meets.
+    fn before(&self, end: usize) -> Side {
+        let side = self.characters[..end].iter().rev().find_map(|c| c.side);
+        side.unwrap_or(self.base)
+    }
+
+    fn index(&self, byte: usize) -> usize {
+        self.characters.partition_point(|c| c.at < byte)
+    }
+
+    /// Part of the name, with marks wherever the rest of the name decided a
+    /// direction that this part would not have alone.
+    fn part(&self, line: Range<usize>) -> String {
+        let (start, end) = (self.index(line.start), self.index(line.end));
+        let shown = &self.characters[start..end];
+        let mut marked = String::with_capacity(line.len() + 16);
+
+        // The last letter that this line's digits follow, in the whole name and
+        // in the text so far.
+        let letters = self.characters[..start].iter().rev();
+        let mut letter = letters
+            .map(|c| c.class)
+            .find(|class| class.side().is_some())
+            .unwrap_or(self.base.class());
+        let mut seen = self.before(start).class();
+        // A letter at the start replaces whatever came before it.
+        let letter_first = shown.first().is_some_and(|c| c.class.side().is_some());
+        if !letter_first && seen != self.base.class() {
+            marked.push(mark(seen));
+        }
+        for (at, c) in shown.iter().enumerate() {
+            if c.class.side().is_some() {
+                letter = c.class;
+                seen = letter;
+            }
+            // Signs join their digits, except after Arabic.
+            let digits = match c.class {
+                Class::Digit => true,
+                Class::Sign if letter != Class::Arabic => {
+                    let mut rest = shown[at..].iter().map(|c| c.class);
+                    rest.find(|class| *class != Class::Sign) == Some(Class::Digit)
+                }
+                _ => false,
+            };
+            if digits && seen != letter {
+                marked.push(mark(letter));
+                seen = letter;
+            }
+            let split = c.pair.is_some_and(|pair| !(start..end).contains(&pair));
+            if let Some(side) = c.side.filter(|_| split) {
+                seen = side.class();
+                marked.extend([mark(seen), c.character, mark(seen)]);
+            } else {
+                marked.push(c.character);
+            }
+        }
+        // Neutral text at the end leads to what the next line starts with.
+        let next = self.characters[end..].iter().find_map(|c| c.side);
+        let next = next.filter(|next| *next != self.base);
+        let neutral = shown
+            .last()
+            .is_some_and(|c| matches!(c.class, Class::Neutral | Class::Sign));
+        if let Some(next) = next.filter(|_| neutral) {
+            marked.push(mark(next.class()));
+        }
+
+        let first = marked.chars().find_map(|character| match character {
+            '\u{200e}' => Some(Side::Left),
+            '\u{200f}' => Some(Side::Right),
+            _ => Class::of(character).side(),
+        });
+        if first != Some(self.base) {
+            marked.insert(0, mark(self.base.class()));
+        }
+        marked
+    }
+}
+
 /// The text to paint for one line, without the spaces it breaks after. Shaping
-/// sees only this line, so one that would read differently on its own gets marks
-/// for the direction of the name and of the letters beside it.
-fn painted(name: &str, line: Range<usize>) -> SharedString {
+/// sees only this line, so `reading` keeps the order it has in the whole name.
+fn painted(name: &str, reading: Option<&Reading>, line: Range<usize>) -> SharedString {
+    if line == (0..name.len()) {
+        return name.to_owned().into();
+    }
     let mut text = &name[line.clone()];
     if line.end < name.len() {
         text = text.trim_end_matches(' ');
     }
-    let right = |c| Direction::of(c) == Some(Direction::Right);
-    if !name.chars().any(right) {
-        return text.to_owned().into();
+    match reading {
+        Some(reading) => reading.part(line.start..line.start + text.len()).into(),
+        None => text.to_owned().into(),
     }
-    let base = Direction::first(name).unwrap_or(Direction::Left);
-    let before = name[..line.start].chars().rev().find_map(Direction::of);
-    let after = Direction::first(&name[line.end..]);
-    let other = |side: Option<Direction>| side.filter(|side| *side != base);
-    let open = |edge: Option<char>| edge.is_some_and(|edge| Direction::of(edge).is_none());
-
-    let mut marked = String::with_capacity(text.len() + 9);
-    let before = other(before).filter(|_| open(text.chars().next()));
-    if before.is_some() || Direction::first(text) != Some(base) {
-        marked.push(base.mark());
-    }
-    marked.extend(before.map(Direction::mark));
-    marked.push_str(text);
-    let after = other(after).filter(|_| open(text.chars().next_back()));
-    marked.extend(after.map(Direction::mark));
-    marked.into()
 }
 
 #[cfg(test)]
@@ -162,7 +369,7 @@ mod tests {
     use gpui::{NoopTextSystem, TextSystem};
     use std::sync::Arc;
 
-    const MARKS: [char; 2] = ['\u{200e}', '\u{200f}'];
+    const MARKS: [char; 3] = ['\u{200e}', '\u{200f}', '\u{61c}'];
 
     /// Every character here is 6 px wide, and an emoji twice that.
     fn lines(name: &str, width: f32) -> Vec<String> {
@@ -225,19 +432,21 @@ mod tests {
         assert!(lines.iter().all(|line| letters(line) == 5));
     }
 
+    fn part(name: &str, line: &str) -> String {
+        let start = name.find(line).expect("line");
+        let reading = Reading::new(name);
+        painted(name, reading.as_ref(), start..start + line.len()).to_string()
+    }
+
     #[test]
     fn a_mixed_name_keeps_its_direction_on_every_line() {
-        let part = |name: &str, line: &str| {
-            let start = name.find(line).expect("line");
-            painted(name, start..start + line.len()).to_string()
-        };
         // The name reads left to right, so a Hebrew line does too.
         let name = "Notes שלום 12 עולם - end";
         assert_eq!(part(name, "Notes "), "Notes");
         assert_eq!(part(name, "שלום "), "\u{200e}שלום");
         // The number and the dash still belong to the letters around them.
         assert_eq!(part(name, "12 עולם "), "\u{200e}\u{200f}12 עולם");
-        assert_eq!(part(name, "שלום 12 "), "\u{200e}שלום 12\u{200f}");
+        assert_eq!(part(name, "שלום 12 "), "\u{200e}שלום 12");
         assert_eq!(part(name, "- end"), "\u{200e}\u{200f}- end");
         // Here Latin is the exception.
         let name = "שלום Pell (one) עולם";
@@ -250,10 +459,60 @@ mod tests {
         }
         assert_eq!(part("one - two", "- two"), "- two");
 
-        let name = "Plan שלום עולם 2026 ראשון Pell שני 界 end".repeat(3);
+        let name = "Plan שלום (עולם 2026) مرحبا 50% Pell שני 界 #7 end".repeat(3);
         for width in [30., 60., 120.] {
             let plain = lines(&name, width).concat().replace(MARKS, "");
             assert_eq!(plain.replace(' ', ""), name.replace(' ', ""));
         }
+    }
+
+    #[test]
+    fn numbers_on_a_new_line_still_follow_the_letters_before_them() {
+        // After Arabic, a date runs from right to left and the percent sign and
+        // number sign change sides, as they do when the name fits on one line.
+        for (number, painted) in [
+            ("2026-12-22", "\u{61c}2026-12-22"),
+            ("50%", "\u{61c}50%"),
+            ("#7", "#\u{61c}7"),
+        ] {
+            let name = format!("مرحبا بكم {number} نهاية");
+            let line = format!("{number} نهاية");
+            assert_eq!(part(&name, &line), format!("{painted} نهاية"));
+            // The mark alone might not set the direction of a line.
+            let name = format!("مرحبا بكم {number}");
+            assert_eq!(part(&name, number), format!("\u{200f}{painted}"));
+            // Hebrew and Latin leave them in order.
+            let name = format!("שלום {number} עולם");
+            let line = format!("{number} עולם");
+            assert_eq!(part(&name, &line), line);
+            let name = format!("Notes {number} end");
+            let line = format!("{number} end");
+            assert_eq!(part(&name, &line), line);
+        }
+        // The closest letters count, not those the name starts with.
+        let name = "Notes مرحبا 2026-12-22 end";
+        let line = "\u{200e}\u{200f}\u{61c}2026-12-22 end";
+        assert_eq!(part(name, "2026-12-22 end"), line);
+        let name = "مرحبا Pell 50% نهاية";
+        assert_eq!(part(name, "50% نهاية"), "\u{200f}\u{200e}50% نهاية");
+        assert_eq!(part("مرحبا ١٢ نهاية", "١٢ نهاية"), "١٢ نهاية");
+    }
+
+    #[test]
+    fn punctuation_and_brackets_keep_their_side_across_lines() {
+        let name = "one שלום, 12 end";
+        assert_eq!(part(name, "one שלום, "), "one שלום,\u{200f}");
+        let name = "Notes مرحبا - 7 end";
+        assert_eq!(part(name, "- 7 end"), "\u{200e}\u{200f}- \u{61c}7 end");
+        // The other bracket and some of the text between them are elsewhere.
+        assert_eq!(
+            part("Pell (one שלום) 12 עולם", "שלום) 12 עולם"),
+            "\u{200e}שלום\u{200e})\u{200e} \u{200f}12 עולם"
+        );
+        assert_eq!(
+            part("שלום (one two) עולם", "two) עולם"),
+            "\u{200f}two\u{200f})\u{200f} עולם"
+        );
+        assert_eq!(part("one (שלום) -5", "-5"), "\u{200e}-\u{200f}5");
     }
 }

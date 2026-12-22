@@ -351,6 +351,20 @@ fn height(parts: &[Part], rows: &[f32], caption: f32) -> f32 {
     last.map_or(0., |area| area.top + area.height) + MENU_INSET
 }
 
+/// The space above each of these areas, once they are stacked.
+fn gaps(areas: &[Area]) -> Vec<f32> {
+    let mut bottom = MENU_INSET;
+    let gap = |area: &Area| area.top - std::mem::replace(&mut bottom, area.top + area.height);
+    areas.iter().map(gap).collect()
+}
+
+/// A part in a box with the space above it. GPUI measures what can scroll from
+/// the top of the first box and leaves out its margin, so a margin here would
+/// be missing below the last item.
+fn spaced(gap: f32, part: impl IntoElement) -> Div {
+    div().flex_none().w_full().pt(px(gap)).child(part)
+}
+
 /// Whether a key would act on the window or a document behind the menu.
 fn reaches_window(event: &KeyDownEvent) -> bool {
     event.keystroke.key == "tab"
@@ -686,23 +700,18 @@ impl Host {
         let mut places = places.into_iter();
         let mut slot = FIRST_ITEM;
         let mut content = Vec::new();
-        let mut bottom = MENU_INSET;
-        for (part, area) in parts.iter().zip(layout(parts, &rows, tall, place.width)) {
-            let gap = px(area.top - bottom);
-            bottom = area.top + area.height;
+        let areas = layout(parts, &rows, tall, place.width);
+        for ((part, area), gap) in parts.iter().zip(&areas).zip(gaps(&areas)) {
             let indent = px(area.left - MENU_INSET);
-            content.push(match part {
+            let part = match part {
                 Part::Rule => modal::menu_rule(p)
-                    .mt(gap)
-                    .mb_0()
+                    .my_0()
                     .ml(indent)
                     .mr_0()
                     .w(px(area.width))
                     .into_any_element(),
                 Part::Caption => div()
                     .id("files-popup-caption")
-                    .flex_none()
-                    .mt(gap)
                     .ml(indent)
                     .w(px(area.width))
                     .h(px(area.height))
@@ -728,9 +737,10 @@ impl Host {
                         None => self.popup_item(*item, slot, menu, cx),
                     };
                     slot += 1;
-                    row.mt(gap).into_any_element()
+                    row.into_any_element()
                 }
-            });
+            };
+            content.push(spaced(gap, part));
         }
         let card = modal::menu_card("files-popup", p)
             .absolute()
@@ -1049,6 +1059,51 @@ mod tests {
         assert_eq!(resting(PICKED, 1, 71.), Some((3, Some(71.))));
         // The only item is the last. It has to be in view.
         assert_eq!(resting(FOLDER, 0, 9.), Some((1, Some(9.))));
+    }
+
+    #[test]
+    fn a_menu_can_scroll_through_all_of_its_height() {
+        // GPUI adds the card's padding to the span of the boxes in it, which has
+        // their padding but not the margin above the first.
+        let scrolls = |areas: &[Area], shown: f32| {
+            let boxes = areas.iter().zip(gaps(areas)).map(|(area, gap)| {
+                let mut part = spaced(gap, div());
+                let style = part.style();
+                assert!(style.margin.top.is_none());
+                assert_eq!(style.padding.top, Some(px(gap).into()));
+                gap + area.height
+            });
+            boxes.sum::<f32>() + 2. * MENU_INSET - shown
+        };
+        // Two names of 240 letters in a low window, below either button.
+        let rows = [168., 168., 32.];
+        for (width, left, top) in [430., 740., 1080.]
+            .into_iter()
+            .flat_map(|width| [(width, 20., 96.), (width, 238., 52.)])
+        {
+            let anchor = Area {
+                left,
+                top,
+                width: 28.,
+                height: 30.,
+            };
+            let space = browser::popup((width, 400.), anchor, 0.);
+            let areas = layout(NESTED, &rows, CAPTION_LINE, space.width);
+            let limit = scrolls(&areas, space.max_height);
+            assert!(limit > 0., "the menu is too tall for the window");
+            // At the end, the last item stops the whole inset above the edge.
+            let last = areas.last().expect("an item");
+            near(
+                space.max_height - (last.top + last.height - limit),
+                MENU_INSET,
+            );
+            assert_eq!(areas[0].top, MENU_INSET + 4.);
+        }
+        for full in [false, true] {
+            let parts = Kind::Sort { full }.parts();
+            let areas = layout(parts, &[32.; MAX_ITEMS], CAPTION_LINE, 294.);
+            near(scrolls(&areas, 100.), 36.04);
+        }
     }
 
     #[test]

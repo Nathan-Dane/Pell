@@ -279,7 +279,9 @@ folder leaves the tree, when the location changes under its list of folders or
 when another surface takes over.
 
 `sidebar::lines` divides a long folder name into lines in reading order, for both
-measuring and painting. Each line keeps the direction of the whole name.
+measuring and painting. Each line keeps the order it has in the whole name. Where
+shaping it alone would change that, such as for a date after Arabic, the painted
+text gets invisible direction marks. They never reach the accessible name.
 Assistive technology still gets the name in one piece.
 
 `sidebar::resize` changes the saved width of a dock or a sheet by drag, key or

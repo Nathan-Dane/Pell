@@ -1214,8 +1214,10 @@ fn open_identity_move_over_bound_path_preserves_conflict_review() {
 fn workspace_cancel_on_second_dirty_tab_restores_all_three_drafts() {
     use pell_views::CloseStep;
     let mut w = WindowSessions::new(Screen::Example(Presenter::untitled()));
+    // Review starts at the active tab, then follows the remaining tab order.
+    let first = w.active_id();
     insert(editor(w.active_mut()), "first");
-    let second = w.add(Screen::Example(Presenter::untitled()));
+    w.add(Screen::Example(Presenter::untitled()));
     insert(editor(w.active_mut()), "second");
     let origin = w.add(Screen::Example(Presenter::untitled()));
     insert(editor(w.active_mut()), "third");
@@ -1232,8 +1234,8 @@ fn workspace_cancel_on_second_dirty_tab_restores_all_three_drafts() {
         decide(&mut w, CloseAnswer::Discard),
         Transition::Proceed(Continuation::Close)
     ));
-    assert_eq!(w.finish_close(), CloseStep::Review(second));
-    assert!(w.activate(second));
+    assert_eq!(w.finish_close(), CloseStep::Review(first));
+    assert!(w.activate(first));
     assert!(matches!(
         decide(&mut w, CloseAnswer::Cancel),
         Transition::Stay

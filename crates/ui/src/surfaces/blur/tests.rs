@@ -31,7 +31,7 @@ fn moving_ink_changes_both_axes_and_leaves_no_stale_tile() {
             panic!("missing tile")
         };
         assert_eq!((width, height, bgra.len()), (30, 12, 30 * 12 * 4));
-        assert!(bgra.chunks_exact(4).all(|p| p[3] == 255));
+        assert!(bgra.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
         assert!(bgra[4 * (6 * 30 + 6)] <= bgra[4 * 6]);
         bgra[4 * 6 * 30..4 * 7 * 30].to_vec()
     };

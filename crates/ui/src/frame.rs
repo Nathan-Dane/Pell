@@ -157,6 +157,26 @@ impl Host {
         let file_feedback = self
             .background_file_feedback()
             .filter(|_| !view.status_is_refusal);
+        let mut obstruction = chrome.depth;
+        let file_notices =
+            self.file_notices(p, pane.width(), chrome.depth, None, window, |bottom| {
+                obstruction = obstruction.max(bottom);
+            });
+        // Only this direct, full-opacity editor path has complete paint coverage.
+        // GPUI keeps inherited opacity private, so admit only this known ancestry.
+        // Overlays, paint-only documents and other renderers keep opaque shells.
+        if lines.is_none()
+            && self.dialog.is_none()
+            && !self.modal_open()
+            && self.file_lifecycle.review().is_none()
+            && self.tabs.menu.is_none()
+            && file_notices.is_empty()
+            && p.theme.local_island().is_some()
+            && let Some(materials) = &self.materials
+        {
+            self.local.enable(materials, cx);
+        }
+        let layer = self.local.layer.clone();
         let (lower, status_island) = status::layout(
             window,
             p,
@@ -164,6 +184,7 @@ impl Host {
             file_feedback.is_some() || view.status_is_refusal || view.near_limit,
             metrics,
             status::StatusPane {
+                layer: layer.clone(),
                 width: pane.width(),
                 source: lines.is_none(),
                 // Document details leaves the row it explains in place.
@@ -177,11 +198,7 @@ impl Host {
             view.new_note.is_some() || destination.is_some(),
             lower,
         );
-        insets.clear_top(chrome.depth);
-        let file_notices =
-            self.file_notices(p, pane.width(), chrome.depth, None, window, |bottom| {
-                insets.clear_top(bottom);
-            });
+        insets.clear_top(obstruction);
         if let Some(dialog) = &self.dialog {
             // The mask stays in window coordinates, like the pane it is compared with.
             let caption = caption_mask(self.caption, chrome, client.width);
@@ -213,8 +230,14 @@ impl Host {
             self.note(p, lines, insets, viewport.size, window, cx)
         } else {
             self.note_focus = None;
-            self.editor
-                .render(presenter, insets, self.modal_open(), window, cx)
+            self.editor.render(
+                presenter,
+                insets,
+                self.modal_open(),
+                layer.clone(),
+                window,
+                cx,
+            )
         };
         let root = AccessibleFocus::Application
             .track(application("document", p), &self.focus, cx)
@@ -260,7 +283,8 @@ impl Host {
             })
             .when_some(lower.tools.filter(|_| !sheet), |surface, bounds| {
                 surface.child(
-                    island(p)
+                    layer
+                        .island(p)
                         .absolute()
                         .left(px(bounds.left))
                         .bottom(px(bounds.bottom))

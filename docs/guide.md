@@ -7,7 +7,11 @@ data. Its examples do not describe what is stored on your computer.
 On macOS, the desktop window shows a faint tint of what's behind it.
 macOS controls the blur strength. Turn on **Reduce transparency** or
 **Increase contrast** in Accessibility → Display to make the window opaque.
-Allow about a second for a change to appear. Floating controls stay opaque.
+Allow about a second for a change to appear. In the editable text view, text
+and selections scrolling behind the tabs, history buttons and status can show
+as soft color. The labels stay sharp. These controls can switch to opaque
+fills for complex text, large areas, notices and overlays. Read-only inspection
+and dialogs keep opaque controls.
 Windows, Linux and the gallery use opaque backgrounds.
 
 ## Write and navigate

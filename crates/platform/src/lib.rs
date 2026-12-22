@@ -11,7 +11,12 @@ pub fn run<V: Render + 'static>(
     title: &'static str,
     build: impl FnOnce(&mut Window, &mut Context<V>) -> V + 'static,
 ) {
-    gpui_platform::application().run(move |cx: &mut App| {
+    let platform = gpui_platform::current_platform(false);
+    #[cfg(target_os = "macos")]
+    let text = platform.text_system();
+    gpui::Application::with_platform(platform).run(move |cx: &mut App| {
+        #[cfg(target_os = "macos")]
+        materials::install_text_system(cx, text);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();

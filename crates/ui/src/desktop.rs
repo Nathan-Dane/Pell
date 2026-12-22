@@ -5,7 +5,7 @@ use super::{
     files::{ActionReveal, retire_press, reveal_action},
     frame,
     icon::{Icon, pointer_hint},
-    island, modal, surfaces,
+    modal, surfaces,
 };
 use gpui::{
     Context, Div, FocusHandle, FontWeight, KeyDownEvent, Pixels, Render, Role, ScrollHandle, Size,
@@ -1329,6 +1329,7 @@ impl Host {
             .px_0()
             .child(super::files::folder_icon(p.ink));
         let host = cx.weak_entity();
+        let layer = self.local.layer.clone();
         let mut control = |id: usize, label: String, action: Action| {
             let kind = if state == HeaderState::Disabled {
                 ButtonKind::Disabled
@@ -1368,7 +1369,8 @@ impl Host {
             .w(chrome.button)
             .px_0()
             .child(more_icon(p.ink));
-        let mut strip = island(p)
+        let mut strip = layer
+            .island(p)
             .flex_nowrap()
             .gap(px(header_layout::GAP))
             .absolute()
@@ -1401,7 +1403,11 @@ impl Host {
                         widths[index]
                     };
                     let label = text::tab_name(title, tab.modified);
-                    let ink = tab_ink(p, tab.active);
+                    let ink = if tab.active {
+                        tab_ink(p, true)
+                    } else {
+                        layer.detail(p)
+                    };
                     let (host, id) = (host.clone(), tab.id);
                     let select = control(FIRST_TAB + index, label, Action::Switch(tab.id))
                         .when(!passive, |el| {
@@ -1456,16 +1462,15 @@ impl Host {
                         .w(px(width))
                         .child(select);
                     if tab.active {
-                        face = surfaces::paint(face, surfaces::recipe(p, SurfaceRole::SelectedTab))
-                            .child(
-                                control(1, text::CLOSE_TAB.into(), Action::Close)
-                                    .when(movable, |el| reorder::drop_target(el, id, p, cx))
-                                    .size(px(TAB_CLOSE_FACE))
-                                    .min_w(px(TAB_CLOSE_FACE))
-                                    .min_h(px(TAB_CLOSE_FACE))
-                                    .px_0()
-                                    .child(gpui::Text::new_inaccessible("×".into())),
-                            );
+                        face = surfaces::paint(face, layer.selected(p)).child(
+                            control(1, text::CLOSE_TAB.into(), Action::Close)
+                                .when(movable, |el| reorder::drop_target(el, id, p, cx))
+                                .size(px(TAB_CLOSE_FACE))
+                                .min_w(px(TAB_CLOSE_FACE))
+                                .min_h(px(TAB_CLOSE_FACE))
+                                .px_0()
+                                .child(gpui::Text::new_inaccessible("×".into())),
+                        );
                     }
                     row = row.child(face);
                 }
@@ -1491,7 +1496,8 @@ impl Host {
             );
         }
         let files_left = px(header.files.start);
-        let trailing = island(p)
+        let trailing = layer
+            .island(p)
             .flex_nowrap()
             .gap(px(header_layout::GAP))
             .absolute()
@@ -1508,7 +1514,8 @@ impl Host {
             root
         };
         root.child(
-            island(p)
+            layer
+                .island(p)
                 .absolute()
                 .top(px(frame::TOP))
                 .left(files_left)

@@ -170,6 +170,7 @@ impl Editor {
         presenter: &Presenter,
         insets: Insets,
         inert: bool,
+        layer: crate::surfaces::Layer,
         window: &Window,
         cx: &mut Context<Host>,
     ) -> Stateful<Div> {
@@ -229,7 +230,7 @@ impl Editor {
                 {
                     window.invalidate_character_coordinates();
                 }
-                layout.paint(&frame.input, active, window, cx);
+                let source = layout.paint(&frame.input, active, &layer, window, cx);
                 entity.update(cx, |host, cx| {
                     // A tab switch can retain focus while retiring this frame's handler.
                     // Queue the live adapter, but keep the render identity for geometry.
@@ -259,6 +260,9 @@ impl Editor {
                         .is_err()
                     {
                         return;
+                    }
+                    if let Some(source) = source {
+                        layer.publish(source);
                     }
                     host.editor.bounds = Some(bounds);
                     host.editor.adopt_offset(&frame.layout, frame.metrics);

@@ -24,6 +24,7 @@ static TABULAR: LazyLock<FontFeatures> =
 
 /// The pane and mode that decide how much room the lower controls have.
 pub(super) struct StatusPane {
+    pub layer: surfaces::Layer,
     pub width: f32,
     pub source: bool,
     pub sheet_open: bool,
@@ -339,6 +340,7 @@ pub(super) fn layout(
     attention: bool,
     metrics: StatusMetrics,
     StatusPane {
+        layer,
         width,
         source,
         sheet_open,
@@ -449,6 +451,7 @@ pub(super) fn layout(
         selection_fit = Some(fit);
         clear_status(&mut layout);
     }
+    let quiet = layer.detail(p);
     let Some(bounds) = layout.status else {
         return (layout, None);
     };
@@ -464,10 +467,10 @@ pub(super) fn layout(
             })
             .max_w_full()
             .when(attention, |el| el.font_weight(FontWeight::MEDIUM))
-            .text_color(rgb(if attention { p.ink } else { p.quiet }))
+            .text_color(rgb(if attention { p.ink } else { quiet }))
             .child(gpui::text!(id = "status", text))
     });
-    let sep = || div().text_color(rgb(p.quiet)).child(SEPARATOR);
+    let sep = || div().text_color(rgb(quiet)).child(SEPARATOR);
     let document = row(bounds.document, bounds.shell)
         .id("document-status")
         .role(Role::Group)
@@ -486,13 +489,14 @@ pub(super) fn layout(
             document
                 .into_iter()
                 .take(metric_count)
-                .flat_map(|label| [div().text_color(rgb(p.quiet)).child(label), sep()]),
+                .flat_map(|label| [div().text_color(rgb(quiet)).child(label), sep()]),
         )
         .when_some(feedback, |el, feedback| {
             el.child(feedback).when(inline, |el| el.child(sep()))
         })
         .child(div().max_w_full().child(gpui::text!(id = "notice", notice)));
-    let shell = status_shell(p)
+    let shell = layer
+        .shell(p)
         .absolute()
         .left(px(bounds.shell.left))
         .bottom(px(bounds.shell.bottom))
@@ -532,7 +536,7 @@ pub(super) fn layout(
                             div()
                                 .max_w_full()
                                 .flex_none()
-                                .text_color(rgb(p.quiet))
+                                .text_color(rgb(quiet))
                                 .child(chars),
                         ),
                 )

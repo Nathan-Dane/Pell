@@ -4,6 +4,19 @@
 use gpui::WindowBackgroundAppearance;
 use gpui::{App, Window};
 
+#[cfg(target_os = "macos")]
+struct PlatformText(std::sync::Arc<dyn gpui::PlatformTextSystem>);
+#[cfg(target_os = "macos")]
+impl gpui::Global for PlatformText {}
+
+#[cfg(target_os = "macos")]
+pub(super) fn install_text_system(
+    cx: &mut App,
+    text: std::sync::Arc<dyn gpui::PlatformTextSystem>,
+) {
+    cx.set_global(PlatformText(text));
+}
+
 /// Effective support after applying the system's accessibility preferences.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MaterialCapabilities {
@@ -55,6 +68,18 @@ impl WindowMaterials {
         Self {}
     }
 
+    /// Font and glyph identifiers are local to the platform that shaped them.
+    pub fn text_system(&self, _cx: &App) -> Option<std::sync::Arc<dyn gpui::PlatformTextSystem>> {
+        #[cfg(target_os = "macos")]
+        {
+            _cx.try_global::<PlatformText>().map(|text| text.0.clone())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
+        }
+    }
+
     pub fn capabilities(&self) -> MaterialCapabilities {
         #[cfg(target_os = "macos")]
         {
@@ -91,7 +116,7 @@ impl MaterialCapabilities {
     fn macos(reduce_transparency: bool, increase_contrast: bool) -> Self {
         Self {
             window_blur: !reduce_transparency && !increase_contrast,
-            local_blur: false,
+            local_blur: !reduce_transparency && !increase_contrast,
         }
     }
 
@@ -158,7 +183,7 @@ mod tests {
             assert_eq!(MaterialCapabilities::macos(reduce, contrast), opaque);
         }
         let allowed = MaterialCapabilities::macos(false, false);
-        assert!(allowed.window_blur && !allowed.local_blur);
+        assert!(allowed.window_blur && allowed.local_blur);
     }
 
     #[test]
@@ -177,7 +202,7 @@ mod tests {
         assert_eq!(first.get(), allowed);
         assert_eq!(second.get(), reduced);
         assert!(apply(MaterialCapabilities {
-            local_blur: true,
+            local_blur: false,
             ..allowed
         }));
         assert!(apply(reduced));

@@ -41,7 +41,7 @@ use controls::{
 };
 use gpui::{Context, Div, FocusHandle, Render, Role, Stateful, Window, div, prelude::*, px, rgb};
 use icon::Icon;
-use pell_design::appearance::{ColorScheme, SurfaceRole, Theme};
+use pell_design::appearance::{ColorScheme, Theme};
 use pell_views::{
     presentation::{Content, Control, Inspection, Intent, Presentation, Presenter},
     window::{Screen, WindowSessions},
@@ -160,6 +160,7 @@ fn launch(
                 .map(|_| pell_platform::WindowMaterials::new(window, cx)),
             #[cfg(target_os = "macos")]
             lights: None,
+            local: Default::default(),
             islands: Default::default(),
             caption: pell_platform::caption(window),
             #[cfg(windows)]
@@ -223,6 +224,7 @@ struct HeaderControls {
 
 struct Host {
     materials: Option<pell_platform::WindowMaterials>,
+    local: surfaces::Local,
     islands: chrome::Islands,
     caption: pell_platform::Caption,
     #[cfg(windows)]
@@ -376,13 +378,7 @@ fn application(id: impl Into<gpui::ElementId>, p: Palette) -> Stateful<Div> {
 }
 
 fn island(p: Palette) -> Div {
-    let recipe = surfaces::recipe(p, SurfaceRole::Island);
-    surfaces::paint(div(), recipe)
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap(px(BUTTON_GAP))
-        .p(px(recipe.geometry.inset))
+    surfaces::Layer::default().island(p)
 }
 
 fn heading(title: &'static str) -> Stateful<Div> {
@@ -396,6 +392,7 @@ fn heading(title: &'static str) -> Stateful<Div> {
 
 impl Render for Host {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.local.reset();
         self.islands = Default::default();
         self.settle_sidebar(window, cx);
         #[cfg(not(windows))]
@@ -527,7 +524,10 @@ impl Render for Host {
             .as_ref()
             .map(|m| m.capabilities())
             .unwrap_or_default();
-        surfaces::paint(root, surfaces::window_recipe(p, capabilities))
+        surfaces::paint(
+            self.local.finish(root),
+            surfaces::window_recipe(p, capabilities),
+        )
     }
 }
 

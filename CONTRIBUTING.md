@@ -160,9 +160,14 @@ between reads. These checks cannot detect every concurrent edit.
 On macOS put a high-contrast pattern behind the desktop window. Compare light
 and dark appearances. The background should look softly tinted, with no sharp
 detail from the pattern. macOS determines the blur strength. Scroll text
-behind the traffic lights, floating controls and menus. It should stay hidden
-under their faces. Open a close decision on an edited note. Check the dimmed
-document, opaque dialog and text alignment, then cancel and keep typing.
+behind the traffic lights and menus. It should stay hidden there. In the
+editable text view, scroll a selection, ordinary text and emoji under the
+header, history and status. Look for soft color moving with the ink and sharp
+controls above it. Check blank paper, the typing hint, marked text and caret.
+Switch tabs and resize with Files docked. Check for stale color or an offset.
+A long line or many distinct glyphs can trigger an opaque fallback.
+Open a close decision on an edited note. Check the dimmed document, opaque
+dialog and text alignment, then cancel and keep typing.
 
 With the window idle and inactive, toggle Reduce transparency and Increase
 contrast in Accessibility → Display. Allow a second or two per change.
@@ -171,6 +176,12 @@ blur. Repeat across displays with different scales and in full screen.
 Close the app during a change and check for errors. Check that the empty
 window and read-only inspection match the editor, and that the gallery,
 Windows and Linux stay opaque. Record the OS, scale and observed results.
+
+On GPUI upgrades compare line baselines, subpixel rounding, dilation, Apple
+A8 and straight-alpha BGRA raster sizes against the kit’s glyph sampler.
+Recheck canvas order and inherited opacity, both bounds and rounded corners
+in `paint_image`, and atlas retirement after dropping the last image handle.
+Repeat the scroll check while monitoring frame time and texture memory.
 
 ## Try controls in isolation
 

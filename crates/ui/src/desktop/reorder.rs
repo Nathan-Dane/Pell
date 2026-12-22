@@ -341,6 +341,7 @@ impl Host {
             .collect();
     }
 
+    #[cfg(windows)]
     pub(crate) fn tab_focused(&self, window: &Window) -> bool {
         self.tabs
             .focus

@@ -19,8 +19,18 @@ beside the title.
 Each tab keeps its own place, selection and edit history. When two files share
 a name, their tabs include the parent folder where available. Hover over a tab
 for its full name and path. An unsaved draft shows **No saved destination**.
-Opening the same recognized file again activates its tab. Closing the only tab
-closes the window.
+Opening the same recognized file again activates its tab.
+
+Closing the last tab leaves the window open with **New note** and **Open…**.
+If that note has unsaved edits, Pell asks first, and Cancel returns to it.
+Choose a button or use its shortcut to continue. A file that is still opening
+or could not be opened shows a message there, and Escape clears a failure. The
+middle of a long file name is left out.
+Files is hidden until you have a note again. It then returns as you left it,
+with the same width and filter. Press Ctrl+W or ⌘W again to close the empty
+window, even while a file is opening. That file is then not opened. Holding the
+keys down after closing the last tab does not close the window. The window's
+own close button still closes the whole window, after asking about unsaved edits.
 
 Drag a tab onto another to put it in that place. The tabs between them move
 along. Press Escape before letting go to leave the order alone. Switching to
@@ -73,7 +83,7 @@ original tab.
 | Undo / Redo | Ctrl+Z / Ctrl+Shift+Z | ⌘Z / ⇧⌘Z |
 | Next / previous tab | Ctrl+Tab / Ctrl+Shift+Tab | Ctrl+Tab / Ctrl+Shift+Tab |
 | Move the focused tab | Alt+Left / Alt+Right | ⌥← / ⌥→ |
-| Close tab | Ctrl+W | ⌘W |
+| Close tab, or the empty window | Ctrl+W | ⌘W |
 
 **Outline**, in More, finds lines that start with one to six `#`
 signs, a space and a heading. For example, type `## Packing list` at the start

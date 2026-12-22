@@ -1,0 +1,163 @@
+//! The window after its last tab closes. It offers New and Open, the file
+//! messages and nothing else. No document stands behind it.
+use super::{ButtonKind, ControlId, Host, Palette, application, button, files, modal};
+use gpui::{Context, Div, FocusHandle, Stateful, Window, div, prelude::*, px};
+use pell_design::{CONTROL_HEIGHT, placement::CLEAR};
+use pell_views::{operations::FileCommand, presentation::files::labels::EMPTY_WINDOW};
+
+/// The first command takes focus when the last tab closes.
+const COMMANDS: [FileCommand; 2] = [FileCommand::New, FileCommand::Open];
+const BUTTON_WIDTH: f32 = 132.;
+
+fn control_id(command: FileCommand) -> ControlId {
+    ("empty-window", command.index())
+}
+
+/// What a file picker's answer returns to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PickerReturn {
+    /// The document, menu or decision the picker was opened from.
+    Invoker,
+    /// The window is still empty.
+    Empty,
+    /// A document arrived behind the picker. It owns focus and input now, so
+    /// the answer must leave both alone, including an unfinished composition.
+    Arrived,
+}
+
+impl PickerReturn {
+    pub(super) fn new(began_empty: bool, empty: bool) -> Self {
+        match (began_empty, empty) {
+            (false, _) => Self::Invoker,
+            (true, true) => Self::Empty,
+            (true, false) => Self::Arrived,
+        }
+    }
+}
+
+/// Center the buttons, moving down only for messages that would cover them.
+pub(super) fn button_top(height: f32, messages: f32) -> f32 {
+    let center = (height - CONTROL_HEIGHT) / 2.;
+    let lowest = height - CONTROL_HEIGHT - CLEAR;
+    center.max(messages + CLEAR).min(lowest)
+}
+
+impl Host {
+    /// Whether the desktop window has no document. The examples always have one.
+    pub(super) fn window_empty(&self) -> bool {
+        self.sessions.active().is_none()
+    }
+
+    pub(super) fn empty_focus(&mut self, command: FileCommand, cx: &Context<Self>) -> FocusHandle {
+        self.button_focus(control_id(command), cx).clone()
+    }
+
+    pub(super) fn focus_empty_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = self.empty_focus(FileCommand::Open, cx);
+        window.focus(&focus, cx);
+    }
+
+    /// Escape clears a finished message. Progress stays until its work ends.
+    fn dismiss_empty_messages(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(escape) = modal::Escape::from_event(event) else {
+            return;
+        };
+        if self.file_messages(None).next().is_none() {
+            return;
+        }
+        if escape == modal::Escape::Fresh {
+            self.modal_press = None;
+            self.file_notice = None;
+            self.file_failure = None;
+            self.file_hold = false;
+            cx.notify();
+        }
+        window.prevent_default();
+        cx.stop_propagation();
+    }
+
+    pub(super) fn empty_window(
+        &mut self,
+        p: Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        if self.last_title != EMPTY_WINDOW {
+            window.set_window_title(EMPTY_WINDOW);
+            self.last_title = EMPTY_WINDOW.to_owned();
+        }
+        let client = window.viewport_size();
+        let depth = self.chrome(window).depth;
+        let progress = self.background_file_feedback();
+        let mut messages = 0_f32;
+        let notices =
+            self.file_notices(p, client.width.into(), depth, progress, window, |bottom| {
+                messages = messages.max(bottom.into())
+            });
+        let epoch = self.tabs.epoch();
+        let buttons = COMMANDS.map(|command| {
+            let focus = self.empty_focus(command, cx);
+            let id = control_id(command);
+            let kind = ButtonKind::Normal;
+            let face = button(self.tab_navigation, cx, p, id, command.label(), kind)
+                .aria_keyshortcuts(command.accessible_shortcuts())
+                .w(px(BUTTON_WIDTH))
+                .child(files::command_icon(command, p.ink))
+                .child(gpui::Text::new_inaccessible(command.label().into()));
+            // The epoch retires a press or held key from the closed document.
+            self.guarded_action(
+                face,
+                modal::Target::Desktop(epoch, command.index()),
+                &focus,
+                cx,
+                move |host, window, cx| host.start_command(command, window, cx),
+            )
+        });
+        application("empty-window", p)
+            .aria_label(EMPTY_WINDOW)
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::dismiss_empty_messages))
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(px(button_top(client.height.into(), messages)))
+                    .flex()
+                    .justify_center()
+                    .gap(px(CLEAR / 2.))
+                    .children(buttons),
+            )
+            .children(notices)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_picker_answer_leaves_a_document_that_arrived_behind_it_alone() {
+        assert_eq!(PickerReturn::new(true, false), PickerReturn::Arrived);
+        assert_eq!(PickerReturn::new(true, true), PickerReturn::Empty);
+        // A picker opened over a document keeps its own route back.
+        for empty in [false, true] {
+            assert_eq!(PickerReturn::new(false, empty), PickerReturn::Invoker);
+        }
+    }
+
+    #[test]
+    fn messages_move_the_buttons_only_when_they_would_cover_them() {
+        let center = button_top(390., 0.);
+        assert_eq!(center + CONTROL_HEIGHT / 2., 195.);
+        assert_eq!(button_top(390., 100.), center);
+        assert_eq!(button_top(390., 220.), 220. + CLEAR);
+        // The buttons stay inside the smallest window.
+        assert!(button_top(390., 900.) + CONTROL_HEIGHT <= 390.);
+    }
+}

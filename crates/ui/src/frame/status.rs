@@ -13,7 +13,7 @@ use pell_views::presentation::{StatusMetrics, TextMetrics};
 use std::sync::{Arc, LazyLock};
 
 const LABEL_SIZE: f32 = 12.;
-const LINE_HEIGHT: f32 = 16.;
+pub(super) const LINE_HEIGHT: f32 = 16.;
 const LABEL_GAP: f32 = 6.;
 const ROW_PAD: f32 = 6.;
 const SELECTION_GLYPH: f32 = 14.;
@@ -598,20 +598,39 @@ fn selection_glyph(p: Palette) -> Div {
     )
 }
 
+/// The widest text in a file message, with a little room for rounding.
+pub(super) fn notice_room(pane_width: f32) -> f32 {
+    (pane_width - 2. * CLEAR - 2. * ROW_PAD - 3.).max(1.)
+}
+
+pub(super) fn notice_height(text: Pixels) -> Pixels {
+    text + px(2. * ROW_PAD)
+}
+
+/// Screen readers get the whole message, whatever fits on screen.
 pub(super) fn file_notice(
     window: &Window,
     p: Palette,
     id: &'static str,
     message: SharedString,
+    named: Option<&super::FileNotice>,
     top: Pixels,
     pane_width: f32,
 ) -> (Pixels, Stateful<Div>) {
-    let run = window.text_style().to_run(message.len());
+    let run = |text: &str| window.text_style().to_run(text.len());
+    let shown = named.map_or_else(
+        || message.clone(),
+        |notice| {
+            notice.fit(notice_room(pane_width), |text| {
+                label_width(window, text.to_owned().into(), run(text))
+            })
+        },
+    );
     let available = (pane_width - 2. * CLEAR).max(1.);
     let width =
-        (label_width(window, message.clone(), run.clone()) + 2. * ROW_PAD + 3.).min(available);
-    let height = label_height(window, message.clone(), run, (width - 2. * ROW_PAD).max(1.));
-    let padding = px(2. * ROW_PAD);
+        (label_width(window, shown.clone(), run(&shown)) + 2. * ROW_PAD + 3.).min(available);
+    let text_width = (width - 2. * ROW_PAD).max(1.);
+    let height = notice_height(label_height(window, shown.clone(), run(&shown), text_width));
     let warning = status_shell(p)
         .id(id)
         .absolute()
@@ -624,10 +643,10 @@ pub(super) fn file_notice(
         .line_height(px(LINE_HEIGHT))
         .whitespace_normal()
         .role(Role::Status)
-        .aria_label(message.clone())
+        .aria_label(message)
         .a11y_synthetic_children(|b| b.parent_node().set_live(gpui::accesskit::Live::Polite))
-        .child(gpui::Text::new_inaccessible(message));
-    (top + height + padding, warning)
+        .child(gpui::Text::new_inaccessible(shown));
+    (top + height, warning)
 }
 
 fn status_shell(p: Palette) -> Div {

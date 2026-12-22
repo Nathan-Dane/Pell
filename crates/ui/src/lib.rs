@@ -21,6 +21,7 @@ mod close;
 mod controls;
 mod desktop;
 mod editor;
+mod empty;
 mod field;
 mod files;
 mod frame;
@@ -229,7 +230,7 @@ struct Host {
     panel: Option<files::Panel>,
     file_failure: Option<&'static str>,
     /// A named background failure survives automatic tab activation.
-    file_notice: Option<gpui::SharedString>,
+    file_notice: Option<frame::FileNotice>,
     /// An action was refused while file work is pending.
     file_hold: bool,
     file_lifecycle: pell_views::operations::FileLifecycle,
@@ -281,7 +282,9 @@ impl Host {
             .focused(cx)
             .is_none_or(|handle| !handle.is_rendered(window))
         {
-            if self.showing_workspace()
+            if self.window_empty() {
+                self.focus_screen(window, cx);
+            } else if self.showing_workspace()
                 && let Some(workspace) = &self.workspace
             {
                 window.focus(workspace.default_focus(), cx);
@@ -521,7 +524,7 @@ impl Host {
         }
         let Some((body, p, controls)) = self.screen_content(p, window, cx) else {
             // No document, so nothing for a header, sidebar or menu to act on.
-            return (application("no-document", p).track_focus(&self.focus), p);
+            return (self.empty_window(p, window, cx), p);
         };
         // Decisions keep the header, and with it the title.
         let body = if self.files.is_some() {

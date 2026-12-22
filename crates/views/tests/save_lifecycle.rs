@@ -1528,6 +1528,70 @@ fn empty_window_picker_outlives_the_arrival_of_a_document() {
 }
 
 #[test]
+fn empty_window_picker_answers_leave_a_new_composition_alone() {
+    for (selected, readable) in [
+        (Ok(Some(PathBuf::from("second"))), true),
+        (Ok(Some(PathBuf::from("second"))), false),
+        // The file that arrived meanwhile.
+        (Ok(Some(PathBuf::from("first"))), true),
+        (Ok(None), true),
+        (Err(()), true),
+    ] {
+        let mut w = emptied();
+        let mut flow = FileLifecycle::default();
+        install("first", INITIAL);
+        install("second", INITIAL);
+        let first = request(&mut w, &mut flow, "first").expect("first");
+        flow.open_menu();
+        let picker = flow
+            .start_picker(FileKind::Open, w.file_source())
+            .expect("picker");
+        let OpenResult::Opened(opened, true) = w.finish_open(first.execute(FILES)) else {
+            panic!("the first document takes focus behind the picker")
+        };
+        let shown = w.add(opened.into());
+        assert!(flow.awaits(&picker));
+        let p = editor(w.active_mut());
+        let input = p.source_input().expect("input");
+        p.mark_source(&input, None, "日本", None).expect("mark");
+        let marked = p.source_input().expect("marked");
+
+        let chosen = matches!(selected, Ok(Some(_)));
+        let failed = selected.is_err();
+        match flow.picked(picker, w.file_source(), selected) {
+            Some(PickerCompletion::Job(job)) if chosen => {
+                let work = w.start_open(&mut flow, job).expect("admitted");
+                let files = Files {
+                    inspect: if readable {
+                        FILES.inspect
+                    } else {
+                        |_| Inspection::new(|_| Err(ReadError::Failed))
+                    },
+                    ..FILES
+                };
+                match w.finish_open(work.execute(files)) {
+                    OpenResult::Opened(opened, false) if readable => {
+                        w.add_background(opened.into());
+                    }
+                    OpenResult::Activate(id, false) if readable => assert_eq!(id, shown),
+                    OpenResult::Failed(..) if !readable => {}
+                    _ => panic!("a later answer must stay behind"),
+                }
+            }
+            Some(PickerCompletion::Failed) if failed => flow.dismiss(),
+            None if !chosen && !failed => {}
+            _ => panic!("unexpected picker answer"),
+        }
+        assert!(matches!(flow.phase(), FilePhase::Idle));
+        assert_eq!(w.active_id(), Some(shown));
+        let now = editor(w.active_mut()).source_input().expect("input");
+        assert!(now.is_marked());
+        assert_eq!(now.text, marked.text);
+        assert_eq!(now.selection(), marked.selection());
+    }
+}
+
+#[test]
 fn empty_window_ignores_replies_to_a_superseded_picker() {
     // The older picker began either for a document or while nothing was open.
     for from_document in [true, false] {

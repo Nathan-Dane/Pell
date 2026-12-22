@@ -13,7 +13,9 @@ pub(super) fn filter_icon(ink: u32) -> impl gpui::IntoElement {
 mod placement;
 mod review;
 
-use super::{ButtonKind, Host, Palette, Screen, controls, frame, modal, viewport};
+use super::{
+    ButtonKind, Host, Palette, Screen, controls, empty::PickerReturn, frame, modal, viewport,
+};
 use glyph::Glyph;
 use gpui::{
     Bounds, Context, Div, FocusHandle, FontWeight, Pixels, Render, Role, ScrollHandle, Size,
@@ -638,6 +640,11 @@ impl Host {
         // The window's input handlers own focus cues across the panel and its
         // invoker. Pointer presses clear them before opening or dismissing it.
         self.file_lifecycle.open_menu();
+        if self.window_empty() {
+            // It has no menu to show. The attempt reports beside its buttons.
+            self.modal_press = None;
+            return;
+        }
         self.mount_panel(menu, window, cx);
         window.focus(&self.panel.as_ref().expect("mounted panel").focus, cx);
         cx.notify();
@@ -825,13 +832,17 @@ impl Host {
         let source = self.sessions.file_source();
         let Some(request) = self.file_lifecycle.start_picker(kind, source) else {
             self.cancel_panel(window, cx);
-            if self.dialog.is_some() {
-                self.file_lifecycle.dismiss();
-                self.focus_leave_save(window, cx);
-            }
+            // A decision or an empty window has no panel to retire the attempt.
+            self.file_lifecycle.dismiss();
+            self.focus_leave_save(window, cx);
             return;
         };
         self.file_failure = None;
+        let began_empty = self.window_empty();
+        if began_empty && !self.sessions.opening() {
+            // Repeating the same failure must announce it again.
+            self.file_notice = None;
+        }
         let panel = self.panel.take();
         // The native dialog owns modality. Restore the underlying tree before
         // presenting it. Its completion may arrive after the next key event.
@@ -851,6 +862,7 @@ impl Host {
                 if !host.file_lifecycle.awaits(&request) {
                     return;
                 }
+                let to = PickerReturn::new(began_empty, host.window_empty());
                 let canceled = matches!(&selected, Ok(None));
                 let source = host.sessions.file_source();
                 let Some(picked) = host.file_lifecycle.picked(request, source, selected) else {
@@ -862,12 +874,16 @@ impl Host {
                         host.focus_leave_save(window, cx);
                     } else if let Some(panel) = &panel {
                         host.restore_panel_focus(panel, window, cx);
+                    } else if to == PickerReturn::Empty {
+                        host.focus_empty_open(window, cx);
                     }
                     cx.notify();
                     return;
                 };
-                host.press = None;
-                host.end_input(window, cx);
+                if to != PickerReturn::Arrived {
+                    host.press = None;
+                    host.end_input(window, cx);
+                }
                 let job = match picked {
                     PickerCompletion::Job(job) => job,
                     PickerCompletion::Failed => {
@@ -909,8 +925,25 @@ impl Host {
         } else if self.dialog.is_some() {
             self.focus_leave_save(window, cx);
         } else {
-            self.file_failure = feedback(self.file_lifecycle.phase());
+            let phase = self.file_lifecycle.phase();
+            let message = feedback(phase);
+            // An Open without a panel began in the empty window. Its failure
+            // does not describe a document that has arrived since.
+            if matches!(
+                phase,
+                FilePhase::Failed {
+                    kind: FileKind::Open,
+                    ..
+                }
+            ) {
+                self.file_notice = message.map(Into::into);
+            } else {
+                self.file_failure = message;
+            }
             self.file_lifecycle.dismiss();
+            if self.window_empty() {
+                self.focus_empty_open(window, cx);
+            }
         }
         cx.notify();
     }
@@ -961,10 +994,12 @@ impl Host {
             OpenResult::Failed(path, error) => {
                 let name = CloseRequest::native_label(path.file_name().unwrap_or(path.as_os_str()));
                 let message = failure(FileKind::Open, error);
-                self.file_notice = Some(format!("{name} · {message}").into());
+                self.file_notice = Some(frame::FileNotice::named(name, message));
             }
             OpenResult::Opened(opened, focus) => {
-                if focus && self.open_can_focus(window, cx) {
+                // The first document has nothing to interrupt, even while a
+                // picker is open.
+                if self.window_empty() || (focus && self.open_can_focus(window, cx)) {
                     self.add_document(opened, window, cx);
                 } else {
                     self.add_background_document(opened);

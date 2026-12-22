@@ -95,6 +95,7 @@ impl Chrome {
         file: bool,
         tabs: &[f32],
         active: usize,
+        overflow: f32,
     ) -> shell::DocumentHeader {
         shell::document_header(shell::HeaderInput {
             client: client.into(),
@@ -103,6 +104,7 @@ impl Chrome {
             file,
             tabs,
             active,
+            overflow,
         })
     }
 
@@ -371,7 +373,7 @@ fn document_header_drags_beside_every_island_and_clears_native_buttons() {
             };
             let frame = Chrome::layout(caption, client);
             for tabs in [&[120.][..], &[187., 160., 160.]] {
-                let header = frame.document_header(client, true, tabs, 0);
+                let header = frame.document_header(client, true, tabs, 0, 40.);
                 let file = header.file.expect("File");
                 let islands = Islands {
                     workspace: Some(WorkspaceIslands::document(&header, caption, client)),

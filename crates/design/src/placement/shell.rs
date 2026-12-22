@@ -25,6 +25,16 @@ pub struct HeaderInput<'a> {
     /// Full measured widths in tab order. The active one includes its close control.
     pub tabs: &'a [f32],
     pub active: usize,
+    /// Width of the overflow control including its count.
+    pub overflow: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Overflow {
+    pub width: f32,
+    pub hidden: usize,
+    /// Whether the count fits beside the shortest allowed active title.
+    pub counted: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -33,13 +43,15 @@ pub struct DocumentHeader {
     /// The island holding the tabs, any overflow control and plus.
     pub strip: Bounds,
     pub tabs: Fit,
+    pub overflow: Option<Overflow>,
     /// The plus button inside the strip.
     pub plus: Bounds,
     pub file: Option<Bounds>,
 }
 
 /// Center the strip in the client. Shift it only to keep a draggable gap
-/// beside Files and File, then shorten tabs. Plus never folds away.
+/// beside Files and File, then shorten tabs. The overflow count goes
+/// before the active title does. Plus never folds away.
 pub fn document_header(input: HeaderInput<'_>) -> DocumentHeader {
     let button = header(input.client).button;
     let island = button + 2. * ISLAND_INSET;
@@ -58,22 +70,39 @@ pub fn document_header(input: HeaderInput<'_>) -> DocumentHeader {
         .tabs
         .get(input.active)
         .map_or(MIN_ACTIVE_TAB, |width| width.min(MIN_ACTIVE_TAB));
-    let tabs = tabs::fit_open(
-        input.tabs,
-        input.active,
-        minimum,
-        right - left - island - GAP,
-        GAP,
-        button + GAP,
-    );
+    let fit = |overflow: f32| {
+        tabs::fit_open(
+            input.tabs,
+            input.active,
+            minimum,
+            right - left - island - GAP,
+            GAP,
+            overflow + GAP,
+        )
+    };
+    let counted_width = input.overflow.max(button);
+    let counted_fit = fit(counted_width);
+    let counted = counted_fit != Fit::OverflowOnly;
+    let (tabs, overflow_width) = if counted {
+        (counted_fit, counted_width)
+    } else {
+        (fit(button), button)
+    };
+    let hidden = match &tabs {
+        Fit::Hidden => 0,
+        Fit::OverflowOnly => input.tabs.len(),
+        Fit::Visible { tabs, .. } => input.tabs.len() - tabs.len(),
+    };
+    let overflow = (hidden > 0).then_some(Overflow {
+        width: overflow_width,
+        hidden,
+        counted,
+    });
     // Every item before plus carries one trailing gap.
     let run = match &tabs {
-        Fit::Hidden => 0.,
-        Fit::OverflowOnly => button + GAP,
+        Fit::Hidden | Fit::OverflowOnly => 0.,
         Fit::Visible {
-            tabs,
-            active_width,
-            overflow,
+            tabs, active_width, ..
         } => {
             let shown = tabs.clone().map(|index| {
                 GAP + if index == input.active {
@@ -82,9 +111,9 @@ pub fn document_header(input: HeaderInput<'_>) -> DocumentHeader {
                     input.tabs[index]
                 }
             });
-            shown.sum::<f32>() + if *overflow { button + GAP } else { 0. }
+            shown.sum::<f32>()
         }
-    };
+    } + overflow.map_or(0., |overflow| overflow.width + GAP);
     let width = island + run;
     let start = (0.5 * (input.client - width)).min(right - width).max(left);
     let end = start + width;
@@ -92,6 +121,7 @@ pub fn document_header(input: HeaderInput<'_>) -> DocumentHeader {
         files,
         strip: Bounds { start, end },
         tabs,
+        overflow,
         plus: Bounds {
             start: end - ISLAND_INSET - button,
             end: end - ISLAND_INSET,
@@ -110,6 +140,16 @@ mod tests {
     use super::*;
 
     fn fit(client: f32, leading: f32, trailing: f32, tabs: &[f32]) -> DocumentHeader {
+        fit_counted(client, leading, trailing, tabs, 0.)
+    }
+
+    fn fit_counted(
+        client: f32,
+        leading: f32,
+        trailing: f32,
+        tabs: &[f32],
+        overflow: f32,
+    ) -> DocumentHeader {
         document_header(HeaderInput {
             client,
             leading,
@@ -117,6 +157,7 @@ mod tests {
             file: true,
             tabs,
             active: 0,
+            overflow,
         })
     }
 
@@ -163,6 +204,35 @@ mod tests {
                 overflow: true,
             }
         );
+    }
+
+    #[test]
+    fn overflow_drops_its_count_before_the_active_title_gets_too_short() {
+        let at = |width| fit_counted(430., 4., 141.25, &[180.; 12], width);
+        for (width, active, expected, counted) in
+            [(42., 104.75, 42., true), (43., 120.75, 26., false)]
+        {
+            let header = at(width);
+            assert_eq!(
+                header.tabs,
+                Fit::Visible {
+                    tabs: 0..1,
+                    active_width: active,
+                    overflow: true,
+                }
+            );
+            assert_eq!(
+                header.overflow,
+                Some(Overflow {
+                    width: expected,
+                    hidden: 11,
+                    counted,
+                })
+            );
+            assert_eq!((header.strip.start, header.strip.end), (54., 238.75));
+        }
+        let wide = fit_counted(1080., 100., 14., &[180., 180.], 42.);
+        assert_eq!(wide.overflow, None);
     }
 
     #[test]

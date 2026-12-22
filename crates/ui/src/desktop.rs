@@ -303,6 +303,7 @@ enum Action {
     Page(Page),
     Command(FileCommand),
     Switch(OpenId),
+    Details,
     Close,
     Open(PathBuf),
     Heading(usize),
@@ -384,6 +385,11 @@ impl Host {
                 self.start_open(path, window, cx);
                 return;
             }
+            Action::Details => {
+                // The panel beneath this menu holds the complete fallback File menu.
+                self.show_destination(window, cx);
+                return;
+            }
             Action::Page(_) => unreachable!(),
             _ => {}
         }
@@ -451,6 +457,9 @@ impl Host {
                     );
                 }
                 row(text::SAVE.into(), Action::Command(FileCommand::SaveAs));
+            }
+            if !self.chrome(window).show_identity && self.sessions.active().details().is_some() {
+                row(text::DETAILS.into(), Action::Details);
             }
             row(text::RECOVER_DRAFTS.into(), Action::Page(Page::Drafts));
         } else {
@@ -520,13 +529,8 @@ impl Host {
         }
         let k = &event.keystroke;
         let m = k.modifiers;
-        let primary = if cfg!(target_os = "macos") {
-            m.platform
-        } else {
-            m.control
-        };
-        if primary && !m.alt && !m.shift && k.key == "w" {
-            if !event.is_held {
+        if let Some(close) = close_request(event, true) {
+            if close {
                 self.close_tab(window, cx);
             }
         } else if m.control && !m.alt && k.key == "tab" {
@@ -551,6 +555,18 @@ impl Host {
         cx: &mut Context<Self>,
     ) {
         let Some(menu) = &self.tabs.menu else { return };
+        let offered = menu
+            .rows
+            .iter()
+            .any(|(_, action, _)| matches!(action, Action::Close));
+        if let Some(close) = close_request(event, offered) {
+            if close {
+                self.close_from_menu(window, cx);
+            }
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         let key = &event.keystroke;
         let n = menu.rows.len();
         let current = menu
@@ -696,6 +712,7 @@ impl Host {
             self.islands.identity,
             &widths,
             self.sessions.active_index(),
+            overflow_width(window, tabs.len()),
         );
         self.islands.workspace = Some(super::chrome::WorkspaceIslands::document(
             &header,
@@ -744,13 +761,12 @@ impl Host {
             .top(px(frame::TOP))
             .left(px(header.strip.start))
             .w(px(header.strip.width()));
-        let overflow = match &header.tabs {
-            Fit::Hidden => false,
-            Fit::OverflowOnly => true,
+        match &header.tabs {
+            Fit::Hidden | Fit::OverflowOnly => {}
             Fit::Visible {
                 tabs: shown,
                 active_width,
-                overflow,
+                ..
             } => {
                 let mut row = div()
                     .id("document-tabs")
@@ -829,16 +845,24 @@ impl Host {
                     row = row.child(face);
                 }
                 strip = strip.child(row);
-                *overflow
             }
-        };
-        if overflow {
+        }
+        if let Some(overflow) = header.overflow {
+            let face = if overflow.counted {
+                format!("{} ⌄", count_label(overflow.hidden))
+            } else {
+                "⌄".to_owned()
+            };
+            let label = text::more_tabs(overflow.hidden);
             strip = strip.child(
-                control(2, text::MORE_TABS.into(), Action::Page(Page::Tabs))
-                    .min_w(chrome.button)
-                    .w(chrome.button)
+                control(2, label, Action::Page(Page::Tabs))
+                    .min_w(px(overflow.width))
+                    .w(px(overflow.width))
                     .px_0()
-                    .child(gpui::Text::new_inaccessible("⌄".into())),
+                    .whitespace_nowrap()
+                    .text_size(px(TAB_TITLE_SIZE))
+                    .font_weight(TAB_TITLE_WEIGHT)
+                    .child(gpui::Text::new_inaccessible(face.into())),
             );
         }
         let files_left = px(header.files.start);
@@ -878,6 +902,38 @@ fn title_width(window: &Window, title: &str) -> f32 {
         .into()
 }
 
+fn count_label(hidden: usize) -> String {
+    if hidden > 99 {
+        "99+".to_owned()
+    } else {
+        hidden.to_string()
+    }
+}
+
+/// Reserve for the most tabs that can hide, so the count cannot change the fit.
+fn overflow_width(window: &Window, tabs: usize) -> f32 {
+    let widest = match tabs.saturating_sub(1) {
+        0..=9 => "8 ⌄",
+        10..=99 => "88 ⌄",
+        _ => "99+ ⌄",
+    };
+    // Focus borders and a pixel of rounding room on each side.
+    title_width(window, widest) + 6.
+}
+
+/// Recognize the Close tab shortcut. `Some(true)` runs it, while `Some(false)`
+/// only consumes a repeat or a press where Close tab is not offered.
+pub(super) fn close_request(event: &KeyDownEvent, offered: bool) -> Option<bool> {
+    let m = event.keystroke.modifiers;
+    let primary = if cfg!(target_os = "macos") {
+        m.platform
+    } else {
+        m.control
+    };
+    (primary && !m.alt && !m.shift && event.keystroke.key == "w")
+        .then_some(offered && !event.is_held)
+}
+
 fn tab_width(title: f32, icon: bool, active: bool) -> f32 {
     let icon = if icon { TAB_ICON } else { 0. };
     let label = (title + icon + TAB_MARK + 2. * TAB_SIDE).clamp(MIN_TAB, MAX_TAB);
@@ -903,6 +959,37 @@ mod tests {
         assert_eq!(tab_width(60., false, true), 113.);
         assert_eq!(tab_width(1., false, false), MIN_TAB);
         assert_eq!(tab_width(900., true, true), MAX_TAB + TAB_CLOSE);
+    }
+
+    #[test]
+    fn close_shortcut_runs_once_and_only_where_it_is_offered() {
+        let press = |key: &str, is_held| {
+            let mut keystroke = gpui::Keystroke::parse(key).expect("close key");
+            keystroke.modifiers.platform = cfg!(target_os = "macos");
+            keystroke.modifiers.control = !cfg!(target_os = "macos");
+            KeyDownEvent {
+                keystroke,
+                is_held,
+                prefer_character_input: false,
+            }
+        };
+        assert_eq!(close_request(&press("w", false), true), Some(true));
+        // Consume these so nothing behind the menu sees them.
+        assert_eq!(close_request(&press("w", true), true), Some(false));
+        assert_eq!(close_request(&press("w", false), false), Some(false));
+        for key in ["shift-w", "alt-w", "s"] {
+            assert_eq!(close_request(&press(key, false), true), None);
+        }
+        let mut plain = press("w", false);
+        plain.keystroke.modifiers = Default::default();
+        assert_eq!(close_request(&plain, true), None);
+    }
+
+    #[test]
+    fn overflow_counts_stay_short() {
+        for (hidden, expected) in [(1, "1"), (99, "99"), (100, "99+")] {
+            assert_eq!(count_label(hidden), expected);
+        }
     }
 
     #[test]

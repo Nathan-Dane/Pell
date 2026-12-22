@@ -1090,17 +1090,24 @@ impl Host {
             cx.stop_propagation();
             return;
         }
+        let offered =
+            !panel.showing_destination && self.panel_items(menu, target).contains(&MenuItem::Close);
+        if let Some(close) = super::desktop::close_request(event, offered) {
+            if close {
+                self.close_from_menu(window, cx);
+            }
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         if let Some(navigation) = MenuNavigation::for_key(key, panel.showing_destination) {
             let handles = if panel.showing_destination {
                 vec![&panel.back]
             } else {
-                menu_items(
-                    self.panel_commands(menu, target),
-                    self.menu_details(menu).is_some(),
-                )
-                .into_iter()
-                .filter_map(|item| panel.item_focus(item))
-                .collect::<Vec<_>>()
+                self.panel_items(menu, target)
+                    .into_iter()
+                    .filter_map(|item| panel.item_focus(item))
+                    .collect::<Vec<_>>()
             };
             let current = handles.iter().position(|f| f.is_focused(window));
             if let Some(next) = navigation.index(current, handles.len()) {
@@ -1140,6 +1147,13 @@ impl Host {
             target,
             self.sessions.active().file_source(),
             self.file_scope(),
+        )
+    }
+
+    fn panel_items(&self, menu: FileMenu, target: FileTarget) -> Vec<MenuItem> {
+        menu_items(
+            self.panel_commands(menu, target),
+            self.menu_details(menu).is_some(),
         )
     }
 
@@ -1258,7 +1272,7 @@ impl Host {
                     el.child(feedback_line(id, message, false, Some(path), p))
                 })
         } else {
-            let items = menu_items(self.panel_commands(menu, target), details.is_some());
+            let items = self.panel_items(menu, target);
             let focused = items.iter().position(|&item| {
                 panel
                     .item_focus(item)
@@ -1379,19 +1393,24 @@ impl Host {
                 return;
             }
             let Some(panel) = &host.panel else { return };
-            if panel.showing_destination
-                || panel.menu(window, host) != menu
-                || host.menu_details(menu).is_none()
-            {
-                return;
+            if !panel.showing_destination && panel.menu(window, host) == menu {
+                host.show_destination(window, cx);
             }
-            let panel = host.panel.as_mut().expect("active file panel");
-            panel.showing_destination = true;
-            panel.revealed.set(None);
-            panel.scroll.set_offset(Default::default());
-            window.focus(&panel.back, cx);
-            cx.notify();
         })
+    }
+
+    /// Show details in the open file panel. Back returns to that panel's menu.
+    pub(super) fn show_destination(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel) = &self.panel else { return };
+        if self.menu_details(panel.menu(window, self)).is_none() {
+            return;
+        }
+        let panel = self.panel.as_mut().expect("active file panel");
+        panel.showing_destination = true;
+        panel.revealed.set(None);
+        panel.scroll.set_offset(Default::default());
+        window.focus(&panel.back, cx);
+        cx.notify();
     }
 
     fn close_row(

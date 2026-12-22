@@ -144,7 +144,8 @@ fn file_links_and_special_files_are_refused_without_waiting() -> io::Result<()> 
 }
 
 /// Creating a file link needs Developer Mode or an elevated account. Without
-/// either, only the junction case above covers a linked leaf.
+/// either, only the junction case above covers a linked leaf. The outcome goes
+/// straight to stderr because the harness hides captured output on a pass.
 #[cfg(windows)]
 #[test]
 fn file_links_are_refused_where_they_can_be_created() -> io::Result<()> {
@@ -157,13 +158,14 @@ fn file_links_are_refused_where_they_can_be_created() -> io::Result<()> {
     for (target, name) in [("note.md", "link"), ("missing", "dangling")] {
         match symlink_file(target, dir.path().join(name)) {
             Err(error) if error.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD) => {
-                eprintln!("skipped, this account cannot create file links");
+                writeln!(io::stderr().lock(), "windows file links: SKIPPED, not permitted")?;
                 return Ok(());
             }
             created => created?,
         }
         assert_refused(root.open_file(Path::new(name)), io::ErrorKind::Unsupported);
     }
+    writeln!(io::stderr().lock(), "windows file links: EXERCISED, both refused")?;
     Ok(())
 }
 

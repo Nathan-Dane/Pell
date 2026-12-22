@@ -77,6 +77,12 @@ Only commit submits the final text through the checked replacement path.
 Even an identical commit retires the handle. A restart at the same target
 gets a fresh handle, so late callbacks cannot affect the new mark.
 
+The platform can finish a composition before GPUI delivers a pointer press.
+That commit is ordinary checked input with one undo step, whatever was pressed.
+Controls must not restore, repeat or drop it. A control that leaves focus in the
+text, such as Files opening a dock or its splitter, also leaves any mark that
+survives the press. Opening a sheet moves focus and cancels one.
+
 `Session::new` preserves the supplied text without imposing a byte limit.
 Undo can restore original controls. Both `Session::bounded` and
 `try_bound_fresh` check the entire initial text for size and raw controls.
@@ -208,6 +214,14 @@ does not move. A sheet makes the document inert like a menu does. Save
 conflicts, decisions and native pickers replace it. A finished Open cannot
 take focus from either form. Dismissing a sheet returns to the button that
 opened it, or to the document after a menu route.
+
+`sidebar::resize` changes the saved width by drag, key or accessibility action.
+Design's `Limits` clamp each request and refuse one that would not move the
+dock, so a window too narrow for the saved width never replaces it. The width
+belongs to the window and is not persisted. A drag remembers the client size and
+scale it was measured in. Any change to those or to the form ends it, as do
+Escape, another button, lost activation or a menu. The splitter follows the
+list's controls in focus order. When a dock folds, it hands focus to the filter.
 
 The header and lists compare Views' `OpenState` on each frame. They project file
 details again only when a document, its order or its modified state changes.

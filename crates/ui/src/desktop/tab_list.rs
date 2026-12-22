@@ -69,6 +69,14 @@ impl Section {
         }
     }
 
+    /// The shorter text on the sidebar's buttons. The full label names them.
+    pub(crate) fn caption(self) -> &'static str {
+        match self {
+            Self::Unsaved => text::UNSAVED,
+            Self::Tabs | Self::Recent => self.label(),
+        }
+    }
+
     fn empty(self, filtered: bool) -> &'static str {
         match self {
             Self::Recent if filtered => text::NO_MATCHING_FILES,
@@ -152,15 +160,18 @@ struct TabList {
     _blur: Subscription,
 }
 
-/// The visible size of the rows in the last frame.
+/// The visible height of the rows in the last frame. Rows never wrap, so a new
+/// width alone leaves the list where it was.
 #[derive(Default)]
-struct Extent(Option<Size<Pixels>>);
+struct Extent(Option<Pixels>);
 
 impl Extent {
     /// Whether the space changed. Scrolling and other redraws repeat the size,
     /// so they leave the list where the reader put it.
     fn changed(&mut self, size: Size<Pixels>) -> bool {
-        self.0.replace(size).is_some_and(|before| before != size)
+        self.0
+            .replace(size.height)
+            .is_some_and(|before| before != size.height)
     }
 }
 
@@ -1124,7 +1135,16 @@ mod tests {
         assert_eq!(DOCK.step(Control(4), "tab", false), Leave);
         assert_eq!(SHEET.step(Filter, "tab", true), To(Control(4)));
         assert_eq!(SHEET.step(Control(4), "tab", false), To(Filter));
-        // A save disables New and Open. The last row still leads out.
+        // The splitter follows New and Open, or the rows while a save runs.
+        let resizable = Order { after: 3, ..DOCK };
+        assert_eq!(resizable.step(Control(4), "tab", false), To(Control(5)));
+        assert_eq!(resizable.step(Control(5), "tab", true), To(Control(4)));
+        assert_eq!(resizable.step(Control(5), "tab", false), Leave);
+        let saving = Order { after: 1, ..DOCK };
+        assert_eq!(saving.step(Row(1), "tab", false), To(Control(3)));
+        assert_eq!(saving.step(Control(3), "tab", true), To(Row(1)));
+        assert_eq!(saving.step(Control(3), "tab", false), Leave);
+        // Without either, the last row still leads out.
         let saving = Order { after: 0, ..DOCK };
         for row in 0..3 {
             assert_eq!(saving.step(Row(row), "tab", false), Leave);
@@ -1218,7 +1238,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_new_size_reveals_the_focused_row() {
+    fn only_a_new_height_reveals_the_focused_row() {
         let size = |width, height| gpui::size(px(width), px(height));
         let mut extent = Extent::default();
         // Mounting keeps the place that opening the list chose.
@@ -1228,9 +1248,13 @@ mod tests {
             assert!(!extent.changed(size(242., 300.)));
         }
         // Each resize reveals once, in either direction.
-        for next in [size(242., 120.), size(242., 300.), size(200., 300.)] {
+        for next in [size(242., 120.), size(242., 300.)] {
             assert!(extent.changed(next));
             assert!(!extent.changed(next));
+        }
+        // Dragging the sidebar's edge does not pull the list back to it.
+        for width in [200., 201., 410.] {
+            assert!(!extent.changed(size(width, 300.)));
         }
     }
 

@@ -237,6 +237,9 @@ pub mod file {
     pub const FILTER_FILES: &str = "Filter by name or folder";
     pub const NO_MATCHING_FILES: &str = "No matching files";
     pub const FILE_LISTS: &str = "File lists";
+    /// The visible form of [`RECOVER_DRAFTS`] where three lists share a row.
+    pub const UNSAVED: &str = "Unsaved";
+    pub const FILES_WIDTH: &str = "Files sidebar width";
     pub fn listed_files(count: usize) -> String {
         let unit = if count == 1 { "file" } else { "files" };
         format!("{count} {unit} listed")

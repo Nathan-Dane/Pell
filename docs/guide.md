@@ -88,16 +88,17 @@ note. Files starts closed in each new window. Choose it again to close it.
 
 - **Open tabs** lists every tab in order and marks the one you are in.
 - **Recent** remembers up to 20 files opened or saved in this window.
-- **Unsaved tabs** lists open tabs with unsaved changes.
+- **Unsaved** lists open tabs with unsaved changes. Menus call it
+  **Unsaved tabs**.
 
-Neither **Recent** nor **Unsaved tabs** restores discarded work after the app
+Neither **Recent** nor **Unsaved** restores discarded work after the app
 closes. If you see a prompt to discard changes, choose **Cancel** to return to
 the draft. **New note** and **Open…** at the bottom work as they do in **+**.
 
 Type in the filter to narrow any of the three lists. It matches names and the
 folder shown beside them, not the text of your notes. Your filter and place in
 each list stay when you close Files or use another menu. Enter opens the
-highlighted row. In Recent and Unsaved tabs, type something first or move to a
+highlighted row. In Recent and Unsaved, type something first or move to a
 row with the arrow keys.
 
 Up and Down move through the filter, buttons and rows. Tab crosses the rows in
@@ -108,12 +109,24 @@ pressing outside it returns to the **Files** button if you opened it there, and
 otherwise to the note. Choosing a file always goes to that file. In a read-only
 file, the arrow and Page keys work as soon as you return to it.
 
-Showing or closing the sidebar with the pointer leaves your caret in the note.
+Showing or closing the sidebar with the pointer keeps you typing in the note.
+Opening the sheet moves you to its filter instead.
 If the window becomes too narrow while you are using the sidebar, it turns into
 a sheet. Otherwise it folds away and comes back when there is room. Messages
 about a changed file or failed save stay visible beside the sheet.
 A file that finishes opening while you work in Files opens in the background.
-The sidebar's width is fixed, and it does not browse folders.
+The sidebar does not browse folders.
+
+Drag the sidebar's right edge to make it between 210 and 420 pixels wide. The
+note keeps at least 430 pixels, so a small window can show less than you chose.
+Your width returns when there is room, and lasts until the window closes.
+Press Escape while dragging to stop at the current width. Switching to another
+app or resizing the window also stops it. Dragging keeps you typing in the note.
+
+From the keyboard, press Tab past **Open…** to reach the edge. Left and Right
+change the width in steps, Home and End go to the narrowest and widest, and
+Enter restores the original width. The sheet cannot be resized. In a very small
+window it stays narrow enough to leave room for messages.
 
 ## Decide whether a file can be edited
 
@@ -154,7 +167,9 @@ have unsaved edits or after another program changes the file.
 
 Undo reverses an edit. Redo restores it until you make a different edit.
 Scrolling, selecting and zooming leave the saved bytes alone. During input
-method composition, the marked text is provisional until committed.
+method composition, the marked text is provisional until committed. On some
+systems, clicking anywhere in the window finishes it. Undo removes that text
+in one step.
 
 A thin bar at the right edge shows your place when the text does not fit the
 height of the window. It cannot be dragged. Scroll or use the keyboard to move.

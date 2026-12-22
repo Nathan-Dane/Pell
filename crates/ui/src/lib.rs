@@ -265,6 +265,7 @@ impl Host {
             self.press = None;
             self.modal_press = None;
             self.disarm_tab_filter();
+            self.end_sidebar_drag(cx);
             self.cancel_drag(window, cx);
             if let Some(review) = &mut self.review {
                 review.clear_press();

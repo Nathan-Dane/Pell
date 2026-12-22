@@ -1,5 +1,6 @@
-use super::{work::LoadSource, *};
+use super::{listing::Listing, work::LoadSource, *};
 use pell_actions::browse::{FolderReader, ListedEntry};
+use std::cell::Cell;
 
 const DEPTH: usize = 2000;
 
@@ -99,4 +100,97 @@ fn deep_tree() {
     assert_eq!(browser.count(), 1);
     assert!(browser.toggle(&top));
     assert_eq!(browser.count(), DEPTH + 1);
+}
+
+const BASE: RowKey = RowKey {
+    listing: 0,
+    entry: 0,
+};
+const ENTRIES: usize = 3000;
+
+fn listed(serial: usize, entries: Vec<ListedEntry>) -> Listing {
+    let mut listing = Listing::new(serial.try_into().expect("small serial"));
+    listing.append(entries);
+    listing.arrange(None);
+    listing
+}
+
+/// One folder of matches that arrive out of order.
+fn wide() -> Filter {
+    let entries = (0..ENTRIES)
+        .map(|entry| ListedEntry {
+            name: format!("note {:04}", entry * 7 % ENTRIES).into(),
+            kind: EntryKind::File,
+        })
+        .collect();
+    Filter {
+        base: BASE,
+        query: "note".into(),
+        listings: HashMap::from([(BASE, listed(1, entries))]),
+        cancel: Arc::default(),
+    }
+}
+
+/// Folders inside each other, where only the innermost entry matches.
+fn deep() -> Filter {
+    let mut listings = HashMap::new();
+    let mut folder = BASE;
+    for level in 1..=ENTRIES {
+        let (name, kind) = if level == ENTRIES {
+            ("note", EntryKind::File)
+        } else {
+            ("folder", EntryKind::Folder)
+        };
+        let name = name.into();
+        let listing = listed(level, vec![ListedEntry { name, kind }]);
+        let inside = listing.key(0);
+        listings.insert(folder, listing);
+        folder = inside;
+    }
+    Filter {
+        base: BASE,
+        query: "note".into(),
+        listings,
+        cancel: Arc::default(),
+    }
+}
+
+/// Run a filter that is cancelled at one of its checks, and count the checks.
+fn cancel_at(filter: Filter, check: usize) -> (Option<Projection>, usize) {
+    let checks = Cell::new(0);
+    let result = filter.run_unless(|| {
+        checks.set(checks.get() + 1);
+        checks.get() == check
+    });
+    (result, checks.get())
+}
+
+#[test]
+fn a_filter_stops_in_the_middle_of_every_pass() {
+    // A wide folder is matched, numbered and indexed. A deep tree is also left
+    // again level by level. Each pass takes one step for every entry.
+    for (make, passes) in [(wide as fn() -> Filter, 3), (deep as fn() -> Filter, 4)] {
+        let (complete, checks) = cancel_at(make(), usize::MAX);
+        assert_eq!(complete.expect("not cancelled").hits.len(), ENTRIES);
+        assert!(
+            checks >= (passes * ENTRIES).div_ceil(1024),
+            "{checks} checks"
+        );
+        for check in 1..=checks {
+            let (stopped, seen) = cancel_at(make(), check);
+            assert!(stopped.is_none(), "check {check} was ignored");
+            assert_eq!(seen, check);
+        }
+    }
+
+    // Checking changes neither the order nor the numbering.
+    let filter = wide();
+    let listing = filter.listings[&BASE].clone();
+    let shown = filter.run_unless(|| false).expect("not cancelled");
+    assert_eq!(shown.folders, [BASE]);
+    for (place, hit) in shown.hits.iter().enumerate() {
+        assert_eq!(listing.item(hit.index).label, format!("note {place:04}"));
+        assert_eq!((hit.place, hit.siblings), (place, ENTRIES));
+        assert_eq!(shown.rows[&hit.key], place);
+    }
 }

@@ -186,7 +186,7 @@ Run `cargo test --locked -p pell-actions --test browse` for real folders, links 
 a replaced root. Run `cargo test --locked -p pell-views --test sidebar` for late
 replies, refresh, limits, filtering and keyboard movement in scripted folders. Run
 `cargo test --locked -p pell-views --lib browser` for a very deep tree on a small
-stack.
+stack and for a filter cancelled partway.
 
 ## Input and clipboard
 

@@ -202,6 +202,18 @@ pub(super) struct Hit {
     pub siblings: usize,
 }
 
+/// Ask for cancellation on the first of every 1,024 steps. All passes of a job
+/// share one count, so many short folders cannot postpone the next check.
+fn paced(cancelled: impl Fn() -> bool) -> impl FnMut() -> bool {
+    const CHECK_EVERY: usize = 1024;
+    let mut steps: usize = 0;
+    move || {
+        let due = steps.is_multiple_of(CHECK_EVERY);
+        steps += 1;
+        due && cancelled()
+    }
+}
+
 /// A folder whose entries are being matched.
 struct Matching<'a> {
     folder: RowKey,
@@ -241,17 +253,26 @@ impl<'a> Matching<'a> {
 
 impl Filter {
     fn run(self) -> Option<Projection> {
-        let (hits, folders) = self.matches()?;
+        let cancel = self.cancel.clone();
+        self.run_unless(|| cancel.load(Ordering::Relaxed))
+    }
+
+    pub fn run_unless(self, cancelled: impl Fn() -> bool) -> Option<Projection> {
+        let mut stopped = paced(cancelled);
+        let (hits, folders) = self.matches(&mut stopped)?;
+        let mut rows = HashMap::with_capacity(hits.len());
+        for (row, hit) in hits.iter().enumerate() {
+            if stopped() {
+                return None;
+            }
+            rows.insert(hit.key, row);
+        }
         Some(Projection {
             base: self.base,
             query: self.query,
-            rows: hits
-                .iter()
-                .enumerate()
-                .map(|(row, hit)| (hit.key, row))
-                .collect(),
             hits,
             folders,
+            rows,
             listings: self.listings,
         })
     }
@@ -259,8 +280,7 @@ impl Filter {
     /// Return the hits in display order and the folders that list them, or
     /// nothing once cancelled. Depth has no limit, so the open levels live on
     /// the heap.
-    fn matches(&self) -> Option<(Vec<Hit>, Vec<RowKey>)> {
-        const CHECK_EVERY: usize = 1024;
+    fn matches(&self, stopped: &mut impl FnMut() -> bool) -> Option<(Vec<Hit>, Vec<RowKey>)> {
         let mut hits: Vec<Hit> = Vec::new();
         let mut folders = Vec::new();
         let mut levels: Vec<_> = self
@@ -270,11 +290,14 @@ impl Filter {
             .into_iter()
             .collect();
         while let Some(level) = levels.last_mut() {
-            if level.position.is_multiple_of(CHECK_EVERY) && self.cancel.load(Ordering::Relaxed) {
+            if stopped() {
                 return None;
             }
             if level.position == level.listing.len() {
                 for (place, &row) in level.siblings.iter().enumerate() {
+                    if stopped() {
+                        return None;
+                    }
                     hits[row].place = place;
                     hits[row].siblings = level.siblings.len();
                 }

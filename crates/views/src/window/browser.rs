@@ -564,7 +564,7 @@ impl Browser {
         let tree = self.tree.as_ref()?;
         let shown = self.shown(row)?;
         let key = shown.spot.key;
-        let is_folder = shown.item.kind == EntryKind::Folder;
+        let is_folder = shown.item.kind() == EntryKind::Folder;
         let state = is_folder.then(|| tree.state(key));
         Some(Row {
             target: Target {
@@ -572,7 +572,7 @@ impl Browser {
                 spot: shown.spot,
             },
             label: &shown.item.label,
-            kind: shown.item.kind,
+            kind: shown.item.kind(),
             depth: shown.depth,
             expanded: shown.expanded,
             state,
@@ -611,7 +611,7 @@ impl Browser {
             spot: placed.spot,
             item,
             depth: placed.depth,
-            expanded: (item.kind == EntryKind::Folder).then(|| tree.is_expanded(placed.spot.key)),
+            expanded: (item.kind() == EntryKind::Folder).then(|| tree.is_expanded(placed.spot.key)),
             place: placed.position,
             siblings: listing.len(),
         })
@@ -720,10 +720,12 @@ impl Browser {
 
     // Open handoff
 
-    /// Name the file behind a displayed row for a checked Open. Folders, links
-    /// and special files are refused. The result is not evidence of the file.
+    /// Name the file behind a displayed row for a checked Open, from the entry
+    /// its folder reported. Folders, links and special files are refused. The
+    /// result does not show that the file is still there.
     pub fn resolve_file(&self, target: &Target) -> Option<ListedFile> {
-        self.tree.as_ref()?.file(self.resolve(target)?)
+        let spot = self.resolve(target)?;
+        self.tree.as_ref()?.item(spot)?.file()
     }
 
     /// Mark the document that a checked Open returned for a row. The row can be

@@ -314,7 +314,7 @@ impl Filter {
             let index = level.listing.index_at(level.position);
             level.position += 1;
             let key = level.listing.key(index);
-            let is_folder = level.listing.item(index).kind == EntryKind::Folder;
+            let is_folder = level.listing.item(index).kind() == EntryKind::Folder;
             let row = hits.len();
             hits.push(Hit {
                 folder: level.folder,

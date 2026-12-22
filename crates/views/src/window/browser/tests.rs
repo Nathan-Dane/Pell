@@ -1,5 +1,5 @@
 use super::{listing::Listing, work::LoadSource, *};
-use pell_actions::browse::{FolderReader, ListedEntry};
+use pell_actions::browse::{FixtureEntry, FixtureFolder, FolderBatch};
 use std::cell::Cell;
 
 const DEPTH: usize = 2000;
@@ -30,7 +30,7 @@ fn deep_tree() {
         } else {
             ("deeper", EntryKind::Folder)
         };
-        Ok(FolderReader::fixture(std::iter::once(Ok(ListedEntry {
+        Ok(FixtureFolder::new(std::iter::once(Ok(FixtureEntry {
             name: name.into(),
             kind,
         }))))
@@ -93,7 +93,7 @@ fn deep_tree() {
     assert_eq!((last.label, usize::from(last.depth)), ("last.md", DEPTH));
     assert_eq!((last.place, last.siblings), (0, 1));
     let file = browser.resolve_file(&last.target).expect("listed file");
-    assert_eq!(file.components().len(), DEPTH + 1);
+    assert_eq!(file.components().count(), DEPTH + 1);
 
     // Clearing restores the closed folder, and opening it shows every level.
     browser.set_filter("");
@@ -108,9 +108,25 @@ const BASE: RowKey = RowKey {
 };
 const ENTRIES: usize = 3000;
 
-fn listed(serial: usize, entries: Vec<ListedEntry>) -> Listing {
+fn listed(serial: usize, entries: Vec<FixtureEntry>) -> Listing {
     let mut listing = Listing::new(serial.try_into().expect("small serial"));
-    listing.append(entries);
+    let files =
+        BrowseFiles::fixture(move |_| Ok(FixtureFolder::new(entries.clone().into_iter().map(Ok))));
+    let root = files.open("/Engadin".into()).expect("scripted root");
+    let mut reader = root.list(&[]).expect("scripted folder");
+    loop {
+        match reader.next_batch(|| false) {
+            FolderBatch::Partial { entries, rest } => {
+                listing.append(entries);
+                reader = rest;
+            }
+            FolderBatch::Complete(entries) => {
+                listing.append(entries);
+                break;
+            }
+            _ => panic!("the script reads to its end"),
+        }
+    }
     listing.arrange(None);
     listing
 }
@@ -118,7 +134,7 @@ fn listed(serial: usize, entries: Vec<ListedEntry>) -> Listing {
 /// One folder of matches that arrive out of order.
 fn wide() -> Filter {
     let entries = (0..ENTRIES)
-        .map(|entry| ListedEntry {
+        .map(|entry| FixtureEntry {
             name: format!("note {:04}", entry * 7 % ENTRIES).into(),
             kind: EntryKind::File,
         })
@@ -142,7 +158,7 @@ fn deep() -> Filter {
             ("folder", EntryKind::Folder)
         };
         let name = name.into();
-        let listing = listed(level, vec![ListedEntry { name, kind }]);
+        let listing = listed(level, vec![FixtureEntry { name, kind }]);
         let inside = listing.key(0);
         listings.insert(folder, listing);
         folder = inside;

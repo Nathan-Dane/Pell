@@ -6,7 +6,7 @@ use super::{
     work::{Garbage, Load, LoadReply, LoadSource, Step, Ticket},
 };
 use crate::presentation::sidebar::{EntryKind, FolderState, RowKey, Spot};
-use pell_actions::browse::{BrowseRoot, ListedFile};
+use pell_actions::browse::BrowseRoot;
 use std::{
     collections::{HashMap, HashSet},
     ffi::OsString,
@@ -189,7 +189,7 @@ impl Tree {
     /// The same root, browsed from one of its listed folders.
     pub fn below(&self, folder: Spot, serial: u32) -> Option<Self> {
         let item = self.item(folder)?;
-        if item.kind != EntryKind::Folder {
+        if item.kind() != EntryKind::Folder {
             return None;
         }
         let path = self.path_to(folder)?;
@@ -293,16 +293,8 @@ impl Tree {
         })
     }
 
-    /// Name a listed file for a checked Open.
-    pub fn file(&self, spot: Spot) -> Option<ListedFile> {
-        if self.item(spot)?.kind != EntryKind::File {
-            return None;
-        }
-        self.root.file(self.path_to(spot)?.components())
-    }
-
     fn path_to(&self, spot: Spot) -> Option<FolderPath> {
-        let name = self.item(spot)?.name.clone();
+        let name = self.item(spot)?.name().to_owned();
         Some(self.folders.get(&spot.folder)?.path.child(name))
     }
 
@@ -311,10 +303,10 @@ impl Tree {
         let Some(item) = self.item(spot) else {
             return false;
         };
-        if item.kind != EntryKind::Folder {
+        if item.kind() != EntryKind::Folder {
             return false;
         }
-        let name = item.name.clone();
+        let name = item.name().to_owned();
         if let Some(folder) = self.folders.get_mut(&spot.key) {
             folder.expanded = true;
         } else {

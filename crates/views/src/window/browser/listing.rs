@@ -4,29 +4,38 @@ use crate::presentation::{
     CloseRequest,
     sidebar::{EntryKind, RowKey},
 };
-use pell_actions::browse::ListedEntry;
-use std::{
-    collections::HashMap,
-    ffi::{OsStr, OsString},
-    sync::Arc,
-};
+use pell_actions::browse::{ListedEntry, ListedFile};
+use std::{collections::HashMap, ffi::OsStr, sync::Arc};
 
 pub(super) struct Item {
-    pub name: OsString,
+    /// What the folder reported. Only this can name the file.
+    entry: ListedEntry,
     pub label: String,
     /// Lowercase label for sorting and filtering.
     pub search: String,
-    pub kind: EntryKind,
+}
+
+impl Item {
+    pub fn name(&self) -> &OsStr {
+        self.entry.name()
+    }
+
+    pub fn kind(&self) -> EntryKind {
+        self.entry.kind()
+    }
+
+    pub fn file(&self) -> Option<ListedFile> {
+        self.entry.file()
+    }
 }
 
 impl From<ListedEntry> for Item {
     fn from(entry: ListedEntry) -> Self {
-        let label = CloseRequest::native_label(&entry.name);
+        let label = CloseRequest::native_label(entry.name());
         Self {
             search: label.to_lowercase(),
             label,
-            name: entry.name,
-            kind: entry.kind,
+            entry,
         }
     }
 }
@@ -91,7 +100,7 @@ impl Listing {
         let mut indices: Vec<u32> = (0..items.len()).map(narrow).collect();
         indices.sort_unstable_by(|&a, &b| {
             let (a, b) = (items[a as usize], items[b as usize]);
-            a.search.cmp(&b.search).then_with(|| a.name.cmp(&b.name))
+            a.search.cmp(&b.search).then_with(|| a.name().cmp(b.name()))
         });
         let mut positions = vec![0; indices.len()];
         for (position, &index) in indices.iter().enumerate() {
@@ -101,7 +110,7 @@ impl Listing {
             let mut known: HashMap<&OsStr, (RowKey, EntryKind)> = previous
                 .items()
                 .enumerate()
-                .map(|(index, item)| (item.name.as_os_str(), (previous.key(index), item.kind)))
+                .map(|(index, item)| (item.name(), (previous.key(index), item.kind())))
                 .collect();
             let by_index: Vec<RowKey> = items
                 .iter()
@@ -109,8 +118,8 @@ impl Listing {
                 .map(|(index, item)| {
                     // Removal keeps keys unique if a changing folder reports
                     // one name twice.
-                    match known.remove(item.name.as_os_str()) {
-                        Some((key, kind)) if kind == item.kind => key,
+                    match known.remove(item.name()) {
+                        Some((key, kind)) if kind == item.kind() => key,
                         _ => self.own_key(index),
                     }
                 })

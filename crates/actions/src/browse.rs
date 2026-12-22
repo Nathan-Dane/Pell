@@ -11,6 +11,8 @@ use std::{
 
 #[cfg(feature = "test-support")]
 mod fixture;
+#[cfg(feature = "test-support")]
+pub use fixture::{FixtureEntry, FixtureFolder};
 mod pinned;
 pub use pinned::PinnedFile;
 
@@ -25,11 +27,56 @@ pub enum EntryKind {
     Unavailable,
 }
 
-/// One direct child under its original native name.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// One direct child under its original native name. Only a listing creates it,
+/// and nothing can change what the folder reported.
+///
+/// ```compile_fail,E0616
+/// use pell_actions::browse::{EntryKind, ListedEntry};
+/// fn forge(entry: &mut ListedEntry) {
+///     entry.kind = EntryKind::File;
+/// }
+/// ```
 pub struct ListedEntry {
-    pub name: OsString,
-    pub kind: EntryKind,
+    folder: Arc<Folder>,
+    name: OsString,
+    kind: EntryKind,
+}
+
+/// The folder that listed an entry. All entries of one listing share it, so
+/// none of them holds a path of its own. It keeps nothing open.
+struct Folder {
+    root: BrowseRoot,
+    /// Checked child names from the root down to this folder.
+    relative: PathBuf,
+}
+
+impl Folder {
+    fn entry(folder: &Arc<Self>, name: OsString, kind: EntryKind) -> ListedEntry {
+        ListedEntry {
+            folder: folder.clone(),
+            name,
+            kind,
+        }
+    }
+}
+
+impl ListedEntry {
+    pub fn name(&self) -> &OsStr {
+        &self.name
+    }
+
+    pub fn kind(&self) -> EntryKind {
+        self.kind
+    }
+
+    /// Name this entry for a later checked Open. This reads nothing. It refuses
+    /// anything but a file, and a name that could lead anywhere but to a child.
+    pub fn file(&self) -> Option<ListedFile> {
+        (self.kind == EntryKind::File && is_child_name(&self.name)).then(|| ListedFile {
+            folder: self.folder.clone(),
+            name: self.name.clone(),
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,7 +152,7 @@ impl BrowseFiles {
 }
 
 /// The picked folder. Clones share one authority to list it and the real
-/// folders below it. File contents need a [`ListedFile`] and its checked open.
+/// folders below it. It cannot name a file. Only a [`ListedEntry`] can.
 #[derive(Clone)]
 pub struct BrowseRoot(Arc<Picked>);
 
@@ -130,22 +177,20 @@ impl BrowseRoot {
     /// means the root itself. Storage checks the root and every step again.
     pub fn list(&self, names: &[OsString]) -> Result<FolderReader, BrowseError> {
         let relative = relative(names).ok_or(BrowseError::Failed)?;
-        match &self.0.source {
-            RootSource::Native(root) => root
-                .list(&relative)
-                .map(|listing| FolderReader(Source::Native(listing)))
-                .map_err(|error| BrowseError::below_root(&error)),
+        let source = match &self.0.source {
+            RootSource::Native(root) => Source::Native(
+                root.list(&relative)
+                    .map_err(|error| BrowseError::below_root(&error))?,
+            ),
             #[cfg(feature = "test-support")]
-            RootSource::Fixture(folders) => folders.list(names),
-        }
-    }
-
-    /// Name a listed file for a later checked Open. This reads nothing and
-    /// refuses a name that could lead anywhere but to a child.
-    pub fn file(&self, names: Vec<OsString>) -> Option<ListedFile> {
-        (!names.is_empty() && relative(&names).is_some()).then(|| ListedFile {
-            root: self.clone(),
-            names,
+            RootSource::Fixture(folders) => Source::Fixture(folders.list(names)?),
+        };
+        Ok(FolderReader {
+            folder: Arc::new(Folder {
+                root: self.clone(),
+                relative,
+            }),
+            source,
         })
     }
 }
@@ -153,30 +198,36 @@ impl BrowseRoot {
 /// Where a file was listed. It is not evidence that the file is still there and
 /// holds nothing open. Reading starts from the root again with [`Self::open`],
 /// and nothing here grants a write.
+///
+/// Only [`ListedEntry::file`] issues it. It gives no access to its root and
+/// cannot be turned towards a sibling.
+///
+/// ```compile_fail,E0616
+/// use pell_actions::browse::ListedFile;
+/// fn substitute(file: &mut ListedFile) {
+///     file.name = "sibling.md".into();
+/// }
+/// ```
 #[derive(Clone)]
 pub struct ListedFile {
-    root: BrowseRoot,
-    names: Vec<OsString>,
+    folder: Arc<Folder>,
+    name: OsString,
 }
 
 impl ListedFile {
-    pub fn root(&self) -> &BrowseRoot {
-        &self.root
-    }
-
-    /// Original names from the root down to the file, one per level.
-    pub fn components(&self) -> &[OsString] {
-        &self.names
+    /// Original names from the root down to the file, one per level. They
+    /// describe the file and cannot be used to open one.
+    pub fn components(&self) -> impl Iterator<Item = &OsStr> {
+        self.folder.relative.iter().chain([self.name.as_os_str()])
     }
 
     /// Open the regular file that has these names now, for reading only. Storage
     /// checks the root and every step again, and refuses a link. There is no
     /// fallback to a path, so a scripted root has no file to open.
     pub fn open(&self) -> Result<PinnedFile, BrowseError> {
-        let relative = relative(&self.names).ok_or(BrowseError::Failed)?;
-        match &self.root.0.source {
+        match &self.folder.root.0.source {
             RootSource::Native(root) => root
-                .open_file(&relative)
+                .open_file(&self.folder.relative.join(&self.name))
                 .map(PinnedFile::new)
                 .map_err(|error| BrowseError::below_root(&error)),
             #[cfg(feature = "test-support")]
@@ -187,12 +238,15 @@ impl ListedFile {
 
 /// An open folder with entries left to read. Dropping it closes the folder,
 /// which can also block.
-pub struct FolderReader(Source);
+pub struct FolderReader {
+    folder: Arc<Folder>,
+    source: Source,
+}
 
 enum Source {
     Native(Listing),
     #[cfg(feature = "test-support")]
-    Fixture(fixture::Entries),
+    Fixture(FixtureFolder),
 }
 
 /// The result of one bounded step. Only `Partial` can continue.
@@ -212,36 +266,40 @@ pub enum FolderBatch {
 
 impl FolderReader {
     pub fn next_batch(self, cancelled: impl Fn() -> bool) -> FolderBatch {
-        match self.0 {
+        let Self { folder, source } = self;
+        match source {
             Source::Native(listing) => match listing.next_batch(cancelled) {
                 Batch::Partial { entries, rest } => FolderBatch::Partial {
-                    entries: convert(entries),
-                    rest: Self(Source::Native(rest)),
+                    entries: convert(&folder, entries),
+                    rest: Self {
+                        folder,
+                        source: Source::Native(rest),
+                    },
                 },
-                Batch::Complete(entries) => FolderBatch::Complete(convert(entries)),
+                Batch::Complete(entries) => FolderBatch::Complete(convert(&folder, entries)),
                 Batch::Failed { entries, error } => FolderBatch::Failed {
-                    entries: convert(entries),
+                    entries: convert(&folder, entries),
                     error: BrowseError::classify(&error),
                 },
                 Batch::Cancelled => FolderBatch::Cancelled,
             },
             #[cfg(feature = "test-support")]
-            Source::Fixture(entries) => entries.next_batch(cancelled),
+            Source::Fixture(entries) => entries.next_batch(folder, cancelled),
         }
     }
 }
 
-fn convert(entries: Vec<Entry>) -> Vec<ListedEntry> {
+fn convert(folder: &Arc<Folder>, entries: Vec<Entry>) -> Vec<ListedEntry> {
     entries
         .into_iter()
-        .map(|entry| ListedEntry {
-            name: entry.name,
-            kind: match entry.kind {
+        .map(|entry| {
+            let kind = match entry.kind {
                 Kind::File => EntryKind::File,
                 Kind::Directory => EntryKind::Folder,
                 Kind::Link => EntryKind::Link,
                 Kind::Unavailable => EntryKind::Unavailable,
-            },
+            };
+            Folder::entry(folder, entry.name, kind)
         })
         .collect()
 }

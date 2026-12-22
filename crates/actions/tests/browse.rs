@@ -1,5 +1,6 @@
 use pell_actions::browse::{
-    BrowseError, BrowseFiles, EntryKind, FolderBatch, ListedEntry, PinnedFile,
+    BrowseError, BrowseFiles, BrowseRoot, EntryKind, FolderBatch, ListedEntry, ListedFile,
+    PinnedFile,
 };
 use pell_actions::files::{PageReader, ReadError, SourcePage, SourceSpan};
 use std::{
@@ -37,22 +38,39 @@ fn names(names: &[&str]) -> Vec<OsString> {
     names.iter().map(OsString::from).collect()
 }
 
-fn list(root: &Path, below: &[&str]) -> Result<Vec<ListedEntry>, BrowseError> {
-    let root = BrowseFiles::Native.open(root.to_owned())?;
+fn open(root: &Path) -> Result<BrowseRoot, BrowseError> {
+    BrowseFiles::Native.open(root.to_owned())
+}
+
+fn entries(root: &BrowseRoot, below: &[&str]) -> Result<Vec<ListedEntry>, BrowseError> {
     match root.list(&names(below))?.next_batch(|| false) {
-        FolderBatch::Complete(mut entries) => {
-            entries.sort_by(|a, b| a.name.cmp(&b.name));
-            Ok(entries)
-        }
+        FolderBatch::Complete(entries) => Ok(entries),
         _ => panic!("a small folder completes in one batch"),
     }
 }
 
-fn entry(name: &str, kind: EntryKind) -> ListedEntry {
-    ListedEntry {
-        name: name.into(),
-        kind,
-    }
+fn list(root: &Path, below: &[&str]) -> Result<Vec<(OsString, EntryKind)>, BrowseError> {
+    let mut listed: Vec<_> = entries(&open(root)?, below)?
+        .iter()
+        .map(|entry| (entry.name().to_owned(), entry.kind()))
+        .collect();
+    listed.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(listed)
+}
+
+/// Take the file from the listing of its folder, as a window does.
+fn file(root: &BrowseRoot, folder: &[&str], name: &str) -> ListedFile {
+    entries(root, folder)
+        .expect("listed folder")
+        .iter()
+        .find(|entry| entry.name() == name)
+        .expect("listed entry")
+        .file()
+        .expect("listed as a file")
+}
+
+fn entry(name: &str, kind: EntryKind) -> (OsString, EntryKind) {
+    (name.into(), kind)
 }
 
 #[test]
@@ -110,39 +128,50 @@ fn a_link_is_reported_and_never_followed() -> io::Result<()> {
 }
 
 #[test]
-fn a_listed_file_keeps_native_names_and_refuses_other_routes() -> io::Result<()> {
+fn a_root_lists_only_by_child_names() -> io::Result<()> {
     let folder = Folder::new()?;
-    let Ok(root) = BrowseFiles::Native.open(folder.0.clone()) else {
-        panic!("the picked folder opens");
-    };
-    let Some(file) = root.file(names(&["Transport", "Blåbær 🌱.md"])) else {
-        panic!("two child names");
-    };
-    assert_eq!(
-        file.components(),
-        [OsStr::new("Transport"), OsStr::new("Blåbær 🌱.md")]
-    );
-    assert_eq!(file.root().path(), folder.0);
-
+    let root = open(&folder.0).expect("picked folder");
     for hostile in ["", ".", "..", "/", "a/b", "a/", "/etc"] {
         assert!(
-            root.file(names(&["Transport", hostile])).is_none(),
+            matches!(root.list(&names(&[hostile])), Err(BrowseError::Failed)),
             "{hostile}"
         );
-        assert!(matches!(
-            root.list(&names(&[hostile])),
-            Err(BrowseError::Failed)
-        ));
     }
-    assert!(root.file(Vec::new()).is_none());
+    Ok(())
+}
+
+#[test]
+fn a_listed_file_opens_itself_and_never_a_sibling() -> io::Result<()> {
+    let folder = Folder::new()?;
+    let transport = folder.0.join("Transport");
+    fs::create_dir(&transport)?;
+    fs::write(transport.join("Blåbær 🌱.md"), TEXT)?;
+    let root = open(&folder.0).expect("picked folder");
+    let listed = entries(&root, &["Transport"]).expect("listed folder");
+    // These exist by the time of the open, but this listing never reported them.
+    fs::write(transport.join("unlisted.md"), "secret")?;
+    fs::write(folder.0.join("Blåbær 🌱.md"), "other folder")?;
+
+    assert_eq!(listed.len(), 1);
+    let file = listed[0].file().expect("listed as a file");
+    let path = [OsStr::new("Transport"), OsStr::new("Blåbær 🌱.md")];
+    assert!(file.components().eq(path));
+    // The token stands on its own once its listing and root are gone.
+    drop((listed, root));
+    let pinned = file.open().expect("the listed file");
+    assert_eq!(read_all(pinned.reader()), TEXT.as_bytes());
+
+    // Once the file is gone, nothing beside it is opened instead.
+    drop(pinned);
+    fs::remove_file(transport.join("Blåbær 🌱.md"))?;
+    assert_eq!(file.open().err(), Some(BrowseError::Missing));
     Ok(())
 }
 
 const TEXT: &str = "\u{feff}one\r\nBlåbær 🌱\n";
 
-fn pin(root: &Path, below: &[&str]) -> Result<PinnedFile, BrowseError> {
-    let root = BrowseFiles::Native.open(root.to_owned())?;
-    root.file(names(below)).expect("child names").open()
+fn pin(root: &Path, folder: &[&str], name: &str) -> Result<PinnedFile, BrowseError> {
+    file(&open(root)?, folder, name).open()
 }
 
 fn append(page: &SourcePage, bytes: &mut Vec<u8>) {
@@ -172,11 +201,11 @@ fn a_pinned_file_keeps_its_bytes_and_identity_after_a_swap() -> io::Result<()> {
     fs::create_dir(folder.0.join("Transport"))?;
     let path = folder.0.join("Transport").join("Blåbær 🌱.md");
     fs::write(&path, TEXT)?;
-    let below = ["Transport", "Blåbær 🌱.md"];
+    let pin_listed = || pin(&folder.0, &["Transport"], "Blåbær 🌱.md");
 
-    let pinned = pin(&folder.0, &below).expect("listed file");
+    let pinned = pin_listed().expect("listed file");
     assert_eq!(pinned.label(), path);
-    assert!(pinned.same_file(&pin(&folder.0, &below).expect("same file")));
+    assert!(pinned.same_file(&pin_listed().expect("same file")));
 
     // This reader has not opened anything when the name changes hands.
     let waiting = pinned.reader();
@@ -185,10 +214,10 @@ fn a_pinned_file_keeps_its_bytes_and_identity_after_a_swap() -> io::Result<()> {
     assert_eq!(read_all(waiting), TEXT.as_bytes());
     assert_eq!(read_all(pinned.clone().reader()), TEXT.as_bytes());
 
-    let substitute = pin(&folder.0, &below).expect("substitute");
+    let substitute = pin_listed().expect("substitute");
     assert_eq!(substitute.label(), pinned.label());
     assert!(!pinned.same_file(&substitute));
-    assert!(pinned.same_file(&pin(&folder.0, &["moved.md"]).expect("moved file")));
+    assert!(pinned.same_file(&pin(&folder.0, &[], "moved.md").expect("moved file")));
     Ok(())
 }
 
@@ -199,7 +228,7 @@ fn pinned_readers_are_independent_and_retry_the_same_file() -> io::Result<()> {
     // Raw bytes keep every page to one window.
     let mut input: Vec<u8> = (0..20_000_u32).map(|index| (index % 251) as u8).collect();
     fs::write(&path, &input)?;
-    let pinned = pin(&folder.0, &["large.bin"]).expect("listed file");
+    let pinned = pin(&folder.0, &[], "large.bin").expect("listed file");
 
     let mut readers = [pinned.reader(), pinned.reader()];
     let mut seen = [Vec::new(), Vec::new()];
@@ -238,10 +267,8 @@ fn a_file_below_a_stale_root_is_refused() -> io::Result<()> {
     let picked = folder.0.join("picked");
     fs::create_dir(&picked)?;
     fs::write(picked.join("note.md"), TEXT)?;
-    let root = BrowseFiles::Native
-        .open(picked.clone())
-        .expect("picked folder");
-    let file = root.file(names(&["note.md"])).expect("child name");
+    let root = open(&picked).expect("picked folder");
+    let file = file(&root, &[], "note.md");
 
     fs::rename(&picked, folder.0.join("moved"))?;
     assert_eq!(file.open().err(), Some(BrowseError::Missing));
@@ -252,46 +279,81 @@ fn a_file_below_a_stale_root_is_refused() -> io::Result<()> {
 }
 
 #[test]
-fn only_an_existing_regular_file_can_be_pinned() -> io::Result<()> {
+fn a_folder_in_place_of_a_listed_file_is_refused() -> io::Result<()> {
     let folder = Folder::new()?;
-    fs::create_dir(folder.0.join("Transport"))?;
-    fs::write(folder.0.join("note.md"), TEXT)?;
-    let refusal = |below: &[&str]| pin(&folder.0, below).err();
+    let path = folder.0.join("note.md");
+    fs::write(&path, TEXT)?;
+    let root = open(&folder.0).expect("picked folder");
+    let file = file(&root, &[], "note.md");
+    fs::remove_file(&path)?;
+    fs::create_dir(&path)?;
+    assert_eq!(file.open().err(), Some(BrowseError::Unsupported));
 
-    assert_eq!(refusal(&["gone.md"]), Some(BrowseError::Missing));
-    assert_eq!(refusal(&["Transport"]), Some(BrowseError::Unsupported));
+    let listed = entries(&root, &[]).expect("listed folder");
+    assert_eq!(listed[0].kind(), EntryKind::Folder);
+    assert!(listed[0].file().is_none());
     Ok(())
 }
 
 #[cfg(unix)]
 #[test]
-fn a_link_to_a_file_or_above_it_is_refused() -> io::Result<()> {
+fn a_link_in_place_of_a_listed_file_or_above_it_is_refused() -> io::Result<()> {
     use std::os::unix::fs::symlink;
 
     let folder = Folder::new()?;
-    fs::create_dir(folder.0.join("Transport"))?;
-    fs::write(folder.0.join("Transport").join("note.md"), TEXT)?;
-    symlink("Transport/note.md", folder.0.join("link.md"))?;
-    symlink("Transport", folder.0.join("linked"))?;
+    let transport = folder.0.join("Transport");
+    let path = transport.join("note.md");
+    fs::create_dir(&transport)?;
+    fs::write(&path, TEXT)?;
+    let root = open(&folder.0).expect("picked folder");
+    let file = file(&root, &["Transport"], "note.md");
 
-    let refusal = |below: &[&str]| pin(&folder.0, below).err();
-    assert_eq!(refusal(&["link.md"]), Some(BrowseError::Unsupported));
-    assert_eq!(
-        refusal(&["linked", "note.md"]),
-        Some(BrowseError::NotFolder)
-    );
+    fs::rename(&path, transport.join("moved.md"))?;
+    symlink("moved.md", &path)?;
+    assert_eq!(file.open().err(), Some(BrowseError::Unsupported));
+    let listed = entries(&root, &["Transport"]).expect("listed folder");
+    let link = listed.iter().find(|entry| entry.name() == "note.md");
+    assert!(link.expect("listed link").file().is_none());
+
+    fs::remove_file(&path)?;
+    fs::rename(transport.join("moved.md"), &path)?;
+    fs::rename(&transport, folder.0.join("moved"))?;
+    symlink("moved", &transport)?;
+    assert_eq!(file.open().err(), Some(BrowseError::NotFolder));
     Ok(())
 }
 
 #[cfg(feature = "test-support")]
 #[test]
-fn a_scripted_root_never_falls_back_to_a_real_path() -> io::Result<()> {
+fn a_scripted_entry_cannot_forge_a_file() -> io::Result<()> {
+    use pell_actions::browse::{FixtureEntry, FixtureFolder};
+
     let folder = Folder::new()?;
     fs::write(folder.0.join("note.md"), TEXT)?;
-    let root = BrowseFiles::fixture(|_| Err(BrowseError::Missing))
-        .open(folder.0.clone())
-        .expect("scripted folder");
-    let file = root.file(names(&["note.md"])).expect("child name");
-    assert_eq!(file.open().err(), Some(BrowseError::Unsupported));
+    let script = |reported: Vec<(&'static str, EntryKind)>| {
+        let files = BrowseFiles::fixture(move |_| {
+            let entries = reported.clone().into_iter().map(|(name, kind)| {
+                Ok(FixtureEntry {
+                    name: name.into(),
+                    kind,
+                })
+            });
+            Ok(FixtureFolder::new(entries))
+        });
+        let root = files.open(folder.0.clone()).expect("scripted root");
+        entries(&root, &[]).expect("scripted folder")
+    };
+
+    // A server can report any name. None of these is a child.
+    for name in ["", ".", "..", "/", "a/b", "note.md/", "../note.md", "/etc"] {
+        assert!(script(vec![(name, EntryKind::File)])[0].file().is_none());
+    }
+    for kind in [EntryKind::Folder, EntryKind::Link, EntryKind::Unavailable] {
+        assert!(script(vec![("note.md", kind)])[0].file().is_none());
+    }
+    // The name leads to a real file, but a scripted root never reads one.
+    let file = script(vec![("note.md", EntryKind::File)])[0].file();
+    let refused = file.expect("scripted file").open().err();
+    assert_eq!(refused, Some(BrowseError::Unsupported));
     Ok(())
 }

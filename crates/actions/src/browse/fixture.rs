@@ -1,15 +1,16 @@
-//! Scripted folders for deterministic browsing tests.
-use super::{BrowseError, BrowseFiles, FolderBatch, FolderReader, ListedEntry, Source};
+//! Scripted folders for deterministic browsing tests. Their entries belong to a
+//! scripted root, which never opens a file.
+use super::{BrowseError, BrowseFiles, EntryKind, Folder, FolderBatch, FolderReader, Source};
 use pell_storage::listing::BATCH_LIMIT;
 use std::{ffi::OsString, sync::Arc};
 
-type List = dyn Fn(&[OsString]) -> Result<FolderReader, BrowseError> + Send + Sync;
+type List = dyn Fn(&[OsString]) -> Result<FixtureFolder, BrowseError> + Send + Sync;
 
 #[derive(Clone)]
 pub struct Folders(Arc<List>);
 
 impl Folders {
-    pub(super) fn list(&self, names: &[OsString]) -> Result<FolderReader, BrowseError> {
+    pub(super) fn list(&self, names: &[OsString]) -> Result<FixtureFolder, BrowseError> {
         (self.0)(names)
     }
 }
@@ -17,39 +18,51 @@ impl Folders {
 impl BrowseFiles {
     /// Answer every listing from a script. Any picked location opens.
     pub fn fixture(
-        list: impl Fn(&[OsString]) -> Result<FolderReader, BrowseError> + Send + Sync + 'static,
+        list: impl Fn(&[OsString]) -> Result<FixtureFolder, BrowseError> + Send + Sync + 'static,
     ) -> Self {
         Self::Fixture(Folders(Arc::new(list)))
     }
 }
 
-pub struct Entries(Box<dyn Iterator<Item = Result<ListedEntry, BrowseError>> + Send>);
-
-impl FolderReader {
-    pub fn fixture(
-        entries: impl Iterator<Item = Result<ListedEntry, BrowseError>> + Send + 'static,
-    ) -> Self {
-        Self(Source::Fixture(Entries(Box::new(entries))))
-    }
+/// What a script reports. Only a scripted root can turn it into a listed entry.
+#[derive(Clone)]
+pub struct FixtureEntry {
+    pub name: OsString,
+    pub kind: EntryKind,
 }
 
-impl Entries {
+pub struct FixtureFolder(Box<dyn Iterator<Item = Result<FixtureEntry, BrowseError>> + Send>);
+
+impl FixtureFolder {
+    pub fn new(
+        entries: impl Iterator<Item = Result<FixtureEntry, BrowseError>> + Send + 'static,
+    ) -> Self {
+        Self(Box::new(entries))
+    }
+
     /// Follow the batch rules of the native listing.
-    pub(super) fn next_batch(mut self, cancelled: impl Fn() -> bool) -> FolderBatch {
+    pub(super) fn next_batch(
+        mut self,
+        folder: Arc<Folder>,
+        cancelled: impl Fn() -> bool,
+    ) -> FolderBatch {
         let mut entries = Vec::new();
         while entries.len() < BATCH_LIMIT {
             if cancelled() {
                 return FolderBatch::Cancelled;
             }
             match self.0.next() {
-                Some(Ok(entry)) => entries.push(entry),
+                Some(Ok(entry)) => entries.push(Folder::entry(&folder, entry.name, entry.kind)),
                 Some(Err(error)) => return FolderBatch::Failed { entries, error },
                 None => return FolderBatch::Complete(entries),
             }
         }
         FolderBatch::Partial {
             entries,
-            rest: FolderReader(Source::Fixture(self)),
+            rest: FolderReader {
+                folder,
+                source: Source::Fixture(self),
+            },
         }
     }
 }

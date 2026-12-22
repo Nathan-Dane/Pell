@@ -1,4 +1,4 @@
-use pell_actions::browse::{BrowseFiles, FolderReader, ListedEntry};
+use pell_actions::browse::{BrowseFiles, FixtureEntry, FixtureFolder};
 use pell_views::{
     operations::OpenId,
     presentation::sidebar::{BrowseError, EntryKind, FolderState, Move, Row, Target},
@@ -23,9 +23,9 @@ struct Disk(Arc<Mutex<HashMap<Vec<OsString>, Script>>>);
 
 #[derive(Clone)]
 enum Script {
-    Entries(Vec<ListedEntry>),
+    Entries(Vec<FixtureEntry>),
     /// Entries, then an error before the end.
-    Partial(Vec<ListedEntry>, BrowseError),
+    Partial(Vec<FixtureEntry>, BrowseError),
     Refused(BrowseError),
 }
 
@@ -46,9 +46,9 @@ impl Disk {
             let script = disk.0.lock().expect("disk").get(names).cloned();
             match script {
                 Some(Script::Entries(entries)) => {
-                    Ok(FolderReader::fixture(entries.into_iter().map(Ok)))
+                    Ok(FixtureFolder::new(entries.into_iter().map(Ok)))
                 }
-                Some(Script::Partial(entries, error)) => Ok(FolderReader::fixture(
+                Some(Script::Partial(entries, error)) => Ok(FixtureFolder::new(
                     entries.into_iter().map(Ok).chain([Err(error)]),
                 )),
                 Some(Script::Refused(error)) => Err(error),
@@ -60,21 +60,21 @@ impl Disk {
     }
 }
 
-fn listed(entries: &[(&str, EntryKind)]) -> Vec<ListedEntry> {
+fn listed(entries: &[(&str, EntryKind)]) -> Vec<FixtureEntry> {
     entries
         .iter()
-        .map(|(name, kind)| ListedEntry {
+        .map(|(name, kind)| FixtureEntry {
             name: name.into(),
             kind: *kind,
         })
         .collect()
 }
 
-fn many(count: usize) -> Vec<ListedEntry> {
+fn many(count: usize) -> Vec<FixtureEntry> {
     // Descending, so that arrival order and name order differ everywhere.
     (0..count)
         .rev()
-        .map(|index| ListedEntry {
+        .map(|index| FixtureEntry {
             name: format!("{index:06}.md").into(),
             kind: FILE,
         })
@@ -236,7 +236,7 @@ fn a_large_folder_loads_in_batches_and_sorts_once_complete() {
     assert_eq!(browser.focused_row(), Some(TOTAL - 1));
     assert_eq!(browser.selected_row(), Some(TOTAL - 1));
     let file = browser.resolve_file(&first).expect("same file");
-    assert_eq!(file.components(), [OsStr::new("099999.md")]);
+    assert!(file.components().eq([OsStr::new("099999.md")]));
 
     // A refresh keeps every row in place until it is complete.
     browser.refresh();
@@ -423,10 +423,8 @@ fn a_file_carries_native_names_from_the_picked_root() {
     assert!(browser.enter(&folder));
     settle(&mut browser);
     let file = browser.resolve_file(&target(&browser, "a.md"));
-    assert_eq!(
-        file.expect("file").components(),
-        [OsStr::new("line\nbreak"), OsStr::new("a.md")]
-    );
+    let names = [OsStr::new("line\nbreak"), OsStr::new("a.md")];
+    assert!(file.expect("file").components().eq(names));
 }
 
 #[test]
@@ -671,12 +669,12 @@ struct Cursors {
 
 /// A scripted folder that counts as open until it is dropped.
 struct Cursor {
-    entries: std::vec::IntoIter<ListedEntry>,
+    entries: std::vec::IntoIter<FixtureEntry>,
     cursors: Arc<Cursors>,
 }
 
 impl Cursor {
-    fn new(entries: Vec<ListedEntry>, cursors: &Arc<Cursors>) -> Self {
+    fn new(entries: Vec<FixtureEntry>, cursors: &Arc<Cursors>) -> Self {
         let open = cursors.open.fetch_add(1, Ordering::Relaxed) + 1;
         cursors.peak.fetch_max(open, Ordering::Relaxed);
         Self {
@@ -687,7 +685,7 @@ impl Cursor {
 }
 
 impl Iterator for Cursor {
-    type Item = Result<ListedEntry, BrowseError>;
+    type Item = Result<FixtureEntry, BrowseError>;
 
     fn next(&mut self) -> Option<Self::Item> {
         self.entries.next().map(Ok)
@@ -723,7 +721,7 @@ fn open_folders_stay_within_the_limit_between_batches() {
             } else {
                 many(600)
             };
-            Ok(FolderReader::fixture(Cursor::new(entries, &cursors)))
+            Ok(FixtureFolder::new(Cursor::new(entries, &cursors)))
         }
     }));
     let finish = |browser: &mut Browser| loop {
@@ -916,4 +914,70 @@ fn a_blocked_root_leaves_room_for_another_location() {
     settle(&mut browser);
     assert_eq!(browser.location().expect("location").label, "Elsewhere");
     assert_eq!(browser.state(), Some(FolderState::Ready));
+}
+
+/// A real folder that removes itself.
+struct Real(PathBuf);
+
+impl Real {
+    fn new() -> std::io::Result<Self> {
+        let name = format!("pell-sidebar-{}", std::process::id());
+        let path = std::env::temp_dir().canonicalize()?.join(name);
+        std::fs::create_dir(&path)?;
+        Ok(Self(path))
+    }
+
+    fn browse(&self) -> Browser {
+        let mut browser = Browser::default();
+        let picker = browser.begin_choice();
+        assert!(browser.finish_choice(picker, Some(self.0.clone())));
+        settle(&mut browser);
+        browser
+    }
+}
+
+impl Drop for Real {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn only_a_current_row_of_this_window_opens_its_own_file() -> std::io::Result<()> {
+    use std::fs;
+
+    let real = Real::new()?;
+    let note = real.0.join("note.md");
+    fs::write(&note, "listed")?;
+    fs::write(real.0.join("other.md"), "other")?;
+    let mut browser = real.browse();
+    let other_window = real.browse();
+    fs::write(real.0.join("unlisted.md"), "secret")?;
+    assert_eq!(labels(&browser), ["note.md", "other.md"]);
+
+    let row = target(&browser, "note.md");
+    let opened = |browser: &Browser, row: &Target| {
+        let pinned = browser.resolve_file(row)?.open().expect("listed file");
+        let page = pinned.reader().page(0).expect("first page");
+        page.copy_body(b"").map(String::from)
+    };
+    assert_eq!(opened(&browser, &row).as_deref(), Some("listed"));
+    let foreign = target(&other_window, "note.md");
+    assert!(browser.resolve_file(&foreign).is_none());
+
+    // The row keeps its key and takes its evidence from the newer listing.
+    browser.refresh();
+    settle(&mut browser);
+    assert_eq!(target(&browser, "note.md"), row);
+    assert_eq!(opened(&browser, &row).as_deref(), Some("listed"));
+
+    // A folder under the same name is another row, which has no file.
+    fs::remove_file(&note)?;
+    fs::create_dir(&note)?;
+    browser.refresh();
+    settle(&mut browser);
+    assert!(browser.resolve_file(&row).is_none());
+    let folder = target(&browser, "note.md");
+    assert!(browser.resolve_file(&folder).is_none());
+    Ok(())
 }

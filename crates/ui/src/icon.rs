@@ -1,9 +1,10 @@
 use super::Palette;
 use gpui::{
-    Context, Div, LineCap, LineJoin, PathBuilder, PathStyle, Render, Stateful, StrokeOptions,
-    Window, canvas, div, point, prelude::*, px, rgb,
+    App, Context, Div, IndentAdjustment, LineCap, LineFragment, LineJoin, PathBuilder, PathStyle,
+    Render, Stateful, StrokeOptions, Window, canvas, div, point, prelude::*, px, rgb,
 };
 use pell_design::CONTROL_HEIGHT;
+use std::ops::Range;
 
 #[derive(Clone, Copy)]
 pub(super) enum Icon {
@@ -17,32 +18,107 @@ pub(super) enum Icon {
 struct Hint(Palette, &'static str);
 
 impl Render for Hint {
-    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        pointer_hint(self.0, Some(self.1), window)
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        pointer_hint(self.0, Some(self.1.to_owned()), window, cx)
     }
 }
 
 /// The widest a hint can be before its text wraps.
 pub(super) const HINT_WIDTH: f32 = 280.;
+const HINT_LINE: f32 = 18.;
+const HINT_SIDE: f32 = 8.;
+const HINT_END: f32 = 4.;
+/// Room for shaped text to differ slightly from its measured characters.
+const HINT_SLACK: f32 = 2.;
+/// How far the pointer can move over its control after the tooltip opens.
+const POINTER_TRAVEL: f32 = 40.;
 
-/// A tooltip's face, hidden while the keyboard is in use. GPUI keeps the
-/// tooltip under a resting pointer, where it could cover a focused row's hint.
-pub(super) fn pointer_hint(p: Palette, text: Option<impl IntoElement>, window: &Window) -> Div {
-    let text = text.filter(|_| !window.last_input_was_keyboard());
-    div().children(text.map(|text| hint_face(p, text)))
+/// How many whole lines a hint of this height can show.
+pub(super) fn hint_capacity(height: f32) -> usize {
+    // A negative height saturates to zero.
+    ((height - 2. * HINT_END) / HINT_LINE).floor() as usize
 }
 
-pub(super) fn hint_face(p: Palette, text: impl IntoElement) -> Div {
+/// The height of a hint with this many lines.
+#[cfg(test)]
+pub(super) fn hint_height(lines: usize) -> f32 {
+    lines as f32 * HINT_LINE + 2. * HINT_END
+}
+
+/// Find where the text wraps by adding cached character widths. Callers shape
+/// only the lines they show, however long a path is.
+pub(super) fn hint_lines(text: &str, window: &Window, cx: &App) -> Vec<Range<usize>> {
+    let font = window.text_style().font();
+    let mut wrapper = cx
+        .text_system()
+        .line_wrapper(font, px(pell_design::LABEL_SIZE));
+    let width = px(HINT_WIDTH - 2. * HINT_SIDE - HINT_SLACK);
+    let mut lines = Vec::new();
+    let mut start = 0;
+    for part in text.split('\n') {
+        let fragments = [LineFragment::text(part)];
+        let mut from = start;
+        for wrap in wrapper.wrap_line(&fragments, width, IndentAdjustment::NoIndent) {
+            lines.push(from..start + wrap.ix);
+            from = start + wrap.ix;
+        }
+        start += part.len();
+        lines.push(from..start);
+        start += 1;
+    }
+    lines
+}
+
+/// The lines to keep at each end when a tooltip cannot show them all. One
+/// line between them marks the gap.
+fn elide(lines: usize, capacity: usize) -> Option<[usize; 2]> {
+    let kept = capacity.max(3) - 1;
+    (lines > kept + 1).then_some([kept - kept / 2, kept / 2])
+}
+
+/// A tooltip's face, hidden in an inactive window and while the keyboard is in
+/// use. GPUI keeps the tooltip under a resting pointer, where it could cover a
+/// focused row's hint. GPUI places it above or below the pointer, so a long
+/// one loses its middle to fit there.
+pub(super) fn pointer_hint(p: Palette, text: Option<String>, window: &Window, cx: &App) -> Div {
+    let shown = window.is_window_active() && !window.last_input_was_keyboard();
+    div().children(text.filter(|_| shown).map(|text| {
+        let above = f32::from(window.mouse_position().y);
+        let below = f32::from(window.viewport_size().height) - above;
+        let capacity = hint_capacity(above.max(below) - POINTER_TRAVEL);
+        let lines = hint_lines(&text, window, cx);
+        let line = |range: &Range<usize>| text[range.clone()].to_owned();
+        match elide(lines.len(), capacity) {
+            None => hint_face(p, lines.iter().map(line)),
+            Some([head, tail]) => hint_face(
+                p,
+                lines[..head]
+                    .iter()
+                    .map(line)
+                    .chain(["…".to_owned()])
+                    .chain(lines[lines.len() - tail..].iter().map(line)),
+            ),
+        }
+    }))
+}
+
+/// Paint lines that already fit the hint's width.
+pub(super) fn hint_face(p: Palette, lines: impl IntoIterator<Item = String>) -> Div {
     div()
         .bg(rgb(p.ink))
         .text_color(rgb(p.paper))
         .text_size(px(pell_design::LABEL_SIZE))
+        .line_height(px(HINT_LINE))
         .rounded(px(pell_design::CONTROL_RADIUS))
         .max_w(px(HINT_WIDTH))
-        .whitespace_normal()
-        .px_2()
-        .py_1()
-        .child(text)
+        .whitespace_nowrap()
+        .px(px(HINT_SIDE))
+        .py(px(HINT_END))
+        .children(lines.into_iter().map(|line| {
+            div()
+                .h(px(HINT_LINE))
+                .child(gpui::Text::new_inaccessible(line.into()))
+        }))
 }
 
 impl Icon {
@@ -132,4 +208,20 @@ impl Icon {
             .flex_none()
             .child(glyph)
     }
+}
+
+#[test]
+fn a_long_tooltip_keeps_both_ends_within_its_room() {
+    assert_eq!(elide(5, 5), None);
+    for (lines, capacity) in [(42, 8), (42, 9), (6, 5), (42, 3)] {
+        let [head, tail] = elide(lines, capacity).expect("too long");
+        assert!(head > 0 && tail > 0);
+        assert_eq!(head + 1 + tail, capacity);
+    }
+    // Whole lines only, and nothing from negative room.
+    for lines in [0, 1, 7] {
+        assert_eq!(hint_capacity(hint_height(lines)), lines);
+        assert_eq!(hint_capacity(hint_height(lines) + HINT_LINE - 1.), lines);
+    }
+    assert_eq!(hint_capacity(-20.), 0);
 }

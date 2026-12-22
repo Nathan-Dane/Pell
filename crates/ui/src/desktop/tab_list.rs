@@ -935,6 +935,9 @@ impl Host {
         let epoch = self.list_epoch(surface);
         // After any pointer input, only the pointer's own hint can show.
         let keyboard = live && window.is_window_active() && window.last_input_was_keyboard();
+        let pitch = height + if sidebar { ROW_GAP } else { 0. };
+        let depth = self.chrome(window).depth;
+        list.hint.clear_pages();
         range
             .filter_map(|index| {
                 let choice = list.choice(index)?;
@@ -946,6 +949,7 @@ impl Host {
                             name: tab.name.clone(),
                             location: tab.location.clone(),
                             label: text::tab_name(&tab.label(), tab.modified),
+                            path: tab.full_path.clone(),
                             active: tab.active,
                             modified: tab.modified,
                         }
@@ -956,6 +960,7 @@ impl Host {
                             name: file.name.clone(),
                             location: file.location.clone(),
                             label: file.label(),
+                            path: Some(file.full_path.clone()),
                             active: false,
                             modified: false,
                         }
@@ -970,7 +975,11 @@ impl Host {
                     && list.hint.names(epoch, &choice)
                     && target.focus.is_focused(window))
                 .then(|| hint::row_hint(&self.sessions, &self.tabs.recent, &choice))
-                .flatten();
+                .flatten()
+                .and_then(|text| {
+                    let row = hint::RowPlace::new(list.scroll(), index, pitch, height);
+                    hint::key_hint(p, &list.hint, row, depth, &text, window, cx)
+                });
                 let lead = filtering && !row.active && list.lead() == Some(index);
                 let id = ("open-tab", target.slot);
                 let face = button(self.tab_navigation, cx, p, id, text::OPEN_TABS, kind)
@@ -989,11 +998,10 @@ impl Host {
                             .text_color(gpui::rgb(tab_ink(p, true)))
                     });
                 let row = if live {
-                    let path = hint::row_path(&self.sessions, &self.tabs.recent, &choice);
                     let face = face
                         .role(Role::ListBoxOption)
                         .aria_label(row.label.clone())
-                        .when_some(path, |el, path| el.aria_description(path))
+                        .when_some(row.path.clone(), |el, path| el.aria_description(path))
                         .aria_selected(row.active)
                         .aria_position_in_set(index);
                     let target_id = match surface {
@@ -1017,13 +1025,12 @@ impl Host {
                 } else {
                     row.fill(passive_face(face), p)
                 };
-                let pitch = height + if sidebar { ROW_GAP } else { 0. };
                 let row = div()
                     .relative()
                     .w_full()
                     .h(px(pitch))
                     .child(row)
-                    .children(hint.map(|text| hint::key_hint(p, text, height)));
+                    .children(hint);
                 Some(row.into_any_element())
             })
             .collect()
@@ -1035,6 +1042,8 @@ struct RowFace {
     location: Option<String>,
     /// The complete accessible name.
     label: String,
+    /// The accessible description, prepared with the row's labels.
+    path: Option<Arc<str>>,
     active: bool,
     modified: bool,
 }

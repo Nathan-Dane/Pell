@@ -86,8 +86,13 @@ menu, with the pointer resting on another row. Only the focused row's hint shoul
 appear, after about half a second, and it should stay on screen near the window's
 edges. Move on quickly, scroll, switch apps, open a menu, cross 735 px and close
 the tab with its shortcut. No old hint should stay or return, and focus should
-move only where the key sent it. With a screen reader, check that each row reads
-its full path once, after its name.
+move only where the key sent it. At 430 × 390 px, repeat with a file inside four
+folders with 200-character names, on the first, middle and last visible rows. The
+hint should stay in the window and off the focused row. Page Down and Page Up
+should reach the whole path without moving focus or the list. Point at the same
+rows and at the tab. The tooltip should fit and show both ends of the path. With
+either hint open, switch to another app. It should disappear. With a screen
+reader, check that each row reads its full path once, after its name.
 
 Fill a list past its height and scroll from end to end. The
 bar and edge lines should follow without moving rows or covering a focused row.

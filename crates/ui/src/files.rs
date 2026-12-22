@@ -271,8 +271,8 @@ pub(super) const FILE_BUTTON: super::ControlId = ("file-state", 0);
 struct FileHint(Palette, String);
 
 impl Render for FileHint {
-    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        super::icon::pointer_hint(self.0, Some(self.1.clone()), window)
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        super::icon::pointer_hint(self.0, Some(self.1.clone()), window, cx)
     }
 }
 

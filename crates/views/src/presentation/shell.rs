@@ -147,6 +147,8 @@ pub struct OpenTab {
     pub modified: bool,
     pub name: String,
     pub location: Option<String>,
+    /// The complete path, or the lack of a saved destination.
+    pub full_path: Option<Arc<str>>,
     /// Lowercase name and location, prepared once per change.
     search: String,
 }
@@ -256,6 +258,8 @@ pub struct RecentFile {
     pub name: String,
     /// The folder that contains it.
     pub location: Option<String>,
+    /// The complete path in readable form.
+    pub full_path: Arc<str>,
     search: String,
 }
 
@@ -272,6 +276,7 @@ impl RecentFile {
             path: path.into(),
             name,
             location,
+            full_path: CloseRequest::native_label(path.as_os_str()).into(),
             search,
         }
     }
@@ -360,6 +365,7 @@ fn open_tabs<'a>(
             id,
             active: id == active,
             modified: details.as_ref().is_some_and(|d| d.identity.modified),
+            full_path: details.as_ref().map(|d| d.destination_label().into()),
             name: details.map_or_else(|| labels::TITLE.into(), |d| d.identity.name),
             location: None,
             search: String::new(),

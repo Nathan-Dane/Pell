@@ -353,6 +353,9 @@ impl Host {
     fn sidebar_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         // Rows see this key later and can start their own press.
         files::retire_press(&mut self.modal_press, event);
+        if self.key_hint_key(Surface::Sidebar, event, window, cx) {
+            return;
+        }
         let key = event.keystroke.key.as_str();
         if self.tab_filter_composing(Surface::Sidebar, event, window, cx) {
             // The window must not move focus either. Other keys still reach

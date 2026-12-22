@@ -434,6 +434,9 @@ fn unchanged_save_checks_identity_and_blocks_same_path_save_as_after_conflict() 
     insert(&mut p, "new ");
     assert_eq!(p.disk_warning(), Some(labels::DISK_CHANGED));
     assert_eq!(p.save_status(), labels::DISK_CHANGED);
+    // Document details reads the note and leaves the warning for its card.
+    assert!(p.document_facts().is_some());
+    assert_eq!(p.disk_warning(), Some(labels::DISK_CHANGED));
     flow.open_menu();
     let same = select(&mut flow, &p, "bound");
     assert!(matches!(

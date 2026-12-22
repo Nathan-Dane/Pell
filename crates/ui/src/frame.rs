@@ -62,6 +62,22 @@ pub(super) fn passive_clearance(
 }
 
 impl Host {
+    /// Messages about files, most urgent first.
+    pub(super) fn file_messages(
+        &self,
+        progress: Option<&'static str>,
+    ) -> impl Iterator<Item = (&'static str, gpui::SharedString)> + use<> {
+        [
+            ("disk-warning", self.disk_warning().map(Into::into)),
+            ("file-failure", self.file_failure.map(Into::into)),
+            ("other-file", self.file_notice.clone()),
+            ("file-hold", self.hold_feedback().map(Into::into)),
+            ("file-progress", progress.map(Into::into)),
+        ]
+        .into_iter()
+        .filter_map(|(id, message): (_, Option<gpui::SharedString>)| Some((id, message?)))
+    }
+
     /// Stack file messages below the header and clear the text beneath them.
     pub(super) fn file_notices(
         &self,
@@ -73,21 +89,14 @@ impl Host {
         mut clear_top: impl FnMut(Pixels),
     ) -> Vec<Stateful<Div>> {
         let mut top = depth.max(px(TOP + GROUP)) + px(CLEAR);
-        [
-            ("disk-warning", self.disk_warning().map(Into::into)),
-            ("file-failure", self.file_failure.map(Into::into)),
-            ("other-file", self.file_notice.clone()),
-            ("file-hold", self.hold_feedback().map(Into::into)),
-            ("file-progress", progress.map(Into::into)),
-        ]
-        .into_iter()
-        .filter_map(|(id, message): (_, Option<gpui::SharedString>)| {
-            let (bottom, notice) = status::file_notice(window, p, id, message?, top, pane_width);
-            clear_top(bottom);
-            top = bottom + px(CLEAR);
-            Some(notice)
-        })
-        .collect()
+        self.file_messages(progress)
+            .map(|(id, message)| {
+                let (bottom, notice) = status::file_notice(window, p, id, message, top, pane_width);
+                clear_top(bottom);
+                top = bottom + px(CLEAR);
+                notice
+            })
+            .collect()
     }
 
     /// Build the document surface. The caller places the returned New control
@@ -124,6 +133,7 @@ impl Host {
         } else {
             Icon::Source
         };
+        let details = self.status_button(p, cx);
         let Screen::Example(presenter) = self.sessions.active() else {
             unreachable!("inspection has its own surface");
         };
@@ -145,9 +155,12 @@ impl Host {
             status::StatusPane {
                 width: pane.width(),
                 source: lines.is_none(),
-                sheet_open: self.panel.is_some(),
+                // Document details leaves the row it explains in place.
+                sheet_open: self.panel.is_some() && !self.showing_document_details(),
             },
+            details,
         );
+        self.tabs.status = lower.status.map(|status| status.shell);
         let mut insets = document_insets(
             pane.width(),
             view.new_note.is_some() || destination.is_some(),

@@ -91,6 +91,23 @@ Tab to the edge and try Left, Right, Home, End and Enter, also with a screen
 reader. Narrow the window below 735 px from there. Focus should move to the
 filter. At 430 px, a failed save should stay readable beside the sheet.
 
+Press the document status at the lower right, then close its card with Escape
+and by pressing outside. The caret, selection and scroll position should not
+move, and typing should continue in the note. Repeat from the keyboard. Focus
+should return to the status, and holding Enter or Escape should not act twice.
+Compose text and press the status. The card should count only committed text,
+and nothing composed should be entered twice. At 430 × 390 px, narrow the
+status until its counts disappear and check that it still opens. Try a
+temporary copy, a refused edit, a slow or failed save and a file changed on
+disk. Each message should stay readable in the card, and the status should not
+move while the card is open. Resize the window with it open, beside a docked
+sidebar too. Follow **File details** and Back. Repeat at 430 × 390 px during a
+slow save. Page Down, End, Enter and Space should work before it finishes, and
+Escape should go back to its progress and then to where you started. Let the
+save succeed, fail and find a changed file while the details are open, and check
+that focus stays on something visible each time. With a screen reader, check that
+the status is announced as **Document details** with its counts.
+
 Use raw or larger files to check read-only inspection. Scroll in both axes
 to the pane edges behind the floating controls. On a file larger than 128 KiB,
 try Next and Previous with Space or Enter. Check the byte offsets. Pages

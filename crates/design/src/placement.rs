@@ -130,8 +130,8 @@ pub fn document(
 
 mod lower;
 pub use lower::{
-    LowerBounds, LowerInput, LowerLayout, SelectionKind, StatusInput, StatusLayout, StatusSide,
-    lower,
+    LowerBounds, LowerInput, LowerLayout, SelectionKind, StatusCard, StatusInput, StatusLayout,
+    StatusSide, lower,
 };
 pub mod tabs;
 

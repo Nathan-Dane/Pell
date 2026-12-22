@@ -1,8 +1,8 @@
 use super::{GROUP, HISTORY_WIDTH, Palette};
 use crate::surfaces;
 use gpui::{
-    Div, FontFeatures, FontWeight, PathBuilder, Pixels, Role, SharedString, Stateful, TextRun,
-    TextStyle, Window, canvas, div, point, prelude::*, px, rgb,
+    Div, FontFeatures, FontWeight, PathBuilder, Pixels, Role, SharedString, Stateful, Styled,
+    TextRun, TextStyle, Window, canvas, div, point, prelude::*, px, rgb,
 };
 use pell_design::ISLAND_INSET;
 use pell_design::appearance::SurfaceRole;
@@ -343,6 +343,8 @@ pub(super) fn layout(
         source,
         sheet_open,
     }: StatusPane,
+    // Opens the details. It fills the document row and never affects the fit.
+    details: Option<Stateful<Div>>,
 ) -> (LowerLayout, Option<Div>) {
     let scale = window.scale_factor();
     let mut style = window.text_style();
@@ -469,7 +471,10 @@ pub(super) fn layout(
     let document = row(bounds.document, bounds.shell)
         .id("document-status")
         .role(Role::Group)
-        .aria_label(metrics.document_accessible_label())
+        // The button's name already includes the counts.
+        .when(details.is_none(), |el| {
+            el.aria_label(metrics.document_accessible_label())
+        })
         .flex()
         .justify_center()
         .when(inline, |el| {
@@ -544,18 +549,27 @@ pub(super) fn layout(
                 )
             },
         )
+        // Paint the button's fill beneath the text, which takes no input.
+        .children(details.map(|button| {
+            place(button, bounds.document, bounds.shell)
+                .aria_label(metrics.details_accessible_label())
+        }))
         .child(document);
     (layout, Some(shell))
 }
 
-fn row(bounds: LowerBounds, shell: LowerBounds) -> Div {
-    // Clip to the inset row bounds to contain content inside the shell corners.
-    div()
+fn place<E: Styled>(element: E, bounds: LowerBounds, shell: LowerBounds) -> E {
+    element
         .absolute()
         .left(px(bounds.left - shell.left))
         .bottom(px(bounds.bottom - shell.bottom))
         .w(px(bounds.width))
         .h(px(bounds.height))
+}
+
+fn row(bounds: LowerBounds, shell: LowerBounds) -> Div {
+    // Clip to the inset row bounds to contain content inside the shell corners.
+    place(div(), bounds, shell)
         .overflow_hidden()
         .px(px(ROW_PAD))
 }

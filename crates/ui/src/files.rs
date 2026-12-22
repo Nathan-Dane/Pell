@@ -100,7 +100,12 @@ fn file_card(id: impl Into<gpui::ElementId>, p: Palette, fit: &placement::Fit) -
         .text_color(rgb(p.ink))
 }
 
-fn reading_offset(key: &str, offset: Pixels, page: Pixels, limit: Pixels) -> Option<Pixels> {
+pub(super) fn reading_offset(
+    key: &str,
+    offset: Pixels,
+    page: Pixels,
+    limit: Pixels,
+) -> Option<Pixels> {
     let next = match key {
         "pageup" => offset + page,
         "pagedown" => offset - page,
@@ -115,7 +120,11 @@ const DETAILS_LINE_HEIGHT: f32 = 21.;
 const DETAILS_PADDING: f32 = 4.;
 const DETAILS_LABEL_WIDTH: f32 = 68.;
 
-fn details_scroll_budget(card_height: Pixels, card_inset: f32, row_height: Pixels) -> Pixels {
+pub(super) fn details_scroll_budget(
+    card_height: Pixels,
+    card_inset: f32,
+    row_height: Pixels,
+) -> Pixels {
     let chrome = row_height + px(MENU_GROUP_GAP + 2. * (card_inset + DETAILS_PADDING));
     let available = (card_height - chrome).max(px(0.));
     let line = px(DETAILS_LINE_HEIGHT);
@@ -126,6 +135,7 @@ fn destination_body(
     style: controls::MenuStyle,
     details: &FileDetails<'_>,
     state: &'static str,
+    failure: Option<Stateful<Div>>,
     facts: Option<FileFacts>,
     scroll: &ScrollHandle,
     card_height: Pixels,
@@ -152,6 +162,7 @@ fn destination_body(
                             .text_color(rgb(p.quiet))
                             .child(gpui::text!(id = "destination-state", state)),
                     )
+                    .children(failure)
                     .child(div().text_color(rgb(p.quiet)).child(gpui::text!(
                         id = "destination-location",
                         details.location_label()
@@ -160,14 +171,19 @@ fn destination_body(
                         id = "file-destination",
                         details.destination_label()
                     ))
-                    .children(facts.into_iter().flatten().map(|fact| fact_row(p, fact))),
+                    .children(
+                        facts
+                            .into_iter()
+                            .flatten()
+                            .map(|fact| fact_row(p, fact, DETAILS_LABEL_WIDTH)),
+                    ),
             )
             .child(scroll_cue(p, scroll)),
     )
 }
 
 /// Label and value are separate text nodes, read in order.
-fn fact_row(p: Palette, fact: FileFact) -> Div {
+pub(super) fn fact_row(p: Palette, fact: FileFact, label_width: f32) -> Div {
     div()
         .flex()
         .flex_none()
@@ -175,7 +191,7 @@ fn fact_row(p: Palette, fact: FileFact) -> Div {
         .child(
             div()
                 .flex_none()
-                .w(px(DETAILS_LABEL_WIDTH))
+                .w(px(label_width))
                 .text_color(rgb(p.quiet))
                 .child(gpui::text!(id = (fact.id, 0usize), fact.label)),
         )
@@ -188,7 +204,7 @@ fn fact_row(p: Palette, fact: FileFact) -> Div {
         )
 }
 
-fn scroll_cue(p: Palette, scroll: &ScrollHandle) -> impl IntoElement {
+pub(super) fn scroll_cue(p: Palette, scroll: &ScrollHandle) -> impl IntoElement {
     let scroll = scroll.clone();
     gpui::canvas(
         |_, _, _| (),
@@ -329,6 +345,48 @@ fn menu_items(commands: impl Iterator<Item = FileCommand>, identity: bool) -> Ve
         items.extend([MenuItem::Rule, MenuItem::Details, MenuItem::Close]);
     }
     items
+}
+
+/// A save replaces the menu's rows with its progress and holds their keys.
+/// File details stays in place, so its own keys keep working.
+fn save_holds_keys(phase: &FilePhase, showing_destination: bool) -> bool {
+    phase.is_busy() && !showing_destination
+}
+
+/// What takes focus when File details closes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DetailsReturn {
+    /// The row that opened the details.
+    Row,
+    /// The card itself, while save progress replaces its rows.
+    Card,
+}
+
+impl DetailsReturn {
+    fn new(phase: &FilePhase) -> Self {
+        if phase.is_busy() {
+            Self::Card
+        } else {
+            Self::Row
+        }
+    }
+}
+
+/// The failure File details shows. A failure from the progress card waits in
+/// the phase, and one that arrived beneath an open page in `file_failure`.
+/// Progress is already part of the save state.
+fn details_failure(phase: &FilePhase, kept: Option<&'static str>) -> Option<&'static str> {
+    match phase {
+        FilePhase::Failed { .. } => feedback(phase),
+        _ => None,
+    }
+    .or(kept)
+}
+
+/// Whether a failed save leaves the open menu or details and their focus alone.
+/// A comparison needs an answer, so it replaces both.
+fn failure_keeps_page(menu: bool, details: bool, review: bool) -> bool {
+    (menu || details) && !review
 }
 
 fn save_command(command: FileCommand, authorized: bool) -> FileCommand {
@@ -1024,13 +1082,17 @@ impl Host {
         }
         match result {
             FileCompletion::Failed => {
-                if self.tabs.menu.is_some() {
-                    if self.file_lifecycle.review().is_none() {
-                        // Keep the open navigation menu and its focus.
-                        self.file_failure = feedback(self.file_lifecycle.phase());
-                        self.file_lifecycle.open_menu();
-                        return;
-                    }
+                let menu = self.tabs.menu.is_some();
+                let details = self
+                    .panel
+                    .as_ref()
+                    .is_some_and(|panel| panel.showing_destination);
+                if failure_keeps_page(menu, details, self.file_lifecycle.review().is_some()) {
+                    self.file_failure = feedback(self.file_lifecycle.phase());
+                    self.file_lifecycle.open_menu();
+                    return;
+                }
+                if menu {
                     self.hide_desktop_menu(window, cx);
                     self.panel = None;
                 }
@@ -1102,7 +1164,7 @@ impl Host {
             }
             return;
         }
-        if self.file_lifecycle.phase().is_busy() {
+        if save_holds_keys(self.file_lifecycle.phase(), panel.showing_destination) {
             window.prevent_default();
             cx.stop_propagation();
             return;
@@ -1228,8 +1290,11 @@ impl Host {
         }
     }
 
+    /// Other menus replace this feedback. Document details explains the status,
+    /// so both keep showing it.
     pub(super) fn background_file_feedback(&self) -> Option<&'static str> {
-        if self.panel.is_some() || self.dialog.is_some() {
+        let covered = self.panel.is_some() && !self.showing_document_details();
+        if covered || self.dialog.is_some() {
             return None;
         }
         self.displayed_phase()
@@ -1238,6 +1303,7 @@ impl Host {
     }
 
     fn close_destination(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let to = DetailsReturn::new(self.file_lifecycle.phase());
         let Some(panel) = self
             .panel
             .as_mut()
@@ -1248,7 +1314,11 @@ impl Host {
         panel.showing_destination = false;
         panel.scroll.set_offset(Default::default());
         self.modal_press = None;
-        window.focus(&panel.details, cx);
+        let focus = match to {
+            DetailsReturn::Row => &panel.details,
+            DetailsReturn::Card => &panel.focus,
+        };
+        window.focus(focus, cx);
         cx.notify();
     }
 
@@ -1308,6 +1378,12 @@ impl Host {
                     style,
                     details,
                     self.details_state(details),
+                    details_failure(phase, self.file_failure).map(|message| {
+                        feedback_line(id, message, true, None, p)
+                            .px_0()
+                            .py_0()
+                            .line_height(px(DETAILS_LINE_HEIGHT))
+                    }),
                     self.file_facts(),
                     &panel.scroll,
                     fit.max_height(),
@@ -2124,6 +2200,61 @@ fn standard_menus_only_contain_supported_commands_and_compact_status() {
             Some(fragment)
         );
     }
+}
+
+#[test]
+fn file_details_stays_usable_through_a_background_save() {
+    let working = FilePhase::Working {
+        kind: FileKind::Save,
+        path: "note.txt".into(),
+    };
+    let failed = FilePhase::Failed {
+        kind: FileKind::Save,
+        path: None,
+        error: FileError::Write,
+    };
+    // Progress has no rows to act on. Details has Back and text to scroll.
+    assert!(save_holds_keys(&working, false));
+    for phase in [&working, &FilePhase::Menu, &failed] {
+        assert!(!save_holds_keys(phase, true));
+    }
+
+    // The row that opened the details is only drawn once the save settles.
+    assert_eq!(DetailsReturn::new(&working), DetailsReturn::Card);
+    for settled in [&FilePhase::Menu, &failed] {
+        assert_eq!(DetailsReturn::new(settled), DetailsReturn::Row);
+    }
+}
+
+#[test]
+fn reopened_details_keep_a_failed_save_without_repeating_progress() {
+    // Going Back to the progress first leaves the failure in the phase.
+    let failed = FilePhase::Failed {
+        kind: FileKind::Save,
+        path: None,
+        error: FileError::Write,
+    };
+    assert_eq!(details_failure(&failed, None), Some(text::SAVE_FAILED));
+    let working = FilePhase::Working {
+        kind: FileKind::Save,
+        path: "note.txt".into(),
+    };
+    // The state line already says that the save is running.
+    assert_eq!(details_failure(&working, None), None);
+    assert_eq!(details_failure(&FilePhase::Menu, None), None);
+    // A failure that arrived while the details were open stays.
+    let kept = Some(text::SAVE_FAILED);
+    assert_eq!(details_failure(&FilePhase::Menu, kept), kept);
+}
+
+#[test]
+fn a_failed_save_leaves_open_details_alone_unless_versions_need_comparing() {
+    for (menu, details) in [(true, false), (false, true), (true, true)] {
+        assert!(failure_keeps_page(menu, details, false));
+        assert!(!failure_keeps_page(menu, details, true));
+    }
+    // Plain progress turns into the menu with its failure.
+    assert!(!failure_keeps_page(false, false, false));
 }
 
 #[test]

@@ -7,6 +7,8 @@ const SELECTION_HEIGHT: f32 = 26.;
 const ROW_GAP: f32 = 1.;
 const STATUS_PADDING: f32 = 2. * ISLAND_INSET;
 const DOCUMENT_AFFORDANCE: f32 = 34.;
+const CARD_WIDTH: f32 = 304.;
+const CARD_GAP: f32 = 6.;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StatusSide {
@@ -89,6 +91,35 @@ impl LowerLayout {
     pub fn apply_clearance(self, insets: &mut Insets) {
         insets.below = insets.below.max(self.clearance);
         insets.end = insets.end.max(insets.below);
+    }
+}
+
+/// A card above the status, measured from the client's right and bottom edges.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StatusCard {
+    pub right: f32,
+    pub bottom: f32,
+    pub width: f32,
+    pub max_height: f32,
+}
+
+impl StatusCard {
+    /// The shell's left edge is local to its pane. `top` is the first free
+    /// pixel below the header and native captions.
+    pub fn new(client: (f32, f32), pane_left: f32, shell: Option<LowerBounds>, top: f32) -> Self {
+        let (width, height) = client;
+        let (right, bottom) = shell.map_or((EDGE, EDGE), |shell| {
+            (
+                width - (pane_left + shell.left + shell.width),
+                shell.bottom + shell.height + CARD_GAP,
+            )
+        });
+        Self {
+            right,
+            bottom,
+            width: CARD_WIDTH.min((width - right - EDGE).max(0.)),
+            max_height: (height - bottom - top).max(0.),
+        }
     }
 }
 
@@ -273,6 +304,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_status_card_stays_above_the_status_and_below_the_header() {
+        // The smallest window, then a 478 px pane beside a docked sidebar.
+        for (pane_left, pane, stacked) in [(0., 430., true), (257., 478., false)] {
+            let mut input = input(pane, StatusSide::Right, SelectionKind::Text);
+            for selected in [None, Some(200.)] {
+                input
+                    .status
+                    .as_mut()
+                    .expect("fixture configures status")
+                    .selection_width = selected;
+                let status = lower(input).status.expect("fixture has room for status");
+                assert_eq!(status.stacked, stacked);
+                let shell = status.shell;
+                let client = (pane_left + pane, 390.);
+                let card = StatusCard::new(client, pane_left, Some(shell), 57.);
+                assert_eq!((card.right, card.width), (14., 304.));
+                assert_eq!(card.bottom, shell.bottom + shell.height + 6.);
+                assert_eq!(card.bottom + card.max_height, 333.);
+                assert!(card.max_height > 200.);
+            }
+        }
+        let card = StatusCard::new((200., 40.), 0., None, 57.);
+        assert_eq!((card.right, card.bottom), (14., 14.));
+        assert_eq!((card.width, card.max_height), (172., 0.));
     }
 
     #[test]

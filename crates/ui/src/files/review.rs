@@ -54,7 +54,9 @@ impl Host {
         if self.panel.is_none() {
             self.mount_panel(FileMenu::File, window, cx);
         }
-        let panel = self.panel.as_ref().expect("active review");
+        let panel = self.panel.as_mut().expect("active review");
+        // The comparison replaces File details and must not lead back to it.
+        panel.showing_destination = false;
         panel.scroll.set_offset(Default::default());
         self.tab_navigation = true;
         window.focus(&panel.back, cx);

@@ -182,6 +182,14 @@ differs from the saved body, even if revisions differ.
    format, encoding, size and writing lines for File details. Inspection
    describes only its current page. Check
    [operations](../crates/views/tests/operations.rs) with `file_facts`.
+   [Document facts](../crates/views/src/presentation/document_facts.rs) adds
+   counts and reading time for Document details. The
+   [card](../crates/ui/src/desktop/details.rs) places them above the status and
+   repeats current file messages. Run
+   `cargo test -p pell-views --test status` for the facts,
+   `cargo test -p pell-design status_card` for the room above the status and
+   `cargo test -p pell-ui --lib desktop::details` for its route and messages.
+   Then follow the manual steps in [Contributing](../CONTRIBUTING.md).
 4. Check [status](../crates/views/tests/status.rs) and
    [save lifecycle](../crates/views/tests/save_lifecycle.rs). Restore two
    disjoint edits one at a time and test a save receipt after further typing.

@@ -52,6 +52,18 @@ fn status(editor: &Presenter) -> &'static str {
 }
 
 #[test]
+fn document_details_leave_a_copy_and_its_disclosure_unchanged() {
+    let editor = copy("one two");
+    let before = status(&editor);
+    let groups = editor.document_facts().expect("editable copy");
+    let labels: Vec<_> = groups.iter().map(|group| group.label).collect();
+    assert_eq!(labels, ["Document", "File"]);
+    assert_eq!(status(&editor), before);
+    assert_eq!(input(&editor).text, "one two");
+    assert!(editor.present().undo.activation.is_none());
+}
+
+#[test]
 fn foreign_and_consumed_tickets_cannot_open_an_editor_or_switch_to_note() {
     let (_, stale) = offer(&[], SAMPLE);
     let (mut inspection, current) = offer(&[], SAMPLE);

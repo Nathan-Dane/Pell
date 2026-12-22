@@ -86,6 +86,27 @@ pub fn file_title(name: &str, modified: bool) -> String {
 }
 
 pub(super) mod status {
+    pub const DOCUMENT: &str = "Document";
+    pub const SELECTION: &str = "Selection";
+    pub const FILE: &str = super::file::TITLE;
+    pub const WORDS: &str = "Words";
+    pub const CHARACTERS: &str = "Characters";
+    pub const READING: &str = "Reading time";
+
+    pub fn reading(minutes: usize, rate: usize) -> String {
+        let minutes = super::facts::grouped(minutes as u64);
+        format!("About {minutes} min at {rate} wpm")
+    }
+
+    pub fn details(words: usize, characters: usize) -> String {
+        format!(
+            "{}: {}, {}",
+            super::file::DOCUMENT_DETAILS,
+            self::words(words),
+            self::characters(characters)
+        )
+    }
+
     pub fn words(count: usize) -> String {
         let unit = if count == 1 { "word" } else { "words" };
         format!("{count} {unit}")
@@ -135,7 +156,7 @@ pub(super) mod facts {
     pub const SOURCE_INCOMPLETE: &str =
         "Read-only. Editing needs complete, supported text within the limit.";
 
-    fn grouped(value: u64) -> String {
+    pub fn grouped(value: u64) -> String {
         let digits = value.to_string();
         let mut text = String::new();
         for (index, digit) in digits.chars().enumerate() {
@@ -196,6 +217,8 @@ pub mod file {
     pub const DESTINATION: &str = "Saved destination";
     pub const SOURCE_PATH: &str = "Source path";
     pub const DETAILS: &str = "File details";
+    pub const DOCUMENT_DETAILS: &str = "Document details";
+    pub const STATUS: &str = "Status";
     pub const BACK: &str = "Back";
     pub const NEW: &str = NEW_NOTE;
     pub const OPEN: &str = "Open…";

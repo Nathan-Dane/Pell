@@ -62,6 +62,12 @@ history and viewport without accepting input meant for the previous tab.
    same bounds into drag regions and the desktop host anchors its menus to them.
    Run `cargo test -p pell-design placement::shell` for fitting and
    `cargo test -p pell-ui --lib chrome` for native button clearance.
+7. Tab moves start in [reorder](../crates/ui/src/desktop/reorder.rs), which
+   names the source and target by `OpenId`. [Window sessions](../crates/views/src/window.rs)
+   pass them to `Workspace::relocate`, the only place that changes the order. Run
+   `cargo test -p pell-actions --lib relocation` for order, close and pending jobs, then
+   `cargo test -p pell-views --test save_lifecycle moved_tabs` for saves, Opens
+   and Undo. Check drag, focus return and spoken positions by hand.
 
 ## Open and inspect
 

@@ -140,3 +140,62 @@ fn cancelled_quit_keeps_abandoned_slots_until_reply() {
     assert_eq!(w.resolve_open(9, false), None);
     assert!(w.reserve_write(10));
 }
+
+#[test]
+fn relocation_takes_the_target_place_and_keeps_the_active_item() {
+    let mut w = Workspace::new("a");
+    let a = w.active_id();
+    let b = w.add("b");
+    let c = w.add("c");
+    let d = w.add("d");
+    assert!(w.activate(b));
+    let order = |w: &Workspace<_>| w.items().map(|(id, _)| id).collect::<Vec<_>>();
+    for (id, target, expected) in [
+        (a, c, [b, c, a, d]),
+        (d, b, [d, b, c, a]),
+        (b, a, [d, c, a, b]),
+        (b, d, [b, d, c, a]),
+    ] {
+        assert!(w.relocate(id, target));
+        assert_eq!(order(&w), expected);
+        assert_eq!((w.active_id(), *w.active()), (b, "b"));
+    }
+    assert!(!w.relocate(b, b));
+    w.begin_tab_close();
+    assert_eq!(w.finish_close(), CloseStep::Removed(b));
+    assert!(!w.relocate(b, d) && !w.relocate(d, b));
+    assert_eq!(order(&w), [d, c, a]);
+}
+
+#[test]
+fn relocation_waits_for_a_close_and_leaves_its_sequence_alone() {
+    let mut w = Workspace::new("a");
+    let a = w.active_id();
+    let b = w.add("b");
+    w.begin_tab_close();
+    assert!(!w.relocate(a, b));
+    assert_eq!(w.cancel_close(), None);
+    assert!(w.relocate(a, b));
+    w.begin_window_close(|_| true);
+    assert!(!w.relocate(b, a));
+    assert_eq!(w.finish_close(), CloseStep::Review(a));
+    assert!(!w.relocate(b, a));
+    assert_eq!(w.cancel_close(), Some(b));
+    assert!(w.relocate(b, a));
+    assert_eq!(w.position(a), Some(0));
+}
+
+#[test]
+fn relocation_keeps_pending_jobs_with_their_owner() {
+    let mut w = Workspace::new("a");
+    let a = w.active_id();
+    let b = w.add("b");
+    assert!(w.reserve_open(1));
+    assert!(w.relocate(b, a));
+    // The request keeps its claim on focus because its source is still active.
+    assert_eq!(w.resolve_open(1, false), Some(true));
+    assert!(w.reserve_write(2));
+    assert!(w.relocate(a, b));
+    assert_eq!(w.writer(), Some(b));
+    assert_eq!(w.settle_write(2), Some(b));
+}

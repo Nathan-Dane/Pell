@@ -8,7 +8,7 @@ use pell_views::{
         CloseAnswer, Inspection, Presenter, SourceCommand, SourcePage, SourceSpan,
         files::{CheckedFiles, DiskVersion, Files, Opened, labels},
     },
-    window::{Screen, WindowSessions},
+    window::{Screen, Shift, WindowSessions},
 };
 use std::{
     cell::RefCell,
@@ -1293,4 +1293,67 @@ fn workspace_plain_failure_is_consumed_once_without_a_review() {
     assert_eq!(w.take_parked_error(owner), None);
     assert_eq!(w.pending_review(), None);
     assert!(matches!(flow.phase(), FilePhase::Idle));
+}
+
+#[test]
+fn moved_tabs_keep_saves_opens_and_history_with_their_documents() {
+    let mut w = WindowSessions::new(Screen::Example(opened()));
+    let owner = w.active_id();
+    insert(editor(w.active_mut()), "A");
+    install("peer", INITIAL);
+    let peer = FILES.open("peer".into()).expect("peer");
+    let other = w.add_background(peer.into());
+    let mut flow = FileLifecycle::default();
+    let job = save(&mut flow, editor(w.active_mut()));
+    let work = w.start_write(&mut flow, job).expect("admitted");
+    assert!(!w.shift_tab(owner, Shift::Earlier));
+    assert!(w.shift_tab(owner, Shift::Later));
+    assert!(!w.shift_tab(owner, Shift::Later));
+    assert_eq!((w.position(owner), w.active_id()), (Some(1), owner));
+
+    // The save finds its tab although another now holds the old position.
+    assert!(w.activate(other));
+    insert(editor(w.active_mut()), "B");
+    let delivery = work.execute(FILES);
+    assert!(
+        matches!(w.deliver_write(&mut flow, delivery), Some((id, FileCompletion::Saved)) if id == owner)
+    );
+    assert!(w.active().dirty());
+    assert!(!w.at(1).expect("saved tab").1.dirty());
+
+    // Move again while a file loads.
+    install("second", INITIAL);
+    let pending = request(&mut w, &mut flow, "second").expect("pending");
+    let before = editor(w.active_mut()).source_capture().expect("source");
+    assert!(w.move_tab(owner, other));
+    assert_eq!(w.position(owner), Some(0));
+    let settled = match w.finish_open(pending.execute(FILES)) {
+        // A new order may recheck ownership, but never reads the file again.
+        OpenResult::Retry(work) => w.finish_open(work.execute(Files {
+            inspect: |_| panic!("never reread"),
+            ..FILES
+        })),
+        settled => settled,
+    };
+    assert!(matches!(settled, OpenResult::Opened(_, true)));
+    // Input captured before the move still belongs to the same document.
+    editor(w.active_mut())
+        .source_command(&before, SourceCommand::Undo)
+        .expect("undo after the move");
+    assert_eq!(w.active_id(), other);
+    assert!(!w.active().dirty());
+}
+
+#[test]
+fn moved_tabs_refuse_closed_targets_and_an_undecided_close() {
+    let mut w = WindowSessions::new(Screen::Example(Presenter::untitled()));
+    let first = w.active_id();
+    let second = w.add(Screen::Example(Presenter::untitled()));
+    w.begin_tab_close();
+    assert!(!w.move_tab(first, second));
+    assert!(!w.shift_tab(first, Shift::Later));
+    assert!(matches!(w.finish_close(), pell_views::CloseStep::Removed(id) if id == second));
+    assert!(!w.move_tab(first, second) && !w.move_tab(second, first));
+    assert!(!w.shift_tab(second, Shift::Earlier));
+    assert_eq!((w.count(), w.active_id()), (1, first));
 }

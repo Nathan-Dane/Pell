@@ -30,6 +30,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod reorder;
 mod tab_list;
 
 /// Window state that belongs to one tab. The mounted tab's copy lives in `Host`.
@@ -60,6 +61,10 @@ pub(super) struct Tabs {
     recent: Vec<PathBuf>,
     epoch: u64,
     pub menu: Option<Menu>,
+    /// Focus follows a tab's identity, so it survives a move.
+    focus: HashMap<OpenId, FocusHandle>,
+    /// Where the last moved tab went, for screen readers.
+    moved: Option<gpui::SharedString>,
     /// The painted header, which menus use as their anchor.
     header: Option<header_layout::DocumentHeader>,
     pub pristine: bool,
@@ -111,6 +116,7 @@ impl Host {
 
     fn mounted(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.tabs.epoch += 1;
+        self.tabs.moved = None;
         self.tabs.pristine = false;
         self.modal_press = None;
         self.press = None;
@@ -824,6 +830,7 @@ impl Host {
         let client = window.viewport_size().width;
         let icons = client > px(COMPACT_WIDTH);
         let epoch = self.tabs.epoch;
+        self.sync_tab_focus(cx);
         let tabs: Vec<(Tab, String)> = self
             .shell_tabs()
             .into_iter()
@@ -853,6 +860,7 @@ impl Host {
             self.file_locked() || self.panel.is_some(),
         );
         let passive = state == HeaderState::Passive;
+        let movable = state == HeaderState::Live && tabs.len() > 1;
         let (plus, file) = if passive {
             let face = |id, label| passive_face(button(false, cx, p, id, label, ButtonKind::Quiet));
             let plus = Icon::New
@@ -900,7 +908,10 @@ impl Host {
                 HeaderState::Disabled => return el,
                 HeaderState::Passive => return passive_face(el),
             }
-            let focus = self.button_focus(("desktop", id), cx).clone();
+            let focus = match &action {
+                Action::Switch(tab) => self.tabs.focus[tab].clone(),
+                _ => self.button_focus(("desktop", id), cx).clone(),
+            };
             self.guarded_action(
                 el,
                 modal::Target::Desktop(epoch, id),
@@ -931,7 +942,9 @@ impl Host {
                 let mut row = div()
                     .id("document-tabs")
                     .when(!passive, |el| {
-                        el.role(Role::TabList).aria_label(text::OPEN_TABS)
+                        el.role(Role::TabList)
+                            .aria_label(text::OPEN_TABS)
+                            .aria_size_of_set(tabs.len())
                     })
                     .flex()
                     .flex_none()
@@ -948,7 +961,12 @@ impl Host {
                     let ink = tab_ink(p, tab.active);
                     let (host, id) = (host.clone(), tab.id);
                     let select = control(3 + index, label, Action::Switch(tab.id))
-                        .when(!passive, |el| el.role(Role::Tab).aria_selected(tab.active))
+                        .when(!passive, |el| {
+                            el.role(Role::Tab)
+                                .aria_selected(tab.active)
+                                .aria_position_in_set(index)
+                        })
+                        .when(movable, |el| reorder::movable(el, id, title, p, cx))
                         .min_w_0()
                         .w(px(width - if tab.active { TAB_CLOSE } else { 0. }))
                         .justify_start()
@@ -998,6 +1016,7 @@ impl Host {
                         face = surfaces::paint(face, surfaces::recipe(p, SurfaceRole::SelectedTab))
                             .child(
                                 control(1, text::CLOSE_TAB.into(), Action::Close)
+                                    .when(movable, |el| reorder::drop_target(el, id, p, cx))
                                     .size(px(TAB_CLOSE_FACE))
                                     .min_w(px(TAB_CLOSE_FACE))
                                     .min_h(px(TAB_CLOSE_FACE))
@@ -1018,7 +1037,7 @@ impl Host {
             };
             let label = text::more_tabs(overflow.hidden);
             strip = strip.child(
-                control(2, label, Action::Page(Page::Overflow))
+                control(OVERFLOW, label, Action::Page(Page::Overflow))
                     .min_w(px(overflow.width))
                     .w(px(overflow.width))
                     .px_0()
@@ -1030,6 +1049,11 @@ impl Host {
         }
         let files_left = px(header.files.start);
         self.tabs.header = Some(header);
+        let root = if movable {
+            reorder::drag_surface(root, cx)
+        } else {
+            root
+        };
         root.child(
             island(p)
                 .absolute()
@@ -1039,6 +1063,7 @@ impl Host {
         )
         .child(strip.children(plus))
         .children(file)
+        .when(!passive, |root| root.child(self.move_status()))
     }
 }
 
@@ -1078,6 +1103,8 @@ fn passive_face(mut button: Stateful<Div>) -> Stateful<Div> {
     face
 }
 
+/// The overflow button's place among the header's controls.
+const OVERFLOW: usize = 2;
 const TAB_PADDING: f32 = 4.;
 // Each side also reserves the button's focus border.
 const TAB_SIDE: f32 = TAB_PADDING + 2.;

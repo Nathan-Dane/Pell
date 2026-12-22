@@ -775,7 +775,7 @@ impl Host {
         self.file_failure = None;
         cx.notify();
         let paths = self.tab_paths();
-        let active = self.tabs.active;
+        let active = self.tabs.active_id();
         let job = cx.background_spawn(async move { job.execute_with_tabs(files, active, &paths) });
         cx.spawn_in(window, async move |host, cx| {
             let result = job.await;
@@ -799,7 +799,11 @@ impl Host {
                 self.panel = None;
                 self.add_document(next, window, cx);
             }
-            FileCompletion::Activate(slot) => {
+            FileCompletion::Activate(id) => {
+                // The tab may have closed or been replaced since the request.
+                let Some(slot) = self.tabs.position(id) else {
+                    return;
+                };
                 self.panel = None;
                 self.switch_tab(slot, window, cx);
             }
@@ -824,6 +828,7 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.tabs.renew_id();
         self.file_failure = None;
         self.note_focus = None;
         self.press = None;

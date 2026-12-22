@@ -6,15 +6,16 @@ use gpui::{
     px,
 };
 use pell_views::{
-    operations::{Continuation, FileCommand, FileKind, FileMenu, PickerCompletion},
+    operations::{Continuation, FileCommand, FileKind, FileMenu, OpenId, PickerCompletion},
     presentation::{
         Affinity, Anchor, CloseRequest, Delivery, Selection,
-        files::{FileDetails, Opened, labels as text},
+        files::{FileDetails, OpenTarget, Opened, labels as text},
     },
 };
 use std::path::{Path, PathBuf};
 
 struct Parked {
+    id: OpenId,
     screen: Screen,
     viewport: editor::SavedViewport,
     scroll: ScrollHandle,
@@ -24,6 +25,8 @@ struct Parked {
 #[derive(Default)]
 pub(super) struct Tabs {
     pub active: usize,
+    /// Identity of the mounted screen. Parked tabs carry their own.
+    id: OpenId,
     others: Vec<Parked>,
     recent: Vec<PathBuf>,
     epoch: u64,
@@ -45,6 +48,44 @@ impl Tabs {
         {
             tab.scroll.set_offset(Default::default());
         }
+    }
+
+    pub fn active_id(&self) -> OpenId {
+        self.id
+    }
+
+    /// The mounted content was replaced in place, so work addressed to the
+    /// previous document must no longer resolve.
+    pub fn renew_id(&mut self) {
+        self.id = OpenId::new();
+    }
+
+    fn id_at(&self, slot: usize) -> OpenId {
+        if slot == self.active {
+            self.id
+        } else {
+            self.others[self.parked_index(slot)].id
+        }
+    }
+
+    /// Positions are valid only until the next tab change.
+    pub fn position(&self, id: OpenId) -> Option<usize> {
+        (0..=self.others.len()).find(|&slot| self.id_at(slot) == id)
+    }
+
+    fn parked_index(&self, slot: usize) -> usize {
+        slot - usize::from(slot > self.active)
+    }
+
+    fn unpark(&mut self, slot: usize) -> Parked {
+        self.others.remove(self.parked_index(slot))
+    }
+
+    /// Park the previously mounted tab at its old position and select `slot`.
+    fn park_previous(&mut self, slot: usize, tab: Parked) {
+        let from = self.active;
+        self.others.insert(from - usize::from(from > slot), tab);
+        self.active = slot;
     }
 
     fn remember(&mut self, path: &Path) {
@@ -74,13 +115,18 @@ impl Host {
         if slot == self.tabs.active {
             &self.screen
         } else {
-            &self.tabs.others[slot - usize::from(slot > self.tabs.active)].screen
+            &self.tabs.others[self.tabs.parked_index(slot)].screen
         }
     }
 
-    pub(super) fn tab_paths(&self) -> Vec<(usize, PathBuf)> {
+    pub(super) fn tab_paths(&self) -> Vec<(OpenId, OpenTarget)> {
         (0..=self.tabs.others.len())
-            .filter_map(|i| self.tab_screen(i).path().map(|p| (i, p)))
+            .filter_map(|i| {
+                Some((
+                    self.tabs.id_at(i),
+                    self.tab_screen(i).details()?.open_target()?,
+                ))
+            })
             .collect()
     }
 
@@ -113,18 +159,15 @@ impl Host {
         }
         self.end_input(window, cx);
         if slot != self.tabs.active {
-            let from = self.tabs.active;
-            let mut tab = self.tabs.others.remove(slot - usize::from(slot > from));
+            let mut tab = self.tabs.unpark(slot);
             self.exchange(&mut tab);
-            self.tabs
-                .others
-                .insert(from - usize::from(from > slot), tab);
-            self.tabs.active = slot;
+            self.tabs.park_previous(slot, tab);
         }
         self.mounted(window, cx);
     }
 
     fn exchange(&mut self, tab: &mut Parked) {
+        std::mem::swap(&mut self.tabs.id, &mut tab.id);
         std::mem::swap(&mut self.screen, &mut tab.screen);
         std::mem::swap(&mut self.scroll, &mut tab.scroll);
         std::mem::swap(&mut self.file_failure, &mut tab.failure);
@@ -143,6 +186,7 @@ impl Host {
             && self.screen.path().is_none()
             && self.tabs.others.is_empty();
         let mut tab = Parked {
+            id: OpenId::new(),
             screen: match opened {
                 Opened::Editable(p) => Screen::Example(p),
                 Opened::ReadOnly(i) => Screen::Inspection(i),
@@ -718,6 +762,48 @@ mod tests {
     }
 
     #[test]
+    fn open_identity_follows_tabs_and_retires_with_the_document() {
+        let mut tabs = Tabs::default();
+        let first = tabs.active_id();
+        let [second, third] = [OpenId::new(), OpenId::new()];
+        for id in [second, third] {
+            tabs.others.push(Parked {
+                id,
+                screen: Screen::Example(pell_views::presentation::Presenter::untitled()),
+                scroll: ScrollHandle::new(),
+                viewport: Default::default(),
+                failure: None,
+            });
+        }
+        // Mirror the identity half of the host exchange, which needs a window.
+        let switch = |tabs: &mut Tabs, slot| {
+            let mut tab = tabs.unpark(slot);
+            std::mem::swap(&mut tabs.id, &mut tab.id);
+            tabs.park_previous(slot, tab);
+        };
+        for slot in [2, 0, 1] {
+            switch(&mut tabs, slot);
+            assert_eq!(tabs.active_id(), [first, second, third][slot]);
+            for (at, id) in [first, second, third].into_iter().enumerate() {
+                assert_eq!(tabs.position(id), Some(at));
+            }
+        }
+
+        // Removing an earlier tab moves the target. Its identity still resolves.
+        tabs.unpark(0);
+        tabs.active = 0;
+        assert_eq!(tabs.position(first), None);
+        assert_eq!(tabs.position(second), Some(0));
+        assert_eq!(tabs.position(third), Some(1));
+
+        // Replacing content at the same position must not inherit its identity.
+        tabs.renew_id();
+        assert_eq!(tabs.position(second), None);
+        assert_eq!(tabs.position(tabs.active_id()), Some(0));
+        assert_eq!(tabs.position(third), Some(1));
+    }
+
+    #[test]
     fn closing_a_previous_tab_does_not_strand_the_reader() {
         use pell_views::presentation::{Inspection, SourcePage, SourceSpan};
         let mut reader = Inspection::new(|_| {
@@ -731,6 +817,7 @@ mod tests {
         let ticket = reader.page_id();
         let reply = reader.take_read().expect("page").execute();
         let parked = |screen| Parked {
+            id: OpenId::new(),
             screen,
             scroll: ScrollHandle::new(),
             viewport: Default::default(),

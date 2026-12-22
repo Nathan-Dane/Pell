@@ -124,6 +124,7 @@ const FILES: Files = Files {
     inspect: |_| inspection(),
     save_new: |_, _| unreachable!(),
     checked: Some(CheckedFiles {
+        same_object: |_, _| Ok(false),
         same_destination: |bound, path| Ok(bound == path),
         probe: |_| Ok(DiskVersion::new("loaded".into(), ())),
         create: |_, _| unreachable!(),

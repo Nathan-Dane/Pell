@@ -14,6 +14,12 @@ pub fn files() -> Files {
         save_new: save::save_new,
         checked: Some(CheckedFiles {
             same_destination: save::same_destination,
+            same_object: |version, path| {
+                version
+                    .token::<save::Version>()
+                    .ok_or(std::io::ErrorKind::InvalidData)?
+                    .same_object(path)
+            },
             probe: |path| save::probe(path).map(version),
             create: |path, (prefix, content)| {
                 save::create_snapshot(path, prefix, content).map(version)

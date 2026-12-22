@@ -14,6 +14,17 @@ use std::time::SystemTime;
 // Serialize publishers in this process, including create-only Save As.
 static SAVES: Mutex<()> = Mutex::new(());
 
+fn identity(path: &Path) -> io::Result<Option<Handle>> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Ok(meta) if !meta.is_file() || is_link(&meta) => {
+            return Err(ErrorKind::Unsupported.into());
+        }
+        result => result?,
+    };
+    Handle::from_file(no_follow_options().open(path)?).map(Some)
+}
+
 /// Save As must not exchange a conflicted binding for a fresh version of
 /// the same file through a different spelling of the name.
 pub fn same_destination(bound: &Path, selected: &Path) -> io::Result<bool> {
@@ -32,16 +43,6 @@ pub fn same_destination(bound: &Path, selected: &Path) -> io::Result<bool> {
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     let _ = parents;
-    fn identity(path: &Path) -> io::Result<Option<Handle>> {
-        match fs::symlink_metadata(path) {
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-            Ok(meta) if !meta.is_file() || is_link(&meta) => {
-                return Err(ErrorKind::Unsupported.into());
-            }
-            result => result?,
-        };
-        Handle::from_file(no_follow_options().open(path)?).map(Some)
-    }
     let Some(target) = identity(selected)? else {
         return Ok(false);
     };
@@ -64,6 +65,13 @@ pub struct Version {
 }
 
 impl Version {
+    /// Compare with the held object even after its original name was replaced.
+    /// This is routing evidence only. A write still needs a checked destination.
+    pub fn same_object(&self, selected: &Path) -> io::Result<bool> {
+        parent_path(selected)?;
+        Ok(identity(selected)?.as_ref() == Some(self.file.as_ref()))
+    }
+
     pub fn text(&self) -> &str {
         &self.text
     }
@@ -938,6 +946,22 @@ mod tests {
             assert_eq!(fs::read(&path)?, b"original");
             assert_eq!(dir.path().read_dir()?.count(), 1);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn held_object_follows_rename_but_not_identical_replacement() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let path = root.join("note");
+        let moved = root.join("moved");
+        fs::write(&path, "original")?;
+        let version = probe(&path)?;
+        fs::rename(&path, &moved)?;
+        assert!(!version.same_object(&path)?);
+        fs::write(&path, "original")?;
+        assert!(!version.same_object(&path)?);
+        assert!(version.same_object(&moved)?);
         Ok(())
     }
 

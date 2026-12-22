@@ -108,6 +108,7 @@ impl Host {
         self.file_failure = None;
         self.tab_navigation = false;
         self.editor.reset_viewport();
+        self.tabs.renew_id();
         self.screen = Screen::Example(Presenter::untitled());
         self.focus_editor(window, cx);
         cx.notify();

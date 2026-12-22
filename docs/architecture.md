@@ -160,6 +160,13 @@ Other readable inputs stay in inspection. Launch paths use the same eligibility 
 The active tab owns native input. Parked tabs retain their sessions, histories
 and viewport state. Recent paths are kept only in the current window. Editing a separate copy grants no authority over the source.
 
+Actions issues a process-local OpenId for each open item, including inspections.
+The desktop carries it with the screen and resolves it to a tab position only
+when an activation arrives. Closing or replacing the item retires that ID.
+A checked file can also match its held object after a rename. That match
+allows activation only. Conflicting matches or failed comparisons stop the
+operation. File jobs in a window remain serialized.
+
 Storage owns the file identity and version. Desktop supplies the adapter
 that carries this opaque token alongside the exact bytes, including any BOM.
 Views binds it to the saved destination. Save checks that version even when

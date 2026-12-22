@@ -29,6 +29,7 @@ const FILES: Files = Files {
     },
     save_new: |_, _| unreachable!(),
     checked: Some(CheckedFiles {
+        same_object: |_, _| Ok(false),
         same_destination: |a, b| Ok(a == b),
         probe: |_| Ok(DiskVersion::new("before".into(), ())),
         create: |path, (prefix, content)| {

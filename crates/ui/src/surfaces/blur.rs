@@ -28,6 +28,7 @@ pub(crate) enum Output {
 
 pub(crate) struct Blur {
     glyphs: glyph::Cache,
+    budget: glyph::Budget,
 }
 
 impl Blur {
@@ -35,7 +36,13 @@ impl Blur {
     pub(crate) fn new(text: Arc<dyn PlatformTextSystem>) -> Self {
         Self {
             glyphs: glyph::Cache::new(text),
+            budget: glyph::Budget::new(),
         }
+    }
+
+    /// Reset once per window paint, before rendering any of its islands.
+    pub(crate) fn begin_frame(&mut self) {
+        self.budget = glyph::Budget::new();
     }
 
     /// Supply bounded visible primitives in paint order, in window coordinates.
@@ -53,7 +60,8 @@ impl Blur {
         high: [u8; 3],
         source: impl IntoIterator<Item = Primitive<'a>>,
     ) -> Output {
-        if !cfg!(target_os = "macos")
+        if !self.budget.take_island()
+            || !cfg!(target_os = "macos")
             || !(0.5..=4.).contains(&scale)
             || (0..3).any(|i| low[i] > high[i])
             || !backdrop.saturation.is_finite()
@@ -72,25 +80,12 @@ impl Blur {
         if grid.clip.is_empty() {
             return Output::Clear;
         }
-        let mut budget = glyph::Budget::new();
-        for (i, primitive) in source.into_iter().enumerate() {
-            if i >= 512 {
-                return Output::Opaque;
-            }
-            let result = match primitive {
-                Primitive::Rect(bounds, color) => grid.rect(bounds.map(f32::from), color),
-                Primitive::Line {
-                    origin,
-                    height,
-                    layout,
-                    ink,
-                } => self
-                    .glyphs
-                    .line(&mut grid, &mut budget, scale, origin, height, layout, ink),
-            };
-            if result.is_none() {
-                return Output::Opaque;
-            }
+        if self
+            .glyphs
+            .paint(&mut grid, &mut self.budget, scale, source)
+            .is_none()
+        {
+            return Output::Opaque;
         }
         grid.finish(fill, backdrop, low, high)
     }
@@ -203,6 +198,15 @@ impl Grid {
             remaining: 64_000,
             touched: false,
         })
+    }
+
+    fn cost(&self, bounds: Bounds<f32>) -> usize {
+        let part = self.clip.intersect(&bounds);
+        if part.is_empty() {
+            return 0;
+        }
+        self.x.cells(part.left(), part.right()).len()
+            * self.y.cells(part.top(), part.bottom()).len()
     }
 
     fn rect(&mut self, bounds: Bounds<f32>, color: Color) -> Option<()> {

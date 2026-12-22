@@ -1,16 +1,22 @@
 //! The GPUI-dependent part of sampling left-aligned, already shaped editor rows.
-use std::{
-    collections::{HashMap, VecDeque},
-    sync::Arc,
-};
+use std::{collections::HashSet, sync::Arc};
 
-use super::{Color, Grid, Rgb, channels};
+use super::{Color, Grid, Primitive, Rgb, channels};
 use gpui::{
     Bounds, LineLayout, Pixels, PlatformTextSystem, Point, RenderGlyphParams, SUBPIXEL_VARIANTS_X,
     SUBPIXEL_VARIANTS_Y, point, size,
 };
 
+mod cache;
+
 pub(super) struct Budget {
+    islands: usize,
+    primitives: usize,
+    filter: usize,
+    paint: usize,
+    queries: usize,
+    pinned: HashSet<RenderGlyphParams>,
+    pinned_bytes: usize,
     runs: usize,
     visits: usize,
     misses: usize,
@@ -20,41 +26,116 @@ pub(super) struct Budget {
 impl Budget {
     pub(super) fn new() -> Self {
         Self {
+            islands: 8,
+            primitives: 1024,
+            filter: 3_000_000,
+            paint: 96_000,
+            queries: 256,
+            pinned: HashSet::new(),
+            pinned_bytes: 0,
             runs: 512,
             visits: 16_384,
             misses: 128,
             pixels: 192_000,
         }
     }
+
+    pub(super) fn take_island(&mut self) -> bool {
+        if self.islands == 0 {
+            return false;
+        }
+        self.islands -= 1;
+        true
+    }
+}
+
+enum Draw {
+    Rect(Bounds<f32>, Color),
+    Glyph(RenderGlyphParams, Point<f32>, Color),
 }
 
 pub(super) struct Cache {
     text: Arc<dyn PlatformTextSystem>,
-    entries: HashMap<RenderGlyphParams, Mask>,
-    order: VecDeque<RenderGlyphParams>,
-    bytes: usize,
+    masks: cache::Masks,
 }
 
 impl Cache {
     pub(super) fn new(text: Arc<dyn PlatformTextSystem>) -> Self {
         Self {
             text,
-            entries: HashMap::new(),
-            order: VecDeque::new(),
-            bytes: 0,
+            masks: cache::Masks::default(),
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn line(
+    pub(super) fn paint<'a>(
         &mut self,
         grid: &mut Grid,
+        budget: &mut Budget,
+        scale: f32,
+        source: impl IntoIterator<Item = Primitive<'a>>,
+    ) -> Option<()> {
+        budget.filter = budget
+            .filter
+            .checked_sub(grid.pixels.len() * (grid.x.weights.len() + grid.y.weights.len()))?;
+        let mut draws = Vec::new();
+        for (i, primitive) in source.into_iter().enumerate() {
+            if i >= 512 {
+                return None;
+            }
+            budget.primitives = budget.primitives.checked_sub(1)?;
+            match primitive {
+                Primitive::Rect(bounds, color) => {
+                    draws.push(Draw::Rect(bounds.map(f32::from), color))
+                }
+                Primitive::Line {
+                    origin,
+                    height,
+                    layout,
+                    ink,
+                } => self.line(grid, budget, scale, origin, height, layout, ink, &mut draws)?,
+            }
+        }
+        let text = &self.text;
+        self.masks.prepare(
+            grid,
+            budget,
+            &draws,
+            |key| text.glyph_raster_bounds(key).ok(),
+            |key, bounds| text.rasterize_glyph(key, bounds).ok(),
+        )?;
+        for draw in draws {
+            match draw {
+                Draw::Rect(bounds, color) => grid.rect(bounds, color)?,
+                Draw::Glyph(key, origin, ink) => {
+                    let mask = self.masks.get(&key)?;
+                    let start = origin + mask.offset;
+                    let bounds = mask.bounds(origin, scale);
+                    grid.paint(bounds, |part| {
+                        let local = part.map(|v| v * scale);
+                        mask.sample(
+                            Bounds::new(local.origin - start, local.size),
+                            ink,
+                            key.is_emoji,
+                            scale,
+                        )
+                    })?;
+                }
+            }
+        }
+        Some(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn line(
+        &self,
+        grid: &Grid,
         budget: &mut Budget,
         scale: f32,
         origin: Point<Pixels>,
         height: Pixels,
         layout: &LineLayout,
         ink: Color,
+        draws: &mut Vec<Draw>,
     ) -> Option<()> {
         let baseline = origin.y + ((height - layout.ascent - layout.descent) / 2. + layout.ascent);
         let em = f32::from(layout.font_size);
@@ -95,59 +176,10 @@ impl Cache {
                     subpixel_rendering: false,
                     dilation: if emoji { 0 } else { dilation },
                 };
-                let mask = self.resolve(params, budget)?;
-                let start = point(x, y) + mask.offset;
-                let bounds = Bounds::new(
-                    start.map(|v| v / scale),
-                    size(mask.width as f32 / scale, mask.height as f32 / scale),
-                );
-                grid.paint(bounds, |part| {
-                    let local = part.map(|v| v * scale);
-                    mask.sample(
-                        Bounds::new(local.origin - start, local.size),
-                        ink,
-                        emoji,
-                        scale,
-                    )
-                })?;
+                draws.push(Draw::Glyph(params, point(x, y), ink));
             }
         }
         Some(())
-    }
-
-    fn resolve(&mut self, params: RenderGlyphParams, budget: &mut Budget) -> Option<&Mask> {
-        if !self.entries.contains_key(&params) {
-            budget.misses = budget.misses.checked_sub(1)?;
-            let bounds = self.text.glyph_raster_bounds(&params).ok()?;
-            let offset = bounds.origin.map(|v| v.0 as f32);
-            let mask = if bounds.is_empty() {
-                Mask::default()
-            } else {
-                let width = usize::try_from(bounds.size.width.0).ok()?;
-                let height = usize::try_from(bounds.size.height.0).ok()?;
-                // Core Graphics adds a pixel for a nonzero subpixel phase.
-                if width > 255 || height > 255 {
-                    return None;
-                }
-                budget.pixels = budget.pixels.checked_sub((width + 1) * (height + 1))?;
-                let (size, bytes) = self.text.rasterize_glyph(&params, bounds).ok()?;
-                Mask::new(
-                    offset,
-                    size.width.0 as usize,
-                    size.height.0 as usize,
-                    params.is_emoji,
-                    &bytes,
-                )?
-            };
-            while self.bytes + mask.bytes() > 8 * 1024 * 1024 || self.entries.len() >= 1024 {
-                let oldest = self.order.pop_front()?;
-                self.bytes -= self.entries.remove(&oldest)?.bytes();
-            }
-            self.bytes += mask.bytes();
-            self.order.push_back(params.clone());
-            self.entries.insert(params.clone(), mask);
-        }
-        self.entries.get(&params)
     }
 }
 
@@ -169,6 +201,13 @@ struct Mask {
 }
 
 impl Mask {
+    fn bounds(&self, origin: Point<f32>, scale: f32) -> Bounds<f32> {
+        Bounds::new(
+            (origin + self.offset).map(|v| v / scale),
+            size(self.width as f32 / scale, self.height as f32 / scale),
+        )
+    }
+
     fn bytes(&self) -> usize {
         self.sums.capacity() * size_of::<[u32; 4]>()
     }

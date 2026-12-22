@@ -698,8 +698,8 @@ impl Host {
                 }
                 if focus.is_rendered(window) {
                     host.focus_control(&focus, window, cx);
-                } else if let Some(more) = host.folded_focus(&focus) {
-                    host.focus_control(&more, window, cx);
+                } else if let Some(control) = host.header_fallback(&focus, window) {
+                    host.focus_control(&control, window, cx);
                 } else if let Some(Screen::Example(presenter)) = host.sessions.active() {
                     let view = presenter.present();
                     host.focus_document(&view, None, window, cx);

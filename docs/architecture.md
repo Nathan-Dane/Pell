@@ -246,7 +246,9 @@ input from the document under a menu, panel or sheet. `menu_open` is the narrowe
 check for the header, so a sheet leaves its controls live. `control_blocked`
 chooses between them by intent. The backdrop goes between the document and the
 header. The covered document only paints, without focus or an accessible node,
-and focus meant for it goes to the search. Escape follows `escape`: it clears the
+and focus meant for it goes to the search. `header_fallback` comes first: a tab
+that moves out of view passes focus to the overflow control, and a folded File or
+plus to More. Escape follows `escape`: it clears the
 search and stays, or closes Files from any other control in it. A sheet also
 closes from the header or by a press on the backdrop. Closing Files returns to its
 button. Leaving a sheet in a narrow window closes Files, so no dock returns when it

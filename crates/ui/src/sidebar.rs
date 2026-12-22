@@ -98,10 +98,16 @@ fn blocked(menu: bool, covered: bool, header: bool) -> bool {
 }
 
 /// Whether lost focus belongs to the search. Under a cover there is no text to
-/// return to. A dock only recovers focus that one of its own controls had, while
-/// its search can still take over.
-fn takes_lost_focus(sheet: bool, owned: bool, search_rendered: bool) -> bool {
-    sheet || (owned && search_rendered)
+/// return to, so the search takes it unless another control in the header does.
+/// A dock only recovers focus that one of its own controls had, while its search
+/// can still take over.
+pub(super) fn takes_lost_focus(
+    sheet: bool,
+    owned: bool,
+    header: bool,
+    search_rendered: bool,
+) -> bool {
+    (sheet && !header) || (owned && search_rendered)
 }
 
 /// One of the measured buttons above the tree.
@@ -412,7 +418,11 @@ impl Host {
         }
         let search = self.sidebar.view.as_ref()?.search.read(cx).focus().clone();
         let owned = self.sidebar_focused(window, cx);
-        takes_lost_focus(self.sheet_open(), owned, search.is_rendered(window)).then_some(search)
+        let header = window
+            .focused(cx)
+            .is_some_and(|focus| self.header_fallback(&focus, window).is_some());
+        let rendered = search.is_rendered(window);
+        takes_lost_focus(self.sheet_open(), owned, header, rendered).then_some(search)
     }
 
     /// Match the sidebar to the window before anything is placed.
@@ -1307,14 +1317,16 @@ mod tests {
     #[test]
     fn only_a_sheet_or_a_lost_control_sends_focus_to_the_search() {
         // A dock without focus leaves the editor alone.
-        assert!(!takes_lost_focus(false, false, true));
+        assert!(!takes_lost_focus(false, false, false, true));
         // Its own focused button went away, so the search takes over.
-        assert!(takes_lost_focus(false, true, true));
+        assert!(takes_lost_focus(false, true, false, true));
         // The whole surface left the window. Its search cannot hold focus.
-        assert!(!takes_lost_focus(false, true, false));
+        assert!(!takes_lost_focus(false, true, false, false));
         for owned in [false, true] {
-            assert!(takes_lost_focus(true, owned, true));
+            assert!(takes_lost_focus(true, owned, false, true));
         }
+        // The header still has a control for what was focused there.
+        assert!(!takes_lost_focus(true, false, true, true));
     }
 
     #[test]

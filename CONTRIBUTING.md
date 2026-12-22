@@ -196,7 +196,10 @@ Cover the note in both widths, with the full sidebar and with a sheet. Press ano
 tab once, then repeat with the current tab, Ctrl+Tab and a new note. The note should
 show beside the usual dock, or alone in a narrow window. Widening that window should
 not bring Files back. Press between two header buttons. Nothing should happen. Drag a
-tab to another place, once ending with Escape. Files should stay. Open **+**, **File**
+tab to another place, once ending with Escape. Files should stay. With more tabs than
+fit, focus the last visible one while another is current and press Alt+Right. Focus
+should move to the arrow that lists every tab. Focus **File**, then **+**, and narrow
+the window until each folds away. Focus should move to **More**. Open **+**, **File**
 and **More**, then press Escape. The menu should open over Files and return to its
 button. Choose Undo from **More**. The note should show.
 

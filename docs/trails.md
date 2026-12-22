@@ -77,7 +77,9 @@ history and viewport without accepting input meant for the previous tab.
    and list height.
    The [sidebar](../crates/ui/src/sidebar.rs) decides between a dock and a sheet
    from [its placement](../crates/design/src/placement/browser.rs). If focus
-   lands in its search instead of the text, start at `takes_lost_focus`. Run
+   lands in its search instead of the text, start at `takes_lost_focus`. If it
+   leaves a header control that folded or moved out of view, start at `stand_in` in
+   the [desktop host](../crates/ui/src/desktop.rs). Run
    `cargo test -p pell-design placement::browser` for breakpoints and limits,
    and `cargo test -p pell-ui --lib sidebar` for transitions and stale presses.
    What it lists follows [another trail](#browse-a-folder-tree).

@@ -3,9 +3,9 @@
 use super::{MAX_TAB, TAB_PADDING, TAB_TITLE_SIZE, tab_title};
 use crate::{ButtonKind, Host, Palette, island, surfaces};
 use gpui::{
-    App, Context, Div, FocusHandle, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Render, Role, SharedString, Stateful, WeakEntity, Window, canvas,
-    div, prelude::*, px,
+    App, Context, Div, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Render, Role, SharedString, Stateful, WeakEntity, Window, canvas, div,
+    prelude::*, px,
 };
 use pell_views::{operations::OpenId, presentation::files::labels as text, window::Shift};
 
@@ -346,14 +346,6 @@ impl Host {
             .focus
             .values()
             .any(|focus| focus.is_focused(window))
-    }
-
-    /// A focused tab can move or shrink out of view. The overflow control
-    /// still lists it, so focus continues there.
-    pub(crate) fn hidden_tab_focus(&self, window: &Window) -> Option<FocusHandle> {
-        self.tabs.header.as_ref()?.overflow?;
-        self.tab_focused(window)
-            .then(|| self.buttons.get(&("desktop", super::OVERFLOW)).cloned())?
     }
 
     /// Mounted before the first move so that screen readers hear each change.

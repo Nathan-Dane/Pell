@@ -311,10 +311,10 @@ impl Host {
                 );
             } else if let Some(dialog) = &self.dialog {
                 window.focus(&dialog.cancel, cx);
-            } else if let Some(focus) = self.hidden_tab_focus(window).or_else(|| {
-                let focused = window.focused(cx)?;
-                self.folded_focus(&focused)
-            }) {
+            } else if let Some(focus) = window
+                .focused(cx)
+                .and_then(|focused| self.header_fallback(&focused, window))
+            {
                 window.focus(&focus, cx);
             } else if let Some(Screen::Example(presenter)) = self.sessions.active()
                 && presenter.is_editable()

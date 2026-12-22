@@ -1234,13 +1234,28 @@ impl Host {
             })
     }
 
-    /// More takes over focus from a header button that folded into it.
-    pub(super) fn folded_focus(&self, focus: &FocusHandle) -> Option<FocusHandle> {
-        let header = self.tabs.header.as_ref()?;
-        let held = |id: ControlId| self.buttons.get(&id) == Some(focus);
-        let file = header.file.is_none() && held(super::files::FILE_BUTTON);
-        let plus = header.plus.is_none() && PLUS_BUTTONS.into_iter().any(held);
-        (file || plus).then(|| self.buttons.get(&("desktop", MORE)).cloned())?
+    /// The header control that takes over this focus, if its own control left
+    /// the header. Nothing does while the header is waiting behind a menu or
+    /// decision, as its controls cannot hold focus then.
+    pub(super) fn header_fallback(
+        &self,
+        focus: &FocusHandle,
+        window: &Window,
+    ) -> Option<FocusHandle> {
+        let is = |id: ControlId| self.buttons.get(&id) == Some(focus);
+        let held = if is(super::files::FILE_BUTTON) {
+            Held::File
+        } else if PLUS_BUTTONS.into_iter().any(is) {
+            Held::Plus
+        } else {
+            let (id, _) = self.tabs.focus.iter().find(|(_, tab)| *tab == focus)?;
+            Held::Tab(self.sessions.position(*id)?)
+        };
+        let slot = stand_in(self.tabs.header.as_ref()?, held)?;
+        self.buttons
+            .get(&("desktop", slot))
+            .filter(|focus| focus.is_rendered(window))
+            .cloned()
     }
 
     /// The overflow control's edge. A wider window can remove the control while
@@ -1532,6 +1547,29 @@ impl Host {
     }
 }
 
+/// A header control that can leave while it has focus.
+#[derive(Clone, Copy)]
+enum Held {
+    /// By its place in the tab order.
+    Tab(usize),
+    File,
+    Plus,
+}
+
+/// The control that still offers what this one did, once the header has no room
+/// for it. The overflow control lists every tab, and More the folded commands.
+fn stand_in(header: &header_layout::DocumentHeader, held: Held) -> Option<usize> {
+    let (gone, slot) = match held {
+        Held::Tab(at) => {
+            let shown = matches!(&header.tabs, Fit::Visible { tabs, .. } if tabs.contains(&at));
+            (!shown && header.overflow.is_some(), OVERFLOW)
+        }
+        Held::File => (header.file.is_none(), MORE),
+        Held::Plus => (header.plus.is_none(), MORE),
+    };
+    gone.then_some(slot)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HeaderState {
     Live,
@@ -1706,6 +1744,7 @@ fn tab_hint(details: &FileDetails<'_>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sidebar::takes_lost_focus;
 
     #[test]
     fn tabs_reserve_the_modified_mark_and_an_active_close_control() {
@@ -1724,6 +1763,69 @@ mod tests {
         assert_eq!(HeaderState::new(false, true), HeaderState::Disabled);
         for saving in [false, true] {
             assert_eq!(HeaderState::new(true, saving), HeaderState::Passive);
+        }
+    }
+
+    /// Whether the search takes focus from a header control under a cover.
+    fn search_takes(header: &header_layout::DocumentHeader, held: Held) -> bool {
+        takes_lost_focus(true, false, stand_in(header, held).is_some(), true)
+    }
+
+    fn header_at(client: f32, active: usize, overflow: f32) -> header_layout::DocumentHeader {
+        header_layout::document_header(header_layout::HeaderInput {
+            client,
+            pane: Bounds {
+                start: 0.,
+                end: client,
+            },
+            leading: 4.,
+            trailing: 141.25,
+            file: true,
+            tabs: &[180.; 12],
+            active,
+            overflow,
+        })
+    }
+
+    #[test]
+    fn a_focused_tab_moved_out_of_view_over_files_continues_on_the_overflow() {
+        let mut sessions = WindowSessions::new(untitled());
+        for _ in 1..12 {
+            sessions.add_background(untitled());
+        }
+        let header = |sessions: &WindowSessions| header_at(1080., sessions.active_index(), 43.);
+        let before = header(&sessions);
+        let Fit::Visible { tabs, .. } = &before.tabs else {
+            panic!("visible tabs");
+        };
+        let last = tabs.end - 1;
+        assert!(last > sessions.active_index() && tabs.end < sessions.count());
+        assert_eq!(stand_in(&before, Held::Tab(last)), None);
+
+        // Alt+Right moves the last visible tab behind the overflow control.
+        let (id, _) = sessions.at(last).expect("last visible tab");
+        assert!(sessions.shift_tab(id, pell_views::window::Shift::Later));
+        let at = sessions.position(id).expect("moved tab");
+        let after = header(&sessions);
+        assert_eq!(stand_in(&after, Held::Tab(at)), Some(OVERFLOW));
+        assert!(!search_takes(&after, Held::Tab(at)));
+    }
+
+    #[test]
+    fn a_focused_file_or_plus_folded_over_files_continues_on_more() {
+        let wide = header_at(1080., 0, 43.);
+        for held in [Held::File, Held::Plus] {
+            assert_eq!(stand_in(&wide, held), None);
+        }
+        // File folds first, and plus only when there is less room still.
+        let narrow = header_at(430., 0, 42.);
+        assert_eq!(stand_in(&narrow, Held::File), Some(MORE));
+        assert!(!search_takes(&narrow, Held::File));
+        assert_eq!(stand_in(&narrow, Held::Plus), None);
+        let narrowest = header_at(430., 0, 43.);
+        for held in [Held::File, Held::Plus] {
+            assert_eq!(stand_in(&narrowest, held), Some(MORE));
+            assert!(!search_takes(&narrowest, held));
         }
     }
 

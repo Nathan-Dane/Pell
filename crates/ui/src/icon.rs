@@ -1,7 +1,7 @@
 use super::Palette;
 use gpui::{
-    Context, Div, LineCap, LineJoin, PathBuilder, PathStyle, Render, SharedString, Stateful,
-    StrokeOptions, Window, canvas, div, point, prelude::*, px, rgb,
+    Context, Div, LineCap, LineJoin, PathBuilder, PathStyle, Render, Stateful, StrokeOptions,
+    Window, canvas, div, point, prelude::*, px, rgb,
 };
 use pell_design::CONTROL_HEIGHT;
 
@@ -14,21 +14,25 @@ pub(super) enum Icon {
     Redo,
 }
 
-pub(super) struct Hint(pub Palette, pub SharedString);
+struct Hint(Palette, &'static str);
 
 impl Render for Hint {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .bg(rgb(self.0.ink))
-            .text_color(rgb(self.0.paper))
-            .text_size(px(pell_design::LABEL_SIZE))
-            .rounded(px(pell_design::CONTROL_RADIUS))
-            .max_w(px(280.))
-            .whitespace_normal()
-            .px_2()
-            .py_1()
-            .child(self.1.clone())
+        hint_face(self.0, self.1)
     }
+}
+
+pub(super) fn hint_face(p: Palette, text: impl IntoElement) -> Div {
+    div()
+        .bg(rgb(p.ink))
+        .text_color(rgb(p.paper))
+        .text_size(px(pell_design::LABEL_SIZE))
+        .rounded(px(pell_design::CONTROL_RADIUS))
+        .max_w(px(280.))
+        .whitespace_normal()
+        .px_2()
+        .py_1()
+        .child(text)
 }
 
 impl Icon {
@@ -41,7 +45,7 @@ impl Icon {
         enabled: bool,
     ) -> Stateful<Div> {
         self.face(button, p, enabled)
-            .tooltip(move |_, cx| cx.new(|_| Hint(p, label.into())).into())
+            .tooltip(move |_, cx| cx.new(|_| Hint(p, label)).into())
     }
 
     /// Size the button and draw its glyph without adding any interaction.

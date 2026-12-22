@@ -2,12 +2,12 @@
 //! Only the mounted document receives native input. Saves follow their owner.
 use super::{
     ButtonKind, Host, Palette, Screen, button, editor, frame,
-    icon::{Hint, Icon},
+    icon::{Icon, hint_face},
     island, modal, surfaces,
 };
 use gpui::{
-    AnyElement, Context, Div, FocusHandle, FontWeight, KeyDownEvent, Pixels, Role, ScrollHandle,
-    Stateful, Window, div, prelude::*, px,
+    AnyElement, Context, Div, FocusHandle, FontWeight, KeyDownEvent, Pixels, Render, Role,
+    ScrollHandle, Stateful, WeakEntity, Window, div, prelude::*, px,
 };
 use pell_design::{
     appearance::{ICON_SIZES, SurfaceRole},
@@ -23,6 +23,7 @@ use pell_views::{
         files::{FileDetails, Opened, labels as text},
         shell::{self, Tab},
     },
+    window::WindowSessions,
 };
 use std::{
     collections::HashMap,
@@ -753,18 +754,7 @@ impl Host {
         } else {
             (plus, None)
         };
-        let shown = match &header.tabs {
-            Fit::Visible { tabs, .. } if state == HeaderState::Live => tabs.clone(),
-            _ => 0..0,
-        };
-        // Only a visible, available tab offers its full name and location.
-        let mut hints = shown
-            .map(|index| {
-                let (_, screen) = self.sessions.at(index)?;
-                Some(gpui::SharedString::from(tab_hint(&screen.details()?)))
-            })
-            .collect::<Vec<_>>()
-            .into_iter();
+        let host = cx.weak_entity();
         let mut control = |id: usize, label: String, action: Action| {
             let kind = if state == HeaderState::Disabled {
                 ButtonKind::Disabled
@@ -833,7 +823,7 @@ impl Host {
                     };
                     let label = text::tab_name(title, tab.modified);
                     let ink = tab_ink(p, tab.active);
-                    let hint = hints.next().flatten();
+                    let (host, id) = (host.clone(), tab.id);
                     let select = control(3 + index, label, Action::Switch(tab.id))
                         .when(!passive, |el| el.role(Role::Tab).aria_selected(tab.active))
                         .min_w_0()
@@ -843,8 +833,11 @@ impl Host {
                         .text_size(px(TAB_TITLE_SIZE))
                         .font_weight(TAB_TITLE_WEIGHT)
                         .text_color(gpui::rgb(ink))
-                        .when_some(hint, |el, hint| {
-                            el.tooltip(move |_, cx| cx.new(|_| Hint(p, hint.clone())).into())
+                        .when(state == HeaderState::Live, |el| {
+                            el.tooltip(move |_, cx| {
+                                let host = host.clone();
+                                cx.new(|_| TabHint { host, id }).into()
+                            })
                         })
                         .when(icons, |el| {
                             el.child(
@@ -1040,6 +1033,28 @@ fn tab_ink(p: Palette, active: bool) -> u32 {
     }
 }
 
+/// GPUI keeps this view while the pointer rests, even as the tab changes.
+struct TabHint {
+    host: WeakEntity<Host>,
+    id: OpenId,
+}
+
+impl Render for TabHint {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let text = self
+            .host
+            .upgrade()
+            .and_then(|host| current_hint(&host.read(cx).sessions, self.id));
+        // A closed or replaced tab leaves nothing to describe.
+        div().children(text.map(|text| hint_face(super::window_palette(window), text)))
+    }
+}
+
+fn current_hint(sessions: &WindowSessions, id: OpenId) -> Option<String> {
+    let (_, screen) = sessions.at(sessions.position(id)?)?;
+    screen.details().map(|details| tab_hint(&details))
+}
+
 /// The full name, then the complete path or the lack of a saved destination.
 fn tab_hint(details: &FileDetails<'_>) -> String {
     let file = &details.identity;
@@ -1053,7 +1068,6 @@ fn tab_hint(details: &FileDetails<'_>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pell_views::window::WindowSessions;
 
     #[test]
     fn tabs_reserve_the_modified_mark_and_an_active_close_control() {
@@ -1155,6 +1169,64 @@ mod tests {
         let mut plain = press("w", false);
         plain.keystroke.modifiers = Default::default();
         assert_eq!(close_request(&plain, true), None);
+    }
+
+    #[test]
+    fn a_retained_tab_hint_follows_edits_save_as_and_close() {
+        use pell_views::{
+            operations::FileLifecycle,
+            presentation::{Inspection, files::Files},
+        };
+        let dir = std::env::temp_dir().join(format!("pell-tab-hint-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("test directory");
+        let path = dir.join("saved note.txt");
+        let _ = std::fs::remove_file(&path);
+
+        let mut sessions = WindowSessions::new(untitled());
+        let id = sessions.active_id();
+        let clean = current_hint(&sessions, id).expect("draft hint");
+        assert!(clean.ends_with(text::NO_DESTINATION));
+
+        let Screen::Example(presenter) = sessions.active_mut() else {
+            panic!("editor")
+        };
+        let input = presenter.source_input().expect("input");
+        presenter.replace_source(&input, "text").expect("edit");
+        let edited = current_hint(&sessions, id).expect("edited hint");
+        assert!(edited.contains(text::MODIFIED));
+
+        let mut flow = FileLifecycle::default();
+        flow.open_menu();
+        let picker = flow
+            .start_picker(FileKind::SaveAs, sessions.active().file_source())
+            .expect("picker");
+        let Some(PickerCompletion::Job(job)) = flow.picked(
+            picker,
+            sessions.active().file_source(),
+            Ok::<_, ()>(Some(path)),
+        ) else {
+            panic!("save job")
+        };
+        let Ok(work) = sessions.start_write(&mut flow, job) else {
+            panic!("write")
+        };
+        let delivery = work.execute(Files::native(Inspection::from_path));
+        let settled = sessions.deliver_write(&mut flow, delivery);
+        std::fs::remove_dir_all(&dir).expect("remove test directory");
+        assert!(matches!(settled, Some((owner, FileCompletion::Saved)) if owner == id));
+
+        // Another tab becomes active and moves nothing the hint relies on.
+        let other = sessions.add(untitled());
+        let saved = current_hint(&sessions, id).expect("saved hint");
+        assert!(saved.starts_with("saved note.txt\n"));
+        assert!(saved.ends_with("saved note.txt"));
+        assert!(!saved.contains(text::MODIFIED) && !saved.contains(text::NO_DESTINATION));
+
+        assert!(sessions.activate(id));
+        sessions.begin_tab_close();
+        assert!(matches!(sessions.finish_close(), CloseStep::Removed(closed) if closed == id));
+        assert_eq!(current_hint(&sessions, id), None);
+        assert_eq!(current_hint(&sessions, other), Some(clean));
     }
 
     #[test]

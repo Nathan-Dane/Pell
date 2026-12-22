@@ -2,7 +2,7 @@ use pell_views::{
     operations::OpenId,
     presentation::{
         Inspection, Presenter,
-        shell::{OpenTabs, RecentFiles},
+        shell::{OpenState, OpenTabs, RecentFiles},
     },
     window::Screen,
 };
@@ -169,4 +169,48 @@ fn recent_files_need_a_query_before_enter_can_open_one() {
     assert_eq!(recent.paths().count(), 2);
     recent.set_query("missing");
     assert_eq!((recent.count(), recent.lead()), (0, None));
+}
+
+#[test]
+fn unchanged_documents_do_not_need_new_labels() {
+    let mut screens = vec![
+        screen(Some("work/plan.md")),
+        Screen::Example(Presenter::untitled()),
+        Screen::Example(Presenter::untitled()),
+    ];
+    let mut ids: Vec<_> = screens.iter().map(|_| OpenId::new()).collect();
+    let mut seen = OpenState::default();
+    let changed = |seen: &mut OpenState, ids: &[OpenId], screens: &[Screen], active: usize| {
+        let first = seen.changed(ids.iter().copied().zip(screens), ids[active]);
+        // Asking again, as each idle frame does, finds nothing new.
+        for _ in 0..3 {
+            assert!(!seen.changed(ids.iter().copied().zip(screens), ids[active]));
+        }
+        first
+    };
+    assert!(changed(&mut seen, &ids, &screens, 0));
+    assert!(changed(&mut seen, &ids, &screens, 1));
+
+    // The first edit marks the tab. More typing changes no label, but Undo does.
+    for (text, expected) in [("a", true), ("ab", false), ("", true)] {
+        let Screen::Example(draft) = &mut screens[1] else {
+            panic!("draft")
+        };
+        let input = draft.source_input().expect("input");
+        draft.replace_source(&input, text).expect("edit");
+        assert_eq!(changed(&mut seen, &ids, &screens, 1), expected, "{text}");
+    }
+
+    // A move, a replaced document and closing any tab each count once.
+    ids.swap(1, 2);
+    screens.swap(1, 2);
+    assert!(changed(&mut seen, &ids, &screens, 2));
+    ids[1] = OpenId::new();
+    assert!(changed(&mut seen, &ids, &screens, 2));
+    ids.pop();
+    screens.pop();
+    assert!(changed(&mut seen, &ids, &screens, 0));
+    ids.remove(0);
+    screens.remove(0);
+    assert!(changed(&mut seen, &ids, &screens, 0));
 }

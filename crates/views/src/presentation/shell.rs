@@ -1,9 +1,10 @@
 //! Portable projections of the window shell. They describe open documents and
 //! listings without owning a session, a path or any disk authority.
 use super::{
-    CloseRequest,
+    CloseRequest, Model,
     files::{FileDetails, labels},
 };
+use crate::window::Screen;
 use pell_actions::OpenId;
 use std::{
     collections::HashMap,
@@ -20,6 +21,68 @@ pub struct Tab {
     name: String,
     parent: Option<String>,
     duplicate: bool,
+}
+
+/// What tab labels depend on. Comparing it allocates nothing, so a frame that
+/// changed no document need not prepare every name and location again.
+#[derive(Default)]
+pub struct OpenState(Vec<SeenDocument>);
+
+struct SeenDocument {
+    id: OpenId,
+    active: bool,
+    modified: bool,
+    untitled: bool,
+    path: Option<PathBuf>,
+}
+
+impl OpenState {
+    /// Record the current documents. Return whether any label may differ.
+    pub fn changed<'a>(
+        &mut self,
+        items: impl Iterator<Item = (OpenId, &'a Screen)>,
+        active: OpenId,
+    ) -> bool {
+        let mut changed = false;
+        let mut count = 0;
+        for (id, screen) in items {
+            let active = id == active;
+            // An inspection keeps its path for as long as its identity.
+            let (path, modified, untitled) = match screen {
+                Screen::Example(presenter) => match &presenter.0 {
+                    Model::Editor(e) => (
+                        presenter.destination(),
+                        e.modified(),
+                        e.session.is_untitled(),
+                    ),
+                    Model::Gallery(_) => (None, false, false),
+                },
+                Screen::Inspection(_) => (None, false, false),
+            };
+            let same = self.0.get(count).is_some_and(|seen| {
+                seen.id == id
+                    && seen.active == active
+                    && seen.modified == modified
+                    && seen.untitled == untitled
+                    && seen.path.as_deref() == path
+            });
+            if !same {
+                self.0.truncate(count);
+                self.0.push(SeenDocument {
+                    id,
+                    active,
+                    modified,
+                    untitled,
+                    path: path.map(Path::to_owned),
+                });
+                changed = true;
+            }
+            count += 1;
+        }
+        changed |= self.0.len() > count;
+        self.0.truncate(count);
+        changed
+    }
 }
 
 /// Project open documents in their supplied order.
@@ -84,7 +147,6 @@ pub struct OpenTab {
     pub modified: bool,
     pub name: String,
     pub location: Option<String>,
-    path: Option<PathBuf>,
     /// Lowercase name and location, prepared once per change.
     search: String,
 }
@@ -98,8 +160,8 @@ impl OpenTab {
     }
 }
 
-/// Every open document, filtered by the words in a query. Supplying the same
-/// documents again only compares them. Painting reads rows by position.
+/// Every open document, filtered by the words in a query. Supply documents
+/// when they change, not once per frame. Painting reads rows by position.
 #[derive(Default)]
 pub struct OpenTabs {
     tabs: Vec<OpenTab>,
@@ -116,23 +178,11 @@ impl OpenTabs {
         items: impl Iterator<Item = (OpenId, Option<FileDetails<'a>>)>,
         active: OpenId,
     ) -> bool {
-        let items: Vec<_> = items.collect();
-        let unchanged = self.tabs.len() == items.len()
-            && self.tabs.iter().zip(&items).all(|(tab, (id, details))| {
-                let (name, modified, path) = match details {
-                    Some(d) => (d.identity.name.as_str(), d.identity.modified, d.path()),
-                    None => (labels::TITLE, false, None),
-                };
-                tab.id == *id
-                    && tab.active == (*id == active)
-                    && tab.modified == modified
-                    && tab.name == name
-                    && tab.path.as_deref() == path
-            });
-        if unchanged {
+        let tabs = open_tabs(items, active);
+        if self.tabs == tabs {
             return false;
         }
-        self.tabs = open_tabs(items.into_iter(), active);
+        self.tabs = tabs;
         self.refresh();
         true
     }
@@ -310,10 +360,6 @@ fn open_tabs<'a>(
             id,
             active: id == active,
             modified: details.as_ref().is_some_and(|d| d.identity.modified),
-            path: details
-                .as_ref()
-                .and_then(FileDetails::path)
-                .map(Path::to_owned),
             name: details.map_or_else(|| labels::TITLE.into(), |d| d.identity.name),
             location: None,
             search: String::new(),

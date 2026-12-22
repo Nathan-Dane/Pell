@@ -52,7 +52,10 @@ the pointer. The composition and caret should stay. Filter each list, scroll,
 then close and reopen Files and visit the overflow list. The filter and place
 should survive. Drag the window across 735 px with focus in the filter, on a
 row and in the note. Use Tab and Shift+Tab to move between the sidebar and the
-note, and check that they stay inside the sheet. Start a slow Open and type in
+note, and check that they stay inside the sheet. Hold Enter on a Recent match,
+cross 735 px, then release. Nothing should open. Close the sheet with Escape and
+by pressing outside, opened from Files and from a menu, and check where focus
+returns. In a read-only file opened from a menu, try Page Down afterwards. Start a slow Open and type in
 the filter while it finishes. Change the file on disk and let a save fail with
 the sheet open. Undo afterwards to check that the note itself never changed.
 

@@ -21,7 +21,7 @@ use pell_views::{
     presentation::{
         field::Field,
         files::labels as text,
-        shell::{OpenTabs, RecentFiles},
+        shell::{OpenState, OpenTabs, RecentFiles},
     },
     window::WindowSessions,
 };
@@ -126,6 +126,7 @@ impl Lists {
         }
     }
 
+    #[cfg(windows)]
     fn iter(&self) -> impl Iterator<Item = &TabList> {
         self.menu.iter().chain(&self.sidebar)
     }
@@ -141,6 +142,7 @@ struct TabList {
     tabs: OpenTabs,
     recent: RecentFiles,
     active: Option<OpenId>,
+    seen: OpenState,
     field: Entity<TextField>,
     targets: HashMap<Choice, Target>,
     /// Each section keeps its own place.
@@ -150,18 +152,25 @@ struct TabList {
 }
 
 /// Enter in the filter acts on release, so its repeats cannot reach the note.
-/// Losing focus or pressing the pointer cancels it, even if focus returns.
+/// Losing focus or pressing the pointer cancels it, even if focus returns. So
+/// does a new epoch, such as a dock becoming a sheet while the key is held.
 #[derive(Default)]
-struct EnterPress(Option<Choice>);
+struct EnterPress(Option<(u64, Choice)>);
 
 impl EnterPress {
     fn cancel(&mut self) {
         self.0 = None;
     }
 
-    /// Take the press. It counts only if Enter still means the same row.
-    fn release(&mut self, target: Option<Choice>) -> Option<Choice> {
-        self.0.take().filter(|id| target.as_ref() == Some(id))
+    fn press(&mut self, epoch: u64, target: Option<Choice>) {
+        self.0 = target.map(|choice| (epoch, choice));
+    }
+
+    /// Take the press. It counts only if Enter still means the same row on the
+    /// surface where it began.
+    fn release(&mut self, epoch: u64, target: Option<Choice>) -> Option<Choice> {
+        let (began, choice) = self.0.take()?;
+        (began == epoch && target.as_ref() == Some(&choice)).then_some(choice)
     }
 }
 
@@ -190,8 +199,10 @@ impl TabList {
         cx: &mut Context<Host>,
     ) -> bool {
         let active = sessions.active_id();
-        let items = sessions.items().map(|(id, screen)| (id, screen.details()));
-        let tabs = self.tabs.replace(items, active);
+        let tabs = self.seen.changed(sessions.items(), active) && {
+            let items = sessions.items().map(|(id, screen)| (id, screen.details()));
+            self.tabs.replace(items, active)
+        };
         let files = self.surface == Surface::Sidebar && self.recent.replace(recent);
         if !tabs && !files {
             return false;
@@ -434,6 +445,7 @@ impl Host {
             tabs: OpenTabs::default(),
             recent: RecentFiles::default(),
             active: None,
+            seen: OpenState::default(),
             field,
             targets: HashMap::new(),
             scroll: std::array::from_fn(|_| UniformListScrollHandle::new()),
@@ -571,6 +583,13 @@ impl Host {
         }
     }
 
+    fn list_epoch(&self, surface: Surface) -> u64 {
+        match surface {
+            Surface::Menu => self.tabs.epoch,
+            Surface::Sidebar => self.sidebar.epoch(),
+        }
+    }
+
     fn tab_filter_event(
         &mut self,
         emitter: &Entity<TextField>,
@@ -578,6 +597,7 @@ impl Host {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let epochs = [Surface::Menu, Surface::Sidebar].map(|surface| self.list_epoch(surface));
         let Some(list) = self
             .tabs
             .lists
@@ -593,7 +613,10 @@ impl Host {
                 self.sessions.yield_focus();
                 cx.notify();
             }
-            Event::Submit(_) => list.enter.0 = list.enter_target(cx),
+            Event::Submit(_) => {
+                let target = list.enter_target(cx);
+                list.enter.press(epochs[list.surface as usize], target);
+            }
             // The surface handles Escape before the field sees it.
             Event::Escape => {}
         }
@@ -609,12 +632,13 @@ impl Host {
         if event.keystroke.key != "enter" {
             return;
         }
+        let epoch = self.list_epoch(surface);
         let Some(list) = self.tabs.lists.slot(surface).as_mut() else {
             return;
         };
         let ready = window.is_window_active() && list.focus(cx).is_focused(window);
         let target = list.enter_target(cx).filter(|_| ready);
-        if let Some(choice) = list.enter.release(target) {
+        if let Some(choice) = list.enter.release(epoch, target) {
             cx.stop_propagation();
             self.choose_row(surface, choice, window, cx);
         }
@@ -1106,21 +1130,39 @@ mod tests {
         let tab = Choice::Tab(OpenId::new());
         let file = Choice::File(Path::new("notes.md").into());
         let [first, second] = [&tab, &file].map(|choice| move || choice.clone());
+        let held = |choice| {
+            let mut enter = EnterPress::default();
+            enter.press(1, Some(choice));
+            enter
+        };
         // Hold Enter, press a row, drag off it, then click back in the filter.
-        let mut enter = EnterPress(Some(first()));
+        let mut enter = held(first());
         enter.cancel();
-        assert_eq!(enter.release(Some(first())), None);
+        assert_eq!(enter.release(1, Some(first())), None);
 
         // A changed match, composition or pending paste also refuses it for good.
         for target in [Some(second()), None] {
-            let mut enter = EnterPress(Some(first()));
-            assert_eq!(enter.release(target), None);
-            assert_eq!(enter.release(Some(first())), None);
+            let mut enter = held(first());
+            assert_eq!(enter.release(1, target), None);
+            assert_eq!(enter.release(1, Some(first())), None);
         }
 
-        let mut enter = EnterPress(Some(first()));
-        assert_eq!(enter.release(Some(first())), Some(first()));
-        assert_eq!(enter.release(Some(first())), None);
+        let mut enter = held(first());
+        assert_eq!(enter.release(1, Some(first())), Some(first()));
+        assert_eq!(enter.release(1, Some(first())), None);
+    }
+
+    #[test]
+    fn enter_held_on_a_recent_match_dies_when_files_changes_form() {
+        let recent = || Choice::File(Path::new("notes.md").into());
+        let mut enter = EnterPress::default();
+        enter.press(4, Some(recent()));
+        // The filter keeps focus and its match while the dock becomes a sheet.
+        assert_eq!(enter.release(5, Some(recent())), None);
+        assert_eq!(enter.release(4, Some(recent())), None);
+        // A new press in the sheet works.
+        enter.press(5, Some(recent()));
+        assert_eq!(enter.release(5, Some(recent())), Some(recent()));
     }
 
     #[test]

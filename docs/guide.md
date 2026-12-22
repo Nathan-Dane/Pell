@@ -102,8 +102,11 @@ row with the arrow keys.
 
 Up and Down move through the filter, buttons and rows. Tab crosses the rows in
 one step. From the sidebar it continues to the rest of the window, while the
-sheet keeps it inside. Escape clears the filter first. Press it again to return
-to the note, which also closes the sheet.
+sheet keeps it inside. Escape clears the filter first. Press it again to go from
+the sidebar to the note, or to close the sheet. Closing the sheet this way or by
+pressing outside it returns to the **Files** button if you opened it there, and
+otherwise to the note. Choosing a file always goes to that file. In a read-only
+file, the arrow and Page keys work as soon as you return to it.
 
 Showing or closing the sidebar with the pointer leaves your caret in the note.
 If the window becomes too narrow while you are using the sidebar, it turns into

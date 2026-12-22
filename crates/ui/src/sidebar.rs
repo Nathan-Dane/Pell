@@ -11,8 +11,8 @@ use super::{
     files, modal, surfaces,
 };
 use gpui::{
-    AnyElement, ClickEvent, Context, Div, FocusHandle, KeyDownEvent, KeyUpEvent, Role, Stateful,
-    Toggled, Window, div, prelude::*, px, rgb,
+    AnyElement, Context, Div, FocusHandle, KeyDownEvent, KeyUpEvent, Role, Stateful, Toggled,
+    Window, div, prelude::*, px, rgb,
 };
 use pell_design::{
     appearance::SurfaceRole,
@@ -43,12 +43,21 @@ enum Mode {
     Sheet,
 }
 
+/// Where focus goes when someone dismisses the sheet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Return {
+    Files,
+    Document,
+}
+
 /// Whether Files is showing. The dock is a lasting choice. A sheet is one
 /// visit, so leaving it brings back a dock once the window is wide enough.
 pub(super) struct Sidebar {
     open: bool,
     sheet: bool,
     fits: bool,
+    /// The Files button opened it, rather than a menu.
+    from_button: bool,
     width: f32,
     /// Changes with the mode, so a press cannot outlive the surface it began on.
     epoch: u64,
@@ -60,6 +69,7 @@ impl Default for Sidebar {
             open: false,
             sheet: false,
             fits: false,
+            from_button: false,
             width: panels::PREFERRED_WIDTH,
             epoch: 0,
         }
@@ -102,7 +112,8 @@ impl Sidebar {
         })
     }
 
-    fn show(&mut self) {
+    fn show(&mut self, from_button: bool) {
+        self.from_button = from_button;
         self.change(|sidebar| {
             if sidebar.fits {
                 sidebar.open = true;
@@ -122,6 +133,16 @@ impl Sidebar {
     /// Close a sheet without giving up a dock that is waiting for space.
     pub(super) fn dismiss_sheet(&mut self) -> bool {
         self.change(|sidebar| sidebar.sheet = false)
+    }
+
+    /// Close the sheet on request and say where focus belongs. Opening a file
+    /// or running a command goes to the document instead.
+    fn dismiss(&mut self) -> Option<Return> {
+        self.dismiss_sheet().then_some(if self.from_button {
+            Return::Files
+        } else {
+            Return::Document
+        })
     }
 
     pub(super) fn epoch(&self) -> u64 {
@@ -199,10 +220,10 @@ impl Host {
         let focused = self.sidebar_focused(window, cx);
         changed |= self.sidebar.settle(fits, focused);
         if changed
-            && self
-                .modal_press
-                .as_ref()
-                .is_some_and(|press| matches!(press.target(), modal::Target::Sidebar(..)))
+            && self.modal_press.as_ref().is_some_and(|press| {
+                use modal::Target::{Files, Sidebar};
+                matches!(press.target(), Sidebar(..) | Files(_))
+            })
         {
             self.modal_press = None;
         }
@@ -212,9 +233,19 @@ impl Host {
         }
     }
 
-    /// Show Files, on one of its lists when given. The filter, its text and
-    /// every scroll position survive from the last visit.
-    pub(super) fn open_sidebar(
+    /// Show one of the lists from a menu.
+    pub(super) fn open_section(
+        &mut self,
+        section: Section,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_sidebar(Some(section), true, window, cx);
+    }
+
+    /// Show Files, on one of its lists when a menu names it. The filter, its
+    /// text and every scroll position survive from the last visit.
+    fn open_sidebar(
         &mut self,
         section: Option<Section>,
         focus: bool,
@@ -225,7 +256,7 @@ impl Host {
         if let Some(section) = section {
             self.set_sidebar_section(section);
         }
-        self.sidebar.show();
+        self.sidebar.show(section.is_none());
         if focus || self.sheet_open() {
             self.press = None;
             self.end_input(window, cx);
@@ -248,13 +279,32 @@ impl Host {
         let inside = self.sheet_open() || self.sidebar_focused(window, cx);
         self.sidebar.close();
         if inside {
-            let files = self.button_focus(FILES_BUTTON, cx).clone();
-            window.focus(&files, cx);
+            self.focus_files(window, cx);
         }
         cx.notify();
     }
 
-    /// Return from a sheet to the document. A dock stays as it is.
+    fn focus_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let files = self.button_focus(FILES_BUTTON, cx).clone();
+        window.focus(&files, cx);
+    }
+
+    /// Escape or a press outside gives focus back to the button that opened
+    /// the sheet. A sheet opened from a menu returns to the document.
+    fn dismiss_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(to) = self.sidebar.dismiss() else {
+            return;
+        };
+        self.modal_press = None;
+        if to == Return::Files && self.sidebar_ready() {
+            self.focus_files(window, cx);
+        } else {
+            self.focus_screen(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Leave a sheet for the document. A dock stays as it is.
     pub(super) fn leave_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.sidebar.dismiss_sheet() {
             self.modal_press = None;
@@ -294,7 +344,7 @@ impl Host {
         if key == "escape" {
             if !event.is_held && !self.clear_sidebar_filter(window, cx) {
                 if self.sheet_open() {
-                    self.leave_sheet(window, cx);
+                    self.dismiss_sheet(window, cx);
                 } else {
                     self.focus_screen(window, cx);
                 }
@@ -352,12 +402,13 @@ impl Host {
             return face;
         }
         let focus = self.button_focus(FILES_BUTTON, cx).clone();
-        face.aria_expanded(open)
-            .track_focus(&focus)
-            .capture_any_mouse_down(|_, window, _| window.prevent_default())
-            .on_click(cx.listener(|host, event: &ClickEvent, window, cx| {
-                host.toggle_sidebar(event.is_keyboard(), window, cx);
-            }))
+        self.guarded_toggle(
+            face.aria_expanded(open),
+            modal::Target::Files(self.sidebar.epoch),
+            &focus,
+            cx,
+            Self::toggle_sidebar,
+        )
     }
 
     fn sidebar_control(
@@ -536,7 +587,7 @@ impl Host {
             .on_any_mouse_down(cx.listener(|host, event, window, cx| {
                 window.prevent_default();
                 controls::clear_focus_cues(host, event, window, cx);
-                host.leave_sheet(window, cx);
+                host.dismiss_sheet(window, cx);
                 cx.stop_propagation();
             }));
         root.capture_key_down(cx.listener(Self::sidebar_key))
@@ -589,7 +640,7 @@ mod tests {
             assert_eq!(sidebar.mode(), Mode::Hidden);
             for _ in 0..20 {
                 let epoch = sidebar.epoch();
-                sidebar.show();
+                sidebar.show(true);
                 assert_eq!(sidebar.mode(), mode);
                 // Each opening retires presses from the one before it.
                 assert!(sidebar.epoch() > epoch);
@@ -602,14 +653,14 @@ mod tests {
     #[test]
     fn a_narrower_window_keeps_files_only_while_it_is_in_use() {
         let mut idle = wide();
-        idle.show();
+        idle.show(true);
         assert!(idle.settle(false, false));
         assert_eq!(idle.mode(), Mode::Hidden);
         assert!(idle.settle(true, false));
         assert_eq!(idle.mode(), Mode::Dock);
 
         let mut used = wide();
-        used.show();
+        used.show(true);
         let epoch = used.epoch();
         assert!(used.settle(false, true));
         assert_eq!(used.mode(), Mode::Sheet);
@@ -629,7 +680,7 @@ mod tests {
     #[test]
     fn a_sheet_becomes_a_dock_once_and_redraws_retire_nothing() {
         let mut sidebar = Sidebar::default();
-        sidebar.show();
+        sidebar.show(true);
         assert_eq!(sidebar.mode(), Mode::Sheet);
         let epoch = sidebar.epoch();
         for focused in [true, false] {
@@ -645,6 +696,30 @@ mod tests {
     }
 
     #[test]
+    fn dismissing_a_sheet_returns_to_whatever_opened_it() {
+        for (from_button, to) in [(true, Return::Files), (false, Return::Document)] {
+            let mut sidebar = Sidebar::default();
+            sidebar.show(from_button);
+            assert_eq!(sidebar.dismiss(), Some(to));
+            // A second Escape or press has nothing left to dismiss.
+            assert_eq!(sidebar.dismiss(), None);
+
+            // A dock in use keeps its invoker when it becomes a sheet.
+            let mut sidebar = wide();
+            sidebar.show(from_button);
+            assert_eq!(sidebar.dismiss(), None);
+            sidebar.settle(false, true);
+            assert_eq!(sidebar.dismiss(), Some(to));
+        }
+        // The latest route decides.
+        let mut sidebar = Sidebar::default();
+        sidebar.show(true);
+        sidebar.dismiss();
+        sidebar.show(false);
+        assert_eq!(sidebar.dismiss(), Some(Return::Document));
+    }
+
+    #[test]
     fn only_a_dock_moves_the_document_pane() {
         let full = |client| Bounds {
             start: 0.,
@@ -657,7 +732,7 @@ mod tests {
             sidebar.close();
             sidebar.settle(fits, false);
             assert_eq!(sidebar.pane(client), full(client));
-            sidebar.show();
+            sidebar.show(true);
             let expected = Bounds {
                 start: start.unwrap_or_default(),
                 end: client,
@@ -695,7 +770,7 @@ mod tests {
         let mut sidebar = Sidebar::default();
         for step in 0..20 {
             sidebar.settle(step % 3 != 0, step % 2 == 0);
-            sidebar.show();
+            sidebar.show(true);
             let items = sessions.items().map(|(id, screen)| (id, screen.details()));
             list.replace(items, sessions.active_id());
             list.set_query(if step % 2 == 0 { "one" } else { "" });

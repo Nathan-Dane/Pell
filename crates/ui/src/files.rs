@@ -657,7 +657,7 @@ impl Host {
                     let view = presenter.present();
                     host.focus_document(&view, None, window, cx);
                 } else {
-                    host.focus_control(&host.focus, window, cx);
+                    host.focus_screen(window, cx);
                 }
             });
         });

@@ -31,6 +31,7 @@ use std::{
     cell::Cell,
     collections::HashMap,
     path::{Path, PathBuf},
+    rc::Rc,
 };
 use tab_list::{Around, Section, Surface};
 
@@ -68,6 +69,9 @@ pub(super) struct Tabs {
     /// The overflow menu and the sidebar each have their own live list.
     lists: tab_list::Lists,
     slots: tab_list::Slots,
+    /// The header's labels, prepared again only when a document changes.
+    seen: shell::OpenState,
+    shown: Rc<[Tab]>,
     /// Focus follows a tab's identity, so it survives a move.
     focus: HashMap<OpenId, FocusHandle>,
     gesture: reorder::Gesture,
@@ -107,13 +111,14 @@ impl Tabs {
 }
 
 impl Host {
-    fn shell_tabs(&self) -> Vec<Tab> {
-        shell::tabs(
-            self.sessions
-                .items()
-                .map(|(id, screen)| (id, screen.details())),
-            self.sessions.active_id(),
-        )
+    fn shell_tabs(&mut self) -> Rc<[Tab]> {
+        let active = self.sessions.active_id();
+        if self.tabs.seen.changed(self.sessions.items(), active) {
+            let items = self.sessions.items();
+            let tabs = shell::tabs(items.map(|(id, screen)| (id, screen.details())), active);
+            self.tabs.shown = tabs.into();
+        }
+        self.tabs.shown.clone()
     }
 
     pub(super) fn remember_current(&mut self) {
@@ -135,12 +140,7 @@ impl Host {
         self.file_lifecycle.dismiss();
         self.file_notice = None;
         self.remember_current();
-        match self.sessions.active() {
-            Screen::Example(_) => self.focus_editor(window, cx),
-            Screen::Inspection(_) => {
-                window.focus(self.button_focus(super::inspection::LISTING, cx), cx)
-            }
-        }
+        self.focus_screen(window, cx);
         cx.notify();
     }
 
@@ -291,11 +291,11 @@ impl Host {
         }
     }
 
+    /// Focus the text or listing itself, so its reading keys work at once.
     pub(super) fn focus_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.sessions.active(), Screen::Example(_)) {
-            self.focus_editor(window, cx);
-        } else {
-            window.focus(&self.focus, cx);
+        match reading_focus(self.sessions.active()) {
+            Some(listing) => window.focus(self.button_focus(listing, cx), cx),
+            None => self.focus_editor(window, cx),
         }
     }
 
@@ -645,7 +645,7 @@ impl Host {
         self.file_lifecycle.dismiss();
         match action {
             Action::Switch(id) => self.switch_tab(id, window, cx),
-            Action::Sidebar(section) => self.open_sidebar(Some(section), true, window, cx),
+            Action::Sidebar(section) => self.open_section(section, window, cx),
             Action::Control(id, intent) => {
                 self.activate(id, intent, window, cx);
                 if intent.is_document() {
@@ -1158,11 +1158,8 @@ impl Host {
         self.sync_tab_focus(cx);
         let tabs: Vec<(Tab, String)> = self
             .shell_tabs()
-            .into_iter()
-            .map(|tab| {
-                let title = tab_title(&tab);
-                (tab, title)
-            })
+            .iter()
+            .map(|tab| (tab.clone(), tab_title(tab)))
             .collect();
         let widths: Vec<f32> = tabs
             .iter()
@@ -1510,6 +1507,14 @@ fn overflow_width(window: &Window, tabs: usize) -> f32 {
     };
     // Focus borders and a pixel of rounding room on each side.
     title_width(window, widest) + 6.
+}
+
+/// The listing that takes a read-only file's keys. An editor has its own focus.
+fn reading_focus(screen: &Screen) -> Option<ControlId> {
+    match screen {
+        Screen::Example(_) => None,
+        Screen::Inspection(_) => Some(super::inspection::LISTING),
+    }
 }
 
 /// Recognize the Close tab shortcut. `Some(true)` runs it, while `Some(false)`
@@ -2036,6 +2041,15 @@ mod tests {
         tab.modified = true;
         assert_eq!(tab_title(&tab), clean);
         assert_ne!(text::tab_name(&clean, tab.modified), clean);
+    }
+
+    #[test]
+    fn leaving_files_focuses_the_listing_of_a_read_only_file() {
+        use pell_views::presentation::Inspection;
+        let reader = Screen::Inspection(Inspection::new(|_| unreachable!("focus reads nothing")));
+        // Page Down is handled there, not on the application root.
+        assert_eq!(reading_focus(&reader), Some(crate::inspection::LISTING));
+        assert_eq!(reading_focus(&untitled()), None);
     }
 
     fn untitled() -> Screen {

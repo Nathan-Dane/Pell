@@ -201,11 +201,15 @@ never takes focus from the text.
 
 The UI's `sidebar` module owns whether Files is hidden, docked or a sheet. Design's
 `placement::sidebar` decides which form fits. Every change of form starts a new
-epoch, which retires presses from the previous one. New, Open and row choices
+epoch, which retires pointer presses and held keys from the previous one. New, Open and row choices
 run the same host actions as the menus. A docked sidebar behind a menu or
 decision only paints, so the document does not move. A sheet makes the document
 inert like a menu does. Save conflicts, decisions and native pickers replace it.
-A finished Open cannot take focus from either form.
+A finished Open cannot take focus from either form. Dismissing a sheet returns to
+the button that opened it, or to the document after a menu route.
+
+The header and lists compare Views' `OpenState` on each frame. They project file
+details again only when a document, its order or its modified state changes.
 
 The shell projects tab labels and tree rows from supplied data. Listing
 and filter changes invalidate previous row targets. The tree is exercised

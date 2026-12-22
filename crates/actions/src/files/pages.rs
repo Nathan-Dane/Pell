@@ -1,4 +1,5 @@
 use pell_storage::inspection::{Failure, Reader as StorageReader, Span};
+use pell_storage::listing::ListedFile as StorageListedFile;
 use std::path::PathBuf;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -42,19 +43,45 @@ pub enum ReadError {
 /// One cursor per inspection. Open lazily on the background worker and
 /// keep the handle across pages so a changed source can be detected.
 pub struct PageReader {
-    path: PathBuf,
+    source: Source,
     reader: Option<StorageReader>,
+}
+
+enum Source {
+    Path(PathBuf),
+    /// An open file. Its path is never used to reach it again.
+    Pinned(StorageListedFile),
+}
+
+impl Source {
+    fn open(&self) -> Result<StorageReader, Failure> {
+        match self {
+            Self::Path(path) => StorageReader::open(path),
+            Self::Pinned(file) => file.reader(),
+        }
+    }
 }
 
 impl PageReader {
     pub fn new(path: PathBuf) -> Self {
-        Self { path, reader: None }
+        Self::from_source(Source::Path(path))
+    }
+
+    pub(crate) fn pinned(file: StorageListedFile) -> Self {
+        Self::from_source(Source::Pinned(file))
+    }
+
+    fn from_source(source: Source) -> Self {
+        Self {
+            source,
+            reader: None,
+        }
     }
 
     pub fn page(&mut self, index: u64) -> Result<SourcePage, ReadError> {
         let reader = match &mut self.reader {
             Some(reader) => reader,
-            slot => slot.insert(StorageReader::open(&self.path).map_err(classify)?),
+            slot => slot.insert(self.source.open().map_err(classify)?),
         };
         let page = reader.page(index).map_err(classify)?;
         let mut spans = Vec::new();

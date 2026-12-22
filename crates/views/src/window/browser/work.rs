@@ -1,8 +1,8 @@
 //! Jobs that must not run on the input thread: reading folders, sorting,
 //! filtering and releasing large listings.
-use super::{listing::Listing, path::FolderPath};
+use super::listing::Listing;
 use crate::presentation::sidebar::{BrowseError, EntryKind, RowKey};
-use pell_actions::browse::{BrowseFiles, BrowseRoot, FolderBatch, FolderReader};
+use pell_actions::browse::{BrowseFiles, BrowseRoot, FolderBatch, FolderReader, ListedFolder};
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -84,7 +84,7 @@ pub(super) struct Load {
 }
 
 pub(super) enum LoadSource {
-    Open(BrowseRoot, FolderPath),
+    Open(ListedFolder),
     Continue(FolderReader),
 }
 
@@ -139,7 +139,7 @@ fn read(
     }
     let reader = match source {
         LoadSource::Continue(reader) => reader,
-        LoadSource::Open(root, path) => match root.list(&path.components()) {
+        LoadSource::Open(folder) => match folder.list() {
             Ok(reader) => reader,
             Err(error) => return Step::Failed(error),
         },
@@ -314,7 +314,7 @@ impl Filter {
             let index = level.listing.index_at(level.position);
             level.position += 1;
             let key = level.listing.key(index);
-            let is_folder = level.listing.item(index).kind == EntryKind::Folder;
+            let is_folder = level.listing.item(index).kind() == EntryKind::Folder;
             let row = hits.len();
             hits.push(Hit {
                 folder: level.folder,

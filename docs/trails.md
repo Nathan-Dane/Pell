@@ -10,6 +10,7 @@ Read [AGENTS.md](../AGENTS.md) for workflow rules and
 | Wrong tab, heading, or startup file | [Window and tabs](#window-and-tabs) |
 | Unexpected read-only mode, raw bytes or format label | [Open and inspect](#open-and-inspect) |
 | Missing folder entries, followed links or a listing that looks complete too early | [List a folder](#list-a-folder) |
+| A listed file that is refused, or one that reads the wrong bytes | [Read a listed file](#read-a-listed-file) |
 | Lost folder rows, focus or filter matches, or a folder that never loads | [Browse a folder tree](#browse-a-folder-tree) |
 | Wrong caret, composition, selection or pasted text | [Input and clipboard](#input-and-clipboard) |
 | Undo, stale commands, corrupted chunks or retained memory | [Edits and history](#edits-and-history) |
@@ -120,7 +121,8 @@ are three different decisions.
 1. [Desktop](../apps/desktop/src/source.rs) supplies the extension hint.
    [PageReader](../crates/actions/src/files/pages.rs) maps [reader pages](../crates/storage/src/inspection/reader.rs)
    into text and raw spans. Check [page boundaries](../crates/storage/src/inspection.rs)
-   if bytes disappear at a seam.
+   if bytes disappear at a seam. A reader for a [listed file](#read-a-listed-file)
+   starts from an open handle instead of a path and pages the same way.
 2. [Inspection](../crates/views/src/presentation/inspection.rs) decides
    whether a complete editable copy is possible. In
    [Files::open_checked](../crates/views/src/presentation/files.rs), trace
@@ -160,6 +162,38 @@ for real folders, link loops, denied access and folders exchanged for links.
 On Windows run `cargo test --locked -p pell-file-metadata folder` for native
 record parsing and folder identity.
 
+## Read a listed file
+
+A listed file is opened from its checked folder and then read from that handle.
+The desktop does not call this code yet, and nothing here can write.
+
+1. [Actions](../crates/actions/src/browse.rs) issues a `ListedFile` only from an
+   entry reported as a file. If a row has no file, start at `ListedEntry::file`.
+   `ListedFile::open` joins the names for one request and translates the error.
+2. `Root::open_file` in [listing](../crates/storage/src/listing.rs) checks the root
+   and each folder again. [Unix](../crates/storage/src/listing/unix.rs) and
+   [Windows](../crates/storage/src/listing/windows.rs) then open the file from its
+   parent. Check these if a link is followed or a pipe blocks the open. On Windows
+   an `Unsupported` error can also mean that the volume has no
+   [full identifier](../crates/storage/metadata/src/windows/identity.rs).
+3. The [open file](../crates/storage/src/listing/file.rs) keeps the handle and
+   identity. [PinnedFile](../crates/actions/src/browse/pinned.rs) passes it on
+   without exposing storage. If a file stays open, look for a remaining pin or
+   reader.
+4. [PageReader](../crates/actions/src/files/pages.rs) starts a
+   [reader](../crates/storage/src/inspection/reader.rs) on that handle for its
+   first page. A reader that reported `Changed` keeps doing so. Take a new one
+   from the pin to retry.
+
+Run `cargo test --locked -p pell-storage --test listing activation` for swaps,
+links, special files, independent pages and release. The release check runs on Linux
+and Windows only. Run
+`cargo test --locked -p pell-actions --features test-support --test browse` for
+unlisted siblings, stale roots, exact bytes and retry. Without the feature, the
+scripted cases are left out. Run `cargo test --locked -p pell-actions --doc` to
+check that names and kinds cannot be altered. CI does not run that one. On Windows
+run `cargo test --locked -p pell-file-metadata identity` for full identifiers.
+
 ## Browse a folder tree
 
 Each window browses one picked folder. The model and its background jobs exist,
@@ -169,7 +203,9 @@ its own tests fill.
 
 1. [Actions](../crates/actions/src/browse.rs) hides storage behind `BrowseRoot`.
    Start here if an error has the wrong kind or a native name is refused.
-   `ListedFile` names a file for a later checked Open and permits nothing itself.
+   [ListedFolder](../crates/actions/src/browse/folder.rs) shares the names above it
+   and joins them for one listing. Start there if deep trees use too much memory.
+   A row's file follows [its own trail](#read-a-listed-file).
 2. [Browser](../crates/views/src/window/browser.rs) owns the picker, location,
    filter and job limits. If a folder never loads, check that the host delivers
    every reply, then follow `next_job`. If a late reply changes something, start
@@ -182,9 +218,10 @@ its own tests fill.
    takes one batch and `matches` applies the filter. The
    [row types](../crates/views/src/presentation/sidebar.rs) are what a view draws.
 
-Run `cargo test --locked -p pell-actions --test browse` for real folders, links and
-a replaced root. Run `cargo test --locked -p pell-views --test sidebar` for late
-replies, refresh, limits, filtering and keyboard movement in scripted folders. Run
+Run `cargo test --locked -p pell-actions --features test-support --test browse` for
+real folders, links, a replaced root and shared names in deep listings. Run
+`cargo test --locked -p pell-views --test sidebar` for late replies, refresh,
+limits, filtering, keyboard movement and the file behind a real row. Run
 `cargo test --locked -p pell-views --lib browser` for a very deep tree on a small
 stack and for a filter cancelled partway.
 

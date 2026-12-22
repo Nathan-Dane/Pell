@@ -2,10 +2,7 @@
 //! and a folder's options. They list only what works now.
 use super::{CONTROLS, FIRST_ITEM, Mode, SORT, Sidebar, control_id};
 use crate::{
-    Host, Palette, controls,
-    desktop::close_request,
-    files::{glyph::Glyph, reading_offset},
-    modal,
+    Host, Palette, controls, desktop::close_request, files::glyph::Glyph, modal,
     new_note::file_shortcut,
 };
 use gpui::{
@@ -190,22 +187,37 @@ fn caption_height(lines: usize, painted: f32) -> f32 {
     CAPTION_LINE + lines.saturating_sub(1) as f32 * painted
 }
 
-/// Shorten a caption that would push the menu past this height. It scrolls on
-/// its own, so the items below stay in view.
-fn fit_caption(parts: &[Part], row: f32, caption: f32, max_height: f32) -> f32 {
-    let room = max_height - height(parts, row, 0.);
-    caption.min(room.max(CAPTION_LINE))
+/// The whole lines in this height. Rounding can leave it just short of one.
+fn whole_lines(height: f32, painted: f32) -> f32 {
+    (height / painted + 0.01).floor()
 }
 
-/// Where a page key moves a caption that shows this much of itself. Pages share
-/// a line, so one cut at an edge is whole on the next page. Other keys, and a
-/// caption that fits, are left alone.
-fn page_caption(key: &str, offset: Pixels, shown: Pixels, limit: Pixels) -> Option<Pixels> {
-    if !matches!(key, "pageup" | "pagedown") || limit <= px(0.) {
+/// Shorten a caption that would push the menu past this height to the whole
+/// lines that fit. It scrolls on its own, so the items below stay in view.
+fn fit_caption(parts: &[Part], row: f32, caption: f32, painted: f32, max_height: f32) -> f32 {
+    let room = max_height - height(parts, row, 0.);
+    if caption <= room.max(CAPTION_LINE) {
+        return caption;
+    }
+    whole_lines(room, painted).max(1.) * painted
+}
+
+/// How far down a page key moves a caption that shows this much of itself and
+/// can move by `limit`. It stops at whole lines, also after the pointer stopped
+/// between two, and pages share a line. Other keys, and a caption that fits, are
+/// left alone.
+fn page_caption(key: &str, top: f32, shown: f32, limit: f32, painted: f32) -> Option<f32> {
+    if limit < painted / 2. {
         return None;
     }
-    let page = (shown - px(CAPTION_LINE.ceil())).max(shown / 2.);
-    reading_offset(key, offset, page, limit)
+    let page = (whole_lines(shown, painted) - 1.).max(1.);
+    let line = match key {
+        "pagedown" => whole_lines(top, painted) + page,
+        // The first line shown whole becomes the last.
+        "pageup" => (top / painted - 0.01).ceil() - page,
+        _ => return None,
+    };
+    Some((line * painted).clamp(0., limit))
 }
 
 /// Each part of a menu this wide, from the menu's own corner.
@@ -292,6 +304,26 @@ impl Popup {
             client,
             caption: ScrollHandle::new(),
         }
+    }
+
+    /// Turn a page of the caption. Any page key it takes shows the focus, also at
+    /// either end, because a pointer may have opened the menu.
+    fn turn_page(
+        &self,
+        key: &str,
+        shown: Pixels,
+        limit: Pixels,
+        painted: Pixels,
+        tab_navigation: &mut bool,
+    ) -> bool {
+        let top = -f32::from(self.caption.offset().y);
+        let next = page_caption(key, top, shown.into(), limit.into(), painted.into());
+        let Some(next) = next else {
+            return false;
+        };
+        self.caption.set_offset(point(px(0.), px(-next)));
+        *tab_navigation = true;
+        true
     }
 
     #[cfg(test)]
@@ -416,16 +448,10 @@ impl Host {
             return true;
         }
         // The item keeps the focus and stays in view while the name moves.
-        let caption = &popup.caption;
-        if !m.shift
-            && let Some(y) = page_caption(
-                &key.key,
-                caption.offset().y,
-                caption.bounds().size.height,
-                caption.max_offset().y,
-            )
-        {
-            caption.set_offset(point(px(0.), y));
+        let shown = popup.caption.bounds().size.height;
+        let limit = popup.caption.max_offset().y;
+        let painted = window.pixel_snap(px(CAPTION_LINE));
+        if !m.shift && popup.turn_page(&key.key, shown, limit, painted, &mut self.tab_navigation) {
             cx.notify();
             return true;
         }
@@ -479,8 +505,9 @@ impl Host {
         // Layout rounds the caption's width and line height to device pixels.
         let wrap = window.pixel_snap(px(caption_width(space.width)));
         let lines = caption_lines(window.text_system(), caption.clone(), run, wrap.into());
-        let tall = caption_height(lines, window.pixel_snap(px(CAPTION_LINE)).into());
-        let tall = fit_caption(parts, row, tall, space.max_height);
+        let painted = window.pixel_snap(px(CAPTION_LINE)).into();
+        let tall = caption_height(lines, painted);
+        let tall = fit_caption(parts, row, tall, painted, space.max_height);
         let place = browser::popup(client, popup.anchor, height(parts, row, tall));
         let label = popup.kind.label();
         let scroll = popup.caption.clone();
@@ -710,21 +737,37 @@ mod tests {
         }
     }
 
+    /// A caption line as painted at each supported scale.
+    fn painted_lines() -> [f32; 5] {
+        [1_f32, 1.25, 1.5, 1.75, 2.].map(|scale| (CAPTION_LINE * scale).round() / scale)
+    }
+
     #[test]
-    fn an_oversized_caption_leaves_its_items_in_view() {
+    fn an_oversized_caption_shows_whole_lines_and_leaves_its_items_in_view() {
         let anchor = Area {
             left: 238.,
             top: 300.,
             width: 26.,
             height: 30.,
         };
-        for row in [32., 36.] {
+        for (row, painted) in [32., 36.]
+            .into_iter()
+            .flat_map(|row| painted_lines().map(|painted| (row, painted)))
+        {
             let space = browser::popup((430., 390.), anchor, 0.);
-            let fit = |caption| fit_caption(FOLDER, row, caption, space.max_height);
-            assert_eq!(fit(caption_height(3, 17.)), caption_height(3, 17.));
-            let caption = fit(caption_height(60, 17.));
+            let fit = |lines| {
+                let caption = caption_height(lines, painted);
+                fit_caption(FOLDER, row, caption, painted, space.max_height)
+            };
+            // A caption that fits keeps its height.
+            assert_eq!(fit(1), CAPTION_LINE);
+            assert_eq!(fit(3), caption_height(3, painted));
+            let caption = fit(60);
+            let lines = caption / painted;
+            near(lines, lines.round());
             let tall = height(FOLDER, row, caption);
-            near(tall, space.max_height);
+            assert!(tall <= space.max_height + 0.01);
+            assert!(tall + painted > space.max_height, "one more line fits");
             let place = browser::popup((430., 390.), anchor, tall);
             assert_eq!(
                 (place.width, place.max_height),
@@ -735,43 +778,41 @@ mod tests {
             near(item.top + item.height + MENU_INSET, tall);
         }
         // Without any room it keeps one line, and the whole menu scrolls.
-        assert_eq!(fit_caption(FOLDER, 32., 500., 20.), CAPTION_LINE);
+        assert_eq!(fit_caption(FOLDER, 32., 500., 17., 20.), 17.);
     }
 
     #[test]
-    fn page_keys_reveal_every_line_of_an_oversized_caption() {
-        let line = 17.;
+    fn page_keys_stop_at_whole_lines_and_repeat_one() {
         let space = browser::popup((430., 390.), Popup::at_origin().anchor, 0.);
-        // 19 lines are the escaped name of a folder with 84 direction marks.
-        for lines in [19, 60] {
-            let text = lines as f32 * line;
-            let shown = fit_caption(FOLDER, 32., caption_height(lines, line), space.max_height);
-            near(shown, 259.);
-            let limit = text - shown;
-            let turn =
-                |key, offset| page_caption(key, px(offset), px(shown), px(limit)).map(f32::from);
-            let mut stops = vec![0.];
-            while let Some(offset) = turn("pagedown", stops[stops.len() - 1]) {
-                if offset == stops[stops.len() - 1] {
-                    break;
-                }
-                stops.push(offset);
+        for (lines, painted) in [18, 19, 60]
+            .into_iter()
+            .flat_map(|lines| painted_lines().map(|painted| (lines, painted)))
+        {
+            let caption = caption_height(lines, painted);
+            let shown = fit_caption(FOLDER, 32., caption, painted, space.max_height);
+            let limit = lines as f32 * painted - shown;
+            let page = (shown / painted).round() - 1.;
+            let turn = |key, top| page_caption(key, top, shown, limit, painted);
+            let mut top = 0.;
+            // One more press than it takes stays at the end.
+            for press in 1..=lines {
+                top = turn("pagedown", top).expect("a page down");
+                near(top, (press as f32 * page * painted).min(limit));
             }
-            near(stops[stops.len() - 1], -limit);
-            for index in 0..lines {
-                let top = index as f32 * line;
-                assert!(
-                    stops
-                        .iter()
-                        .any(|y| top + y >= -0.01 && top + line + y <= shown + 0.01),
-                    "line {index} of {lines}"
-                );
+            near(top, limit);
+            for press in 1..=lines {
+                top = turn("pageup", top).expect("a page up");
+                near(top, (limit - press as f32 * page * painted).max(0.));
             }
-            let mut offset = -limit;
-            for _ in &stops {
-                offset = turn("pageup", offset).expect("a page up");
-            }
-            assert_eq!(offset, 0.);
+            assert_eq!(top, 0.);
+            // The pointer can stop between two lines. The next page is aligned
+            // again and repeats a line that was whole.
+            let between = 1.5 * painted;
+            near(
+                turn("pagedown", between).expect("a page down"),
+                ((1. + page) * painted).min(limit),
+            );
+            assert_eq!(turn("pageup", between), Some(0.));
             // The items keep every other key.
             for key in [
                 "up", "down", "home", "end", "tab", "enter", "space", "escape",
@@ -779,9 +820,31 @@ mod tests {
                 assert_eq!(turn(key, 0.), None, "{key}");
             }
         }
-        for key in ["pageup", "pagedown"] {
-            assert_eq!(page_caption(key, px(0.), px(CAPTION_LINE), px(0.)), None);
+    }
+
+    #[test]
+    fn a_page_key_shows_the_focus_after_a_pointer_opened_the_menu() {
+        let menu = Popup::at_origin();
+        let press = |key: &str, limit: f32| {
+            let mut tab_navigation = false;
+            let used = menu.turn_page(key, px(255.), px(limit), px(17.), &mut tab_navigation);
+            assert_eq!(used, tab_navigation, "{key}");
+            used
+        };
+        // At the start, on the way and at the end.
+        for (key, offset) in [
+            ("pageup", 0.),
+            ("pagedown", -51.),
+            ("pagedown", -51.),
+            ("pageup", 0.),
+        ] {
+            assert!(press(key, 51.), "{key}");
+            assert_eq!(menu.caption.offset().y, px(offset), "{key}");
         }
+        // Neither another key nor a caption that fits takes it.
+        assert!(!press("a", 51.));
+        assert!(!press("pagedown", 0.));
+        assert_eq!(menu.caption.offset().y, px(0.));
     }
 
     #[test]

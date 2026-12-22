@@ -62,68 +62,192 @@ text in it if the picker leaves the window usable, then choose, cancel or fail
 the second. The text, composition and focus should stay put. Close during a
 composition, then choose New and compose again. Check Tab and Shift+Tab, a
 screen reader, dragging the window by its top edge, 430 × 390 px, full screen,
-and light, dark and high contrast. Dock Files at a custom width with a filter
+and light, dark and high contrast. Dock Files at a custom width with a search
 before closing the last tab. Both should return with the next note.
 
 For the Files sidebar, compose text with an input method and press Files with
 the pointer while the window is wide enough to dock. Focus stays in the note and
-the text is entered once. On some systems the press finishes the composition.
-If it changed the note, one Undo then reverses it. Replacing text with the same
+the text is entered once. On some systems the press finishes the composition. If
+it changed the note, one Undo then reverses it. Replacing text with the same
 text adds no Undo step. If the composition continues, finish it afterwards and
-check the same. In a narrow window, opening the sheet moves focus to the filter
+check the same. In a narrow window, opening the sheet moves focus to the search
 and cancels a composition the press did not finish. No composed text should
-reach the filter. Compose in the filter too, then press a row. A row that moves
-when the text is entered must not open a different file. Filter each list, scroll,
-then close and reopen Files and visit the overflow list. The filter and place
-should survive. Drag the window across 735 px with focus in the filter, on a
-row and in the note. Use Tab and Shift+Tab to move between the sidebar and the
-note, and check that they stay inside the sheet. Hold Enter on a Recent match,
-cross 735 px, then release. Nothing should open. Focus the last visible row
-and shorten the window. The whole row should stay visible, and scrolling away
-from it afterwards should hold. Resize the window with the sheet open, then
+reach the search. Compose in the search too, then press a folder. A row that
+moves when the text is entered must not open a different folder. Search, scroll,
+then close and reopen Files. The text and place should survive. Drag the window
+across 735 px with focus in the search, in the tree and in the note. Use Tab and
+Shift+Tab to move between the sidebar and the note. Over a sheet they should go
+round Files and the header and never stop in the note. Focus the last visible
+row and shorten the window. The whole row should stay visible, and scrolling
+away from it afterwards should hold. Resize the window with the sheet open, then
 close it and check that the text, caret and clicks still line up. Close the
-sheet with Escape and by pressing outside, opened from Files and from a menu,
-and check where focus returns. In a read-only file opened from a menu, try
-Page Down afterwards. Start a slow Open and type in the filter while it
-finishes. Change the file on disk and let a save fail with the sheet open.
-Undo afterwards to check that the note itself never changed.
+sheet with Escape from the tree and from a header button, and by pressing the
+note beside it. Focus should return to **Files**, and widening the window should
+not bring Files back. Start a slow Open and type in the search while it
+finishes. Change the file on disk and let a save fail with the sheet open. Undo
+afterwards to check that the note itself never changed.
 
 Compose in the note, then press the sidebar's edge and drag it. The press can
 finish the composition here too. The text should appear once, focus should stay
 in the note, and Escape during the drag should leave the text alone. If the
 composition continues, its candidate window should follow the text. Go down to
-210 px and check that the three list buttons stay on one row and the list does
-not jump. Press Escape, right-click, switch apps or release outside the window during a drag.
-Later moves should do nothing. Choose 420 px, narrow the window to 735 px, then
-click the edge without moving it. Widen the window and check that 420 px returns.
-At 210 px, also check that **New note** and **Open…** fit and that names have more
-room than folders. Point at long and duplicate names in all three lists and in
-the overflow menu. The tooltip should show the full name and path, and disappear
-when the tab closes. Then use the arrow keys in each list and in the overflow
-menu, with the pointer resting on another row. Only the focused row's hint should
-appear, after about half a second, and it should stay on screen near the window's
-edges. Move on quickly, scroll, switch apps, open a menu, cross 735 px and close
-the tab with its shortcut. No old hint should stay or return, and focus should
-move only where the key sent it. At 430 × 390 px, repeat with a file inside four
-folders with 200-character names, on the first, middle and last visible rows. The
-hint should stay in the window and off the focused row. Page Down and Page Up
-should reach the whole path without moving focus or the list. Try this at 125%
-scale too, near the end of a list of 200 tabs in the sheet and the overflow menu.
-Switch between 100% and 125% with that row focused at the top and the bottom. It
-should stay in view, and scrolling away from it afterwards should hold.
-Point at the same rows and at the tab. The tooltip should fit and show both ends of the path. With
-either hint open, switch to another app. It should disappear. With a screen
-reader, check that each row reads its full path once, after its name.
+210 px and check that the search and sort button stay on one row and the tree
+does not jump. Double-click the edge and check that it returns to 274 px from
+the left of the window. Repeat the drag and double click in the sheet at 430 ×
+390 px. Neither should close it, and Escape during a drag should only end the
+drag. Press Escape, right-click, switch apps or release outside the window
+during a drag. Later moves should do nothing. Choose 420 px, narrow the window
+to 735 px, then click the edge without moving it. Widen the window and check
+that 420 px returns. Narrow it again and press Right on the edge. It should stay
+at 330 px, then show 342 px in a wider window. With the edge at 330 px, check
+that the header, history and status fit in the note without touching.
 
-Fill a list past its height and scroll from end to end. The
-bar and edge lines should follow without moving rows or covering a focused row.
-Pressing the bar should not resize the sidebar or show the resize cursor. Tab to
-the edge and check that its focus line leaves the bar visible. Check the sidebar
-in light and dark, and hold a row down to check that its folder stays readable.
+Open **Open tabs**, **Recent** and **Unsaved tabs** from **All actions**, and
+from the arrow beside **+** or from **+** where they are offered. Recent joins
+**+** after a fourth file. Each list should stay under the button whose menu led
+to it, start with an empty filter and show its own message when it has no rows.
+Escape should close it in one press, even with text in the filter, and return
+focus to that button. Hold Enter on a Recent match, open another menu, then
+release. Nothing should open. Point at long and duplicate names in all three
+lists. The tooltip should show the full name and path, and disappear when the
+tab closes. Then use the arrow keys in each list, with the pointer resting on
+another row. Only the focused row's hint should appear, after about half a
+second, and it should stay on screen near the window's edges. Move on quickly,
+scroll, switch apps, open another menu and close the tab with its shortcut. No
+old hint should stay or return, and focus should move only where the key sent
+it. At 430 × 390 px, repeat with a file inside four folders with 200-character
+names, on the first, middle and last visible rows. The hint should stay in the
+window and off the focused row. Page Down and Page Up should reach the whole
+path without moving focus or the list. Try this at 125% scale too, near the end
+of a list of 200 tabs. Switch between 100% and 125% with that row focused at the
+top and the bottom. It should stay in view, and scrolling away from it
+afterwards should hold. Point at the same rows and at the tab. The tooltip
+should fit and show both ends of the path. With either hint open, switch to
+another app. It should disappear. With a screen reader, check that each row
+reads its full path once, after its name.
+
+Browse a folder with more entries than fit and scroll from end to end. The bar
+should show while the pointer is over the tree and follow without moving rows or
+covering a focused row. A short rest after scrolling should settle the tree on a
+whole row, also at 125% scale. Pressing the bar should not resize the sidebar or
+show the resize cursor. Point at the edge and Tab to it, and check that its line
+leaves the bar visible. Check the sidebar in light, dark and high contrast.
+
+Before a folder is chosen, press **Browse folders…** in Files. Cancel the
+picker, then choose a folder. Cancelling should change nothing. Open the picker
+again from **Sort and browse** and choose a second folder. The first should stay
+until the second is ready. **Previous location** and the folder's name should
+then appear above the search. Press the name and cancel the picker it opens.
+Repeat all of this from the keyboard. After choosing, focus should be in the
+tree. Compare the rows with the system's file manager, including hidden,
+duplicate-looking and very long names. Pressing a file, link or unavailable item
+should not open it or change a tab.
+
+From the search press Down to enter the tree. Up, Down, Home and End should move
+by row, Right and Left should open, enter, leave and close folders, and holding
+Enter or Space should act once. Press Shift+F10 on a folder, choose **Browse
+folder**, then go back with **Previous location**. The earlier place and open
+folders should return. Repeat with the pointer from a row's options. Escape
+should close the menu and return to the tree. In the search it should clear the
+text and stay, also when the field is already empty. From the tree or a button
+it should close Files, focus **Files** and keep the search text, in a dock too.
+With focus in the note beside a dock, it should leave Files open. Compose a name
+in the search and check that Escape, Enter and the arrow keys stay with the
+input method. Search for a name in an open folder and in one that has never been
+opened. Only loaded names should match.
+
+In a folder with at least 40 files, search for the last one, press Down, then
+choose **Clear search**. That should focus the search and show the top. Press Down.
+Focus should return to that file, in view at the end of the tree. Scroll away with
+the pointer. The tree should stay where you left it. Then open a folder inside
+another, close the outer one and search for a file in the inner one. Press Down
+until you reach the file and clear the search again. Down should now lead to the
+outer folder, in view and still closed.
+
+Open **Sort and browse**, then a folder's options. In each, try Ctrl+Tab,
+Ctrl+Shift+Tab, and the shortcuts for New, Open, Save and Close tab. Hold them
+too. The menu should stay open, with the same tab and text behind it. Tab,
+Shift+Tab, Up, Down, Home and End should stay in the menu. Escape should return
+to the button, or to the folder in the tree. A press outside should only close
+the menu, and resizing the window should close it as well. Close it and check
+that Ctrl+Tab switches tabs again.
+
+Name one folder with several long words, one with 200 letters and no space, and one
+with Japanese and emoji. Open the options of each at 100%, 125%, 150% and 200%
+scale. The whole name should wrap above **Browse folder** without a cut or an extra
+line, and the space below it should match that of a short name. Do this on the last
+visible row too, where the menu should move up and stay in the window. At 430 × 390
+px, use a name too long for the window, such as 84 right-to-left override marks
+(U+202E) followed by END. **Browse folder** should stay in view with its focus ring,
+and the name should scroll with the pointer. Before scrolling and after each page
+key no line should be cut, at any of those scales. Page Down should reach END,
+repeating a line from the page before, and Page Up should return to the start. Open
+the menu with the pointer and press either key, also at an end. The focus ring
+should appear. The focus should not move, and nothing behind the menu should scroll.
+Up, Down, Tab, Home and End should still act on the item. Scroll down, press Escape
+and open the menu again. It should show the start of the name. Enter should still
+browse the folder, also after paging. In a menu whose caption fits, the page keys
+should do nothing. A screen reader should be able to read the full name.
+
+Dock Files at 420 px, open a few folders, search, scroll and focus a row. Choose
+**Full sidebar** from **Sort and browse**. It should come second, between
+**Browse folders…** and the line above **Sort by**, with corners that point
+outwards. The panel should reach 14 px from each side and the bottom, stay below
+the header, and keep its rows, search and place. Focus should be on **Sort and
+browse**. The note behind it should not move, and neither typing nor a screen
+reader should reach it. Tab and Shift+Tab should go round Files and the header
+without stopping at an edge or in the note, and no resize cursor should appear.
+Its menu should now offer **Restore sidebar**, with corners that point inwards.
+Drag the window across 735 px and back while it is full. It should stay full and
+keep its place. Restore it on each side. The dock should return at 420 px where
+that fits, and otherwise the sheet.
+
+Go full in a wide window and press the margin beside the panel. Files should stay
+full. Press Escape in the tree. Files should close, focus its button and open at
+its usual width again. Go full once more, focus a header button and press Escape.
+Nothing should close. In a narrow window, that key and a press on the margin should
+both close Files, also when it is full. Go full from a dock, narrow the window,
+press Escape in the tree and widen the window. Files should stay closed.
+
+Cover the note in both widths, with the full sidebar and with a sheet. Press another
+tab once, then repeat with the current tab, Ctrl+Tab and a new note. The note should
+show beside the usual dock, or alone in a narrow window. Widening that window should
+not bring Files back. Press between two header buttons. Nothing should happen. Drag a
+tab to another place, once ending with Escape. Files should stay. With more tabs than
+fit, focus the last visible one while another is current and press Alt+Right. Focus
+should move to the arrow that lists every tab. Focus **File**, then **+**, and narrow
+the window until each folds away. Focus should move to **More**. Open **+**, **File**
+and **More**, then press Escape. The menu should open over Files and return to its
+button. Choose Undo from **More**. The note should show.
+
+Edit a note that has a file, cover it and press Ctrl+S or ⌘S. The file should be
+saved with Files still open, and focus should not move. Repeat with **Save** in the
+**File** menu, where focus should go to the search. Let a slow save fail. The message
+should be readable inside the full sidebar, below the tree. Save again with the file
+changed on disk. The comparison should take the full sidebar or sheet away. Save As,
+**Open…** and the first save of a new note should do the same when their picker opens.
+Repeat all of this at 430 × 390 px, in light, dark and high contrast, at 125% scale,
+in full screen and with a screen reader.
+
+Remove a folder, take away its permissions and disconnect its drive, then open
+it or reopen Files. The row or tree should give a reason and never look empty.
+Point at the failed row to read it. Restore access, then close and open the
+folder. Its entries should return. Do the same to the browsed folder and reopen
+Files. Its earlier rows should stay, with the reason in a message by the note.
+The message can disappear while the folder is read again. Pick a folder that
+cannot be opened. The current one should stay, and the message should clear on
+the next attempt. Let both fail together and check that both messages show, in a
+dock and in a sheet at 430 × 390 px. On a slow drive, typing in the note should
+stay smooth while a large folder loads. Close Files, choose another folder or
+close the window during the load. No old rows should return. The note must not
+become modified. With a screen reader, check that each row reads its name,
+level, place and whether it is open, and that match counts are announced.
 
 Tab to the edge and try Left, Right, Home, End and Enter, also with a screen
-reader. Narrow the window below 735 px from there. Focus should move to the
-filter. At 430 px, a failed save should stay readable beside the sheet.
+reader. Narrow the window below 735 px from there. Focus should stay on the
+edge, and Tab should go on to the header. At 430 × 390 px, a failed save should
+stay readable beside a sheet of the original width. Widen the sheet and check
+that the message moves inside it, below the tree, without covering the search.
 
 Press the document status at the lower right, then close its card with Escape
 and by pressing outside. The caret, selection and scroll position should not
@@ -160,12 +284,14 @@ between reads. These checks cannot detect every concurrent edit.
 On macOS put a high-contrast pattern behind the desktop window. Compare light
 and dark appearances. The background should look softly tinted, with no sharp
 detail from the pattern. macOS determines the blur strength. Scroll text
-behind the traffic lights and menus. It should stay hidden there. Check for
+behind the traffic lights. It should fade as it gets close, with no edge or
+rectangle, also in an inactive window. Repeat with a Hebrew or Arabic line and
+one that mixes directions. Check for
 one continuous tint behind the window buttons, including over a bright
-backdrop. Scroll a selection and a read-only listing past that corner. Check
-the adjacent text for a doubled seam, try the native buttons and drag the
-window. In gallery Note, scroll a task into the caption band and check that
-clicking its previous position cannot toggle it while hidden. In the
+backdrop. Scroll a selection and a read-only listing past that corner. Try
+the native buttons and drag the
+window. In gallery Note, scroll a task behind the buttons and check that
+clicking between them cannot toggle it. In the
 `--workspace` gallery at 430 × 390, choose Large and scroll about 75 points.
 Check that no text appears behind the traffic lights. In the
 editable text view, scroll a selection, ordinary text and emoji under the
@@ -173,6 +299,20 @@ header, history and status. Look for soft color moving with the ink and sharp
 controls above it. Check blank paper, the typing hint, marked text and caret.
 Switch tabs and resize with Files docked. Check for stale color or an offset.
 A long line or many distinct glyphs can trigger an opaque fallback.
+Open Files as a sheet over text, then let it fill a window of about
+1920 × 1080. Look for soft color behind sharp names, and open Sort to check
+that the face does not change. Open **+**, the tab list, **More**, File, the
+document status and a folder's options over scrolled text. The islands and Files
+must look the same before, during and after each menu. Compare the shadow at
+the edges and corners of islands, Files and menus. Dock Files over a bright and a dark backdrop.
+Check for a faint tint, an even face and a shadow only outside its edge.
+With Files docked, type a line longer than the window and scroll it sideways.
+Sharp text should show in the margin around Files and soft shapes behind it,
+also while you resize it. A press in that margin should do nothing, and
+scrolling there should move the text. Press Home and End and compose with an
+input method. The caret and candidates should stay beside Files. In
+Accessibility Inspector, the text's frame should start at the edge of Files. Open **+** and
+check that no sharp text shows through Files. Repeat with a read-only listing.
 Open a close decision on an edited note. Check the dimmed document, opaque
 dialog and text alignment, then cancel and keep typing.
 

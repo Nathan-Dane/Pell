@@ -140,6 +140,11 @@ impl Editor {
         self.drag = None;
     }
 
+    /// Whether the last painted text was scrolled away from its left edge.
+    pub(super) fn scrolled_sideways(&self) -> bool {
+        self.displayed_offset.x > px(0.)
+    }
+
     pub(super) fn reveal(&mut self) {
         self.track_caret = true;
     }
@@ -286,6 +291,11 @@ impl Editor {
                 editor
                     .aria_value(value.clone())
                     .a11y_synthetic_children(move |builder| {
+                        super::viewport::report_beside_dock(
+                            builder.parent_node(),
+                            insets.leading,
+                            scale,
+                        );
                         report_selection(
                             builder,
                             &value,
@@ -415,8 +425,10 @@ fn at(byte: usize) -> Anchor {
 }
 
 impl Host {
+    /// Focus the text, or Files while it covers the text.
     pub(super) fn focus_editor(&self, window: &mut Window, cx: &mut Context<Self>) {
-        self.focus_control(&self.editor.focus, window, cx);
+        let cover = self.cover_focus(cx);
+        self.focus_control(cover.as_ref().unwrap_or(&self.editor.focus), window, cx);
     }
 
     pub(super) fn end_input(&mut self, _: &mut Window, cx: &mut Context<Self>) {

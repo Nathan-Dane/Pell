@@ -2,16 +2,18 @@
 //! layer shared only with that render's shells. No source survives its closing canvas.
 use super::{
     Palette,
-    blur::{Blur, Output, Primitive},
-    color, contour, paint_shadow, recipe,
+    blur::{Blur, Limits, Output, Primitive},
+    color, docked_face, layers, paint_glass, paint_outside, recipe,
 };
-use crate::viewport::PaintArea;
 use gpui::{
-    App, BorderStyle, Bounds, Corners, Div, LineLayout, ParentElement, Pixels, Point, RenderImage,
-    Styled, Window, canvas, div, px, quad, transparent_black,
+    App, BorderStyle, Bounds, Canvas, Corners, Div, LineLayout, ParentElement, Pixels, Point,
+    RenderImage, Styled, Window, canvas, div, px, quad, transparent_black,
 };
-use pell_design::appearance::{Color, SurfaceRecipe, SurfaceRole};
+use pell_design::appearance::{Color, LocalSurface, SurfaceRecipe, SurfaceRole};
 use std::{cell::RefCell, rc::Rc, sync::Arc};
+
+mod reuse;
+use reuse::{Face, Request, Reuse};
 
 #[derive(Default)]
 pub(crate) struct Local {
@@ -22,6 +24,7 @@ pub(crate) struct Local {
 struct Cache {
     blur: Blur,
     images: Images,
+    reuse: Reuse,
 }
 
 impl Local {
@@ -33,7 +36,9 @@ impl Local {
     pub(crate) fn finish(&self, root: Div) -> Div {
         if self.layer.0.is_none() {
             if let Some(cache) = &self.cache {
-                cache.borrow_mut().images = Images::default();
+                let mut cache = cache.borrow_mut();
+                cache.images = Images::default();
+                cache.reuse = Reuse::default();
             }
             return root;
         }
@@ -57,6 +62,7 @@ impl Local {
             self.cache = Some(Rc::new(RefCell::new(Cache {
                 blur: Blur::new(text),
                 images: Images::default(),
+                reuse: Reuse::default(),
             })));
         }
         self.layer = Layer(self.cache.as_ref().map(|cache| {
@@ -76,6 +82,21 @@ struct Frame {
     source: RefCell<Coverage>,
 }
 
+impl Frame {
+    fn face(
+        &self,
+        bounds: Bounds<Pixels>,
+        local: Option<LocalSurface>,
+        p: Palette,
+        scale: f32,
+    ) -> Face {
+        let mut cache = self.cache.borrow_mut();
+        self.source
+            .borrow()
+            .face(&mut cache, bounds, local, p, scale)
+    }
+}
+
 enum Coverage {
     Pending,
     Complete(Source),
@@ -91,35 +112,49 @@ impl Coverage {
         };
     }
 
-    fn output(&self, blur: &mut Blur, bounds: Bounds<Pixels>, p: Palette, scale: f32) -> Output {
+    fn face(
+        &self,
+        cache: &mut Cache,
+        bounds: Bounds<Pixels>,
+        local: Option<LocalSurface>,
+        p: Palette,
+        scale: f32,
+    ) -> Face {
         let Self::Complete(source) = self else {
-            return Output::Opaque;
+            return Face::Opaque;
         };
-        let Some(local) = p.theme.local_island() else {
-            return Output::Opaque;
+        let Some(local) = local else {
+            return Face::Opaque;
         };
-        let Some(effect) = local.recipe.backdrop else {
-            return Output::Opaque;
+        let Some(backdrop) = local.recipe.backdrop else {
+            return Face::Opaque;
         };
         if scale != source.scale || scale != p.scale_factor {
-            return Output::Opaque;
+            return Face::Opaque;
         }
-        blur.render(
+        let request = Request {
             bounds,
-            source.clip,
             scale,
-            p.paper,
-            local.recipe.fill,
-            effect,
-            local.min_rgb,
-            local.max_rgb,
-            source.ink.iter().map(Ink::primitive),
-        )
+            paper: p.paper,
+            fill: local.recipe.fill,
+            backdrop,
+            limits: Limits {
+                low: local.min_rgb,
+                high: local.max_rgb,
+                gain: local.ink_gain,
+            },
+        };
+        let Cache {
+            blur,
+            images,
+            reuse,
+        } = cache;
+        reuse.face(blur, images, source, request)
     }
 }
 
 pub(crate) struct Source {
-    clip: PaintArea,
+    clip: Bounds<Pixels>,
     scale: f32,
     complete: bool,
     ink: Vec<Ink>,
@@ -145,11 +180,11 @@ impl Ink {
 }
 
 impl Source {
-    fn new(clip: PaintArea, scale: f32) -> Self {
+    fn new(clip: Bounds<Pixels>, scale: f32) -> Self {
         Self {
             clip,
             scale,
-            complete: !clip.bounds.is_empty(),
+            complete: !clip.is_empty(),
             ink: Vec::new(),
         }
     }
@@ -179,7 +214,7 @@ impl Source {
 }
 
 impl Layer {
-    pub(crate) fn record(&self, clip: PaintArea, scale: f32) -> Option<Source> {
+    pub(crate) fn record(&self, clip: Bounds<Pixels>, scale: f32) -> Option<Source> {
         self.0.as_ref().map(|_| Source::new(clip, scale))
     }
 
@@ -187,10 +222,13 @@ impl Layer {
         if let Some(frame) = &self.0 {
             let mut coverage = frame.source.borrow_mut();
             coverage.publish(source);
-            if matches!(*coverage, Coverage::Complete(_)) {
-                let mut cache = frame.cache.borrow_mut();
+            let mut cache = frame.cache.borrow_mut();
+            if let Coverage::Complete(source) = &*coverage {
                 cache.blur.begin_frame();
                 cache.images.used = 0;
+                cache.reuse.begin(source);
+            } else {
+                cache.reuse = Reuse::default();
             }
         }
     }
@@ -199,8 +237,14 @@ impl Layer {
         if let Some(frame) = &self.0 {
             let mut coverage = frame.source.borrow_mut();
             if !matches!(*coverage, Coverage::Closed) {
-                *coverage = Coverage::Closed;
                 let mut cache = frame.cache.borrow_mut();
+                if matches!(*coverage, Coverage::Complete(_)) {
+                    cache.reuse.end();
+                } else {
+                    // Nothing was published, so nothing vouches for the last frame.
+                    cache.reuse = Reuse::default();
+                }
+                *coverage = Coverage::Closed;
                 let used = cache.images.used;
                 cache.images.tiles.truncate(used);
             }
@@ -234,27 +278,91 @@ impl Layer {
     }
 
     pub(crate) fn shell(&self, p: Palette) -> Div {
-        let Some(frame) = self.0.clone() else {
-            return super::paint(div(), recipe(p, SurfaceRole::Island));
-        };
-        div().rounded(px(p.theme.shape.surface_radius)).child(
+        match self.backdrop(p, SurfaceRole::Island, p.theme.shape.surface_radius) {
+            Some(face) => div().rounded(px(p.theme.shape.surface_radius)).child(face),
+            None => super::paint(div(), recipe(p, SurfaceRole::Island)),
+        }
+    }
+
+    /// The face of a surface over the live editor, filling its parent. Mount it
+    /// outside any clip of the surface's own content, which would cut off its
+    /// shadow. Without a live layer, paint the opaque recipe instead.
+    /// The radius applies to every face the filter can choose.
+    pub(crate) fn backdrop(
+        &self,
+        p: Palette,
+        role: SurfaceRole,
+        radius: f32,
+    ) -> Option<Canvas<()>> {
+        let frame = self.0.clone()?;
+        let (opaque, local) = faces(p, role, radius);
+        Some(
             canvas(
                 |_, _, _| (),
                 move |bounds, (), window, _| {
-                    let mut cache = frame.cache.borrow_mut();
-                    let output = frame.source.borrow().output(
-                        &mut cache.blur,
-                        bounds,
-                        p,
-                        window.scale_factor(),
-                    );
-                    cache.face(p, bounds, output, window);
+                    let face = frame.face(bounds, local, p, window.scale_factor());
+                    paint(opaque, local, bounds, face, window);
                 },
             )
             .absolute()
             .inset_0(),
         )
     }
+
+    /// The face of a docked sidebar, mounted like [`Self::backdrop`]. It shows
+    /// the window's own blur until text scrolls beneath it, then the filtered
+    /// text. `covered` says whether text can be there when the filter cannot, and
+    /// is asked while painting. None means that the ordinary recipe applies.
+    pub(crate) fn dock(
+        &self,
+        p: Palette,
+        capabilities: pell_platform::MaterialCapabilities,
+        radius: f32,
+        covered: impl Fn(&App) -> bool + 'static,
+    ) -> Option<Canvas<()>> {
+        let glass = docked_face(p, capabilities, radius);
+        let frame = self.0.clone();
+        if glass.is_none() && frame.is_none() {
+            return None;
+        }
+        let (opaque, local) = faces(p, SurfaceRole::Space, radius);
+        Some(
+            canvas(
+                |_, _, _| (),
+                move |bounds, (), window, cx| {
+                    let face = frame.as_ref().map_or(Face::Opaque, |frame| {
+                        frame.face(bounds, local, p, window.scale_factor())
+                    });
+                    match glass.filter(|_| shows_window(&face, || covered(cx))) {
+                        Some(glass) => paint_glass(glass, bounds, window),
+                        None => paint(opaque, local, bounds, face, window),
+                    }
+                },
+            )
+            .absolute()
+            .inset_0(),
+        )
+    }
+}
+
+/// Whether a dock can show the window's own blur. Sharp text must never show
+/// through it, so without a filtered face it needs to know that none is there.
+fn shows_window(face: &Face, covered: impl FnOnce() -> bool) -> bool {
+    match face {
+        Face::Clear => true,
+        Face::Opaque => !covered(),
+        Face::Image { .. } => false,
+    }
+}
+
+fn faces(p: Palette, role: SurfaceRole, radius: f32) -> (SurfaceRecipe, Option<LocalSurface>) {
+    let mut opaque = recipe(p, role);
+    opaque.geometry.radius = radius;
+    let mut local = p.theme.local_surface(role);
+    if let Some(local) = &mut local {
+        local.recipe.geometry.radius = radius;
+    }
+    (opaque, local)
 }
 
 #[derive(Default)]
@@ -335,63 +443,74 @@ impl Images {
         self.used += 1;
         Some(self.tiles[slot].clone())
     }
+
+    /// Carry a tile that this frame repeats, without comparing its pixels.
+    fn keep(&mut self, image: &Arc<RenderImage>) {
+        let at = self.tiles.iter().position(|tile| Arc::ptr_eq(tile, image));
+        if let Some(at) = at.filter(|at| *at >= self.used) {
+            self.tiles.swap(self.used, at);
+            self.used += 1;
+        }
+    }
 }
 
-impl Cache {
-    fn face(&mut self, p: Palette, bounds: Bounds<Pixels>, output: Output, window: &mut Window) {
-        let opaque = recipe(p, SurfaceRole::Island);
-        let (face, image) = match output {
-            Output::Opaque => (opaque, None),
-            Output::Clear => (p.theme.blurred_surface(SurfaceRole::Island), None),
-            Output::Image {
+fn paint(
+    opaque: SurfaceRecipe,
+    local: Option<LocalSurface>,
+    bounds: Bounds<Pixels>,
+    output: Face,
+    window: &mut Window,
+) {
+    let (face, image) = match (output, local) {
+        (Face::Opaque, _) | (_, None) => (opaque, None),
+        (Face::Clear, Some(local)) => (
+            SurfaceRecipe {
+                fill: local.clear,
+                ..local.recipe
+            },
+            None,
+        ),
+        (
+            Face::Image {
                 width,
                 height,
-                bgra,
-            } => match (
-                p.theme.local_island(),
-                self.images.image(width, height, bgra),
-            ) {
-                (Some(local), Some(image)) => (
-                    local.recipe,
-                    Some((image, image_bounds(bounds, width, height))),
-                ),
-                _ => (opaque, None),
+                image,
             },
-        };
-        let corners = Corners::from(px(face.geometry.radius));
-        let shadows: Vec<_> = face
-            .shadow
-            .into_iter()
-            .chain(face.shadow_details.iter().copied())
-            .map(paint_shadow)
-            .chain(
-                face.border
-                    .map(|stroke| contour(stroke, face.border_placement, face.fill.alpha == 1.)),
-            )
-            .collect();
+            Some(local),
+        ) => (
+            local.recipe,
+            Some((image, image_bounds(bounds, width, height))),
+        ),
+    };
+    let corners = Corners::from(px(face.geometry.radius));
+    let shadows = layers(face, face.backdrop.is_none());
+    // Blank paper leaves an island translucent. A filtered image is opaque.
+    if image.is_none() && face.fill.alpha < 1. {
+        paint_outside(bounds, face.geometry.radius, &shadows, window);
+    } else {
         window.paint_drop_shadows(bounds, corners, &shadows);
-        let fallback = if image.is_some() {
-            opaque.fill
-        } else {
-            face.fill
-        };
-        let painted = image.is_some_and(|(image, full)| {
-            window
-                .paint_image(bounds, full, corners, image, 0, false)
-                .is_ok()
-        });
-        if !painted {
-            window.paint_quad(quad(
-                bounds,
-                corners,
-                color(fallback),
-                px(0.),
-                transparent_black(),
-                BorderStyle::default(),
-            ));
-        }
-        window.paint_inset_shadows(bounds, corners, &shadows);
     }
+    let fallback = if image.is_some() {
+        opaque.fill
+    } else {
+        face.fill
+    };
+    let painted = image.is_some_and(|(image, full)| {
+        window
+            .paint_image(bounds, full, corners, image, 0, false)
+            .is_ok()
+    });
+    if !painted {
+        window.paint_quad(quad(
+            bounds,
+            corners,
+            color(fallback),
+            px(0.),
+            transparent_black(),
+            BorderStyle::default(),
+        ));
+    }
+    window.paint_inset_shadows(bounds, corners, &shadows);
 }
 
 #[cfg(test)]
@@ -401,14 +520,48 @@ mod tests {
 
     fn source() -> Source {
         Source::new(
-            PaintArea::new(
-                Bounds::new(point(px(10.), px(12.)), size(px(100.), px(80.))),
-                px(0.),
-                px(0.),
-                2.,
-            ),
+            Bounds::new(point(px(10.), px(12.)), size(px(100.), px(80.))),
             2.,
         )
+    }
+
+    #[test]
+    fn every_face_keeps_the_radius_of_the_content_it_backs() {
+        use pell_design::{appearance::ColorScheme, placement::browser::PANEL_RADIUS};
+        for scheme in [ColorScheme::Light, ColorScheme::Dark] {
+            let p = Palette::for_scheme(scheme);
+            let (opaque, local) = faces(p, SurfaceRole::SpaceSheet, PANEL_RADIUS);
+            let local = local.expect("filtered sheet");
+            assert_eq!(opaque.geometry.radius, PANEL_RADIUS);
+            assert_eq!(local.recipe.geometry.radius, PANEL_RADIUS);
+            // Only the radius differs from the shared recipes.
+            let (island, filtered) = faces(p, SurfaceRole::Island, p.theme.shape.surface_radius);
+            assert_eq!(island, recipe(p, SurfaceRole::Island));
+            assert_eq!(filtered, p.theme.local_surface(SurfaceRole::Island));
+        }
+    }
+
+    #[test]
+    fn sharp_text_never_shows_through_a_dock() {
+        let filtered = || Face::Image {
+            width: 1,
+            height: 1,
+            image: Arc::new(RenderImage::new(Vec::<image::Frame>::new())),
+        };
+        for covered in [false, true] {
+            // A complete frame with no ink in reach needs no other answer.
+            assert!(shows_window(&Face::Clear, || panic!("asked")));
+            assert!(!shows_window(&filtered(), || covered));
+            assert_eq!(shows_window(&Face::Opaque, || covered), !covered);
+        }
+        let layer = Layer::default();
+        let p = Palette::for_scheme(pell_design::appearance::ColorScheme::Light);
+        let blurred = pell_platform::MaterialCapabilities {
+            window_blur: true,
+            local_blur: false,
+        };
+        assert!(layer.dock(p, blurred, 16., |_| false).is_some());
+        assert!(layer.dock(p, Default::default(), 16., |_| false).is_none());
     }
 
     #[test]
@@ -423,7 +576,7 @@ mod tests {
 
         let mut partial = source();
         for _ in 0..513 {
-            partial.rect(partial.clip.bounds, 0, 1.);
+            partial.rect(partial.clip, 0, 1.);
         }
         assert_eq!(partial.ink.len(), 512);
         let mut coverage = Coverage::Pending;
@@ -432,13 +585,65 @@ mod tests {
     }
 
     #[test]
+    fn only_a_completely_published_frame_can_vouch_for_the_next() {
+        let cache = Rc::new(RefCell::new(Cache {
+            blur: Blur::new(Arc::new(gpui::NoopTextSystem)),
+            images: Images::default(),
+            reuse: Reuse::default(),
+        }));
+        let p = Palette {
+            scale_factor: 2.,
+            ..Palette::for_scheme(pell_design::appearance::ColorScheme::Dark)
+        };
+        let ink = |source: &mut Source| source.rect(source.clip, 0xffffff, 1.);
+        let paint = |sources: Vec<Source>| {
+            let layer = Layer(Some(Rc::new(Frame {
+                cache: cache.clone(),
+                source: RefCell::new(Coverage::Pending),
+            })));
+            for source in sources {
+                layer.publish(source);
+            }
+            let bounds = Bounds::new(point(px(20.), px(20.)), size(px(60.), px(40.)));
+            let face = layer.0.as_ref().expect("frame").source.borrow().face(
+                &mut cache.borrow_mut(),
+                bounds,
+                p.theme.local_surface(SurfaceRole::Island),
+                p,
+                2.,
+            );
+            layer.close();
+            (face, cache.borrow().reuse.is_empty())
+        };
+        let full = || {
+            let mut source = source();
+            ink(&mut source);
+            source
+        };
+        let partial = || {
+            let mut source = source();
+            for _ in 0..513 {
+                ink(&mut source);
+            }
+            source
+        };
+        for broken in [vec![], vec![partial()], vec![full(), full()]] {
+            let (face, empty) = paint(vec![full()]);
+            assert!(matches!(face, Face::Image { .. }) && !empty);
+            // Missing, partial and repeated coverage show and keep nothing.
+            let (face, empty) = paint(broken);
+            assert!(matches!(face, Face::Opaque) && empty);
+        }
+    }
+
+    #[test]
     fn source_keeps_paint_order_and_shares_an_existing_row() {
         let mut source = source();
         let row = Arc::new(LineLayout::default());
-        let origin = source.clip.bounds.origin;
-        source.rect(source.clip.bounds, 0xff0000, 1.);
+        let origin = source.clip.origin;
+        source.rect(source.clip, 0xff0000, 1.);
         source.line(origin, px(24.), &row, 0);
-        source.rect(source.clip.bounds, 0x112233, 0.7);
+        source.rect(source.clip, 0x112233, 0.7);
         let [
             Ink::Rect(_, selection),
             Ink::Line(start, height, line, _),

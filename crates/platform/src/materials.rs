@@ -141,6 +141,14 @@ impl MaterialCapabilities {
 mod tests {
     use super::*;
 
+    /// The UI starts its filter only when this offers one.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn only_macos_offers_window_or_local_blur() {
+        let materials = WindowMaterials {};
+        assert_eq!(materials.capabilities(), MaterialCapabilities::default());
+    }
+
     #[test]
     fn busy_window_still_receives_the_next_preference_change() {
         use std::{

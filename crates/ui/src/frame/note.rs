@@ -29,7 +29,8 @@ fn note_page(insets: Insets) -> Div {
         .flex_col()
         .text_size(px(NOTE_SIZE))
         .line_height(px(NOTE_LINE_HEIGHT))
-        .px(insets.side)
+        .pl(insets.leading + insets.side)
+        .pr(insets.side)
         .pt(insets.start)
         .pb(insets.end)
 }
@@ -132,7 +133,7 @@ impl Host {
             .track_scroll(&scroll)
             .size_full()
             .overflow_hidden()
-            .child(crate::viewport::clip_note(note_page(insets).children(rows)))
+            .child(note_page(insets).children(rows))
     }
 
     pub(super) fn note(
@@ -197,7 +198,7 @@ impl Host {
             .track_scroll(&self.note_scroll)
             .size_full()
             .overflow_y_scroll()
-            .child(crate::viewport::clip_note(page))
+            .child(page)
     }
 }
 

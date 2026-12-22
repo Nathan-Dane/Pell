@@ -18,6 +18,7 @@ pub(super) struct Budget {
     pinned: HashSet<RenderGlyphParams>,
     pinned_bytes: usize,
     runs: usize,
+    scan: usize,
     visits: usize,
     misses: usize,
     pixels: usize,
@@ -33,10 +34,18 @@ impl Budget {
             queries: 256,
             pinned: HashSet::new(),
             pinned_bytes: 0,
-            runs: 512,
+            // Emoji and mixed scripts split one row into many short runs.
+            runs: 4096,
+            // The editor does not wrap, so a paragraph is one long row that
+            // mostly lies outside the window. Passing over a glyph costs about
+            // a nanosecond. Only those near a surface count as visits.
+            scan: 4 * 1024 * 1024,
             visits: 16_384,
-            misses: 128,
-            pixels: 192_000,
+            // Admission is all or nothing, so text with more distinct glyphs
+            // than this never warms the cache and its island stays opaque.
+            // Varied prose under a wide tab strip needs about 130.
+            misses: 256,
+            pixels: 384_000,
         }
     }
 
@@ -142,17 +151,31 @@ impl Cache {
         if !(1.0..=128.).contains(&em) {
             return None;
         }
+        // Every surface in a frame offers all visible rows to one shared budget.
+        // Leave out rows that cannot reach this one before charging for them.
+        // Allow a line of vertical offset within the row, plus the glyph itself.
+        let line = f32::from(height.max(layout.ascent + layout.descent)).max(em);
+        let above = f32::from(baseline) - line - grid.clip.bottom();
+        let below = grid.clip.top() - f32::from(baseline) - line;
+        let distance = above.max(below);
+        // Masks stop at 256 device pixels, so nothing taller is ever sampled.
+        if distance > (256. / scale).max(4. * em) {
+            return Some(());
+        }
         let dilation = self.text.glyph_dilation_for_color(super::super::color(ink));
-        // Paint order need not be monotonic. Reject oversized runs in constant time
-        // rather than binary searching by position or scanning a whole long line.
+        // Paint order need not be monotonic, so look at each position instead of
+        // searching. Reject oversized runs in constant time before the scan.
         budget.runs = budget.runs.checked_sub(layout.runs.len())?;
         for run in &layout.runs {
-            budget.visits = budget.visits.checked_sub(run.glyphs.len())?;
             let bbox = self
                 .text
                 .font_metrics(run.font_id)
                 .bounding_box(layout.font_size);
             let reach = bbox.size.map(|v| f32::from(v).max(em) + 2. / scale);
+            if distance > reach.height {
+                continue;
+            }
+            budget.scan = budget.scan.checked_sub(run.glyphs.len())?;
             for glyph in &run.glyphs {
                 let x = f32::from(origin.x + glyph.position.x);
                 let y = f32::from(baseline + glyph.position.y);
@@ -163,6 +186,7 @@ impl Cache {
                 {
                     continue;
                 }
+                budget.visits = budget.visits.checked_sub(1)?;
                 let emoji = glyph.is_emoji;
                 let (x, sx) = quantize(x * scale, if emoji { 1 } else { SUBPIXEL_VARIANTS_X });
                 let (y, sy) = quantize(y * scale, if emoji { 1 } else { SUBPIXEL_VARIANTS_Y });

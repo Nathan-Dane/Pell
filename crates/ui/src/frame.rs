@@ -4,7 +4,7 @@ mod notice;
 pub(super) mod status;
 
 pub(super) use super::viewport::{CLEAR, Insets};
-use super::viewport::{in_pane, mount, pane_bounds};
+use super::viewport::{beneath_dock, in_pane, mount, pane_bounds};
 use super::{Host, Icon, Palette, Screen, application, content_layer, island};
 use gpui::{
     AnyElement, Bounds, Context, Div, Pixels, Stateful, Window, point, prelude::*, px, size,
@@ -12,9 +12,9 @@ use gpui::{
 pub(super) use interaction::{AccessibleFocus, Press, document_button};
 pub(super) use note::NoteFocus;
 pub(super) use notice::FileNotice;
-use pell_design::placement;
 pub(super) use pell_design::placement::{GROUP, TOP};
 use pell_design::{CONTROL_HEIGHT, ISLAND_INSET};
+use pell_design::{appearance::SurfaceRole, placement};
 use pell_views::operations::{FileMenu, FileTarget};
 use pell_views::presentation::{Content, Control, Presentation};
 
@@ -26,18 +26,12 @@ fn document_insets(width: f32, has_view: bool, lower: placement::LowerLayout) ->
     insets.into()
 }
 
-fn caption_mask(
-    caption: pell_platform::Caption,
-    chrome: super::chrome::Chrome,
-    width: Pixels,
-) -> Option<Bounds<Pixels>> {
+/// Where a passive document must clear the native buttons. Text passes behind
+/// the macOS ones in every state, so it stays where it was.
+fn caption_mask(caption: pell_platform::Caption, width: Pixels) -> Option<Bounds<Pixels>> {
     use pell_platform::Caption;
     match caption {
-        Caption::System => None,
-        Caption::TrafficLights => Some(Bounds::new(
-            point(px(0.), px(0.)),
-            size(chrome.leading, chrome.depth),
-        )),
+        Caption::System | Caption::TrafficLights => None,
         Caption::Overlay { right, height } => Some(Bounds::new(
             point(width - right, px(0.)),
             size(right, height),
@@ -72,6 +66,7 @@ impl Host {
         &self,
         progress: Option<&'static str>,
     ) -> impl Iterator<Item = (&'static str, gpui::SharedString)> + use<> {
+        let [choice, listing] = self.folder_notices();
         [
             ("disk-warning", self.disk_warning().map(Into::into)),
             ("file-failure", self.file_failure.map(Into::into)),
@@ -80,6 +75,8 @@ impl Host {
                 self.file_notice.as_ref().map(FileNotice::full),
             ),
             ("file-hold", self.hold_feedback().map(Into::into)),
+            ("folder-choice", choice.map(Into::into)),
+            ("folder-listing", listing.map(Into::into)),
             ("file-progress", progress.map(Into::into)),
         ]
         .into_iter()
@@ -106,6 +103,22 @@ impl Host {
                 clear_top(bottom);
                 top = bottom + px(CLEAR);
                 notice
+            })
+            .collect()
+    }
+
+    /// The same messages in the normal flow of a surface this wide.
+    pub(super) fn listed_file_notices(
+        &self,
+        p: Palette,
+        width: f32,
+        progress: Option<&'static str>,
+        window: &Window,
+    ) -> Vec<Stateful<Div>> {
+        self.file_messages(progress)
+            .map(|(id, message)| {
+                let named = self.file_notice.as_ref().filter(|_| id == "other-file");
+                status::listed_notice(window, p, id, message, named, width)
             })
             .collect()
     }
@@ -164,14 +177,16 @@ impl Host {
             });
         // Only this direct, full-opacity editor path has complete paint coverage.
         // GPUI keeps inherited opacity private, so admit only this known ancestry.
-        // Overlays, paint-only documents and other renderers keep opaque shells.
+        // The Files sheet and every menu sit above the same path. Other renderers
+        // keep opaque shells.
+        let above = Above::top(
+            self.dialog.is_some() || self.file_lifecycle.review().is_some(),
+            !file_notices.is_empty(),
+            self.menu_open() || self.tabs.menu.is_some(),
+        );
         if lines.is_none()
-            && self.dialog.is_none()
-            && !self.modal_open()
-            && self.file_lifecycle.review().is_none()
-            && self.tabs.menu.is_none()
-            && file_notices.is_empty()
-            && p.theme.local_island().is_some()
+            && above.keeps_ink()
+            && p.theme.local_surface(SurfaceRole::Island).is_some()
             && let Some(materials) = &self.materials
         {
             self.local.enable(materials, cx);
@@ -198,10 +213,11 @@ impl Host {
             view.new_note.is_some() || destination.is_some(),
             lower,
         );
+        insets.leading = px(pane.start);
         insets.clear_top(obstruction);
         if let Some(dialog) = &self.dialog {
             // The mask stays in window coordinates, like the pane it is compared with.
-            let caption = caption_mask(self.caption, chrome, client.width);
+            let caption = caption_mask(self.caption, client.width);
             let body = if let Some(lines) = lines {
                 self.note_paint_only(
                     p,
@@ -224,10 +240,18 @@ impl Host {
             // Share the live frame's placement and clipping without mounting
             // focus handles, status nodes or commands beneath the decision.
             let root = content_layer("document-backdrop", p);
-            return (mount(root, in_pane(pane, body)), None, None);
+            return (mount(root, beneath_dock(pane, body)), None, None);
         }
+        // A sheet shows the file messages itself and covers the rest, which
+        // screen readers must not reach either.
+        let sheet = self.sheet_open();
         let body = if let Some(lines) = lines {
-            self.note(p, lines, insets, viewport.size, window, cx)
+            if sheet {
+                self.note_focus = None;
+                self.note_paint_only(p, lines, insets, None, viewport, Default::default())
+            } else {
+                self.note(p, lines, insets, viewport.size, window, cx)
+            }
         } else {
             self.note_focus = None;
             self.editor.render(
@@ -252,7 +276,7 @@ impl Host {
             .and_then(|item| item.activation)
             .filter(|&intent| {
                 self.files.is_some()
-                    && !self.modal_open()
+                    && !self.menu_open()
                     && !self.file_in_flight()
                     && self
                         .panel_commands(FileMenu::File, FileTarget::displayed(intent))
@@ -263,13 +287,11 @@ impl Host {
             self.file_button(p, file, menu, chrome, cx)
                 .into_any_element()
         });
-        // A sheet shows the file messages beside itself and covers the rest.
-        let sheet = self.sheet_open();
         let file_notices = if sheet { Vec::new() } else { file_notices };
-        let surface = in_pane(pane, body)
+        let controls = in_pane(pane)
             // Only the examples show this, where the pane fills the client.
-            .when_some(destination, |surface, item| {
-                surface.child(
+            .when_some(destination, |controls, item| {
+                controls.child(
                     island(p)
                         .absolute()
                         .top(px(TOP))
@@ -281,8 +303,8 @@ impl Host {
                         ),
                 )
             })
-            .when_some(lower.tools.filter(|_| !sheet), |surface, bounds| {
-                surface.child(
+            .when_some(lower.tools.filter(|_| !sheet), |controls, bounds| {
+                controls.child(
                     layer
                         .island(p)
                         .absolute()
@@ -299,13 +321,54 @@ impl Host {
             })
             .children(status_island.filter(|_| !sheet))
             .children(file_notices);
+        let surface = beneath_dock(pane, body).child(controls);
         (mount(root, surface), view.new_note, file)
+    }
+}
+
+/// What is open above the text view, by what it means for the shells there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Above {
+    Nothing,
+    Menu,
+    Notice,
+    Decision,
+}
+
+impl Above {
+    fn top(decision: bool, notice: bool, menu: bool) -> Self {
+        match (decision, notice, menu) {
+            (true, _, _) => Self::Decision,
+            (_, true, _) => Self::Notice,
+            (_, _, true) => Self::Menu,
+            _ => Self::Nothing,
+        }
+    }
+
+    /// Whether the text view still paints everything beneath its shells. A menu
+    /// has its own opaque card in front and adds nothing to that source, so the
+    /// shells behind it stay as they were. A decision paints another copy of the
+    /// document, and shells stay opaque beside a file notice.
+    fn keeps_ink(self) -> bool {
+        match self {
+            Self::Nothing | Self::Menu => true,
+            Self::Notice | Self::Decision => false,
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_menu_leaves_the_shells_behind_it_live() {
+        for menu in [false, true] {
+            assert!(Above::top(false, false, menu).keeps_ink());
+            assert!(!Above::top(true, false, menu).keeps_ink());
+            assert!(!Above::top(false, true, menu).keeps_ink());
+        }
+    }
 
     #[test]
     fn passive_clearance_translates_only_the_intersecting_content_column() {
@@ -389,18 +452,17 @@ mod tests {
 
     #[test]
     fn a_docked_backdrop_only_clears_captions_over_the_pane() {
-        use crate::chrome::Chrome;
         use pell_platform::Caption;
         use placement::panels;
 
         let client = px(1080.);
         let clearance = |caption, leading| {
             let pane = panels::fit(client.into(), 0., leading, None, panels::Side::Leading).editor;
-            let mask = caption_mask(caption, Chrome::layout(caption, client), client);
+            let mask = caption_mask(caption, client);
             passive_clearance(mask, pane_bounds(pane, px(720.)), px(16.), px(20.))
         };
-        // Traffic lights end at 90 px, before a docked pane starts.
-        assert_eq!(clearance(Caption::TrafficLights, None), px(32.));
+        // Text already passes behind the traffic lights, so it never moves.
+        assert_eq!(clearance(Caption::TrafficLights, None), px(0.));
         assert_eq!(clearance(Caption::TrafficLights, Some(252.)), px(0.));
         let buttons = Caption::Overlay {
             right: px(138.),

@@ -211,45 +211,84 @@ choosing its recipient. Actions matches the generation and original owner,
 then Views checks the receipt against that session. Inspection pages use
 their own tickets. The native kit owns focus, scroll and notice placement.
 
-The overflow menu and the Files sidebar each keep their own live list. A list
-holds its filter, sections, scroll positions and one focus target per open
-identity or recent path. The menu retires its list when it closes. The
-sidebar's list lasts as long as the window, so hiding it or visiting another
-menu keeps its filter and place. Mounting never replaces a list that is already
-there. Row slots are never reused in a window, and only a press on a list's own
-rows is cancelled when that list changes. A menu or sheet returns lost focus to
-the filter. A dock does so only for its own row or control, so a visible list
-never takes focus from the text. A row's tooltip and keyboard hint keep only its
-identity and look up the path each time they draw. Its accessible description
-uses the path that `OpenTabs` or `RecentFiles` prepares when a document changes.
-The last input decides which hint can show. A keyboard hint belongs to one focus
-move and one form of the surface, and only a visible row can paint it. It fits on
-one side of the row's painted bounds, measured in device pixels, and splits a
-longer path into pages, so only the lines on screen are shaped. Losing the
-active window ends it without waiting for a frame.
-`viewport::list_cue` paints the
-scroll position in the surface's inset, outside the rows and without input. The
-splitter's target and focus line start past it, so pressing the bar never resizes.
+The header menus show one live list at a time: open tabs, recent files or
+unsaved tabs. `Page::List` names it, and the list stays under the menu that led
+to it. Each visit starts a new list with an empty filter, its own scroll
+position and one focus target per open identity or recent path. The menu retires
+it when it closes. Row slots are never reused in a window, and only a press on
+the list's own rows is cancelled when that list changes. The menu returns lost
+focus to the filter. A row's tooltip and keyboard hint keep only its identity
+and look up the path each time they draw. Its accessible description uses the
+path that `OpenTabs` or `RecentFiles` prepares when a document changes. The last
+input decides which hint can show. A keyboard hint belongs to one focus move and
+one menu page, and only a visible row can paint it. It fits on one side of the
+row's painted bounds, measured in device pixels, and splits a longer path into
+pages, so only the lines on screen are shaped. Losing the active window ends it
+without waiting for a frame. `viewport::list_cue` paints the scroll position in
+the surface's inset, outside the rows and without input. The sidebar's splitter
+starts past it, so pressing the bar never resizes.
 
-The UI's `sidebar` module owns whether Files is hidden, docked or a sheet.
-Design's `placement::sidebar` decides which form fits and its `Space` surface
-role supplies the color, edge and shadow. An empty window draws no sidebar and
-leaves its form, width and list for the next document. Every change of form
-starts a new epoch, which retires pointer presses and held keys from the
-previous one. New, Open and row choices run the same host actions as the
-menus. A docked sidebar behind a menu or decision only paints, so the document
-does not move. A sheet makes the document inert like a menu does. Save
-conflicts, decisions and native pickers replace it. A finished Open cannot
-take focus from either form. Dismissing a sheet returns to the button that
-opened it, or to the document after a menu route.
+The UI's `sidebar` module owns whether Files is hidden, docked, a sheet or full.
+Design's `placement::browser` decides which form fits and places the panel, its
+edge and the document pane together, then everything inside the panel. Design's
+`Space` surface role supplies the color, edge and shadow, and `SpaceSheet` the
+color over the document. An empty window draws
+no sidebar and leaves its form, width, search and place for the next document.
+Every change of form starts a new epoch, which retires pointer presses, held
+keys and the open menu from the previous one. A sidebar behind a header menu, and
+a dock behind a decision, only paint, so nothing moves. Save conflicts, decisions
+and native file pickers replace a sheet. A direct Save does not. A finished Open
+cannot take focus from either form. A sheet returns lost focus to its search. A
+dock does so only for its own controls, so it never takes focus from the text.
 
-`sidebar::resize` changes the saved width by drag, key or accessibility action.
-Design's `Limits` clamp each request and refuse one that would not move the
-dock, so a window too narrow for the saved width never replaces it. The width
-belongs to the window and is not persisted. A drag remembers the client size and
-scale it was measured in. Any change to those or to the form ends it, as do
-Escape, another button, lost activation or a menu. The splitter follows the
-list's controls in focus order. When a dock folds, it hands focus to the filter.
+Covering the document is separate from holding the window. `modal_open` keeps
+input from the document under a menu, panel or sheet. `menu_open` is the narrower
+check for the header, so a sheet leaves its controls live. `control_blocked`
+chooses between them by intent. The backdrop goes between the document and the
+header. The covered document only paints, without focus or an accessible node,
+and focus meant for it goes to the search. `header_fallback` comes first: a tab
+that moves out of view passes focus to the overflow control, and a folded File or
+plus to More. Escape follows `escape`: it clears the
+search and stays, or closes Files from any other control in it. A sheet also
+closes from the header or by a press on the backdrop. Closing Files returns to its
+button. Leaving a sheet in a narrow window closes Files, so no dock returns when it
+widens. Only a dock that folded away by itself does.
+
+The full sidebar replaces a dock or a sheet and follows a sheet's rules for input
+and messages. `Placement::full` widens the panel and removes its edge, and leaves
+the document pane where it was. Neither that nor a resize changes the saved width.
+Crossing the docking width changes only what it restores to. A document, decision
+or picker takes it away, which leaves the dock in a wide window and closes Files in
+a narrow one. A press on its margin closes Files only in a narrow window. Hiding
+Files always ends it.
+
+`sidebar::tree` draws the window's [Browser](#one-browser-per-window) and passes
+on keys, presses and accessibility actions. It keeps only the search field, one
+focus handle for the whole tree and the scroll position. Files, links and
+unavailable items are drawn without an action. It runs every job on a background
+worker and delivers every reply. The search field and the browser's filter stay
+the same text, including when a new location empties the filter. A keyboard
+move, a row that moved or a new number of visible rows brings the focused row
+into view. Other redraws leave the scroll position alone.
+
+`sidebar::popup` owns the two menus inside Files, for sorting and browsing and
+for one folder. An open one takes input from everything behind it, including
+window and document shortcuts, and returns focus to the control or tree it
+opened from. It closes when the window changes size, when its folder leaves the
+tree or when another surface takes over.
+
+`sidebar::resize` changes the saved width of a dock or a sheet by drag, key or
+accessibility action. Each request starts from the visible edge and is saved
+within Design's limits, even if this window cannot show it. Narrowing the window
+only limits the visible width and keeps the saved one. The width belongs to the
+window and is not persisted. A drag remembers the client size and scale it was
+measured in. Any change to those or to the form ends it, as do Escape, another
+button, lost activation or a menu. Two uninterrupted clicks on the edge restore
+the default width on the second release. During a drag a shield blocks the other
+controls. The edge stays in front of it, so a quick second press still arrives
+before the next frame. The splitter follows the list's controls in focus order
+and keeps focus when a dock folds into an open sheet. A sheet that leaves too
+little room beside it holds the file messages itself.
 
 Document details is a page of the desktop menu. Views' `document_facts` supplies
 the counts, estimate and file facts, and the host adds its current file
@@ -304,8 +343,9 @@ captured revision and decision.
 ## Folder browsing
 
 Storage reads folders, Actions hides how, and Views owns what a window shows.
-The desktop does not draw this tree or open files from it yet. Actions can read a
-listed file, but no tab, Save or other write accepts one.
+The desktop's Files sidebar draws this tree and lists folders, but does not open
+files from it. Actions can read a listed file and tell which open item holds it. No
+tab, Save or other write accepts one, and nothing in the desktop asks for either.
 `Tree` in Views' `shell` module is separate. It filters rows supplied by its own
 tests and never reads a folder.
 
@@ -385,15 +425,47 @@ not a single child is refused there.
 `ListedFile` is not evidence that the file still exists. `ListedFile::open` starts
 from the root again through `Root::open_file` and returns a `PinnedFile`, which
 holds that file for reading. `same_file` compares two pins and only routes to an
-open item. It does not compare a pin with a tab opened through the picker. Each
-`reader` is an independent `PageReader` on the pinned file. After
-`ReadError::Changed`, take another reader from the pin to retry. Opening, reading
-and dropping the last holder can all block, so do them on a worker. A `PageReader`
-made from a path still opens that path as before.
+open item. [Held owners](#finding-who-holds-a-listed-file) also compares a pin
+with the disk version an open item holds. Each `reader` is an independent `PageReader` on the pinned file.
+After `ReadError::Changed`, take another reader from the pin to retry. Opening,
+reading and dropping the last holder can all block, so do them on a worker. A
+`PageReader` made from a path still opens that path as before.
 
 A pin's label, a row's label and a location's path are for display. Never open a
 file from one of them. There is no fallback to a path, and scripted folders in
 tests give files that always refuse to open.
+
+### Finding who holds a listed file
+
+`HeldOwner::find` in Actions compares a `PinnedFile` with the files that open items
+hold. The caller supplies them as pairs of an `OpenId` and a `HeldFile`, which is a
+`DiskVersion` or another pin. An item may supply several. For a version, Storage's
+`Version::same_listed` queries the identity of the open handle and compares it with
+the listed file's. On Windows that is the full 128-bit identifier. Names, paths and
+bytes play no part, so a renamed file still matches and an identical copy does not.
+
+| Outcome | What it means |
+| --- | --- |
+| `Unmatched` | Every supplied file was compared and none is the pinned one |
+| `One` | Only this item matched, and every comparison succeeded |
+| `Competing` | At least two items hold the file, whatever else failed |
+| `Unknown` | A comparison failed and no two items matched, so another owner may exist |
+
+The order of the items does not matter. Several matches from one item still count
+as one owner. A failed query is never read as a different file, so one match beside
+a failure stays `Unknown`. The scripted versions used in tests always fail this way.
+
+An inspection opened by path holds no file, so it has nothing to supply. The caller
+must account for it separately. `Unmatched` does not show that such an inspection
+shows another file, or that no item claims this one.
+
+No outcome admits a file to a tab, names a save destination or grants a write. A
+write still needs its own checked destination. This lookup is also separate from
+`Resolution`, which starts from a selected path. The answer describes the supplied
+files at the time of the call, so compare again if the open items change.
+
+Both calls query open handles and can block. Run them on a worker, never on the
+input thread.
 
 ### One browser per window
 
@@ -481,13 +553,32 @@ one bounded glyph and image cache per window. Each live editor render gives
 its shells a fresh shared layer. Only the canvas that adopts the current source
 frame can publish its clipped paint list. The last canvas closes that layer.
 No document bytes or revision state enter the filter.
+The cache can repeat the last frame's faces when its paint list, coverage and
+every surface request match exactly. It remembers positions, colors and weak
+references to shaped rows, never their text. A frame that was missing, partial
+or opaque anywhere is not repeated.
 
 The kit filters glyph coverage and solid fills over the theme’s paper color.
 This approximates the unseen window background under ink without sampling
-the screen. Blank areas use Design’s protected translucent island tint.
+the screen. Blank areas under islands use Design’s protected translucent tint.
+The Files sheet and full sidebar use the same layer with their own tint and
+limits. Their face sits beside the panel, outside its clip, and blank areas are
+opaque. Large surfaces are sampled more coarsely within the same work limits.
+`Layer::dock` chooses a dock's face while it paints. Without text in reach it is
+a translucent tint over the window's own. Text scrolled beneath it is filtered
+like an island's. When the filter is
+unavailable the dock turns opaque only if the document is scrolled sideways, so
+sharp text never shows through it.
 Missing, partial, replayed or over-budget input uses opaque faces. Only the
 full-opacity desktop text path participates. Menus, dialog cards and Windows
-caption masks stay opaque. The gallery and other platforms keep an opaque window.
+caption masks stay opaque. A menu paints its card in front of the same text path,
+so the shells behind it keep filtering that text. `Above::keeps_ink` in the frame
+decides this. A decision or file notice turns the shells opaque.
+The gallery and other platforms keep an opaque window.
+
+Design gives every floating surface one pair of drop shadows. Decisions add a
+deeper one. GPUI paints a drop shadow beneath the whole shape, so
+`surfaces::paint_outside` keeps it out from under translucent faces.
 
 Run `cargo run --locked -p pell-gallery -- --source` and switch to Note.
 At minimum window size, toggle one task and use the keyboard to undo it.
@@ -522,12 +613,17 @@ native caption targets above every screen, including confirmation dialogs.
 
 A log, table or code view can supply a different renderer in that same slot.
 `Host::document_pane` gives the document's horizontal bounds in the window.
-It fills the client until the Files sidebar docks. A sheet does not change it. `viewport::in_pane` clips the renderer,
-history, status and notices to those bounds and is the only place that adds the
-offset. Size its children from the pane width and place them from its left edge.
-The editor reads its canvas bounds, which already include the offset, for paint,
-hit testing, accessible positions and input coordinates. The header, menus,
-decisions and native caption exclusions use window coordinates. Only the tab
+It fills the client until the Files sidebar docks. A sheet does not change it.
+`viewport::in_pane` clips history, status and notices to those bounds and adds
+their offset. Size its children from the pane width and place them from its left
+edge. The renderer always spans the window. `viewport::beneath_dock` mounts it and
+keeps presses out of the margin around a dock, while `Insets::leading` moves its
+content clear of the dock. The editor paints across its whole canvas, but reveals
+the caret, answers presses and reports accessible and input positions only in
+`Layout::content_bounds`, beside the dock. The editor and the read-only listing are
+elements as wide as the window, so `viewport::report_beside_dock` starts their
+accessible frames at the dock's edge. The header, menus, decisions and native
+caption exclusions use window coordinates. Only the tab
 strip follows the pane, by centering on it.
 
 Include overlay clearance in the scroll extent so the first and
@@ -536,11 +632,13 @@ bytes, history and command validation in the existing session layers.
 
 ### Native caption overlays
 
-The kit mounts every renderer across its pane. On macOS a transparent hit
-shield leaves the root tint continuous behind the traffic lights. Editor
-paint, local filtering and inspection text use disjoint regions below and
-beside the buttons. The gallery Note page clips both task hits and paint
-below the caption when the page overlaps it. The opaque workspace gallery
+The kit mounts every renderer across the window. On macOS a transparent hit
+shield leaves the root tint continuous behind the traffic lights and keeps
+presses from whatever scrolls there. No renderer clips itself around the
+buttons. `viewport::ButtonFade` dims each editor glyph by its distance from
+them. It follows the place on screen, not the byte order, so right-to-left and
+mixed rows dim alike and no glyph moves. Color emoji, inspection and the gallery Note page pass behind at full
+strength. The opaque workspace gallery
 uses its own scroller and retains a filled shield behind the buttons.
 Scroll geometry stays unchanged.
 On Windows the platform asks AppWindow to extend the client and draws no buttons.

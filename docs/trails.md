@@ -11,6 +11,7 @@ Read [AGENTS.md](../AGENTS.md) for workflow rules and
 | Unexpected read-only mode, raw bytes or format label | [Open and inspect](#open-and-inspect) |
 | Missing folder entries, followed links or a listing that looks complete too early | [List a folder](#list-a-folder) |
 | A listed file that is refused, or one that reads the wrong bytes | [Read a listed file](#read-a-listed-file) |
+| A listed file matched to the wrong open item, or to none | [Match a listed file to an open item](#match-a-listed-file-to-an-open-item) |
 | Lost folder rows, focus or filter matches, or a folder that never loads | [Browse a folder tree](#browse-a-folder-tree) |
 | Wrong caret, composition, selection or pasted text | [Input and clipboard](#input-and-clipboard) |
 | Undo, stale commands, corrupted chunks or retained memory | [Edits and history](#edits-and-history) |
@@ -66,17 +67,30 @@ history and viewport without accepting input meant for the previous tab.
 5. [Shell projections](../crates/views/src/presentation/shell.rs) qualify duplicate
    tab names and filter supplied listings. Run
    `cargo test -p pell-views --lib presentation::shell` for names and stale row targets.
-   `OpenTabs` there owns the filter and locations in the open tab list. The
-   [tab list](../crates/ui/src/desktop/tab_list.rs) keeps one focus target for each
-   `OpenId` or recent path. The overflow menu and the sidebar own separate lists.
-   If focus lands in the filter instead of the text, start at `takes_lost_focus`. Run
+   `OpenTabs` there owns the filter and locations in the open tab list, and
+   `RecentFiles` those of recent files. The
+   [header list](../crates/ui/src/desktop/tab_list.rs) shows open tabs, recent
+   files or unsaved tabs, and keeps one focus target for each `OpenId` or recent
+   path. `Page::List` in the [desktop host](../crates/ui/src/desktop.rs) opens it.
+   If it opens under the wrong button, start at `Trigger::new` there. Run
    `cargo test -p pell-views --test open_tabs` for matching and identity, then
-   `cargo test -p pell-ui --lib tab_list` for keyboard order, lost focus, presses and list height.
+   `cargo test -p pell-ui --lib tab_list` for keyboard order, lost focus, presses
+   and list height.
    The [sidebar](../crates/ui/src/sidebar.rs) decides between a dock and a sheet
-   from [its placement](../crates/design/src/placement/sidebar.rs). Run
-   `cargo test -p pell-design placement::sidebar` for breakpoints and limits, and
-   `cargo test -p pell-ui --lib sidebar` for transitions and stale presses.
-   If a drag sticks or loses the chosen width, start at
+   from [its placement](../crates/design/src/placement/browser.rs). If focus
+   lands in its search instead of the text, start at `takes_lost_focus`. If it
+   leaves a header control that folded or moved out of view, start at `stand_in` in
+   the [desktop host](../crates/ui/src/desktop.rs). Run
+   `cargo test -p pell-design placement::browser` for breakpoints and limits,
+   and `cargo test -p pell-ui --lib sidebar` for transitions and stale presses.
+   What it lists follows [another trail](#browse-a-folder-tree).
+   If the full sidebar restores to the wrong form or survives closing Files, start
+   at `toggle_full` and `settle` there. `Placement::full` sets its bounds.
+   If the header stops working over Files, or the covered document takes input, start
+   at `control_blocked` and `sidebar_backdrop`. If Escape closes too much or too
+   little, start at `escape`. If a dock returns after a sheet closes, start at
+   `dismiss_sheet`.
+   If a drag sticks, a double-click misses or the chosen width is lost, start at
    [resize](../crates/ui/src/sidebar/resize.rs) and add `::resize` to that filter.
    If a row's tooltip or keyboard hint is wrong, start at `row_hint` and `KeyHint`
    in [hint](../crates/ui/src/desktop/tab_list/hint.rs) and add `::hint` to the
@@ -84,7 +98,7 @@ history and viewport without accepting input meant for the previous tab.
    its wrapping and the pointer's shorter form, start at `hint_lines` in
    [icon](../crates/ui/src/icon.rs) and run `cargo test -p pell-ui --lib tooltip`.
    The spoken path is `full_path` in `OpenTabs` and `RecentFiles`. For the
-   scroll bar and edge lines, start at `list_cue` in
+   scroll bar, start at `list_cue` in
    [viewport](../crates/ui/src/viewport.rs) and run `cargo test -p pell-ui --lib list_`.
    Then follow the manual steps in [Contributing](../CONTRIBUTING.md).
 
@@ -140,8 +154,8 @@ a scalar crossing a read boundary and a file one byte over the limit.
 ## List a folder
 
 Reading one level of a real folder is separate from the
-[tree](#browse-a-folder-tree) built from it. The desktop does not call this code
-yet.
+[tree](#browse-a-folder-tree) built from it. The desktop's Files sidebar reaches
+this code only through that tree.
 
 1. [Listing](../crates/storage/src/listing.rs) starts from a `Root`, the
    location the user chose. If an unchanged folder is refused, start at
@@ -165,7 +179,7 @@ record parsing and folder identity.
 ## Read a listed file
 
 A listed file is opened from its checked folder and then read from that handle.
-The desktop does not call this code yet, and nothing here can write.
+The desktop does not call this code, and nothing here can write.
 
 1. [Actions](../crates/actions/src/browse.rs) issues a `ListedFile` only from an
    entry reported as a file. If a row has no file, start at `ListedEntry::file`.
@@ -182,8 +196,7 @@ The desktop does not call this code yet, and nothing here can write.
    reader.
 4. [PageReader](../crates/actions/src/files/pages.rs) starts a
    [reader](../crates/storage/src/inspection/reader.rs) on that handle for its
-   first page. A reader that reported `Changed` keeps doing so. Take a new one
-   from the pin to retry.
+   first page. After `Changed`, retry with a new reader from the pin.
 
 Run `cargo test --locked -p pell-storage --test listing activation` for swaps,
 links, special files, independent pages and release. The release check runs on Linux
@@ -194,10 +207,38 @@ scripted cases are left out. Run `cargo test --locked -p pell-actions --doc` to
 check that names and kinds cannot be altered. CI does not run that one. On Windows
 run `cargo test --locked -p pell-file-metadata identity` for full identifiers.
 
+## Match a listed file to an open item
+
+This compares files that are already open. It never opens a tab or permits a write,
+and the desktop does not call it. The outcomes are in
+[architecture](architecture.md#finding-who-holds-a-listed-file).
+
+1. [Owners](../crates/actions/src/files/owners.rs) holds `HeldOwner::find`. If the
+   wrong item wins, check which `OpenId` the caller paired with each file. If the
+   outcome is `Unknown`, a comparison failed, even if another matched.
+   `Competing` needs two different items.
+2. `DiskVersion::same_listed` in [files](../crates/actions/src/files.rs) passes on a
+   held version. A scripted one has no file and always gives an error.
+3. `Version::same_listed` in [save](../crates/storage/src/save.rs) asks
+   `matches_handle` in the [open file](../crates/storage/src/listing/file.rs) to
+   query the version's handle. Start there if a renamed file stops matching or a
+   replacement with the same name does.
+4. If the outcome is `Unmatched` while the file is on screen, look for an
+   inspection opened by path. It holds no file, so the caller must account for it.
+
+`find` and `same_listed` query open handles and can block. If the window stalls, check
+that they run on a worker.
+
+Run `cargo test --locked -p pell-actions --test browse held` for renames, identical
+copies, order and competing items. Add `--features test-support` and use the filter
+`evidence` for comparisons that fail. Without the feature that test is left out. Run
+`cargo test --locked -p pell-storage --test listing activation::a_held_version` for
+a held version after both names were replaced.
+
 ## Browse a folder tree
 
-Each window browses one picked folder. The model and its background jobs exist,
-but the desktop does not show the tree or open files from it yet. `Tree` in
+Each window browses one picked folder in its Files sidebar. The sidebar lists
+folders and does not open files. `Tree` in
 [shell](../crates/views/src/presentation/shell.rs) is a different model that only
 its own tests fill.
 
@@ -217,6 +258,22 @@ its own tests fill.
 4. [Work](../crates/views/src/window/browser/work.rs) runs on a worker. `read`
    takes one batch and `matches` applies the filter. The
    [row types](../crates/views/src/presentation/sidebar.rs) are what a view draws.
+5. [The tree in the kit](../crates/ui/src/sidebar/tree.rs) draws the rows, handles
+   their keys and runs the jobs. If a reply is lost, start at `run_browser` and
+   `deliver_browse`. If the focused row is out of view, start at `hold_row`, or at
+   `apply_filter` after a search. If a message is missing, start at `empty_message`
+   for the tree and `folder_notices` for the document.
+6. [Its menus](../crates/ui/src/sidebar/popup.rs) list Sort and browse and a
+   folder's options. If a menu stays open too long, start at `settle_popup`. If a
+   shortcut acts behind one, start at `reaches_window`. If its rows, rule or
+   caption are misplaced, start at `layout`, or at `caption_lines` when a long
+   folder name wraps. A press that reaches the
+   wrong row starts at `Target` in [modal](../crates/ui/src/modal.rs).
+
+Run `cargo test --locked -p pell-ui --lib sidebar::tree` for rows, messages, focus and
+the search over real folders, and `cargo test --locked -p pell-ui --lib sidebar::popup`
+for menu items and keys. Follow the manual steps in
+[Contributing](../CONTRIBUTING.md) for focus and scrolling in a window.
 
 Run `cargo test --locked -p pell-actions --features test-support --test browse` for
 real folders, links, a replaced root and shared names in deep listings. Run
@@ -339,10 +396,12 @@ and handles input. Platform supplies native capabilities.
    [platform](../crates/platform/src/lib.rs) to the
    [Windows bridge](../crates/platform/windows/src/lib.rs).
    If text, history, status or notices drift apart sideways, check that
-   `document_pane` supplied the width and that only `in_pane` added the offset.
+   `document_pane` supplied the width, that `in_pane` moved the controls and that
+   `Insets::leading` moved the text by the same amount.
    Run `cargo test --locked -p pell-ui --lib` with the `docked` filter to place
    the same controls in full and offset panes. Then use `shift_once`, which
-   compares editor layouts of equal width at different origins.
+   compares editor layouts with and without a dock, and `beneath_a_dock` for
+   scrolling, presses and the caret. `beside_a_dock` checks accessible frames.
 2. For caret or row drift follow [layout](../crates/ui/src/editor/layout.rs)
    through [splice](../crates/ui/src/editor/layout/splice.rs),
    [row blocks](../crates/ui/src/editor/layout/blocks.rs) and
@@ -364,12 +423,20 @@ through the [host](../crates/ui/src/lib.rs) to [surface recipes](../crates/ui/sr
 Check `cargo test --locked -p pell-platform --lib materials` for preference
 changes and `cargo test --locked -p pell-ui --lib only_the_window_root` for
 the tint and opaque masks. For macOS traffic lights compare the transparent
-[hit shield](../crates/ui/src/chrome.rs) with the [paint regions](../crates/ui/src/viewport.rs).
-Run `cargo test --locked -p pell-ui --lib traffic_light`. For the editor islands follow [live paint](../crates/ui/src/editor/layout.rs)
+[hit shield](../crates/ui/src/chrome.rs) with `ButtonFade` in the
+[viewport](../crates/ui/src/viewport.rs), which dims text near them. The
+editor places those glyphs itself in `dimmed_glyphs`.
+Run `cargo test --locked -p pell-ui --lib window_buttons` and `traffic_light`. For the editor islands follow [live paint](../crates/ui/src/editor/layout.rs)
 through [local surfaces](../crates/ui/src/surfaces/local.rs) to the
 [filter](../crates/ui/src/surfaces/blur.rs) and [glyph admission](../crates/ui/src/surfaces/blur/glyph/cache.rs).
+The Files sheet takes its face from `Layer::backdrop` there and a dock from
+`Layer::dock`, which also decides when it can show the window's own blur. Both are chosen in `sidebar_layer` in
+the [sidebar](../crates/ui/src/sidebar.rs). For their contrast run
+`cargo test --locked -p pell-design appearance`.
 Run `cargo test --locked -p pell-ui --lib surfaces::` for paint order, coverage,
-tile reuse and work limits. See [manual checks](../CONTRIBUTING.md#check-window-translucency).
+tile reuse and work limits. For stale color after a change, start with the
+[frame identity](../crates/ui/src/surfaces/local/reuse.rs) and add
+`local::reuse` to that filter. See [manual checks](../CONTRIBUTING.md#check-window-translucency).
 
 Run `cargo test --locked -p pell-ui --lib editor::layout` or filter on
 `native_endpoints_match_projected_ranges`. Check focus, screen reader names,

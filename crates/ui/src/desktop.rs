@@ -33,7 +33,7 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
 };
-use tab_list::{Around, Section, Surface};
+use tab_list::Section;
 
 mod details;
 mod reorder;
@@ -67,8 +67,8 @@ pub(super) struct Tabs {
     recent: Vec<PathBuf>,
     epoch: u64,
     pub menu: Option<Menu>,
-    /// The overflow menu and the sidebar each have their own live list.
-    lists: tab_list::Lists,
+    /// The list in the menu that is showing one.
+    list: Option<tab_list::TabList>,
     slots: tab_list::Slots,
     /// The header's labels, prepared again only when a document changes.
     seen: shell::OpenState,
@@ -147,6 +147,7 @@ impl Host {
         self.note_focus = None;
         // The document that just opened must not stay behind a sheet.
         self.sidebar.dismiss_sheet();
+        self.sidebar.retire_popup();
         // The first document can arrive behind a file picker opened in the
         // empty window. That picker still waits for its answer.
         if !self.file_in_flight() {
@@ -341,6 +342,7 @@ impl Host {
             return;
         };
         match reading_focus(screen) {
+            Some(_) if self.sheet_open() => self.focus_editor(window, cx),
             Some(listing) => window.focus(self.button_focus(listing, cx), cx),
             None => self.focus_editor(window, cx),
         }
@@ -403,8 +405,8 @@ impl CloseRoute {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Page {
     Start,
-    /// The live list of open tabs, under the overflow control.
-    Overflow,
+    /// A live list of tabs or files. The overflow control opens the first.
+    List(Section),
     Outline,
     /// Folded header commands and the way to every other action.
     More,
@@ -415,14 +417,17 @@ pub(super) enum Page {
 }
 
 impl Page {
-    /// Whether the menu mounts the live tab list on this page.
-    fn lists_tabs(self) -> bool {
-        self == Self::Overflow
+    /// What the live list on this page shows.
+    fn section(self) -> Option<Section> {
+        match self {
+            Self::List(section) => Some(section),
+            _ => None,
+        }
     }
 
     /// Whether the menu's scroll position belongs to its rows.
     fn scrolls_rows(self) -> bool {
-        !matches!(self, Self::Overflow | Self::Document)
+        !matches!(self, Self::List(_) | Self::Document)
     }
 }
 
@@ -435,12 +440,13 @@ enum Trigger {
 }
 
 impl Trigger {
-    /// Pages reached from More stay under it. Document details needs the same
-    /// File menu beneath but takes its place from the status.
-    fn new(page: Page) -> Self {
+    /// Pages reached from More stay under it, and a list stays under the menu
+    /// that led to it. Document details needs the same File menu beneath but
+    /// takes its place from the status.
+    fn new(page: Page, open: Option<Self>) -> Self {
         match page {
             Page::Start => Self::Plus,
-            Page::Overflow => Self::Overflow,
+            Page::List(_) => open.unwrap_or(Self::Overflow),
             Page::Outline | Page::More | Page::Actions | Page::Document => Self::More,
         }
     }
@@ -484,7 +490,11 @@ fn actions(screen: &Screen, pending: Pending) -> Vec<(Home, &'static str, Action
     let mut list = vec![
         command(Home::Plus, FileCommand::New),
         command(Home::Plus, FileCommand::Open),
-        (Home::Plus, text::RECENT, Action::Sidebar(Section::Recent)),
+        (
+            Home::Plus,
+            text::RECENT,
+            Action::Page(Page::List(Section::Recent)),
+        ),
     ];
     if let Screen::Example(presenter) = screen {
         if presenter.can_save() {
@@ -519,12 +529,12 @@ fn actions(screen: &Screen, pending: Pending) -> Vec<(Home, &'static str, Action
     list.push((
         Home::Window,
         text::OPEN_TABS,
-        Action::Sidebar(Section::Tabs),
+        Action::Page(Page::List(Section::Tabs)),
     ));
     list.push((
         Home::Window,
         text::RECOVER_DRAFTS,
-        Action::Sidebar(Section::Unsaved),
+        Action::Page(Page::List(Section::Unsaved)),
     ));
     if matches!(screen, Screen::Example(_)) {
         list.push((Home::More, text::OUTLINE, Action::Page(Page::Outline)));
@@ -608,8 +618,6 @@ enum Action {
     /// A control projected by the document, bound to the state it was shown for.
     Control(ControlId, Intent),
     Page(Page),
-    /// Show one of the sidebar's lists.
-    Sidebar(Section),
     Command(FileCommand),
     Switch(OpenId),
     Details,
@@ -653,12 +661,12 @@ impl Host {
             && self.dialog.is_none()
             && !self.file_locked()
             && self.file_lifecycle.review().is_none()
-            && !self.sheet_open()
+            && !self.sidebar_menu_open()
             && (self.tabs.menu.is_some() || self.panel.is_none())
     }
     pub(super) fn hide_desktop_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(menu) = self.tabs.menu.take() {
-            if menu.page.lists_tabs() {
+            if menu.page.section().is_some() {
                 self.retire_menu_list(window, cx);
             }
             self.tabs.epoch += 1;
@@ -677,6 +685,7 @@ impl Host {
             self.cancel_panel(window, cx);
             return;
         }
+        self.sidebar.dismiss_sheet();
         if self.panel.is_none() {
             self.begin_panel(
                 FileMenu::leading(self.chrome(window).show_identity),
@@ -724,9 +733,12 @@ impl Host {
         }
         self.panel = None;
         self.file_lifecycle.dismiss();
+        if matches!(action, Action::Control(..) | Action::Heading(_)) {
+            // These change the note, so it must show.
+            self.sidebar.dismiss_sheet();
+        }
         match action {
             Action::Switch(id) => self.switch_tab(id, window, cx),
-            Action::Sidebar(section) => self.open_section(section, window, cx),
             Action::Control(id, intent) => {
                 self.activate(id, intent, window, cx);
                 if intent.is_document() {
@@ -851,7 +863,7 @@ impl Host {
         self.press = None;
         self.modal_press = None;
         self.tabs.epoch += 1;
-        let trigger = Trigger::new(page);
+        let trigger = Trigger::new(page, self.tabs.menu.as_ref().map(|menu| menu.trigger));
         if self.panel.is_none() {
             let menu = if trigger == Trigger::More {
                 // File details and its Back button need the File menu beneath.
@@ -889,7 +901,7 @@ impl Host {
             }
             row(
                 text::RECOVER_DRAFTS.into(),
-                Action::Sidebar(Section::Unsaved),
+                Action::Page(Page::List(Section::Unsaved)),
             );
             for path in self.tabs.recent.iter().take(RECENT_ROWS) {
                 let name = CloseRequest::native_label(path.file_name().unwrap_or_default());
@@ -901,7 +913,10 @@ impl Host {
                 row(format!("{name} · {parent}"), Action::Open(path.clone()));
             }
             if self.tabs.recent.len() > RECENT_ROWS {
-                row(text::RECENT.into(), Action::Sidebar(Section::Recent));
+                row(
+                    text::RECENT.into(),
+                    Action::Page(Page::List(Section::Recent)),
+                );
             }
         } else if page == Page::Outline {
             if let Some(Screen::Example(p)) = self.sessions.active()
@@ -918,11 +933,11 @@ impl Host {
         }
         self.tab_navigation = window.last_input_was_keyboard();
         let previous = self.tabs.menu.take();
-        if previous.is_some_and(|menu| menu.page.lists_tabs()) {
+        if previous.is_some_and(|menu| menu.page.section().is_some()) {
             self.retire_menu_list(window, cx);
         }
-        let focus = if page.lists_tabs() {
-            self.mount_tab_list(Surface::Menu, window, cx)
+        let focus = if let Some(section) = page.section() {
+            self.mount_tab_list(section, window, cx)
         } else {
             rows[0].2.clone()
         };
@@ -976,10 +991,10 @@ impl Host {
     ) {
         // Rows see this key later and can start their own press.
         retire_press(&mut self.modal_press, event);
-        if self.key_hint_key(Surface::Menu, event, window, cx) {
+        if self.key_hint_key(event, window, cx) {
             return;
         }
-        if self.tab_filter_composing(Surface::Menu, event, window, cx) {
+        if self.tab_filter_composing(event, window, cx) {
             // The window must not move focus either. Other keys still reach the
             // platform, which may turn them into text.
             if matches!(event.keystroke.key.as_str(), "tab" | "escape") {
@@ -1005,13 +1020,8 @@ impl Host {
             return;
         }
         let key = &event.keystroke;
-        if menu.page.lists_tabs() && key.key != "escape" {
-            let around = Around {
-                controls: Vec::new(),
-                before: 0,
-                modal: true,
-            };
-            self.tab_list_key(Surface::Menu, &around, event, window, cx);
+        if menu.page.section().is_some() && key.key != "escape" {
+            self.tab_list_key(event, window, cx);
             return;
         }
         let n = menu.rows.len();
@@ -1079,14 +1089,15 @@ impl Host {
             menu.scroll.scroll_to_item(item);
         }
         let document = menu.page == Page::Document;
-        let role = if menu.page.lists_tabs() || document {
+        let list = menu.page.section();
+        let role = if list.is_some() || document {
             Role::Dialog
         } else {
             Role::Menu
         };
         let label = match menu.page {
             Page::Start => text::START,
-            Page::Overflow => text::OPEN_TABS,
+            Page::List(section) => section.label(),
             Page::More => text::MORE,
             Page::Actions => text::ALL_ACTIONS,
             Page::Outline => text::OUTLINE,
@@ -1157,11 +1168,7 @@ impl Host {
             .collect();
         let inset = surfaces::recipe(p, SurfaceRole::Menu).geometry.inset;
         let room = client.height - top - px(14. + 2. * inset);
-        let list = menu
-            .page
-            .lists_tabs()
-            .then(|| self.overflow_list(room.into(), p, cx))
-            .flatten();
+        let list = list.and_then(|_| self.menu_list(room.into(), p, cx));
         // Only the link to every action is left without headings.
         let empty = menu.page == Page::Outline && menu.rows.len() == 1;
         let card = if document {
@@ -1185,7 +1192,7 @@ impl Host {
         };
         root.capture_key_down(cx.listener(Host::desktop_menu_key))
             .capture_key_up(cx.listener(|host, event, window, cx| {
-                host.tab_list_key_up(Surface::Menu, event, window, cx);
+                host.tab_list_key_up(event, window, cx);
             }))
             .child(div().absolute().inset_0().occlude().on_mouse_down(
                 gpui::MouseButton::Left,
@@ -1227,13 +1234,28 @@ impl Host {
             })
     }
 
-    /// More takes over focus from a header button that folded into it.
-    pub(super) fn folded_focus(&self, focus: &FocusHandle) -> Option<FocusHandle> {
-        let header = self.tabs.header.as_ref()?;
-        let held = |id: ControlId| self.buttons.get(&id) == Some(focus);
-        let file = header.file.is_none() && held(super::files::FILE_BUTTON);
-        let plus = header.plus.is_none() && PLUS_BUTTONS.into_iter().any(held);
-        (file || plus).then(|| self.buttons.get(&("desktop", MORE)).cloned())?
+    /// The header control that takes over this focus, if its own control left
+    /// the header. Nothing does while the header is waiting behind a menu or
+    /// decision, as its controls cannot hold focus then.
+    pub(super) fn header_fallback(
+        &self,
+        focus: &FocusHandle,
+        window: &Window,
+    ) -> Option<FocusHandle> {
+        let is = |id: ControlId| self.buttons.get(&id) == Some(focus);
+        let held = if is(super::files::FILE_BUTTON) {
+            Held::File
+        } else if PLUS_BUTTONS.into_iter().any(is) {
+            Held::Plus
+        } else {
+            let (id, _) = self.tabs.focus.iter().find(|(_, tab)| *tab == focus)?;
+            Held::Tab(self.sessions.position(*id)?)
+        };
+        let slot = stand_in(self.tabs.header.as_ref()?, held)?;
+        self.buttons
+            .get(&("desktop", slot))
+            .filter(|focus| focus.is_rendered(window))
+            .cloned()
     }
 
     /// The overflow control's edge. A wider window can remove the control while
@@ -1286,7 +1308,7 @@ impl Host {
         ));
         let state = HeaderState::new(
             self.dialog.is_some(),
-            self.file_locked() || self.modal_open(),
+            self.file_locked() || self.menu_open(),
         );
         let passive = state == HeaderState::Passive;
         let movable = state == HeaderState::Live && tabs.len() > 1;
@@ -1319,8 +1341,6 @@ impl Host {
         } else {
             (controls.plus, controls.file)
         };
-        // A sheet's backdrop covers Files, so a pointer press here dismisses the
-        // sheet instead of reaching the toggle.
         let available = !self.file_locked() && self.panel.is_none();
         let files = self
             .files_toggle(p, available, passive, cx)
@@ -1485,7 +1505,7 @@ impl Host {
             };
             let label = text::more_tabs(overflow.hidden);
             strip = strip.child(
-                control(OVERFLOW, label, Action::Page(Page::Overflow))
+                control(OVERFLOW, label, Action::Page(Page::List(Section::Tabs)))
                     .min_w(px(overflow.width))
                     .w(px(overflow.width))
                     .px_0()
@@ -1496,8 +1516,12 @@ impl Host {
             );
         }
         let files_left = px(header.files.start);
+        // A press between the buttons must not reach what is behind them, which
+        // could close a sheet.
+        let covered = self.sheet_open();
         let trailing = layer
             .island(p)
+            .when(covered, |el| el.occlude())
             .flex_nowrap()
             .gap(px(header_layout::GAP))
             .absolute()
@@ -1506,7 +1530,9 @@ impl Host {
             .w(px(header.trailing.width()))
             .children(file.filter(|_| header.file.is_some()))
             .child(more);
-        let strip = strip.children(plus.filter(|_| header.plus.is_some()));
+        let strip = strip
+            .when(covered, |el| el.occlude())
+            .children(plus.filter(|_| header.plus.is_some()));
         self.tabs.header = Some(header);
         let root = if movable {
             reorder::drag_surface(root, cx)
@@ -1516,6 +1542,7 @@ impl Host {
         root.child(
             layer
                 .island(p)
+                .when(covered, |el| el.occlude())
                 .absolute()
                 .top(px(frame::TOP))
                 .left(files_left)
@@ -1525,6 +1552,29 @@ impl Host {
         .child(trailing)
         .when(!passive, |root| root.child(self.move_status()))
     }
+}
+
+/// A header control that can leave while it has focus.
+#[derive(Clone, Copy)]
+enum Held {
+    /// By its place in the tab order.
+    Tab(usize),
+    File,
+    Plus,
+}
+
+/// The control that still offers what this one did, once the header has no room
+/// for it. The overflow control lists every tab, and More the folded commands.
+fn stand_in(header: &header_layout::DocumentHeader, held: Held) -> Option<usize> {
+    let (gone, slot) = match held {
+        Held::Tab(at) => {
+            let shown = matches!(&header.tabs, Fit::Visible { tabs, .. } if tabs.contains(&at));
+            (!shown && header.overflow.is_some(), OVERFLOW)
+        }
+        Held::File => (header.file.is_none(), MORE),
+        Held::Plus => (header.plus.is_none(), MORE),
+    };
+    gone.then_some(slot)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1701,6 +1751,7 @@ fn tab_hint(details: &FileDetails<'_>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sidebar::takes_lost_focus;
 
     #[test]
     fn tabs_reserve_the_modified_mark_and_an_active_close_control() {
@@ -1719,6 +1770,69 @@ mod tests {
         assert_eq!(HeaderState::new(false, true), HeaderState::Disabled);
         for saving in [false, true] {
             assert_eq!(HeaderState::new(true, saving), HeaderState::Passive);
+        }
+    }
+
+    /// Whether the search takes focus from a header control under a cover.
+    fn search_takes(header: &header_layout::DocumentHeader, held: Held) -> bool {
+        takes_lost_focus(true, false, stand_in(header, held).is_some(), true)
+    }
+
+    fn header_at(client: f32, active: usize, overflow: f32) -> header_layout::DocumentHeader {
+        header_layout::document_header(header_layout::HeaderInput {
+            client,
+            pane: Bounds {
+                start: 0.,
+                end: client,
+            },
+            leading: 4.,
+            trailing: 141.25,
+            file: true,
+            tabs: &[180.; 12],
+            active,
+            overflow,
+        })
+    }
+
+    #[test]
+    fn a_focused_tab_moved_out_of_view_over_files_continues_on_the_overflow() {
+        let mut sessions = WindowSessions::new(untitled());
+        for _ in 1..12 {
+            sessions.add_background(untitled());
+        }
+        let header = |sessions: &WindowSessions| header_at(1080., sessions.active_index(), 43.);
+        let before = header(&sessions);
+        let Fit::Visible { tabs, .. } = &before.tabs else {
+            panic!("visible tabs");
+        };
+        let last = tabs.end - 1;
+        assert!(last > sessions.active_index() && tabs.end < sessions.count());
+        assert_eq!(stand_in(&before, Held::Tab(last)), None);
+
+        // Alt+Right moves the last visible tab behind the overflow control.
+        let (id, _) = sessions.at(last).expect("last visible tab");
+        assert!(sessions.shift_tab(id, pell_views::window::Shift::Later));
+        let at = sessions.position(id).expect("moved tab");
+        let after = header(&sessions);
+        assert_eq!(stand_in(&after, Held::Tab(at)), Some(OVERFLOW));
+        assert!(!search_takes(&after, Held::Tab(at)));
+    }
+
+    #[test]
+    fn a_focused_file_or_plus_folded_over_files_continues_on_more() {
+        let wide = header_at(1080., 0, 43.);
+        for held in [Held::File, Held::Plus] {
+            assert_eq!(stand_in(&wide, held), None);
+        }
+        // File folds first, and plus only when there is less room still.
+        let narrow = header_at(430., 0, 42.);
+        assert_eq!(stand_in(&narrow, Held::File), Some(MORE));
+        assert!(!search_takes(&narrow, Held::File));
+        assert_eq!(stand_in(&narrow, Held::Plus), None);
+        let narrowest = header_at(430., 0, 43.);
+        for held in [Held::File, Held::Plus] {
+            assert_eq!(stand_in(&narrowest, held), Some(MORE));
+            assert!(!search_takes(&narrowest, held));
         }
     }
 
@@ -1954,14 +2068,20 @@ mod tests {
     #[test]
     fn pages_opened_from_more_stay_under_it() {
         for page in [Page::More, Page::Actions, Page::Outline] {
-            assert!(Trigger::new(page) == Trigger::More);
+            assert!(Trigger::new(page, None) == Trigger::More);
         }
-        assert!(Trigger::new(Page::Start) == Trigger::Plus);
-        assert!(Trigger::new(Page::Overflow) == Trigger::Overflow);
+        assert!(Trigger::new(Page::Start, None) == Trigger::Plus);
+        for section in Section::ALL {
+            let list = Page::List(section);
+            assert!(Trigger::new(list, None) == Trigger::Overflow);
+            for open in [Trigger::Plus, Trigger::More] {
+                assert!(Trigger::new(list, Some(open)) == open);
+            }
+        }
     }
 
     #[test]
-    fn every_sidebar_list_keeps_a_route_from_the_menus() {
+    fn every_list_keeps_a_route_from_the_menus() {
         let screen = untitled();
         for pending in [Pending::Nothing, Pending::Opens, Pending::Save] {
             let all = actions(&screen, pending);
@@ -1969,7 +2089,7 @@ mod tests {
                 assert!(
                     all.iter()
                         .any(|(_, label, action)| *label == section.label()
-                            && matches!(action, Action::Sidebar(to) if *to == section)),
+                            && matches!(action, Action::Page(Page::List(to)) if *to == section)),
                     "{section:?}"
                 );
             }

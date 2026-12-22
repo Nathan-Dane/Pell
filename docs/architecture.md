@@ -540,7 +540,9 @@ The kit mounts every renderer across its pane. On macOS a transparent hit
 shield leaves the root tint continuous behind the traffic lights. Editor
 paint, local filtering and inspection text use disjoint regions below and
 beside the buttons. The gallery Note page clips both task hits and paint
-below the caption when the page overlaps it. Scroll geometry stays unchanged.
+below the caption when the page overlaps it. The opaque workspace gallery
+uses its own scroller and retains a filled shield behind the buttons.
+Scroll geometry stays unchanged.
 On Windows the platform asks AppWindow to extend the client and draws no buttons.
 The system manages their size, tracking and actions. The native window title
 remains available to assistive technology even with the title strip hidden.

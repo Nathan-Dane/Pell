@@ -414,7 +414,8 @@ impl Render for Host {
                 window.set_traffic_light_position(gpui::point(left, px(24.)));
             }
         }
-        let (body, p, workspace_decision) = if self.showing_workspace() {
+        let workspace_gallery = self.showing_workspace();
+        let (body, p, workspace_decision) = if workspace_gallery {
             let p = self.workspace_palette(window_palette(window));
             let (body, decision) = self.gallery_workspace(p, window, cx);
             (body, p, decision)
@@ -511,12 +512,22 @@ impl Render for Host {
             }));
         #[cfg(windows)]
         self.sync_caption(window, cx);
+        let frame = |body| {
+            chrome::window(
+                body,
+                window,
+                self.caption,
+                self.islands,
+                p,
+                workspace_gallery,
+            )
+        };
         let root = if let Some(backdrop) = backdrop {
             // Put the decision above the caption paint. The full-client
             // overlay is nonblocking outside its own controls.
-            chrome::window(backdrop, window, self.caption, self.islands, p).child(content)
+            frame(backdrop).child(content)
         } else {
-            chrome::window(content, window, self.caption, self.islands, p)
+            frame(content)
         };
         // One background below both the live document and passive modal content.
         let capabilities = self

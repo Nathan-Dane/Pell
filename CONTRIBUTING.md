@@ -166,6 +166,8 @@ backdrop. Scroll a selection and a read-only listing past that corner. Check
 the adjacent text for a doubled seam, try the native buttons and drag the
 window. In gallery Note, scroll a task into the caption band and check that
 clicking its previous position cannot toggle it while hidden. In the
+`--workspace` gallery at 430 × 390, choose Large and scroll about 75 points.
+Check that no text appears behind the traffic lights. In the
 editable text view, scroll a selection, ordinary text and emoji under the
 header, history and status. Look for soft color moving with the ink and sharp
 controls above it. Check blank paper, the typing hint, marked text and caret.

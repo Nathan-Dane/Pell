@@ -42,10 +42,15 @@ history and viewport without accepting input meant for the previous tab.
    [operations](../crates/views/src/operations.rs) through `Workspace::position`.
    Run the `open_identity` filter in pell-views and `desktop::tests` in pell-ui for rename,
    ambiguous ownership and retired targets.
-4. For late file replies, follow [FileOperations](../crates/views/src/operations/lifecycle/coordination.rs)
-   into [native delivery](../crates/ui/src/files.rs). Run
+4. For late file replies, trace [job ownership](../crates/actions/src/workspace/jobs.rs),
+   [window sessions](../crates/views/src/window.rs) and [delivery](../crates/views/src/operations/lifecycle/coordination.rs)
+   before [native feedback](../crates/ui/src/files.rs). Run
    `cargo test -p pell-views --test save_lifecycle concurrent_open` for both
    reply orders, competing aliases, capacity and a save to a parked tab.
+   Use the same command with `workspace_` for refused writes and cancelled quit.
+5. [Shell projections](../crates/views/src/presentation/shell.rs) qualify duplicate
+   tab names and filter supplied listings. Run
+   `cargo test -p pell-views --lib presentation::shell` for names and stale row targets.
 
 ## Open and inspect
 

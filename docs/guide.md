@@ -8,7 +8,8 @@ data. Its examples do not describe what is stored on your computer.
 
 Start typing in the blank note. Use **+** to create another note or open
 a file. Choose **Files** to return to an open tab. Each tab keeps its own
-place, selection and edit history. Opening the same recognized file again
+place, selection and edit history. When two files share a name, their tabs
+include the parent folder where available. Opening the same recognized file again
 activates its tab.
 
 You can open another file while the first loads. Keep typing or switch

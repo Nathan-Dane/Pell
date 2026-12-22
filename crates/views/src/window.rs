@@ -1,0 +1,171 @@
+//! Portable window sessions. The native host mounts views and schedules work.
+//! Only this owner may route a completion to an open item.
+use crate::{
+    CloseStep, Workspace,
+    operations::{FileError, FileKind, FileLifecycle, FilePhase, FileSource, OpenId},
+    presentation::{
+        Delivery, Inspection, Presenter,
+        files::{FileDetails, Opened},
+    },
+};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
+
+pub enum Screen {
+    Example(Presenter),
+    Inspection(Inspection),
+}
+
+impl From<Opened> for Screen {
+    fn from(opened: Opened) -> Self {
+        match opened {
+            Opened::Editable(p) => Self::Example(p),
+            Opened::ReadOnly(i) => Self::Inspection(i),
+        }
+    }
+}
+
+impl Screen {
+    pub fn details(&self) -> Option<FileDetails<'_>> {
+        match self {
+            Self::Example(p) => p.file_details(),
+            Self::Inspection(i) => i.file_details(),
+        }
+    }
+    pub fn path(&self) -> Option<PathBuf> {
+        self.details()?.path().map(Path::to_owned)
+    }
+    pub fn dirty(&self) -> bool {
+        self.details().is_some_and(|d| d.identity.modified)
+    }
+
+    pub fn file_source(&self) -> FileSource<'_> {
+        match self {
+            Self::Example(p) => FileSource::Document(p),
+            Self::Inspection(i) => FileSource::Inspection(i),
+        }
+    }
+}
+
+pub struct WindowSessions {
+    pub(crate) workspace: Workspace<Screen>,
+    pub(crate) parked: HashMap<OpenId, FileLifecycle>,
+}
+
+impl WindowSessions {
+    pub fn new(screen: Screen) -> Self {
+        Self {
+            workspace: Workspace::new(screen),
+            parked: HashMap::new(),
+        }
+    }
+
+    pub fn active(&self) -> &Screen {
+        self.workspace.active()
+    }
+    pub fn active_mut(&mut self) -> &mut Screen {
+        self.workspace.active_mut()
+    }
+    pub fn active_id(&self) -> OpenId {
+        self.workspace.active_id()
+    }
+    pub fn active_index(&self) -> usize {
+        self.workspace.active_index()
+    }
+    pub fn count(&self) -> usize {
+        self.workspace.count()
+    }
+    pub fn position(&self, id: OpenId) -> Option<usize> {
+        self.workspace.position(id)
+    }
+    pub fn at(&self, index: usize) -> Option<(OpenId, &Screen)> {
+        self.workspace.at(index)
+    }
+    pub fn items(&self) -> impl Iterator<Item = (OpenId, &Screen)> {
+        self.workspace.items()
+    }
+    pub fn opening(&self) -> bool {
+        self.workspace.opening()
+    }
+    pub fn yield_focus(&mut self) {
+        self.workspace.yield_focus()
+    }
+    pub fn writer(&self) -> Option<OpenId> {
+        self.workspace.writer()
+    }
+
+    pub fn activate(&mut self, id: OpenId) -> bool {
+        if self.writer().is_some() && self.holds_review(id) {
+            return false;
+        }
+        self.workspace.activate(id)
+    }
+    pub fn add(&mut self, screen: Screen) -> OpenId {
+        self.workspace.add(screen)
+    }
+    pub fn add_background(&mut self, screen: Screen) -> OpenId {
+        self.workspace.add_background(screen)
+    }
+    pub fn replace_active(&mut self, screen: Screen) -> OpenId {
+        self.parked.remove(&self.active_id());
+        self.workspace.replace_active(screen)
+    }
+
+    pub fn deliver_page(&mut self, ticket: u64, response: Delivery) -> Option<OpenId> {
+        let (id, reader) = self
+            .workspace
+            .iter_mut()
+            .find_map(|(id, screen)| match screen {
+                Screen::Inspection(i) if i.page_id() == ticket => Some((id, i)),
+                _ => None,
+            })?;
+        reader.deliver(response).then_some(id)
+    }
+
+    pub fn parked_error(&self, id: OpenId) -> Option<(FileKind, FileError)> {
+        match self.parked.get(&id)?.phase() {
+            FilePhase::Failed { kind, error, .. } => Some((*kind, *error)),
+            _ => None,
+        }
+    }
+
+    pub fn pending_review(&self) -> Option<OpenId> {
+        self.items()
+            .map(|(id, _)| id)
+            .find(|id| self.holds_review(*id))
+    }
+    pub fn holds_review(&self, id: OpenId) -> bool {
+        self.parked
+            .get(&id)
+            .is_some_and(|flow| flow.review().is_some())
+    }
+    pub fn take_review(&mut self, id: OpenId) -> Option<FileLifecycle> {
+        if self.active_id() != id {
+            return None;
+        }
+        self.parked
+            .remove(&id)
+            .filter(|flow| flow.review().is_some())
+    }
+    pub fn begin_tab_close(&mut self) {
+        self.workspace.begin_tab_close();
+    }
+    pub fn begin_window_close(&mut self) {
+        if self.pending_review().is_none() {
+            self.workspace.begin_window_close(Screen::dirty);
+        }
+    }
+    pub fn cancel_close(&mut self) -> Option<OpenId> {
+        self.workspace.cancel_close()
+    }
+    pub fn finish_close(&mut self) -> CloseStep {
+        let previous = self.active_id();
+        let step = self.workspace.finish_close();
+        if matches!(step, CloseStep::Removed(_)) {
+            self.parked.remove(&previous);
+        }
+        step
+    }
+}

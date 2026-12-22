@@ -171,12 +171,24 @@ when an activation arrives. Closing or replacing the item retires that ID.
 A checked file can also match its held object after a rename. That match
 allows activation only. Conflicting matches stop the operation. An uncertain peer
 binding blocks Save As to a new destination. A checked save to the original
-path still reaches the version check, even if a peer is offline. Views' `FileOperations` tracks
-up to eight accepted Opens per window. Each has a separate generation. Only
+path still reaches the version check, even if a peer is offline.
+
+Actions tracks up to eight accepted Opens per workspace. Each has a separate generation. Only
 the latest request can take focus, and only while its source is still current.
 If the set of file bindings changes before delivery, the worker checks the
 current paths and held versions again before installing any loaded session.
 A competing match activates the existing owner or leaves it parked.
+
+Views' `WindowSessions` holds the workspace and parked save comparisons.
+It collects the workspace's own file targets before scheduling a job. A
+worker receives a single-use request. The host returns the reply without
+choosing its recipient. Actions matches the generation and original owner,
+then Views checks the receipt against that session. Inspection pages use
+their own tickets. The native kit owns focus, scroll and notice placement.
+
+The shell projects tab labels and tree rows from supplied data. Listing
+and filter changes invalidate previous row targets. The tree is exercised
+with fixtures and grants no filesystem access.
 
 A window serializes writes against other file operations. A normal save
 follows its originating OpenId across tab changes. Its receipt updates that

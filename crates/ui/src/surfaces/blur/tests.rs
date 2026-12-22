@@ -227,7 +227,11 @@ fn traffic_light_exclusion_also_clips_the_island_halo() {
 }
 
 /// Fixed metrics and solid glyphs, so admission does not depend on a font.
-struct Blocks;
+#[derive(Default)]
+pub(in crate::surfaces) struct Blocks {
+    /// Each run that the filter considers asks for its font once.
+    pub runs: std::sync::atomic::AtomicUsize,
+}
 
 impl PlatformTextSystem for Blocks {
     fn add_fonts(&self, _: Vec<std::borrow::Cow<'static, [u8]>>) -> gpui::Result<()> {
@@ -240,6 +244,7 @@ impl PlatformTextSystem for Blocks {
         Ok(gpui::FontId(0))
     }
     fn font_metrics(&self, id: gpui::FontId) -> gpui::FontMetrics {
+        self.runs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         gpui::NoopTextSystem.font_metrics(id)
     }
     fn typographic_bounds(
@@ -279,7 +284,7 @@ impl PlatformTextSystem for Blocks {
 }
 
 /// A dense row of 100 glyphs in one or more font runs.
-fn dense_row(seed: usize, runs: usize) -> LineLayout {
+pub(in crate::surfaces) fn dense_row(seed: usize, runs: usize) -> LineLayout {
     let mut row = LineLayout {
         font_size: gpui::px(17.),
         width: gpui::px(800.),
@@ -327,7 +332,7 @@ fn a_full_sidebar_and_the_other_islands_share_one_frame_of_dense_text() {
                 (rect(width - 90., 8., 80., 40.), 16.8),
                 (rect(8., 52., width - 16., height - 60.), 20.),
             ];
-            let mut blur = Blur::new(Arc::new(Blocks));
+            let mut blur = Blur::new(Arc::new(Blocks::default()));
             // The first frame rasterizes every mask and the second reuses them.
             for _ in 0..2 {
                 blur.begin_frame();
@@ -401,7 +406,8 @@ fn rows_out_of_reach_cost_nothing_and_the_halo_is_kept() {
             blur: 16.8,
             saturation: 1.,
         };
-        Blur::new(Arc::new(Blocks)).render(area, view, 2., 0xffffff, CLEAR, effect, limits, source)
+        Blur::new(Arc::new(Blocks::default()))
+            .render(area, view, 2., 0xffffff, CLEAR, effect, limits, source)
     };
     let pixels = |output| match output {
         Output::Image { bgra, .. } => bgra,

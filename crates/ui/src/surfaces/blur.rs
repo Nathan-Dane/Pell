@@ -104,7 +104,7 @@ fn mix(base: Rgb, top: Rgb, alpha: f32) -> Rgb {
 }
 
 /// Channel limits for the filtered image, and how fast ink approaches them.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) struct Limits {
     pub low: [u8; 3],
     pub high: [u8; 3],
@@ -347,4 +347,4 @@ impl Grid {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

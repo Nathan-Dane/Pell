@@ -430,7 +430,9 @@ The Files sheet takes its face from `Layer::backdrop` there and a dock from
 the [sidebar](../crates/ui/src/sidebar.rs). For their contrast run
 `cargo test --locked -p pell-design appearance`.
 Run `cargo test --locked -p pell-ui --lib surfaces::` for paint order, coverage,
-tile reuse and work limits. See [manual checks](../CONTRIBUTING.md#check-window-translucency).
+tile reuse and work limits. For stale color after a change, start with the
+[frame identity](../crates/ui/src/surfaces/local/reuse.rs) and add
+`local::reuse` to that filter. See [manual checks](../CONTRIBUTING.md#check-window-translucency).
 
 Run `cargo test --locked -p pell-ui --lib editor::layout` or filter on
 `native_endpoints_match_projected_ranges`. Check focus, screen reader names,

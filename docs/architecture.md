@@ -553,6 +553,10 @@ one bounded glyph and image cache per window. Each live editor render gives
 its shells a fresh shared layer. Only the canvas that adopts the current source
 frame can publish its clipped paint list. The last canvas closes that layer.
 No document bytes or revision state enter the filter.
+The cache can repeat the last frame's faces when its paint list, coverage and
+every surface request match exactly. It remembers positions, colors and weak
+references to shaped rows, never their text. A frame that was missing, partial
+or opaque anywhere is not repeated.
 
 The kit filters glyph coverage and solid fills over the theme’s paper color.
 This approximates the unseen window background under ink without sampling

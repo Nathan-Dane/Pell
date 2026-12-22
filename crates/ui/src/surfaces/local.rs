@@ -13,6 +13,9 @@ use gpui::{
 use pell_design::appearance::{Color, LocalSurface, SurfaceRecipe, SurfaceRole};
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
+mod reuse;
+use reuse::{Face, Request, Reuse};
+
 #[derive(Default)]
 pub(crate) struct Local {
     cache: Option<Rc<RefCell<Cache>>>,
@@ -22,6 +25,7 @@ pub(crate) struct Local {
 struct Cache {
     blur: Blur,
     images: Images,
+    reuse: Reuse,
 }
 
 impl Local {
@@ -33,7 +37,9 @@ impl Local {
     pub(crate) fn finish(&self, root: Div) -> Div {
         if self.layer.0.is_none() {
             if let Some(cache) = &self.cache {
-                cache.borrow_mut().images = Images::default();
+                let mut cache = cache.borrow_mut();
+                cache.images = Images::default();
+                cache.reuse = Reuse::default();
             }
             return root;
         }
@@ -57,6 +63,7 @@ impl Local {
             self.cache = Some(Rc::new(RefCell::new(Cache {
                 blur: Blur::new(text),
                 images: Images::default(),
+                reuse: Reuse::default(),
             })));
         }
         self.layer = Layer(self.cache.as_ref().map(|cache| {
@@ -91,40 +98,44 @@ impl Coverage {
         };
     }
 
-    fn output(
+    fn face(
         &self,
-        blur: &mut Blur,
+        cache: &mut Cache,
         bounds: Bounds<Pixels>,
         local: Option<LocalSurface>,
         p: Palette,
         scale: f32,
-    ) -> Output {
+    ) -> Face {
         let Self::Complete(source) = self else {
-            return Output::Opaque;
+            return Face::Opaque;
         };
         let Some(local) = local else {
-            return Output::Opaque;
+            return Face::Opaque;
         };
-        let Some(effect) = local.recipe.backdrop else {
-            return Output::Opaque;
+        let Some(backdrop) = local.recipe.backdrop else {
+            return Face::Opaque;
         };
         if scale != source.scale || scale != p.scale_factor {
-            return Output::Opaque;
+            return Face::Opaque;
         }
-        blur.render(
+        let request = Request {
             bounds,
-            source.clip,
             scale,
-            p.paper,
-            local.recipe.fill,
-            effect,
-            Limits {
+            paper: p.paper,
+            fill: local.recipe.fill,
+            backdrop,
+            limits: Limits {
                 low: local.min_rgb,
                 high: local.max_rgb,
                 span: local.ink_span,
             },
-            source.ink.iter().map(Ink::primitive),
-        )
+        };
+        let Cache {
+            blur,
+            images,
+            reuse,
+        } = cache;
+        reuse.face(blur, images, source, request)
     }
 }
 
@@ -197,10 +208,13 @@ impl Layer {
         if let Some(frame) = &self.0 {
             let mut coverage = frame.source.borrow_mut();
             coverage.publish(source);
-            if matches!(*coverage, Coverage::Complete(_)) {
-                let mut cache = frame.cache.borrow_mut();
+            let mut cache = frame.cache.borrow_mut();
+            if let Coverage::Complete(source) = &*coverage {
                 cache.blur.begin_frame();
                 cache.images.used = 0;
+                cache.reuse.begin(source);
+            } else {
+                cache.reuse = Reuse::default();
             }
         }
     }
@@ -209,8 +223,14 @@ impl Layer {
         if let Some(frame) = &self.0 {
             let mut coverage = frame.source.borrow_mut();
             if !matches!(*coverage, Coverage::Closed) {
-                *coverage = Coverage::Closed;
                 let mut cache = frame.cache.borrow_mut();
+                if matches!(*coverage, Coverage::Complete(_)) {
+                    cache.reuse.end();
+                } else {
+                    // Nothing was published, so nothing vouches for the last frame.
+                    cache.reuse = Reuse::default();
+                }
+                *coverage = Coverage::Closed;
                 let used = cache.images.used;
                 cache.images.tiles.truncate(used);
             }
@@ -267,14 +287,14 @@ impl Layer {
                 |_, _, _| (),
                 move |bounds, (), window, _| {
                     let mut cache = frame.cache.borrow_mut();
-                    let output = frame.source.borrow().output(
-                        &mut cache.blur,
+                    let face = frame.source.borrow().face(
+                        &mut cache,
                         bounds,
                         local,
                         p,
                         window.scale_factor(),
                     );
-                    cache.face(opaque, local, bounds, output, window);
+                    paint(opaque, local, bounds, face, window);
                 },
             )
             .absolute()
@@ -371,75 +391,78 @@ impl Images {
         self.used += 1;
         Some(self.tiles[slot].clone())
     }
+
+    /// Carry a tile that this frame repeats, without comparing its pixels.
+    fn keep(&mut self, image: &Arc<RenderImage>) {
+        let at = self.tiles.iter().position(|tile| Arc::ptr_eq(tile, image));
+        if let Some(at) = at.filter(|at| *at >= self.used) {
+            self.tiles.swap(self.used, at);
+            self.used += 1;
+        }
+    }
 }
 
-impl Cache {
-    fn face(
-        &mut self,
-        opaque: SurfaceRecipe,
-        local: Option<LocalSurface>,
-        bounds: Bounds<Pixels>,
-        output: Output,
-        window: &mut Window,
-    ) {
-        let (face, image) = match (output, local) {
-            (Output::Opaque, _) | (_, None) => (opaque, None),
-            (Output::Clear, Some(local)) => (
-                SurfaceRecipe {
-                    fill: local.clear,
-                    ..local.recipe
-                },
-                None,
-            ),
-            (
-                Output::Image {
-                    width,
-                    height,
-                    bgra,
-                },
-                Some(local),
-            ) => match self.images.image(width, height, bgra) {
-                Some(image) => (
-                    local.recipe,
-                    Some((image, image_bounds(bounds, width, height))),
-                ),
-                None => (opaque, None),
+fn paint(
+    opaque: SurfaceRecipe,
+    local: Option<LocalSurface>,
+    bounds: Bounds<Pixels>,
+    output: Face,
+    window: &mut Window,
+) {
+    let (face, image) = match (output, local) {
+        (Face::Opaque, _) | (_, None) => (opaque, None),
+        (Face::Clear, Some(local)) => (
+            SurfaceRecipe {
+                fill: local.clear,
+                ..local.recipe
             },
-        };
-        let corners = Corners::from(px(face.geometry.radius));
-        let shadows: Vec<_> = face
-            .shadow
-            .into_iter()
-            .chain(face.shadow_details.iter().copied())
-            .map(paint_shadow)
-            .chain(
-                face.border
-                    .map(|stroke| contour(stroke, face.border_placement, face.backdrop.is_none())),
-            )
-            .collect();
-        window.paint_drop_shadows(bounds, corners, &shadows);
-        let fallback = if image.is_some() {
-            opaque.fill
-        } else {
-            face.fill
-        };
-        let painted = image.is_some_and(|(image, full)| {
-            window
-                .paint_image(bounds, full, corners, image, 0, false)
-                .is_ok()
-        });
-        if !painted {
-            window.paint_quad(quad(
-                bounds,
-                corners,
-                color(fallback),
-                px(0.),
-                transparent_black(),
-                BorderStyle::default(),
-            ));
-        }
-        window.paint_inset_shadows(bounds, corners, &shadows);
+            None,
+        ),
+        (
+            Face::Image {
+                width,
+                height,
+                image,
+            },
+            Some(local),
+        ) => (
+            local.recipe,
+            Some((image, image_bounds(bounds, width, height))),
+        ),
+    };
+    let corners = Corners::from(px(face.geometry.radius));
+    let shadows: Vec<_> = face
+        .shadow
+        .into_iter()
+        .chain(face.shadow_details.iter().copied())
+        .map(paint_shadow)
+        .chain(
+            face.border
+                .map(|stroke| contour(stroke, face.border_placement, face.backdrop.is_none())),
+        )
+        .collect();
+    window.paint_drop_shadows(bounds, corners, &shadows);
+    let fallback = if image.is_some() {
+        opaque.fill
+    } else {
+        face.fill
+    };
+    let painted = image.is_some_and(|(image, full)| {
+        window
+            .paint_image(bounds, full, corners, image, 0, false)
+            .is_ok()
+    });
+    if !painted {
+        window.paint_quad(quad(
+            bounds,
+            corners,
+            color(fallback),
+            px(0.),
+            transparent_black(),
+            BorderStyle::default(),
+        ));
     }
+    window.paint_inset_shadows(bounds, corners, &shadows);
 }
 
 #[cfg(test)]
@@ -493,6 +516,58 @@ mod tests {
         let mut coverage = Coverage::Pending;
         coverage.publish(partial);
         assert!(matches!(coverage, Coverage::Closed));
+    }
+
+    #[test]
+    fn only_a_completely_published_frame_can_vouch_for_the_next() {
+        let cache = Rc::new(RefCell::new(Cache {
+            blur: Blur::new(Arc::new(gpui::NoopTextSystem)),
+            images: Images::default(),
+            reuse: Reuse::default(),
+        }));
+        let p = Palette {
+            scale_factor: 2.,
+            ..Palette::for_scheme(pell_design::appearance::ColorScheme::Dark)
+        };
+        let ink = |source: &mut Source| source.rect(source.clip.bounds, 0xffffff, 1.);
+        let paint = |sources: Vec<Source>| {
+            let layer = Layer(Some(Rc::new(Frame {
+                cache: cache.clone(),
+                source: RefCell::new(Coverage::Pending),
+            })));
+            for source in sources {
+                layer.publish(source);
+            }
+            let bounds = Bounds::new(point(px(20.), px(20.)), size(px(60.), px(40.)));
+            let face = layer.0.as_ref().expect("frame").source.borrow().face(
+                &mut cache.borrow_mut(),
+                bounds,
+                p.theme.local_surface(SurfaceRole::Island),
+                p,
+                2.,
+            );
+            layer.close();
+            (face, cache.borrow().reuse.is_empty())
+        };
+        let full = || {
+            let mut source = source();
+            ink(&mut source);
+            source
+        };
+        let partial = || {
+            let mut source = source();
+            for _ in 0..513 {
+                ink(&mut source);
+            }
+            source
+        };
+        for broken in [vec![], vec![partial()], vec![full(), full()]] {
+            let (face, empty) = paint(vec![full()]);
+            assert!(matches!(face, Face::Image { .. }) && !empty);
+            // Missing, partial and repeated coverage show and keep nothing.
+            let (face, empty) = paint(broken);
+            assert!(matches!(face, Face::Opaque) && empty);
+        }
     }
 
     #[test]

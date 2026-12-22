@@ -104,7 +104,7 @@ fn glyph(size: f32, ink: Hsla, strokes: &'static [&'static [(f32, f32)]]) -> imp
 
 impl Host {
     pub(super) fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.operations.yield_focus();
+        self.sessions.yield_focus();
         if self.file_in_flight() {
             self.hold_file_work(cx);
             return;
@@ -118,12 +118,11 @@ impl Host {
             return;
         }
         // Like a mounted comparison, a parked one is settled before leaving.
-        if let Some(id) = self.tabs.pending_review(&self.sessions) {
+        if let Some(id) = self.sessions.pending_review() {
             self.switch_tab(id, window, cx);
             return;
         }
-        self.operations.abandon_opens();
-        self.sessions.begin_window_close(Screen::dirty);
+        self.sessions.begin_window_close();
         self.file_lifecycle.dismiss();
         self.modal_press = None;
         self.press = None;

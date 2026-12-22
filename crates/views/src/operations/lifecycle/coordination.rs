@@ -1,17 +1,25 @@
 //! One window can load several files. Only an accepted picker can detach
 //! a read. Save and close decisions still use the original lifecycle.
-use super::{FileError, FileJob, FileKind, FileLifecycle, FilePhase, FileSource, Opened};
+use super::{
+    FileCompletion, FileDelivery, FileError, FileJob, FileKind, FileLifecycle, FilePhase, Opened,
+};
 use crate::operations::{Files, JobOperation, OpenId, OpenTarget, ReadOutcome, ReadSource, read};
 
-type Targets = Vec<(OpenId, OpenTarget)>;
-const MAX_PENDING: usize = 8;
+use crate::window::{Screen, WindowSessions};
 
-#[derive(Default)]
-pub struct FileOperations {
-    pending: Vec<u64>,
-    abandoned: Vec<u64>,
-    focus: Option<(u64, OpenId)>,
-    writer: Option<OpenId>,
+type Targets = Vec<(OpenId, OpenTarget)>;
+
+#[must_use]
+pub struct WriteWork {
+    job: FileJob,
+    owner: OpenId,
+    targets: Targets,
+}
+
+impl WriteWork {
+    pub fn execute(self, files: Files) -> FileDelivery {
+        self.job.execute_with_tabs(files, self.owner, &self.targets)
+    }
 }
 
 struct Request {
@@ -44,95 +52,108 @@ pub enum OpenResult {
     Activate(OpenId, bool),
 }
 
-impl FileOperations {
-    pub fn opening(&self) -> bool {
-        !self.pending.is_empty()
+impl WindowSessions {
+    fn targets(&self) -> Targets {
+        self.items()
+            .filter_map(|(id, screen)| Some((id, screen.details()?.open_target()?)))
+            .collect()
     }
 
-    /// Closing a window must not depend on a slow filesystem. Keep the
-    /// worker slots charged until replies arrive if the user cancels quit.
-    pub fn abandon_opens(&mut self) {
-        self.yield_focus();
-        self.abandoned.append(&mut self.pending);
+    /// Check the exact attempt and draft before sending any bytes to storage.
+    pub fn start_write(
+        &mut self,
+        flow: &mut FileLifecycle,
+        job: FileJob,
+    ) -> Result<WriteWork, FileError> {
+        let JobOperation::Write(write) = &job.operation else {
+            return Err(FileError::Stale);
+        };
+        if !flow.working_on(&job, write.kind) {
+            return Err(FileError::Stale);
+        }
+        let owner = self.active_id();
+        if !self.active().file_source().accepts(&write.draft) {
+            return Err(flow.refuse(FileError::Stale));
+        }
+        if self.holds_review(owner) || !self.workspace.reserve_write(job.id) {
+            return Err(flow.refuse(FileError::Busy));
+        }
+        Ok(WriteWork {
+            job,
+            owner,
+            targets: self.targets(),
+        })
     }
 
-    pub fn yield_focus(&mut self) {
-        self.focus = None;
-    }
-
-    /// A single checked write owns the destination checks until delivery.
-    pub fn start_write(&mut self, id: OpenId) {
-        assert!(!self.opening() && self.writer.is_none());
-        self.writer = Some(id);
-    }
-
-    pub fn writer(&self) -> Option<OpenId> {
-        self.writer
-    }
-
-    pub fn finish_write(&mut self) -> Option<OpenId> {
-        self.writer.take()
+    pub fn deliver_write(
+        &mut self,
+        flow: &mut FileLifecycle,
+        delivery: FileDelivery,
+    ) -> Option<(OpenId, FileCompletion)> {
+        if flow.generation != delivery.id || delivery.kind() == FileKind::Open {
+            return None;
+        }
+        let active = self.active_id();
+        let owner = self.workspace.settle_write(delivery.id)?;
+        let Some((_, Screen::Example(presenter))) =
+            self.workspace.iter_mut().find(|(id, _)| *id == owner)
+        else {
+            // The original decision and its write belong to a retired session.
+            // Neither may keep the replacement busy or mark it clean.
+            *flow = FileLifecycle::default();
+            return None;
+        };
+        let result = flow.deliver_document(delivery, presenter)?;
+        if owner != active && matches!(result, FileCompletion::Failed) {
+            self.parked.insert(owner, std::mem::take(flow));
+        }
+        Some((owner, result))
     }
 
     pub fn start_open(
         &mut self,
         flow: &mut FileLifecycle,
         job: FileJob,
-        active: OpenId,
-        targets: Targets,
     ) -> Result<OpenWork, FileError> {
+        if !flow.working_on(&job, FileKind::Open) || flow.decision.is_some() {
+            return Err(FileError::Stale);
+        }
         let JobOperation::Read(source) = job.operation else {
             return Err(FileError::Stale);
         };
-        if flow.generation != job.id
-            || flow.decision.is_some()
-            || !matches!(&flow.phase, FilePhase::Working { kind: FileKind::Open, path } if path == &job.path)
-        {
-            return Err(FileError::Stale);
+        if !source.matches(self.active().file_source()) {
+            return Err(flow.refuse(FileError::Stale));
         }
-        self.yield_focus();
-        if self.pending.len() + self.abandoned.len() >= MAX_PENDING || self.writer.is_some() {
-            flow.phase = FilePhase::Failed {
-                kind: FileKind::Open,
-                path: Some(job.path),
-                error: FileError::Busy,
-            };
-            return Err(FileError::Busy);
+        if !self.workspace.reserve_open(job.id) {
+            return Err(flow.refuse(FileError::Busy));
         }
         flow.phase = FilePhase::Idle;
-        self.pending.push(job.id);
-        self.focus = Some((job.id, active));
         Ok(OpenWork {
             request: Request {
                 id: job.id,
                 path: job.path,
                 source,
             },
-            targets,
+            targets: self.targets(),
             loaded: None,
         })
     }
 
-    pub fn finish_open(
-        &mut self,
-        reply: OpenReply,
-        active: OpenId,
-        current: FileSource<'_>,
-        targets: Targets,
-    ) -> OpenResult {
+    pub fn finish_open(&mut self, reply: OpenReply) -> OpenResult {
+        let targets = self.targets();
         let OpenReply {
             request,
             outcome,
             targets: checked,
         } = reply;
         let id = request.id;
-        let Some(index) = self.pending.iter().position(|key| *key == id) else {
-            self.abandoned.retain(|key| *key != id);
+        let recheck = outcome.is_ok() && !same_targets(&checked, &targets);
+        let Some(focus) = self.workspace.resolve_open(id, recheck) else {
             return OpenResult::Ignore;
         };
         // A competing read may have installed the very same object. Recheck
         // aliases off-thread, carrying the loaded session through the retry.
-        if outcome.is_ok() && !same_targets(&checked, &targets) {
+        if recheck {
             let loaded = match outcome {
                 Ok(ReadOutcome::Opened(item)) => Some(item),
                 _ => None,
@@ -143,11 +164,7 @@ impl FileOperations {
                 loaded,
             });
         }
-        self.pending.swap_remove(index);
-        let focus = self.focus == Some((id, active)) && request.source.matches(current);
-        if self.focus.is_some_and(|(key, _)| key == id) {
-            self.yield_focus();
-        }
+        let focus = focus && request.source.matches(self.active().file_source());
         match outcome {
             Ok(ReadOutcome::Opened(opened)) => OpenResult::Opened(opened, focus),
             Ok(ReadOutcome::Activate(target)) => OpenResult::Activate(target, focus),
@@ -183,5 +200,23 @@ impl OpenWork {
             outcome,
             targets,
         }
+    }
+}
+
+impl FileLifecycle {
+    fn working_on(&self, job: &FileJob, expected: FileKind) -> bool {
+        self.generation == job.id
+            && matches!(&self.phase, FilePhase::Working { kind, path } if *kind == expected && path == job.path())
+    }
+
+    fn refuse(&mut self, error: FileError) -> FileError {
+        if let FilePhase::Working { kind, path } = &self.phase {
+            self.phase = FilePhase::Failed {
+                kind: *kind,
+                path: Some(path.clone()),
+                error,
+            };
+        }
+        error
     }
 }

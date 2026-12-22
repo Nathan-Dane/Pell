@@ -6,14 +6,14 @@ use gpui::{
     px,
 };
 use pell_views::{
-    CloseStep, Workspace,
+    CloseStep,
     operations::{
-        Continuation, FileCommand, FileCompletion, FileDelivery, FileKind, FileLifecycle, FileMenu,
-        OpenId, PickerCompletion,
+        Continuation, FileCommand, FileCompletion, FileKind, FileMenu, OpenId, PickerCompletion,
     },
     presentation::{
-        Affinity, Anchor, CloseRequest, Delivery, Selection,
-        files::{FileDetails, OpenTarget, Opened, labels as text},
+        Affinity, Anchor, CloseRequest, Selection,
+        files::{Opened, labels as text},
+        shell::{self, Tab},
     },
 };
 use std::{
@@ -27,8 +27,6 @@ struct NativeState {
     viewport: editor::SavedViewport,
     scroll: ScrollHandle,
     failure: Option<&'static str>,
-    /// A comparison from a save that settled while this tab was parked.
-    review: Option<FileLifecycle>,
 }
 
 impl NativeState {
@@ -46,7 +44,7 @@ impl NativeState {
 
 #[derive(Default)]
 pub(super) struct Tabs {
-    /// Native state of every inactive tab. `Workspace` alone owns their order.
+    /// Native state of every inactive tab. `WindowSessions` alone owns their order.
     parked: HashMap<OpenId, NativeState>,
     recent: Vec<PathBuf>,
     epoch: u64,
@@ -54,66 +52,13 @@ pub(super) struct Tabs {
     pub pristine: bool,
 }
 
-/// Route a page to the tab that asked for it. Returns the tab that changed.
-pub(super) fn deliver_page(
-    workspace: &mut Workspace<Screen>,
-    ticket: u64,
-    response: Delivery,
-) -> Option<OpenId> {
-    let (id, reader) = workspace.iter_mut().find_map(|(id, screen)| match screen {
-        Screen::Inspection(i) if i.page_id() == ticket => Some((id, i)),
-        _ => None,
-    })?;
-    reader.deliver(response).then_some(id)
-}
-
-/// Settle a write with the tab that started it, mounted or not.
-pub(super) fn deliver_file(
-    workspace: &mut Workspace<Screen>,
-    lifecycle: &mut FileLifecycle,
-    owner: OpenId,
-    delivery: FileDelivery,
-) -> Option<FileCompletion> {
-    let (_, screen) = workspace.iter_mut().find(|(id, _)| *id == owner)?;
-    match screen {
-        Screen::Example(p) => lifecycle.deliver_document(delivery, p),
-        Screen::Inspection(i) => lifecycle.deliver_inspection(delivery, i),
-    }
-}
-
 impl Tabs {
-    /// The first tab whose save still needs a decision.
-    pub fn pending_review(&self, workspace: &Workspace<Screen>) -> Option<OpenId> {
-        workspace
-            .items()
-            .map(|(id, _)| id)
-            .find(|id| self.holds_review(*id))
-    }
-
-    fn holds_review(&self, id: OpenId) -> bool {
+    /// A failure without a comparison waits with its tab's native state.
+    fn set_failure(&mut self, id: OpenId, message: Option<&'static str>) {
         self.parked
-            .get(&id)
-            .is_some_and(|native| native.review.is_some())
-    }
-
-    /// Leave a failed save with its tab and free the window's lifecycle.
-    fn park_failure(
-        &mut self,
-        owner: OpenId,
-        lifecycle: &mut FileLifecycle,
-    ) -> Option<&'static str> {
-        let message = super::files::feedback(lifecycle.phase());
-        let native = self
-            .parked
-            .get_mut(&owner)
-            .expect("inactive tab keeps its native state");
-        let settled = std::mem::take(lifecycle);
-        if settled.review().is_some() {
-            native.review = Some(settled);
-        } else {
-            native.failure = message;
-        }
-        message
+            .get_mut(&id)
+            .expect("inactive tab keeps its native state")
+            .failure = message;
     }
 
     pub fn reset_scroll(&self, id: OpenId) {
@@ -135,50 +80,14 @@ impl Tabs {
     }
 }
 
-impl From<Opened> for Screen {
-    fn from(opened: Opened) -> Self {
-        match opened {
-            Opened::Editable(p) => Self::Example(p),
-            Opened::ReadOnly(i) => Self::Inspection(i),
-        }
-    }
-}
-
-impl Screen {
-    fn details(&self) -> Option<FileDetails<'_>> {
-        match self {
-            Self::Example(p) => p.file_details(),
-            Self::Inspection(i) => i.file_details(),
-        }
-    }
-    fn path(&self) -> Option<PathBuf> {
-        self.details()?.path().map(Path::to_owned)
-    }
-    pub(super) fn dirty(&self) -> bool {
-        self.details().is_some_and(|d| d.identity.modified)
-    }
-    fn label(&self, origin: bool) -> String {
-        let Some(details) = self.details() else {
-            return text::TITLE.into();
-        };
-        let mut name = details.identity.name.clone();
-        if origin && let Some(parent) = details.origin() {
-            name.push_str(" · ");
-            name.push_str(&parent);
-        }
-        if details.identity.modified {
-            name.push_str(" •");
-        }
-        name
-    }
-}
-
 impl Host {
-    pub(super) fn tab_paths(&self) -> Vec<(OpenId, OpenTarget)> {
-        self.sessions
-            .items()
-            .filter_map(|(id, screen)| Some((id, screen.details()?.open_target()?)))
-            .collect()
+    fn shell_tabs(&self) -> Vec<Tab> {
+        shell::tabs(
+            self.sessions
+                .items()
+                .map(|(id, screen)| (id, screen.details())),
+            self.sessions.active_id(),
+        )
     }
 
     pub(super) fn remember_current(&mut self) {
@@ -210,18 +119,18 @@ impl Host {
             return;
         }
         // One lifecycle cannot show a comparison while it tracks another save.
-        if self.file_in_flight() && self.tabs.holds_review(id) {
+        if self.file_in_flight() && self.sessions.holds_review(id) {
             self.hold_file_work(cx);
             return;
         }
-        self.operations.yield_focus();
+        self.sessions.yield_focus();
         // Retire input against the outgoing document before it is parked.
         self.end_input(window, cx);
         let previous = self.sessions.active_id();
         let mut review = None;
         if id != previous && self.sessions.activate(id) {
-            let mut native = self.tabs.unpark(id);
-            review = native.review.take();
+            review = self.sessions.take_review(id);
+            let native = self.tabs.unpark(id);
             let outgoing = self.exchange(native);
             self.tabs.parked.insert(previous, outgoing);
         }
@@ -292,7 +201,13 @@ impl Host {
                 }
             }
             FileCompletion::Failed => {
-                let message = self.tabs.park_failure(owner, &mut self.file_lifecycle);
+                let message = self
+                    .sessions
+                    .take_parked_error(owner)
+                    .map(|(kind, error)| super::files::failure(kind, error));
+                if !self.sessions.holds_review(owner) {
+                    self.tabs.set_failure(owner, message);
+                }
                 if let (Some((name, _)), Some(message)) = (details, message) {
                     self.file_notice = Some(format!("{name} · {message}").into());
                 }
@@ -319,8 +234,9 @@ impl Host {
             }
             CloseStep::Removed(_) => {
                 // The successor is active. The displaced state was the closed tab's.
-                let mut native = self.tabs.unpark(self.sessions.active_id());
-                let review = native.review.take();
+                let id = self.sessions.active_id();
+                let review = self.sessions.take_review(id);
+                let native = self.tabs.unpark(id);
                 drop(self.exchange(native));
                 self.mounted(window, cx);
                 if let Some(review) = review {
@@ -351,7 +267,7 @@ impl Host {
     }
 
     fn close_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.operations.yield_focus();
+        self.sessions.yield_focus();
         if self.hold_file_work(cx) {
             return;
         }
@@ -464,7 +380,7 @@ impl Host {
             Action::Switch(id) => self.switch_tab(id, window, cx),
             Action::Close => self.close_tab(window, cx),
             Action::Heading(byte) => {
-                self.operations.yield_focus();
+                self.sessions.yield_focus();
                 if let Screen::Example(p) = self.sessions.active_mut()
                     && let Some(input) = p.source_input()
                 {
@@ -551,9 +467,9 @@ impl Host {
                 }
             }
             Page::Tabs | Page::Drafts => {
-                for (id, screen) in self.sessions.items() {
-                    if page == Page::Tabs || screen.dirty() {
-                        row(screen.label(true), Action::Switch(id));
+                for tab in self.shell_tabs() {
+                    if page == Page::Tabs || tab.modified {
+                        row(tab.located_label(), Action::Switch(tab.id));
                     }
                 }
                 if page == Page::Tabs {
@@ -734,14 +650,9 @@ impl Host {
             width - chrome.edge
         };
         let epoch = self.tabs.epoch;
-        let count = self.sessions.count();
-        let active = self.sessions.active_index();
+        let tabs = self.shell_tabs();
+        let count = tabs.len();
         let disabled = self.file_locked() || self.panel.is_some();
-        let tabs: Vec<_> = self
-            .sessions
-            .items()
-            .map(|(id, screen)| (id, screen.label(false)))
-            .collect();
         let mut control = |id: usize, label: String, action: Action, selected: bool| {
             let focus = self.button_focus(("desktop", id), cx).clone();
             let kind = if disabled {
@@ -800,12 +711,13 @@ impl Host {
                 } else {
                     (available - 80.).min(168.)
                 };
-                for (i, (id, label)) in tabs.into_iter().enumerate() {
-                    if !all && i != active {
+                for (i, tab) in tabs.into_iter().enumerate() {
+                    if !all && !tab.active {
                         continue;
                     }
+                    let label = tab.label();
                     strip = strip.child(
-                        control(3 + i, label.clone(), Action::Switch(id), i == active)
+                        control(3 + i, label.clone(), Action::Switch(tab.id), tab.active)
                             .w(px(w))
                             .child(
                                 div()
@@ -815,7 +727,7 @@ impl Host {
                             ),
                     );
                     consumed += w + 2.;
-                    if i == active {
+                    if tab.active {
                         strip = strip.child(
                             control(1, text::CLOSE_TAB.into(), Action::Close, false)
                                 .w(px(32.))
@@ -867,6 +779,8 @@ fn centered_strip(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pell_views::window::WindowSessions;
+
     #[test]
     fn strip_centers_and_clears_the_file_button() {
         assert_eq!(
@@ -893,7 +807,7 @@ mod tests {
             next
         }
         let at = |y| gpui::point(px(0.), px(y));
-        let mut workspace = Workspace::new(untitled());
+        let mut workspace = WindowSessions::new(untitled());
         let mut tabs = Tabs::default();
         let mut mounted = NativeState::default();
         let first = workspace.active_id();
@@ -935,59 +849,6 @@ mod tests {
     }
 
     #[test]
-    fn parked_save_conflict_stays_with_its_tab_until_reviewed() {
-        use pell_views::operations::FilePhase;
-        use pell_views::presentation::files::{CheckedFiles, DiskVersion, Files};
-
-        let files = Files {
-            inspect: |_| unreachable!(),
-            save_new: |_, _| unreachable!(),
-            checked: Some(CheckedFiles {
-                same_object: |_, _| Ok(false),
-                same_destination: |a, b| Ok(a == b),
-                probe: |_| Ok(DiskVersion::new("outside".into(), ())),
-                create: |_, _| Err(std::io::ErrorKind::AlreadyExists.into()),
-                replace: |_, _, _| unreachable!(),
-            }),
-        };
-        let mut workspace = Workspace::new(untitled());
-        let mut tabs = Tabs::default();
-        let mut lifecycle = FileLifecycle::default();
-        let owner = workspace.active_id();
-        lifecycle.open_menu();
-        let source = workspace.active().file_source();
-        let picker = lifecycle
-            .start_picker(FileKind::SaveAs, source)
-            .expect("picker");
-        let Some(PickerCompletion::Job(job)) =
-            lifecycle.picked(picker, source, Ok::<_, ()>(Some("note".into())))
-        else {
-            panic!("save job");
-        };
-
-        // Switch away before the write settles.
-        let current = workspace.add(untitled());
-        tabs.parked.insert(owner, NativeState::default());
-        assert_eq!(tabs.pending_review(&workspace), None);
-        let result = deliver_file(&mut workspace, &mut lifecycle, owner, job.execute(files));
-        assert!(matches!(result, Some(FileCompletion::Failed)));
-        assert!(tabs.park_failure(owner, &mut lifecycle).is_some());
-
-        // The current tab is free, while close can still find the decision.
-        assert_eq!(workspace.active_id(), current);
-        assert!(matches!(lifecycle.phase(), FilePhase::Idle));
-        assert_eq!(tabs.pending_review(&workspace), Some(owner));
-        assert!(workspace.activate(owner));
-        let mut review = tabs.unpark(owner).review.expect("parked comparison");
-        assert_eq!(review.review().expect("comparison").disk(), Some("outside"));
-        assert!(
-            review
-                .confirm_replace(workspace.active().file_source())
-                .is_some()
-        );
-    }
-
-    #[test]
     fn closing_a_previous_tab_does_not_strand_the_reader() {
         use pell_views::presentation::{Inspection, SourcePage, SourceSpan};
         let mut reader = Inspection::new(|_| {
@@ -1000,7 +861,7 @@ mod tests {
         });
         let ticket = reader.page_id();
         let reply = reader.take_read().expect("page").execute();
-        let mut workspace = Workspace::new(untitled());
+        let mut workspace = WindowSessions::new(untitled());
         let previous = workspace.add(untitled());
         let target = workspace.add(Screen::Inspection(reader));
         assert!(workspace.activate(previous));
@@ -1019,7 +880,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert_eq!(deliver_page(&mut workspace, ticket, reply), Some(target));
+        assert_eq!(workspace.deliver_page(ticket, reply), Some(target));
         tabs.reset_scroll(target);
         assert_eq!(scroll.offset(), Default::default());
         assert!(workspace.activate(target));

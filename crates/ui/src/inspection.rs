@@ -80,8 +80,7 @@ impl Host {
             let response = pending.await;
             // Closing the window drops the host and its pending result.
             let _ = host.update(cx, |host, cx| {
-                let Some(id) = super::desktop::deliver_page(&mut host.sessions, ticket, response)
-                else {
+                let Some(id) = host.sessions.deliver_page(ticket, response) else {
                     return;
                 };
                 if id == host.sessions.active_id() {

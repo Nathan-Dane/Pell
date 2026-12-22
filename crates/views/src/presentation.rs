@@ -9,6 +9,7 @@ pub(crate) mod gallery;
 mod input;
 mod inspection;
 mod lines;
+pub mod shell;
 mod status;
 mod viewport;
 pub use super::en::UNAVAILABLE;

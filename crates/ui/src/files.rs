@@ -17,8 +17,8 @@ use pell_design::appearance::{
 };
 use pell_views::operations::{
     Continuation, FileCommand, FileCompletion, FileDelivery, FileError, FileJob, FileKind,
-    FileLifecycle, FileMenu, FilePhase, FileScope, FileSource, FileTarget, OpenReply, OpenResult,
-    OpenWork, PickerCompletion,
+    FileLifecycle, FileMenu, FilePhase, FileScope, FileTarget, OpenReply, OpenResult, OpenWork,
+    PickerCompletion,
 };
 use pell_views::presentation::{
     CloseRequest, Intent, NoteIdentity,
@@ -238,7 +238,7 @@ impl Render for FileHint {
     }
 }
 
-fn failure(kind: FileKind, error: FileError) -> &'static str {
+pub(super) fn failure(kind: FileKind, error: FileError) -> &'static str {
     match error {
         FileError::Read => text::OPEN_FAILED,
         FileError::Write => text::SAVE_FAILED,
@@ -303,15 +303,6 @@ fn save_command(command: FileCommand, authorized: bool) -> FileCommand {
     match (command, authorized) {
         (FileCommand::Save, false) => FileCommand::SaveAs,
         _ => command,
-    }
-}
-
-impl Screen {
-    pub(super) fn file_source(&self) -> FileSource<'_> {
-        match self {
-            Self::Example(p) => FileSource::Document(p),
-            Self::Inspection(i) => FileSource::Inspection(i),
-        }
     }
 }
 
@@ -424,7 +415,7 @@ impl Host {
     fn detached_save(&self) -> bool {
         self.dialog.is_none()
             && self.file_lifecycle.decision().is_none()
-            && self.operations.writer().is_some()
+            && self.sessions.writer().is_some()
             && matches!(
                 self.file_lifecycle.phase(),
                 FilePhase::Working {
@@ -441,7 +432,7 @@ impl Host {
 
     /// Refuse an action that must wait for pending reads or a background save.
     pub(super) fn hold_file_work(&mut self, cx: &mut Context<Self>) -> bool {
-        let held = self.operations.opening() || self.detached_save();
+        let held = self.sessions.opening() || self.detached_save();
         if held {
             self.file_hold = true;
             cx.notify();
@@ -453,7 +444,7 @@ impl Host {
     pub(super) fn hold_feedback(&self) -> Option<&'static str> {
         if !self.file_hold {
             None
-        } else if self.operations.opening() {
+        } else if self.sessions.opening() {
             Some(text::FILES_BUSY)
         } else {
             self.detached_save().then_some(text::SAVE_BUSY)
@@ -462,7 +453,7 @@ impl Host {
 
     /// The phase describes the saving document, which may be in another tab.
     fn displayed_phase(&self) -> Option<&FilePhase> {
-        self.operations
+        self.sessions
             .writer()
             .is_none_or(|id| id == self.sessions.active_id())
             .then(|| self.file_lifecycle.phase())
@@ -684,7 +675,7 @@ impl Host {
             return;
         }
         if matches!(command, FileCommand::Save | FileCommand::SaveAs)
-            && self.operations.opening()
+            && self.sessions.opening()
             && self.hold_file_work(cx)
         {
             if self.file_lifecycle.review().is_none() {
@@ -694,7 +685,7 @@ impl Host {
         }
         if matches!(command, FileCommand::New) {
             if self.retire_for_file(target, command, window, cx) {
-                self.operations.yield_focus();
+                self.sessions.yield_focus();
                 self.file_lifecycle.dismiss();
                 self.panel = None;
                 if self.files.is_some() {
@@ -884,13 +875,7 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let paths = self.tab_paths();
-        let result = self.operations.finish_open(
-            reply,
-            self.sessions.active_id(),
-            self.sessions.active().file_source(),
-            paths,
-        );
+        let result = self.sessions.finish_open(reply);
         cx.notify();
         // Automatic activation must not clear a sibling Open's failure.
         let notice = self.file_notice.take();
@@ -939,18 +924,13 @@ impl Host {
         cx: &mut Context<Self>,
     ) {
         self.file_failure = None;
-        if !self.operations.opening() {
+        if !self.sessions.opening() {
             self.file_notice = None;
         }
         self.file_hold = false;
         cx.notify();
-        let paths = self.tab_paths();
-        let active = self.sessions.active_id();
         if job.is_open() {
-            match self
-                .operations
-                .start_open(&mut self.file_lifecycle, job, active, paths)
-            {
+            match self.sessions.start_open(&mut self.file_lifecycle, job) {
                 Ok(work) => {
                     // The read continues without a modal. Return to the text.
                     self.modal_press = None;
@@ -967,31 +947,29 @@ impl Host {
             }
             return;
         }
-        self.operations.start_write(active);
-        let job = cx.background_spawn(async move { job.execute_with_tabs(files, active, &paths) });
+        let Ok(work) = self.sessions.start_write(&mut self.file_lifecycle, job) else {
+            self.show_file_failure(window, cx);
+            return;
+        };
+        let delivery = cx.background_spawn(async move { work.execute(files) });
         cx.spawn_in(window, async move |host, cx| {
-            let result = job.await;
-            let _ = host.update_in(cx, |host, window, cx| host.file_result(result, window, cx));
+            let delivery = delivery.await;
+            let _ = host.update_in(cx, |host, window, cx| {
+                host.file_result(delivery, window, cx)
+            });
         })
         .detach();
     }
 
     fn file_result(&mut self, delivery: FileDelivery, window: &mut Window, cx: &mut Context<Self>) {
-        let active = self.sessions.active_id();
-        let Some(owner) = self.operations.writer() else {
+        let Some((owner, result)) = self
+            .sessions
+            .deliver_write(&mut self.file_lifecycle, delivery)
+        else {
             return;
         };
-        let Some(result) = super::desktop::deliver_file(
-            &mut self.sessions,
-            &mut self.file_lifecycle,
-            owner,
-            delivery,
-        ) else {
-            return;
-        };
-        self.operations.finish_write();
         cx.notify();
-        if owner != active {
+        if owner != self.sessions.active_id() {
             self.settle_parked_save(owner, result);
             return;
         }
@@ -1188,7 +1166,7 @@ impl Host {
         }
         self.displayed_phase()
             .and_then(feedback)
-            .or_else(|| self.operations.opening().then_some(text::OPENING))
+            .or_else(|| self.sessions.opening().then_some(text::OPENING))
     }
 
     fn close_destination(&mut self, window: &mut Window, cx: &mut Context<Self>) {

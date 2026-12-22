@@ -1,0 +1,90 @@
+//! Window-local admission and ownership. Only the matching generation can
+//! settle a job. The host can move focus without changing a writer's owner.
+use super::{OpenId, Workspace};
+
+const MAX_PENDING: usize = 8;
+
+#[derive(Default)]
+pub(super) struct Jobs {
+    pending: Vec<u64>,
+    abandoned: Vec<u64>,
+    focus: Option<(u64, OpenId)>,
+    writer: Option<(u64, OpenId)>,
+}
+
+impl<T> Workspace<T> {
+    pub fn opening(&self) -> bool {
+        !self.jobs.pending.is_empty()
+    }
+
+    pub fn yield_focus(&mut self) {
+        self.jobs.focus = None;
+    }
+
+    pub(super) fn abandon_opens(&mut self) {
+        self.yield_focus();
+        // Keep worker slots charged if quit is subsequently cancelled.
+        self.jobs.abandoned.append(&mut self.jobs.pending);
+    }
+
+    #[must_use]
+    pub fn reserve_open(&mut self, generation: u64) -> bool {
+        self.yield_focus();
+        let active = self.active_id();
+        let jobs = &mut self.jobs;
+        if self.closing.is_some()
+            || jobs.writer.is_some()
+            || jobs.pending.len() + jobs.abandoned.len() >= MAX_PENDING
+            || jobs.pending.contains(&generation)
+            || jobs.abandoned.contains(&generation)
+        {
+            return false;
+        }
+        jobs.pending.push(generation);
+        jobs.focus = Some((generation, active));
+        true
+    }
+
+    /// None discards a foreign or abandoned result. A recheck retains its
+    /// slot and focus eligibility until the final delivery.
+    pub fn resolve_open(&mut self, generation: u64, recheck: bool) -> Option<bool> {
+        let active = self.active_id();
+        let jobs = &mut self.jobs;
+        let Some(index) = jobs.pending.iter().position(|key| *key == generation) else {
+            jobs.abandoned.retain(|key| *key != generation);
+            return None;
+        };
+        let focus = jobs.focus == Some((generation, active));
+        if !recheck {
+            jobs.pending.swap_remove(index);
+            if focus {
+                jobs.focus = None;
+            }
+        }
+        Some(focus)
+    }
+
+    pub fn writer(&self) -> Option<OpenId> {
+        self.jobs.writer.map(|(_, owner)| owner)
+    }
+
+    #[must_use]
+    pub fn reserve_write(&mut self, generation: u64) -> bool {
+        if self.opening() || self.writer().is_some() {
+            return false;
+        }
+        self.jobs.writer = Some((generation, self.active_id()));
+        true
+    }
+
+    /// Return the original identity even when retired. The caller must
+    /// consume that attempt without delivering it to the replacement.
+    pub fn settle_write(&mut self, generation: u64) -> Option<OpenId> {
+        let (expected, owner) = self.jobs.writer?;
+        if expected != generation {
+            return None;
+        }
+        self.jobs.writer = None;
+        Some(owner)
+    }
+}

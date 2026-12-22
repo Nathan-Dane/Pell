@@ -1,13 +1,14 @@
 use pell_views::{
     operations::{
         Continuation, Decision, FileCommand, FileCompletion, FileError, FileJob, FileKind,
-        FileLifecycle, FileOperations, FilePhase, FileSource::Document, OpenId, OpenResult,
-        OpenWork, PickerCompletion, Transition,
+        FileLifecycle, FilePhase, FileSource::Document, OpenId, OpenResult, OpenWork,
+        PickerCompletion, Transition,
     },
     presentation::{
         CloseAnswer, Inspection, Presenter, SourceCommand, SourcePage, SourceSpan,
-        files::{CheckedFiles, DiskVersion, Files, OpenTarget, Opened, labels},
+        files::{CheckedFiles, DiskVersion, Files, Opened, labels},
     },
+    window::{Screen, WindowSessions},
 };
 use std::{
     cell::RefCell,
@@ -909,20 +910,19 @@ fn open_identity_offline_inspection_does_not_block_unrelated_operations() {
     ));
 }
 
-fn targets(workspace: &pell_views::Workspace<Presenter>) -> Vec<(OpenId, OpenTarget)> {
-    workspace
-        .items()
-        .filter_map(|(id, item)| Some((id, item.file_details()?.open_target()?)))
-        .collect()
+fn editor(item: &mut Screen) -> &mut Presenter {
+    let Screen::Example(p) = item else {
+        panic!("editor")
+    };
+    p
 }
 
 fn request(
-    operations: &mut FileOperations,
+    workspace: &mut WindowSessions,
     flow: &mut FileLifecycle,
-    workspace: &pell_views::Workspace<Presenter>,
     path: &str,
 ) -> Result<OpenWork, FileError> {
-    let source = Document(workspace.active());
+    let source = workspace.active().file_source();
     flow.open_menu();
     let picker = flow.start_picker(FileKind::Open, source).expect("picker");
     let Some(PickerCompletion::Job(job)) =
@@ -930,16 +930,15 @@ fn request(
     else {
         panic!("open job")
     };
-    operations.start_open(flow, job, workspace.active_id(), targets(workspace))
+    workspace.start_open(flow, job)
 }
 
 #[test]
 fn concurrent_open_routes_both_orders_and_coalesces_aliases() {
     for alias in [false, true] {
         for reverse in [false, true] {
-            let mut workspace = pell_views::Workspace::new(opened());
+            let mut workspace = WindowSessions::new(Screen::Example(opened()));
             let mut flow = FileLifecycle::default();
-            let mut ops = FileOperations::default();
             install("first", INITIAL);
             if alias {
                 DISK.with_borrow_mut(|d| {
@@ -949,113 +948,86 @@ fn concurrent_open_routes_both_orders_and_coalesces_aliases() {
             } else {
                 install("second", INITIAL);
             }
-            let a = request(&mut ops, &mut flow, &workspace, "first").expect("first");
-            let b = request(&mut ops, &mut flow, &workspace, "second").expect("second");
+            let a = request(&mut workspace, &mut flow, "first").expect("first");
+            let b = request(&mut workspace, &mut flow, "second").expect("second");
             let (early, late) = if reverse { (b, a) } else { (a, b) };
             let early = early.execute(FILES);
             let late = late.execute(FILES);
-            let OpenResult::Opened(Opened::Editable(p), focus) = ops.finish_open(
-                early,
-                workspace.active_id(),
-                Document(workspace.active()),
-                targets(&workspace),
-            ) else {
+            let OpenResult::Opened(Opened::Editable(p), focus) = workspace.finish_open(early)
+            else {
                 panic!("first delivery")
             };
             assert_eq!(focus, reverse);
             let owner = if focus {
-                workspace.add(p)
+                workspace.add(Screen::Example(p))
             } else {
-                workspace.add_background(p)
+                workspace.add_background(Screen::Example(p))
             };
             let current = workspace.active_id();
-            insert(workspace.active_mut(), "typing");
-            let finish = |ops: &mut FileOperations, reply| {
-                ops.finish_open(
-                    reply,
-                    current,
-                    Document(workspace.active()),
-                    targets(&workspace),
-                )
-            };
-            let OpenResult::Retry(work) = finish(&mut ops, late) else {
+            insert(editor(workspace.active_mut()), "typing");
+            let OpenResult::Retry(work) = workspace.finish_open(late) else {
                 panic!("recheck ownership")
             };
-            let result = finish(
-                &mut ops,
-                work.execute(Files {
-                    inspect: |_| panic!("never reread"),
-                    ..FILES
-                }),
-            );
+            let result = workspace.finish_open(work.execute(Files {
+                inspect: |_| panic!("never reread"),
+                ..FILES
+            }));
             match result {
                 OpenResult::Activate(id, false) if alias => assert_eq!(id, owner),
                 OpenResult::Opened(Opened::Editable(p), false) if !alias => {
-                    workspace.add_background(p);
+                    workspace.add_background(Screen::Example(p));
                 }
                 _ => panic!("late result must not take focus"),
             }
             assert_eq!(workspace.count(), if alias { 2 } else { 3 });
             assert_eq!(workspace.active_id(), current);
             assert!(
-                workspace
-                    .active()
+                editor(workspace.active_mut())
                     .draft()
                     .expect("draft")
                     .text()
                     .contains("typing")
             );
-            assert!(!ops.opening());
+            assert!(!workspace.opening());
         }
     }
 }
 
 #[test]
 fn concurrent_open_names_an_ambiguous_request_without_retiring_its_peer() {
-    let workspace = pell_views::Workspace::new(opened());
-    let mut ops = FileOperations::default();
+    let mut w = WindowSessions::new(Screen::Example(opened()));
     let mut flow = FileLifecycle::default();
-    let first = request(&mut ops, &mut flow, &workspace, "bound").expect("first");
-    let second = request(&mut ops, &mut flow, &workspace, "bound").expect("second");
-    let peer = OpenId::new();
-    let finish = |ops: &mut FileOperations, work: OpenWork| {
-        let mut competing = targets(&workspace);
-        competing.push((peer, PathBuf::from("BOUND").into()));
-        ops.finish_open(
-            work.execute(FILES),
-            workspace.active_id(),
-            Document(workspace.active()),
-            competing,
-        )
-    };
-    let OpenResult::Retry(retry) = finish(&mut ops, first) else {
+    let first = request(&mut w, &mut flow, "bound").expect("first");
+    let second = request(&mut w, &mut flow, "other").expect("second");
+    install("other", INITIAL);
+    let sibling = second.execute(FILES);
+    let competing = FILES.open("BOUND".into()).expect("competing path");
+    w.add_background(competing.into());
+    let OpenResult::Retry(retry) = w.finish_open(first.execute(FILES)) else {
         panic!("recheck")
     };
-    assert!(matches!(finish(&mut ops, retry),
+    assert!(matches!(w.finish_open(retry.execute(FILES)),
         OpenResult::Failed(path, FileError::Ambiguous) if path == Path::new("bound")));
-    assert!(ops.opening());
+    assert!(w.opening());
+    let OpenResult::Retry(retry) = w.finish_open(sibling) else {
+        panic!("sibling recheck")
+    };
     assert!(matches!(
-        ops.finish_open(
-            second.execute(FILES),
-            workspace.active_id(),
-            Document(workspace.active()),
-            targets(&workspace)
-        ),
-        OpenResult::Activate(_, true)
+        w.finish_open(retry.execute(FILES)),
+        OpenResult::Opened(_, true)
     ));
 }
 
 #[test]
 fn concurrent_open_bounds_pending_work_and_rejects_foreign_delivery() {
-    let workspace = pell_views::Workspace::new(opened());
+    let mut w = WindowSessions::new(Screen::Example(opened()));
     let mut flow = FileLifecycle::default();
-    let mut ops = FileOperations::default();
     let mut pending = Vec::new();
     for _ in 0..8 {
-        pending.push(request(&mut ops, &mut flow, &workspace, "bound").expect("room"));
+        pending.push(request(&mut w, &mut flow, "bound").expect("room"));
     }
     assert!(matches!(
-        request(&mut ops, &mut flow, &workspace, "bound"),
+        request(&mut w, &mut flow, "bound"),
         Err(FileError::Busy)
     ));
     assert!(matches!(
@@ -1065,77 +1037,138 @@ fn concurrent_open_bounds_pending_work_and_rejects_foreign_delivery() {
             ..
         }
     ));
-    let finish = |ops: &mut FileOperations, work: OpenWork| {
-        ops.finish_open(
-            work.execute(FILES),
-            workspace.active_id(),
-            Document(workspace.active()),
-            targets(&workspace),
-        )
-    };
     for work in pending {
         assert!(matches!(
-            finish(&mut ops, work),
+            w.finish_open(work.execute(FILES)),
             OpenResult::Activate(_, false)
         ));
     }
-    assert!(!ops.opening());
-    let retry = request(&mut ops, &mut flow, &workspace, "bound").expect("slot returned");
-    ops.yield_focus();
+    assert!(!w.opening());
+    let retry = request(&mut w, &mut flow, "bound").expect("slot returned");
+    w.yield_focus();
     assert!(matches!(
-        finish(&mut ops, retry),
+        w.finish_open(retry.execute(FILES)),
         OpenResult::Activate(_, false)
     ));
-    let abandoned = request(&mut ops, &mut flow, &workspace, "bound").expect("pending at quit");
-    ops.abandon_opens();
-    assert!(!ops.opening());
-    let latest = request(&mut ops, &mut flow, &workspace, "bound").expect("after cancel");
-    assert!(matches!(finish(&mut ops, abandoned), OpenResult::Ignore));
+    let abandoned = request(&mut w, &mut flow, "bound").expect("pending at quit");
+    w.begin_window_close();
+    assert!(!w.opening());
+    assert_eq!(w.cancel_close(), Some(w.active_id()));
+    let latest = request(&mut w, &mut flow, "bound").expect("after cancel");
     assert!(matches!(
-        finish(&mut ops, latest),
+        w.finish_open(abandoned.execute(FILES)),
+        OpenResult::Ignore
+    ));
+    assert!(matches!(
+        w.finish_open(latest.execute(FILES)),
         OpenResult::Activate(_, true)
     ));
-    let foreign = request(
-        &mut FileOperations::default(),
-        &mut flow,
-        &workspace,
-        "bound",
-    )
-    .expect("another window");
-    assert!(matches!(finish(&mut ops, foreign), OpenResult::Ignore));
+    let mut other = WindowSessions::new(Screen::Example(Presenter::untitled()));
+    let foreign = request(&mut other, &mut flow, "bound").expect("another window");
+    assert!(matches!(
+        w.finish_open(foreign.execute(FILES)),
+        OpenResult::Ignore
+    ));
 }
 
 #[test]
 fn concurrent_open_parked_save_only_updates_its_owner_with_offline_peer() {
-    let mut workspace = pell_views::Workspace::new(opened());
+    let mut workspace = WindowSessions::new(Screen::Example(opened()));
     let owner = workspace.active_id();
     install("peer", INITIAL);
-    let Some(Opened::Editable(peer)) = FILES.open("peer".into()) else {
-        panic!("peer")
-    };
-    let other = workspace.add_background(peer);
-    insert(workspace.active_mut(), "A");
-    let mut ops = FileOperations::default();
+    let peer = FILES.open("peer".into()).expect("peer");
+    let other = workspace.add_background(peer.into());
+    insert(editor(workspace.active_mut()), "A");
     let mut flow = FileLifecycle::default();
-    let job = save(&mut flow, workspace.active());
-    ops.start_write(owner);
+    let job = save(&mut flow, editor(workspace.active_mut()));
+    let work = workspace.start_write(&mut flow, job).expect("admitted");
     DISK.with_borrow_mut(|disk| disk.deny_identity = true);
     assert!(workspace.activate(other));
-    insert(workspace.active_mut(), "B");
-    let delivery = job.execute_with_tabs(FILES, owner, &targets(&workspace));
-    let writer = ops.finish_write().expect("writer");
-    let (_, original) = workspace
-        .iter_mut()
-        .find(|(id, _)| *id == writer)
-        .expect("owner");
-    assert!(matches!(
-        flow.deliver_document(delivery, original),
-        Some(FileCompletion::Saved)
-    ));
-    assert!(!original.file_identity().expect("A").modified);
-    assert!(workspace.active().file_identity().expect("B").modified);
+    insert(editor(workspace.active_mut()), "B");
+    let delivery = work.execute(FILES);
+    assert!(
+        matches!(workspace.deliver_write(&mut flow,delivery),Some((id,FileCompletion::Saved)) if id == owner)
+    );
+    assert!(!workspace.at(0).expect("A").1.dirty());
+    assert!(workspace.active().dirty());
     assert_eq!(workspace.active_id(), other);
     DISK.with_borrow(|disk| assert_eq!(disk.writes, 1));
+}
+
+#[test]
+fn parked_save_conflict_stays_with_its_tab_until_reviewed() {
+    let mut w = WindowSessions::new(Screen::Example(opened()));
+    let owner = w.active_id();
+    install("taken", "outside");
+    let mut flow = FileLifecycle::default();
+    flow.open_menu();
+    let job = select(&mut flow, editor(w.active_mut()), "taken");
+    let work = w.start_write(&mut flow, job).expect("admit save");
+    let current = w.add(Screen::Example(Presenter::untitled()));
+    assert_eq!(w.pending_review(), None);
+    assert!(
+        matches!(w.deliver_write(&mut flow,work.execute(FILES)),Some((id,FileCompletion::Failed)) if id == owner)
+    );
+    assert_eq!(w.active_id(), current);
+    assert!(matches!(flow.phase(), FilePhase::Idle));
+    assert_eq!(w.pending_review(), Some(owner));
+    assert!(w.take_review(owner).is_none());
+    w.begin_window_close();
+    assert_eq!(w.finish_close(), pell_views::CloseStep::Stale);
+    assert!(w.activate(owner));
+    let mut review = w.take_review(owner).expect("parked comparison");
+    assert_eq!(review.review().expect("comparison").disk(), Some("outside"));
+    assert!(review.confirm_replace(w.active().file_source()).is_some());
+    assert!(w.take_review(owner).is_none());
+}
+
+#[test]
+fn workspace_rejects_foreign_save_and_busy_admission_before_io() {
+    let mut w = WindowSessions::new(Screen::Example(opened()));
+    let owner = w.active_id();
+    insert(editor(w.active_mut()), "mine");
+    let mut flow = FileLifecycle::default();
+    let work = request(&mut w, &mut flow, "bound").expect("pending");
+    let job = save(&mut flow, editor(w.active_mut()));
+    assert!(matches!(
+        w.start_write(&mut flow, job),
+        Err(FileError::Busy)
+    ));
+    assert!(matches!(
+        flow.phase(),
+        FilePhase::Failed {
+            error: FileError::Busy,
+            ..
+        }
+    ));
+    assert!(matches!(
+        w.finish_open(work.execute(FILES)),
+        OpenResult::Activate(_, _)
+    ));
+    let job = save(&mut flow, editor(w.active_mut()));
+    let other = w.add(Screen::Example(Presenter::untitled()));
+    assert!(matches!(
+        w.start_write(&mut flow, job),
+        Err(FileError::Stale)
+    ));
+    DISK.with_borrow(|disk| assert_eq!(disk.writes, 0));
+    assert!(w.activate(owner));
+    let job = save(&mut flow, editor(w.active_mut()));
+    let work = w.start_write(&mut flow, job).expect("retry");
+    assert!(w.activate(other));
+    let mut foreign = FileLifecycle::default();
+    foreign.open_menu();
+    let unrelated = select(&mut foreign, editor(w.active_mut()), "taken");
+    install("taken", "untouched");
+    assert!(
+        w.deliver_write(&mut flow, unrelated.execute(FILES))
+            .is_none()
+    );
+    assert_eq!(w.writer(), Some(owner));
+    assert!(
+        matches!(w.deliver_write(&mut flow,work.execute(FILES)),Some((id,FileCompletion::Saved)) if id==owner)
+    );
+    assert_eq!(w.writer(), None);
 }
 
 #[test]
@@ -1175,4 +1208,89 @@ fn open_identity_move_over_bound_path_preserves_conflict_review() {
     ));
     assert!(flow.review().is_some());
     DISK.with_borrow(|d| assert_eq!(d.writes, 0));
+}
+
+#[test]
+fn workspace_cancel_on_second_dirty_tab_restores_all_three_drafts() {
+    use pell_views::CloseStep;
+    let mut w = WindowSessions::new(Screen::Example(Presenter::untitled()));
+    // Review starts at the active tab, then follows the remaining tab order.
+    let first = w.active_id();
+    insert(editor(w.active_mut()), "first");
+    w.add(Screen::Example(Presenter::untitled()));
+    insert(editor(w.active_mut()), "second");
+    let origin = w.add(Screen::Example(Presenter::untitled()));
+    insert(editor(w.active_mut()), "third");
+    let decide = |w: &mut WindowSessions, answer| {
+        let p = editor(w.active_mut());
+        let Transition::Confirm(d) = Decision::start(p, Continuation::Close) else {
+            panic!("dirty")
+        };
+        let ticket = d.request();
+        d.answer(p, ticket, answer)
+    };
+    w.begin_window_close();
+    assert!(matches!(
+        decide(&mut w, CloseAnswer::Discard),
+        Transition::Proceed(Continuation::Close)
+    ));
+    assert_eq!(w.finish_close(), CloseStep::Review(first));
+    assert!(w.activate(first));
+    assert!(matches!(
+        decide(&mut w, CloseAnswer::Cancel),
+        Transition::Stay
+    ));
+    assert_eq!(w.cancel_close(), Some(origin));
+    assert!(w.activate(origin));
+    assert_eq!(w.finish_close(), CloseStep::Stale);
+    assert_eq!(w.count(), 3);
+    for ((_, screen), text) in w.items().zip(["first", "second", "third"]) {
+        let Screen::Example(p) = screen else {
+            panic!("editor")
+        };
+        assert_eq!(p.draft().expect("draft").text(), text);
+        assert!(screen.dirty());
+    }
+}
+
+#[test]
+fn workspace_retired_writer_consumes_only_its_own_attempt() {
+    let mut w = WindowSessions::new(Screen::Example(opened()));
+    let mut flow = FileLifecycle::default();
+    insert(editor(w.active_mut()), "original");
+    let job = save(&mut flow, editor(w.active_mut()));
+    let work = w.start_write(&mut flow, job).expect("save");
+    let reply = work.execute(FILES);
+    let replacement = w.replace_active(Screen::Example(Presenter::untitled()));
+    insert(editor(w.active_mut()), "replacement");
+    assert!(w.deliver_write(&mut flow, reply).is_none());
+    assert_eq!(w.writer(), None);
+    assert!(matches!(flow.phase(), FilePhase::Idle));
+    assert_eq!(w.active_id(), replacement);
+    assert!(w.active().dirty());
+    assert_eq!(
+        editor(w.active_mut()).draft().expect("draft").text(),
+        "replacement"
+    );
+}
+
+#[test]
+fn workspace_plain_failure_is_consumed_once_without_a_review() {
+    let mut w = WindowSessions::new(Screen::Example(opened()));
+    let owner = w.active_id();
+    let mut flow = FileLifecycle::default();
+    let job = save(&mut flow, editor(w.active_mut()));
+    let work = w.start_write(&mut flow, job).expect("save");
+    w.add(Screen::Example(Presenter::untitled()));
+    DISK.with_borrow_mut(|disk| disk.deny = true);
+    assert!(
+        matches!(w.deliver_write(&mut flow,work.execute(FILES)),Some((id,FileCompletion::Failed)) if id == owner)
+    );
+    assert!(matches!(
+        w.take_parked_error(owner),
+        Some((FileKind::Save, FileError::Write))
+    ));
+    assert_eq!(w.take_parked_error(owner), None);
+    assert_eq!(w.pending_review(), None);
+    assert!(matches!(flow.phase(), FilePhase::Idle));
 }

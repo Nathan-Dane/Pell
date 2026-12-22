@@ -1,6 +1,8 @@
 //! Open items outlive their activation. The host supplies the portable item
 //! type so Actions never needs to know how a note or inspection is presented.
 use crate::OpenId;
+mod jobs;
+use jobs::Jobs;
 
 #[cfg(test)]
 mod tests;
@@ -11,6 +13,7 @@ pub struct Workspace<T> {
     items: Vec<(OpenId, T)>,
     active: usize,
     closing: Option<Closing>,
+    jobs: Jobs,
 }
 
 enum Closing {
@@ -38,6 +41,7 @@ impl<T> Workspace<T> {
             items: vec![(OpenId::new(), initial)],
             active: 0,
             closing: None,
+            jobs: Jobs::default(),
         }
     }
 
@@ -79,12 +83,14 @@ impl<T> Workspace<T> {
         {
             self.closing = None;
         }
+        self.yield_focus();
         self.active = index;
         true
     }
 
     pub fn add(&mut self, value: T) -> OpenId {
         let id = self.add_background(value);
+        self.yield_focus();
         self.active = self.items.len() - 1;
         id
     }
@@ -100,17 +106,25 @@ impl<T> Workspace<T> {
     pub fn replace_active(&mut self, value: T) -> OpenId {
         let id = OpenId::new();
         self.closing = None;
+        self.yield_focus();
         self.items[self.active] = (id, value);
         id
     }
 
     pub fn begin_tab_close(&mut self) {
-        self.closing = Some(Closing::Tab(self.active_id()));
+        self.yield_focus();
+        if !self.opening() && self.writer().is_none() {
+            self.closing = Some(Closing::Tab(self.active_id()));
+        }
     }
 
     /// The active item is reviewed first. Never remove previously reviewed
     /// items during quit: cancellation must restore the entire working set.
     pub fn begin_window_close(&mut self, mut dirty: impl FnMut(&T) -> bool) {
+        if self.writer().is_some() {
+            return;
+        }
+        self.abandon_opens();
         let origin = self.active_id();
         let pending = self
             .items
@@ -135,6 +149,9 @@ impl<T> Workspace<T> {
     /// Advance only after the current item's save or discard was accepted.
     /// The file lifecycle checks revision and write authority before this call.
     pub fn finish_close(&mut self) -> CloseStep {
+        if self.writer().is_some() || self.opening() {
+            return CloseStep::Stale;
+        }
         match self.closing.take() {
             Some(Closing::Tab(id)) if id == self.active_id() => {
                 if self.items.len() == 1 {

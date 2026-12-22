@@ -18,6 +18,7 @@ pub mod patterns {
 }
 pub mod presentation;
 pub mod source;
+pub mod window;
 use pell_actions::{Edit, EditOutcome, HistoryCommand, Rejection, Session, Snapshot};
 
 pub const SAMPLE: &str = include_str!("weekend.md");

@@ -44,6 +44,8 @@ there. Back from the details opens the rest of the File menu.
 **More**, the three dots at the far right, is always there. Choose **All
 actions** to see everything the current note or file supports, including Undo,
 **Outline** and your open tabs. Actions that cannot run now are left out.
+For example, Save As and Close tab return once files finish opening. An open
+menu updates as the window or its files change.
 When the window gets too narrow for the active title, inactive tabs hide first.
 File then moves into More, followed by **+**. More lists the commands of each
 hidden button, and keyboard shortcuts keep working. The dot on File is hidden

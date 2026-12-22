@@ -530,6 +530,7 @@ impl Host {
                 )
         };
         if self.tabs.menu.is_some() {
+            self.follow_commands(window, cx);
             return (self.desktop_menu(body, p, window, cx), p);
         }
         if let Some(panel) = &self.panel

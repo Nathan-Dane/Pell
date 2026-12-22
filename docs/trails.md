@@ -65,8 +65,10 @@ history and viewport without accepting input meant for the previous tab.
    `cargo test -p pell-ui --lib chrome` for native button clearance.
    `actions` in the [desktop host](../crates/ui/src/desktop.rs) is the one list
    behind More and All actions. Run `cargo test -p pell-ui --lib desktop::tests`
-   for folded commands and `popup_tracks_its_invoker` for menu anchors. By hand,
+   for folded and pending commands and `popup_tracks_its_invoker` for menu anchors. By hand,
    fold a focused File or plus by resizing and check that focus moves to More.
+   `follow_commands` updates an open menu. Resize it both ways and let a slow
+   save finish behind it, then check that focus stays on a listed action.
 7. Tab moves start in [reorder](../crates/ui/src/desktop/reorder.rs), which
    names the source and target by `OpenId`. [Window sessions](../crates/views/src/window.rs)
    pass them to `Workspace::relocate`, the only place that changes the order. Run

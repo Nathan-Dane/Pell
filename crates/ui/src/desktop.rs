@@ -354,9 +354,30 @@ enum Home {
     Window,
 }
 
+/// Background file work that makes some commands wait.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pending {
+    Nothing,
+    Opens,
+    Save,
+}
+
+impl Pending {
+    /// Whether an action could run now. Running it checks again.
+    fn allows(self, action: &Action) -> bool {
+        match action {
+            Action::Command(FileCommand::New | FileCommand::Open) => self != Self::Save,
+            Action::Command(FileCommand::Save | FileCommand::SaveAs) | Action::Close => {
+                self == Self::Nothing
+            }
+            _ => true,
+        }
+    }
+}
+
 /// The one list behind More and All actions. It holds only what the document
 /// supports now, so neither menu offers a command that cannot run.
-fn actions(screen: &Screen) -> Vec<(Home, &'static str, Action)> {
+fn actions(screen: &Screen, pending: Pending) -> Vec<(Home, &'static str, Action)> {
     let command = |home, command: FileCommand| (home, command.label(), Action::Command(command));
     let mut list = vec![
         command(Home::Plus, FileCommand::New),
@@ -402,12 +423,18 @@ fn actions(screen: &Screen) -> Vec<(Home, &'static str, Action)> {
     if matches!(screen, Screen::Example(_)) {
         list.push((Home::More, text::OUTLINE, Action::Page(Page::Outline)));
     }
+    list.retain(|(.., action)| pending.allows(action));
     list
 }
 
 /// Actions whose control folded away, then those that live in More.
-fn more_actions(screen: &Screen, plus: bool, file: bool) -> Vec<(&'static str, Action)> {
-    let mut list: Vec<_> = actions(screen)
+fn more_actions(
+    screen: &Screen,
+    pending: Pending,
+    plus: bool,
+    file: bool,
+) -> Vec<(&'static str, Action)> {
+    let mut list: Vec<_> = actions(screen, pending)
         .into_iter()
         .filter(|(home, ..)| match home {
             Home::Plus => !plus,
@@ -419,6 +446,28 @@ fn more_actions(screen: &Screen, plus: bool, file: bool) -> Vec<(&'static str, A
         .collect();
     list.push((text::ALL_ACTIONS, Action::Page(Page::Actions)));
     list
+}
+
+/// Whether a menu's rows still match the commands it should offer.
+fn same_commands<F>(rows: &[(String, Action, F)], next: &[(&'static str, Action)]) -> bool {
+    rows.iter()
+        .map(|(label, ..)| label.as_str())
+        .eq(next.iter().map(|(label, _)| *label))
+}
+
+/// Replace a menu's commands. A command that stays keeps its focus target.
+fn carry_rows<F>(
+    mut previous: Vec<(String, Action, F)>,
+    next: Vec<(&'static str, Action)>,
+    mut fresh: impl FnMut() -> F,
+) -> Vec<(String, Action, F)> {
+    next.into_iter()
+        .map(|(label, action)| {
+            let kept = previous.iter().position(|(name, ..)| name == label);
+            let focus = kept.map_or_else(&mut fresh, |index| previous.swap_remove(index).2);
+            (label.to_owned(), action, focus)
+        })
+        .collect()
 }
 
 #[derive(Clone)]
@@ -569,6 +618,85 @@ impl Host {
 }
 
 impl Host {
+    /// The commands More or All actions should offer now.
+    fn command_rows(&self, page: Page) -> Option<Vec<(&'static str, Action)>> {
+        let screen = self.sessions.active();
+        let pending = if self.file_in_flight() {
+            Pending::Save
+        } else if self.sessions.opening() {
+            Pending::Opens
+        } else {
+            Pending::Nothing
+        };
+        match page {
+            Page::More => {
+                let header = self.tabs.header.as_ref();
+                let plus = header.is_some_and(|header| header.plus.is_some());
+                let file = header.is_some_and(|header| header.file.is_some());
+                Some(more_actions(screen, pending, plus, file))
+            }
+            Page::Actions => Some(
+                actions(screen, pending)
+                    .into_iter()
+                    .map(|(_, label, action)| (label, action))
+                    .collect(),
+            ),
+            _ => None,
+        }
+    }
+
+    /// Resizing and finished file work change what an open menu may offer.
+    /// Update it after this render, before the next input arrives.
+    pub(super) fn follow_commands(&self, window: &Window, cx: &mut Context<Self>) {
+        let stale = self.tabs.menu.as_ref().is_some_and(|menu| {
+            self.command_rows(menu.page)
+                .is_some_and(|next| !same_commands(&menu.rows, &next))
+        });
+        if stale {
+            let host = cx.weak_entity();
+            window.defer(cx, move |window, cx| {
+                let _ = host.update(cx, |host, cx| host.refresh_commands(window, cx));
+            });
+        }
+    }
+
+    fn refresh_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(page) = self.tabs.menu.as_ref().map(|menu| menu.page) else {
+            return;
+        };
+        let Some(next) = self.command_rows(page) else {
+            return;
+        };
+        let Some(menu) = self
+            .tabs
+            .menu
+            .as_mut()
+            .filter(|menu| !same_commands(&menu.rows, &next))
+        else {
+            return;
+        };
+        let focused = menu
+            .rows
+            .iter()
+            .find(|row| row.2.is_focused(window))
+            .map(|row| row.2.clone());
+        let previous = std::mem::take(&mut menu.rows);
+        menu.rows = carry_rows(previous, next, || cx.focus_handle().tab_stop(true));
+        if let Some(focused) = focused {
+            // Both menus end in a page link. Land there when the focused
+            // command is gone, so a repeated Enter cannot run another one.
+            let last = menu.rows.len() - 1;
+            let kept = menu.rows.iter().position(|row| row.2 == focused);
+            let index = kept.unwrap_or(last);
+            window.focus(&menu.rows[index].2, cx);
+            menu.scroll.scroll_to_item(index);
+        }
+        // A press on the old rows must not run anything in the new ones.
+        self.tabs.epoch += 1;
+        self.modal_press = None;
+        cx.notify();
+    }
+
     pub(super) fn show_desktop_menu(
         &mut self,
         page: Page,
@@ -594,15 +722,8 @@ impl Host {
         }
         let mut rows = Vec::new();
         let mut row = |name: String, a| rows.push((name, a, cx.focus_handle().tab_stop(true)));
-        if page == Page::More {
-            let (plus, file) = self.tabs.header.as_ref().map_or((false, false), |header| {
-                (header.plus.is_some(), header.file.is_some())
-            });
-            for (label, action) in more_actions(self.sessions.active(), plus, file) {
-                row(label.into(), action);
-            }
-        } else if page == Page::Actions {
-            for (_, label, action) in actions(self.sessions.active()) {
+        if let Some(commands) = self.command_rows(page) {
+            for (label, action) in commands {
                 row(label.into(), action);
             }
         } else if page == Page::Start {
@@ -735,10 +856,13 @@ impl Host {
             return;
         }
         let Some(menu) = &self.tabs.menu else { return };
-        let offered = menu
-            .rows
-            .iter()
-            .any(|(_, action, _)| matches!(action, Action::Close));
+        // These menus omit Close tab while file work is pending. Its shortcut
+        // still reaches the refusal that explains why.
+        let offered = matches!(menu.page, Page::More | Page::Actions)
+            || menu
+                .rows
+                .iter()
+                .any(|(_, action, _)| matches!(action, Action::Close));
         if let Some(close) = close_request(event, offered) {
             if close {
                 self.close_from_menu(window, cx);
@@ -1443,7 +1567,9 @@ mod tests {
     #[test]
     fn more_takes_over_folded_controls_and_always_leads_to_every_action() {
         let mut screen = untitled();
-        let more = |screen: &Screen, plus, file| labels(more_actions(screen, plus, file));
+        let more = |screen: &Screen, plus, file| {
+            labels(more_actions(screen, Pending::Nothing, plus, file))
+        };
         assert_eq!(
             more(&screen, true, true),
             [text::OUTLINE, text::ALL_ACTIONS]
@@ -1462,10 +1588,7 @@ mod tests {
             more(&screen, false, false)[..3],
             [text::NEW, text::OPEN, text::RECENT]
         );
-        let all = |screen: &Screen| {
-            let list = actions(screen).into_iter();
-            labels(list.map(|(_, label, action)| (label, action)).collect())
-        };
+        let all = |screen: &Screen| all_labels(screen, Pending::Nothing);
         // Everything More can show, apart from its own link, is in the full list.
         let listed = all(&screen);
         for label in more(&screen, false, false) {
@@ -1486,6 +1609,86 @@ mod tests {
         assert!(listed.contains(&"Undo") && !listed.contains(&"Redo"));
     }
 
+    fn all_labels(screen: &Screen, pending: Pending) -> Vec<&'static str> {
+        actions(screen, pending)
+            .into_iter()
+            .map(|(_, label, _)| label)
+            .collect()
+    }
+
+    #[test]
+    fn pending_file_work_hides_only_the_commands_it_would_refuse() {
+        let screen = untitled();
+        for (pending, hidden) in [
+            (Pending::Nothing, &[][..]),
+            (Pending::Opens, &[text::SAVE, text::CLOSE_TAB][..]),
+            (
+                Pending::Save,
+                &[text::NEW, text::OPEN, text::SAVE, text::CLOSE_TAB][..],
+            ),
+        ] {
+            let without = |mut list: Vec<&'static str>| {
+                list.retain(|label| !hidden.contains(label));
+                list
+            };
+            assert_eq!(
+                all_labels(&screen, pending),
+                without(all_labels(&screen, Pending::Nothing))
+            );
+            assert_eq!(
+                labels(more_actions(&screen, pending, false, false)),
+                without(labels(more_actions(
+                    &screen,
+                    Pending::Nothing,
+                    false,
+                    false
+                )))
+            );
+            assert!(!pending.allows(&Action::Command(FileCommand::Save)) || hidden.is_empty());
+        }
+    }
+
+    #[test]
+    fn an_open_menu_follows_changes_in_both_directions_and_keeps_focus_targets() {
+        let screen = untitled();
+        let wide = || more_actions(&screen, Pending::Nothing, true, true);
+        let narrow = || more_actions(&screen, Pending::Nothing, false, false);
+        let saving = || more_actions(&screen, Pending::Save, false, false);
+        let steps = [narrow(), saving(), narrow(), wide()];
+
+        let mut slot = 0;
+        let mut fresh = || {
+            slot += 1;
+            slot
+        };
+        let mut rows = carry_rows(Vec::new(), wide(), &mut fresh);
+        assert!(same_commands(&rows, &wide()));
+        let slot_of = |rows: &[(String, Action, i32)], label: &str| {
+            rows.iter().find(|row| row.0 == label).map(|row| row.2)
+        };
+        let link = slot_of(&rows, text::ALL_ACTIONS);
+        let mut retired = Vec::new();
+        for next in steps {
+            assert!(!same_commands(&rows, &next));
+            let before: Vec<i32> = rows.iter().map(|row| row.2).collect();
+            let expected = labels(next.clone());
+            rows = carry_rows(rows, next, &mut fresh);
+            let shown: Vec<&str> = rows.iter().map(|row| row.0.as_str()).collect();
+            assert_eq!(shown, expected);
+            // The link survives every step and stays last.
+            assert_eq!(slot_of(&rows, text::ALL_ACTIONS), link);
+            assert_eq!(rows.last().map(|row| row.2), link);
+            // A command that comes back gets a new target.
+            assert!(rows.iter().all(|row| !retired.contains(&row.2)));
+            retired.extend(
+                before
+                    .into_iter()
+                    .filter(|slot| rows.iter().all(|row| row.2 != *slot)),
+            );
+        }
+        assert!(!retired.is_empty());
+    }
+
     #[test]
     fn a_read_only_tab_offers_no_editing_actions() {
         use pell_views::presentation::{Inspection, SourcePage, SourceSpan};
@@ -1501,7 +1704,7 @@ mod tests {
         let reply = reader.take_read().expect("page").execute();
         assert!(reader.deliver(reply));
         let screen = Screen::Inspection(reader);
-        let list = more_actions(&screen, false, false);
+        let list = more_actions(&screen, Pending::Nothing, false, false);
         assert_eq!(
             labels(list),
             [
@@ -1514,7 +1717,7 @@ mod tests {
             ]
         );
         // The next page exists, the previous one does not.
-        let pages = actions(&screen)
+        let pages = actions(&screen, Pending::Nothing)
             .into_iter()
             .filter(|(.., action)| matches!(action, Action::Control(..)));
         assert_eq!(pages.count(), 1);

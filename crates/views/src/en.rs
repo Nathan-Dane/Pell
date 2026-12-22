@@ -274,6 +274,9 @@ pub mod file {
     pub const SORT_BY: &str = "Sort by";
     pub const SORT_NAME: &str = "Name";
     pub const BROWSE_FOLDERS: &str = "Browse folders…";
+    /// Names the menu that lists the folders. It opens nothing itself.
+    pub const BROWSE_TITLE: &str = "Browse folders";
+    pub const OPEN_FOLDER: &str = "Open folder…";
     pub const BROWSE_LOCATIONS: &str = "Browse locations";
     pub const PREVIOUS_LOCATION: &str = "Previous location";
     pub const BROWSE_FOLDER: &str = "Browse folder";

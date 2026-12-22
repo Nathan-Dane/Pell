@@ -194,7 +194,7 @@ Focus returns to the status if you opened it there from the keyboard, to
 **More** if you came from All actions, and otherwise to the note. Your text,
 selection and place stay as they were.
 
-Reading time divides the word count by 210 words per minute and rounds up to
+Reading time divides the word count by 210 words per minute (wpm) and rounds up to
 whole minutes. A note without words has no estimate. It is a rough guide, and
 a poor one for tables, code and languages written without spaces.
 

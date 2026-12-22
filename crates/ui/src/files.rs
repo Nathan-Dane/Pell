@@ -372,6 +372,17 @@ impl DetailsReturn {
     }
 }
 
+/// The failure File details shows. A failure from the progress card waits in
+/// the phase, and one that arrived beneath an open page in `file_failure`.
+/// Progress is already part of the save state.
+fn details_failure(phase: &FilePhase, kept: Option<&'static str>) -> Option<&'static str> {
+    match phase {
+        FilePhase::Failed { .. } => feedback(phase),
+        _ => None,
+    }
+    .or(kept)
+}
+
 /// Whether a failed save leaves the open menu or details and their focus alone.
 /// A comparison needs an answer, so it replaces both.
 fn failure_keeps_page(menu: bool, details: bool, review: bool) -> bool {
@@ -1367,7 +1378,7 @@ impl Host {
                     style,
                     details,
                     self.details_state(details),
-                    self.file_failure.map(|message| {
+                    details_failure(phase, self.file_failure).map(|message| {
                         feedback_line(id, message, true, None, p)
                             .px_0()
                             .py_0()
@@ -2213,6 +2224,27 @@ fn file_details_stays_usable_through_a_background_save() {
     for settled in [&FilePhase::Menu, &failed] {
         assert_eq!(DetailsReturn::new(settled), DetailsReturn::Row);
     }
+}
+
+#[test]
+fn reopened_details_keep_a_failed_save_without_repeating_progress() {
+    // Going Back to the progress first leaves the failure in the phase.
+    let failed = FilePhase::Failed {
+        kind: FileKind::Save,
+        path: None,
+        error: FileError::Write,
+    };
+    assert_eq!(details_failure(&failed, None), Some(text::SAVE_FAILED));
+    let working = FilePhase::Working {
+        kind: FileKind::Save,
+        path: "note.txt".into(),
+    };
+    // The state line already says that the save is running.
+    assert_eq!(details_failure(&working, None), None);
+    assert_eq!(details_failure(&FilePhase::Menu, None), None);
+    // A failure that arrived while the details were open stays.
+    let kept = Some(text::SAVE_FAILED);
+    assert_eq!(details_failure(&FilePhase::Menu, kept), kept);
 }
 
 #[test]

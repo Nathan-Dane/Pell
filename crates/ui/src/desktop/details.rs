@@ -22,6 +22,8 @@ const STATUS_BUTTON: ControlId = ("document-details", 0);
 const STATUS_TARGET: usize = usize::MAX;
 const LINE_HEIGHT: f32 = 21.;
 const PADDING: f32 = 4.;
+/// Space above each headed group. More would make common cards scroll.
+const GROUP_GAP: f32 = 6.;
 /// Fits the longest label, Reading time.
 const LABEL_WIDTH: f32 = 84.;
 
@@ -40,16 +42,16 @@ fn messages(
 }
 
 fn group(id: &'static str, label: &'static str) -> Stateful<Div> {
-    div()
-        .id(id)
-        .role(Role::Group)
-        .aria_label(label)
-        .flex_none()
-        .child(
-            div()
-                .font_weight(FontWeight::MEDIUM)
-                .child(gpui::Text::new_inaccessible(label.into())),
-        )
+    div().id(id).role(Role::Group).aria_label(label).flex_none()
+}
+
+/// Draw the group's name above it. Messages explain themselves without one.
+fn headed_group(id: &'static str, label: &'static str) -> Stateful<Div> {
+    group(id, label).pt(px(GROUP_GAP)).child(
+        div()
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(gpui::Text::new_inaccessible(label.into())),
+    )
 }
 
 fn body(
@@ -68,7 +70,7 @@ fn body(
                 .child(gpui::text!(id = (id, 1usize), message))
         }));
     let facts = facts.into_iter().map(|facts| {
-        group(facts.id, facts.label).children(
+        headed_group(facts.id, facts.label).children(
             facts
                 .facts
                 .into_iter()

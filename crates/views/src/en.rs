@@ -95,7 +95,7 @@ pub(super) mod status {
 
     pub fn reading(minutes: usize, rate: usize) -> String {
         let minutes = super::facts::grouped(minutes as u64);
-        format!("About {minutes} min at {rate} words per minute")
+        format!("About {minutes} min at {rate} wpm")
     }
 
     pub fn details(words: usize, characters: usize) -> String {

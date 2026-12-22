@@ -362,7 +362,7 @@ fn reading_time_rounds_up_and_needs_a_word() {
     for (words, minutes) in [(1, 1), (210, 1), (211, 2), (420, 2), (421, 3)] {
         assert_eq!(
             reading(&note(&"word ".repeat(words))),
-            Some(format!("About {minutes} min at 210 words per minute")),
+            Some(format!("About {minutes} min at 210 wpm")),
             "{words}"
         );
     }

@@ -265,7 +265,8 @@ its own tests fill.
    for the tree and `folder_notices` for the document.
 6. [Its menus](../crates/ui/src/sidebar/popup.rs) list Sort and browse and a
    folder's options. If a menu stays open too long, start at `settle_popup`. If a
-   shortcut acts behind one, start at `reaches_window`. A press that reaches the
+   shortcut acts behind one, start at `reaches_window`. If its rows, rule or
+   caption are misplaced, start at `layout`. A press that reaches the
    wrong row starts at `Target` in [modal](../crates/ui/src/modal.rs).
 
 Run `cargo test --locked -p pell-ui --lib sidebar::tree` for rows, messages, focus and

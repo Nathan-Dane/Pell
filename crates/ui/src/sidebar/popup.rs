@@ -10,7 +10,8 @@ use gpui::{
     prelude::*, px, rgb,
 };
 use pell_design::{
-    appearance::{MENU_GROUP_GAP, MENU_INSET},
+    CONTROL_HEIGHT,
+    appearance::MENU_INSET,
     placement::browser::{self, Area},
 };
 use pell_views::{
@@ -24,10 +25,13 @@ use pell_views::{
 /// The most items any of these menus has.
 pub(super) const MAX_ITEMS: usize = 3;
 const ICON: f32 = 16.;
-/// A caption's line and the space above and below it.
-const CAPTION: f32 = 17.;
-const CAPTION_ABOVE: f32 = 4.;
-const CAPTION_BELOW: f32 = 5.;
+const CAPTION_SIZE: f32 = 12.;
+const CAPTION_LINE: f32 = CAPTION_SIZE * 1.42;
+/// Left of a caption, and right of it.
+const CAPTION_INDENT: f32 = 9.;
+const RULE_INDENT: f32 = 6.;
+/// The part of a row's width that a rule crosses.
+const RULE_WIDTH: f32 = 0.94;
 
 pub(super) enum Kind {
     /// Sort and browse. Leaving or entering the full sidebar closes it.
@@ -81,6 +85,9 @@ enum Part {
     Item(Item),
 }
 
+/// A folder's options, below its name.
+const FOLDER: &[Part] = &[Part::Caption, Part::Item(Item::Enter)];
+
 impl Kind {
     fn parts(&self) -> &'static [Part] {
         match self {
@@ -98,7 +105,7 @@ impl Kind {
                 Part::Caption,
                 Part::Item(Item::Name),
             ],
-            Self::Folder(..) => &[Part::Caption, Part::Item(Item::Enter)],
+            Self::Folder(..) => FOLDER,
         }
     }
 
@@ -134,16 +141,58 @@ impl Kind {
     }
 }
 
-fn height(parts: &[Part], row: f32) -> f32 {
-    let inner: f32 = parts
+impl Part {
+    /// The least space above and below. Neighbors share the larger of the two
+    /// that meet, and the card's padding stays outside them.
+    fn space(self) -> (f32, f32) {
+        match self {
+            Self::Caption => (4., 5.),
+            Self::Rule => (3., 3.),
+            Self::Item(_) => (0., 0.),
+        }
+    }
+}
+
+/// These menus have taller rows than others, except where touch needs more.
+fn row_height(shared: f32) -> f32 {
+    shared.max(CONTROL_HEIGHT)
+}
+
+/// Each part of a menu this wide, from the menu's own corner.
+fn layout(parts: &[Part], row: f32, width: f32) -> Vec<Area> {
+    let inner = (width - 2. * MENU_INSET).max(0.);
+    let mut bottom = MENU_INSET;
+    let mut below = 0_f32;
+    parts
         .iter()
-        .map(|part| match part {
-            Part::Caption => CAPTION_ABOVE + CAPTION + CAPTION_BELOW,
-            Part::Rule => MENU_GROUP_GAP,
-            Part::Item(_) => row,
+        .map(|part| {
+            let (above, after) = part.space();
+            let (indent, width, height) = match part {
+                Part::Caption => {
+                    let width = (inner - 2. * CAPTION_INDENT).max(0.);
+                    (CAPTION_INDENT, width, CAPTION_LINE)
+                }
+                Part::Rule => (RULE_INDENT, inner * RULE_WIDTH, 1.),
+                Part::Item(_) => (0., inner, row),
+            };
+            let area = Area {
+                left: MENU_INSET + indent,
+                top: bottom + below.max(above),
+                width,
+                height,
+            };
+            bottom = area.top + height;
+            below = after;
+            area
         })
-        .sum();
-    inner + 2. * MENU_INSET
+        .collect()
+}
+
+/// A menu's full height. Every menu ends with an item, and its width does not
+/// change the height.
+fn height(parts: &[Part], row: f32) -> f32 {
+    let last = layout(parts, row, 0.).pop();
+    last.map_or(0., |area| area.top + area.height) + MENU_INSET
 }
 
 /// Whether a key would act on the window or a document behind the menu.
@@ -353,35 +402,48 @@ impl Host {
         cx: &Context<Self>,
     ) -> Option<Stateful<Div>> {
         let popup = self.sidebar.popup.as_ref()?;
-        let menu = controls::MenuStyle::new(p, pell_platform::primary_pointer(window));
+        let mut menu = controls::MenuStyle::new(p, pell_platform::primary_pointer(window));
+        let row = row_height(menu.row_height.into());
+        menu.row_height = px(row);
         let client = window.viewport_size();
         let parts = popup.kind.parts();
         let place = browser::popup(
             (client.width.into(), client.height.into()),
             popup.anchor,
-            height(parts, menu.row_height.into()),
+            height(parts, row),
         );
         let caption = popup.kind.caption().to_owned();
         let label = popup.kind.label();
         let mut slot = FIRST_ITEM;
         let mut content = Vec::new();
-        for part in parts {
+        let mut bottom = MENU_INSET;
+        for (part, area) in parts.iter().zip(layout(parts, row, place.width)) {
+            let gap = px(area.top - bottom);
+            bottom = area.top + area.height;
+            let indent = px(area.left - MENU_INSET);
             content.push(match part {
-                Part::Rule => modal::menu_rule(p).mx(px(6.)).into_any_element(),
+                Part::Rule => modal::menu_rule(p)
+                    .mt(gap)
+                    .mb_0()
+                    .ml(indent)
+                    .mr_0()
+                    .w(px(area.width))
+                    .into_any_element(),
                 Part::Caption => div()
                     .flex_none()
-                    .mt(px(CAPTION_ABOVE))
-                    .mb(px(CAPTION_BELOW))
-                    .mx(px(9.))
+                    .mt(gap)
+                    .ml(indent)
+                    .w(px(area.width))
+                    .h(px(area.height))
                     .truncate()
-                    .text_size(px(12.))
-                    .line_height(px(CAPTION))
+                    .text_size(px(CAPTION_SIZE))
+                    .line_height(px(CAPTION_LINE))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(p.theme.files_secondary().rgb))
                     .child(caption.clone())
                     .into_any_element(),
                 Part::Item(item) => {
-                    let row = self.popup_item(*item, slot, menu, cx);
+                    let row = self.popup_item(*item, slot, menu, cx).mt(gap);
                     slot += 1;
                     row.into_any_element()
                 }
@@ -443,6 +505,7 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pell_design::appearance::{COARSE_MENU_ROW_HEIGHT, MENU_ROW_HEIGHT};
 
     #[test]
     fn sorting_offers_the_picker_the_other_size_and_the_order() {
@@ -464,8 +527,103 @@ mod tests {
             );
             assert_eq!(menu.items().count(), MAX_ITEMS);
             assert_eq!((size.label(), size.glyph()), (label, glyph));
-            let rows = 3. * 28.;
-            assert_eq!(height(menu.parts(), 28.), rows + 7. + 26. + 10.);
+        }
+    }
+
+    fn near(actual: f32, expected: f32) {
+        assert!((actual - expected).abs() < 0.02, "{actual} != {expected}");
+    }
+
+    fn check(parts: &[Part], row: f32, width: f32, expected: &[[f32; 4]], total: f32) {
+        let areas = layout(parts, row, width);
+        assert_eq!(areas.len(), expected.len());
+        for (area, [left, top, width, height]) in areas.into_iter().zip(expected) {
+            near(area.left, *left);
+            near(area.top, *top);
+            near(area.width, *width);
+            near(area.height, *height);
+        }
+        near(height(parts, row), total);
+    }
+
+    #[test]
+    fn a_rule_and_the_caption_below_it_share_their_space() {
+        let fine = row_height(MENU_ROW_HEIGHT);
+        let coarse = row_height(COARSE_MENU_ROW_HEIGHT);
+        assert_eq!((fine, coarse), (32., 36.));
+        for full in [false, true] {
+            let menu = Kind::Sort { full };
+            let expected = [
+                [5., 5., 284., 32.],
+                [5., 37., 284., 32.],
+                [11., 72., 266.96, 1.],
+                [14., 77., 266., 17.04],
+                [5., 99.04, 284., 32.],
+            ];
+            check(menu.parts(), fine, 294., &expected, 136.04);
+            let expected = [
+                [5., 5., 284., 36.],
+                [5., 41., 284., 36.],
+                [11., 80., 266.96, 1.],
+                [14., 85., 266., 17.04],
+                [5., 107.04, 284., 36.],
+            ];
+            check(menu.parts(), coarse, 294., &expected, 148.04);
+            // A narrower menu keeps its insets, and the rule its share.
+            let expected = [
+                [5., 5., 190., 32.],
+                [5., 37., 190., 32.],
+                [11., 72., 178.6, 1.],
+                [14., 77., 172., 17.04],
+                [5., 99.04, 190., 32.],
+            ];
+            check(menu.parts(), fine, 200., &expected, 136.04);
+        }
+    }
+
+    #[test]
+    fn a_folder_menu_keeps_its_caption_below_the_padding() {
+        let expected = [[14., 9., 266., 17.04], [5., 31.04, 284., 32.]];
+        check(FOLDER, 32., 294., &expected, 68.04);
+        let expected = [[14., 9., 266., 17.04], [5., 31.04, 284., 36.]];
+        check(FOLDER, 36., 294., &expected, 72.04);
+    }
+
+    #[test]
+    fn menus_align_with_their_trigger_and_stay_in_the_window() {
+        let sort = |left| Area {
+            left,
+            top: 75.,
+            width: 28.,
+            height: 30.,
+        };
+        for (client, full, trigger, left) in [
+            ((740., 510.), false, 204., 204.),
+            // In the full sidebar it ends with the button.
+            ((740., 510.), true, 656., 390.),
+            ((1080., 720.), true, 996., 730.),
+            // The smallest window keeps a margin on the right.
+            ((430., 390.), false, 204., 128.),
+            ((430., 390.), true, 346., 80.),
+        ] {
+            let tall = height(Kind::Sort { full }.parts(), 32.);
+            let place = browser::popup(client, sort(trigger), tall);
+            assert_eq!((place.left, place.top, place.width), (left, 111., 294.));
+            assert!(tall <= place.max_height);
+        }
+        // Without room below, the whole menu moves up to the bottom margin.
+        let low = Area {
+            left: 238.,
+            top: 420.,
+            width: 26.,
+            height: 30.,
+        };
+        for parts in [FOLDER, Kind::Sort { full: false }.parts()] {
+            for row in [32., 36.] {
+                let tall = height(parts, row);
+                let place = browser::popup((740., 510.), low, tall);
+                near(place.top + tall, 502.);
+            }
         }
     }
 

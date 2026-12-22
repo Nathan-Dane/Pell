@@ -101,26 +101,29 @@ that 420 px returns. Narrow it again and press Right on the edge. It should stay
 at 330 px, then show 342 px in a wider window. With the edge at 330 px, check
 that the header, history and status fit in the note without touching.
 
-Open **Open tabs**, **Recent** and **Unsaved** from the header menus. Each
-starts with an empty filter and returns focus to the button that opened its
-menu. Hold Enter on a Recent match, open another menu, then release. Nothing
-should open. Point at long and duplicate names in all three lists. The tooltip
-should show the full name and path, and disappear when the tab closes. Then use
-the arrow keys in each list, with the pointer resting on another row. Only the
-focused row's hint should appear, after about half a second, and it should stay
-on screen near the window's edges. Move on quickly, scroll, switch apps, open
-another menu and close the tab with its shortcut. No old hint should stay or
-return, and focus should move only where the key sent it. At 430 × 390 px,
-repeat with a file inside four folders with 200-character names, on the first,
-middle and last visible rows. The hint should stay in the window and off the
-focused row. Page Down and Page Up should reach the whole path without moving
-focus or the list. Try this at 125% scale too, near the end of a list of 200
-tabs. Switch between 100% and 125% with that row focused at the top and the
-bottom. It should stay in view, and scrolling away from it afterwards should
-hold. Point at the same rows and at the tab. The tooltip should fit and show
-both ends of the path. With either hint open, switch to another app. It should
-disappear. With a screen reader, check that each row reads its full path once,
-after its name.
+Open **Open tabs**, **Recent** and **Unsaved tabs** from **All actions**, and
+from the arrow beside **+** or from **+** where they are offered. Recent joins
+**+** after a fourth file. Each list should stay under the button whose menu led
+to it, start with an empty filter and show its own message when it has no rows.
+Escape should close it in one press, even with text in the filter, and return
+focus to that button. Hold Enter on a Recent match, open another menu, then
+release. Nothing should open. Point at long and duplicate names in all three
+lists. The tooltip should show the full name and path, and disappear when the
+tab closes. Then use the arrow keys in each list, with the pointer resting on
+another row. Only the focused row's hint should appear, after about half a
+second, and it should stay on screen near the window's edges. Move on quickly,
+scroll, switch apps, open another menu and close the tab with its shortcut. No
+old hint should stay or return, and focus should move only where the key sent
+it. At 430 × 390 px, repeat with a file inside four folders with 200-character
+names, on the first, middle and last visible rows. The hint should stay in the
+window and off the focused row. Page Down and Page Up should reach the whole
+path without moving focus or the list. Try this at 125% scale too, near the end
+of a list of 200 tabs. Switch between 100% and 125% with that row focused at the
+top and the bottom. It should stay in view, and scrolling away from it
+afterwards should hold. Point at the same rows and at the tab. The tooltip
+should fit and show both ends of the path. With either hint open, switch to
+another app. It should disappear. With a screen reader, check that each row
+reads its full path once, after its name.
 
 Browse a folder with more entries than fit and scroll from end to end. The bar
 should show while the pointer is over the tree and follow without moving rows or
@@ -132,9 +135,12 @@ leaves the bar visible. Check the sidebar in light, dark and high contrast.
 Before a folder is chosen, press **Browse folders…** in Files. Cancel the
 picker, then choose a folder. Cancelling should change nothing. Open the picker
 again from **Sort and browse** and choose a second folder. The first should stay
-until the second is ready. Compare the rows with the system's file manager,
-including hidden, duplicate-looking and very long names. Pressing a file, link
-or unavailable item should not open it or change a tab.
+until the second is ready. **Previous location** and the folder's name should
+then appear above the search. Press the name and cancel the picker it opens.
+Repeat all of this from the keyboard. After choosing, focus should be in the
+tree. Compare the rows with the system's file manager, including hidden,
+duplicate-looking and very long names. Pressing a file, link or unavailable item
+should not open it or change a tab.
 
 From the search press Down to enter the tree. Up, Down, Home and End should move
 by row, Right and Left should open, enter, leave and close folders, and holding
@@ -146,13 +152,35 @@ name in the search and check that Escape, Enter and the arrow keys stay with the
 input method. Search for a name in an open folder and in one that has never been
 opened. Only loaded names should match.
 
+In a folder with at least 40 files, search for the last one, press Down, then
+Escape. The search should empty while focus stays on that file, in view at the
+end of the tree. Scroll away with the pointer. The tree should stay where you
+left it. Repeat with **Clear search**. That should focus the search and show the
+top. Then open a folder inside another, close the outer one and search for a file
+in the inner one. Press Down until you reach the file, then Escape. Focus should
+move to the outer folder, in view and still closed.
+
+Open **Sort and browse**, then a folder's options. In each, try Ctrl+Tab,
+Ctrl+Shift+Tab, and the shortcuts for New, Open, Save and Close tab. Hold them
+too. The menu should stay open, with the same tab and text behind it. Tab,
+Shift+Tab, Up, Down, Home and End should stay in the menu. Escape should return
+to the button, or to the folder in the tree. A press outside should only close
+the menu, and resizing the window should close it as well. Close it and check
+that Ctrl+Tab switches tabs again.
+
 Remove a folder, take away its permissions and disconnect its drive, then open
 it or reopen Files. The row or tree should give a reason and never look empty.
-On a slow drive, typing in the note should stay smooth while a large folder
-loads. Close Files, choose another folder or close the window during the load.
-No old rows should return. The note must not become modified. With a screen
-reader, check that each row reads its name, level, place and whether it is open,
-and that match counts are announced.
+Point at the failed row to read it. Restore access, then close and open the
+folder. Its entries should return. Do the same to the browsed folder and reopen
+Files. Its earlier rows should stay, with the reason in a message by the note.
+The message can disappear while the folder is read again. Pick a folder that
+cannot be opened. The current one should stay, and the message should clear on
+the next attempt. Let both fail together and check that both messages show, in a
+dock and in a sheet at 430 × 390 px. On a slow drive, typing in the note should
+stay smooth while a large folder loads. Close Files, choose another folder or
+close the window during the load. No old rows should return. The note must not
+become modified. With a screen reader, check that each row reads its name,
+level, place and whether it is open, and that match counts are announced.
 
 Tab to the edge and try Left, Right, Home, End and Enter, also with a screen
 reader. Narrow the window below 735 px from there. Focus should stay on the

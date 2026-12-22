@@ -11,8 +11,8 @@ empty text. It is only a hint, so it is never saved, counted or selected, and
 it disappears with the first character, including one still being composed.
 The note's name appears in a tab at the top of the window, even when it is the
 only one. A dot marks unsaved edits. Use **+** after the tabs to create another
-note or open a file. Choose **Files** at the left to show
-[your tabs and recent files](#find-a-tab-or-recent-file) beside the note.
+note or open a file. Choose **Files** at the left to
+[browse a folder](#browse-a-folder) beside the note.
 When tabs run out of room, the arrow beside **+** opens a list of every open
 tab below it. It counts the hidden tabs if there is space
 beside the title.
@@ -27,7 +27,7 @@ Choose a button or use its shortcut to continue. A file that is still opening
 or could not be opened shows a message there, and Escape clears a failure. The
 middle of a long file name is left out.
 Files is hidden until you have a note again. It then returns as you left it,
-with the same width and filter. Press Ctrl+W or ⌘W again to close the empty
+with the same width and search. Press Ctrl+W or ⌘W again to close the empty
 window, even while a file is opening. That file is then not opened. Holding the
 keys down after closing the last tab does not close the window. The window's
 own close button still closes the whole window, after asking about unsaved edits.
@@ -57,15 +57,15 @@ there. Back from the details opens the rest of the File menu.
 
 **More**, the three dots at the far right, is always there. Choose **All
 actions** to see everything the current note or file supports, including Undo,
-**Outline** and links to each list in Files. Actions that cannot run now are left out.
+**Outline** and the lists of [tabs and recent
+files](#find-a-tab-or-recent-file). Actions that cannot run now are left out.
 For example, Save As and Close tab return once files finish opening. An open
-menu updates as the window or its files change.
-When the window gets too narrow for the active title, inactive tabs hide first.
-File then moves into More, followed by **+**. More lists the commands of each
-hidden button, and keyboard shortcuts keep working. The dot on File is hidden
-with it, but the tab still marks unsaved edits and a file that changed on disk
-still shows its message. Escape closes the menu and returns to More. Undo and
-Redo return to the text.
+menu updates as the window or its files change. When the window gets too narrow
+for the active title, inactive tabs hide first. File then moves into More,
+followed by **+**. More lists the commands of each hidden button, and keyboard
+shortcuts keep working. The dot on File is hidden with it, but the tab still
+marks unsaved edits and a file that changed on disk still shows its message.
+Escape closes the menu and returns to More. Undo and Redo return to the text.
 
 You can open another file while the first loads. Keep typing or switch
 tabs and the incoming files will open in the background. Up to eight
@@ -92,24 +92,22 @@ too.
 
 ### Find a tab or recent file
 
-**Files** opens a sidebar beside the note when the window is at least 735
-pixels wide at 100% scale. In a narrower window it opens as a sheet over the
-note. Files starts closed in each new window. Choose it again to close it.
+Three lists open from the header. **All actions**, in More, links to each of them.
 
-- **Open tabs** lists every tab in order and marks the one you are in.
-- **Recent** remembers up to 20 files opened or saved in this window.
-- **Unsaved** lists open tabs with unsaved changes. Menus call it
-  **Unsaved tabs**.
+- **Open tabs** lists every tab in order and marks the one you are in. The
+  arrow beside **+** opens it too.
+- **Recent** remembers up to 20 files opened or saved in this window. **+** shows
+  the latest three, and links to the list when there are more.
+- **Unsaved tabs** lists open tabs with unsaved changes. It is also in **+**.
 
-Neither **Recent** nor **Unsaved** restores discarded work after the app
+Neither **Recent** nor **Unsaved tabs** restores discarded work after the app
 closes. If you see a prompt to discard changes, choose **Cancel** to return to
-the draft. **New note** and **Open…** at the bottom work as they do in **+**.
+the draft.
 
-Type in the filter to narrow any of the three lists. It matches names and the
-folder shown beside them, not the text of your notes. Your filter and place in
-each list stay when you close Files or use another menu. Enter opens the
-highlighted row. In Recent and Unsaved, type something first or move to a
-row with the arrow keys.
+Type to narrow a list. It matches names and the folder shown beside them, not
+the text of your notes. Each visit starts with an empty filter. Enter opens the
+highlighted row. In Recent, type something first or move to a row with the arrow
+keys. Escape closes the list, even with text in the filter.
 
 Point at a row to see its full name and path, or move to it with the arrow keys
 and wait a moment. The next key, scrolling or moving the pointer hides it again.
@@ -118,26 +116,77 @@ to read the rest. Its last line shows where you are. The pointer's version leave
 out the middle of such a path instead.
 Screen readers get the full path as the row's description.
 
-A long list shows a thin bar at
-its right edge for your place, which cannot be dragged. In the sidebar, a line
-also marks the top or bottom of the list when more rows continue that way.
+### Browse a folder
 
-Up and Down move through the filter, buttons and rows. Tab crosses the rows in
-one step. From the sidebar it continues to the rest of the window, while the
-sheet keeps it inside. Escape clears the filter first. Press it again to go from
-the sidebar to the note, or to close the sheet. Closing the sheet this way or by
-pressing outside it returns to the **Files** button if you opened it there, and
-otherwise to the note. Choosing a file always goes to that file. In a read-only
-file, the arrow and Page keys work as soon as you return to it.
+**Files** opens a sidebar beside the note when the window is at least 735
+pixels wide at 100% scale. In a narrower window it opens as a sheet over the
+note. Files starts closed in each new window. Choose it again to close it.
+
+Choose **Browse folders…** and pick a folder to see what it contains. Cancel
+leaves things as they were. Files only shows names. It cannot open, create,
+rename, move or delete anything, so use **Open…** in **+** to open a file. The
+folder is not remembered after the window closes.
+
+Press a folder to open or close it. Entries are sorted by name, with folders and
+files together. A link is shown but never followed, and anything else, such as a
+device, is marked as unavailable. Point at a row for its full name. The list
+does not follow changes on disk by itself. Close and reopen Files to read the
+open folders again.
+
+- **Sort and browse**, beside the search, has **Browse folders…** for picking
+  another folder. The current one stays until the new one is ready. Name is the
+  only order.
+- **Folder options**, the dots that appear when you point at a folder, has
+  **Browse folder**, which shows only that folder.
+- **Previous location** appears after either and goes back, up to eight times.
+  The folder's name beside it opens the picker.
+
+**Search files** matches names in the folders you have opened in this location,
+including ones you have closed again. It does not look inside files or in folders
+that have not been read. Folders around a match stay open while you search.
+Clearing the search brings back the folders as you left them. If you had moved to
+a match, its row stays in view. If that row is inside a closed folder, you land on
+the closed folder instead.
+
+If a folder cannot be read, its row turns to the warning color. Point at it for
+the reason, such as **Folder access denied**. Close and open that folder to try
+again. A problem with the folder you are browsing appears in the list, or as a
+message by the note when earlier rows are still shown. If a newly picked folder
+cannot be opened, a message says why and the current one stays. **Folder changed ·
+Choose it again** means another folder now has that place, so pick it again.
+Some drives cannot be browsed.
+
+Your search, place and open folders stay while Files is closed. A thin bar at the
+right edge shows your place while the pointer is over a long list. It cannot be
+dragged.
+
+From the keyboard, Down moves from the search into the list.
+
+| Key in the list | What it does |
+| --- | --- |
+| Up / Down | Move by one row |
+| Home / End | Go to the first or last row |
+| Right | Open a folder, then move into it |
+| Left | Close a folder, or move to the one around it |
+| Enter or Space | Open or close a folder |
+| Shift+F10 | Show the folder's options |
+
+An open menu in Files keeps the keyboard. The arrow keys and Tab move through
+it, and Escape closes it. Ctrl+Tab and the shortcuts for New, Open, Save and
+Close tab do nothing until then.
+
+Tab crosses the rows in one step. From the sidebar it continues to the rest of
+the window, while the sheet keeps it inside. Escape clears the search first.
+Press it again to go from the sidebar to the note, or to close the sheet. Closing
+the sheet this way or by pressing outside it returns to the **Files** button.
 
 Showing or closing the sidebar with the pointer keeps you typing in the note.
-Opening the sheet moves you to its filter instead.
+Opening the sheet moves you to its search instead.
 If the window becomes too narrow while you are using the sidebar, it turns into
 a sheet. Otherwise it folds away and comes back when there is room. Messages
 about a changed file or failed save stay visible beside the sheet, or inside it
 when it leaves too little room.
 A file that finishes opening while you work in Files opens in the background.
-The sidebar does not browse folders.
 
 Drag the right edge of the sidebar or sheet to choose where it ends, between 210
 and 420 pixels from the left of the window. Double-click the edge to restore the
@@ -147,7 +196,7 @@ edge in a small window makes a new choice, starting from the width you can see.
 Press Escape while dragging to stop at the current width. Switching to another
 app or resizing the window also stops it. Dragging keeps you typing in the note.
 
-From the keyboard, press Tab past **Open…** to reach the edge. Left and Right
+From the keyboard, press Tab past the list to reach the edge. Left and Right
 change the width in steps, Home and End choose the narrowest and widest, and
 Enter restores the original width.
 

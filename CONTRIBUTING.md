@@ -101,7 +101,11 @@ status until its counts disappear and check that it still opens. Try a
 temporary copy, a refused edit, a slow or failed save and a file changed on
 disk. Each message should stay readable in the card, and the status should not
 move while the card is open. Resize the window with it open, beside a docked
-sidebar too. Follow **File details** and Back. With a screen reader, check that
+sidebar too. Follow **File details** and Back. Repeat at 430 × 390 px during a
+slow save. Page Down, End, Enter and Space should work before it finishes, and
+Escape should go back to its progress and then to where you started. Let the
+save succeed, fail and find a changed file while the details are open, and check
+that focus stays on something visible each time. With a screen reader, check that
 the status is announced as **Document details** with its counts.
 
 Use raw or larger files to check read-only inspection. Scroll in both axes

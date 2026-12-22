@@ -1177,10 +1177,15 @@ mod tests {
             operations::FileLifecycle,
             presentation::{Inspection, files::Files},
         };
-        let dir = std::env::temp_dir().join(format!("pell-tab-hint-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("test directory");
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("pell-tab-hint-{}-{unique}", std::process::id()));
+        // Fail on a collision. Cleanup must only touch what this test created.
+        std::fs::create_dir(&dir).expect("new test directory");
         let path = dir.join("saved note.txt");
-        let _ = std::fs::remove_file(&path);
 
         let mut sessions = WindowSessions::new(untitled());
         let id = sessions.active_id();
@@ -1203,7 +1208,7 @@ mod tests {
         let Some(PickerCompletion::Job(job)) = flow.picked(
             picker,
             sessions.active().file_source(),
-            Ok::<_, ()>(Some(path)),
+            Ok::<_, ()>(Some(path.clone())),
         ) else {
             panic!("save job")
         };
@@ -1212,7 +1217,6 @@ mod tests {
         };
         let delivery = work.execute(Files::native(Inspection::from_path));
         let settled = sessions.deliver_write(&mut flow, delivery);
-        std::fs::remove_dir_all(&dir).expect("remove test directory");
         assert!(matches!(settled, Some((owner, FileCompletion::Saved)) if owner == id));
 
         // Another tab becomes active and moves nothing the hint relies on.
@@ -1227,6 +1231,11 @@ mod tests {
         assert!(matches!(sessions.finish_close(), CloseStep::Removed(closed) if closed == id));
         assert_eq!(current_hint(&sessions, id), None);
         assert_eq!(current_hint(&sessions, other), Some(clean));
+
+        // Windows cannot remove a file while a saved version holds it open.
+        drop((sessions, flow));
+        std::fs::remove_file(&path).expect("remove saved note");
+        std::fs::remove_dir(&dir).expect("remove empty test directory");
     }
 
     #[test]

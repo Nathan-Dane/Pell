@@ -158,14 +158,20 @@ fn file_links_are_refused_where_they_can_be_created() -> io::Result<()> {
     for (target, name) in [("note.md", "link"), ("missing", "dangling")] {
         match symlink_file(target, dir.path().join(name)) {
             Err(error) if error.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD) => {
-                writeln!(io::stderr().lock(), "windows file links: SKIPPED, not permitted")?;
+                writeln!(
+                    io::stderr().lock(),
+                    "windows file links: SKIPPED, not permitted"
+                )?;
                 return Ok(());
             }
             created => created?,
         }
         assert_refused(root.open_file(Path::new(name)), io::ErrorKind::Unsupported);
     }
-    writeln!(io::stderr().lock(), "windows file links: EXERCISED, both refused")?;
+    writeln!(
+        io::stderr().lock(),
+        "windows file links: EXERCISED, both refused"
+    )?;
     Ok(())
 }
 

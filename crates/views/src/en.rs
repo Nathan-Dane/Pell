@@ -271,6 +271,17 @@ pub mod file {
         let unit = if count == 1 { "tab" } else { "tabs" };
         format!("{count} {unit} listed")
     }
+    /// Shown under a long path hint with the keys that reach its other pages.
+    pub fn hint_page(page: usize, pages: usize) -> String {
+        let keys = if page == 1 {
+            "Page Down"
+        } else if page == pages {
+            "Page Up"
+        } else {
+            "Page Up or Page Down"
+        };
+        format!("{page} of {pages} · {keys}")
+    }
     /// Separates tabs whose names and locations are identical.
     pub fn tab_position(position: usize) -> String {
         format!("tab {position}")

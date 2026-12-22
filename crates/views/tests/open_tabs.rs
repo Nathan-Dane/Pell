@@ -75,6 +75,48 @@ fn open_tabs_with_one_name_always_show_different_locations() {
 }
 
 #[test]
+fn rows_carry_their_own_full_path_through_save_as() {
+    let native = |path: &str| path.replace('/', std::path::MAIN_SEPARATOR_STR);
+    let paths = ["a/work/notes.md", "b/work/notes.md"].map(native);
+    let full = |list: &OpenTabs| -> Vec<_> {
+        let rows = list.rows();
+        rows.map(|tab| tab.full_path.as_deref().map(str::to_owned))
+            .collect()
+    };
+    let (ids, mut list) = listed(&[Some(paths[0].as_str()), Some(paths[1].as_str())], 0);
+    assert_eq!(full(&list), paths.clone().map(Some));
+
+    // Only a distant folder changes here, so the short location stays "work".
+    let (ids, mut moved) = (vec![ids[0]], listed(&[Some(paths[0].as_str())], 0).1);
+    assert!(replace(&mut moved, &ids, &[Some(paths[0].as_str())], 0));
+    let short = locations(&moved);
+    assert!(replace(&mut moved, &ids, &[Some(paths[1].as_str())], 0));
+    assert_eq!(locations(&moved), short);
+    assert_eq!(full(&moved), [Some(paths[1].clone())]);
+
+    // A closed tab leaves no path behind.
+    assert!(replace(&mut list, &ids, &[Some(paths[1].as_str())], 0));
+    assert_eq!(full(&list), [Some(paths[1].clone())]);
+
+    let mut recent = RecentFiles::default();
+    assert!(recent.replace(&paths.clone().map(PathBuf::from)));
+    for (row, path) in paths.iter().enumerate() {
+        assert_eq!(&*recent.row(row).expect("file").full_path, path);
+    }
+}
+
+#[test]
+fn a_draft_row_says_it_has_no_destination() {
+    use pell_views::presentation::files::labels;
+    let draft = Screen::Example(Presenter::untitled());
+    let id = OpenId::new();
+    let mut list = OpenTabs::default();
+    assert!(list.replace(std::iter::once((id, draft.details())), id));
+    let row = list.row(0).expect("draft");
+    assert_eq!(row.full_path.as_deref(), Some(labels::NO_DESTINATION));
+}
+
+#[test]
 fn the_tab_filter_matches_every_word_in_the_name_or_location() {
     let paths = [
         Some("home/Notes.md"),

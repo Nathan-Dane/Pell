@@ -1,9 +1,10 @@
 use super::Palette;
 use gpui::{
-    Context, Div, LineCap, LineJoin, PathBuilder, PathStyle, Render, Stateful, StrokeOptions,
-    Window, canvas, div, point, prelude::*, px, rgb,
+    App, Context, Div, IndentAdjustment, LineCap, LineFragment, LineJoin, PathBuilder, PathStyle,
+    Render, Stateful, StrokeOptions, Window, canvas, div, point, prelude::*, px, rgb,
 };
 use pell_design::CONTROL_HEIGHT;
+use std::ops::Range;
 
 #[derive(Clone, Copy)]
 pub(super) enum Icon {
@@ -17,22 +18,130 @@ pub(super) enum Icon {
 struct Hint(Palette, &'static str);
 
 impl Render for Hint {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        hint_face(self.0, self.1)
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        pointer_hint(self.0, Some(self.1.to_owned()), window, cx)
     }
 }
 
-pub(super) fn hint_face(p: Palette, text: impl IntoElement) -> Div {
+/// The widest a hint can be before its text wraps.
+pub(super) const HINT_WIDTH: f32 = 280.;
+const HINT_LINE: f32 = 18.;
+const HINT_SIDE: f32 = 8.;
+const HINT_END: f32 = 4.;
+/// Room for shaped text to differ slightly from its measured characters.
+const HINT_SLACK: f32 = 2.;
+/// How far the pointer can move over its control after the tooltip opens.
+const POINTER_TRAVEL: f32 = 40.;
+
+/// Round a length to whole device pixels as GPUI does before layout, with
+/// halves toward zero. Heights here are not negative.
+pub(super) fn device_length(value: f32, scale: f32) -> i32 {
+    (value * scale - 0.5).ceil() as i32
+}
+
+/// The painted size of a hint's lines and its top and bottom edges, in device
+/// pixels. At 125% an 18 px line takes 22 device pixels rather than 22.5.
+#[derive(Clone, Copy)]
+pub(super) struct HintMetrics {
+    line: i32,
+    edge: i32,
+}
+
+impl HintMetrics {
+    pub(super) fn at(scale: f32) -> Self {
+        Self {
+            line: device_length(HINT_LINE, scale),
+            edge: device_length(HINT_END, scale),
+        }
+    }
+
+    /// How many whole lines fit in this many device pixels.
+    pub(super) fn capacity(self, room: i32) -> usize {
+        ((room - 2 * self.edge).max(0) / self.line) as usize
+    }
+
+    #[cfg(test)]
+    pub(super) fn height(self, lines: usize) -> i32 {
+        lines as i32 * self.line + 2 * self.edge
+    }
+}
+
+/// Find where the text wraps by adding cached character widths. Callers shape
+/// only the lines they show, however long a path is.
+pub(super) fn hint_lines(text: &str, window: &Window, cx: &App) -> Vec<Range<usize>> {
+    let font = window.text_style().font();
+    let mut wrapper = cx
+        .text_system()
+        .line_wrapper(font, px(pell_design::LABEL_SIZE));
+    let width = px(HINT_WIDTH - 2. * HINT_SIDE - HINT_SLACK);
+    let mut lines = Vec::new();
+    let mut start = 0;
+    for part in text.split('\n') {
+        let fragments = [LineFragment::text(part)];
+        let mut from = start;
+        for wrap in wrapper.wrap_line(&fragments, width, IndentAdjustment::NoIndent) {
+            lines.push(from..start + wrap.ix);
+            from = start + wrap.ix;
+        }
+        start += part.len();
+        lines.push(from..start);
+        start += 1;
+    }
+    lines
+}
+
+/// The lines to keep at each end when a tooltip cannot show them all. One
+/// line between them marks the gap.
+fn elide(lines: usize, capacity: usize) -> Option<[usize; 2]> {
+    let kept = capacity.max(3) - 1;
+    (lines > kept + 1).then_some([kept - kept / 2, kept / 2])
+}
+
+/// A tooltip's face, hidden in an inactive window and while the keyboard is in
+/// use. GPUI keeps the tooltip under a resting pointer, where it could cover a
+/// focused row's hint. GPUI places it above or below the pointer, so a long
+/// one loses its middle to fit there.
+pub(super) fn pointer_hint(p: Palette, text: Option<String>, window: &Window, cx: &App) -> Div {
+    let shown = window.is_window_active() && !window.last_input_was_keyboard();
+    div().children(text.filter(|_| shown).map(|text| {
+        let above = f32::from(window.mouse_position().y);
+        let below = f32::from(window.viewport_size().height) - above;
+        let scale = window.scale_factor();
+        let room = (above.max(below) - POINTER_TRAVEL) * scale;
+        let capacity = HintMetrics::at(scale).capacity(room.floor() as i32);
+        let lines = hint_lines(&text, window, cx);
+        let line = |range: &Range<usize>| text[range.clone()].to_owned();
+        match elide(lines.len(), capacity) {
+            None => hint_face(p, lines.iter().map(line)),
+            Some([head, tail]) => hint_face(
+                p,
+                lines[..head]
+                    .iter()
+                    .map(line)
+                    .chain(["…".to_owned()])
+                    .chain(lines[lines.len() - tail..].iter().map(line)),
+            ),
+        }
+    }))
+}
+
+/// Paint lines that already fit the hint's width.
+pub(super) fn hint_face(p: Palette, lines: impl IntoIterator<Item = String>) -> Div {
     div()
         .bg(rgb(p.ink))
         .text_color(rgb(p.paper))
         .text_size(px(pell_design::LABEL_SIZE))
+        .line_height(px(HINT_LINE))
         .rounded(px(pell_design::CONTROL_RADIUS))
-        .max_w(px(280.))
-        .whitespace_normal()
-        .px_2()
-        .py_1()
-        .child(text)
+        .max_w(px(HINT_WIDTH))
+        .whitespace_nowrap()
+        .px(px(HINT_SIDE))
+        .py(px(HINT_END))
+        .children(lines.into_iter().map(|line| {
+            div()
+                .h(px(HINT_LINE))
+                .child(gpui::Text::new_inaccessible(line.into()))
+        }))
 }
 
 impl Icon {
@@ -121,5 +230,25 @@ impl Icon {
             .size(px(CONTROL_HEIGHT))
             .flex_none()
             .child(glyph)
+    }
+}
+
+#[test]
+fn a_long_tooltip_keeps_both_ends_within_its_room() {
+    assert_eq!(elide(5, 5), None);
+    for (lines, capacity) in [(42, 8), (42, 9), (6, 5), (42, 3)] {
+        let [head, tail] = elide(lines, capacity).expect("too long");
+        assert!(head > 0 && tail > 0);
+        assert_eq!(head + 1 + tail, capacity);
+    }
+    // Whole lines only, and nothing from negative room.
+    for scale in [1., 1.1, 1.25, 1.5, 1.75, 2.] {
+        let metrics = HintMetrics::at(scale);
+        for lines in [0, 1, 7, 40] {
+            let height = metrics.height(lines);
+            assert_eq!(metrics.capacity(height), lines);
+            assert_eq!(metrics.capacity(height + metrics.line - 1), lines);
+        }
+        assert_eq!(metrics.capacity(-20), 0);
     }
 }

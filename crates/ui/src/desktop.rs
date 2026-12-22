@@ -4,7 +4,7 @@ use super::{
     ButtonKind, ControlId, HeaderControls, Host, Palette, Screen, button, editor,
     files::{ActionReveal, retire_press, reveal_action},
     frame,
-    icon::{Icon, hint_face},
+    icon::{Icon, pointer_hint},
     island, modal, surfaces,
 };
 use gpui::{
@@ -907,6 +907,9 @@ impl Host {
     ) {
         // Rows see this key later and can start their own press.
         retire_press(&mut self.modal_press, event);
+        if self.key_hint_key(Surface::Menu, event, window, cx) {
+            return;
+        }
         if self.tab_filter_composing(Surface::Menu, event, window, cx) {
             // The window must not move focus either. Other keys still reach the
             // platform, which may turn them into text.
@@ -1600,7 +1603,7 @@ impl Render for TabHint {
             .upgrade()
             .and_then(|host| current_hint(&host.read(cx).sessions, self.id));
         // A closed or replaced tab leaves nothing to describe.
-        div().children(text.map(|text| hint_face(super::window_palette(window), text)))
+        pointer_hint(super::window_palette(window), text, window, cx)
     }
 }
 

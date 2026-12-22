@@ -64,7 +64,12 @@ history and viewport without accepting input meant for the previous tab.
    `cargo test -p pell-ui --lib sidebar` for transitions and stale presses.
    If a drag sticks or loses the chosen width, start at
    [resize](../crates/ui/src/sidebar/resize.rs) and add `::resize` to that filter.
-   If a row's tooltip is wrong, start at `row_hint` in the tab list. For the
+   If a row's tooltip or keyboard hint is wrong, start at `row_hint` and `KeyHint`
+   in [hint](../crates/ui/src/desktop/tab_list/hint.rs) and add `::hint` to the
+   `tab_list` filter. `Space` there splits a long path and places the hint. For
+   its wrapping and the pointer's shorter form, start at `hint_lines` in
+   [icon](../crates/ui/src/icon.rs) and run `cargo test -p pell-ui --lib tooltip`.
+   The spoken path is `full_path` in `OpenTabs` and `RecentFiles`. For the
    scroll bar and edge lines, start at `list_cue` in
    [viewport](../crates/ui/src/viewport.rs) and run `cargo test -p pell-ui --lib list_`.
    Then follow the manual steps in [Contributing](../CONTRIBUTING.md).

@@ -81,7 +81,23 @@ click the edge without moving it. Widen the window and check that 420 px returns
 At 210 px, also check that **New note** and **Open…** fit and that names have more
 room than folders. Point at long and duplicate names in all three lists and in
 the overflow menu. The tooltip should show the full name and path, and disappear
-when the tab closes. Fill a list past its height and scroll from end to end. The
+when the tab closes. Then use the arrow keys in each list and in the overflow
+menu, with the pointer resting on another row. Only the focused row's hint should
+appear, after about half a second, and it should stay on screen near the window's
+edges. Move on quickly, scroll, switch apps, open a menu, cross 735 px and close
+the tab with its shortcut. No old hint should stay or return, and focus should
+move only where the key sent it. At 430 × 390 px, repeat with a file inside four
+folders with 200-character names, on the first, middle and last visible rows. The
+hint should stay in the window and off the focused row. Page Down and Page Up
+should reach the whole path without moving focus or the list. Try this at 125%
+scale too, near the end of a list of 200 tabs in the sheet and the overflow menu.
+Switch between 100% and 125% with that row focused at the top and the bottom. It
+should stay in view, and scrolling away from it afterwards should hold.
+Point at the same rows and at the tab. The tooltip should fit and show both ends of the path. With
+either hint open, switch to another app. It should disappear. With a screen
+reader, check that each row reads its full path once, after its name.
+
+Fill a list past its height and scroll from end to end. The
 bar and edge lines should follow without moving rows or covering a focused row.
 Pressing the bar should not resize the sidebar or show the resize cursor. Tab to
 the edge and check that its focus line leaves the bar visible. Check the sidebar

@@ -265,6 +265,8 @@ impl Host {
             self.press = None;
             self.modal_press = None;
             self.disarm_tab_filter();
+            // An inactive window may not draw, so lost focus cannot end it.
+            self.cancel_key_hints(cx);
             self.end_sidebar_drag(cx);
             self.cancel_drag(window, cx);
             if let Some(review) = &mut self.review {

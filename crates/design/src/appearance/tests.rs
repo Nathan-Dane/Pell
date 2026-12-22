@@ -675,6 +675,25 @@ fn live_blur_keeps_geometry_and_respects_high_contrast_without_a_bound() {
 }
 
 #[test]
+fn native_window_tints_are_independent_of_local_filter_strength() {
+    for (scheme, tint) in [
+        (ColorScheme::Light, Color::new(0xfcfdff, 0.925)),
+        (ColorScheme::Dark, Color::new(0x161b27, 0.90)),
+    ] {
+        let theme = Theme {
+            scheme,
+            ..Theme::default()
+        };
+        let window = theme.blurred_surface(SurfaceRole::Window);
+        assert_eq!(window.fill, tint);
+        assert_eq!(
+            window.backdrop,
+            theme.surface_recipe(SurfaceRole::Window, true).backdrop
+        );
+    }
+}
+
+#[test]
 fn dark_islands_stay_lighter_than_the_window_on_the_same_backdrop() {
     let theme = Theme {
         scheme: ColorScheme::Dark,
@@ -729,15 +748,15 @@ fn local_island_preserves_paper_and_limits_extreme_pixels_before_tinting() {
     for (scheme, min, max, tint) in [
         (
             ColorScheme::Light,
-            [192; 3],
+            [195; 3],
             [255; 3],
-            Color::new(0xffffff, 0.68),
+            Color::new(0xffffff, 0.665),
         ),
         (
             ColorScheme::Dark,
             [0; 3],
             [39, 36, 39],
-            Color::new(0x333a46, 0.885),
+            Color::new(0x333a46, 0.87),
         ),
     ] {
         let theme = Theme {
@@ -747,7 +766,7 @@ fn local_island_preserves_paper_and_limits_extreme_pixels_before_tinting() {
         let local = theme.local_island().expect("standard contrast");
         assert_eq!((local.min_rgb, local.max_rgb), (min, max));
         assert_eq!(local.recipe.fill, tint);
-        assert!(local.recipe.backdrop.is_some());
+        assert_eq!(local.recipe.backdrop.expect("local filter").blur, 16.8);
         assert!(
             Theme {
                 borders: BorderPolicy::HighContrast,

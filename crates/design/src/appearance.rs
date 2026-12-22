@@ -285,15 +285,17 @@ impl Theme {
         if self.borders == BorderPolicy::HighContrast {
             return None;
         }
-        // The pressed detail limits green to 36. Keeping red and blue at
-        // the paper's highest channel avoids clipping paper or shifting grays
-        // more than needed. The light floor also covers byte-rounded alpha.
-        let (min_rgb, max_rgb) = match self.scheme {
-            ColorScheme::Light => ([192; 3], [255; 3]),
-            ColorScheme::Dark => ([0; 3], [39, 36, 39]),
+        // Keep pressed details legible after byte rounding. The lighter tint
+        // needs a higher floor. Dark paper still fits below the green limit.
+        let (alpha, min_rgb, max_rgb) = match self.scheme {
+            ColorScheme::Light => (0.665, [195; 3], [255; 3]),
+            ColorScheme::Dark => (0.87, [0; 3], [39, 36, 39]),
         };
+        let mut recipe = self.surface_recipe(SurfaceRole::Island, true);
+        recipe.fill.alpha = alpha;
+        recipe.backdrop.as_mut()?.blur = 16.8;
         Some(LocalIsland {
-            recipe: self.surface_recipe(SurfaceRole::Island, true),
+            recipe,
             min_rgb,
             max_rgb,
         })
@@ -312,10 +314,19 @@ impl Theme {
             return self.surface_recipe(role, false);
         }
         let mut recipe = self.surface_recipe(role, true);
+        if role == Window {
+            // Effective tints over unknown desktop colors. Keep the light
+            // scroll thumb legible over black and dark islands raised over
+            // white. The native compositor controls the window blur radius.
+            recipe.fill = match self.scheme {
+                Light => Color::new(0xfcfdff, 0.925),
+                Dark => Color::new(0x161b27, 0.90),
+            };
+            return recipe;
+        }
         // Minimum 8-bit protection beneath the tint for both floating and
         // byte-rounded alpha. Keep the tint's own contribution unchanged.
         let protection: u8 = match (self.scheme, role) {
-            (Light, Window) => 188, // scroll thumb
             (Light, Island) => 191, // pressed inactive tab and status
             (Dark, Island) => 217,
             // The opaque tab needs its own base for the pressed title.

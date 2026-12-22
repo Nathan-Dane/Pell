@@ -1,6 +1,6 @@
 //! Background file work. Callers authorize a destination before dispatch.
 //! Native handles and version checks stay inside this boundary.
-use crate::{OpenId, TextSnapshot};
+use crate::{OpenId, TextSnapshot, browse::PinnedFile};
 use pell_storage::save;
 use std::{
     io,
@@ -8,6 +8,8 @@ use std::{
     sync::Arc,
 };
 
+mod owners;
+pub use owners::{HeldFile, HeldOwner};
 mod pages;
 pub use pages::{PageReader, ReadError, SourcePage, SourceSpan};
 mod resolve;
@@ -47,6 +49,11 @@ impl DiskVersion {
     }
     pub fn same_capture(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
+    }
+    /// Compare the held files, by any name. An error leaves the match unknown,
+    /// and scripted evidence always gives one. A match never permits a write.
+    fn same_listed(&self, pin: &PinnedFile) -> io::Result<bool> {
+        self.version()?.same_listed(pin.listed())
     }
 }
 

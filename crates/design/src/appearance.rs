@@ -227,6 +227,14 @@ pub struct SurfaceRecipe {
     pub shadow_details: &'static [Shadow],
 }
 
+/// Inclusive sRGB channel limits in RGB order for a locally filtered island.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LocalIsland {
+    pub recipe: SurfaceRecipe,
+    pub min_rgb: [u8; 3],
+    pub max_rgb: [u8; 3],
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Theme {
     pub scheme: ColorScheme,
@@ -271,14 +279,36 @@ impl Theme {
         self.surface_recipe(role, translucent)
     }
 
-    /// Use only for verified live blur with sRGB compositing. No channel bound
-    /// is assumed. The caller must check window and local support separately.
-    /// Cards, rows and tabs still need their containing surface underneath.
+    /// Clamp each blurred sRGB pixel to these bounds before painting the
+    /// island tint. Use the opaque surface when local filtering is unavailable.
+    pub fn local_island(self) -> Option<LocalIsland> {
+        if self.borders == BorderPolicy::HighContrast {
+            return None;
+        }
+        // The pressed detail limits green to 36. Keeping red and blue at
+        // the paper's highest channel avoids clipping paper or shifting grays
+        // more than needed. The light floor also covers byte-rounded alpha.
+        let (min_rgb, max_rgb) = match self.scheme {
+            ColorScheme::Light => ([192; 3], [255; 3]),
+            ColorScheme::Dark => ([0; 3], [39, 36, 39]),
+        };
+        Some(LocalIsland {
+            recipe: self.surface_recipe(SurfaceRole::Island, true),
+            min_rgb,
+            max_rgb,
+        })
+    }
+
+    /// Verified native blur with sRGB compositing and no input channel bound.
+    /// Check window and island support separately. SelectedTab needs an island
+    /// underneath. Other surfaces keep their opaque material recipes.
     pub fn blurred_surface(self, role: SurfaceRole) -> SurfaceRecipe {
         use ColorScheme::{Dark, Light};
         use SurfaceRole::*;
 
-        if self.borders == BorderPolicy::HighContrast {
+        if self.borders == BorderPolicy::HighContrast
+            || !matches!(role, Window | Island | SelectedTab)
+        {
             return self.surface_recipe(role, false);
         }
         let mut recipe = self.surface_recipe(role, true);
@@ -288,22 +318,12 @@ impl Theme {
             (Light, Window) => 188, // scroll thumb
             (Light, Island) => 191, // pressed inactive tab and status
             (Dark, Island) => 217,
-            (Light, Space) => 229, // pressed active tab
-            (Dark, Space) => 199,
-            (Light, Menu) => 191, // pressed shortcuts
-            (Dark, Menu) => 229,
-            (Light, Panel | Dock(_)) => 185, // file row details
-            (Dark, Panel | Dock(_)) => 134,
             // The opaque tab needs its own base for the pressed title.
             (Dark, SelectedTab) => {
                 recipe.fill = Color::opaque(0x2c3441);
                 return recipe;
             }
-            (Light, SelectedTab)
-            | (Dark, Window)
-            | (_, Sheet | Popup | Dialog | Card | FileRow { .. } | Field) => {
-                return recipe;
-            }
+            _ => return recipe,
         };
         let fill = recipe.fill;
         let base = (1. - fill.alpha) * (f32::from(protection) / 255.);

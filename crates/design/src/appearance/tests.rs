@@ -1,9 +1,10 @@
 use super::*;
 use crate::tests::contrast;
 
-const ROLES: [SurfaceRole; 13] = [
+const ROLES: [SurfaceRole; 14] = [
     SurfaceRole::Window,
     SurfaceRole::Island,
+    SurfaceRole::Space,
     SurfaceRole::Panel,
     SurfaceRole::Dock(DockSide::Right),
     SurfaceRole::Sheet,
@@ -22,6 +23,7 @@ fn samples_backdrop(role: SurfaceRole) -> bool {
         role,
         SurfaceRole::Window
             | SurfaceRole::Island
+            | SurfaceRole::Space
             | SurfaceRole::Panel
             | SurfaceRole::Dock(_)
             | SurfaceRole::Sheet
@@ -357,6 +359,7 @@ fn solid_fallback_uses_the_effective_fills_and_sizes() {
     for (role, radius, inset, light, dark) in [
         (Window, 0., 0., 0xeef1f6, 0x1b1f27),
         (Island, 12., 4., 0xffffff, 0x333a46),
+        (Space, 12., 5., 0xf6f7f8, 0x2d343f),
         (Dock(DockSide::Left), 0., 12., 0xf8faff, 0x202630),
         (Sheet, 0., 12., 0xf8faff, 0x2b323e),
         (Popup, 12., 12., 0xf8faff, 0x2b323e),
@@ -470,6 +473,44 @@ fn files_rows_have_distinct_inset_edges_and_docks_have_one_inside_rule() {
         }
         assert_eq!(theme.file_row_hover(), Color::hex(hover));
         assert_eq!(theme.file_row_foreground(true), Color::hex(action));
+    }
+}
+
+#[test]
+fn the_sidebar_changes_only_the_tint_and_inset_of_an_island() {
+    for scheme in [ColorScheme::Light, ColorScheme::Dark] {
+        for borders in [
+            BorderPolicy::Subtle,
+            BorderPolicy::Defined,
+            BorderPolicy::Minimal,
+            BorderPolicy::HighContrast,
+        ] {
+            let theme = Theme {
+                scheme,
+                borders,
+                ..Theme::default()
+            };
+            let island = theme.surface(SurfaceRole::Island);
+            let space = theme.surface(SurfaceRole::Space);
+            assert_ne!(space.fill, island.fill);
+            assert_eq!(
+                SurfaceRecipe {
+                    fill: island.fill,
+                    geometry: island.geometry,
+                    ..space
+                },
+                island
+            );
+            assert_eq!(space.geometry.radius, island.geometry.radius);
+            if borders == BorderPolicy::HighContrast {
+                let edge = space.border.expect("high contrast edge");
+                assert_eq!(edge.color, Color::opaque(theme.palette().ink));
+            }
+            // The filter and hovered rows share this wash over the sidebar.
+            let wash = composite(theme.control(ControlRole::Quiet).hover, space.fill.rgb);
+            contrast(theme.palette().quiet, wash, 4.5);
+            contrast(theme.palette().ink, wash, 4.5);
+        }
     }
 }
 

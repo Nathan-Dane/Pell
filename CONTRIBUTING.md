@@ -50,7 +50,8 @@ outline of a Markdown note in More. Close with Ctrl+W or ⌘W.
 For the Files sidebar, compose text with an input method and press Files with
 the pointer while the window is wide enough to dock. Focus stays in the note and
 the text is entered once. On some systems the press finishes the composition.
-One Undo then removes it. If the composition continues, finish it afterwards and
+If it changed the note, one Undo then reverses it. Replacing text with the same
+text adds no Undo step. If the composition continues, finish it afterwards and
 check the same. In a narrow window, opening the sheet moves focus to the filter
 and cancels a composition the press did not finish. No composed text should
 reach the filter. Compose in the filter too, then press a row. A row that moves
@@ -77,6 +78,13 @@ composition continues, its candidate window should follow the text. Go down to
 not jump. Press Escape, right-click, switch apps or release outside the window during a drag.
 Later moves should do nothing. Choose 420 px, narrow the window to 735 px, then
 click the edge without moving it. Widen the window and check that 420 px returns.
+At 210 px, also check that **New note** and **Open…** fit and that names have more
+room than folders. Point at long and duplicate names in all three lists and in
+the overflow menu. The tooltip should show the full name and path, and disappear
+when the tab closes. Fill a list past its height and scroll from end to end. The
+bar and edge lines should follow without moving rows or covering a focused row.
+Check the sidebar in light and dark.
+
 Tab to the edge and try Left, Right, Home, End and Enter, also with a screen
 reader. Narrow the window below 735 px from there. Focus should move to the
 filter. At 430 px, a failed save should stay readable beside the sheet.

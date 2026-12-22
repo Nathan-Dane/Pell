@@ -78,7 +78,9 @@ Even an identical commit retires the handle. A restart at the same target
 gets a fresh handle, so late callbacks cannot affect the new mark.
 
 The platform can finish a composition before GPUI delivers a pointer press.
-That commit is ordinary checked input with one undo step, whatever was pressed.
+That commit is ordinary checked input, whatever was pressed. It adds one undo
+step only if it changes document bytes. An identical replacement preserves the
+history, so Undo would then reverse an earlier edit.
 Controls must not restore, repeat or drop it. A control that leaves focus in the
 text, such as Files opening a dock or its splitter, also leaves any mark that
 survives the press. Opening a sheet moves focus and cancels one.
@@ -203,10 +205,13 @@ menu keeps its filter and place. Mounting never replaces a list that is already
 there. Row slots are never reused in a window, and only a press on a list's own
 rows is cancelled when that list changes. A menu or sheet returns lost focus to
 the filter. A dock does so only for its own row or control, so a visible list
-never takes focus from the text.
+never takes focus from the text. A row's tooltip keeps only its identity and
+looks up the name and path each time it draws. `viewport::list_cue` paints the
+scroll position in the surface's inset, outside the rows and without input.
 
 The UI's `sidebar` module owns whether Files is hidden, docked or a sheet.
-Design's `placement::sidebar` decides which form fits. Every change of form
+Design's `placement::sidebar` decides which form fits and its `Space` surface
+role supplies the color, edge and shadow. Every change of form
 starts a new epoch, which retires pointer presses and held keys from the
 previous one. New, Open and row choices run the same host actions as the
 menus. A docked sidebar behind a menu or decision only paints, so the document

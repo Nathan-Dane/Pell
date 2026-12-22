@@ -219,7 +219,12 @@ fn gallery_profile_reaches_islands_and_decisions_through_the_shared_recipes() {
     assert!(matches!(shadows, [edge] if edge.inset));
 
     let default = Palette::for_scheme(ColorScheme::Dark);
-    for role in [SurfaceRole::Island, SurfaceRole::Menu, SurfaceRole::Dialog] {
+    for role in [
+        SurfaceRole::Island,
+        SurfaceRole::Space,
+        SurfaceRole::Menu,
+        SurfaceRole::Dialog,
+    ] {
         let recipe = surfaces::recipe(p, role);
         let baseline = surfaces::recipe(default, role);
         assert_eq!(recipe.fill, baseline.fill);

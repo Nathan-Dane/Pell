@@ -1,4 +1,4 @@
-//! One modal operation per window. Keep the old screen until a replacement is ready.
+//! Writes run one at a time. Reads continue in the background.
 mod glyph;
 pub(super) fn folder_icon(ink: u32) -> impl gpui::IntoElement {
     glyph::Glyph::Folder.element(18., ink)
@@ -17,7 +17,8 @@ use pell_design::appearance::{
 };
 use pell_views::operations::{
     Continuation, FileCommand, FileCompletion, FileDelivery, FileError, FileJob, FileKind,
-    FileMenu, FilePhase, FileScope, FileSource, FileTarget, PickerCompletion,
+    FileLifecycle, FileMenu, FilePhase, FileScope, FileSource, FileTarget, OpenReply, OpenResult,
+    OpenWork, PickerCompletion,
 };
 use pell_views::presentation::{
     CloseRequest, Intent, NoteIdentity,
@@ -237,24 +238,30 @@ impl Render for FileHint {
     }
 }
 
-fn feedback(phase: &FilePhase) -> Option<&'static str> {
+fn failure(kind: FileKind, error: FileError) -> &'static str {
+    match error {
+        FileError::Read => text::OPEN_FAILED,
+        FileError::Write => text::SAVE_FAILED,
+        FileError::Exists => text::NAME_TAKEN,
+        FileError::Invalid => text::UNSUPPORTED_CHARACTERS,
+        FileError::Stale => text::DOCUMENT_CHANGED,
+        FileError::Busy if kind == FileKind::Open => text::FILES_BUSY,
+        FileError::Busy
+        | FileError::Unavailable
+        | FileError::Conflict
+        | FileError::UnsupportedFile
+        | FileError::Ambiguous
+        | FileError::ChangedWhileOpening => error.message(),
+    }
+}
+
+pub(super) fn feedback(phase: &FilePhase) -> Option<&'static str> {
     match phase {
         FilePhase::Working { kind, .. } => Some(match kind {
             FileKind::Open => text::OPENING,
             FileKind::Save | FileKind::SaveAs => text::SAVING,
         }),
-        FilePhase::Failed { error, .. } => Some(match error {
-            FileError::Read => text::OPEN_FAILED,
-            FileError::Write => text::SAVE_FAILED,
-            FileError::Exists => text::NAME_TAKEN,
-            FileError::Invalid => text::UNSUPPORTED_CHARACTERS,
-            FileError::Stale => text::DOCUMENT_CHANGED,
-            FileError::Busy
-            | FileError::Unavailable
-            | FileError::Conflict
-            | FileError::UnsupportedFile
-            | FileError::ChangedWhileOpening => error.message(),
-        }),
+        FilePhase::Failed { kind, error, .. } => Some(failure(*kind, *error)),
         FilePhase::Idle | FilePhase::Menu | FilePhase::Picking(_) => None,
     }
 }
@@ -330,11 +337,11 @@ impl Host {
                     description.push_str(" · ");
                     description.push_str(warning);
                 }
-                let destination = match self.file_lifecycle.phase() {
-                    FilePhase::Working {
+                let destination = match self.displayed_phase() {
+                    Some(FilePhase::Working {
                         kind: FileKind::Save | FileKind::SaveAs,
                         path,
-                    } => Some(path.as_path()),
+                    }) => Some(path.as_path()),
                     _ => p.destination(),
                 };
                 if let Some(path) = destination {
@@ -413,12 +420,60 @@ impl Host {
         )
     }
 
+    /// A save outside any leave decision. Its tab can be parked meanwhile.
+    fn detached_save(&self) -> bool {
+        self.dialog.is_none()
+            && self.file_lifecycle.decision().is_none()
+            && self.operations.writer().is_some()
+            && matches!(
+                self.file_lifecycle.phase(),
+                FilePhase::Working {
+                    kind: FileKind::Save | FileKind::SaveAs,
+                    ..
+                }
+            )
+    }
+
+    /// File work that also prevents switching and navigation.
+    pub(super) fn file_locked(&self) -> bool {
+        self.file_in_flight() && !self.detached_save()
+    }
+
+    /// Refuse an action that must wait for pending reads or a background save.
+    pub(super) fn hold_file_work(&mut self, cx: &mut Context<Self>) -> bool {
+        let held = self.operations.opening() || self.detached_save();
+        if held {
+            self.file_hold = true;
+            cx.notify();
+        }
+        held
+    }
+
+    /// The explanation retires with the work that caused it.
+    pub(super) fn hold_feedback(&self) -> Option<&'static str> {
+        if !self.file_hold {
+            None
+        } else if self.operations.opening() {
+            Some(text::FILES_BUSY)
+        } else {
+            self.detached_save().then_some(text::SAVE_BUSY)
+        }
+    }
+
+    /// The phase describes the saving document, which may be in another tab.
+    fn displayed_phase(&self) -> Option<&FilePhase> {
+        self.operations
+            .writer()
+            .is_none_or(|id| id == self.sessions.active_id())
+            .then(|| self.file_lifecycle.phase())
+    }
+
     fn file_state(&self, presenter: &pell_views::presentation::Presenter) -> &'static str {
-        match self.file_lifecycle.phase() {
-            FilePhase::Working {
+        match self.displayed_phase() {
+            Some(FilePhase::Working {
                 kind: FileKind::Save | FileKind::SaveAs,
                 ..
-            } => text::SAVING,
+            }) => text::SAVING,
             _ => presenter.save_status(),
         }
     }
@@ -577,7 +632,7 @@ impl Host {
 
     pub(super) fn cancel_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.hide_desktop_menu();
-        if self.file_in_flight() {
+        if self.file_locked() {
             return;
         }
         if let Some(panel) = self.panel.take() {
@@ -614,6 +669,9 @@ impl Host {
         cx: &mut Context<Self>,
     ) {
         if self.file_in_flight() {
+            if self.hold_file_work(cx) {
+                self.cancel_panel(window, cx);
+            }
             return;
         }
         let command = save_command(
@@ -625,8 +683,18 @@ impl Host {
         {
             return;
         }
+        if matches!(command, FileCommand::Save | FileCommand::SaveAs)
+            && self.operations.opening()
+            && self.hold_file_work(cx)
+        {
+            if self.file_lifecycle.review().is_none() {
+                self.cancel_panel(window, cx);
+            }
+            return;
+        }
         if matches!(command, FileCommand::New) {
             if self.retire_for_file(target, command, window, cx) {
+                self.operations.yield_focus();
                 self.file_lifecycle.dismiss();
                 self.panel = None;
                 if self.files.is_some() {
@@ -781,6 +849,88 @@ impl Host {
         cx.notify();
     }
 
+    /// Resume the comparison left by a save that settled behind another tab.
+    pub(super) fn restore_file_review(
+        &mut self,
+        review: FileLifecycle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.file_lifecycle = review;
+        self.focus_file_review(window, cx);
+    }
+
+    fn run_open(
+        &mut self,
+        work: OpenWork,
+        files: pell_views::presentation::files::Files,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let reply = cx.background_spawn(async move { work.execute(files) });
+        cx.spawn_in(window, async move |host, cx| {
+            let reply = reply.await;
+            let _ = host.update_in(cx, |host, window, cx| {
+                host.open_result(reply, files, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn open_result(
+        &mut self,
+        reply: OpenReply,
+        files: pell_views::presentation::files::Files,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let paths = self.tab_paths();
+        let result = self.operations.finish_open(
+            reply,
+            self.sessions.active_id(),
+            self.sessions.active().file_source(),
+            paths,
+        );
+        cx.notify();
+        // Automatic activation must not clear a sibling Open's failure.
+        let notice = self.file_notice.take();
+        match result {
+            OpenResult::Retry(work) => self.run_open(work, files, window, cx),
+            OpenResult::Ignore => {}
+            OpenResult::Failed(path, error) => {
+                let name = CloseRequest::native_label(path.file_name().unwrap_or(path.as_os_str()));
+                let message = failure(FileKind::Open, error);
+                self.file_notice = Some(format!("{name} · {message}").into());
+            }
+            OpenResult::Opened(opened, focus) => {
+                if focus && self.open_can_focus() {
+                    self.add_document(opened, window, cx);
+                } else {
+                    self.add_background_document(opened);
+                }
+            }
+            OpenResult::Activate(id, focus) => {
+                if focus && self.open_can_focus() {
+                    self.switch_tab(id, window, cx);
+                }
+            }
+        }
+        if self.file_notice.is_none() {
+            self.file_notice = notice;
+        }
+    }
+
+    /// The source is unchanged. Native modality and preedit still keep focus.
+    fn open_can_focus(&self) -> bool {
+        let composing = matches!(self.sessions.active(), Screen::Example(p)
+            if p.source_capture().is_some_and(|input| input.is_marked()));
+        !composing
+            && self.panel.is_none()
+            && self.dialog.is_none()
+            && !self.file_in_flight()
+            && self.file_lifecycle.review().is_none()
+    }
+
     pub(super) fn spawn_file(
         &mut self,
         job: FileJob,
@@ -789,9 +939,35 @@ impl Host {
         cx: &mut Context<Self>,
     ) {
         self.file_failure = None;
+        if !self.operations.opening() {
+            self.file_notice = None;
+        }
+        self.file_hold = false;
         cx.notify();
         let paths = self.tab_paths();
         let active = self.sessions.active_id();
+        if job.is_open() {
+            match self
+                .operations
+                .start_open(&mut self.file_lifecycle, job, active, paths)
+            {
+                Ok(work) => {
+                    // The read continues without a modal. Return to the text.
+                    self.modal_press = None;
+                    if let Some(panel) = self.panel.take() {
+                        if matches!(self.sessions.active(), Screen::Example(_)) {
+                            self.focus_editor(window, cx);
+                        } else {
+                            self.restore_panel_focus(&panel, window, cx);
+                        }
+                    }
+                    self.run_open(work, files, window, cx);
+                }
+                Err(_) => self.show_file_failure(window, cx),
+            }
+            return;
+        }
+        self.operations.start_write(active);
         let job = cx.background_spawn(async move { job.execute_with_tabs(files, active, &paths) });
         cx.spawn_in(window, async move |host, cx| {
             let result = job.await;
@@ -801,35 +977,46 @@ impl Host {
     }
 
     fn file_result(&mut self, delivery: FileDelivery, window: &mut Window, cx: &mut Context<Self>) {
-        let result = match self.sessions.active_mut() {
-            Screen::Example(p) => self.file_lifecycle.deliver_document(delivery, p),
-            Screen::Inspection(i) => self.file_lifecycle.deliver_inspection(delivery, i),
-        };
-        let Some(result) = result else {
+        let active = self.sessions.active_id();
+        let Some(owner) = self.operations.writer() else {
             return;
         };
+        let Some(result) = super::desktop::deliver_file(
+            &mut self.sessions,
+            &mut self.file_lifecycle,
+            owner,
+            delivery,
+        ) else {
+            return;
+        };
+        self.operations.finish_write();
         cx.notify();
+        if owner != active {
+            self.settle_parked_save(owner, result);
+            return;
+        }
         match result {
-            FileCompletion::Failed => self.show_file_failure(window, cx),
-            FileCompletion::Opened(next) => {
-                self.panel = None;
-                self.add_document(next, window, cx);
-            }
-            FileCompletion::Activate(id) => {
-                // The tab may have closed or been replaced since the request.
-                if self.sessions.position(id).is_none() {
-                    if self.panel.is_some() {
+            FileCompletion::Failed => {
+                if self.tabs.menu.is_some() {
+                    if self.file_lifecycle.review().is_none() {
+                        // Keep the open navigation menu and its focus.
+                        self.file_failure = feedback(self.file_lifecycle.phase());
                         self.file_lifecycle.open_menu();
+                        return;
                     }
-                    return;
+                    self.hide_desktop_menu();
+                    self.panel = None;
                 }
-                self.panel = None;
-                self.switch_tab(id, window, cx);
+                self.show_file_failure(window, cx);
             }
+            // Reads settle through `open_result`.
+            FileCompletion::Opened(_) | FileCompletion::Activate(_) => {}
             FileCompletion::Saved => {
                 self.remember_current();
                 if self.dialog.is_some() {
                     self.focus_leave_save(window, cx);
+                } else if self.panel.is_some() {
+                    self.file_lifecycle.open_menu();
                 }
             }
             FileCompletion::Proceed(next) => {
@@ -999,7 +1186,9 @@ impl Host {
         if self.panel.is_some() || self.dialog.is_some() {
             return None;
         }
-        feedback(self.file_lifecycle.phase())
+        self.displayed_phase()
+            .and_then(feedback)
+            .or_else(|| self.operations.opening().then_some(text::OPENING))
     }
 
     fn close_destination(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1053,7 +1242,9 @@ impl Host {
         } else {
             text::START
         };
-        let status = feedback(phase).or(self.file_failure);
+        let status = feedback(phase)
+            .or(self.file_failure)
+            .or(self.hold_feedback());
         let base = |key| {
             file_card((key, id), p, &fit)
                 .track_focus(&panel.focus)
@@ -1795,6 +1986,7 @@ fn standard_menus_only_contain_supported_commands_and_compact_status() {
     assert_eq!(save_command(Save, false), SaveAs);
     assert_eq!(save_command(SaveAs, true), SaveAs);
     assert_eq!(feedback(&FilePhase::Menu), None);
+    assert_eq!(failure(FileKind::Open, FileError::Busy), text::FILES_BUSY);
     for (error, fragment) in [
         (FileError::Busy, "Save busy. Try again shortly."),
         (

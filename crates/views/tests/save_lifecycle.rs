@@ -1,11 +1,12 @@
 use pell_views::{
     operations::{
         Continuation, Decision, FileCommand, FileCompletion, FileError, FileJob, FileKind,
-        FileLifecycle, FilePhase, FileSource::Document, OpenId, PickerCompletion, Transition,
+        FileLifecycle, FileOperations, FilePhase, FileSource::Document, OpenId, OpenResult,
+        OpenWork, PickerCompletion, Transition,
     },
     presentation::{
         CloseAnswer, Inspection, Presenter, SourceCommand, SourcePage, SourceSpan,
-        files::{CheckedFiles, DiskVersion, Files, Opened, labels},
+        files::{CheckedFiles, DiskVersion, Files, OpenTarget, Opened, labels},
     },
 };
 use std::{
@@ -906,6 +907,235 @@ fn open_identity_offline_inspection_does_not_block_unrelated_operations() {
         flow.deliver_document(delivery, &mut p),
         Some(FileCompletion::Opened(_))
     ));
+}
+
+fn targets(workspace: &pell_views::Workspace<Presenter>) -> Vec<(OpenId, OpenTarget)> {
+    workspace
+        .items()
+        .filter_map(|(id, item)| Some((id, item.file_details()?.open_target()?)))
+        .collect()
+}
+
+fn request(
+    operations: &mut FileOperations,
+    flow: &mut FileLifecycle,
+    workspace: &pell_views::Workspace<Presenter>,
+    path: &str,
+) -> Result<OpenWork, FileError> {
+    let source = Document(workspace.active());
+    flow.open_menu();
+    let picker = flow.start_picker(FileKind::Open, source).expect("picker");
+    let Some(PickerCompletion::Job(job)) =
+        flow.picked(picker, source, Ok::<_, ()>(Some(path.into())))
+    else {
+        panic!("open job")
+    };
+    operations.start_open(flow, job, workspace.active_id(), targets(workspace))
+}
+
+#[test]
+fn concurrent_open_routes_both_orders_and_coalesces_aliases() {
+    for alias in [false, true] {
+        for reverse in [false, true] {
+            let mut workspace = pell_views::Workspace::new(opened());
+            let mut flow = FileLifecycle::default();
+            let mut ops = FileOperations::default();
+            install("first", INITIAL);
+            if alias {
+                DISK.with_borrow_mut(|d| {
+                    let file = d.files[Path::new("first")].clone();
+                    d.files.insert("second".into(), file);
+                });
+            } else {
+                install("second", INITIAL);
+            }
+            let a = request(&mut ops, &mut flow, &workspace, "first").expect("first");
+            let b = request(&mut ops, &mut flow, &workspace, "second").expect("second");
+            let (early, late) = if reverse { (b, a) } else { (a, b) };
+            let early = early.execute(FILES);
+            let late = late.execute(FILES);
+            let OpenResult::Opened(Opened::Editable(p), focus) = ops.finish_open(
+                early,
+                workspace.active_id(),
+                Document(workspace.active()),
+                targets(&workspace),
+            ) else {
+                panic!("first delivery")
+            };
+            assert_eq!(focus, reverse);
+            let owner = if focus {
+                workspace.add(p)
+            } else {
+                workspace.add_background(p)
+            };
+            let current = workspace.active_id();
+            insert(workspace.active_mut(), "typing");
+            let finish = |ops: &mut FileOperations, reply| {
+                ops.finish_open(
+                    reply,
+                    current,
+                    Document(workspace.active()),
+                    targets(&workspace),
+                )
+            };
+            let OpenResult::Retry(work) = finish(&mut ops, late) else {
+                panic!("recheck ownership")
+            };
+            let result = finish(
+                &mut ops,
+                work.execute(Files {
+                    inspect: |_| panic!("never reread"),
+                    ..FILES
+                }),
+            );
+            match result {
+                OpenResult::Activate(id, false) if alias => assert_eq!(id, owner),
+                OpenResult::Opened(Opened::Editable(p), false) if !alias => {
+                    workspace.add_background(p);
+                }
+                _ => panic!("late result must not take focus"),
+            }
+            assert_eq!(workspace.count(), if alias { 2 } else { 3 });
+            assert_eq!(workspace.active_id(), current);
+            assert!(
+                workspace
+                    .active()
+                    .draft()
+                    .expect("draft")
+                    .text()
+                    .contains("typing")
+            );
+            assert!(!ops.opening());
+        }
+    }
+}
+
+#[test]
+fn concurrent_open_names_an_ambiguous_request_without_retiring_its_peer() {
+    let workspace = pell_views::Workspace::new(opened());
+    let mut ops = FileOperations::default();
+    let mut flow = FileLifecycle::default();
+    let first = request(&mut ops, &mut flow, &workspace, "bound").expect("first");
+    let second = request(&mut ops, &mut flow, &workspace, "bound").expect("second");
+    let peer = OpenId::new();
+    let finish = |ops: &mut FileOperations, work: OpenWork| {
+        let mut competing = targets(&workspace);
+        competing.push((peer, PathBuf::from("BOUND").into()));
+        ops.finish_open(
+            work.execute(FILES),
+            workspace.active_id(),
+            Document(workspace.active()),
+            competing,
+        )
+    };
+    let OpenResult::Retry(retry) = finish(&mut ops, first) else {
+        panic!("recheck")
+    };
+    assert!(matches!(finish(&mut ops, retry),
+        OpenResult::Failed(path, FileError::Ambiguous) if path == Path::new("bound")));
+    assert!(ops.opening());
+    assert!(matches!(
+        ops.finish_open(
+            second.execute(FILES),
+            workspace.active_id(),
+            Document(workspace.active()),
+            targets(&workspace)
+        ),
+        OpenResult::Activate(_, true)
+    ));
+}
+
+#[test]
+fn concurrent_open_bounds_pending_work_and_rejects_foreign_delivery() {
+    let workspace = pell_views::Workspace::new(opened());
+    let mut flow = FileLifecycle::default();
+    let mut ops = FileOperations::default();
+    let mut pending = Vec::new();
+    for _ in 0..8 {
+        pending.push(request(&mut ops, &mut flow, &workspace, "bound").expect("room"));
+    }
+    assert!(matches!(
+        request(&mut ops, &mut flow, &workspace, "bound"),
+        Err(FileError::Busy)
+    ));
+    assert!(matches!(
+        flow.phase(),
+        FilePhase::Failed {
+            error: FileError::Busy,
+            ..
+        }
+    ));
+    let finish = |ops: &mut FileOperations, work: OpenWork| {
+        ops.finish_open(
+            work.execute(FILES),
+            workspace.active_id(),
+            Document(workspace.active()),
+            targets(&workspace),
+        )
+    };
+    for work in pending {
+        assert!(matches!(
+            finish(&mut ops, work),
+            OpenResult::Activate(_, false)
+        ));
+    }
+    assert!(!ops.opening());
+    let retry = request(&mut ops, &mut flow, &workspace, "bound").expect("slot returned");
+    ops.yield_focus();
+    assert!(matches!(
+        finish(&mut ops, retry),
+        OpenResult::Activate(_, false)
+    ));
+    let abandoned = request(&mut ops, &mut flow, &workspace, "bound").expect("pending at quit");
+    ops.abandon_opens();
+    assert!(!ops.opening());
+    let latest = request(&mut ops, &mut flow, &workspace, "bound").expect("after cancel");
+    assert!(matches!(finish(&mut ops, abandoned), OpenResult::Ignore));
+    assert!(matches!(
+        finish(&mut ops, latest),
+        OpenResult::Activate(_, true)
+    ));
+    let foreign = request(
+        &mut FileOperations::default(),
+        &mut flow,
+        &workspace,
+        "bound",
+    )
+    .expect("another window");
+    assert!(matches!(finish(&mut ops, foreign), OpenResult::Ignore));
+}
+
+#[test]
+fn concurrent_open_parked_save_only_updates_its_owner_with_offline_peer() {
+    let mut workspace = pell_views::Workspace::new(opened());
+    let owner = workspace.active_id();
+    install("peer", INITIAL);
+    let Some(Opened::Editable(peer)) = FILES.open("peer".into()) else {
+        panic!("peer")
+    };
+    let other = workspace.add_background(peer);
+    insert(workspace.active_mut(), "A");
+    let mut ops = FileOperations::default();
+    let mut flow = FileLifecycle::default();
+    let job = save(&mut flow, workspace.active());
+    ops.start_write(owner);
+    DISK.with_borrow_mut(|disk| disk.deny_identity = true);
+    assert!(workspace.activate(other));
+    insert(workspace.active_mut(), "B");
+    let delivery = job.execute_with_tabs(FILES, owner, &targets(&workspace));
+    let writer = ops.finish_write().expect("writer");
+    let (_, original) = workspace
+        .iter_mut()
+        .find(|(id, _)| *id == writer)
+        .expect("owner");
+    assert!(matches!(
+        flow.deliver_document(delivery, original),
+        Some(FileCompletion::Saved)
+    ));
+    assert!(!original.file_identity().expect("A").modified);
+    assert!(workspace.active().file_identity().expect("B").modified);
+    assert_eq!(workspace.active_id(), other);
+    DISK.with_borrow(|disk| assert_eq!(disk.writes, 1));
 }
 
 #[test]

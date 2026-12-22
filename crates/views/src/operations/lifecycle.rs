@@ -1,3 +1,6 @@
+mod coordination;
+pub use coordination::{FileOperations, OpenReply, OpenResult, OpenWork};
+
 use super::{
     Continuation, CreateReceipt, Decision, DeliveryOutcome, FileDelivery, FileError, FileJob,
     FileOutcome, FileReview, FileScope, FileSource, Picker, Transition,

@@ -2,6 +2,18 @@ use super::*;
 use crate::{Edit, Session};
 
 #[test]
+fn background_add_preserves_mount_and_invalidates_an_older_close() {
+    let mut workspace = Workspace::new("active");
+    let origin = workspace.active_id();
+    workspace.begin_tab_close();
+    let incoming = workspace.add_background("incoming");
+    assert_eq!(workspace.active_id(), origin);
+    assert_eq!(workspace.finish_close(), CloseStep::Stale);
+    assert!(workspace.activate(incoming));
+    assert_eq!(*workspace.active(), "incoming");
+}
+
+#[test]
 fn cancel_quit_preserves_every_session_and_undo() {
     let mut w = Workspace::new(Session::new("one".into()));
     let first = w.active_id();

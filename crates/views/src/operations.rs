@@ -14,6 +14,7 @@ use std::{
 pub use pell_actions::OpenId;
 mod lifecycle;
 pub use lifecycle::{FileCompletion, FileKind, FileLifecycle, FilePhase, PickerCompletion};
+pub use lifecycle::{FileOperations, OpenReply, OpenResult, OpenWork};
 
 #[derive(Clone, Copy)]
 pub enum FileSource<'a> {
@@ -257,8 +258,7 @@ struct WriteJob {
 }
 
 enum Completed {
-    Activate(ReadSource, OpenId),
-    Read(ReadSource, Result<Opened, FileError>),
+    Read(ReadSource, Result<ReadOutcome, FileError>),
     Write(WriteJob, WriteResult, Option<WriteLease>),
 }
 
@@ -364,6 +364,7 @@ pub enum FileError {
     Unavailable,
     UnsupportedFile,
     ChangedWhileOpening,
+    Ambiguous,
     Read,
     Write,
     Exists,
@@ -394,6 +395,7 @@ impl FileError {
         match self {
             Self::Busy => labels::SAVE_BUSY,
             Self::Unavailable => labels::SAVE_UNAVAILABLE,
+            Self::Ambiguous => labels::AMBIGUOUS,
             Self::Read => labels::ERROR,
             Self::UnsupportedFile => crate::en::UNSUPPORTED,
             Self::ChangedWhileOpening => crate::en::CHANGED,
@@ -620,7 +622,9 @@ fn checked_writes_only_materialize_the_draft_for_review() {
             OpenId::new(),
             &[(other, PathBuf::from("other").into())],
         );
-    assert!(matches!(activation.result, Completed::Activate(_, id) if id == other));
+    assert!(
+        matches!(activation.result, Completed::Read(_, Ok(ReadOutcome::Activate(id))) if id == other)
+    );
     assert!(matches!(
         flow.deliver_document(conflict, &mut p),
         Some(FileCompletion::Failed)
@@ -677,10 +681,10 @@ fn resolve_open(
     checked: Option<CheckedFiles>,
     selected: &Path,
     tabs: &[(OpenId, OpenTarget)],
-    operation: &JobOperation,
+    write: Option<&WriteJob>,
 ) -> Result<Option<OpenId>, FileError> {
-    let writing = matches!(operation, JobOperation::Write(_));
-    let direct = matches!(operation, JobOperation::Write(job)
+    let writing = write.is_some();
+    let direct = matches!(write, Some(job)
         if job.draft.version().is_some() && job.draft.destination() == Some(selected));
     let mut found = None;
     for (id, target) in tabs {
@@ -720,12 +724,39 @@ fn resolve_open(
             return Err(if writing {
                 FileError::Exists
             } else {
-                FileError::Read
+                FileError::Ambiguous
             });
         }
         found = Some(*id);
     }
     Ok(found)
+}
+
+enum ReadOutcome {
+    Activate(OpenId),
+    Opened(Opened),
+}
+
+fn read(
+    files: Files,
+    path: &Path,
+    tabs: &[(OpenId, OpenTarget)],
+    loaded: Option<Opened>,
+) -> Result<ReadOutcome, FileError> {
+    if let Some(id) = resolve_open(files.checked, path, tabs, None)? {
+        return Ok(ReadOutcome::Activate(id));
+    }
+    if let Some(item) = loaded {
+        return Ok(ReadOutcome::Opened(item));
+    }
+    files
+        .open_checked(path.to_owned())
+        .map(ReadOutcome::Opened)
+        .map_err(|error| match error {
+            ReadError::Failed => FileError::Read,
+            ReadError::Unsupported => FileError::UnsupportedFile,
+            ReadError::Changed => FileError::ChangedWhileOpening,
+        })
 }
 
 impl FileJob {
@@ -749,6 +780,10 @@ impl FileJob {
         self.execute_with_tabs(files, OpenId::new(), &[])
     }
 
+    pub fn is_open(&self) -> bool {
+        matches!(self.operation, JobOperation::Read(_))
+    }
+
     /// Keep file mutations serialized until delivery. Positions may change.
     pub fn execute_with_tabs(
         self,
@@ -756,23 +791,12 @@ impl FileJob {
         active: OpenId,
         tabs: &[(OpenId, OpenTarget)],
     ) -> FileDelivery {
-        let existing = resolve_open(files.checked, &self.path, tabs, &self.operation);
         let result = match self.operation {
-            JobOperation::Read(source) => match existing {
-                Ok(Some(id)) => Completed::Activate(source, id),
-                Err(error) => Completed::Read(source, Err(error)),
-                Ok(None) => Completed::Read(
-                    source,
-                    files
-                        .open_checked(self.path.clone())
-                        .map_err(|error| match error {
-                            ReadError::Failed => FileError::Read,
-                            ReadError::Unsupported => FileError::UnsupportedFile,
-                            ReadError::Changed => FileError::ChangedWhileOpening,
-                        }),
-                ),
-            },
+            JobOperation::Read(source) => {
+                Completed::Read(source, read(files, &self.path, tabs, None))
+            }
             JobOperation::Write(mut job) => {
+                let existing = resolve_open(files.checked, &self.path, tabs, Some(&job));
                 let lease = job.draft.try_write();
                 let result = match existing {
                     Err(error) => WriteResult::Failed(error),
@@ -894,7 +918,7 @@ impl WriteJob {
 impl FileDelivery {
     fn kind(&self) -> FileKind {
         match self.result {
-            Completed::Read(..) | Completed::Activate(..) => FileKind::Open,
+            Completed::Read(..) => FileKind::Open,
             Completed::Write(ref job, ..) => job.kind,
         }
     }
@@ -928,11 +952,11 @@ impl FileDelivery {
             return Some(Err(FileError::Stale));
         }
         Some(match self.result {
-            Completed::Activate(source, slot) if source.matches(current) => {
-                Ok(DeliveryOutcome::Activate(slot))
-            }
             Completed::Read(source, result) if source.matches(current) => {
-                result.map(|opened| DeliveryOutcome::Finished(FileOutcome::Read(opened)))
+                result.map(|outcome| match outcome {
+                    ReadOutcome::Activate(id) => DeliveryOutcome::Activate(id),
+                    ReadOutcome::Opened(item) => DeliveryOutcome::Finished(FileOutcome::Read(item)),
+                })
             }
             Completed::Write(job, result, lease) => match result {
                 WriteResult::Saved(version) if current.owns(&job.draft) => Ok(

@@ -84,10 +84,16 @@ impl<T> Workspace<T> {
     }
 
     pub fn add(&mut self, value: T) -> OpenId {
+        let id = self.add_background(value);
+        self.active = self.items.len() - 1;
+        id
+    }
+
+    /// Enrol an item without moving input away from the active session.
+    pub fn add_background(&mut self, value: T) -> OpenId {
         let id = OpenId::new();
         self.closing = None;
         self.items.push((id, value));
-        self.active = self.items.len() - 1;
         id
     }
 

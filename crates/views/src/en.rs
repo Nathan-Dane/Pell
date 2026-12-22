@@ -153,11 +153,12 @@ pub mod file {
     pub const OPENING: &str = "Opening…";
     pub const SAVING: &str = "Saving…";
     pub const ERROR: &str = "Could not open this file. Check access and try again.";
+    pub const AMBIGUOUS: &str = "This file matches multiple tabs. Choose a tab in Files.";
+    pub const FILES_BUSY: &str = "Files are opening. Try again shortly.";
     pub const SAVE_BUSY: &str = "Save busy. Try again shortly.";
     pub const SAVE_UNAVAILABLE: &str = "Save unavailable. Your edits are still open.";
     pub const WRITE: &str = "Could not save. Choose a different location and try again.";
-    pub const EXISTS: &str =
-        "A file already exists at this location. Review it before replacing it.";
+    pub const EXISTS: &str = "A file already exists here. Choose another name or location.";
     pub const CONFLICT: &str =
         "The destination changed on disk. Compare the files or choose another location.";
     pub const DISK_CHANGED: &str = "Changed on disk";

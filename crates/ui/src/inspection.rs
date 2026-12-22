@@ -161,9 +161,18 @@ impl Host {
                     self.file_lifecycle.generation(),
                 ))
         });
-        let mount =
-            |listing: Stateful<Div>| viewport::mount(root, listing).child(notice).children(tools);
-        let insets = listing_insets(self.chrome(window).depth, lower.clearance);
+        let depth = self.chrome(window).depth;
+        let mut insets = listing_insets(depth, lower.clearance);
+        let progress = self.background_file_feedback();
+        let file_notices = self.file_notices(p, depth, progress, window, |bottom| {
+            insets.clear_top(bottom.into());
+        });
+        let mount = |listing: Stateful<Div>| {
+            viewport::mount(root, listing)
+                .child(notice)
+                .children(tools)
+                .children(file_notices)
+        };
         let focus = &self.buttons[&LISTING];
         let listing = div()
             .id("inspection")

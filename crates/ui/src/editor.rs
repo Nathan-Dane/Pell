@@ -461,6 +461,9 @@ impl Host {
     }
 
     fn notify_input(&mut self, input: &SourceCapture, window: &mut Window, cx: &mut Context<Self>) {
+        // A caret move or the start of a drag also claims focus, even
+        // when the document revision stays the same.
+        self.operations.yield_focus();
         self.editor.preferred_x = None;
         self.press = None;
         if let Some(after) = self.capture(window) {

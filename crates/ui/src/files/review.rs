@@ -92,7 +92,10 @@ impl Host {
                 error: error @ (super::FileError::Busy | super::FileError::Unavailable),
                 ..
             } => format!("{} {summary}", error.message()),
-            _ => summary.to_owned(),
+            _ => match self.hold_feedback() {
+                Some(held) => format!("{held} {summary}"),
+                None => summary.to_owned(),
+            },
         };
         let cancel = self.save_review_button(p, panel, Action::Cancel, cx);
         let footer = decision::footer(
@@ -227,6 +230,9 @@ impl Host {
             Action::Cancel => self.cancel_panel(window, cx),
             Action::SaveAs => self.pick_file(true, window, cx),
             Action::Replace if review.can_replace() => {
+                if self.hold_file_work(cx) {
+                    return;
+                }
                 let Some(files) = self.files else { return };
                 if let Some(job) = self
                     .file_lifecycle

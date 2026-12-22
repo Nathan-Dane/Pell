@@ -1,0 +1,159 @@
+//! Open items outlive their activation. The host supplies the portable item
+//! type so Actions never needs to know how a note or inspection is presented.
+use crate::OpenId;
+
+#[cfg(test)]
+mod tests;
+
+/// One ordered set with a mounted item. Closing the final item leaves it
+/// alive until the host actually closes the window.
+pub struct Workspace<T> {
+    items: Vec<(OpenId, T)>,
+    active: usize,
+    closing: Option<Closing>,
+}
+
+enum Closing {
+    Tab(OpenId),
+    Window {
+        origin: OpenId,
+        reviewing: OpenId,
+        pending: Vec<OpenId>,
+    },
+}
+
+/// The host handles focus and prompts. Only Removed drops an item here.
+#[derive(Debug, PartialEq, Eq)]
+#[must_use]
+pub enum CloseStep {
+    Window,
+    Review(OpenId),
+    Removed(OpenId),
+    Stale,
+}
+
+impl<T> Workspace<T> {
+    pub fn new(initial: T) -> Self {
+        Self {
+            items: vec![(OpenId::new(), initial)],
+            active: 0,
+            closing: None,
+        }
+    }
+
+    pub fn active(&self) -> &T {
+        &self.items[self.active].1
+    }
+    pub fn active_mut(&mut self) -> &mut T {
+        &mut self.items[self.active].1
+    }
+    pub fn active_id(&self) -> OpenId {
+        self.items[self.active].0
+    }
+    pub fn active_index(&self) -> usize {
+        self.active
+    }
+    pub fn count(&self) -> usize {
+        self.items.len()
+    }
+    pub fn at(&self, index: usize) -> Option<(OpenId, &T)> {
+        self.items.get(index).map(|(id, item)| (*id, item))
+    }
+    pub fn position(&self, id: OpenId) -> Option<usize> {
+        self.items.iter().position(|(key, _)| *key == id)
+    }
+    pub fn items(&self) -> impl Iterator<Item = (OpenId, &T)> {
+        self.items.iter().map(|(id, item)| (*id, item))
+    }
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (OpenId, &mut T)> {
+        self.items.iter_mut().map(|(id, item)| (*id, item))
+    }
+
+    pub fn activate(&mut self, id: OpenId) -> bool {
+        let Some(index) = self.position(id) else {
+            return false;
+        };
+        // Only the expected review may continue a close sequence.
+        if index != self.active
+            && !matches!(self.closing, Some(Closing::Window { reviewing, .. }) if reviewing == id)
+        {
+            self.closing = None;
+        }
+        self.active = index;
+        true
+    }
+
+    pub fn add(&mut self, value: T) -> OpenId {
+        let id = OpenId::new();
+        self.closing = None;
+        self.items.push((id, value));
+        self.active = self.items.len() - 1;
+        id
+    }
+
+    pub fn replace_active(&mut self, value: T) -> OpenId {
+        let id = OpenId::new();
+        self.closing = None;
+        self.items[self.active] = (id, value);
+        id
+    }
+
+    pub fn begin_tab_close(&mut self) {
+        self.closing = Some(Closing::Tab(self.active_id()));
+    }
+
+    /// The active item is reviewed first. Never remove previously reviewed
+    /// items during quit: cancellation must restore the entire working set.
+    pub fn begin_window_close(&mut self, mut dirty: impl FnMut(&T) -> bool) {
+        let origin = self.active_id();
+        let pending = self
+            .items
+            .iter()
+            .rev()
+            .filter_map(|(id, item)| (*id != origin && dirty(item)).then_some(*id))
+            .collect();
+        self.closing = Some(Closing::Window {
+            origin,
+            reviewing: origin,
+            pending,
+        });
+    }
+
+    pub fn cancel_close(&mut self) -> Option<OpenId> {
+        match self.closing.take() {
+            Some(Closing::Window { origin, .. }) => Some(origin),
+            _ => None,
+        }
+    }
+
+    /// Advance only after the current item's save or discard was accepted.
+    /// The file lifecycle checks revision and write authority before this call.
+    pub fn finish_close(&mut self) -> CloseStep {
+        match self.closing.take() {
+            Some(Closing::Tab(id)) if id == self.active_id() => {
+                if self.items.len() == 1 {
+                    return CloseStep::Window;
+                }
+                self.items.remove(self.active);
+                self.active = self.active.min(self.items.len() - 1);
+                CloseStep::Removed(id)
+            }
+            Some(Closing::Window {
+                origin,
+                reviewing,
+                mut pending,
+            }) if reviewing == self.active_id() => {
+                let Some(next) = pending.pop() else {
+                    return CloseStep::Window;
+                };
+                self.closing = Some(Closing::Window {
+                    origin,
+                    reviewing: next,
+                    pending,
+                });
+                CloseStep::Review(next)
+            }
+            _ => CloseStep::Stale,
+        }
+    }
+}

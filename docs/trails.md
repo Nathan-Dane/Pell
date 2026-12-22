@@ -30,15 +30,17 @@ history and viewport without accepting input meant for the previous tab.
 1. [Desktop entry](../apps/desktop/src/main.rs) starts document resources
    and accepts zero or one path. [Kit launch](../crates/ui/src/lib.rs)
    connects the window to the supplied file operations.
-2. [Desktop host](../crates/ui/src/desktop.rs) switches tabs and builds the
-   Files menu. Check active input retirement in [editor](../crates/ui/src/editor.rs).
+2. [Workspace](../crates/actions/src/workspace.rs) owns open items and sequences
+   tab and window close. Run `cargo test -p pell-actions workspace::tests`
+   for switch, close and cancellation. The [desktop host](../crates/ui/src/desktop.rs)
+   restores parked viewports and builds the Files menu. Check active input retirement in [editor](../crates/ui/src/editor.rs).
 3. [Heading extraction](../crates/views/src/presentation/desktop.rs) returns
    UTF-8 byte offsets. Check `outline_keeps_native_newlines_and_utf8_offsets`
    in `pell-views`. Check [file operations](../crates/views/tests/operations.rs)
    for pending Open decisions and [save lifecycle](../crates/views/tests/save_lifecycle.rs)
    for aliases of another tab. Follow `resolve_open` in
-   [operations](../crates/views/src/operations.rs) through `Tabs::position`.
-   Run the `open_identity` filter in pell-views and pell-ui for rename,
+   [operations](../crates/views/src/operations.rs) through `Workspace::position`.
+   Run the `open_identity` filter in pell-views and `desktop::tests` in pell-ui for rename,
    ambiguous ownership and retired targets.
 
 ## Open and inspect

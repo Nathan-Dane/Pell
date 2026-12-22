@@ -22,7 +22,7 @@ Only the second path can change a file on disk.
 | document | Revisioned content and one undo and redo history |
 | actions, mcp | Session-bound edits, file jobs and admission in Actions, an in-process edit grant in MCP |
 | storage | Bounded inspection, folder listing, disk versions and checked file publication |
-| file-metadata | Platform-specific file metadata checks for storage |
+| file-metadata | Platform-specific file metadata checks and Windows folder handles for storage |
 | navigation | Source anchors and grapheme movement |
 | settings, layout | Reserved boundaries for preferences and configurable island layout |
 | views | Portable pane state, presentation, intent routing and file lifecycle |
@@ -267,14 +267,32 @@ with fixtures and grants no filesystem access.
 
 Storage's `listing` module reads one physical folder level on request. No
 view uses it yet. Each step returns at most 256 entries in native order with
-their original names and paths. A child link is reported as a link and its
-target is never read. The caller authorizes the location, keeps it with its
-own request generation, runs the blocking calls off the input thread and
-discards late replies. Only a partial batch can continue. Completion, failure
-and cancellation close the folder, and a failure keeps the entries read so far
-without claiming the folder is complete. Expand a child with a new request, and
-only if it was reported as a folder. A listing is an observation, so check
-the path again before acting on it.
+their original names. A child link is reported as a link and its target is never
+read. The caller keeps its own request generation, runs the blocking calls off
+the input thread and discards late replies. Only a partial batch can continue.
+Completion, failure and cancellation close the folder, and a failure keeps the
+entries read so far without claiming the folder is complete.
+
+A `Root` is the authority to list. Create it only from a location the user
+explicitly chose, never from a listed path. It remembers that location and the
+identity of the folder found there, and keeps nothing open while idle. Every
+listing opens the location again, compares the identity on that same handle and
+refuses a different folder. It then opens each original child name from the
+handle of its parent. A link or Windows reparse point below the root is an
+error, so exchanging a folder or an ancestor for one cannot redirect a listing.
+Expand a child with a new request, and only if it was reported as a folder.
+
+The identity is the device and inode on Unix, and the volume and full 128-bit
+file identifier on Windows. A Windows volume that cannot supply that identifier
+cannot be listed. There is no fallback to the older 64-bit identifier, which
+different folders on one volume can share.
+
+These checks have limits. A filesystem can reuse the identifier of a deleted
+folder, so a new folder at the chosen location could pass for the old one.
+Another real folder with the same child name is listed as a new observation.
+Network filesystems may resolve names on the server, where these guarantees
+depend on that server. An entry's path is for display. Neither it nor a listing
+identifies a file for a later action, which needs its own check.
 
 A window serializes writes against other file operations. A normal save
 follows its originating OpenId across tab changes. Its receipt updates that
@@ -300,8 +318,10 @@ on power loss. Storage rejects extended attributes on Linux. On macOS, bounded e
 attributes must match the captured snapshot and survive staging exactly.
 Storage alone calls the file-metadata bridge. On Windows it rejects extra
 streams and unsupported attributes and compares the owner, group and DACL
-with the empty sibling before writing any document data. The bridge denies
-unsafe code outside its platform query modules.
+with the empty sibling before writing any document data. The bridge also opens
+Windows folders for listing, read-only and relative to a parent handle, which
+the stable standard library can only do by path. It denies unsafe code outside
+its platform modules.
 
 Only a successful matching delivery yields a single-use receipt for the
 captured bytes and destination. An accepted receipt can record those bytes

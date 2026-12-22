@@ -12,7 +12,10 @@ use std::path::{Path, PathBuf};
 use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, open, openat, statat};
 use rustix::io::Errno;
 
-use super::{Entry, Identity, Kind};
+use super::{Entry, Kind};
+
+/// The device and inode.
+pub(super) type Identity = (u64, u64);
 
 const FOLDER: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)

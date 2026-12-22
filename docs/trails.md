@@ -142,7 +142,8 @@ it. The desktop does not call this code yet.
 1. [Listing](../crates/storage/src/listing.rs) starts from a `Root`, the
    location the user chose. If an unchanged folder is refused, start at
    `Root::list`, which compares the folder's identity and then opens one child
-   name at a time.
+   name at a time. An `Unsupported` error means that the Windows volume does not
+   identify its folders.
 2. [Unix](../crates/storage/src/listing/unix.rs) and
    [Windows](../crates/storage/src/listing/windows.rs) open children and decide
    each entry's kind. Windows calls the
@@ -155,7 +156,7 @@ Run `cargo test --locked -p pell-storage --lib listing` for batch limits,
 cancellation and failure. Run `cargo test --locked -p pell-storage --test listing`
 for real folders, link loops, denied access and folders exchanged for links.
 On Windows run `cargo test --locked -p pell-file-metadata folder` for native
-record parsing.
+record parsing and folder identity.
 
 ## Input and clipboard
 

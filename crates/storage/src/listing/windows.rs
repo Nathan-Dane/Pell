@@ -5,8 +5,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use pell_file_metadata::Folder;
+pub(super) use pell_file_metadata::FolderIdentity as Identity;
 
-use super::{Entry, Identity, Kind};
+use super::{Entry, Kind};
 
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
@@ -22,8 +23,7 @@ pub(super) fn open_child(folder: &Folder, name: &OsStr) -> io::Result<Folder> {
 }
 
 pub(super) fn identity(folder: &Folder) -> io::Result<Identity> {
-    let information = winapi_util::file::information(folder.as_file())?;
-    Ok((information.volume_serial_number(), information.file_index()))
+    folder.identity()
 }
 
 /// Read from the open folder. `path` only labels the entries.

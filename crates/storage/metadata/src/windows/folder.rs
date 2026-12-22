@@ -18,13 +18,14 @@ use windows_sys::Wdk::Storage::FileSystem::{
     NtCreateFile,
 };
 use windows_sys::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, RtlNtStatusToDosError, UNICODE_STRING,
+    ERROR_FILE_NOT_FOUND, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES,
+    ERROR_NOT_SUPPORTED, RtlNtStatusToDosError, UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FULL_DIR_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FileFullDirectoryInfo, GetFileInformationByHandleEx,
-    SYNCHRONIZE,
+    FILE_FULL_DIR_INFO, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FileFullDirectoryInfo, FileIdInfo,
+    GetFileInformationByHandleEx, SYNCHRONIZE,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
@@ -113,9 +114,33 @@ impl Folder {
         Ok(Self(file))
     }
 
-    /// The open handle, for reading the folder's identity.
-    pub fn as_file(&self) -> &File {
-        &self.0
+    /// Read which folder this handle refers to. A volume that cannot say is
+    /// [`io::ErrorKind::Unsupported`]. There is no fallback to the older 64-bit
+    /// index, which two live folders on one ReFS volume can share.
+    pub fn identity(&self) -> io::Result<FolderIdentity> {
+        let mut info = FILE_ID_INFO::default();
+        // SAFETY: `self` keeps the synchronous handle live. The exclusively
+        // borrowed value is initialized, has the layout this class writes and
+        // is writable for its full size.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                self.0.as_raw_handle(),
+                FileIdInfo,
+                ptr::from_mut(&mut info).cast(),
+                size_of::<FILE_ID_INFO>() as u32,
+            )
+        };
+        if ok == 0 {
+            let error = io::Error::last_os_error();
+            return match error.raw_os_error().map(|code| code as u32) {
+                // How volumes without this query refuse it.
+                Some(ERROR_INVALID_FUNCTION | ERROR_INVALID_PARAMETER | ERROR_NOT_SUPPORTED) => {
+                    Err(no_identity())
+                }
+                _ => Err(error),
+            };
+        }
+        FolderIdentity::new(&info)
     }
 
     /// Read the direct children in native order, one bounded buffer at a time.
@@ -185,6 +210,35 @@ impl Folder {
             _ => Err(error),
         }
     }
+}
+
+/// A volume serial number and the full 128-bit file identifier on that volume.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FolderIdentity {
+    volume: u64,
+    file: [u8; 16],
+}
+
+impl FolderIdentity {
+    /// Refuse the reserved values that stand for a missing identifier. Every
+    /// folder on such a volume would otherwise compare equal.
+    fn new(info: &FILE_ID_INFO) -> io::Result<Self> {
+        let file = info.FileId.Identifier;
+        if file == [0; 16] || file == [u8::MAX; 16] {
+            return Err(no_identity());
+        }
+        Ok(Self {
+            volume: info.VolumeSerialNumber,
+            file,
+        })
+    }
+}
+
+fn no_identity() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "this volume does not identify its folders",
+    )
 }
 
 /// One direct child as the folder reported it.

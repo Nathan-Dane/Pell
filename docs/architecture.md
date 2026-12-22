@@ -282,6 +282,11 @@ handle of its parent. A link or Windows reparse point below the root is an
 error, so exchanging a folder or an ancestor for one cannot redirect a listing.
 Expand a child with a new request, and only if it was reported as a folder.
 
+The identity is the device and inode on Unix, and the volume and full 128-bit
+file identifier on Windows. A Windows volume that cannot supply that identifier
+cannot be listed. There is no fallback to the older 64-bit identifier, which
+different folders on one volume can share.
+
 These checks have limits. A filesystem can reuse the identifier of a deleted
 folder, so a new folder at the chosen location could pass for the old one.
 Another real folder with the same child name is listed as a new observation.

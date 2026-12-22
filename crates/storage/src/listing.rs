@@ -51,21 +51,19 @@ pub enum Batch {
     Cancelled,
 }
 
-/// The volume and file identifier of a folder. A filesystem can give a deleted
-/// folder's identifier to a new one.
-type Identity = (u64, u64);
-
 /// The authority to list one folder the user chose, and the real folders below
 /// it. It remembers the location and which folder was there, and holds nothing
-/// open while idle.
+/// open while idle. A filesystem can give a deleted folder's identity to a new
+/// one.
 pub struct Root {
     path: PathBuf,
-    identity: Identity,
+    identity: native::Identity,
 }
 
 impl Root {
     /// Authorize the folder at a location the user explicitly chose. A link at
-    /// `path` is followed. Never pass a listed [`Entry::path`]. Run this and
+    /// `path` is followed. Never pass a listed [`Entry::path`]. A volume that
+    /// cannot identify its folders is [`io::ErrorKind::Unsupported`]. Run this and
     /// [`Self::list`] off the input thread, since either can block on a slow or
     /// disconnected drive.
     pub fn open(path: &Path) -> io::Result<Self> {

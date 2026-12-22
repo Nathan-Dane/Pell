@@ -109,6 +109,33 @@ pub(super) fn fit_metrics(required: f32, additions: [f32; 2], fits: impl Fn(f32)
     }
 }
 
+/// Measure text wrapped inside a padded row, allowing for device pixel edges.
+fn wrapped_height(
+    row_width: f32,
+    scale: f32,
+    snap: impl FnOnce(Pixels) -> Pixels,
+    measure_height: impl FnOnce(f32, Pixels) -> f32,
+) -> f32 {
+    // Measure slightly narrower than the row so a late wrap still has room.
+    let wrap_width = (row_width - 2. * ROW_PAD - scale.recip()).max(1.);
+    // GPUI snaps each line before laying out wrapped text.
+    let height = measure_height(wrap_width, snap(px(LINE_HEIGHT)));
+    ((height * scale).ceil() + 1.) / scale
+}
+
+/// Wrapped text stays beside centered tools instead of pushing them aside.
+fn wrapped_document(
+    lane: StatusLayout,
+    widest: f32,
+    scale: f32,
+    snap: impl FnOnce(Pixels) -> Pixels,
+    measure_height: impl FnOnce(f32, Pixels) -> f32,
+) -> (f32, f32) {
+    // Leave room for both edges to snap to device pixels.
+    let width = (widest + 2. * ROW_PAD + 2. * scale.recip()).min(lane.centered_width_limit);
+    (width, wrapped_height(width, scale, snap, measure_height))
+}
+
 fn label_width(window: &Window, text: SharedString, run: TextRun) -> f32 {
     text_width(window, text, run, LABEL_SIZE)
 }
@@ -123,7 +150,8 @@ fn text_width(window: &Window, text: SharedString, run: TextRun, size: f32) -> f
 }
 
 fn label_height(window: &Window, text: SharedString, run: TextRun, width: f32) -> Pixels {
-    label_height_at(window, text, run, width, px(LINE_HEIGHT))
+    let line_height = window.pixel_snap(px(LINE_HEIGHT));
+    label_height_at(window, text, run, width, line_height)
 }
 
 fn label_height_at(
@@ -249,14 +277,11 @@ fn inspection_notice_layout(
     measure_height: impl FnOnce(f32, Pixels) -> f32,
 ) -> LowerLayout {
     let pixel = scale.recip();
-    // Leave room for both edges to snap to device pixels. If space is capped,
-    // measure at a slightly narrower width so a late wrap still has room.
+    // Leave room for both edges to snap to device pixels.
     let mut layout = inspection_lower(client_width, tools_width, notice_width + 2. * pixel);
     if let Some(status) = layout.status {
-        let wrap_width = (status.document.width - 2. * ROW_PAD - pixel).max(1.);
-        // GPUI snaps each line before laying out wrapped text.
-        let height = measure_height(wrap_width, snap(px(LINE_HEIGHT)));
-        grow_document(&mut layout, ((height * scale).ceil() + 1.) / scale);
+        let height = wrapped_height(status.document.width, scale, snap, measure_height);
+        grow_document(&mut layout, height);
     }
     layout
 }
@@ -301,6 +326,7 @@ pub(super) fn layout(
     sheet_open: bool,
 ) -> (LowerLayout, Option<Div>) {
     let width: f32 = window.viewport_size().width.into();
+    let scale = window.scale_factor();
     let mut style = window.text_style();
     style.font_features = TABULAR.clone();
     let mut feedback_run = style.to_run(feedback.len());
@@ -318,11 +344,7 @@ pub(super) fn layout(
     let Some(lane) = lane.status else {
         return (lane, None);
     };
-    let fits = |row| {
-        let room = row + 2. * ISLAND_INSET;
-        row <= lane.document_width_limit
-            && (lane.stacked || placement::fits_inline(width, HISTORY_WIDTH, room))
-    };
+    let fits = |row| row <= lane.centered_width_limit;
     let inline = fits(required);
     let document = metric_labels(metrics.document);
     let additions =
@@ -335,13 +357,20 @@ pub(super) fn layout(
             LINE_HEIGHT,
         )
     } else {
-        let text_width = (lane.document_width_limit - 2. * ROW_PAD).max(1.);
-        let widest = feedback_width.max(notice_width).min(text_width);
-        let height = label_height(window, feedback.into(), feedback_run, widest.max(1.))
-            + label_height(window, notice.into(), notice_run, widest.max(1.));
-        (
-            (widest + 2. * ROW_PAD).min(lane.document_width_limit),
-            height.into(),
+        wrapped_document(
+            lane,
+            feedback_width.max(notice_width),
+            scale,
+            |height| window.pixel_snap(height),
+            |wrap_width, line_height| {
+                [(feedback, feedback_run), (notice, notice_run)]
+                    .into_iter()
+                    .map(|(text, run)| {
+                        label_height_at(window, text.into(), run, wrap_width, line_height)
+                    })
+                    .sum::<Pixels>()
+                    .into()
+            },
         )
     };
 
@@ -373,14 +402,22 @@ pub(super) fn layout(
     {
         let fit = SelectionFit::measure(row.width, text_width);
         if fit.wrap {
-            let available = (row.width - 2. * ROW_PAD).max(1.);
-            let labels_height: Pixels = labels
-                .iter()
-                .map(|label| {
-                    label_height(window, label.clone(), style.to_run(label.len()), available)
-                })
-                .sum();
-            grow_selection(status, f32::from(labels_height) + 3.);
+            let labels_height = wrapped_height(
+                row.width,
+                scale,
+                |height| window.pixel_snap(height),
+                |wrap_width, line_height| {
+                    labels
+                        .iter()
+                        .map(|label| {
+                            let run = style.to_run(label.len());
+                            label_height_at(window, label.clone(), run, wrap_width, line_height)
+                        })
+                        .sum::<Pixels>()
+                        .into()
+                },
+            );
+            grow_selection(status, labels_height + 3.);
         }
         selection_fit = Some(fit);
         clear_status(&mut layout);
@@ -412,15 +449,16 @@ pub(super) fn layout(
             el.whitespace_nowrap().items_center().gap(px(LABEL_GAP))
         })
         .when(!inline, |el| el.flex_col().items_end().text_right())
-        .child(feedback)
-        .when(inline, |el| el.child(sep()))
-        .child(div().max_w_full().child(gpui::text!(id = "notice", notice)))
+        // Counts lead and collapse first. The disclosure keeps the trailing edge.
         .children(
             document
                 .into_iter()
                 .take(metric_count)
-                .flat_map(|label| [sep(), div().text_color(rgb(p.quiet)).child(label)]),
-        );
+                .flat_map(|label| [div().text_color(rgb(p.quiet)).child(label), sep()]),
+        )
+        .child(feedback)
+        .when(inline, |el| el.child(sep()))
+        .child(div().max_w_full().child(gpui::text!(id = "notice", notice)));
     let shell = status_shell(p)
         .absolute()
         .left(px(bounds.shell.left))
@@ -625,6 +663,59 @@ mod tests {
         stacked.apply_clearance(&mut insets);
         assert_eq!(insets.end, shell.bottom + shell.height + CLEAR);
         assert_eq!(insets.below, insets.end);
+    }
+
+    #[test]
+    fn long_feedback_wraps_without_moving_history() {
+        for source in [true, false] {
+            for width in [430., 740.25, 1080.] {
+                let place = |row| {
+                    let layout = lower(width, row, None, source, false);
+                    let status = layout.status.expect("document status");
+                    (layout.tools.expect("history"), status)
+                };
+                let (history, _) = place(60.);
+                let (_, lane) = place(width);
+                let wrap = |widest| {
+                    wrapped_document(lane, widest, 1., |height| height, |_, line| line.into())
+                };
+                assert_eq!(wrap(80.).0, 80. + 2. * ROW_PAD + 2.);
+                let (row, _) = wrap(900.);
+                assert_eq!(row, lane.centered_width_limit);
+                let (moved, status) = place(row);
+                assert_eq!(moved, history);
+                assert!(history.left + history.width + 10. <= status.shell.left);
+            }
+        }
+    }
+
+    #[test]
+    fn wrapped_feedback_reserves_five_snapped_lines_at_fractional_scale() {
+        let scale = 1.1565;
+        let lane = lower(430., 430., None, true, false)
+            .status
+            .expect("document lane");
+        let (width, height) = wrapped_document(
+            lane,
+            400.,
+            scale,
+            |height| px((f32::from(height) * scale).round() / scale),
+            |wrap_width, line_height| {
+                assert!(wrap_width < lane.centered_width_limit - 2. * ROW_PAD);
+                5. * f32::from(line_height)
+            },
+        );
+        let mut layout = lower(430., width, None, true, false);
+        let history = layout.tools;
+        grow_document(&mut layout, height);
+        let status = layout.status.expect("wrapped feedback");
+        // Each line is 19 device pixels, plus one pixel for the row edge.
+        assert!(status.document.height * scale >= 96. - 0.001);
+        assert_eq!(layout.tools, history);
+        assert_eq!(
+            layout.clearance,
+            status.shell.bottom + status.shell.height + CLEAR
+        );
     }
 
     #[test]

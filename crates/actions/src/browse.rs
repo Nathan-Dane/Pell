@@ -30,20 +30,6 @@ pub struct ListedEntry {
     pub kind: EntryKind,
 }
 
-impl From<Entry> for ListedEntry {
-    fn from(entry: Entry) -> Self {
-        Self {
-            name: entry.name,
-            kind: match entry.kind {
-                Kind::File => EntryKind::File,
-                Kind::Directory => EntryKind::Folder,
-                Kind::Link => EntryKind::Link,
-                Kind::Unavailable => EntryKind::Unavailable,
-            },
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BrowseError {
     Missing,
@@ -220,7 +206,18 @@ impl FolderReader {
 }
 
 fn convert(entries: Vec<Entry>) -> Vec<ListedEntry> {
-    entries.into_iter().map(ListedEntry::from).collect()
+    entries
+        .into_iter()
+        .map(|entry| ListedEntry {
+            name: entry.name,
+            kind: match entry.kind {
+                Kind::File => EntryKind::File,
+                Kind::Directory => EntryKind::Folder,
+                Kind::Link => EntryKind::Link,
+                Kind::Unavailable => EntryKind::Unavailable,
+            },
+        })
+        .collect()
 }
 
 /// Join child names. A server can report a name that contains a separator or

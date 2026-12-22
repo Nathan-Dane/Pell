@@ -170,13 +170,9 @@ mod tests {
     #[test]
     fn simulated_evidence_cannot_authorize_native_replacement() {
         let version = DiskVersion::fixture("body", 1);
-        let content = crate::Session::new("edited".to_owned());
+        let document = pell_document::Document::new("edited");
         let result = CheckedFiles::Native
-            .publish(
-                Path::new(""),
-                Some(&version),
-                ("", content.document().content()),
-            )
+            .publish(Path::new(""), Some(&version), ("", document.content()))
             .execute();
         assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::InvalidInput));
     }

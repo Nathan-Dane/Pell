@@ -94,8 +94,13 @@ impl WindowSessions {
             return None;
         }
         let active = self.active_id();
-        let (owner, screen) = self.workspace.settle_write(delivery.id)?;
-        let Screen::Example(presenter) = screen else {
+        let owner = self.workspace.settle_write(delivery.id)?;
+        let Some((_, Screen::Example(presenter))) =
+            self.workspace.iter_mut().find(|(id, _)| *id == owner)
+        else {
+            // The original decision and its write belong to a retired session.
+            // Neither may keep the replacement busy or mark it clean.
+            *flow = FileLifecycle::default();
             return None;
         };
         let result = flow.deliver_document(delivery, presenter)?;

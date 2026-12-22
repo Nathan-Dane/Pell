@@ -1252,3 +1252,45 @@ fn workspace_cancel_on_second_dirty_tab_restores_all_three_drafts() {
         assert!(screen.dirty());
     }
 }
+
+#[test]
+fn workspace_retired_writer_consumes_only_its_own_attempt() {
+    let mut w = WindowSessions::new(Screen::Example(opened()));
+    let mut flow = FileLifecycle::default();
+    insert(editor(w.active_mut()), "original");
+    let job = save(&mut flow, editor(w.active_mut()));
+    let work = w.start_write(&mut flow, job).expect("save");
+    let reply = work.execute(FILES);
+    let replacement = w.replace_active(Screen::Example(Presenter::untitled()));
+    insert(editor(w.active_mut()), "replacement");
+    assert!(w.deliver_write(&mut flow, reply).is_none());
+    assert_eq!(w.writer(), None);
+    assert!(matches!(flow.phase(), FilePhase::Idle));
+    assert_eq!(w.active_id(), replacement);
+    assert!(w.active().dirty());
+    assert_eq!(
+        editor(w.active_mut()).draft().expect("draft").text(),
+        "replacement"
+    );
+}
+
+#[test]
+fn workspace_plain_failure_is_consumed_once_without_a_review() {
+    let mut w = WindowSessions::new(Screen::Example(opened()));
+    let owner = w.active_id();
+    let mut flow = FileLifecycle::default();
+    let job = save(&mut flow, editor(w.active_mut()));
+    let work = w.start_write(&mut flow, job).expect("save");
+    w.add(Screen::Example(Presenter::untitled()));
+    DISK.with_borrow_mut(|disk| disk.deny = true);
+    assert!(
+        matches!(w.deliver_write(&mut flow,work.execute(FILES)),Some((id,FileCompletion::Failed)) if id == owner)
+    );
+    assert!(matches!(
+        w.take_parked_error(owner),
+        Some((FileKind::Save, FileError::Write))
+    ));
+    assert_eq!(w.take_parked_error(owner), None);
+    assert_eq!(w.pending_review(), None);
+    assert!(matches!(flow.phase(), FilePhase::Idle));
+}

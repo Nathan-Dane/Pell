@@ -124,11 +124,18 @@ impl WindowSessions {
         reader.deliver(response).then_some(id)
     }
 
-    pub fn parked_error(&self, id: OpenId) -> Option<(FileKind, FileError)> {
-        match self.parked.get(&id)?.phase() {
-            FilePhase::Failed { kind, error, .. } => Some((*kind, *error)),
-            _ => None,
+    /// Hand off plain failure feedback once. Only a comparison needs to
+    /// retain a draft and destination until its tab is mounted again.
+    pub fn take_parked_error(&mut self, id: OpenId) -> Option<(FileKind, FileError)> {
+        let flow = self.parked.get(&id)?;
+        let FilePhase::Failed { kind, error, .. } = flow.phase() else {
+            return None;
+        };
+        let failure = (*kind, *error);
+        if flow.review().is_none() {
+            self.parked.remove(&id);
         }
+        Some(failure)
     }
 
     pub fn pending_review(&self) -> Option<OpenId> {

@@ -77,13 +77,14 @@ impl<T> Workspace<T> {
         true
     }
 
-    /// Release only this attempt and never fall back to the mounted tab.
-    pub fn settle_write(&mut self, generation: u64) -> Option<(OpenId, &mut T)> {
+    /// Return the original identity even when retired. The caller must
+    /// consume that attempt without delivering it to the replacement.
+    pub fn settle_write(&mut self, generation: u64) -> Option<OpenId> {
         let (expected, owner) = self.jobs.writer?;
         if expected != generation {
             return None;
         }
         self.jobs.writer = None;
-        self.iter_mut().find(|(id, _)| *id == owner)
+        Some(owner)
     }
 }

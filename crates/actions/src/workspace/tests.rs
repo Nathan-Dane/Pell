@@ -111,16 +111,14 @@ fn generation_and_owner_must_both_match_before_settlement() {
     let next = w.add("second");
     assert!(w.settle_write(4).is_none());
     assert_eq!(w.writer(), Some(owner));
-    assert_eq!(
-        w.settle_write(3).map(|(id, value)| (id, *value)),
-        Some((owner, "first"))
-    );
+    assert_eq!(w.settle_write(3), Some(owner));
     assert_eq!(w.active_id(), next);
     assert!(w.settle_write(3).is_none());
 
     assert!(w.reserve_write(5));
     w.replace_active("replacement");
-    assert!(w.settle_write(5).is_none());
+    assert_eq!(w.settle_write(5), Some(next));
+    assert!(w.position(next).is_none());
     assert_eq!(w.writer(), None);
     assert_eq!(*w.active(), "replacement");
 }

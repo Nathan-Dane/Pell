@@ -203,7 +203,7 @@ impl Host {
             FileCompletion::Failed => {
                 let message = self
                     .sessions
-                    .parked_error(owner)
+                    .take_parked_error(owner)
                     .map(|(kind, error)| super::files::failure(kind, error));
                 if !self.sessions.holds_review(owner) {
                     self.tabs.set_failure(owner, message);

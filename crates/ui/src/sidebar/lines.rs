@@ -338,6 +338,9 @@ impl Reading {
         let first = marked.chars().find_map(|character| match character {
             '\u{200e}' => Some(Side::Left),
             '\u{200f}' => Some(Side::Right),
+            // This turns a line around too. Where that is the name's direction,
+            // do not rely on it alone.
+            '\u{61c}' if self.base == Side::Left => Some(Side::Right),
             _ => Class::of(character).side(),
         });
         if first != Some(self.base) {
@@ -493,6 +496,39 @@ mod tests {
         let name = "Notes مرحبا 2026-12-22 end";
         let line = "\u{200e}\u{200f}\u{61c}2026-12-22 end";
         assert_eq!(part(name, "2026-12-22 end"), line);
+        // Brackets can leave the Arabic mark as the only one before a number.
+        for (name, line, expected) in [
+            (
+                "Report (مرحبا) 2026 final",
+                "2026 final",
+                "\u{200e}\u{61c}2026 final",
+            ),
+            (
+                "Report (مرحبا) 2026-12-22 final",
+                "2026-12-22 final",
+                "\u{200e}\u{61c}2026-12-22 final",
+            ),
+            (
+                "Report (مرحبا) #7 final",
+                "#7 final",
+                "\u{200e}#\u{61c}7 final",
+            ),
+            // Hebrew and Latin have their own marks there.
+            (
+                "Report (שלום) 2026 final",
+                "2026 final",
+                "\u{200e}\u{200f}2026 final",
+            ),
+            ("שלום Report (one) 2026", "2026", "\u{200f}\u{200e}2026"),
+            // A name that starts in Arabic already reads the way the mark does.
+            (
+                "تقرير (مرحبا) 2026 نهاية",
+                "2026 نهاية",
+                "\u{61c}2026 نهاية",
+            ),
+        ] {
+            assert_eq!(part(name, line), expected, "{name}");
+        }
         let name = "مرحبا Pell 50% نهاية";
         assert_eq!(part(name, "50% نهاية"), "\u{200f}\u{200e}50% نهاية");
         assert_eq!(part("مرحبا ١٢ نهاية", "١٢ نهاية"), "١٢ نهاية");

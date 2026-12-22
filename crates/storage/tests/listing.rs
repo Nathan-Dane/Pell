@@ -1,6 +1,6 @@
-use pell_storage::listing::{BATCH_LIMIT, Batch, Entry, Kind, Listing};
+use pell_storage::listing::{BATCH_LIMIT, Batch, Entry, Kind, Listing, Root};
 use std::collections::BTreeSet;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io;
 use std::path::Path;
@@ -35,7 +35,7 @@ fn a_real_folder_continues_across_batches() -> io::Result<()> {
     for index in 0..total {
         File::create_new(dir.path().join(index.to_string()))?;
     }
-    let Batch::Partial { entries, rest } = Listing::open(dir.path())?.next_batch(|| false) else {
+    let Batch::Partial { entries, rest } = open(dir.path())?.next_batch(|| false) else {
         panic!("more than one batch");
     };
     assert_eq!(entries.len(), BATCH_LIMIT);
@@ -53,10 +53,10 @@ fn empty_missing_and_ordinary_file_locations_differ() -> io::Result<()> {
     assert!(complete(dir.path())?.is_empty());
 
     let path = dir.path().join("note.md");
-    let missing = Listing::open(&path).err().expect("missing folder");
+    let missing = open(&path).err().expect("missing folder");
     assert_eq!(missing.kind(), io::ErrorKind::NotFound);
     File::create_new(&path)?;
-    let file = Listing::open(&path).err().expect("not a folder");
+    let file = open(&path).err().expect("not a folder");
     assert_eq!(file.kind(), io::ErrorKind::NotADirectory);
     Ok(())
 }
@@ -92,7 +92,7 @@ fn a_denied_folder_is_listed_but_cannot_be_opened() -> io::Result<()> {
     fs::create_dir(&denied)?;
     fs::set_permissions(&denied, fs::Permissions::from_mode(0o000))?;
     let parent = complete(dir.path());
-    let opened = Listing::open(&denied);
+    let opened = open(&denied);
     // Restore access before asserting so the fixture can be removed.
     fs::set_permissions(&denied, fs::Permissions::from_mode(0o700))?;
 
@@ -109,13 +109,7 @@ fn a_denied_folder_is_listed_but_cannot_be_opened() -> io::Result<()> {
 #[test]
 fn a_junction_loop_is_reported_without_following() -> io::Result<()> {
     let dir = tempfile::tempdir()?;
-    // Unlike a symbolic link, a junction needs no extra privilege.
-    let created = std::process::Command::new("cmd")
-        .args(["/C", "mklink", "/J"])
-        .arg(dir.path().join("loop"))
-        .arg(dir.path())
-        .output()?;
-    assert!(created.status.success());
+    link(dir.path(), &dir.path().join("loop"))?;
 
     let expected = [(OsString::from("loop"), Kind::Link)];
     assert_eq!(kinds(&complete(dir.path())?), expected);
@@ -137,12 +131,26 @@ fn names_that_are_not_unicode_survive() -> io::Result<()> {
     File::create_new(dir.path().join(&name))?;
     let entries = complete(dir.path())?;
     assert_eq!(kinds(&entries), [(name.clone(), Kind::File)]);
-    assert_eq!(entries[0].path, dir.path().join(name));
+    assert_eq!(entries[0].path, dir.path().join(&name));
+
+    // The same name also has to reach the folder when it is expanded.
+    fs::remove_file(dir.path().join(&name))?;
+    fs::create_dir(dir.path().join(&name))?;
+    File::create_new(dir.path().join(&name).join("nested.md"))?;
+    let nested = Root::open(dir.path())?.list(Path::new(&name))?;
+    let Batch::Complete(nested) = nested.next_batch(|| false) else {
+        panic!("a small folder completes in one batch");
+    };
+    assert_eq!(kinds(&nested), [(OsString::from("nested.md"), Kind::File)]);
     Ok(())
 }
 
+fn open(path: &Path) -> io::Result<Listing> {
+    Root::open(path)?.list(Path::new(""))
+}
+
 fn complete(path: &Path) -> io::Result<Vec<Entry>> {
-    match Listing::open(path)?.next_batch(|| false) {
+    match open(path)?.next_batch(|| false) {
         Batch::Complete(entries) => Ok(entries),
         Batch::Failed { error, .. } => Err(error),
         _ => panic!("a small folder completes in one batch"),
@@ -155,13 +163,31 @@ fn kinds(entries: &[Entry]) -> Vec<(OsString, Kind)> {
     kinds
 }
 
-#[cfg(unix)]
+/// Link a folder. On Windows this is a junction, which unlike a symbolic link
+/// needs no extra privilege.
+fn link(target: &Path, at: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, at)?;
+    #[cfg(windows)]
+    {
+        let created = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(windows_path(at))
+            .arg(windows_path(target))
+            .output()?;
+        assert!(created.status.success());
+    }
+    Ok(())
+}
+
+// Mklink reads a forward slash as the start of an option.
+#[cfg(windows)]
+fn windows_path(path: &Path) -> std::path::PathBuf {
+    path.components().collect()
+}
+
 mod expansion {
     use super::*;
-    use pell_storage::listing::Root;
-    use rustix::io::Errno;
-    use std::ffi::OsStr;
-    use std::os::unix::fs::symlink;
 
     /// `root/outer/inner/kept.md` beside `elsewhere/inner/secret.md`.
     fn fixture() -> io::Result<tempfile::TempDir> {
@@ -178,15 +204,17 @@ mod expansion {
         let dir = fixture()?;
         let path = dir.path().join("root");
         let root = Root::open(&path)?;
-        // Each listing has its own position, so the root can be listed again.
-        for _ in 0..2 {
-            let top = complete(root.list(Path::new(""))?);
+        // Listings of the same folder do not share a position.
+        let first = root.list(Path::new(""))?;
+        for listing in [root.list(Path::new(""))?, first] {
+            let top = complete(listing);
             assert_eq!(names(&top), ["outer"]);
             assert_eq!(top[0].path, path.join("outer"));
         }
-        let inner = complete(root.list(Path::new("outer/inner"))?);
+        let relative = Path::new("outer").join("inner");
+        let inner = complete(root.list(&relative)?);
         assert_eq!(names(&inner), ["kept.md"]);
-        assert_eq!(inner[0].path, path.join("outer/inner/kept.md"));
+        assert_eq!(inner[0].path, path.join(&relative).join("kept.md"));
         Ok(())
     }
 
@@ -198,10 +226,10 @@ mod expansion {
 
         let inner = dir.path().join("root/outer/inner");
         fs::rename(&inner, dir.path().join("moved"))?;
-        symlink(dir.path().join("elsewhere/inner"), &inner)?;
+        link(&dir.path().join("elsewhere/inner"), &inner)?;
         // A trailing separator must not turn the link into its target.
         for relative in ["outer/inner", "outer/inner/"] {
-            assert_refused(root.list(Path::new(relative)));
+            assert_error(root.list(Path::new(relative)), io::ErrorKind::NotADirectory);
         }
         Ok(())
     }
@@ -212,26 +240,66 @@ mod expansion {
         let root = Root::open(&dir.path().join("root"))?;
         let outer = dir.path().join("root/outer");
         fs::rename(&outer, dir.path().join("moved"))?;
-        symlink(dir.path().join("elsewhere"), &outer)?;
+        link(&dir.path().join("elsewhere"), &outer)?;
         // The path itself now resolves to a real folder outside the root.
         assert!(fs::exists(outer.join("inner/secret.md"))?);
-        assert_refused(root.list(Path::new("outer/inner")));
+        assert_error(
+            root.list(Path::new("outer/inner")),
+            io::ErrorKind::NotADirectory,
+        );
         Ok(())
     }
 
     #[test]
-    fn a_replaced_root_path_does_not_redirect_an_open_root() -> io::Result<()> {
+    fn another_real_folder_with_the_same_name_is_a_new_observation() -> io::Result<()> {
+        let dir = fixture()?;
+        let root = Root::open(&dir.path().join("root"))?;
+        let inner = dir.path().join("root/outer/inner");
+        fs::rename(&inner, dir.path().join("moved"))?;
+        fs::create_dir(&inner)?;
+        File::create_new(inner.join("new.md"))?;
+        let entries = complete(root.list(Path::new("outer/inner"))?);
+        assert_eq!(names(&entries), ["new.md"]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_replaced_root_is_refused_until_it_returns() -> io::Result<()> {
         let dir = fixture()?;
         let path = dir.path().join("root");
+        let moved = dir.path().join("moved");
         let root = Root::open(&path)?;
-        fs::rename(&path, dir.path().join("moved"))?;
-        fs::create_dir(dir.path().join("other"))?;
-        symlink(dir.path().join("elsewhere"), dir.path().join("other/outer"))?;
-        symlink(dir.path().join("other"), &path)?;
-        assert!(fs::exists(path.join("outer/inner/secret.md"))?);
 
-        let inner = complete(root.list(Path::new("outer/inner"))?);
-        assert_eq!(names(&inner), ["kept.md"]);
+        // An idle root does not stop its folder from being moved.
+        fs::rename(&path, &moved)?;
+        assert_error(root.list(Path::new("")), io::ErrorKind::NotFound);
+        fs::create_dir(&path)?;
+        assert_error(root.list(Path::new("")), io::ErrorKind::Other);
+        fs::remove_dir(&path)?;
+        link(&dir.path().join("elsewhere"), &path)?;
+        assert!(fs::exists(path.join("inner/secret.md"))?);
+        for relative in ["", "inner"] {
+            assert_error(root.list(Path::new(relative)), io::ErrorKind::Other);
+        }
+
+        remove_link(&path)?;
+        fs::rename(&moved, &path)?;
+        assert_eq!(names(&complete(root.list(Path::new(""))?)), ["outer"]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_chosen_link_is_followed_until_it_changes_target() -> io::Result<()> {
+        let dir = fixture()?;
+        let chosen = dir.path().join("chosen");
+        link(&dir.path().join("root"), &chosen)?;
+        let root = Root::open(&chosen)?;
+        let entries = complete(root.list(Path::new("outer"))?);
+        assert_eq!(names(&entries), ["inner"]);
+
+        remove_link(&chosen)?;
+        link(&dir.path().join("elsewhere"), &chosen)?;
+        assert_error(root.list(Path::new("inner")), io::ErrorKind::Other);
         Ok(())
     }
 
@@ -249,7 +317,7 @@ mod expansion {
             panic!("more than one batch");
         };
         fs::rename(&inner, dir.path().join("moved"))?;
-        symlink(dir.path().join("elsewhere/inner"), &inner)?;
+        link(&dir.path().join("elsewhere/inner"), &inner)?;
         entries.extend(complete(rest));
 
         let names = names(&entries);
@@ -264,47 +332,76 @@ mod expansion {
         let dir = fixture()?;
         let root = Root::open(&dir.path().join("root"))?;
         for relative in ["..", "outer/../..", "/"] {
-            let error = root.list(Path::new(relative)).err().expect("not a child");
-            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert_error(root.list(Path::new(relative)), io::ErrorKind::InvalidInput);
         }
-        let missing = root.list(Path::new("gone")).err().expect("missing child");
-        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+        assert_error(root.list(Path::new("gone")), io::ErrorKind::NotFound);
         Ok(())
     }
 
-    // Only Linux exposes the path behind each descriptor without extra calls.
-    #[cfg(target_os = "linux")]
+    // macOS has no direct way to ask which folders this process holds open.
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
-    fn every_outcome_releases_the_expanded_folder() -> io::Result<()> {
+    fn every_outcome_releases_the_folder() -> io::Result<()> {
         let dir = fixture()?;
         let path = dir.path().canonicalize()?.join("root");
-        let inner = path.join("outer/inner");
+        let outer = path.join("outer");
+        let inner = outer.join("inner");
         let root = Root::open(&path)?;
-        let list = || root.list(Path::new("outer/inner"));
-        let open = |path: &Path| -> io::Result<usize> {
-            Ok(fs::read_dir("/proc/self/fd")?
-                .flatten()
-                .filter(|fd| fs::read_link(fd.path()).is_ok_and(|target| target == path))
-                .count())
-        };
+        assert!(!is_open(&path)?);
 
-        let listing = list()?;
-        assert_eq!(open(&inner)?, 1);
-        assert_eq!(open(&path.join("outer"))?, 0);
+        let listing = root.list(Path::new("outer/inner"))?;
+        assert!(is_open(&inner)?);
+        assert!(!is_open(&outer)?);
+        assert!(!is_open(&path)?);
         drop(listing);
-        assert_eq!(open(&inner)?, 0);
+        assert!(!is_open(&inner)?);
 
-        assert!(matches!(list()?.next_batch(|| true), Batch::Cancelled));
-        assert_eq!(open(&inner)?, 0);
+        let listing = root.list(Path::new("outer/inner"))?;
+        assert!(matches!(listing.next_batch(|| true), Batch::Cancelled));
+        assert!(!is_open(&inner)?);
 
-        let entries = complete(list()?);
+        let entries = complete(root.list(Path::new("outer/inner"))?);
         assert_eq!(names(&entries), ["kept.md"]);
-        assert_eq!(open(&inner)?, 0);
+        assert!(!is_open(&inner)?);
 
-        assert_eq!(open(&path)?, 1);
-        drop(root);
-        assert_eq!(open(&path)?, 0);
+        assert_error(root.list(Path::new("outer/gone")), io::ErrorKind::NotFound);
+        assert!(!is_open(&outer)?);
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn is_open(path: &Path) -> io::Result<bool> {
+        Ok(fs::read_dir("/proc/self/fd")?
+            .flatten()
+            .any(|fd| fs::read_link(fd.path()).is_ok_and(|target| target == path)))
+    }
+
+    /// Exclusive access fails while any other handle can read the folder.
+    #[cfg(windows)]
+    fn is_open(path: &Path) -> io::Result<bool> {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        let exclusive = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path);
+        match exclusive {
+            Ok(_) => Ok(false),
+            Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => Ok(true),
+            Err(error) => Err(error),
+        }
+    }
+
+    #[cfg(unix)]
+    fn remove_link(at: &Path) -> io::Result<()> {
+        fs::remove_file(at)
+    }
+
+    #[cfg(windows)]
+    fn remove_link(at: &Path) -> io::Result<()> {
+        fs::remove_dir(at)
     }
 
     fn complete(listing: Listing) -> Vec<Entry> {
@@ -318,15 +415,8 @@ mod expansion {
         entries.iter().map(|entry| entry.name.as_os_str()).collect()
     }
 
-    // Systems disagree on which error a refused link reports.
-    fn assert_refused(result: io::Result<Listing>) {
-        let error = result.err().expect("a link is not a child folder");
-        assert!(
-            matches!(
-                Errno::from_io_error(&error),
-                Some(Errno::LOOP | Errno::NOTDIR)
-            ),
-            "{error}"
-        );
+    fn assert_error(result: io::Result<Listing>, kind: io::ErrorKind) {
+        let error = result.err().expect("the listing is refused");
+        assert_eq!(error.kind(), kind, "{error}");
     }
 }

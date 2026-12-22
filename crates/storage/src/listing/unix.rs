@@ -6,11 +6,13 @@ use std::fs::File;
 use std::io;
 use std::iter;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, open, openat, statat};
+use rustix::io::Errno;
 
-use super::{Entry, Kind};
+use super::{Entry, Identity, Kind};
 
 const FOLDER: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
@@ -21,15 +23,20 @@ pub(super) fn open_root(path: &Path) -> io::Result<File> {
     Ok(open(path, FOLDER, Mode::empty())?.into())
 }
 
-/// Open the same folder again with its own read position.
-pub(super) fn reopen(folder: &File) -> io::Result<File> {
-    Ok(openat(folder, ".", FOLDER, Mode::empty())?.into())
+pub(super) fn identity(folder: &File) -> io::Result<Identity> {
+    let metadata = folder.metadata()?;
+    Ok((metadata.dev(), metadata.ino()))
 }
 
 /// Open one direct child, refusing a link. `name` must be a single component.
 /// A trailing separator would make the system follow a link despite `NOFOLLOW`.
 pub(super) fn open_child(folder: &File, name: &OsStr) -> io::Result<File> {
-    Ok(openat(folder, name, FOLDER | OFlags::NOFOLLOW, Mode::empty())?.into())
+    match openat(folder, name, FOLDER | OFlags::NOFOLLOW, Mode::empty()) {
+        Ok(child) => Ok(child.into()),
+        // Systems disagree on how they report a refused link.
+        Err(Errno::LOOP) => Err(Errno::NOTDIR.into()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Read from the open folder. `path` only labels the entries.

@@ -1,13 +1,13 @@
 //! Read-only listing of one physical folder level in bounded batches.
 
 use std::ffi::OsString;
-#[cfg(unix)]
-use std::fs::File;
-use std::fs::{self, DirEntry};
 use std::io;
+use std::path::{Component, Path, PathBuf};
+
 #[cfg(unix)]
-use std::path::Component;
-use std::path::{Path, PathBuf};
+use unix as native;
+#[cfg(windows)]
+use windows as native;
 
 /// The most entries one batch can hold.
 pub const BATCH_LIMIT: usize = 256;
@@ -29,7 +29,8 @@ pub enum Kind {
 pub struct Entry {
     /// The native name, which might not be valid Unicode.
     pub name: OsString,
-    /// The listed path joined with the name, without canonicalization.
+    /// The listed path joined with the name, for display only. It may lead
+    /// elsewhere by now, so it identifies nothing for a later action.
     pub path: PathBuf,
     pub kind: Kind,
 }
@@ -50,33 +51,46 @@ pub enum Batch {
     Cancelled,
 }
 
-/// A folder the user chose, held open so that later expansions start from the
-/// same physical folder even if its path is moved or replaced. Keep one per
-/// tree, not per row. Dropping it closes the folder.
-#[cfg(unix)]
+/// The volume and file identifier of a folder. A filesystem can give a deleted
+/// folder's identifier to a new one.
+type Identity = (u64, u64);
+
+/// The authority to list one folder the user chose, and the real folders below
+/// it. It remembers the location and which folder was there, and holds nothing
+/// open while idle.
 pub struct Root {
     path: PathBuf,
-    folder: File,
+    identity: Identity,
 }
 
-#[cfg(unix)]
 impl Root {
-    /// Open a folder the caller is already authorized to read. A link at `path`
-    /// is followed, because the user chose that location. Run this and
-    /// [`Self::list`] off the input thread.
+    /// Authorize the folder at a location the user explicitly chose. A link at
+    /// `path` is followed. Never pass a listed [`Entry::path`]. Run this and
+    /// [`Self::list`] off the input thread, since either can block on a slow or
+    /// disconnected drive.
     pub fn open(path: &Path) -> io::Result<Self> {
+        let folder = native::open_root(path)?;
         Ok(Self {
             path: path.to_owned(),
-            folder: unix::open_root(path)?,
+            identity: native::identity(&folder)?,
         })
     }
 
     /// Start listing a descendant, or the root itself for an empty path.
-    /// `relative` holds the original child names. Each one is opened from its
-    /// already open parent and must be a real folder at that moment. A link
-    /// anywhere below the root is an error, never a redirect.
+    ///
+    /// The location is opened again and must still lead to the authorized
+    /// folder. `relative` holds the original child names. Each one is opened
+    /// from its open parent and must be a real folder at that moment, so a link
+    /// is [`io::ErrorKind::NotADirectory`] instead of a redirect. Another real
+    /// folder with the same name is a new observation.
     pub fn list(&self, relative: &Path) -> io::Result<Listing> {
-        let mut folder = unix::reopen(&self.folder)?;
+        let mut folder = native::open_root(&self.path)?;
+        // Check the handle that is used below, not the path.
+        if native::identity(&folder)? != self.identity {
+            return Err(io::Error::other(
+                "the chosen location now leads to another folder",
+            ));
+        }
         for component in relative.components() {
             let Component::Normal(name) = component else {
                 return Err(io::Error::new(
@@ -84,10 +98,10 @@ impl Root {
                     "expected only child names below the root",
                 ));
             };
-            folder = unix::open_child(&folder, name)?;
+            folder = native::open_child(&folder, name)?;
         }
         Ok(Listing {
-            entries: Box::new(unix::read(folder, self.path.join(relative))?),
+            entries: Box::new(native::read(folder, self.path.join(relative))?),
         })
     }
 }
@@ -100,16 +114,6 @@ pub struct Listing {
 }
 
 impl Listing {
-    /// Open a folder the caller is already authorized to read. A link at `path`
-    /// itself is followed. Run this and [`Self::next_batch`] off the input
-    /// thread, since either can block on a slow or disconnected drive.
-    pub fn open(path: &Path) -> io::Result<Self> {
-        let entries = fs::read_dir(path)?.map(|entry| entry.map(|entry| read_entry(&entry)));
-        Ok(Self {
-            entries: Box::new(entries),
-        })
-    }
-
     /// Read up to [`BATCH_LIMIT`] entries, checking `cancelled` before each one.
     /// Cancellation cannot interrupt a system call, so discard replies that
     /// arrive after the caller has moved on.
@@ -134,39 +138,10 @@ impl Listing {
     }
 }
 
-// Own the values. On Unix a retained DirEntry would keep the folder open.
-fn read_entry(entry: &DirEntry) -> Entry {
-    Entry {
-        name: entry.file_name(),
-        path: entry.path(),
-        kind: kind(entry),
-    }
-}
-
-fn kind(entry: &DirEntry) -> Kind {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        // The directory read already returned these attributes. FileType alone
-        // reports some reparse points as ordinary files or folders.
-        if entry
-            .metadata()
-            .is_ok_and(|data| data.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
-        {
-            return Kind::Link;
-        }
-    }
-    match entry.file_type() {
-        Ok(kind) if kind.is_symlink() => Kind::Link,
-        Ok(kind) if kind.is_dir() => Kind::Directory,
-        Ok(kind) if kind.is_file() => Kind::File,
-        _ => Kind::Unavailable,
-    }
-}
-
 #[cfg(unix)]
 mod unix;
+#[cfg(windows)]
+mod windows;
 
 #[cfg(test)]
 mod tests;

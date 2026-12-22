@@ -139,15 +139,23 @@ a scalar crossing a read boundary and a file one byte over the limit.
 Reading one level of a real folder is separate from the tree that will show
 it. The desktop does not call this code yet.
 
-1. [Listing](../crates/storage/src/listing.rs) opens one folder and reads a
-   bounded batch per call. Check `kind` if a link or special file is
-   reported as something else.
-2. `next_batch` decides whether a listing can continue. A read error must end
+1. [Listing](../crates/storage/src/listing.rs) starts from a `Root`, the
+   location the user chose. If an unchanged folder is refused, start at
+   `Root::list`, which compares the folder's identity and then opens one child
+   name at a time.
+2. [Unix](../crates/storage/src/listing/unix.rs) and
+   [Windows](../crates/storage/src/listing/windows.rs) open children and decide
+   each entry's kind. Windows calls the
+   [folder bridge](../crates/storage/metadata/src/windows/folder.rs). Check
+   these if a link is followed or a special file is reported as something else.
+3. `next_batch` decides whether a listing can continue. A read error must end
    as `Failed`, because a native iterator can stop quietly after one.
 
 Run `cargo test --locked -p pell-storage --lib listing` for batch limits,
 cancellation and failure. Run `cargo test --locked -p pell-storage --test listing`
-for real folders, link loops and denied access.
+for real folders, link loops, denied access and folders exchanged for links.
+On Windows run `cargo test --locked -p pell-file-metadata folder` for native
+record parsing.
 
 ## Input and clipboard
 

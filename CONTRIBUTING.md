@@ -155,6 +155,23 @@ again to verify that Pell reads the new contents.
 The reader keeps the original handle and checks length and modification time
 between reads. These checks cannot detect every concurrent edit.
 
+## Check window translucency
+
+On macOS put a high-contrast pattern behind the desktop window. Compare light
+and dark appearances. The background should look softly tinted, with no sharp
+detail from the pattern. macOS determines the blur strength. Scroll text
+behind the traffic lights, floating controls and menus. It should stay hidden
+under their faces. Open a close decision on an edited note. Check the dimmed
+document, opaque dialog and text alignment, then cancel and keep typing.
+
+With the window idle and inactive, toggle Reduce transparency and Increase
+contrast in Accessibility → Display. Allow a second or two per change.
+Either setting should make the background opaque. Clear both to restore
+blur. Repeat across displays with different scales and in full screen.
+Close the app during a change and check for errors. Check that the empty
+window and read-only inspection match the editor, and that the gallery,
+Windows and Linux stay opaque. Record the OS, scale and observed results.
+
 ## Try controls in isolation
 
 Run `cargo run --locked -p pell-gallery` with an optional argument after

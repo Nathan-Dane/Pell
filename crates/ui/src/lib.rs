@@ -155,6 +155,9 @@ fn launch(
         })
         .detach();
         let mut host = Host {
+            materials: files
+                .as_ref()
+                .map(|_| pell_platform::WindowMaterials::new(window, cx)),
             #[cfg(target_os = "macos")]
             lights: None,
             islands: Default::default(),
@@ -219,6 +222,7 @@ struct HeaderControls {
 }
 
 struct Host {
+    materials: Option<pell_platform::WindowMaterials>,
     islands: chrome::Islands,
     caption: pell_platform::Caption,
     #[cfg(windows)]
@@ -359,12 +363,16 @@ fn effective_gallery_palette_keeps_the_native_window_scale() {
     assert_eq!(effective.scale_factor, 4.);
 }
 
-fn application(id: impl Into<gpui::ElementId>, p: Palette) -> Stateful<Div> {
-    surfaces::paint(div().id(id), surfaces::recipe(p, SurfaceRole::Window))
-        .role(Role::Application)
+fn content_layer(id: impl Into<gpui::ElementId>, p: Palette) -> Stateful<Div> {
+    div()
+        .id(id)
         .size_full()
         .text_color(rgb(p.ink))
         .text_size(px(pell_design::BODY_SIZE))
+}
+
+fn application(id: impl Into<gpui::ElementId>, p: Palette) -> Stateful<Div> {
+    content_layer(id, p).role(Role::Application)
 }
 
 fn island(p: Palette) -> Div {
@@ -506,13 +514,20 @@ impl Render for Host {
             }));
         #[cfg(windows)]
         self.sync_caption(window, cx);
-        if let Some(backdrop) = backdrop {
+        let root = if let Some(backdrop) = backdrop {
             // Put the decision above the caption paint. The full-client
             // overlay is nonblocking outside its own controls.
             chrome::window(backdrop, window, self.caption, self.islands, p).child(content)
         } else {
             chrome::window(content, window, self.caption, self.islands, p)
-        }
+        };
+        // One background below both the live document and passive modal content.
+        let capabilities = self
+            .materials
+            .as_ref()
+            .map(|m| m.capabilities())
+            .unwrap_or_default();
+        surfaces::paint(root, surfaces::window_recipe(p, capabilities))
     }
 }
 

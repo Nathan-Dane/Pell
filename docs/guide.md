@@ -4,6 +4,12 @@
 existing file. The gallery is a separate app for trying controls with sample
 data. Its examples do not describe what is stored on your computer.
 
+On macOS, the desktop window shows a faint tint of what's behind it.
+macOS controls the blur strength. Turn on **Reduce transparency** or
+**Increase contrast** in Accessibility → Display to make the window opaque.
+Allow about a second for a change to appear. Floating controls stay opaque.
+Windows, Linux and the gallery use opaque backgrounds.
+
 ## Write and navigate
 
 Start typing in the blank note. **Start writing…** marks the first line of any

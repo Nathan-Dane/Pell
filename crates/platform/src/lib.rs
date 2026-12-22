@@ -1,4 +1,7 @@
 //! Shared native window lifecycle for the desktop and component gallery.
+mod materials;
+pub use materials::{MaterialCapabilities, WindowMaterials};
+
 use gpui::{
     App, AppContext, Bounds, Context, Render, TitlebarOptions, Window, WindowBounds, WindowOptions,
     px, size,
@@ -60,23 +63,6 @@ pub fn guard_close<V: Render + 'static>(
 /// Call in the same window update that authorized removal.
 pub fn close(window: &mut Window) {
     window.remove_window();
-}
-
-/// Window composition and effects on individual surfaces are independent.
-pub enum Surface {
-    Window,
-    Local,
-}
-
-pub enum Backdrop {
-    Opaque,
-}
-
-pub fn backdrop(surface: Surface) -> Backdrop {
-    match surface {
-        Surface::Window => Backdrop::Opaque,
-        Surface::Local => Backdrop::Opaque,
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -282,20 +282,23 @@ impl Theme {
             return self.surface_recipe(role, false);
         }
         let mut recipe = self.surface_recipe(role, true);
-        // Smallest whole-percent white or black overlay for each limiting
-        // foreground. Fold it into the fill to preserve a single paint pass.
-        let tint = match (self.scheme, role) {
-            (Light, Window) => 0.67, // scroll thumb
-            (Light, Island) => 0.75, // pressed inactive tab
-            (Dark, Island) => 0.49,
-            (Light, Space) => 0.84, // pressed active tab
-            (Dark, Space) => 0.31,
-            (Light, Menu) => 0.70, // pressed shortcuts
-            (Dark, Menu) => 0.47,
-            (Light, Panel | Dock(_)) => 0.70, // file row details
-            (Dark, Panel | Dock(_)) => 0.30,
-            // Header controls paint hover and press over this opaque tab.
-            (Dark, SelectedTab) => 0.32,
+        // Minimum 8-bit protection beneath the tint for both floating and
+        // byte-rounded alpha. Keep the tint's own contribution unchanged.
+        let protection: u8 = match (self.scheme, role) {
+            (Light, Window) => 188, // scroll thumb
+            (Light, Island) => 191, // pressed inactive tab and status
+            (Dark, Island) => 217,
+            (Light, Space) => 229, // pressed active tab
+            (Dark, Space) => 199,
+            (Light, Menu) => 191, // pressed shortcuts
+            (Dark, Menu) => 229,
+            (Light, Panel | Dock(_)) => 185, // file row details
+            (Dark, Panel | Dock(_)) => 134,
+            // The opaque tab needs its own base for the pressed title.
+            (Dark, SelectedTab) => {
+                recipe.fill = Color::opaque(0x2c3441);
+                return recipe;
+            }
             (Light, SelectedTab)
             | (Dark, Window)
             | (_, Sheet | Popup | Dialog | Card | FileRow { .. } | Field) => {
@@ -303,12 +306,12 @@ impl Theme {
             }
         };
         let fill = recipe.fill;
-        let base = fill.alpha * (1. - tint);
-        let alpha = base + tint;
-        let overlay = if self.scheme == Light { 255. } else { 0. };
+        let base = (1. - fill.alpha) * (f32::from(protection) / 255.);
+        let alpha = fill.alpha + base;
+        let neutral = if self.scheme == Light { 255. } else { 0. };
         let channel = |shift: u32| {
             let value = ((fill.rgb >> shift) & 255) as f32;
-            (((value * base + overlay * tint) / alpha).round() as u32) << shift
+            (((value * fill.alpha + neutral * base) / alpha).round() as u32) << shift
         };
         recipe.fill = Color::new(channel(16) | channel(8) | channel(0), alpha);
         recipe
@@ -433,6 +436,12 @@ impl Theme {
             ColorScheme::Light => self.palette().quiet,
             ColorScheme::Dark => 0xc8d5e9,
         })
+    }
+
+    /// Inactive titles and status labels above a blurred island's quiet
+    /// button. Both need the same pressed-state contrast as file details.
+    pub fn blurred_island_detail(self) -> Color {
+        self.file_row_detail()
     }
 
     pub fn selected_tab_foreground(self) -> Color {

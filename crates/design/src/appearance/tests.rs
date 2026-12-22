@@ -673,6 +673,25 @@ fn live_blur_keeps_geometry_and_respects_high_contrast_without_a_bound() {
 }
 
 #[test]
+fn dark_islands_stay_lighter_than_the_window_on_the_same_backdrop() {
+    let theme = Theme {
+        scheme: ColorScheme::Dark,
+        ..Theme::default()
+    };
+    let island = theme.blurred_surface(SurfaceRole::Island).fill;
+    let window = theme.blurred_surface(SurfaceRole::Window).fill;
+    // Channels composite independently, so this also covers chromatic bases.
+    for level in 0..=255 {
+        let base = level * 0x010101;
+        let raised = composite(island, base);
+        let flat = composite(window, base);
+        for shift in [0_u32, 8, 16] {
+            assert!(((raised >> shift) & 255) >= ((flat >> shift) & 255) + 4);
+        }
+    }
+}
+
+#[test]
 fn live_blur_protects_text_focus_and_scroll_tracks_at_both_srgb_extremes() {
     use SurfaceRole::*;
 
@@ -684,31 +703,34 @@ fn live_blur_protects_text_focus_and_scroll_tracks_at_both_srgb_extremes() {
         let p = theme.palette();
         for backdrop in [0, 0xffffff] {
             for role in ROLES.into_iter().filter(|role| samples_backdrop(*role)) {
-                let parent = composite(theme.blurred_surface(role).fill, backdrop);
-                assert_foregrounds(theme, parent);
-                if matches!(role, Window | Space | Menu) {
-                    // The thumb occupies its own gutter outside the row.
-                    let thumb = Color::new(p.quiet, SCROLL_THUMB_OPACITY);
-                    contrast(composite(thumb, parent), parent, 3.);
-                }
-                match role {
-                    Island | Space | Menu => assert_blurred_controls(theme, role, parent),
-                    Panel | Dock(_) => {
-                        for active in [false, true] {
-                            let row = theme.blurred_surface(FileRow { active });
-                            for fill in [row.fill, theme.file_row_hover()] {
-                                let bg = composite(fill, parent);
-                                contrast(theme.file_row_foreground(active).rgb, bg, 4.5);
-                                contrast(p.quiet, bg, 4.5);
-                                contrast(p.focus, bg, 3.);
+                let fill = theme.blurred_surface(role).fill;
+                let rounded = Color::new(fill.rgb, (fill.alpha * 255.).round() / 255.);
+                for parent in [composite(fill, backdrop), composite(rounded, backdrop)] {
+                    assert_foregrounds(theme, parent);
+                    if matches!(role, Window | Space | Menu) {
+                        // The thumb occupies its own gutter outside the row.
+                        let thumb = Color::new(p.quiet, SCROLL_THUMB_OPACITY);
+                        contrast(composite(thumb, parent), parent, 3.);
+                    }
+                    match role {
+                        Island | Space | Menu => assert_blurred_controls(theme, role, parent),
+                        Panel | Dock(_) => {
+                            for active in [false, true] {
+                                let row = theme.blurred_surface(FileRow { active });
+                                for fill in [row.fill, theme.file_row_hover()] {
+                                    let bg = composite(fill, parent);
+                                    contrast(theme.file_row_foreground(active).rgb, bg, 4.5);
+                                    contrast(p.quiet, bg, 4.5);
+                                    contrast(p.focus, bg, 3.);
+                                }
                             }
                         }
+                        Dialog => assert_foregrounds(
+                            theme,
+                            composite(theme.blurred_surface(Card).fill, parent),
+                        ),
+                        _ => {}
                     }
-                    Dialog => assert_foregrounds(
-                        theme,
-                        composite(theme.blurred_surface(Card).fill, parent),
-                    ),
-                    _ => {}
                 }
             }
         }
@@ -729,7 +751,13 @@ fn assert_blurred_controls(theme: Theme, role: SurfaceRole, parent: u32) {
             contrast(p.focus, bg, 3.);
         }
     }
-    for kind in [Quiet, Selected, InlineAffirmative] {
+    let kinds: &[ControlRole] = match role {
+        Island => &[Quiet],
+        Space => &[Quiet, Selected],
+        Menu => &[Quiet, Selected, InlineAffirmative],
+        _ => unreachable!(),
+    };
+    for &kind in kinds {
         let face = if role == Menu {
             theme.menu_row(kind)
         } else {
@@ -743,8 +771,14 @@ fn assert_blurred_controls(theme: Theme, role: SurfaceRole, parent: u32) {
             if kind == Quiet && matches!(role, Space | Menu) {
                 contrast(theme.file_row_detail().rgb, bg, 4.5);
             }
-            // Inactive tab titles and command shortcuts retain quiet ink.
-            if (role == Island && kind == Quiet) || (role == Menu && kind != Selected) {
+            if role == Island {
+                contrast(theme.blurred_island_detail().rgb, bg, 4.5);
+                // History, file markers and the selection glyph.
+                for icon in [p.quiet, p.accent, p.danger] {
+                    contrast(icon, bg, 3.);
+                }
+            }
+            if role == Menu && kind != Selected {
                 contrast(p.quiet, bg, 4.5);
             }
             // Sidebar pointer states replace the active tab fill.

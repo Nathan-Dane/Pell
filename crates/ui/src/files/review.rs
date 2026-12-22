@@ -237,8 +237,9 @@ impl Host {
                 }
                 let Some(files) = self.files else { return };
                 if let Some(job) = self
-                    .file_lifecycle
-                    .confirm_replace(self.sessions.active().file_source())
+                    .sessions
+                    .file_source()
+                    .and_then(|source| self.file_lifecycle.confirm_replace(source))
                 {
                     if self.dialog.is_some() {
                         self.panel = None;

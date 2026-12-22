@@ -251,7 +251,7 @@ impl Editor {
                     {
                         return;
                     }
-                    let Screen::Example(presenter) = host.sessions.active_mut() else {
+                    let Some(Screen::Example(presenter)) = host.sessions.active_mut() else {
                         return;
                     };
                     if presenter
@@ -421,7 +421,7 @@ impl Host {
         self.editor.preferred_x = None;
         self.editor.clipboard = None;
         native::retire(&mut self.editor.handler, || {
-            if let Screen::Example(presenter) = self.sessions.active_mut()
+            if let Some(Screen::Example(presenter)) = self.sessions.active_mut()
                 && let Some(input) = presenter.source_capture()
             {
                 presenter
@@ -439,7 +439,7 @@ impl Host {
     }
 
     fn input_presenter(&self, window: &Window) -> Option<&Presenter> {
-        let Screen::Example(presenter) = self.sessions.active() else {
+        let Some(Screen::Example(presenter)) = self.sessions.active() else {
             return None;
         };
         if self.input_blocked() || !self.editor.active(window) {
@@ -461,7 +461,7 @@ impl Host {
         let Some(input) = self.capture(window) else {
             return;
         };
-        let Screen::Example(presenter) = self.sessions.active_mut() else {
+        let Some(Screen::Example(presenter)) = self.sessions.active_mut() else {
             return;
         };
         change(presenter, &input);
@@ -626,7 +626,7 @@ impl Host {
         }
         if shortcut && let Some(zoom) = zoom_key(input.viewport().zoom, &key.key) {
             if zoom != input.viewport().zoom
-                && let Screen::Example(presenter) = self.sessions.active_mut()
+                && let Some(Screen::Example(presenter)) = self.sessions.active_mut()
                 && presenter.zoom_source(&input, zoom).is_ok()
             {
                 #[cfg(windows)]
@@ -695,7 +695,7 @@ impl Host {
         } else {
             return;
         };
-        let Screen::Example(presenter) = self.sessions.active_mut() else {
+        let Some(Screen::Example(presenter)) = self.sessions.active_mut() else {
             return;
         };
         let reveal = dispatch_key_command(presenter, &input, command);

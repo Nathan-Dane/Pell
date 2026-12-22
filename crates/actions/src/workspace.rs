@@ -7,10 +7,11 @@ use jobs::Jobs;
 #[cfg(test)]
 mod tests;
 
-/// One ordered set with a mounted item. Closing the final item leaves it
-/// alive until the host actually closes the window.
+/// One ordered set of open items. One of them is always active, unless the set
+/// is empty.
 pub struct Workspace<T> {
     items: Vec<(OpenId, T)>,
+    /// Names no item only when there are none.
     active: usize,
     closing: Option<Closing>,
     jobs: Jobs,
@@ -19,13 +20,14 @@ pub struct Workspace<T> {
 enum Closing {
     Tab(OpenId),
     Window {
-        origin: OpenId,
-        reviewing: OpenId,
+        origin: Option<OpenId>,
+        reviewing: Option<OpenId>,
         pending: Vec<OpenId>,
     },
 }
 
-/// The host handles focus and prompts. Only Removed drops an item here.
+/// The host handles focus and prompts. Only Removed drops an item here, and it
+/// can leave none. Window answers a window close and keeps every item.
 #[derive(Debug, PartialEq, Eq)]
 #[must_use]
 pub enum CloseStep {
@@ -45,14 +47,14 @@ impl<T> Workspace<T> {
         }
     }
 
-    pub fn active(&self) -> &T {
-        &self.items[self.active].1
+    pub fn active(&self) -> Option<&T> {
+        self.items.get(self.active).map(|(_, item)| item)
     }
-    pub fn active_mut(&mut self) -> &mut T {
-        &mut self.items[self.active].1
+    pub fn active_mut(&mut self) -> Option<&mut T> {
+        self.items.get_mut(self.active).map(|(_, item)| item)
     }
-    pub fn active_id(&self) -> OpenId {
-        self.items[self.active].0
+    pub fn active_id(&self) -> Option<OpenId> {
+        self.items.get(self.active).map(|(id, _)| *id)
     }
     pub fn active_index(&self) -> usize {
         self.active
@@ -79,7 +81,7 @@ impl<T> Workspace<T> {
         };
         // Only the expected review may continue a close sequence.
         if index != self.active
-            && !matches!(self.closing, Some(Closing::Window { reviewing, .. }) if reviewing == id)
+            && !matches!(self.closing, Some(Closing::Window { reviewing, .. }) if reviewing == Some(id))
         {
             self.closing = None;
         }
@@ -95,10 +97,11 @@ impl<T> Workspace<T> {
         if self.closing.is_some() || id == target {
             return false;
         }
-        let (Some(from), Some(to)) = (self.position(id), self.position(target)) else {
+        let (Some(from), Some(to), Some(active)) =
+            (self.position(id), self.position(target), self.active_id())
+        else {
             return false;
         };
-        let active = self.active_id();
         let item = self.items.remove(from);
         self.items.insert(to, item);
         self.active = self.position(active).expect("relocation keeps every item");
@@ -112,7 +115,8 @@ impl<T> Workspace<T> {
         id
     }
 
-    /// Enrol an item without moving input away from the active session.
+    /// Enrol an item without moving input away from the active session. The
+    /// first item in an empty set becomes active, as nothing else can be.
     pub fn add_background(&mut self, value: T) -> OpenId {
         let id = OpenId::new();
         self.closing = None;
@@ -124,14 +128,17 @@ impl<T> Workspace<T> {
         let id = OpenId::new();
         self.closing = None;
         self.yield_focus();
-        self.items[self.active] = (id, value);
+        match self.items.get_mut(self.active) {
+            Some(item) => *item = (id, value),
+            None => self.items.push((id, value)),
+        }
         id
     }
 
     pub fn begin_tab_close(&mut self) {
         self.yield_focus();
         if !self.opening() && self.writer().is_none() {
-            self.closing = Some(Closing::Tab(self.active_id()));
+            self.closing = self.active_id().map(Closing::Tab);
         }
     }
 
@@ -147,7 +154,7 @@ impl<T> Workspace<T> {
             .items
             .iter()
             .rev()
-            .filter_map(|(id, item)| (*id != origin && dirty(item)).then_some(*id))
+            .filter_map(|(id, item)| (Some(*id) != origin && dirty(item)).then_some(*id))
             .collect();
         self.closing = Some(Closing::Window {
             origin,
@@ -158,7 +165,7 @@ impl<T> Workspace<T> {
 
     pub fn cancel_close(&mut self) -> Option<OpenId> {
         match self.closing.take() {
-            Some(Closing::Window { origin, .. }) => Some(origin),
+            Some(Closing::Window { origin, .. }) => origin,
             _ => None,
         }
     }
@@ -170,12 +177,9 @@ impl<T> Workspace<T> {
             return CloseStep::Stale;
         }
         match self.closing.take() {
-            Some(Closing::Tab(id)) if id == self.active_id() => {
-                if self.items.len() == 1 {
-                    return CloseStep::Window;
-                }
+            Some(Closing::Tab(id)) if Some(id) == self.active_id() => {
                 self.items.remove(self.active);
-                self.active = self.active.min(self.items.len() - 1);
+                self.active = self.active.min(self.items.len().saturating_sub(1));
                 CloseStep::Removed(id)
             }
             Some(Closing::Window {
@@ -188,7 +192,7 @@ impl<T> Workspace<T> {
                 };
                 self.closing = Some(Closing::Window {
                     origin,
-                    reviewing: next,
+                    reviewing: Some(next),
                     pending,
                 });
                 CloseStep::Review(next)

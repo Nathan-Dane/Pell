@@ -134,7 +134,7 @@ impl Host {
             Icon::Source
         };
         let details = self.status_button(p, cx);
-        let Screen::Example(presenter) = self.sessions.active() else {
+        let Some(Screen::Example(presenter)) = self.sessions.active() else {
             unreachable!("inspection has its own surface");
         };
         let metrics = presenter
@@ -226,12 +226,8 @@ impl Host {
                 self.files.is_some()
                     && !self.modal_open()
                     && !self.file_in_flight()
-                    && FileMenu::File
-                        .commands(
-                            FileTarget::displayed(intent),
-                            self.sessions.active().file_source(),
-                            self.file_scope(),
-                        )
+                    && self
+                        .panel_commands(FileMenu::File, FileTarget::displayed(intent))
                         .next()
                         .is_some()
             });

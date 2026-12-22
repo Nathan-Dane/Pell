@@ -115,7 +115,9 @@ impl Tabs {
 
 impl Host {
     fn shell_tabs(&mut self) -> Rc<[Tab]> {
-        let active = self.sessions.active_id();
+        let Some(active) = self.sessions.active_id() else {
+            return Rc::default();
+        };
         if self.tabs.seen.changed(self.sessions.items(), active) {
             let items = self.sessions.items();
             let tabs = shell::tabs(items.map(|(id, screen)| (id, screen.details())), active);
@@ -125,7 +127,7 @@ impl Host {
     }
 
     pub(super) fn remember_current(&mut self) {
-        if let Some(path) = self.sessions.active().path() {
+        if let Some(path) = self.sessions.active().and_then(Screen::path) {
             self.tabs.remember(&path)
         }
     }
@@ -161,13 +163,15 @@ impl Host {
         self.end_input(window, cx);
         let previous = self.sessions.active_id();
         // Choosing the visible tab leaves a blank first note replaceable.
-        let pristine = self.tabs.pristine && id == previous;
+        let pristine = self.tabs.pristine && previous == Some(id);
         let mut review = None;
-        if id != previous && self.sessions.activate(id) {
+        if previous != Some(id) && self.sessions.activate(id) {
             review = self.sessions.take_review(id);
             let native = self.tabs.unpark(id);
             let outgoing = self.exchange(native);
-            self.tabs.parked.insert(previous, outgoing);
+            if let Some(previous) = previous {
+                self.tabs.parked.insert(previous, outgoing);
+            }
         }
         self.mounted(window, cx);
         self.tabs.pristine = pristine;
@@ -191,11 +195,12 @@ impl Host {
         cx: &mut Context<Self>,
     ) {
         self.end_input(window, cx);
-        let current = self.sessions.active();
         let replace = self.tabs.pristine
-            && !current.dirty()
-            && current.path().is_none()
-            && self.sessions.count() == 1;
+            && self.sessions.count() == 1
+            && self
+                .sessions
+                .active()
+                .is_some_and(|current| !current.dirty() && current.path().is_none());
         let screen = Screen::from(opened);
         let outgoing = self.exchange(NativeState::default());
         if replace {
@@ -203,7 +208,10 @@ impl Host {
         } else {
             let previous = self.sessions.active_id();
             self.sessions.add(screen);
-            self.tabs.parked.insert(previous, outgoing);
+            // The first tab displaces no document whose state should wait.
+            if let Some(previous) = previous {
+                self.tabs.parked.insert(previous, outgoing);
+            }
         }
         self.editor.reset_viewport();
         self.mounted(window, cx);
@@ -218,7 +226,12 @@ impl Host {
         let id = self.sessions.add_background(screen);
         let mut native = NativeState::default();
         native.viewport.follow = true;
-        self.tabs.parked.insert(id, native);
+        if self.sessions.active_id() == Some(id) {
+            // The first tab is mounted at once. Only inactive tabs park state.
+            drop(self.exchange(native));
+        } else {
+            self.tabs.parked.insert(id, native);
+        }
     }
 
     pub(super) fn settle_parked_save(&mut self, owner: OpenId, result: FileCompletion) {
@@ -269,8 +282,12 @@ impl Host {
                 self.request_leave(Continuation::Close, None, window, cx);
             }
             CloseStep::Removed(_) => {
+                let Some(id) = self.sessions.active_id() else {
+                    // The last tab takes its window with it.
+                    pell_platform::close(window);
+                    return;
+                };
                 // The successor is active. The displaced state was the closed tab's.
-                let id = self.sessions.active_id();
                 let review = self.sessions.take_review(id);
                 let native = self.tabs.unpark(id);
                 drop(self.exchange(native));
@@ -296,7 +313,11 @@ impl Host {
 
     /// Focus the text or listing itself, so its reading keys work at once.
     pub(super) fn focus_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match reading_focus(self.sessions.active()) {
+        let Some(screen) = self.sessions.active() else {
+            window.focus(&self.focus, cx);
+            return;
+        };
+        match reading_focus(screen) {
             Some(listing) => window.focus(self.button_focus(listing, cx), cx),
             None => self.focus_editor(window, cx),
         }
@@ -612,14 +633,11 @@ impl Host {
             );
         }
         if let Some(files) = self.files
-            && let Some(picker) = self
-                .file_lifecycle
-                .start_picker(FileKind::Open, self.sessions.active().file_source())
-            && let Some(PickerCompletion::Job(job)) = self.file_lifecycle.picked(
-                picker,
-                self.sessions.active().file_source(),
-                Ok::<_, ()>(Some(path)),
-            )
+            && let Some(source) = self.sessions.file_source()
+            && let Some(picker) = self.file_lifecycle.start_picker(FileKind::Open, source)
+            && let Some(PickerCompletion::Job(job)) =
+                self.file_lifecycle
+                    .picked(picker, source, Ok::<_, ()>(Some(path)))
         {
             if let Some(panel) = &self.panel {
                 window.focus(&panel.focus, cx);
@@ -637,12 +655,9 @@ impl Host {
         self.hide_desktop_menu(window, cx);
         match action {
             Action::Command(cmd) => {
-                let target = self
-                    .sessions
-                    .active()
-                    .file_source()
-                    .target(self.file_scope());
-                self.run_file(target, cmd, window, cx);
+                if let Some(target) = self.file_target() {
+                    self.run_file(target, cmd, window, cx);
+                }
                 return;
             }
             Action::Open(path) => {
@@ -672,7 +687,7 @@ impl Host {
             Action::Close => self.close_tab(window, cx),
             Action::Heading(byte) => {
                 self.sessions.yield_focus();
-                if let Screen::Example(p) = self.sessions.active_mut()
+                if let Some(Screen::Example(p)) = self.sessions.active_mut()
                     && let Some(input) = p.source_input()
                 {
                     let _ = p.select_source(
@@ -695,7 +710,7 @@ impl Host {
 impl Host {
     /// The commands More or All actions should offer now.
     fn command_rows(&self, page: Page) -> Option<Vec<(&'static str, Action)>> {
-        let screen = self.sessions.active();
+        let screen = self.sessions.active()?;
         let pending = if self.file_in_flight() {
             Pending::Save
         } else if self.sessions.opening() {
@@ -778,7 +793,8 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.file_locked() || self.dialog.is_some() {
+        // Every page acts on the active document.
+        if self.file_locked() || self.dialog.is_some() || self.sessions.active().is_none() {
             return;
         }
         self.end_input(window, cx);
@@ -806,9 +822,9 @@ impl Host {
                 row(cmd.label().into(), Action::Command(cmd));
             }
             if !self.chrome(window).show_identity
-                && matches!(self.sessions.active(), Screen::Example(_))
+                && matches!(self.sessions.active(), Some(Screen::Example(_)))
             {
-                if matches!(self.sessions.active(),Screen::Example(p) if p.can_save()) {
+                if matches!(self.sessions.active(), Some(Screen::Example(p)) if p.can_save()) {
                     row(
                         text::SAVE_CURRENT.into(),
                         Action::Command(FileCommand::Save),
@@ -816,7 +832,9 @@ impl Host {
                 }
                 row(text::SAVE.into(), Action::Command(FileCommand::SaveAs));
             }
-            if !self.chrome(window).show_identity && self.sessions.active().details().is_some() {
+            if !self.chrome(window).show_identity
+                && self.sessions.active().and_then(Screen::details).is_some()
+            {
                 row(text::DETAILS.into(), Action::Details);
             }
             row(
@@ -836,7 +854,7 @@ impl Host {
                 row(text::RECENT.into(), Action::Sidebar(Section::Recent));
             }
         } else if page == Page::Outline {
-            if let Screen::Example(p) = self.sessions.active()
+            if let Some(Screen::Example(p)) = self.sessions.active()
                 && let Some(input) = p.source_input()
             {
                 for (byte, name) in pell_views::presentation::desktop::headings(&input.text) {
@@ -886,9 +904,10 @@ impl Host {
             }
         } else if m.control && !m.alt && k.key == "tab" {
             let n = self.sessions.count();
-            let delta = if m.shift { n - 1 } else { 1 };
-            let next = (self.sessions.active_index() + delta) % n;
-            if let Some((id, _)) = self.sessions.at(next) {
+            let delta = if m.shift { n.saturating_sub(1) } else { 1 };
+            // With no tabs there is no next one, and the key does nothing.
+            let next = (self.sessions.active_index() + delta).checked_rem(n);
+            if let Some((id, _)) = next.and_then(|next| self.sessions.at(next)) {
                 self.switch_tab(id, window, cx);
             }
         } else {
@@ -1234,7 +1253,7 @@ impl Host {
                 .into_any_element();
             let file = header
                 .file
-                .and_then(|_| self.sessions.active().details())
+                .and_then(|_| self.sessions.active()?.details())
                 .map(|details| {
                     super::files::file_face(
                         face("passive-file", text::TITLE),
@@ -2007,11 +2026,11 @@ mod tests {
         let path = dir.join("saved note.txt");
 
         let mut sessions = WindowSessions::new(untitled());
-        let id = sessions.active_id();
+        let id = sessions.active_id().expect("active item");
         let clean = current_hint(&sessions, id).expect("draft hint");
         assert!(clean.ends_with(text::NO_DESTINATION));
 
-        let Screen::Example(presenter) = sessions.active_mut() else {
+        let Some(Screen::Example(presenter)) = sessions.active_mut() else {
             panic!("editor")
         };
         let input = presenter.source_input().expect("input");
@@ -2022,11 +2041,11 @@ mod tests {
         let mut flow = FileLifecycle::default();
         flow.open_menu();
         let picker = flow
-            .start_picker(FileKind::SaveAs, sessions.active().file_source())
+            .start_picker(FileKind::SaveAs, sessions.file_source().expect("source"))
             .expect("picker");
         let Some(PickerCompletion::Job(job)) = flow.picked(
             picker,
-            sessions.active().file_source(),
+            sessions.file_source().expect("source"),
             Ok::<_, ()>(Some(path.clone())),
         ) else {
             panic!("save job")
@@ -2067,7 +2086,7 @@ mod tests {
     #[test]
     fn the_first_edit_marks_the_tab_without_changing_its_title() {
         let sessions = WindowSessions::new(untitled());
-        let id = sessions.active_id();
+        let id = sessions.active_id().expect("active item");
         let mut tab = shell::tabs(
             sessions.items().map(|(id, screen)| (id, screen.details())),
             id,
@@ -2107,7 +2126,7 @@ mod tests {
         let mut workspace = WindowSessions::new(untitled());
         let mut tabs = Tabs::default();
         let mut mounted = NativeState::default();
-        let first = workspace.active_id();
+        let first = workspace.active_id().expect("active item");
         mounted.viewport.offset = at(120.);
         mounted.scroll.set_offset(at(-40.));
         mounted.failure = Some("first");
@@ -2135,7 +2154,7 @@ mod tests {
         // Closing the mounted tab restores its successor and keeps nothing else.
         workspace.begin_tab_close();
         assert!(matches!(workspace.finish_close(), CloseStep::Removed(id) if id == first));
-        assert_eq!(workspace.active_id(), second);
+        assert_eq!(workspace.active_id(), Some(second));
         let next = tabs.unpark(second);
         drop(mount(&mut mounted, next));
         assert_eq!(mounted.viewport.offset, at(7.));
@@ -2181,7 +2200,7 @@ mod tests {
         tabs.reset_scroll(target);
         assert_eq!(scroll.offset(), Default::default());
         assert!(workspace.activate(target));
-        let Screen::Inspection(reader) = workspace.active() else {
+        let Some(Screen::Inspection(reader)) = workspace.active() else {
             panic!("reader")
         };
         assert_eq!(reader.present().spans, &[SourceSpan::Text("ready".into())]);

@@ -5,9 +5,10 @@ use pell_actions::{CloseStep, Edit, Session, Workspace};
 #[test]
 fn cancel_quit_preserves_every_session_and_undo() {
     let mut w = Workspace::new(Session::new("one".into()));
-    let first = w.active_id();
-    let before = w.active().snapshot();
+    let first = w.active_id().expect("active item");
+    let before = w.active().expect("session").snapshot();
     w.active_mut()
+        .expect("session")
         .apply(
             before,
             Edit::Replace {
@@ -16,9 +17,9 @@ fn cancel_quit_preserves_every_session_and_undo() {
             },
         )
         .expect("edit");
-    let edited = w.active().snapshot();
+    let edited = w.active().expect("session").snapshot();
     let clean = w.add(Session::new("two".into()));
-    let clean_snapshot = w.active().snapshot();
+    let clean_snapshot = w.active().expect("session").snapshot();
     let third = w.add(Session::new("three".into()));
     let origin = w.add(Session::new("four".into()));
     w.begin_window_close(|s| s.snapshot() != clean_snapshot);
@@ -33,10 +34,12 @@ fn cancel_quit_preserves_every_session_and_undo() {
     assert_eq!(w.position(clean), Some(1));
     assert!(w.activate(first));
     w.active_mut()
+        .expect("session")
         .apply(edited, Edit::Undo)
         .expect("original session");
     assert_eq!(
         w.active()
+            .expect("session")
             .document()
             .content()
             .chunks(0..3)

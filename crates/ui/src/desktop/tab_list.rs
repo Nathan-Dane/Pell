@@ -232,10 +232,14 @@ impl TabList {
         cx: &mut Context<Host>,
     ) -> bool {
         let active = sessions.active_id();
-        let tabs = self.seen.changed(sessions.items(), active) && {
-            let items = sessions.items().map(|(id, screen)| (id, screen.details()));
-            self.tabs.replace(items, active)
-        };
+        // With nothing open there is no row to mark. The last active tab can
+        // stand in while the list drops its rows.
+        let tabs = active.or(self.active).is_some_and(|active| {
+            self.seen.changed(sessions.items(), active) && {
+                let items = sessions.items().map(|(id, screen)| (id, screen.details()));
+                self.tabs.replace(items, active)
+            }
+        });
         let files = self.surface == Surface::Sidebar && self.recent.replace(recent);
         if !tabs && !files {
             return false;
@@ -251,7 +255,9 @@ impl TabList {
             });
             self.targets.insert(choice, target);
         }
-        if self.active.replace(active) != Some(active) {
+        if let Some(active) = active
+            && self.active.replace(active) != Some(active)
+        {
             let choice = Choice::Tab(active);
             self.reveal(&choice);
         }

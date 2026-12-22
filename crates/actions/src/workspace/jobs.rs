@@ -8,7 +8,8 @@ const MAX_PENDING: usize = 8;
 pub(super) struct Jobs {
     pending: Vec<u64>,
     abandoned: Vec<u64>,
-    focus: Option<(u64, OpenId)>,
+    /// The latest Open and the item that was active when it began, if any.
+    focus: Option<(u64, Option<OpenId>)>,
     writer: Option<(u64, OpenId)>,
 }
 
@@ -73,7 +74,10 @@ impl<T> Workspace<T> {
         if self.opening() || self.writer().is_some() {
             return false;
         }
-        self.jobs.writer = Some((generation, self.active_id()));
+        let Some(owner) = self.active_id() else {
+            return false;
+        };
+        self.jobs.writer = Some((generation, owner));
         true
     }
 

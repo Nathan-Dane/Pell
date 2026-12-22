@@ -368,7 +368,7 @@ mod tests {
     fn a_row_hint_follows_its_own_file_and_ends_with_it() {
         let (first, second) = (notes("first"), notes("second"));
         let mut sessions = WindowSessions::new(Screen::Example(Presenter::untitled()));
-        let tab = Choice::Tab(sessions.active_id());
+        let tab = Choice::Tab(sessions.active_id().expect("active tab"));
 
         // Files with one name keep their own paths when the order changes.
         let mut recent = vec![first.clone(), second.clone()];
@@ -401,7 +401,7 @@ mod tests {
             Screen::Inspection(reader.with_path(path))
         });
         let mut sessions = WindowSessions::new(first);
-        let first = sessions.active_id();
+        let first = sessions.active_id().expect("active item");
         let second = sessions.add(second);
         for active in [first, second] {
             assert!(sessions.activate(active));
@@ -594,9 +594,9 @@ mod tests {
     #[test]
     fn hints_leave_the_document_and_its_history_alone() {
         let mut sessions = WindowSessions::new(Screen::Example(Presenter::untitled()));
-        let choice = Choice::Tab(sessions.active_id());
+        let choice = Choice::Tab(sessions.active_id().expect("active tab"));
         let editor = |sessions: &mut WindowSessions, step: &dyn Fn(&mut Presenter)| {
-            let Screen::Example(presenter) = sessions.active_mut() else {
+            let Some(Screen::Example(presenter)) = sessions.active_mut() else {
                 panic!("editor")
             };
             step(presenter);
@@ -605,7 +605,7 @@ mod tests {
             let input = presenter.source_input().expect("input");
             presenter.replace_source(&input, "a\r\nb").expect("edit");
         });
-        let Screen::Example(presenter) = sessions.active() else {
+        let Some(Screen::Example(presenter)) = sessions.active() else {
             panic!("editor")
         };
         let input = presenter.source_input().expect("input");

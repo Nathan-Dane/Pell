@@ -29,6 +29,11 @@ impl PinnedFile {
         self.0.same_file(&other.0)
     }
 
+    /// For comparison with a held version inside Actions.
+    pub(crate) fn listed(&self) -> &listing::ListedFile {
+        &self.0
+    }
+
     /// Start an independent inspection of this file. It opens nothing until its
     /// first page. Take another reader to retry after `ReadError::Changed`.
     pub fn reader(&self) -> PageReader {

@@ -619,6 +619,8 @@ impl Host {
                 }
                 self.last_title = presenter.title().into();
                 window.set_window_title(&self.last_title);
+                // The copy has no disk identity. Retire work for the inspection.
+                self.tabs.renew_id();
                 self.screen = Screen::Example(presenter);
                 self.focus_editor(window, cx);
             } else if inspection::navigate(session, intent) {

@@ -1,13 +1,17 @@
 //! File operations retain their source and destination across native callbacks.
 use crate::presentation::{
     CloseAnswer, CloseRequest, Inspection, Intent, Presenter, ReadError, Rejection,
-    files::{CheckedFiles, DiskVersion, Draft, DraftTarget, Files, Opened, WriteLease, labels},
+    files::{
+        CheckedFiles, DiskVersion, Draft, DraftTarget, Files, OpenTarget, Opened, WriteLease,
+        labels,
+    },
 };
 use std::{
     io::ErrorKind,
     path::{Path, PathBuf},
 };
 
+pub use pell_actions::OpenId;
 mod lifecycle;
 pub use lifecycle::{FileCompletion, FileKind, FileLifecycle, FilePhase, PickerCompletion};
 
@@ -253,7 +257,7 @@ struct WriteJob {
 }
 
 enum Completed {
-    Activate(ReadSource, usize),
+    Activate(ReadSource, OpenId),
     Read(ReadSource, Result<Opened, FileError>),
     Write(WriteJob, WriteResult, Option<WriteLease>),
 }
@@ -264,7 +268,7 @@ pub enum FileOutcome {
 }
 
 enum DeliveryOutcome {
-    Activate(usize),
+    Activate(OpenId),
     Finished(FileOutcome),
     Review(FileReview),
 }
@@ -486,6 +490,7 @@ fn canceled_save_as_picker_errors_and_open_never_capture_a_draft() {
         save_new: |_, _| unreachable!(),
         checked: None,
     };
+    let other = OpenId::new();
     let open = || {
         Picker::start(2, source, false)
             .expect("open")
@@ -500,9 +505,9 @@ fn canceled_save_as_picker_errors_and_open_never_capture_a_draft() {
     ));
     assert!(matches!(
         open()
-            .execute_with_tabs(files, 0, &[(1, "note".into())])
+            .execute_with_tabs(files, OpenId::new(), &[(other, PathBuf::from("note").into())])
             .finish_for_lifecycle(2, path, source),
-        Some(Ok(DeliveryOutcome::Activate(1)))
+        Some(Ok(DeliveryOutcome::Activate(id))) if id == other
     ));
     assert_eq!(DRAFT_CAPTURES.get(), 0);
 }
@@ -549,6 +554,7 @@ fn checked_writes_only_materialize_the_draft_for_review() {
         inspect: |_| unreachable!(),
         save_new: |_, _| unreachable!(),
         checked: Some(CheckedFiles {
+            same_object: |_, _| Ok(false),
             same_destination: |a, b| Ok(a == b),
             probe: |_| Ok(DiskVersion::new("outside".into(), ())),
             create: |_, _| Ok(DiskVersion::new("draft".into(), ())),
@@ -603,13 +609,18 @@ fn checked_writes_only_materialize_the_draft_for_review() {
     let source = FileSource::Document(&p);
     DRAFT_CAPTURES.set(0);
     let save_as = Picker::start(3, source, true).expect("pending Save As");
+    let other = OpenId::new();
     let activation = Picker::start(4, source, false)
         .expect("pending Open")
         .picked(4, source, Ok::<_, ()>(Some("other".into())))
         .expect("current picker")
         .expect("open job")
-        .execute_with_tabs(files, 0, &[(1, "other".into())]);
-    assert!(matches!(activation.result, Completed::Activate(_, 1)));
+        .execute_with_tabs(
+            files,
+            OpenId::new(),
+            &[(other, PathBuf::from("other").into())],
+        );
+    assert!(matches!(activation.result, Completed::Activate(_, id) if id == other));
     assert!(matches!(
         flow.deliver_document(conflict, &mut p),
         Some(FileCompletion::Failed)
@@ -661,6 +672,62 @@ fn review_text_and_a_different_capture_cannot_prove_a_checked_write() {
     assert!(p.destination().is_none());
 }
 
+/// A held object can route an Open after a rename. It never grants a write.
+fn resolve_open(
+    checked: Option<CheckedFiles>,
+    selected: &Path,
+    tabs: &[(OpenId, OpenTarget)],
+    operation: &JobOperation,
+) -> Result<Option<OpenId>, FileError> {
+    let writing = matches!(operation, JobOperation::Write(_));
+    let direct = matches!(operation, JobOperation::Write(job)
+        if job.draft.version().is_some() && job.draft.destination() == Some(selected));
+    let mut found = None;
+    for (id, target) in tabs {
+        let bound = if target.path == selected {
+            true
+        } else if let Some(host) = checked {
+            match (host.same_destination)(&target.path, selected) {
+                Ok(same) => same,
+                // Only a new write destination needs proof against every
+                // other writable binding. Inspections have no write claim.
+                Err(_) if writing && !direct && target.version.is_some() => {
+                    return Err(FileError::Write);
+                }
+                Err(_) => false,
+            }
+        } else {
+            false
+        };
+        if !bound {
+            // A replacement over our own path must reach the checked
+            // writer so that it can present the changed bytes for review.
+            if direct {
+                continue;
+            }
+            let (Some(host), Some(version)) = (checked, &target.version) else {
+                continue;
+            };
+            match (host.same_object)(version, selected) {
+                Ok(false) => continue,
+                Ok(true) if writing => return Err(FileError::Exists),
+                Ok(true) => (),
+                Err(_) if writing => return Err(FileError::Write),
+                Err(_) => continue,
+            }
+        }
+        if found.is_some() {
+            return Err(if writing {
+                FileError::Exists
+            } else {
+                FileError::Read
+            });
+        }
+        found = Some(*id);
+    }
+    Ok(found)
+}
+
 impl FileJob {
     pub fn path(&self) -> &Path {
         &self.path
@@ -679,28 +746,22 @@ impl FileJob {
     }
 
     pub fn execute(self, files: Files) -> FileDelivery {
-        self.execute_with_tabs(files, 0, &[])
+        self.execute_with_tabs(files, OpenId::new(), &[])
     }
 
-    /// The caller holds tab order fixed until delivery. Resolve aliases on the
-    /// worker, before a Save As can claim another document's destination.
+    /// Keep file mutations serialized until delivery. Positions may change.
     pub fn execute_with_tabs(
         self,
         files: Files,
-        active: usize,
-        tabs: &[(usize, PathBuf)],
+        active: OpenId,
+        tabs: &[(OpenId, OpenTarget)],
     ) -> FileDelivery {
-        let existing = tabs.iter().find_map(|(slot, path)| {
-            (path == &self.path
-                || files
-                    .checked
-                    .is_some_and(|c| (c.same_destination)(path, &self.path).unwrap_or(false)))
-            .then_some(*slot)
-        });
+        let existing = resolve_open(files.checked, &self.path, tabs, &self.operation);
         let result = match self.operation {
             JobOperation::Read(source) => match existing {
-                Some(slot) => Completed::Activate(source, slot),
-                None => Completed::Read(
+                Ok(Some(id)) => Completed::Activate(source, id),
+                Err(error) => Completed::Read(source, Err(error)),
+                Ok(None) => Completed::Read(
                     source,
                     files
                         .open_checked(self.path.clone())
@@ -713,12 +774,11 @@ impl FileJob {
             },
             JobOperation::Write(mut job) => {
                 let lease = job.draft.try_write();
-                let result = if existing.is_some_and(|slot| slot != active) {
-                    WriteResult::Failed(FileError::Exists)
-                } else if lease.is_some() {
-                    job.execute(files, &self.path)
-                } else {
-                    WriteResult::Failed(FileError::Stale)
+                let result = match existing {
+                    Err(error) => WriteResult::Failed(error),
+                    Ok(Some(id)) if id != active => WriteResult::Failed(FileError::Exists),
+                    _ if lease.is_some() => job.execute(files, &self.path),
+                    _ => WriteResult::Failed(FileError::Stale),
                 };
                 if matches!(result, WriteResult::Review { .. }) {
                     // Prepare the comparison before handing it to the UI.

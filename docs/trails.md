@@ -36,7 +36,10 @@ history and viewport without accepting input meant for the previous tab.
    UTF-8 byte offsets. Check `outline_keeps_native_newlines_and_utf8_offsets`
    in `pell-views`. Check [file operations](../crates/views/tests/operations.rs)
    for pending Open decisions and [save lifecycle](../crates/views/tests/save_lifecycle.rs)
-   for aliases of another tab.
+   for aliases of another tab. Follow `resolve_open` in
+   [operations](../crates/views/src/operations.rs) through `Tabs::position`.
+   Run the `open_identity` filter in pell-views and pell-ui for rename,
+   ambiguous ownership and retired targets.
 
 ## Open and inspect
 

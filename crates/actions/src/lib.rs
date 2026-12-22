@@ -9,6 +9,27 @@ pub use resources::{DocumentResources, SavedText};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// Process-local identity of one open item, including read-only inspections.
+/// Survives a save or a tab move. Carries no permission to edit or write.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OpenId(u64);
+
+impl OpenId {
+    pub fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self(
+            NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+                .expect("open identifiers exhausted"),
+        )
+    }
+}
+
+impl Default for OpenId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// An input target captured at presentation time, valid only in this process.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Snapshot {

@@ -62,6 +62,7 @@ const FILES: Files = Files {
 
 const OPEN_FILES: Files = Files {
     checked: Some(CheckedFiles {
+        same_object: |_, _| Ok(false),
         same_destination: |bound, path| Ok(bound == path),
         probe: |_| Ok(DiskVersion::new("replacement".into(), ())),
         create: |_, _| unreachable!(),
@@ -571,6 +572,7 @@ fn revision_twelve_written_before_edit_thirteen_sets_only_the_body_baseline() {
         },
         save_new: |_, _| unreachable!(),
         checked: Some(CheckedFiles {
+            same_object: |_, _| Ok(false),
             same_destination: |bound, path| Ok(bound == path),
             probe: |_| Ok(DiskVersion::new("\u{feff}start".into(), ())),
             create: |path, (prefix, content)| {

@@ -54,7 +54,7 @@ pub enum PickerCompletion {
 
 #[must_use]
 pub enum FileCompletion {
-    Activate(usize),
+    Activate(super::OpenId),
     Failed,
     Opened(Opened),
     Saved,

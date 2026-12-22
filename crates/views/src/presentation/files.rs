@@ -24,6 +24,8 @@ pub struct Files {
 pub struct CheckedFiles {
     /// Determine whether another spelling identifies the bound destination.
     pub same_destination: fn(&Path, &Path) -> io::Result<bool>,
+    /// Compare a selected path with the object held at the last verified read or save.
+    pub same_object: fn(&DiskVersion, &Path) -> io::Result<bool>,
     pub probe: fn(&Path) -> io::Result<DiskVersion>,
     /// Write the immutable prefix followed by the captured document chunks.
     pub create: fn(&Path, (&str, &TextSnapshot)) -> io::Result<DiskVersion>,
@@ -75,7 +77,23 @@ fn shared_text_does_not_identify_a_capture() {
     assert!(!first.same_capture(&second));
 }
 
+/// Worker input. Inspections and unversioned documents have only a path.
+pub struct OpenTarget {
+    pub(crate) path: PathBuf,
+    pub(crate) version: Option<DiskVersion>,
+}
+
+impl From<PathBuf> for OpenTarget {
+    fn from(path: PathBuf) -> Self {
+        Self {
+            path,
+            version: None,
+        }
+    }
+}
+
 pub struct FileDetails<'a> {
+    version: Option<&'a DiskVersion>,
     pub identity: NoteIdentity,
     destination: Option<&'a Path>,
     read_only: bool,
@@ -83,6 +101,13 @@ pub struct FileDetails<'a> {
 }
 
 impl FileDetails<'_> {
+    pub fn open_target(&self) -> Option<OpenTarget> {
+        Some(OpenTarget {
+            path: self.destination?.to_owned(),
+            version: self.version.cloned(),
+        })
+    }
+
     /// The containing directory's final component for compact file identity.
     pub fn origin(&self) -> Option<String> {
         let directory = self.destination?.parent()?.file_name()?;
@@ -135,6 +160,7 @@ impl FileDetails<'_> {
                 modified: false,
             },
             destination: Some(path),
+            version: None,
             read_only: true,
             disk_warning: None,
         }
@@ -484,6 +510,10 @@ impl Presenter {
         Some(FileDetails {
             identity: self.file_identity()?,
             destination: self.destination(),
+            version: match &self.0 {
+                Model::Editor(e) => e.session.saved.as_deref().and_then(Saved::version),
+                _ => None,
+            },
             read_only: false,
             disk_warning: self.disk_warning(),
         })

@@ -2,8 +2,8 @@
 //! Siblings added after mounting are stationary, never children of the scroller.
 use super::Palette;
 use gpui::{
-    Bounds, Div, Pixels, Stateful, UniformListScrollHandle, Window, canvas, div, fill, point,
-    prelude::*, px, rgb, size,
+    Bounds, Div, Pixels, Stateful, UniformListScrollHandle, Window, accesskit, canvas, div, fill,
+    point, prelude::*, px, rgb, size,
 };
 pub(super) use pell_design::placement::CLEAR;
 use pell_design::{
@@ -19,7 +19,7 @@ pub(super) struct ButtonFade(Option<Bounds<Pixels>>);
 impl ButtonFade {
     const REACH: f32 = 26.;
     const FAINTEST: f32 = 0.16;
-    /// Few enough steps that neighboring glyphs share a style.
+    /// Few enough steps to compare exactly, too fine to see.
     const STEPS: f32 = 32.;
 
     #[cfg(test)]
@@ -198,6 +198,18 @@ pub(super) fn beneath_dock(pane: panels::Bounds, renderer: impl IntoElement) -> 
         })
 }
 
+/// Start an accessible frame at the right edge of a dock. The element itself
+/// spans the window, so that its text and input reach beneath the dock, but
+/// assistive technology must not find it over Files. Call this while adding
+/// synthetic children, when GPUI has set the frame. `leading` is logical.
+pub(super) fn report_beside_dock(node: &mut accesskit::Node, leading: Pixels, scale: f32) {
+    if let Some(mut frame) = node.bounds() {
+        let edge = f64::from(f32::from(leading) * scale);
+        frame.x0 = frame.x0.max(edge.min(frame.x1));
+        node.set_bounds(frame);
+    }
+}
+
 pub(super) fn mount(root: Stateful<Div>, renderer: impl IntoElement) -> Stateful<Div> {
     root.relative().overflow_hidden().child(
         div()
@@ -222,6 +234,30 @@ fn list_cues_fit_inside_every_surface_that_holds_a_list() {
         // The thumb starts at the rows' edge and keeps its usual margin.
         assert_eq!(inset, SCROLL_THUMB_WIDTH + SCROLL_THUMB_INSET, "{role:?}");
     }
+}
+
+#[test]
+fn accessible_frames_start_beside_a_dock() {
+    use accesskit::{Node, Rect, Role};
+    let report = |x0, x1, leading, scale| {
+        let mut node = Node::new(Role::Group);
+        node.set_bounds(Rect::new(x0, 10., x1, 900.));
+        report_beside_dock(&mut node, px(leading), scale);
+        let frame = node.bounds().expect("frame");
+        assert_eq!((frame.y0, frame.y1), (10., 900.));
+        (frame.x0, frame.x1)
+    };
+    // The editor and listing span the window. Files covers its left part.
+    assert_eq!(report(0., 1480., 274., 1.), (274., 1480.));
+    assert_eq!(report(0., 2960., 274., 2.), (548., 2960.));
+    assert_eq!(report(0., 1480., 0., 1.), (0., 1480.));
+    // Listing text at rest, scrolled beneath the dock and scrolled past it.
+    assert_eq!(report(296., 4000., 274., 1.), (296., 4000.));
+    assert_eq!(report(-900., 2804., 274., 1.), (274., 2804.));
+    assert_eq!(report(-900., 120., 274., 1.), (120., 120.));
+    let mut unplaced = Node::new(Role::Group);
+    report_beside_dock(&mut unplaced, px(274.), 1.);
+    assert_eq!(unplaced.bounds(), None);
 }
 
 #[test]

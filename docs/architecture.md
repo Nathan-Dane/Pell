@@ -613,7 +613,9 @@ edge. The renderer always spans the window. `viewport::beneath_dock` mounts it a
 keeps presses out of the margin around a dock, while `Insets::leading` moves its
 content clear of the dock. The editor paints across its whole canvas, but reveals
 the caret, answers presses and reports accessible and input positions only in
-`Layout::content_bounds`, beside the dock. The header, menus, decisions and native
+`Layout::content_bounds`, beside the dock. The editor and the read-only listing are
+elements as wide as the window, so `viewport::report_beside_dock` starts their
+accessible frames at the dock's edge. The header, menus, decisions and native
 caption exclusions use window coordinates. Only the tab
 strip follows the pane, by centering on it.
 
@@ -627,7 +629,8 @@ The kit mounts every renderer across the window. On macOS a transparent hit
 shield leaves the root tint continuous behind the traffic lights and keeps
 presses from whatever scrolls there. No renderer clips itself around the
 buttons. `viewport::ButtonFade` dims each editor glyph by its distance from
-them. Color emoji, inspection and the gallery Note page pass behind at full
+them. It follows the place on screen, not the byte order, so right-to-left and
+mixed rows dim alike and no glyph moves. Color emoji, inspection and the gallery Note page pass behind at full
 strength. The opaque workspace gallery
 uses its own scroller and retains a filled shield behind the buttons.
 Scroll geometry stays unchanged.

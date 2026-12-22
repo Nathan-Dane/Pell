@@ -401,7 +401,7 @@ and handles input. Platform supplies native capabilities.
    Run `cargo test --locked -p pell-ui --lib` with the `docked` filter to place
    the same controls in full and offset panes. Then use `shift_once`, which
    compares editor layouts with and without a dock, and `beneath_a_dock` for
-   scrolling, presses and the caret.
+   scrolling, presses and the caret. `beside_a_dock` checks accessible frames.
 2. For caret or row drift follow [layout](../crates/ui/src/editor/layout.rs)
    through [splice](../crates/ui/src/editor/layout/splice.rs),
    [row blocks](../crates/ui/src/editor/layout/blocks.rs) and
@@ -424,7 +424,8 @@ Check `cargo test --locked -p pell-platform --lib materials` for preference
 changes and `cargo test --locked -p pell-ui --lib only_the_window_root` for
 the tint and opaque masks. For macOS traffic lights compare the transparent
 [hit shield](../crates/ui/src/chrome.rs) with `ButtonFade` in the
-[viewport](../crates/ui/src/viewport.rs), which dims text near them.
+[viewport](../crates/ui/src/viewport.rs), which dims text near them. The
+editor places those glyphs itself in `dimmed_glyphs`.
 Run `cargo test --locked -p pell-ui --lib window_buttons` and `traffic_light`. For the editor islands follow [live paint](../crates/ui/src/editor/layout.rs)
 through [local surfaces](../crates/ui/src/surfaces/local.rs) to the
 [filter](../crates/ui/src/surfaces/blur.rs) and [glyph admission](../crates/ui/src/surfaces/blur/glyph/cache.rs).

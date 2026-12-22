@@ -183,10 +183,27 @@ impl Host {
                 ),
             )
         };
+        let (leading, scale) = (px(pane.start), window.scale_factor());
+        let beside_dock = move |builder: &mut gpui::A11ySubtreeBuilder| {
+            viewport::report_beside_dock(builder.parent_node(), leading, scale);
+        };
+        // Text scrolls beneath a dock, so its own frame must stop there too.
+        // A sheet hides the listing from screen readers.
+        let readable = |id: &'static str, text: gpui::SharedString| {
+            div()
+                .id(id)
+                .when(!sheet, |el| {
+                    el.role(Role::Label)
+                        .aria_value(text.clone())
+                        .a11y_synthetic_children(beside_dock)
+                })
+                .child(gpui::Text::new_inaccessible(text))
+        };
         let focus = &self.buttons[&LISTING];
         let listing = div()
             .id("inspection")
             .when(!sheet, |el| el.role(Role::Group))
+            .a11y_synthetic_children(beside_dock)
             .when(!self.modal_open(), |el| el.track_focus(focus))
             .absolute()
             .inset_0()
@@ -291,11 +308,7 @@ impl Host {
                         .pb_2()
                         .text_size(px(pell_design::LABEL_SIZE))
                         .text_color(rgb(p.quiet))
-                        .child(if sheet {
-                            gpui::Text::new_inaccessible(label.into())
-                        } else {
-                            gpui::text!(label)
-                        }),
+                        .child(readable("inspection-heading", label.into())),
                 )
             })
             .child(
@@ -304,11 +317,7 @@ impl Host {
                     .when(hex, |el| el.font_family(HEX_FONT))
                     .whitespace_nowrap()
                     .line_height(px(pell_design::SOURCE_LINE_HEIGHT))
-                    .child(if sheet {
-                        gpui::Text::new_inaccessible(body.into())
-                    } else {
-                        gpui::text!(body)
-                    }),
+                    .child(readable("inspection-text", body.into())),
             );
         mount(
             listing

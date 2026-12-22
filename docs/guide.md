@@ -14,7 +14,8 @@ history buttons and status can show as soft, blurred shapes. The labels stay
 sharp. Files does the same when it covers the text as a sheet or fills the
 window. Beside the text it shows a little of the window's own blur, until you
 scroll a long line sideways. The text then passes behind Files and out at the
-window's edge. The cursor always stays beside Files. These surfaces can switch
+window's edge. Typing or moving the cursor
+brings it back beside Files. These surfaces can switch
 to opaque fills for complex text, very large windows, notices and header menus.
 Read-only inspection and dialogs keep opaque controls.
 Windows, Linux and the gallery use opaque backgrounds.

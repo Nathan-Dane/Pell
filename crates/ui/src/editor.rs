@@ -291,6 +291,11 @@ impl Editor {
                 editor
                     .aria_value(value.clone())
                     .a11y_synthetic_children(move |builder| {
+                        super::viewport::report_beside_dock(
+                            builder.parent_node(),
+                            insets.leading,
+                            scale,
+                        );
                         report_selection(
                             builder,
                             &value,

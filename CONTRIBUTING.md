@@ -285,7 +285,8 @@ On macOS put a high-contrast pattern behind the desktop window. Compare light
 and dark appearances. The background should look softly tinted, with no sharp
 detail from the pattern. macOS determines the blur strength. Scroll text
 behind the traffic lights. It should fade as it gets close, with no edge or
-rectangle, also in an inactive window. Check for
+rectangle, also in an inactive window. Repeat with a Hebrew or Arabic line and
+one that mixes directions. Check for
 one continuous tint behind the window buttons, including over a bright
 backdrop. Scroll a selection and a read-only listing past that corner. Try
 the native buttons and drag the
@@ -306,7 +307,8 @@ With Files docked, type a line longer than the window and scroll it sideways.
 Sharp text should show in the margin around Files and soft shapes behind it,
 also while you resize it. A press in that margin should do nothing, and
 scrolling there should move the text. Press Home and End and compose with an
-input method. The caret and candidates should stay beside Files. Open **+** and
+input method. The caret and candidates should stay beside Files. In
+Accessibility Inspector, the text's frame should start at the edge of Files. Open **+** and
 check that no sharp text shows through Files. Repeat with a read-only listing.
 Open a close decision on an edited note. Check the dimmed document, opaque
 dialog and text alignment, then cancel and keep typing.

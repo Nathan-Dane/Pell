@@ -6,8 +6,8 @@ use crate::frame::{CLEAR, passive_clearance};
 use crate::surfaces::{Layer, Source};
 use crate::viewport::{self, ButtonFade};
 use gpui::{
-    App, Bounds, ContentMask, DecorationRun, LineLayout, Pixels, Point, TextAlign, TextRun, Window,
-    fill, font, point, px, rgb, size,
+    App, Bounds, ContentMask, DecorationRun, FontId, GlyphId, LineLayout, Pixels, Point, TextAlign,
+    TextRun, Window, fill, font, point, px, rgb, size,
 };
 
 use pell_views::presentation::{
@@ -108,38 +108,70 @@ fn row_decoration(source: SourceRow, ink: u32) -> DecorationRun {
     }
 }
 
-/// Split a row's style where its glyphs dim beside the window buttons. The
-/// filter still receives full ink, which it cannot tell apart after blurring.
-fn faded(
-    style: DecorationRun,
+/// A glyph as GPUI places it, with its own opacity.
+#[derive(Debug, PartialEq)]
+struct DimmedGlyph {
+    font: FontId,
+    id: GlyphId,
+    at: Point<Pixels>,
+    emoji: bool,
+    opacity: f32,
+}
+
+/// The glyphs of a row that can show in `clip`, in paint order and exactly where
+/// `ShapedLine::paint` puts them. Opacity follows the place on screen. Styles
+/// follow bytes, which run right to left or jump in bidirectional text.
+/// `reach` is the widest glyph of a font.
+fn dimmed_glyphs(
     line: &LineLayout,
     origin: Point<Pixels>,
     height: Pixels,
+    clip: Range<Pixels>,
     fade: ButtonFade,
-) -> Vec<DecorationRun> {
-    if !fade.reaches(origin.y, origin.y + height) {
-        return vec![style];
-    }
-    let at = |opacity: f32, len: u32| DecorationRun {
-        len,
-        color: style.color.opacity(opacity),
-        ..style.clone()
-    };
-    let y = origin.y + height * 0.5;
-    let half = line.font_size * 0.3;
-    let (mut runs, mut start, mut opacity) = (Vec::new(), 0, 1.);
-    for glyph in line.runs.iter().flat_map(|run| &run.glyphs) {
-        let next = fade.opacity(point(origin.x + glyph.position.x + half, y));
-        let index = (glyph.index as u32).min(style.len);
-        if next != opacity && index >= start {
-            if index > start {
-                runs.push(at(opacity, index - start));
+    reach: impl Fn(FontId) -> Pixels,
+) -> impl Iterator<Item = DimmedGlyph> {
+    let baseline = origin.y + (height - line.ascent - line.descent) / 2. + line.ascent;
+    let (middle, half) = (origin.y + height * 0.5, line.font_size * 0.3);
+    line.runs.iter().flat_map(move |run| {
+        let (font, clip) = (run.font_id, clip.start - reach(run.font_id)..clip.end);
+        run.glyphs.iter().filter_map(move |glyph| {
+            let x = origin.x + glyph.position.x;
+            (clip.start < x && x < clip.end).then(|| DimmedGlyph {
+                font,
+                id: glyph.id,
+                at: point(x, baseline + glyph.position.y),
+                emoji: glyph.is_emoji,
+                opacity: fade.opacity(point(x + half, middle)),
+            })
+        })
+    })
+}
+
+/// Paint a row beside the window buttons. The filter still receives full ink,
+/// which it cannot tell apart after blurring. Color emoji keep full strength.
+fn paint_dimmed(
+    line: &LineLayout,
+    origin: Point<Pixels>,
+    height: Pixels,
+    ink: u32,
+    fade: ButtonFade,
+    window: &mut Window,
+) -> gpui::Result<()> {
+    window.paint_layer(|window| {
+        let clip = window.content_mask().bounds;
+        let text = window.text_system().clone();
+        let reach = |font| text.bounding_box(font, line.font_size).size.width;
+        let clip = clip.left()..clip.right();
+        for glyph in dimmed_glyphs(line, origin, height, clip, fade, reach) {
+            if glyph.emoji {
+                window.paint_emoji(glyph.at, glyph.font, glyph.id, line.font_size)?;
+            } else {
+                let color = gpui::Hsla::from(rgb(ink)).opacity(glyph.opacity);
+                window.paint_glyph(glyph.at, glyph.font, glyph.id, line.font_size, color)?;
             }
-            (start, opacity) = (index, next);
         }
-    }
-    runs.push(at(opacity, style.len - start));
-    runs
+        Ok(())
+    })
 }
 
 pub(super) fn clamp_offset(offset: Point<Pixels>, maximum: Point<Pixels>) -> Point<Pixels> {
@@ -931,23 +963,27 @@ impl Layout {
             if let Some(source) = source.as_deref_mut() {
                 source.line(origin, self.height, row.line, self.palette.ink);
             }
-            row.line
-                .paint(
+            if fade.reaches(origin.y, origin.y + self.height) {
+                paint_dimmed(
+                    row.line,
+                    origin,
+                    self.height,
+                    self.palette.ink,
+                    fade,
+                    window,
+                )
+            } else {
+                row.line.paint(
                     origin,
                     self.height,
                     TextAlign::Left,
                     None,
-                    &faded(
-                        row_decoration(row.source, self.palette.ink),
-                        row.line,
-                        origin,
-                        self.height,
-                        fade,
-                    ),
+                    &[row_decoration(row.source, self.palette.ink)],
                     window,
                     cx,
                 )
-                .expect("paint measured source row");
+            }
+            .expect("paint measured source row");
         }
     }
 
@@ -1009,41 +1045,72 @@ mod tests {
     }
 
     #[test]
-    fn a_row_beside_the_window_buttons_dims_by_glyph_and_keeps_its_length() {
-        use gpui::{FontId, GlyphId, ShapedGlyph, ShapedRun};
-        let glyphs = (0..60)
-            .map(|i| ShapedGlyph {
-                id: GlyphId(i),
-                position: point(px(8. * i as f32), px(0.)),
-                // Two-byte characters, so byte ranges differ from glyph counts.
-                index: 2 * i as usize,
-                is_emoji: false,
-            })
-            .collect();
-        let line = LineLayout {
+    fn rows_beside_the_window_buttons_dim_by_place_in_every_direction() {
+        use gpui::{ShapedGlyph, ShapedRun};
+        const COUNT: usize = 90;
+        let fade = ButtonFade::at(px(740.));
+        let origin = point(px(4.), px(20.));
+        let everything = px(-1000.)..px(5000.);
+        // The byte index of each glyph from left to right, two bytes apiece.
+        let row = |index: &dyn Fn(usize) -> usize| LineLayout {
             font_size: px(14.),
-            len: 120,
-            runs: vec![ShapedRun {
-                font_id: FontId(0),
-                glyphs,
-            }],
+            ascent: px(13.),
+            descent: px(3.),
+            len: 2 * COUNT,
+            runs: (0..COUNT)
+                .collect::<Vec<_>>()
+                .chunks(30)
+                .enumerate()
+                .map(|(run, places)| ShapedRun {
+                    font_id: FontId(run),
+                    glyphs: places
+                        .iter()
+                        .map(|&i| ShapedGlyph {
+                            id: GlyphId(i as u32),
+                            position: point(px(8. * i as f32), px((i % 3) as f32)),
+                            index: 2 * index(i),
+                            is_emoji: i == 40,
+                        })
+                        .collect(),
+                })
+                .collect(),
             ..Default::default()
         };
-        let source = source_rows(&"é".repeat(60)).next().expect("row");
-        let style = || row_decoration(source, 0x123456);
-        let fade = ButtonFade::at(px(740.));
-        let near = faded(style(), &line, point(px(0.), px(20.)), px(HEIGHT), fade);
-        assert!(near.len() > 3);
-        assert_eq!(near.iter().map(|run| run.len).sum::<u32>(), 120);
-        assert!(near.iter().all(|run| run.len % 2 == 0));
-        assert!(near[0].color.a < 0.5 || near[1].color.a < 0.5);
-        assert_eq!(near.last().expect("rest").color, style().color);
-        // Rows further down and other platforms keep one style.
-        for (y, fade) in [(90., fade), (20., ButtonFade::default())] {
-            let runs = faded(style(), &line, point(px(0.), px(y)), px(HEIGHT), fade);
-            assert_eq!(runs.len(), 1);
-            assert_eq!((runs[0].len, runs[0].color), (120, style().color));
+        let dim = |line: &LineLayout, clip: Range<Pixels>| {
+            dimmed_glyphs(line, origin, px(HEIGHT), clip, fade, |_| px(20.)).collect::<Vec<_>>()
+        };
+        let left_to_right = dim(&row(&|i| i), everything.clone());
+        assert_eq!(left_to_right.len(), COUNT);
+        for (i, glyph) in left_to_right.iter().enumerate() {
+            // The same place GPUI derives for an unwrapped, left-aligned line.
+            let x = origin.x + px(8. * i as f32);
+            let y = origin.y + px((HEIGHT - 16.) / 2. + 13. + (i % 3) as f32);
+            assert_eq!(
+                (glyph.at, glyph.id, glyph.font, glyph.emoji),
+                (point(x, y), GlyphId(i as u32), FontId(i / 30), i == 40)
+            );
         }
+        let faintest = |glyphs: &[DimmedGlyph]| glyphs.iter().map(|g| g.opacity).fold(1., f32::min);
+        assert!(faintest(&left_to_right) < 0.2);
+        // Dimming is local: it starts, eases and ends within the row.
+        assert!(left_to_right[20..].iter().all(|glyph| glyph.opacity == 1.));
+        for pair in left_to_right.windows(2) {
+            assert!((pair[1].opacity - pair[0].opacity).abs() < 0.5);
+        }
+        // Hebrew or Arabic, then a reversed middle run, then reversed runs.
+        let orders: [&dyn Fn(usize) -> usize; 3] = [
+            &|i| COUNT - 1 - i,
+            &|i| if i / 30 == 1 { 89 - i } else { i },
+            &|i| (2 - i / 30) * 30 + i % 30,
+        ];
+        for order in orders {
+            assert_eq!(dim(&row(order), everything.clone()), left_to_right);
+        }
+        // A long row only considers what can show.
+        let shown = dim(&row(&|i| COUNT - 1 - i), px(100.)..px(200.));
+        assert_eq!(shown, left_to_right[10..25]);
+        assert!(!fade.reaches(px(90.), px(90. + HEIGHT)));
+        assert!(!ButtonFade::default().reaches(px(20.), px(20. + HEIGHT)));
     }
 
     #[test]

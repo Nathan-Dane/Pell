@@ -347,7 +347,7 @@ pub(super) fn window(
 }
 
 // The workspace gallery scrolls its own listing through the caption.
-// Desktop tabs also use WorkspaceIslands, but their renderer clips the ink.
+// Desktop tabs also use WorkspaceIslands, but their text dims by itself.
 fn traffic_light_shield(p: Palette, workspace_gallery: bool) -> Div {
     div().when(workspace_gallery, |shield| {
         surfaces::paint(shield, surfaces::recipe(p, SurfaceRole::Window))

@@ -139,6 +139,16 @@ fn public(vis: &Visibility) -> bool {
     matches!(vis, Visibility::Public(_))
 }
 
+impl Surface<'_> {
+    fn public_fields<'a>(&mut self, fields: impl IntoIterator<Item = &'a syn::Field>) {
+        for field in fields {
+            if public(&field.vis) {
+                self.visit_type(&field.ty);
+            }
+        }
+    }
+}
+
 impl<'ast> Visit<'ast> for Surface<'_> {
     fn visit_path(&mut self, path: &syn::Path) {
         self.leaked |= path
@@ -160,16 +170,17 @@ impl<'ast> Visit<'ast> for Surface<'_> {
             Item::Enum(e) if public(&e.vis) => self.visit_item_enum(e),
             Item::Struct(s) if public(&s.vis) => {
                 self.visit_generics(&s.generics);
-                for field in &s.fields {
-                    if public(&field.vis) {
-                        self.visit_type(&field.ty);
-                    }
-                }
+                self.public_fields(&s.fields);
+            }
+            Item::Union(u) if public(&u.vis) => {
+                self.visit_generics(&u.generics);
+                self.public_fields(&u.fields.named);
             }
             Item::Impl(i) => {
                 if i.trait_.is_some() {
                     self.visit_item_impl(i);
                 } else {
+                    self.visit_generics(&i.generics);
                     for member in &i.items {
                         match member {
                             syn::ImplItem::Fn(f) if public(&f.vis) => self.visit_signature(&f.sig),
@@ -221,6 +232,8 @@ fn public_storage_types_are_rejected() {
         "pub fn file()->Option<save::Version>{todo!()}",
         "impl Disk {pub fn file(&self, v:&save::Version){}}",
         "pub struct Disk {pub v:save::Version}",
+        "pub union Disk {pub v:std::mem::ManuallyDrop<save::Version>}",
+        "impl<T:From<save::Version>> Disk<T> {pub fn file(&self){}}",
         "pub enum Disk {Native(save::Version)}",
         "impl From<save::Version> for Disk {}",
         "pub use super::save::Version;",

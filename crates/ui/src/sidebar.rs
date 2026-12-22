@@ -16,7 +16,7 @@ use gpui::{
     Stateful, Window, div, prelude::*, px, rgb,
 };
 use pell_design::{
-    appearance::{BorderPolicy, BorderRole, SurfaceRole},
+    appearance::{BorderPolicy, BorderRole, Stroke, SurfaceRole, Theme},
     placement::{
         browser::{
             self, Area, Button, Contents, DEFAULT_WIDTH, LocationRow, PANEL_PADDING, PANEL_RADIUS,
@@ -258,6 +258,22 @@ fn bare_field<E: Styled>(field: E, area: Area, origin: (f32, f32)) -> E {
         .rounded(px(0.))
         .bg(gpui::transparent_black())
         .shadow(Vec::new())
+}
+
+/// The line outside the search field while it has focus. High contrast keeps one
+/// at rest. Otherwise the wash alone marks the field.
+fn search_edge(theme: Theme, focused: bool) -> Option<Stroke> {
+    let stroke = if focused {
+        theme.focus_ring().stroke
+    } else if theme.borders == BorderPolicy::HighContrast {
+        theme.border(BorderRole::Field)?
+    } else {
+        return None;
+    };
+    Some(Stroke {
+        width: SEARCH_FOCUS_OUTSIDE,
+        ..stroke
+    })
 }
 
 /// Whether file messages fit between a sheet and the window's edge.
@@ -728,26 +744,13 @@ impl Host {
                         .child(gpui::Text::new_inaccessible(text::SEARCH_FILES.into())),
                 )
         });
-        let ring = p.theme.focus_ring().stroke;
-        let edge = if live && field.read(cx).focus().is_focused(window) {
-            Some(ring.color)
-        } else {
-            // High contrast keeps an edge at rest. Otherwise the wash marks it.
-            (p.theme.borders == BorderPolicy::HighContrast)
-                .then(|| p.theme.border(BorderRole::Field))
-                .flatten()
-                .map(|stroke| stroke.color)
-        };
-        let shadow = edge.map(|color| {
-            gpui::BoxShadow::new(px(0.), px(0.), surfaces::color(color))
-                .spread_radius(px(SEARCH_FOCUS_OUTSIDE))
-        });
+        let focused = live && field.read(cx).focus().is_focused(window);
+        let edge = search_edge(p.theme, focused);
         let wash = p.theme.control(ButtonKind::Quiet).hover;
         Some(
             within(div().id("files-search-field"), place.field, origin)
                 .rounded(px(TOOL_RADIUS))
                 .bg(surfaces::color(wash))
-                .shadow(shadow.into_iter().collect())
                 .when(live, |el| {
                     el.cursor_text().on_mouse_down(
                         gpui::MouseButton::Left,
@@ -762,7 +765,8 @@ impl Host {
                         .child(Glyph::Find.element(place.icon.width, secondary)),
                 )
                 .children(hint)
-                .child(input),
+                .child(input)
+                .children(edge.map(|edge| surfaces::outside_edge(TOOL_RADIUS, edge))),
         )
     }
 
@@ -1082,6 +1086,36 @@ mod tests {
         sidebar.popup = Some(popup::Popup::at_origin());
         for slot in behind.into_iter().chain(items) {
             assert!(!sidebar.admits(epoch, slot));
+        }
+    }
+
+    #[test]
+    fn the_search_has_one_thin_edge_when_focused_and_in_high_contrast() {
+        use pell_design::appearance::ColorScheme;
+        for scheme in [ColorScheme::Light, ColorScheme::Dark] {
+            for borders in [
+                BorderPolicy::Subtle,
+                BorderPolicy::Defined,
+                BorderPolicy::Minimal,
+                BorderPolicy::HighContrast,
+            ] {
+                let theme = Theme {
+                    scheme,
+                    borders,
+                    ..Theme::default()
+                };
+                let focused = search_edge(theme, true).expect("focus ring");
+                assert_eq!(focused.width, 1.);
+                assert_eq!(focused.color, theme.focus_ring().stroke.color);
+                let rest = search_edge(theme, false);
+                if borders == BorderPolicy::HighContrast {
+                    let rest = rest.expect("high contrast edge");
+                    assert_eq!(rest.width, 1.);
+                    assert_eq!(rest.color.rgb, theme.palette().ink);
+                } else {
+                    assert_eq!(rest, None);
+                }
+            }
         }
     }
 

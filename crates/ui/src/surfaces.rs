@@ -119,6 +119,31 @@ fn focus_quad(bounds: Bounds<Pixels>, radius: f32, stroke: Stroke) -> PaintQuad 
     )
 }
 
+/// A line around the element that holds this, touching its edge. The center
+/// stays clear, so a translucent fill keeps its color. It takes no space or
+/// input.
+pub(super) fn outside_edge(radius: f32, stroke: Stroke) -> Canvas<()> {
+    canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            window.paint_quad(outside_quad(bounds, radius, stroke, window.scale_factor()));
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
+/// The width is a whole number of device pixels, so the line never overlaps the
+/// element or leaves a gap beside it.
+fn outside_quad(bounds: Bounds<Pixels>, radius: f32, stroke: Stroke, scale: f32) -> PaintQuad {
+    let width = (stroke.width * scale).round().max(1.) / scale;
+    focus_quad(
+        bounds.dilate(px(width)),
+        radius + width,
+        Stroke { width, ..stroke },
+    )
+}
+
 pub(super) fn paint_control<E: Styled>(element: E, recipe: ControlRecipe) -> E {
     element
         .bg(color(recipe.fill))
@@ -447,6 +472,25 @@ mod tests {
                 outline.background,
                 gpui::Background::from(transparent_black())
             );
+        }
+    }
+
+    #[test]
+    fn an_outside_edge_surrounds_the_element_and_leaves_its_center_clear() {
+        let field = Bounds::new(gpui::point(px(24.), px(75.)), gpui::size(px(182.), px(30.)));
+        let stroke = Stroke {
+            width: 1.,
+            ..Theme::default().focus_ring().stroke
+        };
+        for (scale, device) in [(1., 1.), (1.25, 1.), (1.5, 2.), (2., 2.)] {
+            let edge = outside_quad(field, 7., stroke, scale);
+            let width = edge.border_widths.top;
+            assert!((f32::from(width) * scale - device).abs() < 1e-4, "{scale}");
+            assert_eq!(edge.border_widths, gpui::Edges::from(width));
+            assert_eq!(edge.bounds, field.dilate(width));
+            assert_eq!(edge.corner_radii, gpui::Corners::from(px(7.) + width));
+            assert_eq!(edge.background, gpui::Background::from(transparent_black()));
+            assert_eq!(edge.border_color, color(stroke.color));
         }
     }
 

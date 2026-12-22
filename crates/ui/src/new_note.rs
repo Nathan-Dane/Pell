@@ -1,5 +1,5 @@
-use super::{Host, Icon, Palette, Screen, island};
-use gpui::{Context, Div, KeyDownEvent, Window, prelude::*, px};
+use super::{Host, Icon, Palette, Screen};
+use gpui::{Context, Div, KeyDownEvent, Stateful, Window, prelude::*};
 use pell_views::operations::{FileCommand, FileMenu, FileScope, FileTarget};
 use pell_views::presentation::{Control, Intent, Presenter, files::labels};
 
@@ -18,13 +18,14 @@ pub(super) fn file_shortcut(event: &KeyDownEvent) -> Option<FileCommand> {
 }
 
 impl Host {
+    /// The desktop places this in its tab strip. Other hosts give it an island.
     pub(super) fn new_button(
         &mut self,
         p: Palette,
         mut item: Control,
         window: &Window,
         cx: &Context<Self>,
-    ) -> Div {
+    ) -> Stateful<Div> {
         let chrome = self.chrome(window);
         if self.file_in_flight() {
             item.activation = None;
@@ -41,15 +42,9 @@ impl Host {
         {
             item.label = labels::START_WITH_SAVE;
         }
-        island(p)
-            .absolute()
-            .top(px(super::frame::TOP))
-            .left(chrome.new_left())
-            .child(
-                self.tracked_button(p, item, Some(Icon::New), cx)
-                    .min_w(chrome.button)
-                    .w(chrome.button),
-            )
+        self.tracked_button(p, item, Some(Icon::New), cx)
+            .min_w(chrome.button)
+            .w(chrome.button)
     }
 
     pub(super) fn new_shortcut(

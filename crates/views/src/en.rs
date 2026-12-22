@@ -141,6 +141,18 @@ pub mod file {
     pub const FILES: &str = "Files";
     pub const RECENT: &str = "Recent";
     pub const CLOSE_TAB: &str = "Close tab";
+    pub const CLOSE_TAB_KEY: &str = if cfg!(target_os = "macos") {
+        "⌘W"
+    } else {
+        "Ctrl+W"
+    };
+    pub fn tab_name(title: &str, modified: bool) -> String {
+        if modified {
+            format!("{title} · {MODIFIED}")
+        } else {
+            title.to_owned()
+        }
+    }
     pub const NEW_NOTE: &str = "New note";
     pub const RECOVER_DRAFTS: &str = "Recover drafts";
     pub const OUTLINE: &str = "Outline";

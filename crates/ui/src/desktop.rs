@@ -1,9 +1,13 @@
 //! Desktop tabs own independent presenters, undo histories and viewports.
 //! Only the mounted document receives native input. Saves follow their owner.
-use super::{ButtonKind, Host, Palette, Screen, button, editor, frame, island, modal};
+use super::{ButtonKind, Host, Palette, Screen, button, editor, frame, island, modal, surfaces};
 use gpui::{
-    Context, Div, FocusHandle, KeyDownEvent, Role, ScrollHandle, Stateful, Window, div, prelude::*,
-    px,
+    AnyElement, Context, Div, FocusHandle, FontWeight, KeyDownEvent, Pixels, Role, ScrollHandle,
+    Stateful, Window, div, prelude::*, px,
+};
+use pell_design::{
+    appearance::{ICON_SIZES, SurfaceRole},
+    placement::{COMPACT_WIDTH, shell as header_layout, tabs::Fit},
 };
 use pell_views::{
     CloseStep,
@@ -49,6 +53,8 @@ pub(super) struct Tabs {
     recent: Vec<PathBuf>,
     epoch: u64,
     pub menu: Option<Menu>,
+    /// The painted header, which menus use as their anchor.
+    header: Option<header_layout::DocumentHeader>,
     pub pristine: bool,
 }
 
@@ -127,6 +133,8 @@ impl Host {
         // Retire input against the outgoing document before it is parked.
         self.end_input(window, cx);
         let previous = self.sessions.active_id();
+        // Choosing the visible tab leaves a blank first note replaceable.
+        let pristine = self.tabs.pristine && id == previous;
         let mut review = None;
         if id != previous && self.sessions.activate(id) {
             review = self.sessions.take_review(id);
@@ -135,6 +143,7 @@ impl Host {
             self.tabs.parked.insert(previous, outgoing);
         }
         self.mounted(window, cx);
+        self.tabs.pristine = pristine;
         if let Some(review) = review {
             self.restore_file_review(review, window, cx);
         }
@@ -264,6 +273,10 @@ impl Host {
         } else {
             window.focus(&self.focus, cx);
         }
+    }
+
+    pub(super) fn close_from_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.activate_desktop(Action::Close, window, cx);
     }
 
     fn close_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -581,16 +594,24 @@ impl Host {
         let menu = self.tabs.menu.as_ref().expect("mounted navigation");
         let epoch = self.tabs.epoch;
         let start = menu.page == Page::Start;
-        let top = frame::TOP + frame::GROUP + 6.;
-        let left = if start {
-            self.chrome(window).new_left()
+        let chrome = self.chrome(window);
+        let client = window.viewport_size();
+        let top = px(frame::TOP + frame::GROUP + 6.).max(chrome.depth);
+        let width = px(if start { 252. } else { 304. }).min(client.width - px(20.));
+        let trigger = if start {
+            self.plus_left(chrome)
         } else {
-            self.chrome(window).edge
+            chrome.new_left()
         };
+        let left = px(header_layout::menu_left(
+            trigger.into(),
+            width.into(),
+            client.width.into(),
+        ));
         let card=modal::menu_card(("desktop-menu",epoch),p)
-            .absolute().left(left).top(px(top))
-            .w(px(if start{252.}else{304.}).min(window.viewport_size().width-left-px(10.)))
-            .max_h(window.viewport_size().height-px(top+14.))
+            .absolute().left(left).top(top)
+            .w(width)
+            .max_h(client.height-top-px(14.))
             .track_scroll(&menu.scroll)
             .role(Role::Menu).aria_label(if start{text::START}else{text::FILES})
             .a11y_synthetic_children(|b|b.parent_node().set_modal())
@@ -634,31 +655,58 @@ impl Host {
             .child(card.occlude())
     }
 
+    /// The plus island's edge, or its fallback before the header is measured.
+    pub(super) fn plus_left(&self, chrome: super::chrome::Chrome) -> Pixels {
+        self.tabs
+            .header
+            .as_ref()
+            .map_or(chrome.new_left(), |header| {
+                px(header.plus.start - pell_design::ISLAND_INSET)
+            })
+    }
+
+    /// Place Files, the centered tabs and plus. The document surface paints
+    /// File at the trailing edge using the same bounds.
     pub(super) fn desktop_header(
         &mut self,
         root: Stateful<Div>,
         p: Palette,
+        plus: Option<AnyElement>,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let chrome = self.chrome(window);
-        let width = window.viewport_size().width;
-        let start = chrome.new_left() + chrome.button + px(2. * pell_design::ISLAND_INSET + 4.);
-        let end = if chrome.show_identity {
-            width - chrome.trailing - chrome.file_island_width() - px(6.)
-        } else {
-            width - chrome.edge
-        };
+        let client = window.viewport_size().width;
+        let icons = client > px(COMPACT_WIDTH);
         let epoch = self.tabs.epoch;
-        let tabs = self.shell_tabs();
-        let count = tabs.len();
+        let tabs: Vec<(Tab, String)> = self
+            .shell_tabs()
+            .into_iter()
+            .map(|tab| {
+                let title = tab_title(&tab);
+                (tab, title)
+            })
+            .collect();
+        let widths: Vec<f32> = tabs
+            .iter()
+            .map(|(tab, title)| tab_width(title_width(window, title), icons, tab.active))
+            .collect();
+        let header = chrome.document_header(
+            client,
+            self.islands.identity,
+            &widths,
+            self.sessions.active_index(),
+        );
+        self.islands.workspace = Some(super::chrome::WorkspaceIslands::document(
+            &header,
+            self.caption,
+            client,
+        ));
         let disabled = self.file_locked() || self.panel.is_some();
-        let mut control = |id: usize, label: String, action: Action, selected: bool| {
+        let mut control = |id: usize, label: String, action: Action| {
             let focus = self.button_focus(("desktop", id), cx).clone();
             let kind = if disabled {
                 ButtonKind::Disabled
-            } else if selected {
-                ButtonKind::Selected
             } else {
                 ButtonKind::Quiet
             };
@@ -672,7 +720,7 @@ impl Host {
             )
             .aria_label(label)
             .flex_none()
-            .px(px(4.));
+            .px(px(TAB_PADDING));
             if disabled {
                 return el;
             }
@@ -684,96 +732,163 @@ impl Host {
                 move |h, w, cx| h.activate_desktop(action.clone(), w, cx),
             )
         };
-        let files = control(0, text::FILES.into(), Action::Page(Page::Tabs), false)
+        let files = control(0, text::FILES.into(), Action::Page(Page::Tabs))
+            .min_w(chrome.button)
             .w(chrome.button)
+            .px_0()
             .child(super::files::folder_icon(p.ink));
-        let folder_width =
-            chrome.button.max(px(pell_design::CONTROL_HEIGHT)) + px(2. * pell_design::ISLAND_INSET);
-        let left = start + folder_width + px(6.);
-        let available = f32::from(end - left).max(0.);
-        let mut header = div()
+        let mut strip = island(p)
             .flex_nowrap()
+            .gap(px(header_layout::GAP))
             .absolute()
             .top(px(frame::TOP))
-            .left(start)
-            .flex()
-            .gap(px(6.))
-            .child(island(p).child(files));
-        let mut used = start + folder_width;
-        let mut gap = None;
-        if count > 1 && available >= 38. {
-            let mut strip = island(p).flex_nowrap();
-            let all = available >= count as f32 * 106. + 46.;
-            let mut consumed = 8.;
-            if all || available >= 126. {
-                let w = if all {
-                    ((available - 46.) / count as f32 - 2.).min(168.)
-                } else {
-                    (available - 80.).min(168.)
-                };
-                for (i, tab) in tabs.into_iter().enumerate() {
-                    if !all && !tab.active {
-                        continue;
-                    }
-                    let label = tab.label();
-                    strip = strip.child(
-                        control(3 + i, label.clone(), Action::Switch(tab.id), tab.active)
-                            .w(px(w))
-                            .child(
+            .left(px(header.strip.start))
+            .w(px(header.strip.width()));
+        let overflow = match &header.tabs {
+            Fit::Hidden => false,
+            Fit::OverflowOnly => true,
+            Fit::Visible {
+                tabs: shown,
+                active_width,
+                overflow,
+            } => {
+                let mut row = div()
+                    .id("document-tabs")
+                    .role(Role::TabList)
+                    .aria_label(text::OPEN_TABS)
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(header_layout::GAP));
+                for index in shown.clone() {
+                    let (tab, title) = &tabs[index];
+                    let width = if tab.active {
+                        *active_width
+                    } else {
+                        widths[index]
+                    };
+                    let label = text::tab_name(title, tab.modified);
+                    let ink = if tab.active { p.ink } else { p.quiet };
+                    let select = control(3 + index, label, Action::Switch(tab.id))
+                        .role(Role::Tab)
+                        .aria_selected(tab.active)
+                        .min_w_0()
+                        .w(px(width - if tab.active { TAB_CLOSE } else { 0. }))
+                        .justify_start()
+                        .gap_0()
+                        .text_size(px(TAB_TITLE_SIZE))
+                        .font_weight(TAB_TITLE_WEIGHT)
+                        .text_color(if tab.active {
+                            surfaces::color(p.theme.selected_tab_foreground())
+                        } else {
+                            gpui::rgb(p.quiet).into()
+                        })
+                        .when(icons, |el| {
+                            el.child(
                                 div()
-                                    .truncate()
-                                    .min_w_0()
-                                    .child(gpui::Text::new_inaccessible(label.into())),
-                            ),
-                    );
-                    consumed += w + 2.;
-                    if tab.active {
-                        strip = strip.child(
-                            control(1, text::CLOSE_TAB.into(), Action::Close, false)
-                                .w(px(32.))
-                                .child("×"),
+                                    .flex_none()
+                                    .mr(px(TAB_ICON - ICON_SIZES[0]))
+                                    .child(super::files::note_icon(ink)),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis_middle()
+                                .child(gpui::Text::new_inaccessible(title.clone().into())),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(px(TAB_MARK))
+                                .text_center()
+                                .when(tab.modified, |el| {
+                                    el.child(gpui::Text::new_inaccessible("•".into()))
+                                }),
                         );
-                        consumed += 34.;
+                    let mut face = div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .w(px(width))
+                        .child(select);
+                    if tab.active {
+                        face = surfaces::paint(face, surfaces::recipe(p, SurfaceRole::SelectedTab))
+                            .child(
+                                control(1, text::CLOSE_TAB.into(), Action::Close)
+                                    .size(px(TAB_CLOSE_FACE))
+                                    .min_w(px(TAB_CLOSE_FACE))
+                                    .min_h(px(TAB_CLOSE_FACE))
+                                    .px_0()
+                                    .child(gpui::Text::new_inaccessible("×".into())),
+                            );
                     }
+                    row = row.child(face);
                 }
+                strip = strip.child(row);
+                *overflow
             }
-            if !all {
-                strip = strip.child(
-                    control(2, text::MORE_TABS.into(), Action::Page(Page::Tabs), false)
-                        .w(px(32.))
-                        .child("⌄"),
-                );
-                consumed += 34.;
-            }
-            let x = centered_strip(width, left, end, px(consumed));
-            gap = Some((used, x));
-            used = x + px(consumed);
-            header = header.child(strip.ml(x - left));
-        }
-        let native_edge = match self.caption {
-            pell_platform::Caption::Overlay { right, .. } => width - right,
-            _ => width,
         };
-        self.islands.workspace = Some(super::chrome::WorkspaceIslands {
-            files: (chrome.new_left(), used),
-            gap,
-            tabs: chrome
-                .show_identity
-                .then_some((end + px(6.), width - chrome.trailing)),
-            native_edge,
-            results_cover_caption: false,
-        });
-        root.child(header)
+        if overflow {
+            strip = strip.child(
+                control(2, text::MORE_TABS.into(), Action::Page(Page::Tabs))
+                    .min_w(chrome.button)
+                    .w(chrome.button)
+                    .px_0()
+                    .child(gpui::Text::new_inaccessible("⌄".into())),
+            );
+        }
+        let files_left = px(header.files.start);
+        self.tabs.header = Some(header);
+        root.child(
+            island(p)
+                .absolute()
+                .top(px(frame::TOP))
+                .left(files_left)
+                .child(files),
+        )
+        .child(strip.children(plus))
     }
 }
 
-fn centered_strip(
-    width: gpui::Pixels,
-    left: gpui::Pixels,
-    right: gpui::Pixels,
-    strip: gpui::Pixels,
-) -> gpui::Pixels {
-    ((width - strip) * 0.5).min(right - strip).max(left)
+const TAB_PADDING: f32 = 4.;
+// Each side also reserves the button's focus border.
+const TAB_SIDE: f32 = TAB_PADDING + 2.;
+const TAB_TITLE_SIZE: f32 = 12.;
+const TAB_TITLE_WEIGHT: FontWeight = FontWeight(550.);
+const TAB_ICON: f32 = ICON_SIZES[0] + 4.;
+/// Reserved while clean too, so the first edit leaves the header still.
+const TAB_MARK: f32 = 14.;
+const TAB_CLOSE_FACE: f32 = 24.;
+const TAB_CLOSE: f32 = TAB_CLOSE_FACE + 3.;
+const MIN_TAB: f32 = 52.;
+const MAX_TAB: f32 = 160.;
+
+fn title_width(window: &Window, title: &str) -> f32 {
+    let mut run = window.text_style().to_run(title.len());
+    run.font.weight = TAB_TITLE_WEIGHT;
+    window
+        .text_system()
+        .shape_line(title.to_owned().into(), px(TAB_TITLE_SIZE), &[run], None)
+        .width
+        .ceil()
+        .into()
+}
+
+fn tab_width(title: f32, icon: bool, active: bool) -> f32 {
+    let icon = if icon { TAB_ICON } else { 0. };
+    let label = (title + icon + TAB_MARK + 2. * TAB_SIDE).clamp(MIN_TAB, MAX_TAB);
+    label + if active { TAB_CLOSE } else { 0. }
+}
+
+/// The title without its modified mark, which has a reserved place in the tab.
+fn tab_title(tab: &Tab) -> String {
+    let mut clean = tab.clone();
+    clean.modified = false;
+    clean.label()
 }
 
 #[cfg(test)]
@@ -782,15 +897,29 @@ mod tests {
     use pell_views::window::WindowSessions;
 
     #[test]
-    fn strip_centers_and_clears_the_file_button() {
-        assert_eq!(
-            centered_strip(px(1400.), px(108.), px(1200.), px(380.)),
-            px(510.)
-        );
-        assert_eq!(
-            centered_strip(px(430.), px(90.), px(266.), px(170.)),
-            px(96.)
-        );
+    fn tabs_reserve_the_modified_mark_and_an_active_close_control() {
+        assert_eq!(tab_width(60., true, false), 106.);
+        assert_eq!(tab_width(60., true, true), 133.);
+        assert_eq!(tab_width(60., false, true), 113.);
+        assert_eq!(tab_width(1., false, false), MIN_TAB);
+        assert_eq!(tab_width(900., true, true), MAX_TAB + TAB_CLOSE);
+    }
+
+    #[test]
+    fn the_first_edit_marks_the_tab_without_changing_its_title() {
+        let sessions = WindowSessions::new(untitled());
+        let id = sessions.active_id();
+        let mut tab = shell::tabs(
+            sessions.items().map(|(id, screen)| (id, screen.details())),
+            id,
+        )
+        .remove(0);
+        assert!(tab.active);
+        let clean = tab_title(&tab);
+        assert_eq!(text::tab_name(&clean, tab.modified), clean);
+        tab.modified = true;
+        assert_eq!(tab_title(&tab), clean);
+        assert_ne!(text::tab_name(&clean, tab.modified), clean);
     }
 
     fn untitled() -> Screen {

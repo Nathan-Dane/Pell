@@ -6,11 +6,20 @@ data. Its examples do not describe what is stored on your computer.
 
 ## Write and navigate
 
-Start typing in the blank note. Use **+** to create another note or open
-a file. Choose **Files** to return to an open tab. Each tab keeps its own
-place, selection and edit history. When two files share a name, their tabs
-include the parent folder where available. Opening the same recognized file again
-activates its tab.
+Start typing in the blank note. Its name appears in a tab at the top of the
+window, even when it is the only one. A dot marks unsaved edits. Use **+** after
+the tabs to create another note or open a file. Choose **Files** at the left to
+return to an open tab. When tabs run out of room, the arrow beside **+** opens
+the same list. Each tab keeps its own place, selection and edit history. When
+two files share a name, their tabs include the parent folder where available.
+Opening the same recognized file again activates its tab. Closing the only tab
+closes the window.
+
+The **File** icon at the right shows the current name, folder and save state,
+followed by Save, Save As, **File details** and Close tab. Details shows the full
+path. Its dot marks unsaved edits, or a file that changed on disk in the
+warning color. On Windows, File is hidden in full screen and when the system
+draws the title bar. Use **+** for Save and Save As there.
 
 You can open another file while the first loads. Keep typing or switch
 tabs and the incoming files will open in the background. Up to eight

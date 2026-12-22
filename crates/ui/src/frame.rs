@@ -13,7 +13,7 @@ use pell_design::placement;
 pub(super) use pell_design::placement::{GROUP, TOP};
 use pell_design::{CONTROL_HEIGHT, ISLAND_INSET};
 use pell_views::operations::{FileMenu, FileTarget};
-use pell_views::presentation::{Content, Presentation};
+use pell_views::presentation::{Content, Control, Presentation};
 
 const HISTORY_WIDTH: f32 = 2. * CONTROL_HEIGHT + super::BUTTON_GAP + 2. * ISLAND_INSET;
 
@@ -86,13 +86,14 @@ impl Host {
         .collect()
     }
 
+    /// Build the document surface. The caller places the returned New control.
     pub(super) fn document_frame(
         &mut self,
         p: Palette,
         view: Presentation,
         window: &Window,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> (Stateful<Div>, Option<Control>) {
         let destination = view.view_destination();
         let chrome = self.chrome(window);
         self.islands = super::chrome::Islands {
@@ -176,7 +177,7 @@ impl Host {
             .size_full()
             .text_color(rgb(p.ink))
             .text_size(px(pell_design::BODY_SIZE));
-            return mount(root, body);
+            return (mount(root, body), None);
         }
         let body = if let Some(lines) = lines {
             self.note(p, lines, insets, window, cx)
@@ -209,10 +210,7 @@ impl Host {
                         .next()
                         .is_some()
             });
-        mount(root, body)
-            .when_some(view.new_note, |root, new| {
-                root.child(self.new_button(p, new, window, cx))
-            })
+        let root = mount(root, body)
             .when_some(
                 view.identity.filter(|_| chrome.show_identity),
                 |root, file| root.child(self.file_button(p, file, menu, chrome, cx)),
@@ -246,7 +244,8 @@ impl Host {
                 )
             })
             .children(status_island)
-            .children(file_notices)
+            .children(file_notices);
+        (root, view.new_note)
     }
 }
 

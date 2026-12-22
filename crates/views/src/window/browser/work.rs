@@ -1,11 +1,10 @@
 //! Jobs that must not run on the input thread: reading folders, sorting,
 //! filtering and releasing large listings.
-use super::listing::Listing;
+use super::{listing::Listing, path::FolderPath};
 use crate::presentation::sidebar::{BrowseError, EntryKind, RowKey};
 use pell_actions::browse::{BrowseFiles, BrowseRoot, FolderBatch, FolderReader};
 use std::{
     collections::HashMap,
-    ffi::OsString,
     path::PathBuf,
     sync::{
         Arc,
@@ -85,7 +84,7 @@ pub(super) struct Load {
 }
 
 pub(super) enum LoadSource {
-    Open(BrowseRoot, Vec<OsString>),
+    Open(BrowseRoot, FolderPath),
     Continue(FolderReader),
 }
 
@@ -140,7 +139,7 @@ fn read(
     }
     let reader = match source {
         LoadSource::Continue(reader) => reader,
-        LoadSource::Open(root, names) => match root.list(&names) {
+        LoadSource::Open(root, path) => match root.list(&path.components()) {
             Ok(reader) => reader,
             Err(error) => return Step::Failed(error),
         },
@@ -186,6 +185,8 @@ pub(super) struct Projection {
     pub query: String,
     pub listings: HashMap<RowKey, Listing>,
     pub hits: Vec<Hit>,
+    /// The folders that list at least one hit.
+    pub folders: Vec<RowKey>,
     pub rows: HashMap<RowKey, usize>,
 }
 
@@ -204,7 +205,8 @@ pub(super) struct Hit {
 impl Filter {
     fn run(self) -> Option<Projection> {
         let mut hits = Vec::new();
-        if !self.visit(self.base, 0, &mut hits) {
+        let mut folders = Vec::new();
+        if !self.visit(self.base, 0, &mut hits, &mut folders) {
             return None;
         }
         Some(Projection {
@@ -216,12 +218,19 @@ impl Filter {
                 .map(|(row, hit)| (hit.key, row))
                 .collect(),
             hits,
+            folders,
             listings: self.listings,
         })
     }
 
     /// Return false once cancelled.
-    fn visit(&self, folder: RowKey, depth: u16, hits: &mut Vec<Hit>) -> bool {
+    fn visit(
+        &self,
+        folder: RowKey,
+        depth: u16,
+        hits: &mut Vec<Hit>,
+        folders: &mut Vec<RowKey>,
+    ) -> bool {
         const CHECK_EVERY: usize = 1024;
         let Some(listing) = self.listings.get(&folder) else {
             return true;
@@ -245,7 +254,7 @@ impl Filter {
                 place: siblings.len(),
                 siblings: 0,
             });
-            if is_folder && !self.visit(key, depth.saturating_add(1), hits) {
+            if is_folder && !self.visit(key, depth.saturating_add(1), hits, folders) {
                 return false;
             }
             if hits.len() > row + 1 {
@@ -255,6 +264,9 @@ impl Filter {
                 continue;
             }
             siblings.push(row);
+        }
+        if !siblings.is_empty() {
+            folders.push(folder);
         }
         for &row in &siblings {
             hits[row].siblings = siblings.len();

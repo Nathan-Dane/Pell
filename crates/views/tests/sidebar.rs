@@ -783,6 +783,76 @@ fn a_late_match_cannot_restore_or_focus_a_removed_file() {
 }
 
 #[test]
+fn a_refresh_reaches_folders_that_only_the_filter_opens() {
+    for retry in [false, true] {
+        let (disk, mut browser) = engadin();
+        toggle(&mut browser, "Transport");
+        settle(&mut browser);
+        toggle(&mut browser, "Route");
+        settle(&mut browser);
+        toggle(&mut browser, "Transport");
+        browser.set_filter("pass");
+        settle(&mut browser);
+        assert_eq!(labels(&browser), ["Transport", "Route", "Pass.md"]);
+        let pass = target(&browser, "Pass.md");
+        assert!(browser.focus(&pass));
+
+        disk.put(&["Transport", "Route"], &[]);
+        if retry {
+            let route = target(&browser, "Route");
+            assert!(browser.retry(&route));
+        } else {
+            browser.refresh();
+        }
+        settle(&mut browser);
+        assert_eq!(browser.count(), 0);
+        assert!(browser.resolve_file(&pass).is_none());
+        assert_eq!(browser.focused_row(), None);
+
+        // The folder that was closed before the filter is still closed.
+        browser.set_filter("");
+        assert_eq!(labels(&browser), ["Huts.csv", "lake.md", "Transport"]);
+    }
+
+    // The closed folder itself can be retried while a match holds it open.
+    let (disk, mut browser) = engadin();
+    toggle(&mut browser, "Transport");
+    settle(&mut browser);
+    toggle(&mut browser, "Transport");
+    browser.set_filter("timetable");
+    settle(&mut browser);
+    disk.put(&["Transport"], &[("New timetable.csv", FILE)]);
+    let transport = target(&browser, "Transport");
+    assert!(browser.retry(&transport));
+    settle(&mut browser);
+    assert_eq!(labels(&browser), ["Transport", "New timetable.csv"]);
+}
+
+#[test]
+fn a_refresh_moves_open_folders_even_if_the_count_is_unchanged() {
+    let disk = Disk::default();
+    disk.put(&[], &[("a", FOLDER), ("b", FOLDER), ("z.md", FILE)]);
+    disk.put(&["a"], &[("in a.md", FILE)]);
+    disk.put(&["b"], &[("in b.md", FILE)]);
+    let mut browser = disk.browse();
+    settle(&mut browser);
+    // Expanding in the other order must not change the display order.
+    toggle(&mut browser, "b");
+    toggle(&mut browser, "a");
+    settle(&mut browser);
+    assert_eq!(labels(&browser), ["a", "in a.md", "b", "in b.md", "z.md"]);
+
+    disk.put(&[], &[("a", FOLDER), ("b", FOLDER), ("0.md", FILE)]);
+    browser.refresh();
+    settle(&mut browser);
+    assert_eq!(labels(&browser), ["0.md", "a", "in a.md", "b", "in b.md"]);
+    disk.put(&[], &[("b", FOLDER), ("0.md", FILE), ("1.md", FILE)]);
+    browser.refresh();
+    settle(&mut browser);
+    assert_eq!(labels(&browser), ["0.md", "1.md", "b", "in b.md"]);
+}
+
+#[test]
 fn a_blocked_root_leaves_room_for_another_location() {
     let disk = Disk::default();
     let names: Vec<_> = (0..4).map(|index| format!("{index}")).collect();

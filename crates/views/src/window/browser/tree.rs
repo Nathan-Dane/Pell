@@ -2,6 +2,7 @@
 //! here: rows are described by runs of entries, never one by one.
 use super::{
     listing::{Item, Listing},
+    path::FolderPath,
     work::{Garbage, Load, LoadReply, LoadSource, Step, Ticket},
 };
 use crate::presentation::sidebar::{EntryKind, FolderState, RowKey, Spot};
@@ -21,8 +22,6 @@ pub(super) struct Tree {
     root: BrowseRoot,
     /// The picked location. It groups the storage work that can block together.
     pub lane: Arc<Path>,
-    /// Names from the root down to the browsed folder.
-    names: Vec<OsString>,
     pub base: RowKey,
     folders: HashMap<RowKey, Folder>,
     layout: Layout,
@@ -33,7 +32,9 @@ pub(super) struct Tree {
 /// A folder that was expanded at least once. Collapsing keeps its entries.
 struct Folder {
     parent: Option<RowKey>,
-    name: OsString,
+    path: FolderPath,
+    /// Folders known below this one, in display order.
+    children: Vec<RowKey>,
     expanded: bool,
     listing: Listing,
     state: FolderState,
@@ -46,10 +47,11 @@ struct Request {
 }
 
 impl Folder {
-    fn new(parent: Option<RowKey>, name: OsString, serial: u32) -> Self {
+    fn new(parent: Option<RowKey>, path: FolderPath, serial: u32) -> Self {
         Self {
             parent,
-            name,
+            path,
+            children: Vec::new(),
             expanded: true,
             listing: Listing::new(serial),
             state: FolderState::Unlisted,
@@ -84,25 +86,24 @@ struct Run {
     depth: u16,
 }
 
-type Children = HashMap<RowKey, Vec<(usize, RowKey)>>;
-
 impl Layout {
-    fn place(
-        &mut self,
-        folders: &HashMap<RowKey, Folder>,
-        children: &Children,
-        folder: RowKey,
-        depth: u16,
-    ) {
-        self.open.push(folder);
+    /// Visit only expanded folders. Their children are already in order.
+    fn place(&mut self, folders: &HashMap<RowKey, Folder>, key: RowKey, depth: u16) {
+        self.open.push(key);
+        let Some(folder) = folders.get(&key) else {
+            return;
+        };
         let mut start = 0;
-        for &(position, child) in children.get(&folder).into_iter().flatten() {
-            self.push(folder, start, position + 1, depth);
-            self.place(folders, children, child, depth.saturating_add(1));
-            start = position + 1;
+        for &child in &folder.children {
+            if folders.get(&child).is_some_and(|child| child.expanded)
+                && let Some(position) = folder.listing.position_of(child)
+            {
+                self.push(key, start, position + 1, depth);
+                self.place(folders, child, depth.saturating_add(1));
+                start = position + 1;
+            }
         }
-        let end = folders.get(&folder).map_or(0, |f| f.listing.len());
-        self.push(folder, start, end, depth);
+        self.push(key, start, folder.listing.len(), depth);
     }
 
     fn push(&mut self, folder: RowKey, start: usize, end: usize, depth: u16) {
@@ -137,7 +138,7 @@ pub(super) enum Delivered {
 }
 
 impl Tree {
-    pub fn new(root: BrowseRoot, names: Vec<OsString>, serial: u32) -> Self {
+    pub fn new(root: BrowseRoot, path: FolderPath, serial: u32) -> Self {
         // No entry can carry this key, as no listing uses the same serial.
         let base = RowKey {
             listing: serial,
@@ -146,9 +147,8 @@ impl Tree {
         let mut tree = Self {
             lane: root.path().into(),
             root,
-            names,
             base,
-            folders: HashMap::from([(base, Folder::new(None, OsString::new(), serial))]),
+            folders: HashMap::from([(base, Folder::new(None, path, serial))]),
             layout: Layout::default(),
             focus: None,
             selected: None,
@@ -163,16 +163,19 @@ impl Tree {
         if item.kind != EntryKind::Folder {
             return None;
         }
-        let names = self.names_to(folder)?;
-        Some(Self::new(self.root.clone(), names, serial))
+        let path = self.path_to(folder)?;
+        Some(Self::new(self.root.clone(), path, serial))
     }
 
     pub fn root(&self) -> &BrowseRoot {
         &self.root
     }
 
-    pub fn names(&self) -> &[OsString] {
-        &self.names
+    /// Names from the root down to the browsed folder.
+    pub fn names(&self) -> Vec<OsString> {
+        self.folders
+            .get(&self.base)
+            .map_or_else(Vec::new, |base| base.path.components())
     }
 
     pub fn count(&self) -> usize {
@@ -266,24 +269,12 @@ impl Tree {
         if self.item(spot)?.kind != EntryKind::File {
             return None;
         }
-        self.root.file(self.names_to(spot)?)
+        self.root.file(self.path_to(spot)?.components())
     }
 
-    fn names_to(&self, spot: Spot) -> Option<Vec<OsString>> {
-        let mut names = self.names_of(spot.folder)?;
-        names.push(self.item(spot)?.name.clone());
-        Some(names)
-    }
-
-    fn names_of(&self, mut folder: RowKey) -> Option<Vec<OsString>> {
-        let mut below = Vec::new();
-        while folder != self.base {
-            let entry = self.folders.get(&folder)?;
-            below.push(entry.name.clone());
-            folder = entry.parent?;
-        }
-        below.reverse();
-        Some(self.names.iter().cloned().chain(below).collect())
+    fn path_to(&self, spot: Spot) -> Option<FolderPath> {
+        let name = self.item(spot)?.name.clone();
+        Some(self.folders.get(&spot.folder)?.path.child(name))
     }
 
     /// Show a folder's children. The caller requests a listing.
@@ -295,10 +286,21 @@ impl Tree {
             return false;
         }
         let name = item.name.clone();
-        self.folders
-            .entry(spot.key)
-            .or_insert_with(|| Folder::new(Some(spot.folder), name, serial))
-            .expanded = true;
+        if let Some(folder) = self.folders.get_mut(&spot.key) {
+            folder.expanded = true;
+        } else {
+            let Some(parent) = self.folders.get_mut(&spot.folder) else {
+                return false;
+            };
+            let position = parent.listing.position_of(spot.key);
+            let at = parent
+                .children
+                .partition_point(|child| parent.listing.position_of(*child) < position);
+            parent.children.insert(at, spot.key);
+            let path = parent.path.child(name);
+            let folder = Folder::new(Some(spot.folder), path, serial);
+            self.folders.insert(spot.key, folder);
+        }
         self.arrange_rows();
         true
     }
@@ -330,7 +332,6 @@ impl Tree {
     /// Replace any earlier request. Rows that are already listed stay until the
     /// new listing is complete.
     pub fn request(&mut self, key: RowKey, serial: u32) -> Option<Load> {
-        let names = self.names_of(key)?;
         let folder = self.folders.get_mut(&key)?;
         folder.halt();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -350,14 +351,13 @@ impl Tree {
                 serial,
             },
             cancel,
-            source: LoadSource::Open(self.root.clone(), names),
+            source: LoadSource::Open(self.root.clone(), folder.path.clone()),
             listing,
             previous,
         })
     }
 
-    /// `filtering` keeps focus on a match inside a collapsed folder.
-    pub fn deliver(&mut self, reply: LoadReply, filtering: bool) -> Delivered {
+    pub fn deliver(&mut self, reply: LoadReply) -> Delivered {
         let ticket = reply.ticket;
         let current = ticket.base == self.base
             && self.folders.get(&ticket.folder).is_some_and(|folder| {
@@ -387,7 +387,6 @@ impl Tree {
                 reply => Delivered::Stale(reply),
             };
         }
-        let focus_row = self.focus.and_then(|spot| self.row_of(spot));
         let Some(folder) = self.folders.get_mut(&ticket.folder) else {
             return Delivered::Stale(reply);
         };
@@ -416,7 +415,7 @@ impl Tree {
             Step::Complete => {
                 folder.request = None;
                 folder.state = FolderState::Ready;
-                let replaced = mem::replace(&mut folder.listing, listing);
+                let replaced = self.install(ticket.folder, listing, &mut garbage);
                 if previous.is_some() {
                     garbage.push(Box::new((replaced, previous)));
                 }
@@ -426,60 +425,81 @@ impl Tree {
                 folder.state = FolderState::Failed(error);
                 // A failed refresh leaves the rows it meant to replace.
                 if previous.is_none() {
-                    folder.listing = listing;
+                    self.install(ticket.folder, listing, &mut garbage);
                 } else {
                     garbage.push(Box::new((listing, previous)));
                 }
             }
             Step::Cancelled => folder.halt(),
         }
-        self.prune(ticket.folder, &mut garbage);
-        self.arrange_rows();
-        self.repair_focus(focus_row, filtering);
         Delivered::Settled(garbage)
     }
 
-    /// Drop the folders that a new listing no longer contains, with everything
-    /// below them.
-    fn prune(&mut self, changed: RowKey, garbage: &mut Garbage) {
-        let mut children: HashMap<RowKey, Vec<RowKey>> = HashMap::new();
-        for (&key, folder) in &self.folders {
-            if let Some(parent) = folder.parent {
-                children.entry(parent).or_default().push(key);
-            }
-        }
-        let mut gone = children.remove(&changed).unwrap_or_default();
-        let listing = self.listing(changed);
-        gone.retain(|key| listing.is_none_or(|listing| listing.index_of(*key).is_none()));
-        while let Some(key) = gone.pop() {
-            gone.extend(children.remove(&key).into_iter().flatten());
-            if let Some(mut folder) = self.folders.remove(&key) {
-                folder.halt();
-                garbage.push(Box::new(folder.listing));
-            }
+    /// Show a listing that is complete or as far as it got, and return the one
+    /// it replaces. The cost depends on the subfolders known here, unless the
+    /// displayed rows around them move.
+    fn install(&mut self, key: RowKey, listing: Listing, garbage: &mut Garbage) -> Option<Listing> {
+        let folder = self.folders.get(&key)?;
+        let gone: Vec<RowKey> = folder
+            .children
+            .iter()
+            .copied()
+            .filter(|child| listing.index_of(*child).is_none())
+            .collect();
+        // Rows are runs between subfolders. Equal positions give equal runs.
+        let same_rows = gone.is_empty()
+            && listing.len() == folder.listing.len()
+            && folder
+                .children
+                .iter()
+                .all(|child| listing.position_of(*child) == folder.listing.position_of(*child));
+        let may_lose_focus = !gone.is_empty()
+            || self
+                .focus
+                .is_some_and(|spot| spot.folder == key && listing.index_of(spot.key).is_none());
+        let focus_row = self
+            .focus
+            .filter(|_| may_lose_focus)
+            .and_then(|spot| self.row_of(spot));
+
+        let folder = self.folders.get_mut(&key)?;
+        let replaced = mem::replace(&mut folder.listing, listing);
+        if !same_rows {
+            let Folder {
+                children, listing, ..
+            } = folder;
+            children.retain(|child| listing.index_of(*child).is_some());
+            children.sort_unstable_by_key(|child| listing.position_of(*child));
+            self.remove(gone, garbage);
+            self.arrange_rows();
         }
         if self.selected.is_some_and(|spot| self.item(spot).is_none()) {
             self.selected = None;
         }
+        if self.focus.is_some_and(|spot| self.item(spot).is_none()) {
+            // The row that took the vanished row's place receives its focus.
+            self.focus = focus_row.and_then(|row| {
+                let last = self.count().checked_sub(1)?;
+                self.at(row.min(last)).map(|placed| placed.spot)
+            });
+        }
+        Some(replaced)
+    }
+
+    /// Drop folders whose row is gone, with everything below them.
+    fn remove(&mut self, mut gone: Vec<RowKey>, garbage: &mut Garbage) {
+        while let Some(key) = gone.pop() {
+            if let Some(mut folder) = self.folders.remove(&key) {
+                folder.halt();
+                gone.append(&mut folder.children);
+                garbage.push(Box::new(folder.listing));
+            }
+        }
     }
 
     fn arrange_rows(&mut self) {
-        let mut children = Children::new();
-        for (&key, folder) in &self.folders {
-            if folder.expanded
-                && let Some(parent) = folder.parent
-                && let Some(position) = self
-                    .listing(parent)
-                    .and_then(|listing| listing.position_of(key))
-            {
-                children.entry(parent).or_default().push((position, key));
-            }
-        }
-        for siblings in children.values_mut() {
-            siblings.sort_unstable_by_key(|(position, _)| *position);
-        }
         let mut layout = Layout::default();
-        layout.place(&self.folders, &children, self.base, 0);
+        layout.place(&self.folders, self.base, 0);
         self.layout = layout;
     }
 
@@ -492,20 +512,5 @@ impl Tree {
             spot = self.row_for(hidden.folder);
         }
         self.focus = spot;
-    }
-
-    /// The row that took a vanished row's place receives its focus.
-    fn repair_focus(&mut self, row: Option<usize>, filtering: bool) {
-        let Some(spot) = self.focus else {
-            return;
-        };
-        if self.item(spot).is_none() {
-            self.focus = row.and_then(|row| {
-                let last = self.count().checked_sub(1)?;
-                self.at(row.min(last)).map(|placed| placed.spot)
-            });
-        } else if !filtering {
-            self.reveal_focus();
-        }
     }
 }

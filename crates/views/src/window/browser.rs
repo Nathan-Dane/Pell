@@ -5,8 +5,12 @@
 //! each on a worker and pass its reply to [`Browser::deliver`]. Nothing here
 //! reads a disk, sorts or filters on the calling thread.
 mod listing;
+mod path;
 mod tree;
 mod work;
+
+#[cfg(test)]
+mod tests;
 
 use crate::presentation::{
     CloseRequest,
@@ -15,6 +19,7 @@ use crate::presentation::{
     },
 };
 use listing::Item;
+use path::FolderPath;
 use pell_actions::{OpenId, browse::BrowseFiles};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -235,24 +240,38 @@ impl Browser {
 
     // Listings
 
-    /// List the location and every displayed open folder again. Current rows
-    /// stay until each new listing is complete.
+    /// List the location and every displayed open folder again, including those
+    /// that only a filter holds open. Current rows stay until each new listing
+    /// is complete.
     pub fn refresh(&mut self) {
-        let folders = self
-            .tree
-            .as_ref()
-            .map_or_else(Vec::new, |tree| tree.open_folders().to_vec());
+        let Some(tree) = &self.tree else {
+            return;
+        };
+        let mut folders = tree.open_folders().to_vec();
+        if let Some(shown) = &self.filter.shown {
+            let open: HashSet<_> = folders.iter().copied().collect();
+            folders.extend(
+                shown
+                    .folders
+                    .iter()
+                    .copied()
+                    .filter(|folder| !open.contains(folder)),
+            );
+        }
         for folder in folders {
             self.request(folder);
         }
     }
 
-    /// List one open folder again, for example after a failure.
+    /// List one open folder again, for example after a failure. A folder that
+    /// only a filter holds open counts as well.
     pub fn retry(&mut self, target: &Target) -> bool {
         let Some(spot) = self.resolve(target) else {
             return false;
         };
-        if !self.tree.as_ref().is_some_and(|t| t.is_expanded(spot.key)) {
+        let expanded = self.tree.as_ref().is_some_and(|t| t.is_expanded(spot.key));
+        let shown_open = self.shown_at(spot).and_then(|shown| shown.expanded) == Some(true);
+        if !expanded && !shown_open {
             return false;
         }
         self.request(spot.key);
@@ -420,19 +439,18 @@ impl Browser {
                 match result {
                     Ok(root) => {
                         let base = mint();
-                        self.visit(Tree::new(root, Vec::new(), base));
+                        self.visit(Tree::new(root, FolderPath::default(), base));
                     }
                     Err(error) => self.choice_error = Some(error),
                 }
                 true
             }
             Done::Loaded(reply) => {
-                let filtering = self.is_filtering();
                 let Some(tree) = &mut self.tree else {
                     self.garbage.push(Box::new(reply));
                     return false;
                 };
-                match tree.deliver(reply, filtering) {
+                match tree.deliver(reply) {
                     Delivered::Stale(reply) => {
                         self.garbage.push(Box::new(reply));
                         return false;

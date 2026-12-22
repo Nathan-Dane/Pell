@@ -271,17 +271,8 @@ pub(super) const FILE_BUTTON: super::ControlId = ("file-state", 0);
 struct FileHint(Palette, String);
 
 impl Render for FileHint {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .bg(rgb(self.0.ink))
-            .text_color(rgb(self.0.paper))
-            .text_size(px(pell_design::LABEL_SIZE))
-            .rounded(px(pell_design::CONTROL_RADIUS))
-            .max_w(px(280.))
-            .whitespace_normal()
-            .px_2()
-            .py_1()
-            .child(self.1.clone())
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        super::icon::pointer_hint(self.0, Some(self.1.clone()), window)
     }
 }
 

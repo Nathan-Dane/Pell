@@ -205,8 +205,11 @@ menu keeps its filter and place. Mounting never replaces a list that is already
 there. Row slots are never reused in a window, and only a press on a list's own
 rows is cancelled when that list changes. A menu or sheet returns lost focus to
 the filter. A dock does so only for its own row or control, so a visible list
-never takes focus from the text. A row's tooltip keeps only its identity and
-looks up the name and path each time it draws. `viewport::list_cue` paints the
+never takes focus from the text. A row's tooltip, keyboard hint and accessible
+description keep only its identity and look up the path each time they draw.
+The last input decides which hint can show. A keyboard hint belongs to one focus
+move and one form of the surface, and only a visible row can paint it.
+`viewport::list_cue` paints the
 scroll position in the surface's inset, outside the rows and without input. The
 splitter's target and focus line start past it, so pressing the bar never resizes.
 

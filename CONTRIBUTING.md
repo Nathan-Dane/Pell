@@ -81,7 +81,15 @@ click the edge without moving it. Widen the window and check that 420 px returns
 At 210 px, also check that **New note** and **Open…** fit and that names have more
 room than folders. Point at long and duplicate names in all three lists and in
 the overflow menu. The tooltip should show the full name and path, and disappear
-when the tab closes. Fill a list past its height and scroll from end to end. The
+when the tab closes. Then use the arrow keys in each list and in the overflow
+menu, with the pointer resting on another row. Only the focused row's hint should
+appear, after about half a second, and it should stay on screen near the window's
+edges. Move on quickly, scroll, switch apps, open a menu, cross 735 px and close
+the tab with its shortcut. No old hint should stay or return, and focus should
+move only where the key sent it. With a screen reader, check that each row reads
+its full path once, after its name.
+
+Fill a list past its height and scroll from end to end. The
 bar and edge lines should follow without moving rows or covering a focused row.
 Pressing the bar should not resize the sidebar or show the resize cursor. Tab to
 the edge and check that its focus line leaves the bar visible. Check the sidebar

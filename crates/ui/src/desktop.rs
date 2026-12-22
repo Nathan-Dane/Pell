@@ -4,7 +4,7 @@ use super::{
     ButtonKind, ControlId, HeaderControls, Host, Palette, Screen, button, editor,
     files::{ActionReveal, retire_press, reveal_action},
     frame,
-    icon::{Icon, hint_face},
+    icon::{Icon, pointer_hint},
     island, modal, surfaces,
 };
 use gpui::{
@@ -1600,13 +1600,22 @@ impl Render for TabHint {
             .upgrade()
             .and_then(|host| current_hint(&host.read(cx).sessions, self.id));
         // A closed or replaced tab leaves nothing to describe.
-        div().children(text.map(|text| hint_face(super::window_palette(window), text)))
+        pointer_hint(super::window_palette(window), text, window)
     }
 }
 
-fn current_hint(sessions: &WindowSessions, id: OpenId) -> Option<String> {
+fn current_details(sessions: &WindowSessions, id: OpenId) -> Option<FileDetails<'_>> {
     let (_, screen) = sessions.at(sessions.position(id)?)?;
-    screen.details().map(|details| tab_hint(&details))
+    screen.details()
+}
+
+fn current_hint(sessions: &WindowSessions, id: OpenId) -> Option<String> {
+    current_details(sessions, id).map(|details| tab_hint(&details))
+}
+
+/// The complete path, or the lack of a saved destination.
+fn current_path(sessions: &WindowSessions, id: OpenId) -> Option<String> {
+    current_details(sessions, id).map(|details| details.destination_label())
 }
 
 /// The full name, then the complete path or the lack of a saved destination.
@@ -2007,6 +2016,8 @@ mod tests {
         let id = sessions.active_id();
         let clean = current_hint(&sessions, id).expect("draft hint");
         assert!(clean.ends_with(text::NO_DESTINATION));
+        let described = current_path(&sessions, id);
+        assert_eq!(described.as_deref(), Some(text::NO_DESTINATION));
 
         let Screen::Example(presenter) = sessions.active_mut() else {
             panic!("editor")
@@ -2041,11 +2052,14 @@ mod tests {
         assert!(saved.starts_with("saved note.txt\n"));
         assert!(saved.ends_with("saved note.txt"));
         assert!(!saved.contains(text::MODIFIED) && !saved.contains(text::NO_DESTINATION));
+        let described = CloseRequest::native_label(path.as_os_str());
+        assert_eq!(current_path(&sessions, id), Some(described));
 
         assert!(sessions.activate(id));
         sessions.begin_tab_close();
         assert!(matches!(sessions.finish_close(), CloseStep::Removed(closed) if closed == id));
         assert_eq!(current_hint(&sessions, id), None);
+        assert_eq!(current_path(&sessions, id), None);
         assert_eq!(current_hint(&sessions, other), Some(clean));
 
         // Windows cannot remove a file while a saved version holds it open.

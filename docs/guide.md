@@ -101,7 +101,11 @@ each list stay when you close Files or use another menu. Enter opens the
 highlighted row. In Recent and Unsaved, type something first or move to a
 row with the arrow keys.
 
-Point at a row to see its full name and path. A long list shows a thin bar at
+Point at a row to see its full name and path, or move to it with the arrow keys
+and wait a moment. The next key, scrolling or moving the pointer hides it again.
+Screen readers get the full path as the row's description.
+
+A long list shows a thin bar at
 its right edge for your place, which cannot be dragged. In the sidebar, a line
 also marks the top or bottom of the list when more rows continue that way.
 

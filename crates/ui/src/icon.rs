@@ -17,9 +17,19 @@ pub(super) enum Icon {
 struct Hint(Palette, &'static str);
 
 impl Render for Hint {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        hint_face(self.0, self.1)
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        pointer_hint(self.0, Some(self.1), window)
     }
+}
+
+/// The widest a hint can be before its text wraps.
+pub(super) const HINT_WIDTH: f32 = 280.;
+
+/// A tooltip's face, hidden while the keyboard is in use. GPUI keeps the
+/// tooltip under a resting pointer, where it could cover a focused row's hint.
+pub(super) fn pointer_hint(p: Palette, text: Option<impl IntoElement>, window: &Window) -> Div {
+    let text = text.filter(|_| !window.last_input_was_keyboard());
+    div().children(text.map(|text| hint_face(p, text)))
 }
 
 pub(super) fn hint_face(p: Palette, text: impl IntoElement) -> Div {
@@ -28,7 +38,7 @@ pub(super) fn hint_face(p: Palette, text: impl IntoElement) -> Div {
         .text_color(rgb(p.paper))
         .text_size(px(pell_design::LABEL_SIZE))
         .rounded(px(pell_design::CONTROL_RADIUS))
-        .max_w(px(280.))
+        .max_w(px(HINT_WIDTH))
         .whitespace_normal()
         .px_2()
         .py_1()

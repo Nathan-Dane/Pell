@@ -3,19 +3,17 @@
 //! position and rows alone. In the sidebar it also lists recent files.
 //! Focus stays in the filter or on a real row, so input methods and screen
 //! readers follow the same target as Enter.
-use super::{Action, current_hint, passive_face, tab_ink};
+use super::{Action, passive_face, tab_ink};
 use crate::{
     ButtonKind, Host, Palette, button,
     controls::MenuStyle,
     field::{Event, TextField},
-    files,
-    icon::hint_face,
-    modal, surfaces, viewport,
+    files, modal, surfaces, viewport,
 };
 use gpui::{
     AnyElement, Context, Div, Entity, FocusHandle, KeyDownEvent, KeyUpEvent, MouseDownEvent,
-    Pixels, Render, Role, ScrollStrategy, Size, Subscription, UniformListScrollHandle, WeakEntity,
-    Window, canvas, div, prelude::*, px, uniform_list,
+    Pixels, Role, ScrollEvent, ScrollStrategy, Size, Subscription, UniformListScrollHandle, Window,
+    canvas, div, prelude::*, px, uniform_list,
 };
 use pell_design::{
     CONTROL_HEIGHT,
@@ -24,7 +22,6 @@ use pell_design::{
 use pell_views::{
     operations::OpenId,
     presentation::{
-        CloseRequest,
         field::Field,
         files::labels as text,
         shell::{OpenState, OpenTabs, RecentFiles},
@@ -37,6 +34,8 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+
+mod hint;
 
 const FILTER_BYTES: usize = 256;
 const ROW: f32 = CONTROL_HEIGHT;
@@ -165,6 +164,7 @@ struct TabList {
     scroll: [UniformListScrollHandle; Section::ALL.len()],
     extent: Extent,
     enter: EnterPress,
+    hint: hint::KeyHint,
     _blur: Subscription,
 }
 
@@ -483,6 +483,7 @@ impl Host {
             scroll: std::array::from_fn(|_| UniformListScrollHandle::new()),
             extent: Extent::default(),
             enter: EnterPress::default(),
+            hint: hint::KeyHint::default(),
             _blur: blur,
         };
         let tabs = &mut self.tabs;
@@ -711,13 +712,15 @@ impl Host {
     }
 
     /// Leave every key to the input method while it composes in the filter.
+    /// Every key pressed in a list comes here first, so this also ends a hint.
     pub(crate) fn tab_filter_composing(
         &mut self,
         surface: Surface,
         event: &KeyDownEvent,
         window: &Window,
-        cx: &Context<Self>,
+        cx: &mut Context<Self>,
     ) -> bool {
+        self.cancel_key_hints(cx);
         let Some(list) = self.tabs.lists.slot(surface).as_mut() else {
             return false;
         };
@@ -764,20 +767,23 @@ impl Host {
         let Step::To(next) = order.step(at, &key.key, m.shift) else {
             return;
         };
-        let focus = match next {
-            Stop::Control(i) => around.controls[i].clone(),
-            Stop::Filter => list.focus(cx),
+        let (focus, row) = match next {
+            Stop::Control(i) => (around.controls[i].clone(), None),
+            Stop::Filter => (list.focus(cx), None),
             Stop::Row(i) => {
                 let Some(choice) = list.choice(i) else {
                     return;
                 };
                 // The row must be in the next frame to keep its focus.
                 list.scroll().scroll_to_item(i, ScrollStrategy::Nearest);
-                list.targets[&choice].focus.clone()
+                (list.targets[&choice].focus.clone(), Some(choice))
             }
         };
         self.tab_navigation = true;
         window.focus(&focus, cx);
+        if let Some(choice) = row {
+            self.arm_key_hint(surface, choice, &focus, window, cx);
+        }
         cx.notify();
         window.prevent_default();
         cx.stop_propagation();
@@ -828,6 +834,12 @@ impl Host {
         let presses = canvas(
             |_, _, _| (),
             move |_, (), window, _| {
+                let scrolled = host.clone();
+                window.on_mouse_event(move |_: &ScrollEvent, phase, _, cx| {
+                    if phase.capture() {
+                        let _ = scrolled.update(cx, |host, cx| host.cancel_key_hints(cx));
+                    }
+                });
                 window.on_mouse_event(move |_: &MouseDownEvent, phase, _, cx| {
                     if phase.capture() {
                         let _ = host.update(cx, |host, _| host.disarm_tab_filter());
@@ -920,6 +932,9 @@ impl Host {
             ROW
         };
         let filtering = live && list.focus(cx).is_focused(window);
+        let epoch = self.list_epoch(surface);
+        // After any pointer input, only the pointer's own hint can show.
+        let keyboard = live && window.is_window_active() && window.last_input_was_keyboard();
         range
             .filter_map(|index| {
                 let choice = list.choice(index)?;
@@ -951,6 +966,11 @@ impl Host {
                 } else {
                     ButtonKind::Quiet
                 };
+                let hint = (keyboard
+                    && list.hint.names(epoch, &choice)
+                    && target.focus.is_focused(window))
+                .then(|| hint::row_hint(&self.sessions, &self.tabs.recent, &choice))
+                .flatten();
                 let lead = filtering && !row.active && list.lead() == Some(index);
                 let id = ("open-tab", target.slot);
                 let face = button(self.tab_navigation, cx, p, id, text::OPEN_TABS, kind)
@@ -969,21 +989,21 @@ impl Host {
                             .text_color(gpui::rgb(tab_ink(p, true)))
                     });
                 let row = if live {
+                    let path = hint::row_path(&self.sessions, &self.tabs.recent, &choice);
                     let face = face
                         .role(Role::ListBoxOption)
                         .aria_label(row.label.clone())
+                        .when_some(path, |el, path| el.aria_description(path))
                         .aria_selected(row.active)
                         .aria_position_in_set(index);
                     let target_id = match surface {
-                        Surface::Menu => modal::Target::Desktop(self.tabs.epoch, target.slot),
-                        Surface::Sidebar => {
-                            modal::Target::Sidebar(self.sidebar.epoch(), target.slot)
-                        }
+                        Surface::Menu => modal::Target::Desktop(epoch, target.slot),
+                        Surface::Sidebar => modal::Target::Sidebar(epoch, target.slot),
                     };
                     let (host, hinted) = (cx.weak_entity(), choice.clone());
                     let face = face.tooltip(move |_, cx| {
                         let (host, choice) = (host.clone(), hinted.clone());
-                        cx.new(|_| RowHint { host, choice }).into()
+                        cx.new(|_| hint::RowHint { host, choice }).into()
                     });
                     self.guarded_action(
                         row.fill(face, p),
@@ -998,41 +1018,15 @@ impl Host {
                     row.fill(passive_face(face), p)
                 };
                 let pitch = height + if sidebar { ROW_GAP } else { 0. };
-                Some(div().w_full().h(px(pitch)).child(row).into_any_element())
+                let row = div()
+                    .relative()
+                    .w_full()
+                    .h(px(pitch))
+                    .child(row)
+                    .children(hint.map(|text| hint::key_hint(p, text, height)));
+                Some(row.into_any_element())
             })
             .collect()
-    }
-}
-
-/// The full name and path of a row, looked up each time the hint is drawn.
-struct RowHint {
-    host: WeakEntity<Host>,
-    choice: Choice,
-}
-
-impl Render for RowHint {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let text = self.host.upgrade().and_then(|host| {
-            let host = host.read(cx);
-            row_hint(&host.sessions, &host.tabs.recent, &self.choice)
-        });
-        div().children(text.map(|text| hint_face(crate::window_palette(window), text)))
-    }
-}
-
-/// Nothing once the tab has closed or the file has left the recent list.
-fn row_hint(sessions: &WindowSessions, recent: &[PathBuf], choice: &Choice) -> Option<String> {
-    match choice {
-        Choice::Tab(id) => current_hint(sessions, *id),
-        Choice::File(path) => {
-            let path = recent.iter().find(|known| known.as_path() == &**path)?;
-            let name = path.file_name().unwrap_or(path.as_os_str());
-            Some(format!(
-                "{}\n{}",
-                CloseRequest::native_label(name),
-                CloseRequest::native_label(path.as_os_str())
-            ))
-        }
     }
 }
 
@@ -1224,37 +1218,6 @@ mod tests {
             assert_eq!(empty.step(Filter, key, false), To(Filter));
         }
         assert_eq!(empty.step(Filter, "tab", true), To(Filter));
-    }
-
-    #[test]
-    fn a_row_hint_follows_its_own_file_and_ends_with_it() {
-        use pell_views::{presentation::Presenter, window::Screen};
-        let folder = |name: &str| ["home", name, "notes.md"].iter().collect::<PathBuf>();
-        let (first, second) = (folder("first"), folder("second"));
-        let choice = |path: &PathBuf| Choice::File(path.as_path().into());
-        let mut sessions = WindowSessions::new(Screen::Example(Presenter::untitled()));
-        let tab = Choice::Tab(sessions.active_id());
-
-        // Files with one name keep their own paths when the order changes.
-        let mut recent = vec![first.clone(), second.clone()];
-        for _ in 0..2 {
-            for path in [&first, &second] {
-                let hint = row_hint(&sessions, &recent, &choice(path)).expect("recent hint");
-                assert_eq!(hint, format!("notes.md\n{}", path.display()));
-            }
-            recent.reverse();
-        }
-        recent.retain(|path| *path != first);
-        assert_eq!(row_hint(&sessions, &recent, &choice(&first)), None);
-        assert!(row_hint(&sessions, &recent, &choice(&second)).is_some());
-
-        // A tab's hint reads the open document, whichever tab is active.
-        let draft = row_hint(&sessions, &recent, &tab).expect("draft hint");
-        assert!(draft.ends_with(text::NO_DESTINATION));
-        sessions.add(Screen::Example(Presenter::untitled()));
-        assert_eq!(row_hint(&sessions, &recent, &tab), Some(draft));
-        let unknown = Choice::Tab(OpenId::new());
-        assert_eq!(row_hint(&sessions, &recent, &unknown), None);
     }
 
     #[test]

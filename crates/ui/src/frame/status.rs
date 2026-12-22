@@ -109,6 +109,11 @@ pub(super) fn fit_metrics(required: f32, additions: [f32; 2], fits: impl Fn(f32)
     }
 }
 
+/// Wrapped text stays beside centered tools instead of pushing them aside.
+fn wrapped_text_width(lane: StatusLayout, widest: f32) -> f32 {
+    widest.min(lane.centered_width_limit - 2. * ROW_PAD).max(1.)
+}
+
 fn label_width(window: &Window, text: SharedString, run: TextRun) -> f32 {
     text_width(window, text, run, LABEL_SIZE)
 }
@@ -318,11 +323,7 @@ pub(super) fn layout(
     let Some(lane) = lane.status else {
         return (lane, None);
     };
-    let fits = |row| {
-        let room = row + 2. * ISLAND_INSET;
-        row <= lane.document_width_limit
-            && (lane.stacked || placement::fits_inline(width, HISTORY_WIDTH, room))
-    };
+    let fits = |row| row <= lane.centered_width_limit;
     let inline = fits(required);
     let document = metric_labels(metrics.document);
     let additions =
@@ -335,12 +336,11 @@ pub(super) fn layout(
             LINE_HEIGHT,
         )
     } else {
-        let text_width = (lane.document_width_limit - 2. * ROW_PAD).max(1.);
-        let widest = feedback_width.max(notice_width).min(text_width);
-        let height = label_height(window, feedback.into(), feedback_run, widest.max(1.))
-            + label_height(window, notice.into(), notice_run, widest.max(1.));
+        let text_width = wrapped_text_width(lane, feedback_width.max(notice_width));
+        let height = label_height(window, feedback.into(), feedback_run, text_width)
+            + label_height(window, notice.into(), notice_run, text_width);
         (
-            (widest + 2. * ROW_PAD).min(lane.document_width_limit),
+            (text_width + 2. * ROW_PAD).min(lane.document_width_limit),
             height.into(),
         )
     };
@@ -412,15 +412,16 @@ pub(super) fn layout(
             el.whitespace_nowrap().items_center().gap(px(LABEL_GAP))
         })
         .when(!inline, |el| el.flex_col().items_end().text_right())
-        .child(feedback)
-        .when(inline, |el| el.child(sep()))
-        .child(div().max_w_full().child(gpui::text!(id = "notice", notice)))
+        // Counts lead and collapse first. The disclosure keeps the trailing edge.
         .children(
             document
                 .into_iter()
                 .take(metric_count)
-                .flat_map(|label| [sep(), div().text_color(rgb(p.quiet)).child(label)]),
-        );
+                .flat_map(|label| [div().text_color(rgb(p.quiet)).child(label), sep()]),
+        )
+        .child(feedback)
+        .when(inline, |el| el.child(sep()))
+        .child(div().max_w_full().child(gpui::text!(id = "notice", notice)));
     let shell = status_shell(p)
         .absolute()
         .left(px(bounds.shell.left))
@@ -625,6 +626,28 @@ mod tests {
         stacked.apply_clearance(&mut insets);
         assert_eq!(insets.end, shell.bottom + shell.height + CLEAR);
         assert_eq!(insets.below, insets.end);
+    }
+
+    #[test]
+    fn long_feedback_wraps_without_moving_history() {
+        for source in [true, false] {
+            for width in [430., 740.25, 1080.] {
+                let place = |row| {
+                    let layout = lower(width, row, None, source, false);
+                    let status = layout.status.expect("document status");
+                    (layout.tools.expect("history"), status)
+                };
+                let (history, _) = place(60.);
+                let (_, lane) = place(width);
+                let text = wrapped_text_width(lane, 900.);
+                // Even at 430 px the resting limit fits on one line.
+                assert!(text >= 134., "{width}");
+                assert_eq!(wrapped_text_width(lane, 80.), 80.);
+                let (moved, status) = place(text + 2. * ROW_PAD);
+                assert_eq!(moved, history);
+                assert!(history.left + history.width + 10. <= status.shell.left);
+            }
+        }
     }
 
     #[test]

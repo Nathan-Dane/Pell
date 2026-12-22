@@ -68,6 +68,9 @@ pub struct StatusLayout {
     pub document: LowerBounds,
     /// Width available to fit document items before anchoring the tools.
     pub document_width_limit: f32,
+    /// Largest document row that leaves inline tools centered in the pane.
+    /// Equals `document_width_limit` when the tools are absent or stacked.
+    pub centered_width_limit: f32,
     /// The allocated row can be narrower than the measured selection details.
     pub selection: Option<LowerBounds>,
     pub stacked: bool,
@@ -126,6 +129,11 @@ pub fn lower(input: LowerInput) -> LowerLayout {
         }
         let padding = ISLAND_INSET.min(status_width_limit / 2.);
         let document_width_limit = (status_width_limit - STATUS_PADDING).max(0.);
+        let centered_width_limit = if stacked || tools.is_none() {
+            document_width_limit
+        } else {
+            ((width - tools_width) / 2. - gap - STATUS_PADDING).clamp(0., document_width_limit)
+        };
         let document_width = status.document_width.min(document_width_limit);
         let document_shell_width = document_width + 2. * padding;
 
@@ -183,6 +191,7 @@ pub fn lower(input: LowerInput) -> LowerLayout {
             },
             document,
             document_width_limit,
+            centered_width_limit,
             selection,
             stacked,
         })
@@ -307,6 +316,41 @@ mod tests {
                 203.75
             );
         }
+    }
+
+    #[test]
+    fn rows_within_the_centered_limit_never_move_the_tools() {
+        for side in [StatusSide::Left, StatusSide::Right] {
+            let mut input = input(760.5, side, SelectionKind::Text);
+            input.left_inset = 100.25;
+            input.right_inset = 40.25;
+            input.tools_width = 74.;
+            let mut place = |document_width| {
+                input
+                    .status
+                    .as_mut()
+                    .expect("fixture configures status")
+                    .document_width = document_width;
+                let layout = lower(input);
+                (
+                    layout.tools.expect("fixture has room for tools").left,
+                    layout.status.expect("fixture has room for status"),
+                )
+            };
+            let (centered, status) = place(40.);
+            // The pane's center, not the client's.
+            assert_eq!(centered + 37., (100.25 + 720.25) / 2.);
+            let limit = status.centered_width_limit;
+            assert_eq!(limit, 241.);
+            assert_eq!(place(limit).0, centered);
+            assert_eq!((place(limit + 1.).0 - centered).abs(), 1.);
+        }
+
+        let stacked = lower(input(430., StatusSide::Right, SelectionKind::Text))
+            .status
+            .expect("fixture has room for status");
+        assert!(stacked.stacked);
+        assert_eq!(stacked.centered_width_limit, stacked.document_width_limit);
     }
 
     #[test]

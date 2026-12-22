@@ -225,6 +225,16 @@ pub mod file {
         let unit = if hidden == 1 { "tab" } else { "tabs" };
         format!("{hidden} more {unit}")
     }
+    pub const FILTER_TABS: &str = "Filter tabs by name or folder";
+    pub const NO_MATCHING_TABS: &str = "No matching tabs";
+    pub fn listed_tabs(count: usize) -> String {
+        let unit = if count == 1 { "tab" } else { "tabs" };
+        format!("{count} {unit} listed")
+    }
+    /// Separates tabs whose names and locations are identical.
+    pub fn tab_position(position: usize) -> String {
+        format!("tab {position}")
+    }
     pub const SAVE_CURRENT: &str = "Save";
     pub const SAVE: &str = "Save As…";
     pub const OPENING: &str = "Opening…";

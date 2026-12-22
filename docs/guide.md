@@ -10,12 +10,20 @@ Start typing in the blank note. Its name appears in a tab at the top of the
 window, even when it is the only one. A dot marks unsaved edits. Use **+** after
 the tabs to create another note or open a file. Choose **Files** at the left to
 return to an open tab. When tabs run out of room, the arrow beside **+** opens
-the same list. It counts the hidden tabs if there is space beside the title.
+a list of every open tab below it. It counts the hidden tabs if there is space
+beside the title.
 Each tab keeps its own place, selection and edit history. When two files share
 a name, their tabs include the parent folder where available. Hover over a tab
 for its full name and path. An unsaved draft shows **No saved destination**.
 Opening the same recognized file again activates its tab. Closing the only tab
 closes the window.
+
+Type in either list to filter open tabs. Every word must appear in the name or
+the folder shown beside it. This does not search the text of your notes. Files
+with the same name show enough of their path to tell them apart, and matching
+drafts show their tab position. Press Enter to choose the highlighted tab, or
+use the arrow keys to pick another. Tab moves past the list. Escape closes it
+and returns to the button you used, or to the note if that button is gone.
 
 The **File** icon at the right shows the current name, folder and save state,
 followed by Save, Save As, **File details** and Close tab. Details shows the full

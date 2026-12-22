@@ -49,6 +49,14 @@ pub struct DocumentHeader {
     pub file: Option<Bounds>,
 }
 
+impl DocumentHeader {
+    /// Leading edge of the overflow control while tabs are hidden.
+    pub fn overflow_start(&self) -> Option<f32> {
+        self.overflow
+            .map(|overflow| self.plus.start - GAP - overflow.width)
+    }
+}
+
 /// Center the strip in the client. Shift it only to keep a draggable gap
 /// beside Files and File, then shorten tabs. The overflow count goes
 /// before the active title does. Plus never folds away.
@@ -230,9 +238,13 @@ mod tests {
                 })
             );
             assert_eq!((header.strip.start, header.strip.end), (54., 238.75));
+            // Its menu starts under the control, after the active tab.
+            let after_tab = 54. + ISLAND_INSET + active + GAP;
+            assert_eq!(header.overflow_start(), Some(after_tab));
         }
         let wide = fit_counted(1080., 100., 14., &[180., 180.], 42.);
         assert_eq!(wide.overflow, None);
+        assert_eq!(wide.overflow_start(), None);
     }
 
     #[test]

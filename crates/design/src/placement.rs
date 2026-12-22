@@ -4,6 +4,7 @@ use crate::{CONTROL_HEIGHT, ISLAND_INSET};
 
 pub mod menu;
 pub mod panels;
+pub mod ruler;
 pub mod shell;
 pub mod sidebar;
 pub mod workspace;

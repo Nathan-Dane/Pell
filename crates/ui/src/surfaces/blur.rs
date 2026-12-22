@@ -51,7 +51,7 @@ impl Blur {
     pub(crate) fn render<'a>(
         &mut self,
         island: Bounds<Pixels>,
-        viewport: crate::viewport::PaintArea,
+        viewport: Bounds<Pixels>,
         scale: f32,
         paper: u32,
         fill: Color,
@@ -71,13 +71,12 @@ impl Blur {
         }
         let Some(mut grid) = Grid::new(
             island.map(f32::from),
-            viewport.bounds.map(f32::from),
+            viewport.map(f32::from),
             paper,
             backdrop.blur,
         ) else {
             return Output::Opaque;
         };
-        grid.clip_caption(viewport);
         if grid.clip.is_empty() {
             return Output::Clear;
         }
@@ -124,7 +123,7 @@ impl Limits {
                 return base;
             }
             let x = moved * self.gain / room;
-            (base + room * x / (1. + x.powi(4)).powf(0.25)).clamp(low, high)
+            (base + room * x / (1. + x.powi(4)).sqrt().sqrt()).clamp(low, high)
         })
     }
 }
@@ -184,15 +183,20 @@ impl Axis {
         start.min(self.padded())..end.min(self.padded())
     }
 
-    fn filter(&self, pixels: &[Rgb], stride: usize) -> Rgb {
-        let mut sum = [0.; 3];
-        for (i, weight) in self.weights.iter().enumerate() {
-            let p = pixels[i * stride];
-            for c in 0..3 {
-                sum[c] += p[c] * weight;
+    /// Add every weighted sample to a whole row of output at once, so that the
+    /// compiler can vectorize it. Sample `i` starts `i * stride` pixels later.
+    fn filter(&self, pixels: &[Rgb], stride: usize, row: &mut [Rgb]) {
+        row.fill([0.; 3]);
+        for (i, &weight) in self.weights.iter().enumerate() {
+            let samples = &pixels[i * stride..][..row.len()];
+            for (sum, p) in row
+                .as_flattened_mut()
+                .iter_mut()
+                .zip(samples.as_flattened())
+            {
+                *sum += p * weight;
             }
         }
-        sum
     }
 }
 
@@ -200,7 +204,6 @@ struct Grid {
     x: Axis,
     y: Axis,
     clip: Bounds<f32>,
-    regions: [Bounds<f32>; 2],
     paper: Rgb,
     pixels: Vec<Rgb>,
     remaining: usize,
@@ -231,7 +234,6 @@ impl Grid {
             x,
             y,
             clip,
-            regions: [clip, Bounds::default()],
             paper: channels(paper),
             pixels: vec![channels(paper); cells],
             remaining: 64_000,
@@ -239,29 +241,13 @@ impl Grid {
         })
     }
 
-    fn clip_caption(&mut self, viewport: crate::viewport::PaintArea) {
-        // Keep a single paint pass unless this padded tile actually
-        // reaches the excluded corner.
-        let [below, beside] = viewport.regions;
-        if self.clip.top() < f32::from(below.top())
-            && (beside.is_empty() || self.clip.left() < f32::from(beside.left()))
-        {
-            self.regions = viewport
-                .regions
-                .map(|region| self.clip.intersect(&region.map(f32::from)));
-        }
-    }
-
     fn cost(&self, bounds: Bounds<f32>) -> usize {
-        self.regions
-            .iter()
-            .map(|region| region.intersect(&bounds))
-            .filter(|part| !part.is_empty())
-            .map(|part| {
-                self.x.cells(part.left(), part.right()).len()
-                    * self.y.cells(part.top(), part.bottom()).len()
-            })
-            .sum()
+        let part = self.clip.intersect(&bounds);
+        if part.is_empty() {
+            return 0;
+        }
+        self.x.cells(part.left(), part.right()).len()
+            * self.y.cells(part.top(), part.bottom()).len()
     }
 
     fn rect(&mut self, bounds: Bounds<f32>, color: Color) -> Option<()> {
@@ -279,19 +265,7 @@ impl Grid {
         bounds: Bounds<f32>,
         sample: impl Fn(Bounds<f32>) -> (Rgb, f32),
     ) -> Option<()> {
-        for region in self.regions {
-            if region.intersects(&bounds) {
-                self.paint_part(region.intersect(&bounds), &sample)?;
-            }
-        }
-        Some(())
-    }
-
-    fn paint_part(
-        &mut self,
-        bounds: Bounds<f32>,
-        sample: &impl Fn(Bounds<f32>) -> (Rgb, f32),
-    ) -> Option<()> {
+        let bounds = self.clip.intersect(&bounds);
         if bounds.is_empty() {
             return Some(());
         }
@@ -327,16 +301,21 @@ impl Grid {
         }
         let width = self.x.count;
         let height = self.y.count;
-        let mut rows = Vec::with_capacity(width * self.y.padded());
-        for row in self.pixels.chunks_exact(self.x.padded()) {
-            for x in 0..width {
-                rows.push(self.x.filter(&row[x..], 1));
-            }
+        let mut rows = vec![[0.; 3]; width * self.y.padded()];
+        for (row, out) in self
+            .pixels
+            .chunks_exact(self.x.padded())
+            .zip(rows.chunks_exact_mut(width))
+        {
+            self.x.filter(row, 1, out);
         }
         let mut bgra = Vec::with_capacity(width * height * 4);
-        for i in 0..width * height {
-            let p = self.y.filter(&rows[i..], width);
-            bgra.extend(tint(p, self.paper, fill, backdrop.saturation, limits));
+        let mut line = vec![[0.; 3]; width];
+        for y in 0..height {
+            self.y.filter(&rows[y * width..], width, &mut line);
+            for &p in &line {
+                bgra.extend(tint(p, self.paper, fill, backdrop.saturation, limits));
+            }
         }
         Output::Image {
             width: width as u32,

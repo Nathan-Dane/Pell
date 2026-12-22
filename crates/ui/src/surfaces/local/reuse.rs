@@ -5,7 +5,7 @@
 //! one. At the first difference the earlier requests run again, so the shared
 //! limits admit exactly what they would have admitted without reuse.
 use super::{Blur, Images, Ink, Output, Source};
-use crate::{surfaces::blur::Limits, viewport::PaintArea};
+use crate::surfaces::blur::Limits;
 use gpui::{Bounds, LineLayout, Pixels, Point, RenderImage};
 use pell_design::appearance::{Backdrop, Color};
 use std::sync::{Arc, Weak};
@@ -79,7 +79,7 @@ impl Mark {
 }
 
 struct Identity {
-    clip: PaintArea,
+    clip: Bounds<Pixels>,
     scale: f32,
     marks: Vec<Mark>,
 }
@@ -94,8 +94,7 @@ impl Identity {
     }
 
     fn matches(&self, source: &Source) -> bool {
-        self.clip.bounds == source.clip.bounds
-            && self.clip.regions == source.clip.regions
+        self.clip == source.clip
             && self.scale == source.scale
             && self.marks.len() == source.ink.len()
             && self

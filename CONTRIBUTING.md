@@ -284,12 +284,13 @@ between reads. These checks cannot detect every concurrent edit.
 On macOS put a high-contrast pattern behind the desktop window. Compare light
 and dark appearances. The background should look softly tinted, with no sharp
 detail from the pattern. macOS determines the blur strength. Scroll text
-behind the traffic lights and menus. It should stay hidden there. Check for
+behind the traffic lights. It should fade as it gets close, with no edge or
+rectangle, also in an inactive window. Check for
 one continuous tint behind the window buttons, including over a bright
-backdrop. Scroll a selection and a read-only listing past that corner. Check
-the adjacent text for a doubled seam, try the native buttons and drag the
-window. In gallery Note, scroll a task into the caption band and check that
-clicking its previous position cannot toggle it while hidden. In the
+backdrop. Scroll a selection and a read-only listing past that corner. Try
+the native buttons and drag the
+window. In gallery Note, scroll a task behind the buttons and check that
+clicking between them cannot toggle it. In the
 `--workspace` gallery at 430 × 390, choose Large and scroll about 75 points.
 Check that no text appears behind the traffic lights. In the
 editable text view, scroll a selection, ordinary text and emoji under the
@@ -301,6 +302,12 @@ Open Files as a sheet over text, then let it fill a window of about
 1920 × 1080. Look for soft color behind sharp names, and open Sort to check
 that the face does not change. Dock Files over a bright and a dark backdrop.
 Check for a faint tint, an even face and a shadow only outside its edge.
+With Files docked, type a line longer than the window and scroll it sideways.
+Sharp text should show in the margin around Files and soft shapes behind it,
+also while you resize it. A press in that margin should do nothing, and
+scrolling there should move the text. Press Home and End and compose with an
+input method. The caret and candidates should stay beside Files. Open **+** and
+check that no sharp text shows through Files. Repeat with a read-only listing.
 Open a close decision on an edited note. Check the dimmed document, opaque
 dialog and text alignment, then cancel and keep typing.
 

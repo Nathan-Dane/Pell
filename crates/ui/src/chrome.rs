@@ -4,7 +4,7 @@ use super::{
     frame::{GROUP, TOP},
     surfaces,
 };
-use gpui::{Div, MouseButton, Pixels, Stateful, Window, div, prelude::*, px};
+use gpui::{Bounds, Div, MouseButton, Pixels, Stateful, Window, div, prelude::*, px};
 use pell_design::appearance::SurfaceRole;
 use pell_design::placement::{self, shell};
 use pell_platform::Caption;
@@ -227,6 +227,17 @@ impl Chrome {
         ]
         .into_iter()
         .filter(|(left, top, right, bottom)| left < right && top < bottom)
+    }
+
+    /// Where macOS draws its window buttons, or none when they are elsewhere.
+    pub(super) fn lights(caption: Caption, width: Pixels) -> Option<Bounds<Pixels>> {
+        let edge = px(placement::header(width.into()).edge);
+        (caption == Caption::TrafficLights).then(|| {
+            Bounds::new(
+                gpui::point(edge, px(HEIGHT / 2. - 8.)),
+                gpui::size(px(LIGHTS), px(16.)),
+            )
+        })
     }
 
     pub(super) fn layout(caption: Caption, width: Pixels) -> Self {

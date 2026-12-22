@@ -563,9 +563,12 @@ This approximates the unseen window background under ink without sampling
 the screen. Blank areas under islands use Design’s protected translucent tint.
 The Files sheet and full sidebar use the same layer with their own tint and
 limits. Their face sits beside the panel, outside its clip, and blank areas are
-opaque. Large surfaces are sampled more coarsely within the same work limits. A
-dock has no editor content behind it. It paints a translucent tint over the
-window's own and clips its shadow to the outside.
+opaque. Large surfaces are sampled more coarsely within the same work limits.
+`Layer::dock` chooses a dock's face while it paints. Without text in reach it is
+a translucent tint over the window's own, with its shadow clipped to the outside.
+Text scrolled beneath it is filtered like an island's. When the filter is
+unavailable the dock turns opaque only if the document is scrolled sideways, so
+sharp text never shows through it.
 Missing, partial, replayed or over-budget input uses opaque faces. Only the
 full-opacity desktop text path participates. Menus, dialog cards and Windows
 caption masks stay opaque. The gallery and other platforms keep an opaque window.
@@ -603,12 +606,15 @@ native caption targets above every screen, including confirmation dialogs.
 
 A log, table or code view can supply a different renderer in that same slot.
 `Host::document_pane` gives the document's horizontal bounds in the window.
-It fills the client until the Files sidebar docks. A sheet does not change it. `viewport::in_pane` clips the renderer,
-history, status and notices to those bounds and is the only place that adds the
-offset. Size its children from the pane width and place them from its left edge.
-The editor reads its canvas bounds, which already include the offset, for paint,
-hit testing, accessible positions and input coordinates. The header, menus,
-decisions and native caption exclusions use window coordinates. Only the tab
+It fills the client until the Files sidebar docks. A sheet does not change it.
+`viewport::in_pane` clips history, status and notices to those bounds and adds
+their offset. Size its children from the pane width and place them from its left
+edge. The renderer always spans the window. `viewport::beneath_dock` mounts it and
+keeps presses out of the margin around a dock, while `Insets::leading` moves its
+content clear of the dock. The editor paints across its whole canvas, but reveals
+the caret, answers presses and reports accessible and input positions only in
+`Layout::content_bounds`, beside the dock. The header, menus, decisions and native
+caption exclusions use window coordinates. Only the tab
 strip follows the pane, by centering on it.
 
 Include overlay clearance in the scroll extent so the first and
@@ -617,11 +623,12 @@ bytes, history and command validation in the existing session layers.
 
 ### Native caption overlays
 
-The kit mounts every renderer across its pane. On macOS a transparent hit
-shield leaves the root tint continuous behind the traffic lights. Editor
-paint, local filtering and inspection text use disjoint regions below and
-beside the buttons. The gallery Note page clips both task hits and paint
-below the caption when the page overlaps it. The opaque workspace gallery
+The kit mounts every renderer across the window. On macOS a transparent hit
+shield leaves the root tint continuous behind the traffic lights and keeps
+presses from whatever scrolls there. No renderer clips itself around the
+buttons. `viewport::ButtonFade` dims each editor glyph by its distance from
+them. Color emoji, inspection and the gallery Note page pass behind at full
+strength. The opaque workspace gallery
 uses its own scroller and retains a filled shield behind the buttons.
 Scroll geometry stays unchanged.
 On Windows the platform asks AppWindow to extend the client and draws no buttons.

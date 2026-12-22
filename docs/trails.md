@@ -396,10 +396,12 @@ and handles input. Platform supplies native capabilities.
    [platform](../crates/platform/src/lib.rs) to the
    [Windows bridge](../crates/platform/windows/src/lib.rs).
    If text, history, status or notices drift apart sideways, check that
-   `document_pane` supplied the width and that only `in_pane` added the offset.
+   `document_pane` supplied the width, that `in_pane` moved the controls and that
+   `Insets::leading` moved the text by the same amount.
    Run `cargo test --locked -p pell-ui --lib` with the `docked` filter to place
    the same controls in full and offset panes. Then use `shift_once`, which
-   compares editor layouts of equal width at different origins.
+   compares editor layouts with and without a dock, and `beneath_a_dock` for
+   scrolling, presses and the caret.
 2. For caret or row drift follow [layout](../crates/ui/src/editor/layout.rs)
    through [splice](../crates/ui/src/editor/layout/splice.rs),
    [row blocks](../crates/ui/src/editor/layout/blocks.rs) and
@@ -421,12 +423,13 @@ through the [host](../crates/ui/src/lib.rs) to [surface recipes](../crates/ui/sr
 Check `cargo test --locked -p pell-platform --lib materials` for preference
 changes and `cargo test --locked -p pell-ui --lib only_the_window_root` for
 the tint and opaque masks. For macOS traffic lights compare the transparent
-[hit shield](../crates/ui/src/chrome.rs) with the [paint regions](../crates/ui/src/viewport.rs).
-Run `cargo test --locked -p pell-ui --lib traffic_light`. For the editor islands follow [live paint](../crates/ui/src/editor/layout.rs)
+[hit shield](../crates/ui/src/chrome.rs) with `ButtonFade` in the
+[viewport](../crates/ui/src/viewport.rs), which dims text near them.
+Run `cargo test --locked -p pell-ui --lib window_buttons` and `traffic_light`. For the editor islands follow [live paint](../crates/ui/src/editor/layout.rs)
 through [local surfaces](../crates/ui/src/surfaces/local.rs) to the
 [filter](../crates/ui/src/surfaces/blur.rs) and [glyph admission](../crates/ui/src/surfaces/blur/glyph/cache.rs).
 The Files sheet takes its face from `Layer::backdrop` there and a dock from
-`docked_backdrop` in the surface recipes. Both are chosen in `sidebar_layer` in
+`Layer::dock`, which also decides when it can show the window's own blur. Both are chosen in `sidebar_layer` in
 the [sidebar](../crates/ui/src/sidebar.rs). For their contrast run
 `cargo test --locked -p pell-design appearance`.
 Run `cargo test --locked -p pell-ui --lib surfaces::` for paint order, coverage,

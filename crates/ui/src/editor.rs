@@ -140,6 +140,11 @@ impl Editor {
         self.drag = None;
     }
 
+    /// Whether the last painted text was scrolled away from its left edge.
+    pub(super) fn scrolled_sideways(&self) -> bool {
+        self.displayed_offset.x > px(0.)
+    }
+
     pub(super) fn reveal(&mut self) {
         self.track_caret = true;
     }

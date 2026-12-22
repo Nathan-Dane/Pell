@@ -297,11 +297,11 @@ impl Theme {
     }
 
     /// Ease each blurred sRGB pixel into these bounds before painting the
-    /// surface tint. Only islands and the Files sheet float over the editor.
+    /// surface tint. Only islands and Files float over the editor.
     /// Use the opaque surface when local filtering is unavailable.
     pub fn local_surface(self, role: SurfaceRole) -> Option<LocalSurface> {
         use ColorScheme::{Dark, Light};
-        use SurfaceRole::{Island, SpaceSheet};
+        use SurfaceRole::{Island, Space, SpaceSheet};
 
         if self.borders == BorderPolicy::HighContrast {
             return None;
@@ -312,23 +312,27 @@ impl Theme {
         // tint lets more of it through. The dark tint is brighter by as much as
         // it is thinner, which keeps the resting face. Blue adds little
         // luminance, so a dark selection keeps its hue up to a higher limit.
+        // A dock filters like an island and keeps the tint it has over the window.
+        // That is thinner than the sheet's, so its light face needs a higher floor.
         let tint = |alpha| Color::new(self.surface_recipe(role, true).fill.rgb, alpha);
         let (fill, blur, min_rgb, max_rgb) = match (self.scheme, role) {
             (Light, Island) => (Color::new(0xffffff, 0.64), 10., [168; 3], [255; 3]),
             (Dark, Island) => (Color::new(0x3c4451, 0.60), 10., [0; 3], [68, 78, 118]),
+            (Light, Space) => (self.blurred_surface(role).fill, 10., [219; 3], [255; 3]),
+            (Dark, Space) => (self.blurred_surface(role).fill, 10., [0; 3], [82, 82, 88]),
             (Light, SpaceSheet) => (tint(0.70), 20., [195; 3], [255; 3]),
             (Dark, SpaceSheet) => (tint(0.80), 20., [0; 3], [82, 82, 88]),
             _ => return None,
         };
-        // Prose covers about a tenth of its paper. Strengthen it under islands,
-        // so that it stands out from the gap between two paragraphs.
-        let ink_gain = if role == Island { 1.5 } else { 1. };
+        // Prose covers about a tenth of its paper. Strengthen it under islands and
+        // a dock, so that it stands out from the gap between two paragraphs.
+        let ink_gain = if role == SpaceSheet { 1. } else { 1.5 };
         let mut recipe = self.surface_recipe(role, true);
         recipe.fill = fill;
         recipe.backdrop.as_mut()?.blur = blur;
         let clear = match role {
             Island => self.blurred_surface(Island).fill,
-            // A sheet covers most of the window. Blank paper beneath it looks
+            // Files covers much of the window. Blank paper beneath it looks
             // the same as the filter's own blank areas.
             _ => recipe.fill.over(self.palette().paper),
         };

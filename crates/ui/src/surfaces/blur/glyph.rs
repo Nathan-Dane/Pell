@@ -39,7 +39,7 @@ impl Budget {
             // The editor does not wrap, so a paragraph is one long row that
             // mostly lies outside the window. Passing over a glyph costs about
             // a nanosecond. Only those near a surface count as visits.
-            scan: 2 * 1024 * 1024,
+            scan: 4 * 1024 * 1024,
             visits: 16_384,
             // Admission is all or nothing, so text with more distinct glyphs
             // than this never warms the cache and its island stays opaque.

@@ -175,10 +175,12 @@ impl Host {
         let mount = |listing: Stateful<Div>| {
             viewport::mount(
                 root,
-                viewport::in_pane(pane, listing)
-                    .children((!sheet).then_some(notice))
-                    .children(tools.filter(|_| !sheet))
-                    .children(file_notices),
+                viewport::beneath_dock(pane, listing).child(
+                    viewport::in_pane(pane)
+                        .children((!sheet).then_some(notice))
+                        .children(tools.filter(|_| !sheet))
+                        .children(file_notices),
+                ),
             )
         };
         let focus = &self.buttons[&LISTING];
@@ -203,7 +205,7 @@ impl Host {
             )
             .top(px(insets.start - FOCUS_BORDER))
             .bottom(px(insets.end - FOCUS_BORDER))
-            .left(px(INSPECTION.side - FOCUS_BORDER))
+            .left(px(pane.start + INSPECTION.side - FOCUS_BORDER))
             .right(px(INSPECTION.side - FOCUS_BORDER))
         };
         if view.spans.is_empty() {
@@ -274,8 +276,9 @@ impl Host {
             .min_w(px(0.))
             .overflow_scroll()
             .track_scroll(&self.scroll)
-            // Clearance travels with the listing while the clip stays at the pane edges.
-            .px(px(insets.side))
+            // Clearance travels with the listing while the clip stays at the window edges.
+            .pl(px(pane.start + insets.side))
+            .pr(px(insets.side))
             .pt(px(insets.start))
             .pb(px(insets.end))
             .flex()
@@ -288,11 +291,11 @@ impl Host {
                         .pb_2()
                         .text_size(px(pell_design::LABEL_SIZE))
                         .text_color(rgb(p.quiet))
-                        .child(viewport::listing_text(if sheet {
+                        .child(if sheet {
                             gpui::Text::new_inaccessible(label.into())
                         } else {
                             gpui::text!(label)
-                        })),
+                        }),
                 )
             })
             .child(
@@ -301,11 +304,11 @@ impl Host {
                     .when(hex, |el| el.font_family(HEX_FONT))
                     .whitespace_nowrap()
                     .line_height(px(pell_design::SOURCE_LINE_HEIGHT))
-                    .child(viewport::listing_text(if sheet {
+                    .child(if sheet {
                         gpui::Text::new_inaccessible(body.into())
                     } else {
                         gpui::text!(body)
-                    })),
+                    }),
             );
         mount(
             listing

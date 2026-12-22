@@ -4,7 +4,7 @@ use super::{
 use crate::Palette;
 use crate::frame::{CLEAR, passive_clearance};
 use crate::surfaces::{Layer, Source};
-use crate::viewport;
+use crate::viewport::{self, ButtonFade};
 use gpui::{
     App, Bounds, ContentMask, DecorationRun, LineLayout, Pixels, Point, TextAlign, TextRun, Window,
     fill, font, point, px, rgb, size,
@@ -108,11 +108,50 @@ fn row_decoration(source: SourceRow, ink: u32) -> DecorationRun {
     }
 }
 
+/// Split a row's style where its glyphs dim beside the window buttons. The
+/// filter still receives full ink, which it cannot tell apart after blurring.
+fn faded(
+    style: DecorationRun,
+    line: &LineLayout,
+    origin: Point<Pixels>,
+    height: Pixels,
+    fade: ButtonFade,
+) -> Vec<DecorationRun> {
+    if !fade.reaches(origin.y, origin.y + height) {
+        return vec![style];
+    }
+    let at = |opacity: f32, len: u32| DecorationRun {
+        len,
+        color: style.color.opacity(opacity),
+        ..style.clone()
+    };
+    let y = origin.y + height * 0.5;
+    let half = line.font_size * 0.3;
+    let (mut runs, mut start, mut opacity) = (Vec::new(), 0, 1.);
+    for glyph in line.runs.iter().flat_map(|run| &run.glyphs) {
+        let next = fade.opacity(point(origin.x + glyph.position.x + half, y));
+        let index = (glyph.index as u32).min(style.len);
+        if next != opacity && index >= start {
+            if index > start {
+                runs.push(at(opacity, index - start));
+            }
+            (start, opacity) = (index, next);
+        }
+    }
+    runs.push(at(opacity, style.len - start));
+    runs
+}
+
 pub(super) fn clamp_offset(offset: Point<Pixels>, maximum: Point<Pixels>) -> Point<Pixels> {
     point(
         offset.x.clamp(px(0.), maximum.x),
         offset.y.clamp(px(0.), maximum.y),
     )
+}
+
+fn clear_of_dock(bounds: Bounds<Pixels>, insets: Insets) -> Bounds<Pixels> {
+    let left = (bounds.left() + insets.leading).min(bounds.right());
+    Bounds::from_corners(point(left, bounds.top()), bounds.bottom_right())
 }
 
 fn scroll_limit(
@@ -485,7 +524,7 @@ impl Layout {
         layout.offset = scroll_position(
             layout.offset,
             layout.maximum,
-            bounds,
+            layout.content_bounds(),
             insets,
             caret,
             layout.height,
@@ -522,7 +561,13 @@ impl Layout {
         rows: Rc<RowMetrics>,
     ) -> Self {
         let height = line_height(input.viewport().zoom);
-        let maximum = scroll_limit(bounds, insets, rows.width, rows.len(), height);
+        let maximum = scroll_limit(
+            clear_of_dock(bounds, insets),
+            insets,
+            rows.width,
+            rows.len(),
+            height,
+        );
         let hint = rows
             .is_blank(input)
             .then(|| row_style(input, palette.quiet, START_WRITING.len()));
@@ -582,7 +627,7 @@ impl Layout {
     fn origin(&self, row: usize) -> Point<Pixels> {
         self.bounds.origin - self.offset
             + point(
-                self.insets.side,
+                self.insets.leading + self.insets.side,
                 self.insets.start + self.height * row as f32,
             )
     }
@@ -609,7 +654,7 @@ impl Layout {
     }
 
     pub fn hit(&self, pos: Point<Pixels>) -> Option<usize> {
-        self.bounds.localize(&pos)?;
+        self.content_bounds().localize(&pos)?;
         Some(self.drag_hit(pos))
     }
 
@@ -619,14 +664,17 @@ impl Layout {
         let index = ((pos.y - first_top) / self.height) as usize;
         let first = visible.start.min(self.rows.len() - 1);
         let last = visible.end.saturating_sub(1).max(first);
+        let visible = self.content_bounds();
         self.closest(
             index.clamp(first, last),
-            pos.x.clamp(self.bounds.left(), self.bounds.right()),
+            pos.x.clamp(visible.left(), visible.right()),
         )
     }
 
+    /// The part of the canvas beside a dock. Text is painted beyond it, but
+    /// reveals, answers presses and reports its position only within it.
     pub(super) fn content_bounds(&self) -> Bounds<Pixels> {
-        self.bounds
+        clear_of_dock(self.bounds, self.insets)
     }
 
     pub fn vertical(
@@ -754,18 +802,9 @@ impl Layout {
                 bounds: self.bounds,
             }),
             |window| {
-                let area = viewport::PaintArea::current(window);
-                // Record one ordered stream. The local filter uses the same
-                // two regions, even if a glyph straddles the caption edge.
-                let mut source = layer.record(area, window.scale_factor());
-                let mut record = Some(&mut source);
-                area.paint(window, |window| {
-                    if let Some(target) = record.take() {
-                        self.paint_live(input, active, target, window, cx);
-                    } else {
-                        self.paint_live(input, active, &mut None, window, cx);
-                    }
-                });
+                let clip = window.content_mask().bounds;
+                let mut source = layer.record(clip, window.scale_factor());
+                self.paint_live(input, active, &mut source, window, cx);
                 source
             },
         )
@@ -865,6 +904,7 @@ impl Layout {
         cx: &mut App,
     ) {
         let shift = point(px(0.), clearance);
+        let fade = ButtonFade::current(window);
         let bottom = window.content_mask().bounds.bottom();
         if let Some((font_size, run)) = &self.hint
             && self.origin(0).y + clearance < bottom
@@ -884,7 +924,6 @@ impl Layout {
         }
         for i in self.paint_rows(clearance) {
             let origin = self.origin(i) + shift;
-            // The second mask only needs the few rows beside the buttons.
             if origin.y >= bottom {
                 break;
             }
@@ -898,7 +937,13 @@ impl Layout {
                     self.height,
                     TextAlign::Left,
                     None,
-                    &[row_decoration(row.source, self.palette.ink)],
+                    &faded(
+                        row_decoration(row.source, self.palette.ink),
+                        row.line,
+                        origin,
+                        self.height,
+                        fade,
+                    ),
                     window,
                     cx,
                 )
@@ -913,10 +958,8 @@ impl Layout {
         );
         let bounds = self.bounds.intersect(&shifted);
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            viewport::PaintArea::current(window).paint(window, |window| {
-                self.paint_text(self.paint_clearance, None, window, cx);
-                self.paint_scroll_thumb(None, window);
-            });
+            self.paint_text(self.paint_clearance, None, window, cx);
+            self.paint_scroll_thumb(None, window);
         });
     }
 }
@@ -962,6 +1005,44 @@ mod tests {
                 assert_eq!(decoration.underline, run.underline);
                 assert_eq!(decoration.strikethrough, run.strikethrough);
             }
+        }
+    }
+
+    #[test]
+    fn a_row_beside_the_window_buttons_dims_by_glyph_and_keeps_its_length() {
+        use gpui::{FontId, GlyphId, ShapedGlyph, ShapedRun};
+        let glyphs = (0..60)
+            .map(|i| ShapedGlyph {
+                id: GlyphId(i),
+                position: point(px(8. * i as f32), px(0.)),
+                // Two-byte characters, so byte ranges differ from glyph counts.
+                index: 2 * i as usize,
+                is_emoji: false,
+            })
+            .collect();
+        let line = LineLayout {
+            font_size: px(14.),
+            len: 120,
+            runs: vec![ShapedRun {
+                font_id: FontId(0),
+                glyphs,
+            }],
+            ..Default::default()
+        };
+        let source = source_rows(&"é".repeat(60)).next().expect("row");
+        let style = || row_decoration(source, 0x123456);
+        let fade = ButtonFade::at(px(740.));
+        let near = faded(style(), &line, point(px(0.), px(20.)), px(HEIGHT), fade);
+        assert!(near.len() > 3);
+        assert_eq!(near.iter().map(|run| run.len).sum::<u32>(), 120);
+        assert!(near.iter().all(|run| run.len % 2 == 0));
+        assert!(near[0].color.a < 0.5 || near[1].color.a < 0.5);
+        assert_eq!(near.last().expect("rest").color, style().color);
+        // Rows further down and other platforms keep one style.
+        for (y, fade) in [(90., fade), (20., ButtonFade::default())] {
+            let runs = faded(style(), &line, point(px(0.), px(y)), px(HEIGHT), fade);
+            assert_eq!(runs.len(), 1);
+            assert_eq!((runs[0].len, runs[0].color), (120, style().color));
         }
     }
 
@@ -1028,6 +1109,45 @@ mod tests {
     }
 
     #[test]
+    fn text_scrolls_beneath_a_dock_but_reveals_and_answers_beside_it() {
+        let bounds = Bounds::new(Point::default(), size(px(900.), px(400.)));
+        let mut layout = newline_layout("one\ntwo", bounds);
+        layout.insets = Insets {
+            leading: px(274.),
+            side: px(16.),
+            ..Default::default()
+        };
+        let insets = layout.insets;
+        let beside = layout.content_bounds();
+        assert_eq!((beside.left(), beside.right()), (px(274.), px(900.)));
+        assert_eq!(layout.origin(0).x, px(290.));
+        layout.maximum = scroll_limit(beside, insets, px(1200.), 2, px(HEIGHT));
+        // The end of the line stops clear of the window's right edge.
+        assert_eq!(
+            layout.origin(0).x + px(1200.) - layout.maximum.x,
+            bounds.right() - px(2. + CLEAR)
+        );
+        // Text keeps its canvas position beneath the dock.
+        layout.offset.x = px(200.);
+        assert_eq!(layout.origin(0).x, px(90.));
+        assert_eq!(layout.bounds, bounds);
+        assert!(!layout.paint_rows(px(0.)).is_empty());
+        assert_eq!(layout.hit(point(px(100.), px(5.))), None);
+        assert!(layout.hit(point(px(300.), px(5.))).is_some());
+        // A caret hidden by the dock comes back beside it.
+        let hidden = point(px(120.), px(5.));
+        let revealed = scroll_position(
+            layout.offset,
+            layout.maximum,
+            beside,
+            insets,
+            Some(hidden),
+            px(HEIGHT),
+        );
+        assert_eq!(hidden.x + layout.offset.x - revealed.x, px(290.));
+    }
+
+    #[test]
     fn caret_input_rectangles_and_hits_shift_once_with_the_pane() {
         let mut p = Presenter::untitled();
         let empty = p.source_capture().expect("active");
@@ -1037,14 +1157,20 @@ mod tests {
         let input = p.source_input().expect("marked");
         let mark = input.marked().expect("composition");
         let insets = Insets {
+            leading: px(0.),
             side: px(116.),
             start: px(92.),
             end: px(132.),
             above: px(67.),
             below: px(74.),
         };
-        let place = |left| {
-            let bounds = Bounds::new(point(px(left), px(0.)), size(px(828.), px(200.)));
+        let place = |leading| {
+            // The canvas always spans the window. Only the insets know the dock.
+            let insets = Insets {
+                leading: px(leading),
+                ..insets
+            };
+            let bounds = Bounds::new(Point::default(), size(px(828. + leading), px(200.)));
             let rows = newline_layout(&input.text, bounds).rows;
             let palette = Palette::for_scheme(crate::ColorScheme::Light);
             let mut layout = Layout::place(
@@ -1060,7 +1186,7 @@ mod tests {
             layout.offset = scroll_position(
                 layout.offset,
                 layout.maximum,
-                bounds,
+                layout.content_bounds(),
                 insets,
                 caret,
                 layout.height,
@@ -1373,6 +1499,7 @@ mod tests {
     fn partial_rows_remain_visible_while_automatic_reveal_uses_clearance() {
         let bounds = Bounds::new(point(px(10.), px(20.)), size(px(430.), px(420.)));
         let insets = Insets {
+            leading: px(0.),
             side: px(34.4),
             start: px(89.),
             end: px(132.),
@@ -1594,6 +1721,7 @@ mod tests {
 
         let small = Bounds::new(point(px(0.), px(0.)), size(px(430.), px(390.)));
         let mut insets = Insets {
+            leading: px(0.),
             side: px(16.),
             start: px(67.),
             end: px(74.),
@@ -1659,6 +1787,7 @@ mod tests {
     fn idle_scroll_keeps_terminal_empty_row_until_caret_moves() {
         let bounds = Bounds::new(point(px(30.), px(50.)), size(px(430.), px(390.)));
         let insets = Insets {
+            leading: px(0.),
             side: px(16.),
             start: px(89.),
             end: px(132.),

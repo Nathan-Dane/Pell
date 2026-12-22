@@ -957,14 +957,18 @@ fn a_docked_sidebar_shows_the_desktop_through_the_window_tint_and_stays_readable
 }
 
 #[test]
-fn the_files_sheet_shows_ink_beneath_it_and_stays_readable() {
-    for (scheme, visible) in [(ColorScheme::Light, 8), (ColorScheme::Dark, 6)] {
+fn files_shows_ink_beneath_it_and_stays_readable() {
+    for (scheme, role, density, visible) in [
+        (ColorScheme::Light, SurfaceRole::SpaceSheet, 0.15, 8),
+        (ColorScheme::Dark, SurfaceRole::SpaceSheet, 0.15, 6),
+        (ColorScheme::Light, SurfaceRole::Space, 0.1, 8),
+        (ColorScheme::Dark, SurfaceRole::Space, 0.1, 6),
+    ] {
         let theme = Theme {
             scheme,
             ..Theme::default()
         };
         let p = theme.palette();
-        let role = SurfaceRole::SpaceSheet;
         let local = theme.local_surface(role).expect("standard contrast");
         assert_eq!(
             local.recipe.fill.rgb,
@@ -979,8 +983,13 @@ fn the_files_sheet_shows_ink_beneath_it_and_stays_readable() {
         }
         let blank = composite(local.recipe.fill, p.paper);
         assert_eq!(local.clear, Color::opaque(blank));
+        if role == SurfaceRole::Space {
+            // Text coming and going beneath a dock keeps its resting tint.
+            assert_eq!(local.recipe.fill, theme.blurred_surface(role).fill);
+        }
         // Ordinary prose stays inside the limits, so its shape survives them.
-        let prose = composite(Color::new(p.ink, 0.15), p.paper);
+        // Prose covers about a tenth of its paper.
+        let prose = composite(Color::new(p.ink, density), p.paper);
         let inked = composite(local.recipe.fill, prose);
         for shift in [8_u32, 16] {
             let channel = |rgb: u32| (rgb >> shift) & 255;
@@ -988,7 +997,10 @@ fn the_files_sheet_shows_ink_beneath_it_and_stays_readable() {
             assert!(channel(blank).abs_diff(channel(inked)) >= visible);
         }
         for role in ROLES {
-            let expected = matches!(role, SurfaceRole::Island | SurfaceRole::SpaceSheet);
+            let expected = matches!(
+                role,
+                SurfaceRole::Island | SurfaceRole::Space | SurfaceRole::SpaceSheet
+            );
             assert_eq!(theme.local_surface(role).is_some(), expected);
             let high = Theme {
                 borders: BorderPolicy::HighContrast,

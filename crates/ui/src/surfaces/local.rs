@@ -3,9 +3,8 @@
 use super::{
     Palette,
     blur::{Blur, Limits, Output, Primitive},
-    color, contour, paint_shadow, recipe,
+    color, contour, docked_face, paint_glass, paint_shadow, recipe,
 };
-use crate::viewport::PaintArea;
 use gpui::{
     App, BorderStyle, Bounds, Canvas, Corners, Div, LineLayout, ParentElement, Pixels, Point,
     RenderImage, Styled, Window, canvas, div, px, quad, transparent_black,
@@ -83,6 +82,21 @@ struct Frame {
     source: RefCell<Coverage>,
 }
 
+impl Frame {
+    fn face(
+        &self,
+        bounds: Bounds<Pixels>,
+        local: Option<LocalSurface>,
+        p: Palette,
+        scale: f32,
+    ) -> Face {
+        let mut cache = self.cache.borrow_mut();
+        self.source
+            .borrow()
+            .face(&mut cache, bounds, local, p, scale)
+    }
+}
+
 enum Coverage {
     Pending,
     Complete(Source),
@@ -140,7 +154,7 @@ impl Coverage {
 }
 
 pub(crate) struct Source {
-    clip: PaintArea,
+    clip: Bounds<Pixels>,
     scale: f32,
     complete: bool,
     ink: Vec<Ink>,
@@ -166,11 +180,11 @@ impl Ink {
 }
 
 impl Source {
-    fn new(clip: PaintArea, scale: f32) -> Self {
+    fn new(clip: Bounds<Pixels>, scale: f32) -> Self {
         Self {
             clip,
             scale,
-            complete: !clip.bounds.is_empty(),
+            complete: !clip.is_empty(),
             ink: Vec::new(),
         }
     }
@@ -200,7 +214,7 @@ impl Source {
 }
 
 impl Layer {
-    pub(crate) fn record(&self, clip: PaintArea, scale: f32) -> Option<Source> {
+    pub(crate) fn record(&self, clip: Bounds<Pixels>, scale: f32) -> Option<Source> {
         self.0.as_ref().map(|_| Source::new(clip, scale))
     }
 
@@ -286,20 +300,58 @@ impl Layer {
             canvas(
                 |_, _, _| (),
                 move |bounds, (), window, _| {
-                    let mut cache = frame.cache.borrow_mut();
-                    let face = frame.source.borrow().face(
-                        &mut cache,
-                        bounds,
-                        local,
-                        p,
-                        window.scale_factor(),
-                    );
+                    let face = frame.face(bounds, local, p, window.scale_factor());
                     paint(opaque, local, bounds, face, window);
                 },
             )
             .absolute()
             .inset_0(),
         )
+    }
+
+    /// The face of a docked sidebar, mounted like [`Self::backdrop`]. It shows
+    /// the window's own blur until text scrolls beneath it, then the filtered
+    /// text. `covered` says whether text can be there when the filter cannot, and
+    /// is asked while painting. None means that the ordinary recipe applies.
+    pub(crate) fn dock(
+        &self,
+        p: Palette,
+        capabilities: pell_platform::MaterialCapabilities,
+        radius: f32,
+        covered: impl Fn(&App) -> bool + 'static,
+    ) -> Option<Canvas<()>> {
+        let glass = docked_face(p, capabilities, radius);
+        let frame = self.0.clone();
+        if glass.is_none() && frame.is_none() {
+            return None;
+        }
+        let (opaque, local) = faces(p, SurfaceRole::Space, radius);
+        Some(
+            canvas(
+                |_, _, _| (),
+                move |bounds, (), window, cx| {
+                    let face = frame.as_ref().map_or(Face::Opaque, |frame| {
+                        frame.face(bounds, local, p, window.scale_factor())
+                    });
+                    match glass.filter(|_| shows_window(&face, || covered(cx))) {
+                        Some(glass) => paint_glass(glass, bounds, window),
+                        None => paint(opaque, local, bounds, face, window),
+                    }
+                },
+            )
+            .absolute()
+            .inset_0(),
+        )
+    }
+}
+
+/// Whether a dock can show the window's own blur. Sharp text must never show
+/// through it, so without a filtered face it needs to know that none is there.
+fn shows_window(face: &Face, covered: impl FnOnce() -> bool) -> bool {
+    match face {
+        Face::Clear => true,
+        Face::Opaque => !covered(),
+        Face::Image { .. } => false,
     }
 }
 
@@ -472,12 +524,7 @@ mod tests {
 
     fn source() -> Source {
         Source::new(
-            PaintArea::new(
-                Bounds::new(point(px(10.), px(12.)), size(px(100.), px(80.))),
-                px(0.),
-                px(0.),
-                2.,
-            ),
+            Bounds::new(point(px(10.), px(12.)), size(px(100.), px(80.))),
             2.,
         )
     }
@@ -499,6 +546,29 @@ mod tests {
     }
 
     #[test]
+    fn sharp_text_never_shows_through_a_dock() {
+        let filtered = || Face::Image {
+            width: 1,
+            height: 1,
+            image: Arc::new(RenderImage::new(Vec::<image::Frame>::new())),
+        };
+        for covered in [false, true] {
+            // A complete frame with no ink in reach needs no other answer.
+            assert!(shows_window(&Face::Clear, || panic!("asked")));
+            assert!(!shows_window(&filtered(), || covered));
+            assert_eq!(shows_window(&Face::Opaque, || covered), !covered);
+        }
+        let layer = Layer::default();
+        let p = Palette::for_scheme(pell_design::appearance::ColorScheme::Light);
+        let blurred = pell_platform::MaterialCapabilities {
+            window_blur: true,
+            local_blur: false,
+        };
+        assert!(layer.dock(p, blurred, 16., |_| false).is_some());
+        assert!(layer.dock(p, Default::default(), 16., |_| false).is_none());
+    }
+
+    #[test]
     fn only_a_single_complete_publication_can_mean_blank_paper() {
         let mut coverage = Coverage::Pending;
         coverage.publish(source());
@@ -510,7 +580,7 @@ mod tests {
 
         let mut partial = source();
         for _ in 0..513 {
-            partial.rect(partial.clip.bounds, 0, 1.);
+            partial.rect(partial.clip, 0, 1.);
         }
         assert_eq!(partial.ink.len(), 512);
         let mut coverage = Coverage::Pending;
@@ -529,7 +599,7 @@ mod tests {
             scale_factor: 2.,
             ..Palette::for_scheme(pell_design::appearance::ColorScheme::Dark)
         };
-        let ink = |source: &mut Source| source.rect(source.clip.bounds, 0xffffff, 1.);
+        let ink = |source: &mut Source| source.rect(source.clip, 0xffffff, 1.);
         let paint = |sources: Vec<Source>| {
             let layer = Layer(Some(Rc::new(Frame {
                 cache: cache.clone(),
@@ -574,10 +644,10 @@ mod tests {
     fn source_keeps_paint_order_and_shares_an_existing_row() {
         let mut source = source();
         let row = Arc::new(LineLayout::default());
-        let origin = source.clip.bounds.origin;
-        source.rect(source.clip.bounds, 0xff0000, 1.);
+        let origin = source.clip.origin;
+        source.rect(source.clip, 0xff0000, 1.);
         source.line(origin, px(24.), &row, 0);
-        source.rect(source.clip.bounds, 0x112233, 0.7);
+        source.rect(source.clip, 0x112233, 0.7);
         let [
             Ink::Rect(_, selection),
             Ink::Line(start, height, line, _),

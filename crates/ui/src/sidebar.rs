@@ -364,6 +364,18 @@ impl Host {
         self.sidebar.pane(&self.sidebar_place(window))
     }
 
+    /// Whether the document is scrolled sideways. Its text otherwise starts to
+    /// the right of a dock. Wrapped notes never scroll that way.
+    fn text_beneath_dock(&self) -> bool {
+        match self.sessions.active() {
+            Some(crate::Screen::Example(presenter)) => {
+                presenter.source_capture().is_some() && self.editor.scrolled_sideways()
+            }
+            Some(crate::Screen::Inspection(_)) => self.scroll.offset().x < px(0.),
+            _ => false,
+        }
+    }
+
     fn sidebar_place(&self, window: &Window) -> Placement {
         let depth = self.chrome(window).depth;
         self.sidebar.place(window.viewport_size(), depth)
@@ -902,11 +914,17 @@ impl Host {
         } else {
             SurfaceRole::SpaceSheet
         };
-        // The editor never reaches a dock, which shows the window's own blur. The
-        // layer is live only where the sheet covers the text view.
+        // The layer is live only over the text view. Elsewhere a dock shows the
+        // window's own blur unless a listing has scrolled beneath it.
         let backdrop = if mode == Mode::Dock {
             let capabilities = self.materials.as_ref().map(|m| m.capabilities());
-            surfaces::docked_backdrop(p, capabilities.unwrap_or_default(), PANEL_RADIUS)
+            let host = cx.entity();
+            self.local.layer.dock(
+                p,
+                capabilities.unwrap_or_default(),
+                PANEL_RADIUS,
+                move |cx| host.read(cx).text_beneath_dock(),
+            )
         } else {
             self.local.layer.backdrop(p, role, PANEL_RADIUS)
         };

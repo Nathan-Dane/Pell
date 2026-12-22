@@ -4,7 +4,7 @@ mod notice;
 pub(super) mod status;
 
 pub(super) use super::viewport::{CLEAR, Insets};
-use super::viewport::{in_pane, mount, pane_bounds};
+use super::viewport::{beneath_dock, in_pane, mount, pane_bounds};
 use super::{Host, Icon, Palette, Screen, application, content_layer, island};
 use gpui::{
     AnyElement, Bounds, Context, Div, Pixels, Stateful, Window, point, prelude::*, px, size,
@@ -26,18 +26,12 @@ fn document_insets(width: f32, has_view: bool, lower: placement::LowerLayout) ->
     insets.into()
 }
 
-fn caption_mask(
-    caption: pell_platform::Caption,
-    chrome: super::chrome::Chrome,
-    width: Pixels,
-) -> Option<Bounds<Pixels>> {
+/// Where a passive document must clear the native buttons. Text passes behind
+/// the macOS ones in every state, so it stays where it was.
+fn caption_mask(caption: pell_platform::Caption, width: Pixels) -> Option<Bounds<Pixels>> {
     use pell_platform::Caption;
     match caption {
-        Caption::System => None,
-        Caption::TrafficLights => Some(Bounds::new(
-            point(px(0.), px(0.)),
-            size(chrome.leading, chrome.depth),
-        )),
+        Caption::System | Caption::TrafficLights => None,
         Caption::Overlay { right, height } => Some(Bounds::new(
             point(width - right, px(0.)),
             size(right, height),
@@ -218,10 +212,11 @@ impl Host {
             view.new_note.is_some() || destination.is_some(),
             lower,
         );
+        insets.leading = px(pane.start);
         insets.clear_top(obstruction);
         if let Some(dialog) = &self.dialog {
             // The mask stays in window coordinates, like the pane it is compared with.
-            let caption = caption_mask(self.caption, chrome, client.width);
+            let caption = caption_mask(self.caption, client.width);
             let body = if let Some(lines) = lines {
                 self.note_paint_only(
                     p,
@@ -244,7 +239,7 @@ impl Host {
             // Share the live frame's placement and clipping without mounting
             // focus handles, status nodes or commands beneath the decision.
             let root = content_layer("document-backdrop", p);
-            return (mount(root, in_pane(pane, body)), None, None);
+            return (mount(root, beneath_dock(pane, body)), None, None);
         }
         // A sheet shows the file messages itself and covers the rest, which
         // screen readers must not reach either.
@@ -292,10 +287,10 @@ impl Host {
                 .into_any_element()
         });
         let file_notices = if sheet { Vec::new() } else { file_notices };
-        let surface = in_pane(pane, body)
+        let controls = in_pane(pane)
             // Only the examples show this, where the pane fills the client.
-            .when_some(destination, |surface, item| {
-                surface.child(
+            .when_some(destination, |controls, item| {
+                controls.child(
                     island(p)
                         .absolute()
                         .top(px(TOP))
@@ -307,8 +302,8 @@ impl Host {
                         ),
                 )
             })
-            .when_some(lower.tools.filter(|_| !sheet), |surface, bounds| {
-                surface.child(
+            .when_some(lower.tools.filter(|_| !sheet), |controls, bounds| {
+                controls.child(
                     layer
                         .island(p)
                         .absolute()
@@ -325,6 +320,7 @@ impl Host {
             })
             .children(status_island.filter(|_| !sheet))
             .children(file_notices);
+        let surface = beneath_dock(pane, body).child(controls);
         (mount(root, surface), view.new_note, file)
     }
 }
@@ -415,18 +411,17 @@ mod tests {
 
     #[test]
     fn a_docked_backdrop_only_clears_captions_over_the_pane() {
-        use crate::chrome::Chrome;
         use pell_platform::Caption;
         use placement::panels;
 
         let client = px(1080.);
         let clearance = |caption, leading| {
             let pane = panels::fit(client.into(), 0., leading, None, panels::Side::Leading).editor;
-            let mask = caption_mask(caption, Chrome::layout(caption, client), client);
+            let mask = caption_mask(caption, client);
             passive_clearance(mask, pane_bounds(pane, px(720.)), px(16.), px(20.))
         };
-        // Traffic lights end at 90 px, before a docked pane starts.
-        assert_eq!(clearance(Caption::TrafficLights, None), px(32.));
+        // Text already passes behind the traffic lights, so it never moves.
+        assert_eq!(clearance(Caption::TrafficLights, None), px(0.));
         assert_eq!(clearance(Caption::TrafficLights, Some(252.)), px(0.));
         let buttons = Caption::Overlay {
             right: px(138.),

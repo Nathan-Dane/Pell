@@ -23,25 +23,7 @@ pub(super) fn window_recipe(p: Palette, capabilities: MaterialCapabilities) -> S
 }
 
 /// The docked sidebar's face over the window tint, or none when the window is
-/// opaque and the ordinary recipe applies. It fills its parent. Mount it outside
-/// the panel's own clip, which would cut off its shadow, and give it the same
-/// radius.
-pub(super) fn docked_backdrop(
-    p: Palette,
-    capabilities: MaterialCapabilities,
-    radius: f32,
-) -> Option<Canvas<()>> {
-    let face = docked_face(p, capabilities, radius)?;
-    Some(
-        canvas(
-            |_, _, _| (),
-            move |bounds, (), window, _| paint_glass(face, bounds, window),
-        )
-        .absolute()
-        .inset_0(),
-    )
-}
-
+/// opaque. [`Layer::dock`] chooses between it and the filtered text.
 fn docked_face(
     p: Palette,
     capabilities: MaterialCapabilities,

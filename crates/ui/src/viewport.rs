@@ -1,9 +1,8 @@
-//! The renderer owns its entire clipped pane and its own scrolling.
+//! The renderer covers the whole window and owns its own scrolling.
 //! Siblings added after mounting are stationary, never children of the scroller.
 use super::Palette;
 use gpui::{
-    App, Bounds, ContentMask, Div, Element, ElementId, GlobalElementId, InspectorElementId,
-    LayoutId, Pixels, Stateful, UniformListScrollHandle, Window, canvas, div, fill, point,
+    Bounds, Div, Pixels, Stateful, UniformListScrollHandle, Window, canvas, div, fill, point,
     prelude::*, px, rgb, size,
 };
 pub(super) use pell_design::placement::CLEAR;
@@ -12,158 +11,61 @@ use pell_design::{
     placement::{self, panels},
 };
 
-/// Pixel-aligned, disjoint masks. GPUI rounds mask edges outward, so a
-/// fractional join could paint one scanline twice.
-#[derive(Clone, Copy)]
-pub(crate) struct PaintArea {
-    pub bounds: Bounds<Pixels>,
-    pub regions: [Bounds<Pixels>; 2],
-}
+/// Text dims towards the macOS window buttons, so that it passes behind them
+/// without competing. Nothing is painted there, so the window's tint continues.
+#[derive(Clone, Copy, Default)]
+pub(super) struct ButtonFade(Option<Bounds<Pixels>>);
 
-impl PaintArea {
+impl ButtonFade {
+    const REACH: f32 = 26.;
+    const FAINTEST: f32 = 0.16;
+    /// Few enough steps that neighboring glyphs share a style.
+    const STEPS: f32 = 32.;
+
+    #[cfg(test)]
+    pub fn at(width: Pixels) -> Self {
+        Self(super::chrome::Chrome::lights(
+            pell_platform::Caption::TrafficLights,
+            width,
+        ))
+    }
+
     pub fn current(window: &Window) -> Self {
-        let bounds = window.content_mask().bounds;
-        if !cfg!(target_os = "macos")
-            || pell_platform::caption(window) != pell_platform::Caption::TrafficLights
-        {
-            return Self::unclipped(bounds);
-        }
-        let caption = pell_platform::Caption::TrafficLights;
-        let chrome = super::chrome::Chrome::layout(caption, window.viewport_size().width);
-        Self::new(bounds, chrome.leading, chrome.depth, window.scale_factor())
+        let width = window.viewport_size().width;
+        Self(super::chrome::Chrome::lights(
+            pell_platform::caption(window),
+            width,
+        ))
     }
 
-    fn unclipped(bounds: Bounds<Pixels>) -> Self {
-        Self {
-            bounds,
-            regions: [bounds, Bounds::default()],
-        }
-    }
-
-    pub fn new(bounds: Bounds<Pixels>, right: Pixels, bottom: Pixels, scale: f32) -> Self {
-        if bounds.is_empty() || right <= bounds.left() || bottom <= bounds.top() {
-            return Self::unclipped(bounds);
-        }
-        let snap = |v: Pixels| px((f32::from(v) * scale).ceil() / scale);
-        let x = snap(right).clamp(bounds.left(), bounds.right());
-        let y = snap(bottom).clamp(bounds.top(), bounds.bottom());
-        let below = Bounds::from_corners(point(bounds.left(), y), bounds.bottom_right());
-        let beside = Bounds::from_corners(point(x, bounds.top()), point(bounds.right(), y));
-        Self {
-            bounds,
-            regions: [below, beside],
-        }
-    }
-
-    fn note_mask(&self) -> Option<ContentMask<Pixels>> {
-        (self.regions[0] != self.bounds).then_some(ContentMask {
-            bounds: self.regions[0],
+    /// Whether a row between these edges can come close enough to dim.
+    pub fn reaches(self, top: Pixels, bottom: Pixels) -> bool {
+        self.0.is_some_and(|lights| {
+            bottom > lights.top() - px(Self::REACH) && top < lights.bottom() + px(Self::REACH)
         })
     }
 
-    pub fn paint(&self, window: &mut Window, mut draw: impl FnMut(&mut Window)) {
-        if self.regions[0] == self.bounds {
-            return draw(window);
-        }
-        for bounds in self.regions {
-            if !bounds.is_empty() {
-                window.with_content_mask(Some(ContentMask { bounds }), &mut draw);
-            }
-        }
-    }
-}
-
-// Only text can repeat its paint pass. Note rows register input handlers
-// and must paint once, so their page uses the lower mask alone.
-pub(super) struct CaptionContent<E> {
-    content: E,
-    repeat_text: bool,
-}
-
-pub(super) fn listing_text(text: gpui::Text) -> CaptionContent<gpui::Text> {
-    CaptionContent {
-        content: text,
-        repeat_text: true,
-    }
-}
-
-pub(super) fn clip_note(page: Div) -> CaptionContent<Div> {
-    CaptionContent {
-        content: page,
-        repeat_text: false,
-    }
-}
-
-impl<E: Element> Element for CaptionContent<E> {
-    type RequestLayoutState = E::RequestLayoutState;
-    type PrepaintState = E::PrepaintState;
-    fn id(&self) -> Option<ElementId> {
-        self.content.id()
-    }
-    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        self.content.source_location()
-    }
-    fn a11y_role(&self) -> Option<gpui::accesskit::Role> {
-        self.content.a11y_role()
-    }
-    fn write_a11y_info(&self, node: &mut gpui::accesskit::Node) {
-        self.content.write_a11y_info(node)
-    }
-    fn request_layout(
-        &mut self,
-        id: Option<&GlobalElementId>,
-        inspector: Option<&InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, Self::RequestLayoutState) {
-        self.content.request_layout(id, inspector, window, cx)
-    }
-    fn prepaint(
-        &mut self,
-        id: Option<&GlobalElementId>,
-        inspector: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        layout: &mut Self::RequestLayoutState,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Self::PrepaintState {
-        // The scroll parent keeps its full hit area. Clip only Note's page
-        // children so an invisible task cannot receive a click.
-        let mask = if self.repeat_text {
-            None
-        } else {
-            PaintArea::current(window).note_mask()
-        };
-        window.with_content_mask(mask, |window| {
-            self.content
-                .prepaint(id, inspector, bounds, layout, window, cx)
-        })
-    }
-    fn paint(
-        &mut self,
-        id: Option<&GlobalElementId>,
-        inspector: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        layout: &mut Self::RequestLayoutState,
-        prepaint: &mut Self::PrepaintState,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        let area = PaintArea::current(window);
-        let draw = |window: &mut Window| {
-            self.content
-                .paint(id, inspector, bounds, layout, prepaint, window, cx)
-        };
-        if self.repeat_text {
-            area.paint(window, draw)
-        } else {
-            window.with_content_mask(area.note_mask(), draw)
-        }
+    /// The opacity of a glyph centered here.
+    pub fn opacity(self, at: gpui::Point<Pixels>) -> f32 {
+        let Some(lights) = self.0 else { return 1. };
+        let outside = |v: Pixels, low: Pixels, high: Pixels| f32::from(v - v.clamp(low, high));
+        let away = outside(at.x, lights.left(), lights.right()).hypot(outside(
+            at.y,
+            lights.top(),
+            lights.bottom(),
+        ));
+        let t = (away / Self::REACH).min(1.);
+        let eased = t * t * (3. - 2. * t);
+        let opacity = Self::FAINTEST + (1. - Self::FAINTEST) * eased;
+        (opacity * Self::STEPS).round() / Self::STEPS
     }
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
 pub(super) struct Insets {
+    /// Width at the left that a dock covers. Text scrolls beneath it, but rests
+    /// and reveals to the right of it.
+    pub leading: Pixels,
     pub side: Pixels,
     pub start: Pixels,
     pub end: Pixels,
@@ -174,6 +76,7 @@ pub(super) struct Insets {
 impl From<placement::Insets> for Insets {
     fn from(value: placement::Insets) -> Self {
         Self {
+            leading: px(0.),
             side: px(value.side),
             start: px(value.start),
             end: px(value.end),
@@ -193,7 +96,10 @@ impl Insets {
             below: self.below.into(),
         };
         logical.clear_top(obstruction.into());
-        *self = logical.into();
+        *self = Self {
+            leading: self.leading,
+            ..logical.into()
+        };
     }
 }
 
@@ -260,9 +166,9 @@ pub(super) fn pane_bounds(pane: panels::Bounds, height: Pixels) -> Bounds<Pixels
     )
 }
 
-/// Clip a renderer and its fixed controls to the document pane. This parent
-/// supplies the pane's offset, so place its children in pane coordinates.
-pub(super) fn in_pane(pane: panels::Bounds, renderer: impl IntoElement) -> Div {
+/// Clip fixed controls to the document pane. This parent supplies the pane's
+/// offset, so place its children in pane coordinates.
+pub(super) fn in_pane(pane: panels::Bounds) -> Div {
     div()
         .absolute()
         .top_0()
@@ -270,7 +176,26 @@ pub(super) fn in_pane(pane: panels::Bounds, renderer: impl IntoElement) -> Div {
         .w(px(pane.width()))
         .h_full()
         .overflow_hidden()
+}
+
+/// Mount a renderer across the whole window, also behind a dock. It clears the
+/// dock with [`Insets::leading`]. Text can show in the margin around the dock,
+/// where a press must not reach it. Scrolling still does.
+pub(super) fn beneath_dock(pane: panels::Bounds, renderer: impl IntoElement) -> Div {
+    div()
+        .size_full()
         .child(renderer)
+        .when(pane.start > 0., |stack| {
+            stack.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .w(px(pane.start))
+                    .h_full()
+                    .block_mouse_except_scroll(),
+            )
+        })
 }
 
 pub(super) fn mount(root: Stateful<Div>, renderer: impl IntoElement) -> Stateful<Div> {
@@ -300,51 +225,49 @@ fn list_cues_fit_inside_every_surface_that_holds_a_list() {
 }
 
 #[test]
-fn traffic_lights_exclude_ink_once_without_hiding_the_adjacent_header() {
-    let pane = Bounds::new(point(px(0.), px(0.)), size(px(740.), px(510.)));
-    for scale in [1., 1.25, 2.] {
-        let area = PaintArea::new(pane, px(88.25), px(47.75), scale);
-        let [below, beside] = area.regions;
-        assert_eq!(
-            area.note_mask().expect("task hit and paint clip").bounds,
-            below
-        );
-        assert_eq!(below.top(), beside.bottom());
-        assert_eq!((f32::from(below.top()) * scale).fract(), 0.);
-        assert!(!below.intersects(&beside));
-        assert_eq!(below.bottom_right(), pane.bottom_right());
-        assert_eq!(beside.right(), pane.right());
-        let visible = |x, y| {
-            area.regions
-                .iter()
-                .any(|clip| clip.contains(&point(px(x), px(y))))
-        };
-        assert!(!visible(33., 24.));
-        assert!(visible(120., 24.));
-        assert!(visible(33., 49.));
+fn text_dims_smoothly_towards_the_window_buttons_and_nowhere_else() {
+    use pell_platform::Caption;
+    let lights = super::chrome::Chrome::lights(Caption::TrafficLights, px(740.));
+    let fade = ButtonFade(lights);
+    let bounds = lights.expect("buttons");
+    assert_eq!(fade.opacity(bounds.center()), 0.15625);
+    // Every direction eases to full strength, so no edge shows.
+    for (x, y) in [(1., 0.), (0., 1.), (0.7, 0.7)] {
+        let mut last = fade.opacity(bounds.bottom_right());
+        for step in 1..60 {
+            let away = point(px(x * step as f32), px(y * step as f32));
+            let next = fade.opacity(bounds.bottom_right() + away);
+            assert!(next >= last && next - last <= 0.0625, "{x} {y} {step}");
+            last = next;
+        }
+        assert_eq!(last, 1.);
     }
-}
-
-#[test]
-fn fullscreen_and_offset_panes_keep_the_whole_paint_area() {
-    for (x, right, depth) in [(0., 0., 0.), (0., 0., 32.), (252., 88., 48.)] {
-        let pane = Bounds::new(point(px(x), px(0.)), size(px(430.), px(390.)));
-        let area = PaintArea::new(pane, px(right), px(depth), 2.);
-        assert_eq!(area.regions[0], pane);
-        assert!(area.regions[1].is_empty());
-        assert!(area.note_mask().is_none());
+    assert!(fade.reaches(px(-10.), px(14.)));
+    assert!(!fade.reaches(px(72.), px(96.)));
+    for caption in [
+        Caption::System,
+        Caption::Overlay {
+            right: px(138.),
+            height: px(32.),
+        },
+    ] {
+        let none = ButtonFade(super::chrome::Chrome::lights(caption, px(740.)));
+        assert_eq!(none.opacity(bounds.center()), 1.);
+        assert!(!none.reaches(px(0.), px(48.)));
     }
 }
 
 #[test]
 fn captions_change_clearance_without_insetting_the_pane() {
     let mut inset = Insets {
+        leading: px(274.),
         side: px(16.),
         start: px(16.),
         end: px(74.),
         ..Default::default()
     };
     inset.clear_top(px(32.));
+    assert_eq!(inset.leading, px(274.));
     assert_eq!(inset.start, px(48.));
     assert_eq!(inset.side, px(16.));
     assert_eq!(inset.end, px(74.));
@@ -361,7 +284,7 @@ fn only_the_pane_parent_carries_the_docked_offset() {
         let bounds = pane_bounds(pane, px(720.));
         assert_eq!(bounds.origin, point(px(start), px(0.)));
         assert_eq!(bounds.size, size(px(width), px(720.)));
-        let mut parent = in_pane(pane, div());
+        let mut parent = in_pane(pane);
         let style = parent.style();
         assert_eq!(style.inset.left, Some(px(start).into()));
         assert_eq!(style.size.width, Some(px(width).into()));

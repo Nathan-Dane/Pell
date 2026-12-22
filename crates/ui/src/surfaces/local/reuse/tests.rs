@@ -41,7 +41,7 @@ fn surfaces() -> Vec<Request> {
 
 #[derive(Clone)]
 struct Page {
-    clip: PaintArea,
+    clip: Bounds<Pixels>,
     scale: f32,
     rows: Vec<Arc<LineLayout>>,
     origin: Point<Pixels>,
@@ -53,7 +53,7 @@ struct Page {
 impl Page {
     fn new() -> Self {
         Self {
-            clip: PaintArea::new(area(0., 0., 800., 600.), px(88.), px(48.), 2.),
+            clip: area(0., 0., 800., 600.),
             scale: 2.,
             rows: (0..25).map(|seed| Arc::new(dense_row(seed, 1))).collect(),
             origin: point(px(20.), px(0.)),
@@ -163,7 +163,7 @@ fn an_unchanged_frame_repeats_every_tile_without_filtering() {
 fn every_change_to_the_source_filters_again() {
     let page = Page::new();
     type Edit = (&'static str, fn(&mut Page));
-    let edits: [Edit; 12] = [
+    let edits: [Edit; 11] = [
         ("scroll down", |p| p.origin.y -= px(1.)),
         ("scroll a fraction", |p| p.origin.y -= px(0.25)),
         ("scroll sideways", |p| p.origin.x -= px(3.)),
@@ -176,11 +176,8 @@ fn every_change_to_the_source_filters_again() {
         ("select", |p| {
             p.selection = Some((area(20., 60., 90., 24.), INK));
         }),
-        ("caption", |p| {
-            p.clip = PaintArea::new(p.clip.bounds, px(120.), px(48.), 2.);
-        }),
         ("viewport", |p| {
-            p.clip = PaintArea::new(area(0., 0., 800., 500.), px(88.), px(48.), 2.);
+            p.clip = area(0., 0., 800., 500.);
         }),
     ];
     for (name, edit) in edits {

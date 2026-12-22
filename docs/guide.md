@@ -4,17 +4,19 @@
 existing file. The gallery is a separate app for trying controls with sample
 data. Its examples do not describe what is stored on your computer.
 
-On macOS, the desktop window shows a faint tint of what's behind it.
-The same tint continues behind the window buttons. Scrolling text stays
-clear of them. macOS controls the blur strength. Turn on **Reduce transparency** or
-**Increase contrast** in Accessibility → Display to make the window opaque.
-Allow about a second for a change to appear. In the editable text view, text
-and selections scrolling behind the tabs, history buttons and status can show
-as soft, blurred shapes. The labels stay sharp. Files does the same when it covers the
-text as a sheet or fills the window. Beside the document it shows a little of
-the window's own blur instead. These surfaces can switch to opaque
-fills for complex text, very large windows, notices and header menus. Read-only
-inspection and dialogs keep opaque controls.
+On macOS, the desktop window shows a faint tint of what's behind it. The same
+tint continues behind the window buttons. Text scrolling behind them fades as it
+gets close, so the buttons stay easy to see. macOS controls the blur strength.
+Turn on **Reduce transparency** or **Increase contrast** in Accessibility →
+Display to make the window opaque. Allow about a second for a change to appear.
+In the editable text view, text and selections scrolling behind the tabs,
+history buttons and status can show as soft, blurred shapes. The labels stay
+sharp. Files does the same when it covers the text as a sheet or fills the
+window. Beside the text it shows a little of the window's own blur, until you
+scroll a long line sideways. The text then passes behind Files and out at the
+window's edge. The cursor always stays beside Files. These surfaces can switch
+to opaque fills for complex text, very large windows, notices and header menus.
+Read-only inspection and dialogs keep opaque controls.
 Windows, Linux and the gallery use opaque backgrounds.
 
 ## Write and navigate

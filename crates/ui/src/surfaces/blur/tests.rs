@@ -217,19 +217,13 @@ fn a_full_sidebar_is_sampled_more_coarsely_within_the_same_limits() {
 }
 
 #[test]
-fn traffic_light_exclusion_also_clips_the_island_halo() {
+fn text_behind_the_traffic_lights_reaches_the_island_beside_them() {
     let viewport = rect(0., 0., 400., 200.);
-    let area =
-        crate::viewport::PaintArea::new(viewport.map(gpui::px), gpui::px(88.), gpui::px(48.), 2.);
     let mut grid = Grid::new(rect(92., 8., 80., 40.), viewport, 0xffffff, 16.8).expect("island");
-    grid.clip_caption(area);
-    let hidden = rect(70., 20., 18., 28.);
-    assert_eq!(grid.cost(hidden), 0);
-    grid.rect(hidden, BLACK).expect("hidden");
-    assert!(!grid.touched);
-    grid.rect(rect(88., 20., 8., 8.), BLACK).expect("beside");
+    let corner = rect(70., 20., 18., 28.);
+    assert!(grid.cost(corner) > 0);
+    grid.rect(corner, BLACK).expect("halo");
     assert!(grid.touched);
-    assert!(grid.cost(rect(70., 48., 8., 8.)) > 0);
 }
 
 /// Fixed metrics and solid glyphs, so admission does not depend on a font.
@@ -330,7 +324,7 @@ fn a_full_sidebar_and_the_other_islands_share_one_frame_of_dense_text() {
                 .map(|seed| dense_row(seed, runs))
                 .collect();
             let window = rect(0., 0., width, height).map(gpui::px);
-            let view = crate::viewport::PaintArea::new(window, gpui::px(88.), gpui::px(48.), 2.);
+            let view = window;
             // The header paints Files, the tabs and the trailing island first.
             let surfaces = [
                 (rect(96., 8., 40., 40.), ISLAND),
@@ -387,12 +381,7 @@ fn rows_out_of_reach_cost_nothing_and_the_halo_is_kept() {
         high: [255; 3],
         gain: 1.,
     };
-    let view = crate::viewport::PaintArea::new(
-        rect(0., 0., 900., 2000.).map(gpui::px),
-        gpui::px(0.),
-        gpui::px(0.),
-        2.,
-    );
+    let view = rect(0., 0., 900., 2000.).map(gpui::px);
     let area = rect(100., 1000., 300., 40.).map(gpui::px);
     let near = dense_row(1, 1);
     // Far more glyphs than one frame may visit, in a row that cannot matter.
@@ -537,12 +526,7 @@ fn long_paragraphs_and_mixed_scripts_keep_every_surface_filtered() {
     ] {
         for full in [false, true] {
             let (width, height) = (1512., 944.);
-            let view = crate::viewport::PaintArea::new(
-                rect(0., 0., width, height).map(gpui::px),
-                gpui::px(88.),
-                gpui::px(48.),
-                2.,
-            );
+            let view = rect(0., 0., width, height).map(gpui::px);
             let mut surfaces = vec![
                 (rect(100., 12., 40., 40.), ISLAND),
                 (rect(576., 12., 355., 40.), ISLAND),

@@ -381,6 +381,15 @@ impl Theme {
         })
     }
 
+    /// Icons, hints and captions in Files. Its dark surfaces use a lighter tone
+    /// than quiet text elsewhere.
+    pub fn files_secondary(self) -> Color {
+        Color::opaque(match self.scheme {
+            ColorScheme::Light => self.palette().quiet,
+            ColorScheme::Dark => 0xc1cde0,
+        })
+    }
+
     pub fn selected_tab_foreground(self) -> Color {
         self.themed_color(0x315abaff, 0xb5d2ffff)
     }

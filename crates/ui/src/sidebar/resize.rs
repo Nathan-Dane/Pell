@@ -510,7 +510,7 @@ mod tests {
         };
         let docked = sidebar.place(window(client), px(0.)).docked;
         sidebar.settle(docked, false);
-        sidebar.show(true);
+        sidebar.show();
         sidebar
     }
 
@@ -714,7 +714,7 @@ mod tests {
             },
             |sidebar, _| {
                 sidebar.close();
-                sidebar.show(true);
+                sidebar.show();
             },
         ];
         for client in [430., 1080.] {
@@ -826,7 +826,7 @@ mod tests {
         check();
         sidebar.close();
         check();
-        sidebar.show(true);
+        sidebar.show();
         assert!(sidebar.press_edge(at(300.), 1, window(1080.), 1.));
         check();
         for x in [340., 280.] {

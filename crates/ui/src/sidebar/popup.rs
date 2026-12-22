@@ -289,7 +289,7 @@ impl Host {
                     .text_size(px(12.))
                     .line_height(px(CAPTION))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(p.quiet))
+                    .text_color(rgb(p.theme.files_secondary().rgb))
                     .child(caption.clone())
                     .into_any_element(),
                 Part::Item(item) => {

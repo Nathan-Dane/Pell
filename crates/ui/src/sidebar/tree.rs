@@ -540,7 +540,9 @@ impl Host {
     ) -> AnyElement {
         let area = contents.tree;
         if !self.has_tree() {
-            return self.choose_row(area.width, live, p, cx).into_any_element();
+            return self
+                .choose_folder_row(area.width, live, p, cx)
+                .into_any_element();
         }
         let browser = self.sessions.browser();
         let count = browser.count();
@@ -573,6 +575,7 @@ impl Host {
         )
         .track_scroll(&view.scroll)
         .size_full();
+        let secondary = p.theme.files_secondary().rgb;
         let stroke = p.theme.focus_ring().stroke;
         let cue = self.tab_navigation && live && view.tree.is_focused(window);
         let message = message.map(|message| {
@@ -587,7 +590,7 @@ impl Host {
                 .items_center()
                 .text_size(px(12.))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(p.quiet))
+                .text_color(rgb(secondary))
                 .child(
                     div()
                         .truncate()
@@ -639,7 +642,7 @@ impl Host {
     }
 
     /// The first step before a folder is chosen, shaped like a row.
-    fn choose_row(
+    fn choose_folder_row(
         &mut self,
         width: f32,
         live: bool,
@@ -663,8 +666,9 @@ impl Host {
         .h(px(place.face.height));
         // Children start inside the border that a button reserves for focus.
         let inset = (BUTTON_BORDER, BUTTON_BORDER);
+        let secondary = p.theme.files_secondary().rgb;
         self.sidebar_control(face, CHOOSE, live, cx, Self::browse_folders)
-            .child(within(div(), place.icon, inset).child(Glyph::Folder.element(ICON, p.quiet)))
+            .child(within(div(), place.icon, inset).child(Glyph::Folder.element(ICON, secondary)))
             .child(
                 within(div(), place.label, inset)
                     .truncate()
@@ -725,11 +729,12 @@ impl Host {
         let detail = row_detail(row);
         let troubled =
             row.kind == EntryKind::Unavailable || matches!(row.state, Some(FolderState::Failed(_)));
+        let secondary = p.theme.files_secondary().rgb;
         let (ink, mark) = if troubled {
             let warning = p.theme.warning().rgb;
             (warning, warning)
         } else {
-            (p.ink, p.quiet)
+            (p.ink, secondary)
         };
         let label = row.label.to_owned();
         let quiet = p.theme.control(ButtonKind::Quiet);
@@ -796,7 +801,7 @@ impl Host {
                 .group_hover(ROW, |style| style.opacity(1.))
                 .hover(move |style| style.opacity(1.).bg(surfaces::color(hover)))
                 .tooltip(move |_, cx| cx.new(|_| Hint(p, text::FOLDER_OPTIONS.into())).into())
-                .child(Glyph::Options.element(ICON, p.quiet));
+                .child(Glyph::Options.element(ICON, secondary));
             let press = modal::Target::FolderOptions(epoch, entry.key());
             self.guarded_row(button, press, cx, move |host, window, cx| {
                 host.show_folder_options(&entry, window, cx);

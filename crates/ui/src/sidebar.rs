@@ -692,12 +692,13 @@ impl Host {
             let input = TextField::paint_only(field, p, cx);
             bare_field(input, place.input, inner).into_any_element()
         };
+        let secondary = p.theme.files_secondary().rgb;
         let hint = field.read(cx).blank().then(|| {
             within(div(), place.input, inner)
                 .flex()
                 .items_center()
                 .text_size(px(SEARCH_TEXT))
-                .text_color(rgb(p.quiet))
+                .text_color(rgb(secondary))
                 .child(
                     div()
                         .truncate()
@@ -735,7 +736,7 @@ impl Host {
                 })
                 .child(
                     within(div(), place.icon, inner)
-                        .child(Glyph::Find.element(place.icon.width, p.quiet)),
+                        .child(Glyph::Find.element(place.icon.width, secondary)),
                 )
                 .children(hint)
                 .child(input),

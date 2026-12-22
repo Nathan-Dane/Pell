@@ -515,6 +515,31 @@ fn the_sidebar_changes_only_the_tint_and_inset_of_an_island() {
 }
 
 #[test]
+fn files_secondary_is_its_own_dark_tone_and_stays_readable() {
+    for (scheme, secondary, quiet) in [
+        (ColorScheme::Light, 0x4c5d76, 0x4c5d76),
+        (ColorScheme::Dark, 0xc1cde0, 0xb8c6dc),
+    ] {
+        let theme = Theme {
+            scheme,
+            ..Theme::default()
+        };
+        assert_eq!(theme.files_secondary(), Color::opaque(secondary));
+        // Quiet text everywhere else keeps its tone.
+        assert_eq!(theme.palette().quiet, quiet);
+        let row = theme.control(ControlRole::Quiet);
+        for role in [SurfaceRole::Space, SurfaceRole::Menu] {
+            let rest = theme.surface(role).fill.rgb;
+            for state in [row.fill, row.hover] {
+                contrast(secondary, composite(state, rest), 4.5);
+            }
+            // Only icons use it on a pressed row. The name there is in ink.
+            contrast(secondary, composite(row.pressed, rest), 3.);
+        }
+    }
+}
+
+#[test]
 fn list_details_and_scroll_indicators_stay_visible_in_both_themes() {
     for scheme in [ColorScheme::Light, ColorScheme::Dark] {
         let theme = Theme {

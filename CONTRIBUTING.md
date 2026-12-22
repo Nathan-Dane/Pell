@@ -230,7 +230,10 @@ Name a folder مرحبا بكم 2026-12-22 نهاية and compare it in its opti
 on one line, with a longer name in **Browse folders…** where the line breaks just
 before the date. The date should run the same way in both. Repeat with 50% and #7,
 then with Hebrew and English words instead of Arabic, which keep the date in order.
-Try brackets that open on one line and close on the next. No line should show a box
+Try brackets that open on one line and close on the next. The second line of
+Report notes and transcripts survey (مرحبا) 2026 final should read 2026 final. In
+שלום followed by five dates joined with hyphens, no line should start or end with a
+hyphen. No line should show a box
 or extra space where its direction changes.
 
 Give both folders names of 235 to 240 letters and make the window 400 px high. Open

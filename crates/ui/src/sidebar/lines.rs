@@ -87,6 +87,9 @@ fn divide(
             }
             room = f32::midpoint(low, high);
         }
+        if let Some(reading) = &reading {
+            end = reading.settle(start, start + end) - start;
+        }
         lines.push(painted(start..start + end));
         start += end;
         if start >= name.len() {
@@ -277,6 +280,35 @@ impl Reading {
 
     fn index(&self, byte: usize) -> usize {
         self.characters.partition_point(|c| c.at < byte)
+    }
+
+    /// Whether a sign or separator belongs to a number across this break. At the
+    /// edge of a line it would lose that number and could move to the other end.
+    fn divides_number(&self, at: usize) -> bool {
+        let class = |at: Option<usize>| at.and_then(|at| self.characters.get(at)).map(|c| c.class);
+        let digit = |at| class(at) == Some(Class::Digit);
+        let separator = |at: Option<usize>| {
+            let character = at.and_then(|at| self.characters.get(at));
+            character.is_some_and(|c| matches!(c.character, '-' | '+' | '.' | ',' | ':' | '/'))
+        };
+        let sign = |at| class(at) == Some(Class::Sign);
+        let (before, after) = (at.checked_sub(1), Some(at));
+        digit(before) && (sign(after) || separator(after) && digit(Some(at + 1)))
+            || digit(after) && (sign(before) || separator(before) && digit(at.checked_sub(2)))
+    }
+
+    /// Move a break that would leave part of a number at the edge of a line back
+    /// between two digits or to the number's start. Without a place nearby it
+    /// stays, so a line always keeps some of the name.
+    fn settle(&self, start: usize, end: usize) -> usize {
+        const NEAR: usize = 4;
+        let (first, last) = (self.index(start), self.index(end));
+        let near = last.saturating_sub(NEAR).max(first + 1);
+        let place = (near..=last).rev().find(|at| !self.divides_number(*at));
+        match place.and_then(|at| self.characters.get(at)) {
+            Some(character) => character.at,
+            None => end,
+        }
     }
 
     /// Part of the name, with marks wherever the rest of the name decided a
@@ -504,6 +536,16 @@ mod tests {
                 "\u{200e}\u{61c}2026 final",
             ),
             (
+                "Report notes and transcripts survey (مرحبا) 2026 final",
+                "2026 final",
+                "\u{200e}\u{61c}2026 final",
+            ),
+            (
+                "Report (مرحبا) 50% final",
+                "50% final",
+                "\u{200e}\u{61c}50% final",
+            ),
+            (
                 "Report (مرحبا) 2026-12-22 final",
                 "2026-12-22 final",
                 "\u{200e}\u{61c}2026-12-22 final",
@@ -532,6 +574,31 @@ mod tests {
         let name = "مرحبا Pell 50% نهاية";
         assert_eq!(part(name, "50% نهاية"), "\u{200f}\u{200e}50% نهاية");
         assert_eq!(part("مرحبا ١٢ نهاية", "١٢ نهاية"), "١٢ نهاية");
+    }
+
+    #[test]
+    fn a_long_number_does_not_leave_its_separators_at_an_edge() {
+        let dates = ["2026-12-22"; 5].join("-");
+        for name in [
+            format!("שלום {dates}"),
+            format!("{dates} שלום"),
+            format!("Notes שלום {dates} end"),
+        ] {
+            for width in (48..=150).step_by(6) {
+                let lines = lines(&name, width as f32 + 1.);
+                let plain: Vec<_> = lines.iter().map(|line| line.replace(MARKS, "")).collect();
+                assert_eq!(plain.concat().replace(' ', ""), name.replace(' ', ""));
+                for line in &plain {
+                    assert!(!line.starts_with('-') && !line.ends_with('-'), "{plain:?}");
+                }
+            }
+        }
+        // Without right-to-left text the hyphen stays where it fits.
+        assert_eq!(lines("12-34-56", 19.), ["12-", "34-", "56"]);
+        // One that has no better place nearby still leaves something on a line.
+        let single = "שלום 1-2-3-4-5-6-7-8-9";
+        let plain = lines(single, 31.).concat().replace(MARKS, "");
+        assert_eq!(plain.replace(' ', ""), single.replace(' ', ""));
     }
 
     #[test]

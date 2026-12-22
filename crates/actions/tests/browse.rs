@@ -2,7 +2,13 @@ use pell_actions::browse::{
     BrowseError, BrowseFiles, BrowseRoot, EntryKind, FolderBatch, ListedEntry, ListedFile,
     ListedFolder, PinnedFile,
 };
-use pell_actions::files::{PageReader, ReadError, SourcePage, SourceSpan};
+use pell_actions::{
+    OpenId,
+    files::{
+        CheckedFiles, DiskVersion, HeldFile, HeldOwner, PageReader, ReadError, SourcePage,
+        SourceSpan,
+    },
+};
 use std::{
     ffi::{OsStr, OsString},
     fs,
@@ -225,6 +231,104 @@ fn a_pinned_file_keeps_its_bytes_and_identity_after_a_swap() -> io::Result<()> {
     assert_eq!(substitute.label(), pinned.label());
     assert!(!pinned.same_file(&substitute));
     assert!(pinned.same_file(&pin(&folder.0, &[], "moved.md").expect("moved file")));
+    Ok(())
+}
+
+/// Look the pin up in both orders, which must agree.
+fn owner(pin: &PinnedFile, held: &[(OpenId, HeldFile)]) -> HeldOwner {
+    let found = HeldOwner::find(pin, held.iter().copied());
+    assert_eq!(found, HeldOwner::find(pin, held.iter().rev().copied()));
+    found
+}
+
+fn probe(path: &Path) -> io::Result<DiskVersion> {
+    CheckedFiles::Native.probe(path)
+}
+
+#[test]
+fn a_held_owner_follows_its_file_and_not_a_name_or_equal_bytes() -> io::Result<()> {
+    let folder = Folder::new()?;
+    let path = folder.0.join("note.md");
+    fs::write(&path, TEXT)?;
+    let version = probe(&path)?;
+    let pinned = pin(&folder.0, &[], "note.md").expect("listed file");
+    fs::rename(&path, folder.0.join("moved.md"))?;
+    fs::write(&path, TEXT)?;
+    let moved = pin(&folder.0, &[], "moved.md").expect("moved file");
+    let copy = pin(&folder.0, &[], "note.md").expect("identical copy");
+    let copy_version = probe(&path)?;
+
+    let [first, second] = [OpenId::new(), OpenId::new()];
+    for original in [HeldFile::Version(&version), HeldFile::Pinned(&pinned)] {
+        assert_eq!(owner(&moved, &[(first, original)]), HeldOwner::One(first));
+        // The copy has the original name and bytes, but nothing holds it.
+        assert_eq!(owner(&copy, &[(first, original)]), HeldOwner::Unmatched);
+        for replacement in [HeldFile::Version(&copy_version), HeldFile::Pinned(&copy)] {
+            let held = [(first, original), (second, replacement)];
+            assert_eq!(owner(&moved, &held), HeldOwner::One(first));
+            assert_eq!(owner(&copy, &held), HeldOwner::One(second));
+        }
+    }
+    assert_eq!(owner(&moved, &[]), HeldOwner::Unmatched);
+    Ok(())
+}
+
+#[test]
+fn only_different_items_compete_for_a_held_file() -> io::Result<()> {
+    let folder = Folder::new()?;
+    let path = folder.0.join("note.md");
+    fs::write(&path, TEXT)?;
+    let versions = [probe(&path)?, probe(&path)?];
+    let pinned = pin(&folder.0, &[], "note.md").expect("listed file");
+    let again = pin(&folder.0, &[], "note.md").expect("same file");
+
+    let [first, second] = [OpenId::new(), OpenId::new()];
+    let files = [
+        HeldFile::Version(&versions[0]),
+        HeldFile::Version(&versions[1]),
+        HeldFile::Pinned(&again),
+    ];
+    let same = files.map(|file| (first, file));
+    assert_eq!(owner(&pinned, &same), HeldOwner::One(first));
+    for one in files {
+        for other in files {
+            let held = [(first, one), (second, other)];
+            assert_eq!(owner(&pinned, &held), HeldOwner::Competing);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn evidence_that_cannot_be_compared_leaves_the_owner_unknown() -> io::Result<()> {
+    let folder = Folder::new()?;
+    let path = folder.0.join("note.md");
+    fs::write(&path, TEXT)?;
+    fs::write(folder.0.join("other.md"), TEXT)?;
+    let version = probe(&path)?;
+    let pinned = pin(&folder.0, &[], "note.md").expect("listed file");
+    let other = pin(&folder.0, &[], "other.md").expect("other file");
+    // Equal bytes do not stand in for a file that was never opened.
+    let scripted = DiskVersion::fixture(TEXT, 1);
+
+    let [first, second, third] = [OpenId::new(), OpenId::new(), OpenId::new()];
+    let unknown = HeldFile::Version(&scripted);
+    let matching = HeldFile::Version(&version);
+    assert_eq!(owner(&pinned, &[(first, unknown)]), HeldOwner::Unknown);
+    let different = [(first, unknown), (second, HeldFile::Pinned(&other))];
+    assert_eq!(owner(&pinned, &different), HeldOwner::Unknown);
+    // One match does not settle it, not even for the same item.
+    for id in [first, second] {
+        let held = [(first, unknown), (id, matching)];
+        assert_eq!(owner(&pinned, &held), HeldOwner::Unknown);
+    }
+    // Two owners compete wherever the unknown one stands.
+    let mut held = [(first, unknown), (second, matching), (third, matching)];
+    for _ in 0..held.len() {
+        assert_eq!(owner(&pinned, &held), HeldOwner::Competing);
+        held.rotate_left(1);
+    }
     Ok(())
 }
 

@@ -24,15 +24,14 @@ pub(super) fn window_recipe(p: Palette, capabilities: MaterialCapabilities) -> S
 
 /// The docked sidebar's face over the window tint, or none when the window is
 /// opaque and the ordinary recipe applies. It fills its parent. Mount it outside
-/// the panel's own clip, which would cut off its shadow.
+/// the panel's own clip, which would cut off its shadow, and give it the same
+/// radius.
 pub(super) fn docked_backdrop(
     p: Palette,
     capabilities: MaterialCapabilities,
+    radius: f32,
 ) -> Option<Canvas<()>> {
-    let face = capabilities
-        .window_blur
-        .then(|| p.theme.blurred_surface(SurfaceRole::Space))
-        .filter(|face| face.backdrop.is_some())?;
+    let face = docked_face(p, capabilities, radius)?;
     Some(
         canvas(
             |_, _, _| (),
@@ -41,6 +40,19 @@ pub(super) fn docked_backdrop(
         .absolute()
         .inset_0(),
     )
+}
+
+fn docked_face(
+    p: Palette,
+    capabilities: MaterialCapabilities,
+    radius: f32,
+) -> Option<SurfaceRecipe> {
+    let mut face = capabilities
+        .window_blur
+        .then(|| p.theme.blurred_surface(SurfaceRole::Space))
+        .filter(|face| face.backdrop.is_some())?;
+    face.geometry.radius = radius;
+    Some(face)
 }
 
 fn paint_glass(face: SurfaceRecipe, bounds: Bounds<Pixels>, window: &mut Window) {
@@ -786,17 +798,18 @@ mod tests {
             local_blur: false,
         };
         let p = Palette::for_scheme(ColorScheme::Light);
-        assert!(docked_backdrop(p, blurred).is_some());
-        assert!(docked_backdrop(p, MaterialCapabilities::default()).is_none());
+        let radius = pell_design::placement::browser::PANEL_RADIUS;
+        let face = docked_face(p, blurred, radius).expect("translucent dock");
+        assert_eq!(face.geometry.radius, radius);
+        assert!(docked_face(p, MaterialCapabilities::default(), radius).is_none());
         let high = Palette::new(Theme {
             borders: BorderPolicy::HighContrast,
             ..Theme::default()
         });
-        assert!(docked_backdrop(high, blurred).is_none());
+        assert!(docked_face(high, blurred, radius).is_none());
 
         let client = Bounds::new(gpui::point(px(0.), px(0.)), gpui::size(px(300.), px(200.)));
         let face = Bounds::new(gpui::point(px(8.), px(48.)), gpui::size(px(244.), px(144.)));
-        let radius = 12.;
         let strips = outside(face, radius, client);
         for y in 0..200 {
             for x in 0..300 {

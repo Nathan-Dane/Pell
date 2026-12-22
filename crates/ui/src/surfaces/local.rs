@@ -244,7 +244,7 @@ impl Layer {
     }
 
     pub(crate) fn shell(&self, p: Palette) -> Div {
-        match self.backdrop(p, SurfaceRole::Island) {
+        match self.backdrop(p, SurfaceRole::Island, p.theme.shape.surface_radius) {
             Some(face) => div().rounded(px(p.theme.shape.surface_radius)).child(face),
             None => super::paint(div(), recipe(p, SurfaceRole::Island)),
         }
@@ -253,13 +253,19 @@ impl Layer {
     /// The face of a surface over the live editor, filling its parent. Mount it
     /// outside any clip of the surface's own content, which would cut off its
     /// shadow. Without a live layer, paint the opaque recipe instead.
-    pub(crate) fn backdrop(&self, p: Palette, role: SurfaceRole) -> Option<Canvas<()>> {
+    /// The radius applies to every face the filter can choose.
+    pub(crate) fn backdrop(
+        &self,
+        p: Palette,
+        role: SurfaceRole,
+        radius: f32,
+    ) -> Option<Canvas<()>> {
         let frame = self.0.clone()?;
+        let (opaque, local) = faces(p, role, radius);
         Some(
             canvas(
                 |_, _, _| (),
                 move |bounds, (), window, _| {
-                    let local = p.theme.local_surface(role);
                     let mut cache = frame.cache.borrow_mut();
                     let output = frame.source.borrow().output(
                         &mut cache.blur,
@@ -268,13 +274,23 @@ impl Layer {
                         p,
                         window.scale_factor(),
                     );
-                    cache.face(recipe(p, role), local, bounds, output, window);
+                    cache.face(opaque, local, bounds, output, window);
                 },
             )
             .absolute()
             .inset_0(),
         )
     }
+}
+
+fn faces(p: Palette, role: SurfaceRole, radius: f32) -> (SurfaceRecipe, Option<LocalSurface>) {
+    let mut opaque = recipe(p, role);
+    opaque.geometry.radius = radius;
+    let mut local = p.theme.local_surface(role);
+    if let Some(local) = &mut local {
+        local.recipe.geometry.radius = radius;
+    }
+    (opaque, local)
 }
 
 #[derive(Default)]
@@ -441,6 +457,22 @@ mod tests {
             ),
             2.,
         )
+    }
+
+    #[test]
+    fn every_face_keeps_the_radius_of_the_content_it_backs() {
+        use pell_design::{appearance::ColorScheme, placement::browser::PANEL_RADIUS};
+        for scheme in [ColorScheme::Light, ColorScheme::Dark] {
+            let p = Palette::for_scheme(scheme);
+            let (opaque, local) = faces(p, SurfaceRole::SpaceSheet, PANEL_RADIUS);
+            let local = local.expect("filtered sheet");
+            assert_eq!(opaque.geometry.radius, PANEL_RADIUS);
+            assert_eq!(local.recipe.geometry.radius, PANEL_RADIUS);
+            // Only the radius differs from the shared recipes.
+            let (island, filtered) = faces(p, SurfaceRole::Island, p.theme.shape.surface_radius);
+            assert_eq!(island, recipe(p, SurfaceRole::Island));
+            assert_eq!(filtered, p.theme.local_surface(SurfaceRole::Island));
+        }
     }
 
     #[test]

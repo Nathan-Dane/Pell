@@ -145,17 +145,31 @@ impl Cache {
         if !(1.0..=128.).contains(&em) {
             return None;
         }
+        // Every surface in a frame offers all visible rows to one shared budget.
+        // Leave out rows that cannot reach this one before charging for them.
+        // Allow a line of vertical offset within the row, plus the glyph itself.
+        let line = f32::from(height.max(layout.ascent + layout.descent)).max(em);
+        let above = f32::from(baseline) - line - grid.clip.bottom();
+        let below = grid.clip.top() - f32::from(baseline) - line;
+        let distance = above.max(below);
+        // Masks stop at 256 device pixels, so nothing taller is ever sampled.
+        if distance > (256. / scale).max(4. * em) {
+            return Some(());
+        }
         let dilation = self.text.glyph_dilation_for_color(super::super::color(ink));
         // Paint order need not be monotonic. Reject oversized runs in constant time
         // rather than binary searching by position or scanning a whole long line.
         budget.runs = budget.runs.checked_sub(layout.runs.len())?;
         for run in &layout.runs {
-            budget.visits = budget.visits.checked_sub(run.glyphs.len())?;
             let bbox = self
                 .text
                 .font_metrics(run.font_id)
                 .bounding_box(layout.font_size);
             let reach = bbox.size.map(|v| f32::from(v).max(em) + 2. / scale);
+            if distance > reach.height {
+                continue;
+            }
+            budget.visits = budget.visits.checked_sub(run.glyphs.len())?;
             for glyph in &run.glyphs {
                 let x = f32::from(origin.x + glyph.position.x);
                 let y = f32::from(baseline + glyph.position.y);

@@ -906,9 +906,9 @@ impl Host {
         // layer is live only where the sheet covers the text view.
         let backdrop = if mode == Mode::Dock {
             let capabilities = self.materials.as_ref().map(|m| m.capabilities());
-            surfaces::docked_backdrop(p, capabilities.unwrap_or_default())
+            surfaces::docked_backdrop(p, capabilities.unwrap_or_default(), PANEL_RADIUS)
         } else {
-            self.local.layer.backdrop(p, role)
+            self.local.layer.backdrop(p, role, PANEL_RADIUS)
         };
         let panel = div().id("files-sidebar");
         let panel = if backdrop.is_some() {

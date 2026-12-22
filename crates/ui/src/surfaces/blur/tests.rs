@@ -225,3 +225,201 @@ fn traffic_light_exclusion_also_clips_the_island_halo() {
     assert!(grid.touched);
     assert!(grid.cost(rect(70., 48., 8., 8.)) > 0);
 }
+
+/// Fixed metrics and solid glyphs, so admission does not depend on a font.
+struct Blocks;
+
+impl PlatformTextSystem for Blocks {
+    fn add_fonts(&self, _: Vec<std::borrow::Cow<'static, [u8]>>) -> gpui::Result<()> {
+        Ok(())
+    }
+    fn all_font_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn font_id(&self, _: &gpui::Font) -> gpui::Result<gpui::FontId> {
+        Ok(gpui::FontId(0))
+    }
+    fn font_metrics(&self, id: gpui::FontId) -> gpui::FontMetrics {
+        gpui::NoopTextSystem.font_metrics(id)
+    }
+    fn typographic_bounds(
+        &self,
+        id: gpui::FontId,
+        glyph: gpui::GlyphId,
+    ) -> gpui::Result<Bounds<f32>> {
+        gpui::NoopTextSystem.typographic_bounds(id, glyph)
+    }
+    fn advance(&self, id: gpui::FontId, glyph: gpui::GlyphId) -> gpui::Result<gpui::Size<f32>> {
+        gpui::NoopTextSystem.advance(id, glyph)
+    }
+    fn glyph_for_char(&self, _: gpui::FontId, ch: char) -> Option<gpui::GlyphId> {
+        Some(gpui::GlyphId(ch as u32))
+    }
+    fn glyph_raster_bounds(
+        &self,
+        _: &gpui::RenderGlyphParams,
+    ) -> gpui::Result<Bounds<gpui::DevicePixels>> {
+        let px = gpui::DevicePixels;
+        Ok(Bounds::new(point(px(0), px(-20)), size(px(16), px(24))))
+    }
+    fn rasterize_glyph(
+        &self,
+        _: &gpui::RenderGlyphParams,
+        bounds: Bounds<gpui::DevicePixels>,
+    ) -> gpui::Result<(gpui::Size<gpui::DevicePixels>, Vec<u8>)> {
+        let area = bounds.size.width.0 * bounds.size.height.0;
+        Ok((bounds.size, vec![90; area as usize]))
+    }
+    fn layout_line(&self, text: &str, size: Pixels, runs: &[gpui::FontRun]) -> LineLayout {
+        gpui::NoopTextSystem.layout_line(text, size, runs)
+    }
+    fn recommended_rendering_mode(&self, _: gpui::FontId, _: Pixels) -> gpui::TextRenderingMode {
+        gpui::TextRenderingMode::Grayscale
+    }
+}
+
+/// A dense row of 100 glyphs in one or more font runs.
+fn dense_row(seed: usize, runs: usize) -> LineLayout {
+    let mut row = LineLayout {
+        font_size: gpui::px(17.),
+        width: gpui::px(800.),
+        ascent: gpui::px(16.),
+        descent: gpui::px(4.),
+        runs: Vec::new(),
+        len: 100,
+    };
+    for run in 0..runs {
+        let mut glyphs = gpui::ShapedGlyphs::default();
+        for i in (0..100).filter(|i| i * runs / 100 == run) {
+            glyphs.push(gpui::ShapedGlyph {
+                id: gpui::GlyphId(((seed * 7 + i) % 50) as u32),
+                position: point(gpui::px(i as f32 * 8.), gpui::px(0.)),
+                index: i,
+                is_emoji: false,
+            });
+        }
+        row.runs.push(gpui::ShapedRun {
+            font_id: gpui::FontId(run),
+            glyphs,
+        });
+    }
+    row
+}
+
+#[test]
+fn a_full_sidebar_and_the_other_islands_share_one_frame_of_dense_text() {
+    let limits = Limits {
+        low: [0; 3],
+        high: [255; 3],
+        span: 0.,
+    };
+    for (width, height) in [(1920., 1080.), (1920., 1200.), (2560., 1440.)] {
+        for runs in [1, 3] {
+            let rows: Vec<_> = (0..(height / 24.) as usize + 1)
+                .map(|seed| dense_row(seed, runs))
+                .collect();
+            let window = rect(0., 0., width, height).map(gpui::px);
+            let view = crate::viewport::PaintArea::new(window, gpui::px(88.), gpui::px(48.), 2.);
+            // The header paints Files, the tabs and the trailing island first.
+            let surfaces = [
+                (rect(96., 8., 40., 40.), 16.8),
+                (rect(width / 2. - 400., 8., 800., 40.), 16.8),
+                (rect(width - 90., 8., 80., 40.), 16.8),
+                (rect(8., 52., width - 16., height - 60.), 20.),
+            ];
+            let mut blur = Blur::new(Arc::new(Blocks));
+            // The first frame rasterizes every mask and the second reuses them.
+            for _ in 0..2 {
+                blur.begin_frame();
+                for (i, (area, sigma)) in surfaces.iter().enumerate() {
+                    let ink = Color { rgb: 0, alpha: 1. };
+                    let source = rows
+                        .iter()
+                        .enumerate()
+                        .map(|(row, layout)| Primitive::Line {
+                            origin: point(gpui::px(width / 2. - 400.), gpui::px(row as f32 * 24.)),
+                            height: gpui::px(24.),
+                            layout,
+                            ink,
+                        });
+                    let effect = Backdrop {
+                        blur: *sigma,
+                        saturation: 1.,
+                    };
+                    let output = blur.render(
+                        area.map(gpui::px),
+                        view,
+                        2.,
+                        0xffffff,
+                        CLEAR,
+                        effect,
+                        limits,
+                        source,
+                    );
+                    assert!(
+                        !matches!(output, Output::Opaque),
+                        "surface {i} at {width} x {height} with {runs} runs"
+                    );
+                    if i % 2 == 1 {
+                        assert!(matches!(output, Output::Image { .. }));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn rows_out_of_reach_cost_nothing_and_the_halo_is_kept() {
+    let limits = Limits {
+        low: [0; 3],
+        high: [255; 3],
+        span: 0.,
+    };
+    let view = crate::viewport::PaintArea::new(
+        rect(0., 0., 900., 2000.).map(gpui::px),
+        gpui::px(0.),
+        gpui::px(0.),
+        2.,
+    );
+    let area = rect(100., 1000., 300., 40.).map(gpui::px);
+    let near = dense_row(1, 1);
+    // Far more glyphs than one frame may visit, in a row that cannot matter.
+    let far = {
+        let mut row = dense_row(0, 1);
+        row.runs = vec![row.runs[0].clone(); 400];
+        row
+    };
+    let render = |tops: &[(f32, &LineLayout)]| {
+        let source = tops.iter().map(|&(top, layout)| Primitive::Line {
+            origin: point(gpui::px(100.), gpui::px(top)),
+            height: gpui::px(24.),
+            layout,
+            ink: BLACK,
+        });
+        let effect = Backdrop {
+            blur: 16.8,
+            saturation: 1.,
+        };
+        Blur::new(Arc::new(Blocks)).render(area, view, 2., 0xffffff, CLEAR, effect, limits, source)
+    };
+    let pixels = |output| match output {
+        Output::Image { bgra, .. } => bgra,
+        _ => panic!("missing tile"),
+    };
+    // The filter reaches about 50 px past the island. Each row there counts.
+    let alone = pixels(render(&[(1010., &near)]));
+    for halo in [960., 1050.] {
+        assert!(
+            pixels(render(&[(1010., &near), (halo, &near)])) != alone,
+            "{halo}"
+        );
+    }
+    for away in [0., 1900.] {
+        assert!(
+            pixels(render(&[(1010., &near), (away, &far)])) == alone,
+            "{away}"
+        );
+    }
+    assert!(matches!(render(&[(1010., &far)]), Output::Opaque));
+}

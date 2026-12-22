@@ -39,7 +39,7 @@ pub struct OpenReply {
 pub enum OpenResult {
     Retry(OpenWork),
     Ignore,
-    Failed(FileError),
+    Failed(std::path::PathBuf, FileError),
     Opened(Opened, bool),
     Activate(OpenId, bool),
 }
@@ -151,7 +151,7 @@ impl FileOperations {
         match outcome {
             Ok(ReadOutcome::Opened(opened)) => OpenResult::Opened(opened, focus),
             Ok(ReadOutcome::Activate(target)) => OpenResult::Activate(target, focus),
-            Err(error) => OpenResult::Failed(error),
+            Err(error) => OpenResult::Failed(request.path, error),
         }
     }
 }

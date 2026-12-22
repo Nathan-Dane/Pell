@@ -250,6 +250,7 @@ fn failure(kind: FileKind, error: FileError) -> &'static str {
         | FileError::Unavailable
         | FileError::Conflict
         | FileError::UnsupportedFile
+        | FileError::Ambiguous
         | FileError::ChangedWhileOpening => error.message(),
     }
 }
@@ -891,11 +892,15 @@ impl Host {
             paths,
         );
         cx.notify();
+        // Automatic activation must not clear a sibling Open's failure.
+        let notice = self.file_notice.take();
         match result {
             OpenResult::Retry(work) => self.run_open(work, files, window, cx),
             OpenResult::Ignore => {}
-            OpenResult::Failed(error) => {
-                self.file_failure = Some(failure(FileKind::Open, error));
+            OpenResult::Failed(path, error) => {
+                let name = CloseRequest::native_label(path.file_name().unwrap_or(path.as_os_str()));
+                let message = failure(FileKind::Open, error);
+                self.file_notice = Some(format!("{name} · {message}").into());
             }
             OpenResult::Opened(opened, focus) => {
                 if focus && self.open_can_focus() {
@@ -909,6 +914,9 @@ impl Host {
                     self.switch_tab(id, window, cx);
                 }
             }
+        }
+        if self.file_notice.is_none() {
+            self.file_notice = notice;
         }
     }
 
@@ -931,7 +939,9 @@ impl Host {
         cx: &mut Context<Self>,
     ) {
         self.file_failure = None;
-        self.file_notice = None;
+        if !self.operations.opening() {
+            self.file_notice = None;
+        }
         self.file_hold = false;
         cx.notify();
         let paths = self.tab_paths();

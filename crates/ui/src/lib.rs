@@ -224,7 +224,7 @@ struct Host {
     tabs: desktop::Tabs,
     panel: Option<files::Panel>,
     file_failure: Option<&'static str>,
-    /// A failed save in another tab, named so this document is not blamed.
+    /// A named background failure survives automatic tab activation.
     file_notice: Option<gpui::SharedString>,
     /// An action was refused while file work is pending.
     file_hold: bool,

@@ -1011,6 +1011,41 @@ fn concurrent_open_routes_both_orders_and_coalesces_aliases() {
 }
 
 #[test]
+fn concurrent_open_names_an_ambiguous_request_without_retiring_its_peer() {
+    let workspace = pell_views::Workspace::new(opened());
+    let mut ops = FileOperations::default();
+    let mut flow = FileLifecycle::default();
+    let first = request(&mut ops, &mut flow, &workspace, "bound").expect("first");
+    let second = request(&mut ops, &mut flow, &workspace, "bound").expect("second");
+    let peer = OpenId::new();
+    let finish = |ops: &mut FileOperations, work: OpenWork| {
+        let mut competing = targets(&workspace);
+        competing.push((peer, PathBuf::from("BOUND").into()));
+        ops.finish_open(
+            work.execute(FILES),
+            workspace.active_id(),
+            Document(workspace.active()),
+            competing,
+        )
+    };
+    let OpenResult::Retry(retry) = finish(&mut ops, first) else {
+        panic!("recheck")
+    };
+    assert!(matches!(finish(&mut ops, retry),
+        OpenResult::Failed(path, FileError::Ambiguous) if path == Path::new("bound")));
+    assert!(ops.opening());
+    assert!(matches!(
+        ops.finish_open(
+            second.execute(FILES),
+            workspace.active_id(),
+            Document(workspace.active()),
+            targets(&workspace)
+        ),
+        OpenResult::Activate(_, true)
+    ));
+}
+
+#[test]
 fn concurrent_open_bounds_pending_work_and_rejects_foreign_delivery() {
     let workspace = pell_views::Workspace::new(opened());
     let mut flow = FileLifecycle::default();

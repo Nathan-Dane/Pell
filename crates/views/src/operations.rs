@@ -364,6 +364,7 @@ pub enum FileError {
     Unavailable,
     UnsupportedFile,
     ChangedWhileOpening,
+    Ambiguous,
     Read,
     Write,
     Exists,
@@ -394,6 +395,7 @@ impl FileError {
         match self {
             Self::Busy => labels::SAVE_BUSY,
             Self::Unavailable => labels::SAVE_UNAVAILABLE,
+            Self::Ambiguous => labels::AMBIGUOUS,
             Self::Read => labels::ERROR,
             Self::UnsupportedFile => crate::en::UNSUPPORTED,
             Self::ChangedWhileOpening => crate::en::CHANGED,
@@ -722,7 +724,7 @@ fn resolve_open(
             return Err(if writing {
                 FileError::Exists
             } else {
-                FileError::Read
+                FileError::Ambiguous
             });
         }
         found = Some(*id);

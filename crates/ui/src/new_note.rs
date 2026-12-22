@@ -65,6 +65,7 @@ impl Host {
             return false;
         };
         if self.file_in_flight() {
+            self.hold_file_work(cx);
             window.prevent_default();
             cx.stop_propagation();
             return true;

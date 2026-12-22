@@ -1051,6 +1051,15 @@ fn concurrent_open_bounds_pending_work_and_rejects_foreign_delivery() {
         finish(&mut ops, retry),
         OpenResult::Activate(_, false)
     ));
+    let abandoned = request(&mut ops, &mut flow, &workspace, "bound").expect("pending at quit");
+    ops.abandon_opens();
+    assert!(!ops.opening());
+    let latest = request(&mut ops, &mut flow, &workspace, "bound").expect("after cancel");
+    assert!(matches!(finish(&mut ops, abandoned), OpenResult::Ignore));
+    assert!(matches!(
+        finish(&mut ops, latest),
+        OpenResult::Activate(_, true)
+    ));
     let foreign = request(
         &mut FileOperations::default(),
         &mut flow,

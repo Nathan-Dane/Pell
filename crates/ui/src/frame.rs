@@ -59,6 +59,33 @@ pub(super) fn passive_clearance(
 }
 
 impl Host {
+    /// Stack file messages below the header and clear the text beneath them.
+    pub(super) fn file_notices(
+        &self,
+        p: Palette,
+        depth: Pixels,
+        progress: Option<&'static str>,
+        window: &Window,
+        mut clear_top: impl FnMut(Pixels),
+    ) -> Vec<Stateful<Div>> {
+        let mut top = depth.max(px(TOP + GROUP)) + px(CLEAR);
+        [
+            ("disk-warning", self.disk_warning().map(Into::into)),
+            ("file-failure", self.file_failure.map(Into::into)),
+            ("other-file", self.file_notice.clone()),
+            ("file-hold", self.hold_feedback().map(Into::into)),
+            ("file-progress", progress.map(Into::into)),
+        ]
+        .into_iter()
+        .filter_map(|(id, message): (_, Option<gpui::SharedString>)| {
+            let (bottom, notice) = status::file_notice(window, p, id, message?, top);
+            clear_top(bottom);
+            top = bottom + px(CLEAR);
+            Some(notice)
+        })
+        .collect()
+    }
+
     pub(super) fn document_frame(
         &mut self,
         p: Palette,
@@ -115,19 +142,9 @@ impl Host {
             lower,
         );
         insets.clear_top(chrome.depth);
-        let mut top = chrome.depth.max(px(TOP + GROUP)) + px(CLEAR);
-        let file_notices: Vec<_> = [
-            ("disk-warning", self.disk_warning()),
-            ("file-failure", self.file_failure),
-        ]
-        .into_iter()
-        .filter_map(|(id, message)| {
-            let (bottom, notice) = status::file_notice(window, p, id, message?, top);
+        let file_notices = self.file_notices(p, chrome.depth, None, window, |bottom| {
             insets.clear_top(bottom);
-            top = bottom + px(CLEAR);
-            Some(notice)
-        })
-        .collect();
+        });
         if let Some(dialog) = &self.dialog {
             let client = window.viewport_size();
             let caption = caption_mask(self.caption, chrome, client.width);

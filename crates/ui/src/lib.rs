@@ -170,6 +170,9 @@ fn launch(
             panel: None,
             file_lifecycle: Default::default(),
             file_failure: None,
+            file_notice: None,
+            file_hold: false,
+            operations: Default::default(),
             tab_navigation: false,
             dialog: None,
             buttons: Default::default(),
@@ -221,6 +224,11 @@ struct Host {
     tabs: desktop::Tabs,
     panel: Option<files::Panel>,
     file_failure: Option<&'static str>,
+    /// A failed save in another tab, named so this document is not blamed.
+    file_notice: Option<gpui::SharedString>,
+    /// An action was refused while file work is pending.
+    file_hold: bool,
+    operations: pell_views::operations::FileOperations,
     file_lifecycle: pell_views::operations::FileLifecycle,
     #[cfg(target_os = "macos")]
     lights: Option<gpui::Pixels>,

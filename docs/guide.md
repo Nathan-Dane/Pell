@@ -13,7 +13,8 @@ activates its tab.
 
 You can open another file while the first loads. Keep typing or switch
 tabs and the incoming files will open in the background. Up to eight
-files can load at once. Wait for them to finish before saving or closing.
+files can load at once. Wait for them to finish before saving or closing a tab.
+Closing the window cancels pending Opens, even if you then cancel the close.
 You can also switch tabs during a regular save. The save stays with the
 original tab.
 

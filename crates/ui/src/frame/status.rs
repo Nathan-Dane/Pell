@@ -522,14 +522,14 @@ pub(super) fn file_notice(
     window: &Window,
     p: Palette,
     id: &'static str,
-    message: &'static str,
+    message: SharedString,
     top: Pixels,
 ) -> (Pixels, Stateful<Div>) {
     let run = window.text_style().to_run(message.len());
     let available = (window.viewport_size().width.as_f32() - 2. * CLEAR).max(1.);
     let width =
-        (label_width(window, message.into(), run.clone()) + 2. * ROW_PAD + 3.).min(available);
-    let height = label_height(window, message.into(), run, (width - 2. * ROW_PAD).max(1.));
+        (label_width(window, message.clone(), run.clone()) + 2. * ROW_PAD + 3.).min(available);
+    let height = label_height(window, message.clone(), run, (width - 2. * ROW_PAD).max(1.));
     let padding = px(2. * ROW_PAD);
     let warning = status_shell(p)
         .id(id)
@@ -543,9 +543,9 @@ pub(super) fn file_notice(
         .line_height(px(LINE_HEIGHT))
         .whitespace_normal()
         .role(Role::Status)
-        .aria_label(message)
+        .aria_label(message.clone())
         .a11y_synthetic_children(|b| b.parent_node().set_live(gpui::accesskit::Live::Polite))
-        .child(gpui::Text::new_inaccessible(message.into()));
+        .child(gpui::Text::new_inaccessible(message));
     (top + height + padding, warning)
 }
 

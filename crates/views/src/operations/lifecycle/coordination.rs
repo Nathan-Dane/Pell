@@ -9,6 +9,7 @@ const MAX_PENDING: usize = 8;
 #[derive(Default)]
 pub struct FileOperations {
     pending: Vec<u64>,
+    abandoned: Vec<u64>,
     focus: Option<(u64, OpenId)>,
     writer: Option<OpenId>,
 }
@@ -48,6 +49,13 @@ impl FileOperations {
         !self.pending.is_empty()
     }
 
+    /// Closing a window must not depend on a slow filesystem. Keep the
+    /// worker slots charged until replies arrive if the user cancels quit.
+    pub fn abandon_opens(&mut self) {
+        self.yield_focus();
+        self.abandoned.append(&mut self.pending);
+    }
+
     pub fn yield_focus(&mut self) {
         self.focus = None;
     }
@@ -83,7 +91,7 @@ impl FileOperations {
             return Err(FileError::Stale);
         }
         self.yield_focus();
-        if self.pending.len() >= MAX_PENDING || self.writer.is_some() {
+        if self.pending.len() + self.abandoned.len() >= MAX_PENDING || self.writer.is_some() {
             flow.phase = FilePhase::Failed {
                 kind: FileKind::Open,
                 path: Some(job.path),
@@ -119,6 +127,7 @@ impl FileOperations {
         } = reply;
         let id = request.id;
         let Some(index) = self.pending.iter().position(|key| *key == id) else {
+            self.abandoned.retain(|key| *key != id);
             return OpenResult::Ignore;
         };
         // A competing read may have installed the very same object. Recheck

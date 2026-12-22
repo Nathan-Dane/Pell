@@ -177,10 +177,15 @@ with Japanese and emoji. Open the options of each at 100%, 125%, 150% and 200%
 scale. The whole name should wrap above **Browse folder** without a cut or an extra
 line, and the space below it should match that of a short name. Do this on the last
 visible row too, where the menu should move up and stay in the window. At
-430 × 390 px, use a name too long for the window, such as one with many invisible
-direction marks. **Browse folder** should stay in view with its focus ring, the name
-should scroll with the pointer, and Enter should still browse the folder. A screen
-reader should be able to read the full name.
+430 × 390 px, use a name too long for the window, such as 84 right-to-left override
+marks (U+202E) followed by END. **Browse folder** should stay in view with its focus
+ring, and the name should scroll with the pointer. Page Down should reach END,
+repeating a line from the page before, and Page Up should return to the start. The
+focus should not move, and nothing behind the menu should scroll. Up, Down, Tab, Home
+and End should still act on the item. Scroll down, press Escape and open the menu
+again. It should show the start of the name. Enter should still browse the folder,
+also after paging. In a menu whose caption fits, the page keys should do nothing.
+A screen reader should be able to read the full name.
 
 Dock Files at 420 px, open a few folders, search, scroll and focus a row. Choose
 **Full sidebar** from **Sort and browse**. It should come second, between

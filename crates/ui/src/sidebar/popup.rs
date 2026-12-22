@@ -2,12 +2,15 @@
 //! and a folder's options. They list only what works now.
 use super::{CONTROLS, FIRST_ITEM, Mode, SORT, Sidebar, control_id};
 use crate::{
-    Host, Palette, controls, desktop::close_request, files::glyph::Glyph, modal,
+    Host, Palette, controls,
+    desktop::close_request,
+    files::{glyph::Glyph, reading_offset},
+    modal,
     new_note::file_shortcut,
 };
 use gpui::{
-    Context, Div, FontWeight, KeyDownEvent, Pixels, Role, SharedString, Size, Stateful, TextRun,
-    Toggled, Window, WindowTextSystem, div, prelude::*, px, rgb,
+    Context, Div, FontWeight, KeyDownEvent, Pixels, Role, ScrollHandle, SharedString, Size,
+    Stateful, TextRun, Toggled, Window, WindowTextSystem, div, point, prelude::*, px, rgb,
 };
 use pell_design::{
     CONTROL_HEIGHT,
@@ -46,6 +49,8 @@ pub(super) struct Popup {
     /// The control it opened from, in the window it was measured in.
     anchor: Area,
     client: Size<Pixels>,
+    /// A caption too tall for the window. Every menu starts at its first line.
+    caption: ScrollHandle,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -192,6 +197,17 @@ fn fit_caption(parts: &[Part], row: f32, caption: f32, max_height: f32) -> f32 {
     caption.min(room.max(CAPTION_LINE))
 }
 
+/// Where a page key moves a caption that shows this much of itself. Pages share
+/// a line, so one cut at an edge is whole on the next page. Other keys, and a
+/// caption that fits, are left alone.
+fn page_caption(key: &str, offset: Pixels, shown: Pixels, limit: Pixels) -> Option<Pixels> {
+    if !matches!(key, "pageup" | "pagedown") || limit <= px(0.) {
+        return None;
+    }
+    let page = (shown - px(CAPTION_LINE.ceil())).max(shown / 2.);
+    reading_offset(key, offset, page, limit)
+}
+
 /// Each part of a menu this wide, from the menu's own corner.
 fn layout(parts: &[Part], row: f32, caption: f32, width: f32) -> Vec<Area> {
     let inner = (width - 2. * MENU_INSET).max(0.);
@@ -268,19 +284,25 @@ impl Sidebar {
     }
 }
 
-#[cfg(test)]
 impl Popup {
-    pub(super) fn at_origin() -> Self {
+    fn new(kind: Kind, anchor: Area, client: Size<Pixels>) -> Self {
         Self {
-            kind: Kind::Sort { full: false },
-            anchor: Area {
-                left: 0.,
-                top: 0.,
-                width: 28.,
-                height: 30.,
-            },
-            client: Size::default(),
+            kind,
+            anchor,
+            client,
+            caption: ScrollHandle::new(),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn at_origin() -> Self {
+        let anchor = Area {
+            left: 0.,
+            top: 0.,
+            width: 28.,
+            height: 30.,
+        };
+        Self::new(Kind::Sort { full: false }, anchor, Size::default())
     }
 }
 
@@ -300,11 +322,7 @@ impl Host {
         self.press = None;
         self.end_input(window, cx);
         self.modal_press = None;
-        self.sidebar.popup = Some(Popup {
-            kind,
-            anchor,
-            client: window.viewport_size(),
-        });
+        self.sidebar.popup = Some(Popup::new(kind, anchor, window.viewport_size()));
         self.tab_navigation = window.last_input_was_keyboard();
         let first = self.button_focus(control_id(FIRST_ITEM), cx).clone();
         self.focus_control(&first, window, cx);
@@ -397,6 +415,20 @@ impl Host {
             }
             return true;
         }
+        // The item keeps the focus and stays in view while the name moves.
+        let caption = &popup.caption;
+        if !m.shift
+            && let Some(y) = page_caption(
+                &key.key,
+                caption.offset().y,
+                caption.bounds().size.height,
+                caption.max_offset().y,
+            )
+        {
+            caption.set_offset(point(px(0.), y));
+            cx.notify();
+            return true;
+        }
         let count = popup.kind.items().count();
         let at = (FIRST_ITEM..CONTROLS)
             .position(|slot| self.sidebar_control_focused(slot, window))
@@ -451,6 +483,7 @@ impl Host {
         let tall = fit_caption(parts, row, tall, space.max_height);
         let place = browser::popup(client, popup.anchor, height(parts, row, tall));
         let label = popup.kind.label();
+        let scroll = popup.caption.clone();
         let mut slot = FIRST_ITEM;
         let mut content = Vec::new();
         let mut bottom = MENU_INSET;
@@ -474,6 +507,7 @@ impl Host {
                     .w(px(area.width))
                     .h(px(area.height))
                     .overflow_y_scroll()
+                    .track_scroll(&scroll)
                     .whitespace_normal()
                     .text_size(px(CAPTION_SIZE))
                     .line_height(px(CAPTION_LINE))
@@ -702,6 +736,60 @@ mod tests {
         }
         // Without any room it keeps one line, and the whole menu scrolls.
         assert_eq!(fit_caption(FOLDER, 32., 500., 20.), CAPTION_LINE);
+    }
+
+    #[test]
+    fn page_keys_reveal_every_line_of_an_oversized_caption() {
+        let line = 17.;
+        let space = browser::popup((430., 390.), Popup::at_origin().anchor, 0.);
+        // 19 lines are the escaped name of a folder with 84 direction marks.
+        for lines in [19, 60] {
+            let text = lines as f32 * line;
+            let shown = fit_caption(FOLDER, 32., caption_height(lines, line), space.max_height);
+            near(shown, 259.);
+            let limit = text - shown;
+            let turn =
+                |key, offset| page_caption(key, px(offset), px(shown), px(limit)).map(f32::from);
+            let mut stops = vec![0.];
+            while let Some(offset) = turn("pagedown", stops[stops.len() - 1]) {
+                if offset == stops[stops.len() - 1] {
+                    break;
+                }
+                stops.push(offset);
+            }
+            near(stops[stops.len() - 1], -limit);
+            for index in 0..lines {
+                let top = index as f32 * line;
+                assert!(
+                    stops
+                        .iter()
+                        .any(|y| top + y >= -0.01 && top + line + y <= shown + 0.01),
+                    "line {index} of {lines}"
+                );
+            }
+            let mut offset = -limit;
+            for _ in &stops {
+                offset = turn("pageup", offset).expect("a page up");
+            }
+            assert_eq!(offset, 0.);
+            // The items keep every other key.
+            for key in [
+                "up", "down", "home", "end", "tab", "enter", "space", "escape",
+            ] {
+                assert_eq!(turn(key, 0.), None, "{key}");
+            }
+        }
+        for key in ["pageup", "pagedown"] {
+            assert_eq!(page_caption(key, px(0.), px(CAPTION_LINE), px(0.)), None);
+        }
+    }
+
+    #[test]
+    fn a_new_menu_starts_at_the_first_line_of_its_caption() {
+        let read = Popup::at_origin();
+        read.caption.set_offset(point(px(0.), px(-64.)));
+        assert_eq!(Popup::at_origin().caption.offset().y, px(0.));
+        assert_eq!(read.caption.offset().y, px(-64.));
     }
 
     #[test]

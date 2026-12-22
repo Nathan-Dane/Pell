@@ -174,7 +174,8 @@ From the keyboard, Down moves from the search into the list.
 | Shift+F10 | Show the folder's options |
 
 An open menu in Files keeps the keyboard. The arrow keys and Tab move through
-it, and Escape closes it. Ctrl+Tab and the shortcuts for New, Open, Save and
+it, and Escape closes it. Page Up and Page Down scroll a folder name that is too
+long for the window. Ctrl+Tab and the shortcuts for New, Open, Save and
 Close tab do nothing until then.
 
 Tab crosses the rows in one step, then continues to the rest of the window. While

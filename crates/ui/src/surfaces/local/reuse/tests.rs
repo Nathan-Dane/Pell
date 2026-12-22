@@ -25,7 +25,7 @@ fn request(bounds: Bounds<Pixels>) -> Request {
         limits: Limits {
             low: [0; 3],
             high: [255; 3],
-            span: 0.,
+            gain: 1.,
         },
     }
 }
@@ -222,7 +222,7 @@ fn every_change_to_a_surface_filters_again() {
         ("radius", |r| r.backdrop.blur = 16.8),
         ("saturation", |r| r.backdrop.saturation = 1.),
         ("limits", |r| r.limits.low = [195; 3]),
-        ("easing", |r| r.limits.span = 400.),
+        ("easing", |r| r.limits.gain = 1.5),
     ];
     for (name, edit) in edits {
         for i in 0..3 {

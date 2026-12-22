@@ -63,7 +63,7 @@ impl Blur {
             || !cfg!(target_os = "macos")
             || !(0.5..=4.).contains(&scale)
             || (0..3).any(|i| limits.low[i] > limits.high[i])
-            || !limits.span.is_finite()
+            || !limits.gain.is_finite()
             || !backdrop.saturation.is_finite()
             || !(0.0..=1.).contains(&fill.alpha)
         {
@@ -103,12 +103,12 @@ fn mix(base: Rgb, top: Rgb, alpha: f32) -> Rgb {
     std::array::from_fn(|i| base[i] + alpha * (top[i] - base[i]))
 }
 
-/// Channel limits for the filtered image, and how fast ink approaches them.
+/// Channel limits for the filtered image, and how strongly ink approaches them.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct Limits {
     pub low: [u8; 3],
     pub high: [u8; 3],
-    pub span: f32,
+    pub gain: f32,
 }
 
 impl Limits {
@@ -123,7 +123,7 @@ impl Limits {
             if room <= 0. {
                 return base;
             }
-            let x = moved / room.max(self.span);
+            let x = moved * self.gain / room;
             (base + room * x / (1. + x.powi(4)).powf(0.25)).clamp(low, high)
         })
     }

@@ -1,6 +1,8 @@
 use super::*;
 
 const BLACK: Color = Color { rgb: 0, alpha: 1. };
+/// The filter that Design gives the floating islands.
+const ISLAND: f32 = 10.;
 const CLEAR: Color = Color { rgb: 0, alpha: 0. };
 const EFFECT: Backdrop = Backdrop {
     blur: 6.,
@@ -21,7 +23,7 @@ fn render(x: f32, viewport: Bounds<f32>) -> Output {
         Limits {
             low: [0; 3],
             high: [255; 3],
-            span: 0.,
+            gain: 1.,
         },
     )
 }
@@ -66,7 +68,7 @@ fn saturation_then_rgb_limits_then_translucent_tint() {
     let limits = |low, high| Limits {
         low,
         high,
-        span: 0.,
+        gain: 1.,
     };
     // Paper on a limit leaves no room, so these show each stage exactly.
     let at =
@@ -88,8 +90,8 @@ fn saturation_then_rgb_limits_then_translucent_tint() {
 fn easing_keeps_paper_fixed_and_never_passes_a_limit() {
     let limits = Limits {
         low: [0; 3],
-        high: [43, 43, 49],
-        span: 44.,
+        high: [68, 78, 118],
+        gain: 1.5,
     };
     let paper = [22., 28., 39.];
     assert_eq!(limits.ease(paper, paper), paper);
@@ -98,7 +100,8 @@ fn easing_keeps_paper_fixed_and_never_passes_a_limit() {
     for value in -254..=510 {
         let next = limits.ease([value as f32; 3], paper);
         for c in 0..3 {
-            assert!(next[c] >= last[c] && next[c] <= limits.high[c] as f32);
+            // Nearly at the limit, rounding can step back a little.
+            assert!(next[c] >= last[c] - 1e-3 && next[c] <= limits.high[c] as f32);
         }
         last = next;
     }
@@ -115,14 +118,14 @@ fn ordinary_ink_densities_reach_different_faces_through_the_whole_filter() {
             ColorScheme::Light,
             SurfaceRole::Island,
             [
-                0xfafcfd, 0xf7f8fa, 0xf4f5f7, 0xf0f2f4, 0xeeeff1, 0xececed, 0xebebeb,
+                0xfafbfd, 0xf4f6f8, 0xeff0f3, 0xeaebee, 0xe6e7e9, 0xe2e2e4, 0xe0e0e0,
             ],
         ),
         (
             ColorScheme::Dark,
             SurfaceRole::Island,
             [
-                0x2d3440, 0x2e3540, 0x2f3541, 0x303641, 0x313641, 0x313742, 0x313742,
+                0x2d3440, 0x343a46, 0x39404d, 0x3d4553, 0x3e4757, 0x3f485d, 0x3f4860,
             ],
         ),
         (
@@ -156,7 +159,7 @@ fn ordinary_ink_densities_reach_different_faces_through_the_whole_filter() {
             let limits = Limits {
                 low: local.min_rgb,
                 high: local.max_rgb,
-                span: local.ink_span,
+                gain: local.ink_gain,
             };
             let Output::Image { bgra, .. } = grid.finish(local.recipe.fill, effect, limits) else {
                 panic!("missing tile")
@@ -206,8 +209,11 @@ fn a_full_sidebar_is_sampled_more_coarsely_within_the_same_limits() {
         assert!(grid.x.count <= 510 && grid.y.count <= 510);
     }
     let island = rect(0., 0., 600., 40.);
-    let grid = Grid::new(island, island, 0, 16.8).expect("island");
-    assert!(grid.x.step <= 16.8 / 3., "small surfaces keep full detail");
+    let grid = Grid::new(island, island, 0, ISLAND).expect("island");
+    assert!(
+        grid.x.step <= ISLAND / 3.,
+        "small surfaces keep full detail"
+    );
 }
 
 #[test]
@@ -316,7 +322,7 @@ fn a_full_sidebar_and_the_other_islands_share_one_frame_of_dense_text() {
     let limits = Limits {
         low: [0; 3],
         high: [255; 3],
-        span: 0.,
+        gain: 1.,
     };
     for (width, height) in [(1920., 1080.), (1920., 1200.), (2560., 1440.)] {
         for runs in [1, 3] {
@@ -327,9 +333,9 @@ fn a_full_sidebar_and_the_other_islands_share_one_frame_of_dense_text() {
             let view = crate::viewport::PaintArea::new(window, gpui::px(88.), gpui::px(48.), 2.);
             // The header paints Files, the tabs and the trailing island first.
             let surfaces = [
-                (rect(96., 8., 40., 40.), 16.8),
-                (rect(width / 2. - 400., 8., 800., 40.), 16.8),
-                (rect(width - 90., 8., 80., 40.), 16.8),
+                (rect(96., 8., 40., 40.), ISLAND),
+                (rect(width / 2. - 400., 8., 800., 40.), ISLAND),
+                (rect(width - 90., 8., 80., 40.), ISLAND),
                 (rect(8., 52., width - 16., height - 60.), 20.),
             ];
             let mut blur = Blur::new(Arc::new(Blocks::default()));
@@ -379,7 +385,7 @@ fn rows_out_of_reach_cost_nothing_and_the_halo_is_kept() {
     let limits = Limits {
         low: [0; 3],
         high: [255; 3],
-        span: 0.,
+        gain: 1.,
     };
     let view = crate::viewport::PaintArea::new(
         rect(0., 0., 900., 2000.).map(gpui::px),
@@ -392,7 +398,7 @@ fn rows_out_of_reach_cost_nothing_and_the_halo_is_kept() {
     // Far more glyphs than one frame may visit, in a row that cannot matter.
     let far = {
         let mut row = dense_row(0, 1);
-        row.runs = vec![row.runs[0].clone(); 400];
+        row.runs = vec![row.runs[0].clone(); 6000];
         row
     };
     let render = |tops: &[(f32, &LineLayout)]| {
@@ -428,4 +434,152 @@ fn rows_out_of_reach_cost_nothing_and_the_halo_is_kept() {
         );
     }
     assert!(matches!(render(&[(1010., &far)]), Output::Opaque));
+}
+
+#[test]
+fn prose_shows_as_soft_shapes_under_an_island_in_both_themes() {
+    use pell_design::appearance::{ColorScheme, SurfaceRole, Theme};
+    for scheme in [ColorScheme::Light, ColorScheme::Dark] {
+        let theme = Theme {
+            scheme,
+            ..Theme::default()
+        };
+        let p = theme.palette();
+        let local = theme
+            .local_surface(SurfaceRole::Island)
+            .expect("standard contrast");
+        let effect = local.recipe.backdrop.expect("local filter");
+        assert_eq!(effect.blur, ISLAND);
+        let area = rect(0., 0., 400., 40.);
+        // Lines of 7 px high text every 24 px, about as dark as real glyphs,
+        // that end halfway across the island.
+        let face = |scroll: f32, end: f32| {
+            let mut grid =
+                Grid::new(area, area.dilate(100.), p.paper, effect.blur).expect("island");
+            for line in -4..6 {
+                for word in 0..12 {
+                    let x = -100. + word as f32 * 42.;
+                    let top = line as f32 * 24. - scroll;
+                    let color = Color {
+                        rgb: p.ink,
+                        alpha: 0.4,
+                    };
+                    let width = 34_f32.min(end - x);
+                    if width > 0. {
+                        grid.rect(rect(x, top, width, 7.), color).expect("word");
+                    }
+                }
+            }
+            let limits = Limits {
+                low: local.min_rgb,
+                high: local.max_rgb,
+                gain: local.ink_gain,
+            };
+            let Output::Image { width, bgra, .. } = grid.finish(local.recipe.fill, effect, limits)
+            else {
+                panic!("missing tile")
+            };
+            let green: Vec<i32> = bgra
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|p| p[1].into())
+                .collect();
+            (width as usize, green)
+        };
+        let (width, prose) = face(0., 200.);
+        let row = &prose[3 * width..4 * width];
+        let blank = row[width - 1];
+        let shift = (row[width / 8] - blank).abs();
+        assert!(shift >= 10, "{scheme:?} prose moves the face by {shift}");
+        // The end of a line fades out instead of showing an edge.
+        let step = row
+            .windows(2)
+            .map(|w| (w[0] - w[1]).abs())
+            .max()
+            .expect("samples");
+        assert!(step <= 5, "{scheme:?} edge of {step}");
+        // Separate lines blend, wherever the text has scrolled to.
+        for scroll in [0., 6., 12., 18.] {
+            let (width, tile) = face(scroll, 400.);
+            let column: Vec<_> = tile.iter().skip(width / 2).step_by(width).collect();
+            let ripple =
+                **column.iter().max().expect("samples") - **column.iter().min().expect("samples");
+            assert!(ripple <= 3, "{scheme:?} ripple of {ripple}");
+        }
+    }
+}
+
+#[test]
+fn long_paragraphs_and_mixed_scripts_keep_every_surface_filtered() {
+    let limits = Limits {
+        low: [0; 3],
+        high: [255; 3],
+        gain: 1.,
+    };
+    // An unwrapped paragraph far wider than the window.
+    let long = |glyphs: usize| {
+        let mut row = dense_row(0, 1);
+        let line = &row.runs[0].glyphs;
+        let mut all = gpui::ShapedGlyphs::default();
+        for i in 0..glyphs {
+            let mut glyph = line[i % line.len()].clone();
+            glyph.position.x = gpui::px(i as f32 * 8.);
+            all.push(glyph);
+        }
+        row.runs[0].glyphs = all;
+        row
+    };
+    for (name, row) in [
+        ("paragraph", long(4000)),
+        ("very long paragraph", long(15_000)),
+        ("emoji and scripts", dense_row(0, 25)),
+    ] {
+        for full in [false, true] {
+            let (width, height) = (1512., 944.);
+            let view = crate::viewport::PaintArea::new(
+                rect(0., 0., width, height).map(gpui::px),
+                gpui::px(88.),
+                gpui::px(48.),
+                2.,
+            );
+            let mut surfaces = vec![
+                (rect(100., 12., 40., 40.), ISLAND),
+                (rect(576., 12., 355., 40.), ISLAND),
+                (rect(700., 890., 74., 40.), ISLAND),
+            ];
+            if full {
+                surfaces.push((rect(14., 66., 1484., 864.), 20.));
+            }
+            let mut blur = Blur::new(Arc::new(Blocks::default()));
+            blur.begin_frame();
+            for (i, (area, sigma)) in surfaces.iter().enumerate() {
+                // Every other row is blank, like the space between paragraphs.
+                let source = (0..20).map(|i| Primitive::Line {
+                    origin: point(gpui::px(100.), gpui::px(i as f32 * 48.)),
+                    height: gpui::px(24.),
+                    layout: &row,
+                    ink: BLACK,
+                });
+                let effect = Backdrop {
+                    blur: *sigma,
+                    saturation: 1.,
+                };
+                let output = blur.render(
+                    area.map(gpui::px),
+                    view,
+                    2.,
+                    0xffffff,
+                    CLEAR,
+                    effect,
+                    limits,
+                    source,
+                );
+                assert!(
+                    matches!(output, Output::Image { .. }),
+                    "{name} under surface {i}, full {full}"
+                );
+            }
+        }
+    }
 }

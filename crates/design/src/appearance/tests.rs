@@ -804,15 +804,15 @@ fn local_island_preserves_paper_and_limits_extreme_pixels_before_tinting() {
     for (scheme, min, max, tint) in [
         (
             ColorScheme::Light,
-            [195; 3],
+            [168; 3],
             [255; 3],
-            Color::new(0xffffff, 0.665),
+            Color::new(0xffffff, 0.64),
         ),
         (
             ColorScheme::Dark,
             [0; 3],
-            [43, 43, 49],
-            Color::new(0x333a46, 0.80),
+            [68, 78, 118],
+            Color::new(0x3c4451, 0.60),
         ),
     ] {
         let theme = Theme {
@@ -824,7 +824,7 @@ fn local_island_preserves_paper_and_limits_extreme_pixels_before_tinting() {
             .expect("standard contrast");
         assert_eq!((local.min_rgb, local.max_rgb), (min, max));
         assert_eq!(local.recipe.fill, tint);
-        assert_eq!(local.recipe.backdrop.expect("local filter").blur, 16.8);
+        assert_eq!(local.recipe.backdrop.expect("local filter").blur, 10.);
         assert!(
             Theme {
                 borders: BorderPolicy::HighContrast,
@@ -878,6 +878,34 @@ fn an_island_keeps_its_resting_color_when_ink_arrives() {
                 channel(blank).abs_diff(channel(unfiltered)) <= 5,
                 "{blank:06x} beside {unfiltered:06x}"
             );
+        }
+    }
+}
+
+#[test]
+fn a_selected_tab_lets_ink_through_and_stays_distinct_from_its_island() {
+    for scheme in [ColorScheme::Light, ColorScheme::Dark] {
+        let theme = Theme {
+            scheme,
+            ..Theme::default()
+        };
+        let p = theme.palette();
+        let local = theme
+            .local_surface(SurfaceRole::Island)
+            .expect("standard contrast");
+        let tab = theme.blurred_surface(SurfaceRole::SelectedTab).fill;
+        let faces = [0., 0.15].map(|ink| {
+            let island = composite(
+                local.recipe.fill,
+                composite(Color::new(p.ink, ink), p.paper),
+            );
+            (island, composite(tab, island))
+        });
+        let green = |rgb: u32| (rgb >> 8) & 255;
+        // Before the filter strengthens the ink any further.
+        assert!(green(faces[0].1).abs_diff(green(faces[1].1)) >= 2);
+        for (island, tab) in faces {
+            assert_ne!(island, tab);
         }
     }
 }

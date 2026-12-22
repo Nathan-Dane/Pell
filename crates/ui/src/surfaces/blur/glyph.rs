@@ -18,6 +18,7 @@ pub(super) struct Budget {
     pinned: HashSet<RenderGlyphParams>,
     pinned_bytes: usize,
     runs: usize,
+    scan: usize,
     visits: usize,
     misses: usize,
     pixels: usize,
@@ -33,7 +34,12 @@ impl Budget {
             queries: 256,
             pinned: HashSet::new(),
             pinned_bytes: 0,
-            runs: 512,
+            // Emoji and mixed scripts split one row into many short runs.
+            runs: 4096,
+            // The editor does not wrap, so a paragraph is one long row that
+            // mostly lies outside the window. Passing over a glyph costs about
+            // a nanosecond. Only those near a surface count as visits.
+            scan: 2 * 1024 * 1024,
             visits: 16_384,
             // Admission is all or nothing, so text with more distinct glyphs
             // than this never warms the cache and its island stays opaque.
@@ -157,8 +163,8 @@ impl Cache {
             return Some(());
         }
         let dilation = self.text.glyph_dilation_for_color(super::super::color(ink));
-        // Paint order need not be monotonic. Reject oversized runs in constant time
-        // rather than binary searching by position or scanning a whole long line.
+        // Paint order need not be monotonic, so look at each position instead of
+        // searching. Reject oversized runs in constant time before the scan.
         budget.runs = budget.runs.checked_sub(layout.runs.len())?;
         for run in &layout.runs {
             let bbox = self
@@ -169,7 +175,7 @@ impl Cache {
             if distance > reach.height {
                 continue;
             }
-            budget.visits = budget.visits.checked_sub(run.glyphs.len())?;
+            budget.scan = budget.scan.checked_sub(run.glyphs.len())?;
             for glyph in &run.glyphs {
                 let x = f32::from(origin.x + glyph.position.x);
                 let y = f32::from(baseline + glyph.position.y);
@@ -180,6 +186,7 @@ impl Cache {
                 {
                     continue;
                 }
+                budget.visits = budget.visits.checked_sub(1)?;
                 let emoji = glyph.is_emoji;
                 let (x, sx) = quantize(x * scale, if emoji { 1 } else { SUBPIXEL_VARIANTS_X });
                 let (y, sy) = quantize(y * scale, if emoji { 1 } else { SUBPIXEL_VARIANTS_Y });

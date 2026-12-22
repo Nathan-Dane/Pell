@@ -127,7 +127,7 @@ impl Coverage {
             limits: Limits {
                 low: local.min_rgb,
                 high: local.max_rgb,
-                span: local.ink_span,
+                gain: local.ink_gain,
             },
         };
         let Cache {

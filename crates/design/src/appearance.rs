@@ -247,10 +247,9 @@ pub struct LocalSurface {
     pub clear: Color,
     pub min_rgb: [u8; 3],
     pub max_rgb: [u8; 3],
-    /// How far ink moves a channel away from blank paper, in 8-bit levels,
-    /// before it has used the room up to its limit. A limit farther away than
-    /// this leaves ordinary ink unchanged.
-    pub ink_span: f32,
+    /// Multiplies the distance of filtered ink from blank paper, before it
+    /// eases into the limits.
+    pub ink_gain: f32,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -307,27 +306,25 @@ impl Theme {
         if self.borders == BorderPolicy::HighContrast {
             return None;
         }
-        // Keep pressed details legible after byte rounding. The light tint
-        // needs a higher floor. The dark tint admits enough paper to match the
-        // unfiltered face at rest, which leaves room for ink to show below the
-        // brightest face that those details allow. The sheet's rows are easier
-        // to read than an island's, so its dark face can brighten further.
-        let (alpha, blur, min_rgb, max_rgb) = match (self.scheme, role) {
-            (Light, Island) => (0.665, 16.8, [195; 3], [255; 3]),
-            (Dark, Island) => (0.80, 16.8, [0; 3], [43, 43, 49]),
-            (Light, SpaceSheet) => (0.70, 20., [195; 3], [255; 3]),
-            (Dark, SpaceSheet) => (0.80, 20., [0; 3], [82, 82, 88]),
+        // Limit each pixel so that pressed labels stay legible after byte
+        // rounding. Islands are small and mostly cover part of a paragraph, so
+        // their filter keeps the shape of words and paragraph edges, and their
+        // tint lets more of it through. The dark tint is brighter by as much as
+        // it is thinner, which keeps the resting face. Blue adds little
+        // luminance, so a dark selection keeps its hue up to a higher limit.
+        let tint = |alpha| Color::new(self.surface_recipe(role, true).fill.rgb, alpha);
+        let (fill, blur, min_rgb, max_rgb) = match (self.scheme, role) {
+            (Light, Island) => (Color::new(0xffffff, 0.64), 10., [168; 3], [255; 3]),
+            (Dark, Island) => (Color::new(0x3c4451, 0.60), 10., [0; 3], [68, 78, 118]),
+            (Light, SpaceSheet) => (tint(0.70), 20., [195; 3], [255; 3]),
+            (Dark, SpaceSheet) => (tint(0.80), 20., [0; 3], [82, 82, 88]),
             _ => return None,
         };
-        // Text on dark paper would pass the island's limit at a tenth of full
-        // ink. Spread about a fifth over that room, so denser prose still
-        // looks different from sparse prose.
-        let ink_span = match (self.scheme, role) {
-            (Dark, Island) => 44.,
-            _ => 0.,
-        };
+        // Prose covers about a tenth of its paper. Strengthen it under islands,
+        // so that it stands out from the gap between two paragraphs.
+        let ink_gain = if role == Island { 1.5 } else { 1. };
         let mut recipe = self.surface_recipe(role, true);
-        recipe.fill.alpha = alpha;
+        recipe.fill = fill;
         recipe.backdrop.as_mut()?.blur = blur;
         let clear = match role {
             Island => self.blurred_surface(Island).fill,
@@ -340,7 +337,7 @@ impl Theme {
             clear,
             min_rgb,
             max_rgb,
-            ink_span,
+            ink_gain,
         })
     }
 
@@ -382,9 +379,10 @@ impl Theme {
         let protection: u8 = match (self.scheme, role) {
             (Light, Island) => 191, // pressed inactive tab and status
             (Dark, Island) => 217,
-            // The opaque tab needs its own base for the pressed title.
+            // The active tab covers most of a small header island. Let the ink
+            // through, but keep a darker base for its pressed title.
             (Dark, SelectedTab) => {
-                recipe.fill = Color::opaque(0x2c3441);
+                recipe.fill = Color::new(0x232a35, 0.70);
                 return recipe;
             }
             _ => return recipe,
@@ -523,9 +521,10 @@ impl Theme {
     }
 
     /// Inactive titles and status labels above a blurred island's quiet
-    /// button. Both need the same pressed-state contrast as file details.
+    /// button. Ink beneath the island brings its face closer to them than any
+    /// surface behind a file's details, so they need more contrast.
     pub fn blurred_island_detail(self) -> Color {
-        self.file_row_detail()
+        self.themed_color(0x3f4f67ff, 0xe2eaf7ff)
     }
 
     /// Icons, hints and captions in Files. Its dark surfaces use a lighter tone

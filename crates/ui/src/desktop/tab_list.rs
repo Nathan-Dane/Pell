@@ -1,4 +1,5 @@
-//! The searchable list of open tabs in the Files and overflow menus.
+//! The searchable list of open tabs. `Tabs` owns it apart from the surface that
+//! shows it. Today that is a page of the Files or overflow menu.
 //! Focus stays in the filter or on a real row, so input methods and screen
 //! readers follow the same target as Enter.
 use super::Action;
@@ -29,7 +30,8 @@ pub(super) struct TabList {
     list: OpenTabs,
     field: Entity<TextField>,
     targets: HashMap<OpenId, Target>,
-    /// Slots are never reused, so a press cannot land on a later tab.
+    /// Slots are never reused, so a press cannot land on a later tab. They
+    /// count down to stay clear of a menu's own rows, which count up.
     next_slot: usize,
     scroll: UniformListScrollHandle,
     enter: EnterPress,
@@ -67,7 +69,7 @@ impl TabList {
         for id in self.list.ids() {
             let target = previous.remove(&id).unwrap_or_else(|| {
                 let slot = self.next_slot;
-                self.next_slot += 1;
+                self.next_slot -= 1;
                 Target {
                     slot,
                     focus: cx.focus_handle().tab_stop(true),
@@ -103,16 +105,12 @@ impl TabList {
             .position(|tab| self.targets[&tab.id].focus.is_focused(window))
     }
 
-    pub(super) fn focus(&self, cx: &gpui::App) -> FocusHandle {
+    fn focus(&self, cx: &gpui::App) -> FocusHandle {
         self.field.read(cx).focus().clone()
     }
 
     fn disarm(&mut self) {
         self.enter.cancel();
-    }
-
-    pub(super) fn retire(&self, window: &mut Window, cx: &mut Context<Host>) {
-        self.field.update(cx, |field, cx| field.retire(window, cx));
     }
 }
 
@@ -192,18 +190,25 @@ impl Order {
     }
 }
 
+/// Whether lost focus belongs to the list's filter. A menu showing the list
+/// keeps focus inside. Any other surface only recovers a row that had focus
+/// and scrolled away, while its filter can still take over.
+fn takes_lost_focus(in_menu: bool, lost_row: bool, filter_rendered: bool) -> bool {
+    in_menu || (lost_row && filter_rendered)
+}
+
 /// Fit whole rows when possible, then scroll within the room that is left.
 fn list_height(rows: usize, room: f32) -> f32 {
     (rows as f32 * ROW).min(room.max(MIN_ROWS * ROW))
 }
 
 impl Host {
-    pub(super) fn tab_list(
-        &self,
-        first_slot: usize,
+    /// Start a list with an empty filter and return the filter's focus.
+    pub(super) fn mount_tab_list(
+        &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> TabList {
+    ) -> FocusHandle {
         let model = Field::new("", FILTER_BYTES).expect("empty tab filter");
         let field = cx.new(|cx| TextField::new(model, window, cx));
         cx.subscribe_in(&field, window, Self::tab_filter_event)
@@ -214,24 +219,29 @@ impl Host {
             list: OpenTabs::default(),
             field,
             targets: HashMap::new(),
-            next_slot: first_slot,
+            next_slot: usize::MAX,
             scroll: UniformListScrollHandle::new(),
             enter: EnterPress::default(),
             _blur: blur,
         };
         list.sync(&self.sessions, cx);
         list.reveal_lead(ScrollStrategy::Center);
-        list
+        self.tabs.list = Some(list);
+        focus
+    }
+
+    /// Drop the list and end any input its filter still holds.
+    pub(super) fn retire_tab_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(search) = self.tabs.list.take() {
+            search
+                .field
+                .update(cx, |field, cx| field.retire(window, cx));
+        }
     }
 
     /// Follow a finished Open or save while the list is showing.
     pub(crate) fn refresh_tab_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(search) = self
-            .tabs
-            .menu
-            .as_mut()
-            .and_then(|menu| menu.search.as_mut())
-        else {
+        let Some(search) = self.tabs.list.as_mut() else {
             return;
         };
         let focused = search
@@ -254,20 +264,27 @@ impl Host {
         cx.notify();
     }
 
-    /// The filter takes over when a focused row scrolls out of the tree.
-    pub(crate) fn tab_filter_focus(&self, cx: &gpui::App) -> Option<FocusHandle> {
-        let search = self.tabs.menu.as_ref()?.search.as_ref()?;
-        Some(search.focus(cx))
+    /// The filter, when it should take over focus that left the tree.
+    pub(crate) fn tab_list_fallback(&self, window: &Window, cx: &gpui::App) -> Option<FocusHandle> {
+        let search = self.tabs.list.as_ref()?;
+        let menu = self.tabs.menu.as_ref();
+        let filter = search.focus(cx);
+        takes_lost_focus(
+            menu.is_some_and(|menu| menu.page.lists_tabs()),
+            search.focused_row(window).is_some(),
+            filter.is_rendered(window),
+        )
+        .then_some(filter)
+    }
+
+    pub(crate) fn tab_filter_focused(&self, window: &Window, cx: &gpui::App) -> bool {
+        let search = self.tabs.list.as_ref();
+        search.is_some_and(|search| search.focus(cx).is_focused(window))
     }
 
     /// Forget a held Enter when focus, the pointer or the window interrupts it.
     pub(crate) fn disarm_tab_filter(&mut self) {
-        if let Some(search) = self
-            .tabs
-            .menu
-            .as_mut()
-            .and_then(|menu| menu.search.as_mut())
-        {
+        if let Some(search) = self.tabs.list.as_mut() {
             search.disarm();
         }
     }
@@ -281,9 +298,8 @@ impl Host {
     ) {
         let Some(search) = self
             .tabs
-            .menu
+            .list
             .as_mut()
-            .and_then(|menu| menu.search.as_mut())
             .filter(|search| search.field == *emitter)
         else {
             return;
@@ -310,15 +326,10 @@ impl Host {
         if event.keystroke.key != "enter" {
             return;
         }
-        let Some(search) = self
-            .tabs
-            .menu
-            .as_mut()
-            .and_then(|menu| menu.search.as_mut())
-        else {
+        let ready = window.is_window_active() && self.tab_filter_focused(window, cx);
+        let Some(search) = self.tabs.list.as_mut() else {
             return;
         };
-        let ready = window.is_window_active() && search.focus(cx).is_focused(window);
         let target = search.enter_target(cx).filter(|_| ready);
         if let Some(id) = search.enter.release(target) {
             cx.stop_propagation();
@@ -341,12 +352,7 @@ impl Host {
         window: &Window,
         cx: &Context<Self>,
     ) -> bool {
-        let Some(search) = self
-            .tabs
-            .menu
-            .as_mut()
-            .and_then(|menu| menu.search.as_mut())
-        else {
+        let Some(search) = self.tabs.list.as_mut() else {
             return false;
         };
         if !event.is_held {
@@ -369,7 +375,9 @@ impl Host {
             return;
         }
         let Some(menu) = &self.tabs.menu else { return };
-        let Some(search) = &menu.search else { return };
+        let Some(search) = &self.tabs.list else {
+            return;
+        };
         let before = menu.leading_controls();
         let order = Order {
             before,
@@ -508,12 +516,7 @@ impl Host {
         window: &Window,
         cx: &Context<Self>,
     ) -> Vec<Stateful<gpui::Div>> {
-        let Some(search) = self
-            .tabs
-            .menu
-            .as_ref()
-            .and_then(|menu| menu.search.as_ref())
-        else {
+        let Some(search) = self.tabs.list.as_ref() else {
             return Vec::new();
         };
         let epoch = self.tabs.epoch;
@@ -670,6 +673,20 @@ mod tests {
         let mut enter = EnterPress(Some(first));
         assert_eq!(enter.release(Some(first)), Some(first));
         assert_eq!(enter.release(Some(first)), None);
+    }
+
+    #[test]
+    fn only_a_menu_or_a_lost_row_sends_focus_to_the_filter() {
+        // Mounted outside a menu without focus, it leaves the editor alone.
+        assert!(!takes_lost_focus(false, false, true));
+        // Its own focused row scrolled away, so the filter takes over.
+        assert!(takes_lost_focus(false, true, true));
+        // The whole surface left the window. Its filter cannot hold focus.
+        assert!(!takes_lost_focus(false, true, false));
+        // A menu keeps focus inside whatever had it before.
+        for lost_row in [false, true] {
+            assert!(takes_lost_focus(true, lost_row, true));
+        }
     }
 
     #[test]

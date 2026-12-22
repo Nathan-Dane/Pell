@@ -74,6 +74,7 @@ impl Host {
         &self,
         progress: Option<&'static str>,
     ) -> impl Iterator<Item = (&'static str, gpui::SharedString)> + use<> {
+        let [choice, listing] = self.folder_notices();
         [
             ("disk-warning", self.disk_warning().map(Into::into)),
             ("file-failure", self.file_failure.map(Into::into)),
@@ -82,7 +83,8 @@ impl Host {
                 self.file_notice.as_ref().map(FileNotice::full),
             ),
             ("file-hold", self.hold_feedback().map(Into::into)),
-            ("folder-failure", self.folder_notice().map(Into::into)),
+            ("folder-choice", choice.map(Into::into)),
+            ("folder-listing", listing.map(Into::into)),
             ("file-progress", progress.map(Into::into)),
         ]
         .into_iter()

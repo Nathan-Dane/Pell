@@ -1,7 +1,10 @@
 //! The menus that open from the sidebar's own controls: sorting and browsing,
 //! and a folder's options. They list only what works now.
 use super::{CONTROLS, FIRST_ITEM, Mode, SORT, Sidebar, control_id};
-use crate::{Host, Palette, controls, files::glyph::Glyph, modal};
+use crate::{
+    Host, Palette, controls, desktop::close_request, files::glyph::Glyph, modal,
+    new_note::file_shortcut,
+};
 use gpui::{
     Context, Div, FontWeight, KeyDownEvent, Pixels, Role, Size, Stateful, Toggled, Window, div,
     prelude::*, px, rgb,
@@ -10,7 +13,13 @@ use pell_design::{
     appearance::{MENU_GROUP_GAP, MENU_INSET},
     placement::browser::{self, Area},
 };
-use pell_views::presentation::{files::labels as text, sidebar::Target as Entry};
+use pell_views::{
+    presentation::{
+        files::labels as text,
+        sidebar::{EntryKind, Target as Entry},
+    },
+    window::browser::Browser,
+};
 
 /// The most items any of these menus has.
 pub(super) const MAX_ITEMS: usize = 2;
@@ -96,6 +105,16 @@ impl Kind {
             Self::Folder(..) => text::FOLDER_OPTIONS,
         }
     }
+
+    /// Whether the folder this menu acts on has left the tree. Opening the menu
+    /// focused its row, and that focus moves on only when the row is gone.
+    pub(super) fn is_gone(&self, browser: &Browser) -> bool {
+        let Self::Folder(entry, _) = self else {
+            return false;
+        };
+        let row = browser.focused_row().and_then(|row| browser.row(row));
+        row.is_none_or(|row| row.kind != EntryKind::Folder || row.target.key() != entry.key())
+    }
 }
 
 fn height(parts: &[Part], row: f32) -> f32 {
@@ -108,6 +127,13 @@ fn height(parts: &[Part], row: f32) -> f32 {
         })
         .sum();
     inner + 2. * MENU_INSET
+}
+
+/// Whether a key would act on the window or a document behind the menu.
+fn reaches_window(event: &KeyDownEvent) -> bool {
+    event.keystroke.key == "tab"
+        || file_shortcut(event).is_some()
+        || close_request(event, false).is_some()
 }
 
 /// The item a key moves to. It stays in the menu and wraps at each end.
@@ -123,6 +149,11 @@ fn step(at: usize, count: usize, key: &str, shift: bool) -> Option<usize> {
 }
 
 impl Sidebar {
+    /// Drop the menu when another surface takes the focus.
+    pub(crate) fn retire_popup(&mut self) {
+        self.popup = None;
+    }
+
     /// Whether this folder's options are open, which keeps their button shown.
     pub(super) fn shows_options(&self, entry: &Entry) -> bool {
         matches!(&self.popup, Some(Popup { kind: Kind::Folder(shown, _), .. })
@@ -169,6 +200,8 @@ impl Host {
         }
         // The menu covers the edge, so nothing may still be dragging it.
         self.end_sidebar_drag(cx);
+        self.press = None;
+        self.end_input(window, cx);
         self.modal_press = None;
         self.sidebar.popup = Some(Popup {
             kind,
@@ -200,17 +233,51 @@ impl Host {
         Some(popup.kind)
     }
 
-    /// A menu ends with the space it was placed in, or when another surface
-    /// takes over. Run this before anything is placed.
+    /// A menu ends with the space it was placed in, with the folder it acts on
+    /// or when another surface takes over. Until then it keeps the focus and
+    /// stays below its button. Run this before anything is placed.
     pub(super) fn settle_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(popup) = &self.sidebar.popup else {
             return;
         };
         if !self.sidebar_ready() {
             self.sidebar.popup = None;
-        } else if popup.client != window.viewport_size() {
-            self.close_popup(window, cx);
+            return;
         }
+        if popup.client != window.viewport_size() || popup.kind.is_gone(self.sessions.browser()) {
+            self.close_popup(window, cx);
+            return;
+        }
+        let count = popup.kind.items().count();
+        let sorting = self.sidebar.sorting();
+        // Assistive technology can move focus behind the menu.
+        if !(0..count).any(|item| self.sidebar_control_focused(FIRST_ITEM + item, window)) {
+            let first = self.button_focus(control_id(FIRST_ITEM), cx).clone();
+            window.focus(&first, cx);
+        }
+        // A folder that finished opening can add or remove the location row.
+        let sort = self.sidebar_contents(window, cx).sort.target;
+        if let Some(popup) = self.sidebar.popup.as_mut().filter(|_| sorting) {
+            popup.anchor = sort;
+        }
+    }
+
+    /// Keep window and document shortcuts from acting behind an open menu,
+    /// wherever the focus is. Return false without one.
+    pub(crate) fn hold_popup_key(
+        &self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.sidebar.popup.is_none() {
+            return false;
+        }
+        if reaches_window(event) {
+            window.prevent_default();
+            cx.stop_propagation();
+        }
+        true
     }
 
     pub(super) fn popup_key(
@@ -225,7 +292,7 @@ impl Host {
         let key = &event.keystroke;
         let m = key.modifiers;
         if m.control || m.alt || m.platform {
-            return false;
+            return reaches_window(event);
         }
         if key.key == "escape" {
             if !event.is_held {
@@ -363,6 +430,36 @@ mod tests {
         assert_eq!(items.len(), MAX_ITEMS);
         // Three rows' worth of parts, a rule and the card's own inset.
         assert_eq!(height(Kind::Sort.parts(), 28.), 28. + 7. + 26. + 28. + 10.);
+    }
+
+    #[test]
+    fn window_and_document_shortcuts_stop_at_the_menu() {
+        let event = |key: &str, primary: bool| {
+            let mut keystroke = gpui::Keystroke::parse(key).expect("key");
+            if primary {
+                keystroke.modifiers.platform = cfg!(target_os = "macos");
+                keystroke.modifiers.control = !cfg!(target_os = "macos");
+            }
+            KeyDownEvent {
+                keystroke,
+                is_held: false,
+                prefer_character_input: false,
+            }
+        };
+        for key in ["tab", "shift-tab", "ctrl-tab", "ctrl-shift-tab", "alt-tab"] {
+            assert!(reaches_window(&event(key, false)), "{key}");
+        }
+        for key in ["n", "o", "s", "shift-s", "w"] {
+            let mut event = event(key, true);
+            assert!(reaches_window(&event), "{key}");
+            // Its repeats do not get through either.
+            event.is_held = true;
+            assert!(reaches_window(&event), "{key}");
+        }
+        // The focused item handles its own keys.
+        for key in ["enter", "space", "down", "escape", "n"] {
+            assert!(!reaches_window(&event(key, false)), "{key}");
+        }
     }
 
     #[test]

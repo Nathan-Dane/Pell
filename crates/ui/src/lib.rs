@@ -467,6 +467,9 @@ impl Render for Host {
                     cx.stop_propagation();
                     return;
                 }
+                if host.hold_popup_key(event, window, cx) {
+                    return;
+                }
                 if host.workspace.is_none()
                     && host.review.is_none()
                     && host.patterns.is_none()

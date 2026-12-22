@@ -12,8 +12,8 @@ use crate::{
 };
 use gpui::{
     AnyElement, Context, Div, Entity, FocusHandle, FontWeight, KeyDownEvent, Role, ScrollStrategy,
-    Stateful, Task, UniformListScrollHandle, Window, accesskit, div, point, prelude::*, px, rgb,
-    uniform_list,
+    Stateful, Subscription, Task, UniformListScrollHandle, Window, accesskit, div, point,
+    prelude::*, px, rgb, uniform_list,
 };
 use pell_design::placement::browser::{self, Area, Contents, ROW_PITCH, ROW_RADIUS, RowKind};
 use pell_views::{
@@ -22,7 +22,7 @@ use pell_views::{
         files::labels as text,
         sidebar::{BrowseError, EntryKind, FolderState, Move, Row, Target as Entry},
     },
-    window::browser::Reply,
+    window::browser::{Browser, Reply},
 };
 use std::{ops::Range, time::Duration};
 
@@ -47,6 +47,7 @@ pub(super) struct View {
     /// The whole rows that fit in the last frame.
     fits: Option<usize>,
     settling: Option<Task<()>>,
+    _focus: Subscription,
 }
 
 /// Where a scrolled list should rest, given its viewport and content heights.
@@ -71,6 +72,30 @@ fn browse_error(error: BrowseError) -> &'static str {
         BrowseError::NotFolder => text::NOT_FOLDER,
         BrowseError::Unsupported => text::FOLDER_UNSUPPORTED,
         BrowseError::Failed => text::FOLDER_FAILED,
+    }
+}
+
+/// Why the browsed folder could not be read again. Its earlier rows still fill
+/// the place where the tree would say so.
+fn listing_error(browser: &Browser) -> Option<BrowseError> {
+    match browser.state() {
+        Some(FolderState::Failed(error)) if browser.count() > 0 => Some(error),
+        _ => None,
+    }
+}
+
+/// The row a focused tree stands on. Without one it starts at the first, once
+/// the entries have their final order.
+fn entry_row(browser: &mut Browser) -> Option<usize> {
+    let row = browser.focused_row();
+    let ordered = !matches!(
+        browser.state(),
+        Some(FolderState::Loading | FolderState::Unlisted)
+    );
+    if row.is_none() && ordered {
+        browser.move_focus(Move::First)
+    } else {
+        row
     }
 }
 
@@ -141,12 +166,18 @@ impl Host {
         cx.subscribe_in(&search, window, Self::search_event)
             .detach();
         let focus = search.read(cx).focus().clone();
+        let tree = cx.focus_handle().tab_stop(true);
+        let focused = cx.on_focus(&tree, window, |host, window, cx| {
+            host.hold_row(None, window);
+            cx.notify();
+        });
         self.sidebar.view = Some(View {
             search,
-            tree: cx.focus_handle().tab_stop(true),
+            tree,
             scroll: UniformListScrollHandle::new(),
             fits: None,
             settling: None,
+            _focus: focused,
         });
         focus
     }
@@ -164,6 +195,20 @@ impl Host {
     fn scroll_tree(&self, row: usize) {
         if let Some(view) = &self.sidebar.view {
             view.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
+        }
+    }
+
+    /// Give a tree with keyboard focus a row, and bring that row into view when
+    /// it is no longer where it was. A press chooses its own row instead.
+    fn hold_row(&mut self, before: Option<usize>, window: &Window) {
+        let keyboard = self.tab_navigation || window.last_input_was_keyboard();
+        let view = self.sidebar.view.as_ref();
+        if !keyboard || !view.is_some_and(|view| view.tree.is_focused(window)) {
+            return;
+        }
+        let row = entry_row(self.sessions.browser_mut());
+        if let Some(row) = row.filter(|_| row != before) {
+            self.scroll_tree(row);
         }
     }
 
@@ -266,32 +311,29 @@ impl Host {
 
     fn deliver_browse(&mut self, reply: Reply, window: &mut Window, cx: &mut Context<Self>) {
         let browser = self.sessions.browser_mut();
-        let (opening, before) = (browser.is_opening(), browser.state());
+        let (opening, row) = (browser.is_opening(), browser.focused_row());
         if browser.deliver(reply) {
-            let settled = opening && !browser.is_opening();
-            if settled {
-                self.sidebar.notice = browser.choice_error().map(browse_error);
-                if self.sidebar.notice.is_none() {
+            if opening && !browser.is_opening() {
+                self.sidebar.choice_failure = browser.choice_error().map(browse_error);
+                if self.sidebar.choice_failure.is_none() {
                     self.scroll_tree(0);
                 }
-            } else if let Some(FolderState::Failed(error)) = browser.state()
-                && before != browser.state()
-                && browser.count() > 0
-            {
-                // Earlier rows still fill the place where the tree would say so.
-                self.sidebar.notice = Some(browse_error(error));
             }
             self.follow_filter(window, cx);
+            self.hold_row(row, window);
             cx.notify();
         }
         self.run_browser(window, cx);
     }
 
-    /// A message about the browsed folder, while Files shows.
-    pub(crate) fn folder_notice(&self) -> Option<&'static str> {
-        (self.sidebar.visible() && !self.window_empty())
-            .then_some(self.sidebar.notice)
-            .flatten()
+    /// Messages about the last choice and the browsed folder, while Files shows.
+    /// Neither hides or clears the other.
+    pub(crate) fn folder_notices(&self) -> [Option<&'static str>; 2] {
+        if !self.sidebar.visible() || self.window_empty() {
+            return [None; 2];
+        }
+        let listing = listing_error(self.sessions.browser()).map(browse_error);
+        [self.sidebar.choice_failure, listing]
     }
 
     // Locations
@@ -302,7 +344,7 @@ impl Host {
         if std::mem::replace(&mut self.sidebar.picking, true) {
             return;
         }
-        self.sidebar.notice = None;
+        self.sidebar.choice_failure = None;
         let choice = self.sessions.browser_mut().begin_choice();
         let picker = pell_platform::pick_folder(cx);
         cx.spawn_in(window, async move |host, cx| {
@@ -310,14 +352,17 @@ impl Host {
             let _ = host.update_in(cx, |host, window, cx| {
                 host.sidebar.picking = false;
                 if picked.is_err() {
-                    host.sidebar.notice = Some(text::PICKER_FAILED);
+                    host.sidebar.choice_failure = Some(text::PICKER_FAILED);
                 }
                 let folder = picked.unwrap_or_default();
                 let chosen = host.sessions.browser_mut().finish_choice(choice, folder);
+                // A menu opened meanwhile keeps the focus until it closes.
                 if chosen
+                    && host.sidebar.popup.is_none()
                     && host.sidebar_focused(window, cx)
                     && let Some(tree) = host.tree_focus()
                 {
+                    host.tab_navigation |= window.last_input_was_keyboard();
                     window.focus(&tree, cx);
                 }
                 host.browsed(window, cx);
@@ -334,7 +379,7 @@ impl Host {
         cx: &mut Context<Self>,
     ) {
         if self.sessions.browser_mut().enter(entry) {
-            self.sidebar.notice = None;
+            self.sidebar.choice_failure = None;
             self.scroll_tree(0);
         }
         self.browsed(window, cx);
@@ -345,7 +390,7 @@ impl Host {
         if browser.back() {
             let row = browser.focused_row().unwrap_or_default();
             let last = !browser.can_go_back();
-            self.sidebar.notice = None;
+            self.sidebar.choice_failure = None;
             self.scroll_tree(row);
             // The button leaves with the last earlier location.
             if last
@@ -578,6 +623,10 @@ impl Host {
         let secondary = p.theme.files_secondary().rgb;
         let stroke = p.theme.focus_ring().stroke;
         let cue = self.tab_navigation && live && view.tree.is_focused(window);
+        // Without a focused row or a message, the ring goes around the tree.
+        let around = (cue && message.is_none() && browser.focused_row().is_none())
+            .then(|| surfaces::menu_focus_cue(&view.tree, ROW_RADIUS, stroke, 0.));
+        let (host, epoch) = (cx.weak_entity(), self.sidebar.epoch);
         let message = message.map(|message| {
             div()
                 .absolute()
@@ -621,9 +670,21 @@ impl Host {
                     .role(Role::Tree)
                     .aria_label(label)
                     .on_scroll(cx.listener(|host, _, _, cx| host.settle_scroll(cx)))
+                    .on_a11y_action(accesskit::Action::Focus, move |_, window, cx| {
+                        let _ = host.update(cx, |host, cx| {
+                            if host.sidebar_current(epoch)
+                                && let Some(tree) = host.tree_focus()
+                            {
+                                host.tab_navigation = true;
+                                window.focus(&tree, cx);
+                                cx.notify();
+                            }
+                        });
+                    })
             })
             .child(rows)
             .children(message)
+            .children(around)
             .child(position)
             .when(live, |el| {
                 el.child(
@@ -844,6 +905,7 @@ impl Host {
                 if host.sessions.browser_mut().focus(&entry)
                     && let Some(tree) = host.tree_focus()
                 {
+                    host.tab_navigation = true;
                     window.focus(&tree, cx);
                     cx.notify();
                 }
@@ -893,7 +955,6 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pell_views::window::browser::Browser;
     use std::{
         fs,
         path::{Path, PathBuf},
@@ -1035,6 +1096,104 @@ mod tests {
         for key in ["enter", "space", "tab", "a", "pagedown"] {
             assert_eq!(tree_move(key), None);
         }
+    }
+
+    #[test]
+    fn entering_a_fresh_tree_lands_on_its_first_row() {
+        let folder = Folder::new("entry", &["b.md", "a.md", "c.md"]);
+        let mut browser = browse(&folder.0);
+        assert_eq!(browser.focused_row(), None);
+        assert_eq!(entry_row(&mut browser), Some(0));
+        let first = browser.row(0).expect("first row");
+        assert!(first.focused);
+        assert_eq!(first.label, "a.md");
+        // Coming back keeps the row, wherever it is.
+        browser.move_focus(Move::Last);
+        assert_eq!(entry_row(&mut browser), Some(2));
+        // A filter that hides it starts again at the first match.
+        browser.set_filter("b.");
+        finish(&mut browser);
+        assert_eq!(browser.focused_row(), None);
+        assert_eq!(entry_row(&mut browser), Some(0));
+        assert_eq!(browser.row(0).expect("match").label, "b.md");
+
+        // Nothing to land on, so the ring goes around the tree.
+        browser.set_filter("nothing like this");
+        finish(&mut browser);
+        assert_eq!(entry_row(&mut browser), None);
+    }
+
+    #[test]
+    fn a_tree_focused_while_loading_waits_for_the_final_order() {
+        let names: Vec<String> = (0..300).map(|n| format!("{n:03}.md")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let folder = Folder::new("loading", &names);
+        let mut browser = Browser::default();
+        let picker = browser.begin_choice();
+        assert!(browser.finish_choice(picker, Some(folder.0.clone())));
+        assert_eq!(entry_row(&mut browser), None);
+        // The first batch arrives in the order the system lists it.
+        while browser.count() == 0 {
+            let work = browser.next_work().expect("listing");
+            browser.deliver(work.run());
+        }
+        assert_eq!(browser.state(), Some(FolderState::Loading));
+        assert_eq!(entry_row(&mut browser), None);
+        finish(&mut browser);
+        assert_eq!(entry_row(&mut browser), Some(0));
+        assert_eq!(browser.row(0).expect("first row").label, "000.md");
+    }
+
+    #[test]
+    fn a_listing_error_follows_the_folder_and_ignores_the_picker() {
+        let folder = Folder::new("refresh", &["a.md"]);
+        let away = Folder(folder.0.with_extension("away"));
+        let mut browser = browse(&folder.0);
+        assert_eq!(listing_error(&browser), None);
+
+        fs::rename(&folder.0, &away.0).expect("move away");
+        browser.refresh();
+        finish(&mut browser);
+        assert_eq!(listing_error(&browser), Some(BrowseError::Missing));
+        assert_eq!(labels(&browser), ["a.md"], "the earlier rows stay");
+        // Opening and cancelling the picker says nothing about this folder.
+        let picker = browser.begin_choice();
+        assert_eq!(listing_error(&browser), Some(BrowseError::Missing));
+        assert!(!browser.finish_choice(picker, None));
+        assert_eq!(listing_error(&browser), Some(BrowseError::Missing));
+        // Nor does a choice that fails.
+        let picker = browser.begin_choice();
+        assert!(browser.finish_choice(picker, Some(folder.0.join("nowhere"))));
+        finish(&mut browser);
+        assert!(browser.choice_error().is_some());
+        assert_eq!(listing_error(&browser), Some(BrowseError::Missing));
+
+        fs::rename(&away.0, &folder.0).expect("move back");
+        browser.refresh();
+        finish(&mut browser);
+        assert_eq!(listing_error(&browser), None);
+        assert!(browser.choice_error().is_some(), "that choice still failed");
+    }
+
+    #[test]
+    fn a_folder_menu_ends_when_a_late_reply_removes_its_folder() {
+        let folder = Folder::new("menu", &["first/a.md", "second/b.md"]);
+        let mut browser = browse(&folder.0);
+        let entry = browser.row(0).expect("folder").target;
+        assert!(browser.focus(&entry));
+        let menu = Kind::Folder(entry, "first".into());
+        assert!(!menu.is_gone(&browser));
+        // Listing the same entries again keeps it.
+        browser.refresh();
+        finish(&mut browser);
+        assert!(!menu.is_gone(&browser));
+
+        fs::remove_dir_all(folder.0.join("first")).expect("remove");
+        browser.refresh();
+        assert!(!menu.is_gone(&browser), "nothing has arrived yet");
+        finish(&mut browser);
+        assert!(menu.is_gone(&browser));
+        assert!(!Kind::Sort.is_gone(&browser));
     }
 
     #[test]

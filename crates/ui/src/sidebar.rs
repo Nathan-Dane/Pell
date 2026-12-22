@@ -131,8 +131,9 @@ pub(super) struct Sidebar {
     popup: Option<popup::Popup>,
     /// The system's folder picker is open.
     picking: bool,
-    /// Why a folder could not be browsed. The next attempt clears it.
-    notice: Option<&'static str>,
+    /// Why the last folder choice failed. The next attempt clears it. A folder
+    /// that could not be read reports through the browser's own state.
+    choice_failure: Option<&'static str>,
     /// Changes with the mode, so a press cannot outlive the surface it began on.
     epoch: u64,
 }
@@ -149,7 +150,7 @@ impl Default for Sidebar {
             view: None,
             popup: None,
             picking: false,
-            notice: None,
+            choice_failure: None,
             epoch: 0,
         }
     }
@@ -170,6 +171,13 @@ impl Sidebar {
 
     fn epoch(&self) -> u64 {
         self.epoch
+    }
+
+    /// Whether a control painted at this epoch can still act. An open menu
+    /// takes input from everything here except its own items.
+    fn admits(&self, epoch: u64, slot: Option<usize>) -> bool {
+        let item = slot.is_some_and(|slot| slot >= FIRST_ITEM);
+        self.epoch == epoch && self.popup.is_some() == item
     }
 
     fn change(&mut self, change: impl FnOnce(&mut Self)) -> bool {
@@ -262,9 +270,15 @@ impl Host {
         self.sidebar.mode() == Mode::Sheet
     }
 
+    /// Whether the sidebar keeps input from the rest of the window, as a sheet
+    /// or with one of its menus.
+    pub(super) fn sidebar_modal(&self) -> bool {
+        self.sheet_open() || self.sidebar.popup.is_some()
+    }
+
     /// Whether a menu, decision panel or sheet keeps input from the document.
     pub(super) fn modal_open(&self) -> bool {
-        self.panel.is_some() || self.sheet_open()
+        self.panel.is_some() || self.sidebar_modal()
     }
 
     pub(super) fn document_pane(&self, window: &Window) -> Bounds {
@@ -286,7 +300,12 @@ impl Host {
     }
 
     pub(super) fn sidebar_current(&self, epoch: u64) -> bool {
-        self.sidebar.epoch == epoch && self.sidebar_ready()
+        self.sidebar.admits(epoch, None) && self.sidebar_ready()
+    }
+
+    /// Like `sidebar_current`, for a control that can be an item of a menu.
+    pub(super) fn sidebar_slot_current(&self, epoch: u64, slot: usize) -> bool {
+        self.sidebar.admits(epoch, Some(slot)) && self.sidebar_ready()
     }
 
     fn sidebar_control_focused(&self, slot: usize, window: &Window) -> bool {
@@ -455,11 +474,15 @@ impl Host {
             }
             return;
         }
-        let used = self.popup_key(event, window, cx)
-            || self.splitter_key(event, window, cx)
-            || self.escape_sidebar(event, window, cx)
-            || self.wrap_sheet(event, window, cx)
-            || self.tree_key(event, window, cx);
+        // No key passes an open menu to the controls behind it.
+        let used = if self.sidebar.popup.is_some() {
+            self.popup_key(event, window, cx)
+        } else {
+            self.splitter_key(event, window, cx)
+                || self.escape_sidebar(event, window, cx)
+                || self.wrap_sheet(event, window, cx)
+                || self.tree_key(event, window, cx)
+        };
         if used {
             window.prevent_default();
             cx.stop_propagation();
@@ -1029,6 +1052,37 @@ mod tests {
         assert!(sidebar.sorting());
         assert!(sidebar.settle(false, true));
         assert!(!sidebar.sorting());
+    }
+
+    #[test]
+    fn an_open_menu_takes_input_from_every_other_control() {
+        let mut sidebar = wide();
+        sidebar.show();
+        let epoch = sidebar.epoch();
+        let behind = [None, Some(BACK), Some(SORT), Some(CHOOSE), Some(SPLITTER)];
+        let items = [Some(FIRST_ITEM), Some(CONTROLS - 1)];
+        let admitted = |sidebar: &Sidebar, open: bool| {
+            for slot in behind {
+                assert_eq!(sidebar.admits(epoch, slot), !open, "{slot:?}");
+            }
+            for slot in items {
+                assert_eq!(sidebar.admits(epoch, slot), open, "{slot:?}");
+            }
+        };
+        admitted(&sidebar, false);
+        sidebar.popup = Some(popup::Popup::at_origin());
+        admitted(&sidebar, true);
+        // Another document retires the menu but keeps the dock.
+        sidebar.retire_popup();
+        assert_eq!(sidebar.mode(), Mode::Dock);
+        admitted(&sidebar, false);
+        // A press from before the dock closed reaches neither.
+        sidebar.close();
+        sidebar.show();
+        sidebar.popup = Some(popup::Popup::at_origin());
+        for slot in behind.into_iter().chain(items) {
+            assert!(!sidebar.admits(epoch, slot));
+        }
     }
 
     #[test]

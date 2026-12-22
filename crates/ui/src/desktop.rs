@@ -147,6 +147,7 @@ impl Host {
         self.note_focus = None;
         // The document that just opened must not stay behind a sheet.
         self.sidebar.dismiss_sheet();
+        self.sidebar.retire_popup();
         // The first document can arrive behind a file picker opened in the
         // empty window. That picker still waits for its answer.
         if !self.file_in_flight() {
@@ -659,7 +660,7 @@ impl Host {
             && self.dialog.is_none()
             && !self.file_locked()
             && self.file_lifecycle.review().is_none()
-            && !self.sheet_open()
+            && !self.sidebar_modal()
             && (self.tabs.menu.is_some() || self.panel.is_none())
     }
     pub(super) fn hide_desktop_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {

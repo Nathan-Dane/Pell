@@ -91,10 +91,10 @@ impl Target {
         match self {
             Self::File(scope, _) | Self::FileMenu(scope, _, _) => host.file_scope() == scope,
             Self::Desktop(epoch, _) => host.desktop_current(epoch),
-            Self::Sidebar(epoch, _)
-            | Self::Files(epoch)
-            | Self::Folder(epoch, _)
-            | Self::FolderOptions(epoch, _) => host.sidebar_current(epoch),
+            Self::Sidebar(epoch, slot) => host.sidebar_slot_current(epoch, slot),
+            Self::Files(epoch) | Self::Folder(epoch, _) | Self::FolderOptions(epoch, _) => {
+                host.sidebar_current(epoch)
+            }
             Self::Gallery(serial, _) => host.patterns.as_ref().is_some_and(|g| g.serial == serial),
         }
     }

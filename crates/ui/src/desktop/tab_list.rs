@@ -3,22 +3,28 @@
 //! position and rows alone. In the sidebar it also lists recent files.
 //! Focus stays in the filter or on a real row, so input methods and screen
 //! readers follow the same target as Enter.
-use super::{Action, passive_face, tab_ink};
+use super::{Action, current_hint, passive_face, tab_ink};
 use crate::{
     ButtonKind, Host, Palette, button,
     controls::MenuStyle,
     field::{Event, TextField},
-    files, modal, surfaces,
+    files,
+    icon::hint_face,
+    modal, surfaces, viewport,
 };
 use gpui::{
     AnyElement, Context, Div, Entity, FocusHandle, KeyDownEvent, KeyUpEvent, MouseDownEvent,
-    Pixels, Role, ScrollStrategy, Size, Subscription, UniformListScrollHandle, Window, canvas, div,
-    prelude::*, px, uniform_list,
+    Pixels, Render, Role, ScrollStrategy, Size, Subscription, UniformListScrollHandle, WeakEntity,
+    Window, canvas, div, prelude::*, px, uniform_list,
 };
-use pell_design::{CONTROL_HEIGHT, appearance::SurfaceRole};
+use pell_design::{
+    CONTROL_HEIGHT,
+    appearance::{BorderPolicy, BorderRole, SurfaceRole},
+};
 use pell_views::{
     operations::OpenId,
     presentation::{
+        CloseRequest,
         field::Field,
         files::labels as text,
         shell::{OpenState, OpenTabs, RecentFiles},
@@ -41,6 +47,8 @@ const ROW_GAP: f32 = 2.;
 const FILTER_HEIGHT: f32 = 30.;
 const FILTER_RADIUS: f32 = 7.;
 const FILTER_TEXT: f32 = 26.;
+/// The most of a row its folder can take, so the name always has more room.
+const LOCATION_SHARE: f32 = 0.35;
 
 /// Where a list is showing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -849,8 +857,13 @@ impl Host {
         )
         .track_scroll(list.scroll())
         .size_full();
+        let rule = sidebar
+            .then(|| p.theme.border(BorderRole::Divider))
+            .flatten();
+        let cue = viewport::list_cue(p, list.scroll(), rule);
         let rows = div()
             .id("open-tab-list")
+            .relative()
             .size_full()
             .when(live, |el| {
                 el.role(Role::ListBox)
@@ -860,7 +873,8 @@ impl Host {
                     // Measure before the rows below take their scroll position.
                     .child(extent)
             })
-            .child(rows);
+            .child(rows)
+            .child(cue);
         let empty = (count == 0).then(|| list.section.empty(!blank));
         let announcement = match (empty, list.section) {
             (Some(empty), _) => empty.to_owned(),
@@ -966,6 +980,11 @@ impl Host {
                             modal::Target::Sidebar(self.sidebar.epoch(), target.slot)
                         }
                     };
+                    let (host, hinted) = (cx.weak_entity(), choice.clone());
+                    let face = face.tooltip(move |_, cx| {
+                        let (host, choice) = (host.clone(), hinted.clone());
+                        cx.new(|_| RowHint { host, choice }).into()
+                    });
                     self.guarded_action(
                         row.fill(face, p),
                         target_id,
@@ -982,6 +1001,38 @@ impl Host {
                 Some(div().w_full().h(px(pitch)).child(row).into_any_element())
             })
             .collect()
+    }
+}
+
+/// The full name and path of a row, looked up each time the hint is drawn.
+struct RowHint {
+    host: WeakEntity<Host>,
+    choice: Choice,
+}
+
+impl Render for RowHint {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let text = self.host.upgrade().and_then(|host| {
+            let host = host.read(cx);
+            row_hint(&host.sessions, &host.tabs.recent, &self.choice)
+        });
+        div().children(text.map(|text| hint_face(crate::window_palette(window), text)))
+    }
+}
+
+/// Nothing once the tab has closed or the file has left the recent list.
+fn row_hint(sessions: &WindowSessions, recent: &[PathBuf], choice: &Choice) -> Option<String> {
+    match choice {
+        Choice::Tab(id) => current_hint(sessions, *id),
+        Choice::File(path) => {
+            let path = recent.iter().find(|known| known.as_path() == &**path)?;
+            let name = path.file_name().unwrap_or(path.as_os_str());
+            Some(format!(
+                "{}\n{}",
+                CloseRequest::native_label(name),
+                CloseRequest::native_label(path.as_os_str())
+            ))
+        }
     }
 }
 
@@ -1009,10 +1060,12 @@ impl RowFace {
             .children(self.location.clone().map(|location| {
                 div()
                     .flex_none()
-                    .max_w(gpui::relative(0.5))
+                    .max_w(gpui::relative(LOCATION_SHARE))
                     .truncate()
                     .text_size(px(12.))
-                    .when(!self.active, |el| el.text_color(gpui::rgb(p.quiet)))
+                    .when(!self.active, |el| {
+                        el.text_color(surfaces::color(p.theme.file_row_detail()))
+                    })
                     .child(gpui::Text::new_inaccessible(location.into()))
             }))
             .children(
@@ -1042,10 +1095,17 @@ fn filter_face<E: Styled + ParentElement>(
             .text_color(gpui::rgb(p.quiet))
     };
     let field = if sidebar {
+        // High contrast keeps the field's edge. Otherwise a wash marks it.
+        let field = if p.theme.borders == BorderPolicy::HighContrast {
+            field
+        } else {
+            field
+                .shadow(Vec::new())
+                .bg(surfaces::color(p.theme.control(ButtonKind::Quiet).hover))
+        };
         field
             .h(px(FILTER_HEIGHT))
             .rounded(px(FILTER_RADIUS))
-            .shadow(Vec::new())
             .pl(px(FILTER_TEXT))
             .child(overlay(7.).child(files::filter_icon(p.quiet)))
     } else {
@@ -1164,6 +1224,58 @@ mod tests {
             assert_eq!(empty.step(Filter, key, false), To(Filter));
         }
         assert_eq!(empty.step(Filter, "tab", true), To(Filter));
+    }
+
+    #[test]
+    fn a_row_hint_follows_its_own_file_and_ends_with_it() {
+        use pell_views::{presentation::Presenter, window::Screen};
+        let folder = |name: &str| ["home", name, "notes.md"].iter().collect::<PathBuf>();
+        let (first, second) = (folder("first"), folder("second"));
+        let choice = |path: &PathBuf| Choice::File(path.as_path().into());
+        let mut sessions = WindowSessions::new(Screen::Example(Presenter::untitled()));
+        let tab = Choice::Tab(sessions.active_id());
+
+        // Files with one name keep their own paths when the order changes.
+        let mut recent = vec![first.clone(), second.clone()];
+        for _ in 0..2 {
+            for path in [&first, &second] {
+                let hint = row_hint(&sessions, &recent, &choice(path)).expect("recent hint");
+                assert_eq!(hint, format!("notes.md\n{}", path.display()));
+            }
+            recent.reverse();
+        }
+        recent.retain(|path| *path != first);
+        assert_eq!(row_hint(&sessions, &recent, &choice(&first)), None);
+        assert!(row_hint(&sessions, &recent, &choice(&second)).is_some());
+
+        // A tab's hint reads the open document, whichever tab is active.
+        let draft = row_hint(&sessions, &recent, &tab).expect("draft hint");
+        assert!(draft.ends_with(text::NO_DESTINATION));
+        sessions.add(Screen::Example(Presenter::untitled()));
+        assert_eq!(row_hint(&sessions, &recent, &tab), Some(draft));
+        let unknown = Choice::Tab(OpenId::new());
+        assert_eq!(row_hint(&sessions, &recent, &unknown), None);
+    }
+
+    #[test]
+    fn the_sidebar_filter_keeps_its_edge_only_in_high_contrast() {
+        use pell_design::appearance::{ColorScheme, Theme};
+        for scheme in [ColorScheme::Light, ColorScheme::Dark] {
+            for (borders, edged) in [
+                (BorderPolicy::Subtle, false),
+                (BorderPolicy::HighContrast, true),
+            ] {
+                let p = Palette::new(Theme {
+                    scheme,
+                    borders,
+                    ..Theme::default()
+                });
+                let field = surfaces::paint(div(), surfaces::recipe(p, SurfaceRole::Field));
+                let mut face = filter_face(field, true, false, "", p);
+                let shadows = face.style().box_shadow.as_deref().expect("paint list");
+                assert_eq!(!shadows.is_empty(), edged);
+            }
+        }
     }
 
     #[test]

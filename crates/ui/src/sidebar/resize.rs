@@ -2,25 +2,38 @@
 //! technology. Design's placement limits every request. The saved width changes
 //! only when the visible edge moves or someone resets it.
 use super::{Mode, SPLITTER, Sidebar, control_id};
-use crate::{ButtonKind, Host, Palette, controls};
+use crate::{Host, Palette, controls, surfaces};
 use gpui::{
     Context, Div, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
     Role, Size, Stateful, Window,
     accesskit::{Action, Orientation},
-    canvas, div,
+    canvas, div, fill,
     prelude::*,
     px,
 };
-use pell_design::placement::{
-    EDGE,
-    panels::{MIN_WIDTH, PREFERRED_WIDTH},
-    sidebar::{Limits, limits},
+use pell_design::{
+    appearance::SurfaceRole,
+    placement::{
+        EDGE,
+        panels::{Bounds, MIN_WIDTH, PREFERRED_WIDTH},
+        sidebar::{Limits, limits},
+    },
 };
 use pell_views::presentation::files::labels as text;
 
-/// The pointer target, centered on the panel's edge.
+/// The pointer target. Only a sliver is inside the panel, which leaves a gap
+/// before the list's scroll bar.
 const HIT_WIDTH: f32 = 8.;
+const HIT_INSIDE: f32 = 1.;
 const STEP: f32 = 16.;
+
+fn hit_area(edge: f32) -> Bounds {
+    let start = edge - HIT_INSIDE;
+    Bounds {
+        start,
+        end: start + HIT_WIDTH,
+    }
+}
 
 /// A pointer held on the splitter, with the window it was measured in.
 pub(super) struct Drag {
@@ -169,13 +182,14 @@ impl Host {
         let focus = self.button_focus(control_id(SPLITTER), cx).clone();
         let destination = focus.clone();
         let host = cx.weak_entity();
+        let hit = hit_area(edge);
         let strip = div()
             .id("files-splitter")
             .absolute()
-            .left(px(edge - HIT_WIDTH / 2.))
+            .left(px(hit.start))
             .top(top)
             .bottom(px(EDGE))
-            .w(px(HIT_WIDTH))
+            .w(px(hit.width()))
             .occlude()
             .cursor_col_resize()
             .track_focus(&focus)
@@ -227,7 +241,27 @@ impl Host {
                     });
                 })
             });
-        controls::keyboard_cue(strip, self.tab_navigation, p, ButtonKind::Quiet, &focus)
+        // One line along the straight part of the panel's edge. An outline of the
+        // whole target would crowd the scroll bar.
+        let stroke = p.theme.focus_ring().stroke;
+        let corner = surfaces::recipe(p, SurfaceRole::Space).geometry.radius;
+        strip.when(self.tab_navigation, |el| {
+            el.child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, (), window, _| {
+                        if focus.is_focused(window) {
+                            window.paint_quad(fill(bounds, surfaces::color(stroke.color)));
+                        }
+                    },
+                )
+                .absolute()
+                .left_0()
+                .w(px(stroke.width))
+                .top(px(corner))
+                .bottom(px(corner)),
+            )
+        })
     }
 
     /// Follow a drag anywhere in the window until a release, Escape or another
@@ -330,6 +364,33 @@ mod tests {
         let mut sidebar = dock(client, saved);
         assert!(sidebar.start_drag(px(300.), window(client), 1.));
         sidebar
+    }
+
+    #[test]
+    fn the_splitter_and_its_focus_line_stay_clear_of_the_scroll_bar() {
+        use crate::viewport;
+        use gpui::{Bounds, point};
+        use pell_design::appearance::Theme;
+        let theme = Theme::default();
+        let inset = theme.surface(SurfaceRole::Space).geometry.inset;
+        for client in [735., 1080.] {
+            for saved in [MIN_WIDTH, PREFERRED_WIDTH, MAX_WIDTH] {
+                let panel = place(client, saved).panel;
+                let list = Bounds::from_corners(
+                    point(px(panel.start + inset), px(100.)),
+                    point(px(panel.end - inset), px(400.)),
+                );
+                let bar = viewport::list_track(list);
+                let hit = hit_area(panel.end);
+                // Rows keep the full width, then the bar, a gap and the target.
+                assert_eq!(bar.left(), list.right());
+                assert_eq!(px(hit.start) - bar.right(), px(1.));
+                assert_eq!(hit.width(), 8.);
+                assert_eq!((hit.start, hit.end), (panel.end - 1., panel.end + 7.));
+            }
+        }
+        // The focus line begins with the target and centers on the edge.
+        assert_eq!(theme.focus_ring().stroke.width, 2. * HIT_INSIDE);
     }
 
     #[test]

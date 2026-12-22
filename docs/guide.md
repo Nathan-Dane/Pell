@@ -101,6 +101,10 @@ each list stay when you close Files or use another menu. Enter opens the
 highlighted row. In Recent and Unsaved, type something first or move to a
 row with the arrow keys.
 
+Point at a row to see its full name and path. A long list shows a thin bar at
+its right edge for your place, which cannot be dragged. In the sidebar, a line
+also marks the top or bottom of the list when more rows continue that way.
+
 Up and Down move through the filter, buttons and rows. Tab crosses the rows in
 one step. From the sidebar it continues to the rest of the window, while the
 sheet keeps it inside. Escape clears the filter first. Press it again to go from
@@ -168,8 +172,9 @@ have unsaved edits or after another program changes the file.
 Undo reverses an edit. Redo restores it until you make a different edit.
 Scrolling, selecting and zooming leave the saved bytes alone. During input
 method composition, the marked text is provisional until committed. On some
-systems, clicking anywhere in the window finishes it. Undo removes that text
-in one step.
+systems, clicking anywhere in the window finishes it. If that changed the
+document, one Undo reverses it. If it replaced text with the same text, there is
+no new step and Undo reverses your previous edit instead.
 
 A thin bar at the right edge shows your place when the text does not fit the
 height of the window. It cannot be dragged. Scroll or use the keyboard to move.

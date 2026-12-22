@@ -1,8 +1,15 @@
 //! The renderer owns its entire clipped pane and its own scrolling.
 //! Siblings added after mounting are stationary, never children of the scroller.
-use gpui::{Bounds, Div, Pixels, Stateful, Window, div, fill, point, prelude::*, px, rgb, size};
+use super::{Palette, surfaces};
+use gpui::{
+    Bounds, Div, Pixels, Stateful, UniformListScrollHandle, Window, canvas, div, fill, point,
+    prelude::*, px, rgb, size,
+};
 pub(super) use pell_design::placement::CLEAR;
-use pell_design::placement::{self, panels};
+use pell_design::{
+    appearance::{SCROLL_THUMB_OPACITY, Stroke},
+    placement::{self, panels},
+};
 
 #[derive(Clone, Copy, Default, PartialEq)]
 pub(super) struct Insets {
@@ -41,6 +48,8 @@ impl Insets {
 
 pub(super) const SCROLL_THUMB_WIDTH: Pixels = px(3.);
 pub(super) const SCROLL_THUMB_INSET: Pixels = px(2.);
+/// Keeps an edge rule inside the gap around a list.
+const LIST_RULE_GAP: Pixels = px(2.);
 
 /// Where the visible page sits in the full content, scaled to the track.
 /// `scrolled` is the distance from the start of the content.
@@ -64,7 +73,58 @@ pub(super) fn scroll_thumb(
 
 /// Position only. It takes no pointer input, focus or accessible node.
 pub(super) fn paint_scroll_thumb(thumb: Bounds<Pixels>, quiet: u32, window: &mut Window) {
-    window.paint_quad(fill(thumb, rgb(quiet).opacity(0.5)));
+    window.paint_quad(fill(thumb, rgb(quiet).opacity(SCROLL_THUMB_OPACITY)));
+}
+
+/// Where a list's thumb travels, just outside the rows.
+pub(super) fn list_track(list: Bounds<Pixels>) -> Bounds<Pixels> {
+    Bounds::new(
+        point(list.right(), list.top()),
+        size(SCROLL_THUMB_WIDTH, list.size.height),
+    )
+}
+
+/// Whether rows continue above and below what a list shows.
+fn hidden_rows(overflow: Pixels, scrolled: Pixels) -> [bool; 2] {
+    let hidden = |distance: Pixels| distance >= px(1.);
+    [hidden(scrolled.min(overflow)), hidden(overflow - scrolled)]
+}
+
+/// The position of a list, painted in the surface's inset so it never covers a
+/// row or its focus ring. With a rule, a line also marks each edge where rows
+/// continue. It takes no layout space or input, so scrolling is unaffected.
+pub(super) fn list_cue(
+    p: Palette,
+    scroll: &UniformListScrollHandle,
+    rule: Option<Stroke>,
+) -> impl IntoElement + use<> {
+    let scroll = scroll.0.borrow().base_handle.clone();
+    canvas(
+        |_, _, _| (),
+        move |list, (), window, _| {
+            let (overflow, scrolled) = (scroll.max_offset().y, -scroll.offset().y);
+            let track = list_track(list);
+            if let Some(thumb) = scroll_thumb(track, list.size.height, overflow, scrolled) {
+                paint_scroll_thumb(thumb, p.quiet, window);
+            }
+            let Some(rule) = rule else {
+                return;
+            };
+            let width = px(rule.width);
+            let edges = [
+                list.top() - LIST_RULE_GAP - width,
+                list.bottom() + LIST_RULE_GAP,
+            ];
+            for (y, hidden) in edges.into_iter().zip(hidden_rows(overflow, scrolled)) {
+                if hidden {
+                    let line = Bounds::new(point(list.left(), y), size(list.size.width, width));
+                    window.paint_quad(fill(line, surfaces::color(rule.color)));
+                }
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
 }
 
 /// The document pane as a window rectangle, for comparison with native controls.
@@ -98,6 +158,29 @@ pub(super) fn mount(root: Stateful<Div>, renderer: impl IntoElement) -> Stateful
             .overflow_hidden()
             .child(renderer),
     )
+}
+
+#[test]
+fn list_edges_mark_only_the_directions_with_more_rows() {
+    let page = px(300.);
+    assert_eq!(hidden_rows(px(0.), px(0.)), [false, false]);
+    assert_eq!(hidden_rows(page, px(0.)), [false, true]);
+    assert_eq!(hidden_rows(page, px(12.5)), [true, true]);
+    assert_eq!(hidden_rows(page, page), [true, false]);
+    // Rounding at either end is not another row.
+    assert_eq!(hidden_rows(page, px(0.4)), [false, true]);
+    assert_eq!(hidden_rows(page, page - px(0.4)), [true, false]);
+}
+
+#[test]
+fn list_cues_fit_inside_every_surface_that_holds_a_list() {
+    use pell_design::appearance::{SurfaceRole, Theme};
+    for role in [SurfaceRole::Space, SurfaceRole::Menu] {
+        let inset = px(Theme::default().surface(role).geometry.inset);
+        // The thumb starts at the rows' edge and keeps its usual margin.
+        assert_eq!(inset, SCROLL_THUMB_WIDTH + SCROLL_THUMB_INSET, "{role:?}");
+        assert!(LIST_RULE_GAP + px(1.) < inset);
+    }
 }
 
 #[test]

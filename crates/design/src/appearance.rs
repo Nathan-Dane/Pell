@@ -16,6 +16,9 @@ pub const MENU_ROW_HEIGHT: f32 = CONTROL_HEIGHTS[1];
 pub const COARSE_MENU_ROW_HEIGHT: f32 = CONTROL_HEIGHTS[3];
 pub const MENU_GROUP_GAP: f32 = 7.;
 pub const MENU_INSET: f32 = 5.;
+pub const SPACE_INSET: f32 = 5.;
+/// Keeps a quiet scroll indicator at 3:1 or more on the surfaces that scroll.
+pub const SCROLL_THUMB_OPACITY: f32 = 0.7;
 pub const MENU_ROW_PADDING: f32 = SPACING[3];
 pub const DIALOG_INSET: f32 = 18.;
 pub const COMPACT_DIALOG_INSET: f32 = 16.;
@@ -102,6 +105,8 @@ impl Geometry {
 pub enum SurfaceRole {
     Window,
     Island,
+    /// The inset sidebar. Quieter than an island, with the same edge and shadow.
+    Space,
     /// Flush left-hand panel. Use Dock to choose the side explicitly.
     Panel,
     Dock(DockSide),
@@ -267,6 +272,12 @@ impl Theme {
                 Some(BorderRole::Surface),
                 Elevation::Island,
             ),
+            Space => (
+                self.shape.surface_radius,
+                SPACE_INSET,
+                Some(BorderRole::Surface),
+                Elevation::Island,
+            ),
             Panel | Dock(_) => (0., 12., Some(BorderRole::Divider), Elevation::Flat),
             Sheet => (0., 12., Some(BorderRole::Overlay), Elevation::Popup),
             Popup => (
@@ -311,7 +322,7 @@ impl Theme {
         let border_placement = match role {
             Panel => BorderPlacement::DockRule(DockSide::Left),
             Dock(side) => BorderPlacement::DockRule(side),
-            Island | Sheet | Popup | Menu | Dialog => BorderPlacement::Outside,
+            Island | Space | Sheet | Popup | Menu | Dialog => BorderPlacement::Outside,
             _ => BorderPlacement::Inset,
         };
         let border = match (self.borders, role) {
@@ -359,6 +370,15 @@ impl Theme {
         } else {
             self.text_ink()
         }
+    }
+
+    /// A listed file's folder. It stays readable while its row is pressed, which
+    /// needs more light than quiet text on the dark theme.
+    pub fn file_row_detail(self) -> Color {
+        Color::opaque(match self.scheme {
+            ColorScheme::Light => self.palette().quiet,
+            ColorScheme::Dark => 0xc8d5e9,
+        })
     }
 
     pub fn selected_tab_foreground(self) -> Color {
@@ -431,6 +451,8 @@ impl Theme {
             (Dark, Window) => (0x1b1f27, 0.92, 0x1b1f27, 30., 0.78),
             (Light, Island) => (0xffffff, 0.68, 0xffffff, 14., 0.90),
             (Dark, Island) => (0x333a46, 0.885, 0x333a46, 14., 0.90),
+            (Light, Space) => (0xf6f7f8, 0.68, 0xf6f7f8, 14., 0.90),
+            (Dark, Space) => (0x2d343f, 0.885, 0x2d343f, 14., 0.90),
             (Light, Panel | Dock(_)) => (0xf9fafc, 0.61, 0xf8faff, 20., 0.90),
             (Dark, Panel | Dock(_)) => (0x202630, 214. / 255., 0x202630, 20., 0.90),
             (Light, Menu) => (0xf6f8fb, 0.76, 0xf8faff, 24., 0.85),

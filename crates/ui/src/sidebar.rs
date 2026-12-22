@@ -34,7 +34,8 @@ const FIRST_COMMAND: usize = Section::ALL.len();
 /// The dock's resizable edge comes last in the focus order.
 const SPLITTER: usize = FIRST_COMMAND + COMMANDS.len();
 const CONTROLS: usize = SPLITTER + 1;
-const PADDING: f32 = 5.;
+/// New and Open keep their labels at the narrowest width.
+const COMMAND_PADDING: f32 = 6.;
 
 fn control_id(slot: usize) -> ControlId {
     ("sidebar", slot)
@@ -509,7 +510,7 @@ impl Host {
             let id = ("sidebar-command", index);
             let face = button(self.tab_navigation, cx, p, id, command.label(), kind)
                 .flex_1()
-                .whitespace_nowrap();
+                .px(px(COMMAND_PADDING));
             let face = if live && saving {
                 face
             } else {
@@ -528,8 +529,13 @@ impl Host {
                 })
             };
             controls.push(
-                face.child(files::command_icon(command, ink))
-                    .child(gpui::Text::new_inaccessible(command.label().into())),
+                face.child(div().flex_none().child(files::command_icon(command, ink)))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .child(gpui::Text::new_inaccessible(command.label().into())),
+                    ),
             );
         }
         controls
@@ -557,7 +563,7 @@ impl Host {
         let Some([filter, rows, status]) = self.tab_list_body(Surface::Sidebar, live, p, cx) else {
             return root;
         };
-        let recipe = surfaces::recipe(p, SurfaceRole::Island);
+        let recipe = surfaces::recipe(p, SurfaceRole::Space);
         let top = px(place.top).max(depth);
         let panel = surfaces::paint(div().id("files-sidebar"), recipe)
             .absolute()
@@ -568,8 +574,8 @@ impl Host {
             .overflow_hidden()
             .flex()
             .flex_col()
-            .gap(px(PADDING))
-            .p(px(PADDING))
+            .gap(px(recipe.geometry.inset))
+            .p(px(recipe.geometry.inset))
             .text_color(rgb(p.ink))
             .text_size(px(pell_design::LABEL_SIZE))
             .child(filter)

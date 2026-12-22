@@ -1213,7 +1213,8 @@ impl Host {
         } else {
             (controls.plus, controls.file)
         };
-        // Files stays available to close its own sheet.
+        // A sheet's backdrop covers Files, so a pointer press here dismisses the
+        // sheet instead of reaching the toggle.
         let available = !self.file_locked() && self.panel.is_none();
         let files = self
             .files_toggle(p, available, passive, cx)

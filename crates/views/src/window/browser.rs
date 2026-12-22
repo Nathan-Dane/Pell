@@ -135,17 +135,28 @@ impl Browser {
 
     // Location
 
-    /// Call when the native folder picker opens.
+    fn retire_choice(&mut self) {
+        self.picker = None;
+        self.opening = None;
+    }
+
+    /// Retire the previous picker or root open as soon as the new picker starts.
     pub fn begin_choice(&mut self) -> FolderPicker {
         let serial = mint();
+        self.retire_choice();
         self.picker = Some(serial);
         FolderPicker(serial)
+    }
+
+    /// Check before reporting a native picker failure, then finish with `None`.
+    pub fn is_current_picker(&self, picker: &FolderPicker) -> bool {
+        self.picker == Some(picker.0)
     }
 
     /// Accept the picker's answer. This is the only way to authorize a root.
     /// The current location stays until the new one has opened.
     pub fn finish_choice(&mut self, picker: FolderPicker, picked: Option<PathBuf>) -> bool {
-        if self.picker != Some(picker.0) {
+        if !self.is_current_picker(&picker) {
             return false;
         }
         self.picker = None;
@@ -198,7 +209,7 @@ impl Browser {
         let Some(tree) = self.tree.as_ref().and_then(|t| t.below(spot, serial)) else {
             return false;
         };
-        self.opening = None;
+        self.retire_choice();
         self.visit(tree);
         true
     }
@@ -213,7 +224,7 @@ impl Browser {
         let Some(tree) = self.history.pop() else {
             return false;
         };
-        self.opening = None;
+        self.retire_choice();
         self.clear_filter();
         if let Some(mut left) = self.tree.replace(tree) {
             left.stop();

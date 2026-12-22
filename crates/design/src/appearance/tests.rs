@@ -606,27 +606,16 @@ fn elevated_surfaces_keep_exact_keylines_light_and_drop_layers() {
         spread,
         inset,
     };
-    for (
-        scheme,
-        island_edge,
-        island_near,
-        island_far,
-        menu_edge,
-        menu_far,
-        glints,
-        dialog_far,
-        tab_shadow,
-    ) in [
+    for (scheme, island_edge, island_near, soft, menu_edge, glints, dialog_far, tab_shadow) in [
         (
             ColorScheme::Light,
             0x15233808,
             &[
-                layer(0x16233409, 1., 2., 0., false),
+                layer(0x1623340f, 1., 3., 0., false),
                 layer(0xffffff9e, 1., 0., 0., true),
             ][..],
-            layer(0x17243725, 5., 12., -4., false),
+            layer(0x1724371f, 3., 12., -1., false),
             0x24364e1a,
-            layer(0x1724372e, 6., 16., -6., false),
             [
                 layer(0x1623380a, -1., 0., 0., true),
                 layer(0xfffffff0, 1., 0., 0., true),
@@ -637,10 +626,12 @@ fn elevated_surfaces_keep_exact_keylines_light_and_drop_layers() {
         (
             ColorScheme::Dark,
             0xffffff0a,
-            &[layer(0xffffff18, 1., 0., 0., true)][..],
-            layer(0x06091140, 4., 11., -3., false),
+            &[
+                layer(0x02050a40, 1., 3., 0., false),
+                layer(0xffffff18, 1., 0., 0., true),
+            ][..],
+            layer(0x02050a6b, 3., 12., -1., false),
             0xffffff1a,
-            layer(0x04091555, 6., 16., -6., false),
             [
                 layer(0x00000021, -1., 0., 0., true),
                 layer(0xffffff26, 1., 0., 0., true),
@@ -656,31 +647,30 @@ fn elevated_surfaces_keep_exact_keylines_light_and_drop_layers() {
         let island = theme.surface(Island);
         assert_eq!(island.border, stroke(island_edge));
         assert_eq!(island.border_placement, BorderPlacement::Outside);
-        assert_eq!(island.shadow, Some(island_far));
+        assert_eq!(island.shadow, Some(soft));
         assert_eq!(island.shadow_details, island_near);
 
         let menu = theme.surface(Menu);
         assert_eq!(menu.border, stroke(menu_edge));
         assert_eq!(menu.border_placement, BorderPlacement::Outside);
-        assert_eq!(menu.shadow, Some(menu_far));
-        assert!(menu.shadow_details.is_empty());
+        assert_eq!(menu.shadow, Some(soft));
+        assert_eq!(menu.shadow_details, &island_near[..1]);
 
-        let popup_far = layer(0x17243738, 10., 24., -8., false);
-        let popup_near = layer(0x1623340d, 2., 4., 0., false);
+        // Everything that floats shares one pair. No surface stacks two.
+        for role in [Space, SpaceSheet] {
+            let files = theme.surface(role);
+            assert_eq!(
+                (files.shadow, files.shadow_details),
+                (Some(soft), island_near)
+            );
+        }
         for role in [Popup, Sheet, Dialog] {
             let face = theme.surface(role);
             assert_eq!(face.border, stroke(0x1523380d));
             assert_eq!(face.border_placement, BorderPlacement::Outside);
-            if role == Dialog {
-                assert_eq!(face.shadow, Some(dialog_far));
-                assert_eq!(
-                    face.shadow_details,
-                    &[popup_far, popup_near, glints[0], glints[1]]
-                );
-            } else {
-                assert_eq!(face.shadow, Some(popup_far));
-                assert_eq!(face.shadow_details, &[popup_near, glints[0], glints[1]]);
-            }
+            let far = if role == Dialog { dialog_far } else { soft };
+            assert_eq!(face.shadow, Some(far));
+            assert_eq!(face.shadow_details, &[island_near[0], glints[0], glints[1]]);
         }
 
         for borders in [BorderPolicy::Subtle, BorderPolicy::HighContrast] {

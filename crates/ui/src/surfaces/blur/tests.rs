@@ -524,7 +524,11 @@ fn long_paragraphs_and_mixed_scripts_keep_every_surface_filtered() {
         ("very long paragraph", long(15_000)),
         ("emoji and scripts", dense_row(0, 25)),
     ] {
-        for full in [false, true] {
+        for files in [
+            None,
+            Some((rect(14., 66., 420., 864.), ISLAND)),
+            Some((rect(14., 66., 1484., 864.), 20.)),
+        ] {
             let (width, height) = (1512., 944.);
             let view = rect(0., 0., width, height).map(gpui::px);
             let mut surfaces = vec![
@@ -532,9 +536,7 @@ fn long_paragraphs_and_mixed_scripts_keep_every_surface_filtered() {
                 (rect(576., 12., 355., 40.), ISLAND),
                 (rect(700., 890., 74., 40.), ISLAND),
             ];
-            if full {
-                surfaces.push((rect(14., 66., 1484., 864.), 20.));
-            }
+            surfaces.extend(files);
             let mut blur = Blur::new(Arc::new(Blocks::default()));
             blur.begin_frame();
             for (i, (area, sigma)) in surfaces.iter().enumerate() {
@@ -561,7 +563,7 @@ fn long_paragraphs_and_mixed_scripts_keep_every_surface_filtered() {
                 );
                 assert!(
                     matches!(output, Output::Image { .. }),
-                    "{name} under surface {i}, full {full}"
+                    "{name} under surface {i}, Files {files:?}"
                 );
             }
         }

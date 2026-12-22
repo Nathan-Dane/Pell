@@ -3,7 +3,7 @@
 use super::{
     Palette,
     blur::{Blur, Limits, Output, Primitive},
-    color, contour, docked_face, paint_glass, paint_shadow, recipe,
+    color, docked_face, layers, paint_glass, paint_outside, recipe,
 };
 use gpui::{
     App, BorderStyle, Bounds, Canvas, Corners, Div, LineLayout, ParentElement, Pixels, Point,
@@ -483,17 +483,13 @@ fn paint(
         ),
     };
     let corners = Corners::from(px(face.geometry.radius));
-    let shadows: Vec<_> = face
-        .shadow
-        .into_iter()
-        .chain(face.shadow_details.iter().copied())
-        .map(paint_shadow)
-        .chain(
-            face.border
-                .map(|stroke| contour(stroke, face.border_placement, face.backdrop.is_none())),
-        )
-        .collect();
-    window.paint_drop_shadows(bounds, corners, &shadows);
+    let shadows = layers(face, face.backdrop.is_none());
+    // Blank paper leaves an island translucent. A filtered image is opaque.
+    if image.is_none() && face.fill.alpha < 1. {
+        paint_outside(bounds, face.geometry.radius, &shadows, window);
+    } else {
+        window.paint_drop_shadows(bounds, corners, &shadows);
+    }
     let fallback = if image.is_some() {
         opaque.fill
     } else {

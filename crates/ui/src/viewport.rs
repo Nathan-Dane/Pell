@@ -203,7 +203,9 @@ pub(super) fn beneath_dock(pane: panels::Bounds, renderer: impl IntoElement) -> 
 /// assistive technology must not find it over Files. Call this while adding
 /// synthetic children, when GPUI has set the frame. `leading` is logical.
 pub(super) fn report_beside_dock(node: &mut accesskit::Node, leading: Pixels, scale: f32) {
-    if let Some(mut frame) = node.bounds() {
+    if leading > px(0.)
+        && let Some(mut frame) = node.bounds()
+    {
         let edge = f64::from(f32::from(leading) * scale);
         frame.x0 = frame.x0.max(edge.min(frame.x1));
         node.set_bounds(frame);
@@ -250,7 +252,9 @@ fn accessible_frames_start_beside_a_dock() {
     // The editor and listing span the window. Files covers its left part.
     assert_eq!(report(0., 1480., 274., 1.), (274., 1480.));
     assert_eq!(report(0., 2960., 274., 2.), (548., 2960.));
+    // Without a dock nothing changes, even for text scrolled off the window.
     assert_eq!(report(0., 1480., 0., 1.), (0., 1480.));
+    assert_eq!(report(-900., 2804., 0., 1.), (-900., 2804.));
     // Listing text at rest, scrolled beneath the dock and scrolled past it.
     assert_eq!(report(296., 4000., 274., 1.), (296., 4000.));
     assert_eq!(report(-900., 2804., 274., 1.), (274., 2804.));

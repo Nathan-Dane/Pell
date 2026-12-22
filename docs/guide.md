@@ -15,8 +15,10 @@ sharp. Files does the same when it covers the text as a sheet or fills the
 window. Beside the text it shows a little of the window's own blur, until you
 scroll a long line sideways. The text then passes behind Files and out at the
 window's edge. Typing or moving the cursor
-brings it back beside Files. These surfaces can switch
-to opaque fills for complex text, very large windows, notices and header menus.
+brings it back beside Files. They keep this look while a
+menu is open. The menu itself is solid. Everything that floats has the same small
+shadow. These surfaces can switch to opaque fills for complex text, very large
+windows and notices.
 Read-only inspection and dialogs keep opaque controls.
 Windows, Linux and the gallery use opaque backgrounds.
 

@@ -39,25 +39,8 @@ fn docked_face(
 
 fn paint_glass(face: SurfaceRecipe, bounds: Bounds<Pixels>, window: &mut Window) {
     let corners = Corners::from(px(face.geometry.radius));
-    let shadows: Vec<_> = face
-        .shadow
-        .into_iter()
-        .chain(face.shadow_details.iter().copied())
-        .map(paint_shadow)
-        .chain(
-            face.border
-                .map(|stroke| contour(stroke, face.border_placement, false)),
-        )
-        .collect();
-    let client = Bounds::new(Default::default(), window.viewport_size());
-    for bounds_outside in outside(bounds, face.geometry.radius, client) {
-        let mask = ContentMask {
-            bounds: bounds_outside,
-        };
-        window.with_content_mask(Some(mask), |window| {
-            window.paint_drop_shadows(bounds, corners, &shadows);
-        });
-    }
+    let shadows = layers(face, false);
+    paint_outside(bounds, face.geometry.radius, &shadows, window);
     window.paint_quad(quad(
         bounds,
         corners,
@@ -69,15 +52,49 @@ fn paint_glass(face: SurfaceRecipe, bounds: Bounds<Pixels>, window: &mut Window)
     window.paint_inset_shadows(bounds, corners, &shadows);
 }
 
-/// Disjoint strips that cover the client around a rounded face. GPUI paints a
-/// drop shadow under the whole shape, where a translucent fill would show it.
-/// The corners follow the curve in steps of one pixel.
-fn outside(face: Bounds<Pixels>, radius: f32, client: Bounds<Pixels>) -> Vec<Bounds<Pixels>> {
+/// The drop shadows, inset light and edge of a face, back to front.
+fn layers(face: SurfaceRecipe, opaque: bool) -> Vec<BoxShadow> {
+    face.shadow
+        .into_iter()
+        .chain(face.shadow_details.iter().copied())
+        .map(paint_shadow)
+        .chain(
+            face.border
+                .map(|stroke| contour(stroke, face.border_placement, opaque)),
+        )
+        .collect()
+}
+
+/// Paint drop shadows around a translucent face, but not beneath it. GPUI
+/// paints them under the whole shape, where they would darken the fill.
+fn paint_outside(bounds: Bounds<Pixels>, radius: f32, shadows: &[BoxShadow], window: &mut Window) {
+    let corners = Corners::from(px(radius));
+    let client = Bounds::new(Default::default(), window.viewport_size());
+    for bounds_outside in outside(bounds, radius, client, window.scale_factor()) {
+        let mask = ContentMask {
+            bounds: bounds_outside,
+        };
+        window.with_content_mask(Some(mask), |window| {
+            window.paint_drop_shadows(bounds, corners, shadows);
+        });
+    }
+}
+
+/// Disjoint strips that cover the client around a rounded face. The corners
+/// follow the curve to the nearest device pixel, so the shadow meets the edge.
+fn outside(
+    face: Bounds<Pixels>,
+    radius: f32,
+    client: Bounds<Pixels>,
+    scale: f32,
+) -> Vec<Bounds<Pixels>> {
     let strip = |left, top, right, bottom| {
         Bounds::from_corners(point(left, top), point(right, bottom)).intersect(&client)
     };
-    let steps = radius.max(0.).ceil() as usize;
-    let depth = px(steps as f32);
+    let radius = radius.max(0.) * scale;
+    let steps = radius.ceil() as usize;
+    let device = |pixels: f32| px(pixels / scale);
+    let depth = device(steps as f32);
     let mut strips = vec![
         strip(client.left(), client.top(), client.right(), face.top()),
         strip(
@@ -99,11 +116,18 @@ fn outside(face: Bounds<Pixels>, radius: f32, client: Bounds<Pixels>) -> Vec<Bou
             face.bottom() - depth,
         ),
     ];
-    for step in 0..steps {
-        // Measure at the row's inner edge, so no strip reaches the fill.
-        let rise = (radius - (step + 1) as f32).max(0.);
-        let inset = px((radius - (radius * radius - rise * rise).sqrt()).floor());
-        let (near, far) = (px(step as f32), px((step + 1) as f32));
+    // How far the curve is from the side, through the middle of a pixel row.
+    let inset = |step: usize| {
+        let rise = (radius - step as f32 - 0.5).max(0.);
+        (radius - (radius * radius - rise * rise).sqrt()).round()
+    };
+    let mut start = 0;
+    while start < steps {
+        // Rows near the straight side share an inset, and so a strip.
+        let same = (start..steps).take_while(|&step| inset(step) == inset(start));
+        let end = start + same.count();
+        let (near, far) = (device(start as f32), device(end as f32));
+        let inset = device(inset(start));
         for (top, bottom) in [
             (face.top() + near, face.top() + far),
             (face.bottom() - far, face.bottom() - near),
@@ -111,6 +135,7 @@ fn outside(face: Bounds<Pixels>, radius: f32, client: Bounds<Pixels>) -> Vec<Bou
             strips.push(strip(client.left(), top, face.left() + inset, bottom));
             strips.push(strip(face.right() - inset, top, client.right(), bottom));
         }
+        start = end;
     }
     strips.retain(|strip| !strip.is_empty());
     strips
@@ -265,17 +290,7 @@ pub(crate) fn paint<E: Styled>(element: E, recipe: SurfaceRecipe) -> E {
     // Opaque fills hide the center of an exterior shadow. On translucent
     // faces paint the contour one stroke-width inward so it cannot tint the
     // center. This also keeps it visible inside a scrolling surface's clip.
-    let shadows = recipe
-        .shadow
-        .into_iter()
-        .chain(recipe.shadow_details.iter().copied())
-        .map(paint_shadow)
-        .chain(
-            recipe
-                .border
-                .map(|stroke| contour(stroke, recipe.border_placement, recipe.fill.alpha == 1.)),
-        )
-        .collect();
+    let shadows = layers(recipe, recipe.fill.alpha == 1.);
     element
         .bg(color(recipe.fill))
         .rounded(px(recipe.geometry.radius))
@@ -460,13 +475,14 @@ mod tests {
                 );
                 let mut element = paint(div(), face);
                 let shadows = element.style().box_shadow.as_deref().expect("menu paint");
-                let [shadow, edge] = shadows else {
+                let [soft, near, edge] = shadows else {
                     panic!("expected an elevation shadow and an exterior outline");
                 };
                 assert_eq!(
-                    *shadow,
+                    *soft,
                     paint_shadow(portable.shadow.expect("menu elevation"))
                 );
+                assert_eq!(*near, paint_shadow(portable.shadow_details[0]));
                 assert_eq!(edge.color, color(border.color));
                 assert_eq!(edge.blur_radius, px(0.));
                 assert!(!edge.inset);
@@ -792,22 +808,27 @@ mod tests {
 
         let client = Bounds::new(gpui::point(px(0.), px(0.)), gpui::size(px(300.), px(200.)));
         let face = Bounds::new(gpui::point(px(8.), px(48.)), gpui::size(px(244.), px(144.)));
-        let strips = outside(face, radius, client);
-        for y in 0..200 {
-            for x in 0..300 {
-                let at = gpui::point(px(x as f32 + 0.5), px(y as f32 + 0.5));
-                let hits = strips.iter().filter(|strip| strip.contains(&at)).count();
-                assert!(hits <= 1, "{at:?} is painted twice");
-                // Distance past the rounded edge, positive outside.
-                let half = gpui::point(face.size.width / 2., face.size.height / 2.);
-                let away = at - face.origin - half;
-                let dx = f32::from(away.x).abs() - f32::from(half.x) + radius;
-                let dy = f32::from(away.y).abs() - f32::from(half.y) + radius;
-                let distance = dx.max(0.).hypot(dy.max(0.)) + dx.max(dy).min(0.) - radius;
-                if distance < -0.75 {
-                    assert_eq!(hits, 0, "{at:?} shows through the face");
-                } else if distance > 1.5 {
-                    assert_eq!(hits, 1, "{at:?} lost its shadow");
+        for (scale, radius) in [(1., radius), (1.25, radius), (2., radius), (2., 12.)] {
+            let strips = outside(face, radius, client, scale);
+            assert!(strips.len() <= 4 + 4 * 24, "{}", strips.len());
+            for y in 0..(200. * scale) as usize {
+                for x in 0..(300. * scale) as usize {
+                    let at =
+                        gpui::point(px((x as f32 + 0.5) / scale), px((y as f32 + 0.5) / scale));
+                    let hits = strips.iter().filter(|strip| strip.contains(&at)).count();
+                    assert!(hits <= 1, "{at:?} is painted twice");
+                    // Distance past the rounded edge, positive outside.
+                    let half = gpui::point(face.size.width / 2., face.size.height / 2.);
+                    let away = at - face.origin - half;
+                    let dx = f32::from(away.x).abs() - f32::from(half.x) + radius;
+                    let dy = f32::from(away.y).abs() - f32::from(half.y) + radius;
+                    let distance = dx.max(0.).hypot(dy.max(0.)) + dx.max(dy).min(0.) - radius;
+                    // Within a device pixel the edge itself is partly covered.
+                    if distance * scale < -1. {
+                        assert_eq!(hits, 0, "{at:?} shows through the face");
+                    } else if distance * scale > 1. {
+                        assert_eq!(hits, 1, "{at:?} lost its shadow");
+                    }
                 }
             }
         }

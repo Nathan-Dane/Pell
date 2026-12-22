@@ -301,7 +301,10 @@ Switch tabs and resize with Files docked. Check for stale color or an offset.
 A long line or many distinct glyphs can trigger an opaque fallback.
 Open Files as a sheet over text, then let it fill a window of about
 1920 × 1080. Look for soft color behind sharp names, and open Sort to check
-that the face does not change. Dock Files over a bright and a dark backdrop.
+that the face does not change. Open **+**, the tab list, **More**, File, the
+document status and a folder's options over scrolled text. The islands and Files
+must look the same before, during and after each menu. Compare the shadow at
+the edges and corners of islands, Files and menus. Dock Files over a bright and a dark backdrop.
 Check for a faint tint, an even face and a shadow only outside its edge.
 With Files docked, type a line longer than the window and scroll it sideways.
 Sharp text should show in the margin around Files and soft shapes behind it,

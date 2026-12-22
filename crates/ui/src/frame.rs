@@ -177,14 +177,15 @@ impl Host {
             });
         // Only this direct, full-opacity editor path has complete paint coverage.
         // GPUI keeps inherited opacity private, so admit only this known ancestry.
-        // The Files sheet and its menus sit above the same path. Panels, paint-only
-        // documents and other renderers keep opaque shells.
+        // The Files sheet and every menu sit above the same path. Other renderers
+        // keep opaque shells.
+        let above = Above::top(
+            self.dialog.is_some() || self.file_lifecycle.review().is_some(),
+            !file_notices.is_empty(),
+            self.menu_open() || self.tabs.menu.is_some(),
+        );
         if lines.is_none()
-            && self.dialog.is_none()
-            && self.panel.is_none()
-            && self.file_lifecycle.review().is_none()
-            && self.tabs.menu.is_none()
-            && file_notices.is_empty()
+            && above.keeps_ink()
             && p.theme.local_surface(SurfaceRole::Island).is_some()
             && let Some(materials) = &self.materials
         {
@@ -325,9 +326,49 @@ impl Host {
     }
 }
 
+/// What is open above the text view, by what it means for the shells there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Above {
+    Nothing,
+    Menu,
+    Notice,
+    Decision,
+}
+
+impl Above {
+    fn top(decision: bool, notice: bool, menu: bool) -> Self {
+        match (decision, notice, menu) {
+            (true, _, _) => Self::Decision,
+            (_, true, _) => Self::Notice,
+            (_, _, true) => Self::Menu,
+            _ => Self::Nothing,
+        }
+    }
+
+    /// Whether the text view still paints everything beneath its shells. A menu
+    /// has its own opaque card in front and adds nothing to that source, so the
+    /// shells behind it stay as they were. A decision paints another copy of the
+    /// document, and shells stay opaque beside a file notice.
+    fn keeps_ink(self) -> bool {
+        match self {
+            Self::Nothing | Self::Menu => true,
+            Self::Notice | Self::Decision => false,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_menu_leaves_the_shells_behind_it_live() {
+        for menu in [false, true] {
+            assert!(Above::top(false, false, menu).keeps_ink());
+            assert!(!Above::top(true, false, menu).keeps_ink());
+            assert!(!Above::top(false, true, menu).keeps_ink());
+        }
+    }
 
     #[test]
     fn passive_clearance_translates_only_the_intersecting_content_column() {

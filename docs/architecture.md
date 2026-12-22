@@ -565,13 +565,20 @@ The Files sheet and full sidebar use the same layer with their own tint and
 limits. Their face sits beside the panel, outside its clip, and blank areas are
 opaque. Large surfaces are sampled more coarsely within the same work limits.
 `Layer::dock` chooses a dock's face while it paints. Without text in reach it is
-a translucent tint over the window's own, with its shadow clipped to the outside.
-Text scrolled beneath it is filtered like an island's. When the filter is
+a translucent tint over the window's own. Text scrolled beneath it is filtered
+like an island's. When the filter is
 unavailable the dock turns opaque only if the document is scrolled sideways, so
 sharp text never shows through it.
 Missing, partial, replayed or over-budget input uses opaque faces. Only the
 full-opacity desktop text path participates. Menus, dialog cards and Windows
-caption masks stay opaque. The gallery and other platforms keep an opaque window.
+caption masks stay opaque. A menu paints its card in front of the same text path,
+so the shells behind it keep filtering that text. `Above::keeps_ink` in the frame
+decides this. A decision or file notice turns the shells opaque.
+The gallery and other platforms keep an opaque window.
+
+Design gives every floating surface one pair of drop shadows. Decisions add a
+deeper one. GPUI paints a drop shadow beneath the whole shape, so
+`surfaces::paint_outside` keeps it out from under translucent faces.
 
 Run `cargo run --locked -p pell-gallery -- --source` and switch to Note.
 At minimum window size, toggle one task and use the keyboard to undo it.

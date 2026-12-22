@@ -41,8 +41,8 @@ use gpui::{Context, Div, FocusHandle, Render, Role, Stateful, Window, div, prelu
 use icon::Icon;
 use pell_design::appearance::{ColorScheme, SurfaceRole, Theme};
 use pell_views::{
-    Workspace,
     presentation::{Content, Control, Inspection, Intent, Presentation, Presenter},
+    window::{Screen, WindowSessions},
 };
 
 #[derive(Clone, Copy)]
@@ -112,11 +112,6 @@ pub fn inspect(session: Inspection) {
     );
 }
 
-enum Screen {
-    Example(Presenter),
-    Inspection(Inspection),
-}
-
 use pell_views::presentation::files::Files;
 
 pub fn desktop(files: Files, initial: Option<std::path::PathBuf>) {
@@ -172,7 +167,6 @@ fn launch(
             file_failure: None,
             file_notice: None,
             file_hold: false,
-            operations: Default::default(),
             tab_navigation: false,
             dialog: None,
             buttons: Default::default(),
@@ -186,7 +180,7 @@ fn launch(
             note_focus: None,
             note_scroll: gpui::ScrollHandle::new(),
             focus,
-            sessions: Workspace::new(screen),
+            sessions: WindowSessions::new(screen),
             editor: editor::Editor::new(window, cx),
             scroll: gpui::ScrollHandle::new(),
         };
@@ -194,7 +188,7 @@ fn launch(
             && let Some(decision) = pell_views::operations::Decision::at_launch(presenter)
         {
             // The supplied presenter may already be waiting to close.
-            host.sessions.begin_window_close(Screen::dirty);
+            host.sessions.begin_window_close();
             host.show_confirmation(decision, window, cx);
         } else if matches!(host.sessions.active(), Screen::Example(presenter) if presenter.source_capture().is_some())
         {
@@ -228,7 +222,6 @@ struct Host {
     file_notice: Option<gpui::SharedString>,
     /// An action was refused while file work is pending.
     file_hold: bool,
-    operations: pell_views::operations::FileOperations,
     file_lifecycle: pell_views::operations::FileLifecycle,
     #[cfg(target_os = "macos")]
     lights: Option<gpui::Pixels>,
@@ -246,8 +239,8 @@ struct Host {
     note_focus: Option<frame::NoteFocus>,
     note_scroll: gpui::ScrollHandle,
     focus: FocusHandle,
-    /// Owns the open documents, their order and any pending close.
-    sessions: Workspace<Screen>,
+    /// Owns the open documents, their file work and any pending close.
+    sessions: WindowSessions,
     editor: editor::Editor,
     scroll: gpui::ScrollHandle,
 }

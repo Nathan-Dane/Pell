@@ -154,8 +154,9 @@ impl Host {
         true
     }
 
-    /// An unpainted strip over the dock's edge. A pointer press leaves focus,
-    /// and with it any composition, where it was.
+    /// An unpainted strip over the dock's edge. A pointer press leaves focus
+    /// where it was. The platform may finish a composition before the press
+    /// arrives. The drag leaves that text, or a mark that survives, alone.
     pub(super) fn sidebar_splitter(
         &mut self,
         limits: Limits,
@@ -309,6 +310,7 @@ mod tests {
     use super::*;
     use gpui::size;
     use pell_design::placement::{panels::MAX_WIDTH, sidebar::place};
+    use pell_views::presentation::{Presenter, SourceChange, SourceCommand, SourceInput};
 
     fn window(width: f32) -> Size<Pixels> {
         size(px(width), px(720.))
@@ -387,6 +389,82 @@ mod tests {
             assert!(!sidebar.start_drag(px(300.), window(1080.), 1.));
             assert!(!sidebar.resize(Change::By(STEP), 1080.));
         }
+    }
+
+    fn input(presenter: &Presenter) -> SourceInput {
+        presenter.source_input().expect("input")
+    }
+
+    /// Close, open, drag and reset the dock. The source stays the same throughout.
+    fn toggle_and_resize(presenter: &Presenter) {
+        let before = presenter.source_capture().expect("capture");
+        let text = input(presenter).text.clone();
+        let check = || {
+            let after = presenter.source_capture().expect("capture");
+            // This compares the revision, mark and selection.
+            assert_eq!(after.change_from(&before), SourceChange::Unchanged);
+            assert_eq!(input(presenter).text, text);
+        };
+        let mut sidebar = dock(1080., PREFERRED_WIDTH);
+        check();
+        sidebar.close();
+        check();
+        sidebar.show(true);
+        assert!(sidebar.start_drag(px(300.), window(1080.), 1.));
+        check();
+        for x in [340., 280.] {
+            assert!(sidebar.drag_to(px(x)));
+            check();
+        }
+        assert!(sidebar.end_drag());
+        assert!(sidebar.resize(Change::Reset, 1080.));
+        check();
+    }
+
+    #[test]
+    fn a_composition_the_press_finished_is_one_edit_through_toggles_and_resizes() {
+        let mut presenter = Presenter::untitled();
+        presenter
+            .mark_source(&input(&presenter), None, "日本", None)
+            .expect("mark");
+        let marked = input(&presenter);
+        // The platform unmarks before the control sees the press.
+        presenter.unmark_source(&marked).expect("native commit");
+        toggle_and_resize(&presenter);
+        // A late or repeated callback adds nothing.
+        assert!(presenter.unmark_source(&marked).is_err());
+        presenter
+            .unmark_source(&input(&presenter))
+            .expect("no mark left");
+        assert_eq!(input(&presenter).text, "日本");
+        presenter
+            .source_command(&input(&presenter), SourceCommand::Undo)
+            .expect("one undo");
+        assert_eq!(input(&presenter).text, "");
+        assert!(presenter.present().undo.activation.is_none());
+    }
+
+    #[test]
+    fn a_composition_that_survives_the_press_commits_once_after_the_resize() {
+        let mut presenter = Presenter::untitled();
+        presenter
+            .mark_source(&input(&presenter), None, "に", None)
+            .expect("mark");
+        let marked = input(&presenter);
+        toggle_and_resize(&presenter);
+        assert!(input(&presenter).is_marked());
+        assert!(presenter.present().undo.activation.is_none());
+        // The handle from before the press still finishes it.
+        presenter
+            .insert_source(&marked, None, "日")
+            .expect("commit");
+        assert!(presenter.unmark_source(&marked).is_err());
+        assert_eq!(input(&presenter).text, "日");
+        presenter
+            .source_command(&input(&presenter), SourceCommand::Undo)
+            .expect("one undo");
+        assert_eq!(input(&presenter).text, "");
+        assert!(presenter.present().undo.activation.is_none());
     }
 
     #[test]

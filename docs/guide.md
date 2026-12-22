@@ -109,7 +109,8 @@ pressing outside it returns to the **Files** button if you opened it there, and
 otherwise to the note. Choosing a file always goes to that file. In a read-only
 file, the arrow and Page keys work as soon as you return to it.
 
-Showing or closing the sidebar with the pointer leaves your caret in the note.
+Showing or closing the sidebar with the pointer keeps you typing in the note.
+Opening the sheet moves you to its filter instead.
 If the window becomes too narrow while you are using the sidebar, it turns into
 a sheet. Otherwise it folds away and comes back when there is room. Messages
 about a changed file or failed save stay visible beside the sheet.
@@ -120,7 +121,7 @@ Drag the sidebar's right edge to make it between 210 and 420 pixels wide. The
 note keeps at least 430 pixels, so a small window can show less than you chose.
 Your width returns when there is room, and lasts until the window closes.
 Press Escape while dragging to stop at the current width. Switching to another
-app or resizing the window also stops it. Dragging leaves your caret in the note.
+app or resizing the window also stops it. Dragging keeps you typing in the note.
 
 From the keyboard, press Tab past **Open…** to reach the edge. Left and Right
 change the width in steps, Home and End go to the narrowest and widest, and
@@ -166,7 +167,9 @@ have unsaved edits or after another program changes the file.
 
 Undo reverses an edit. Redo restores it until you make a different edit.
 Scrolling, selecting and zooming leave the saved bytes alone. During input
-method composition, the marked text is provisional until committed.
+method composition, the marked text is provisional until committed. On some
+systems, clicking anywhere in the window finishes it. Undo removes that text
+in one step.
 
 A thin bar at the right edge shows your place when the text does not fit the
 height of the window. It cannot be dragged. Scroll or use the keyboard to move.

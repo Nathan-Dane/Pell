@@ -289,7 +289,8 @@ impl Host {
         }
         self.modal_press = None;
         if self.sidebar.mode() == Mode::Hidden {
-            // A pointer press leaves the caret and any composition alone.
+            // A pointer press opens the dock without taking focus. A sheet
+            // always takes it, which cancels a mark that survived the press.
             self.open_sidebar(None, keyboard, window, cx);
             return;
         }
@@ -396,7 +397,8 @@ impl Host {
     }
 
     /// Give the Files button its toggle. A pointer press does not take focus,
-    /// so opening the dock keeps the caret and an active composition.
+    /// so typing continues in the text beside a dock. The platform may already
+    /// have finished a composition by the time the press arrives.
     pub(super) fn files_toggle(
         &mut self,
         p: Palette,

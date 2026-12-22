@@ -48,7 +48,13 @@ Reopen the first file to check it activates its existing tab. Check the
 outline of a Markdown note in More. Close with Ctrl+W or ⌘W.
 
 For the Files sidebar, compose text with an input method and press Files with
-the pointer. The composition and caret should stay. Filter each list, scroll,
+the pointer while the window is wide enough to dock. Focus stays in the note and
+the text is entered once. On some systems the press finishes the composition.
+One Undo then removes it. If the composition continues, finish it afterwards and
+check the same. In a narrow window, opening the sheet moves focus to the filter
+and cancels a composition the press did not finish. No composed text should
+reach the filter. Compose in the filter too, then press a row. A row that moves
+when the text is entered must not open a different file. Filter each list, scroll,
 then close and reopen Files and visit the overflow list. The filter and place
 should survive. Drag the window across 735 px with focus in the filter, on a
 row and in the note. Use Tab and Shift+Tab to move between the sidebar and the
@@ -63,10 +69,12 @@ Page Down afterwards. Start a slow Open and type in the filter while it
 finishes. Change the file on disk and let a save fail with the sheet open.
 Undo afterwards to check that the note itself never changed.
 
-Drag the sidebar's edge while composing in the note. The composition should stay
-and the candidate window should follow the text. Go down to 210 px and check
-that the three list buttons stay on one row and the list does not jump. Press
-Escape, right-click, switch apps or release outside the window during a drag.
+Compose in the note, then press the sidebar's edge and drag it. The press can
+finish the composition here too. The text should appear once, focus should stay
+in the note, and Escape during the drag should leave the text alone. If the
+composition continues, its candidate window should follow the text. Go down to
+210 px and check that the three list buttons stay on one row and the list does
+not jump. Press Escape, right-click, switch apps or release outside the window during a drag.
 Later moves should do nothing. Choose 420 px, narrow the window to 735 px, then
 click the edge without moving it. Widen the window and check that 420 px returns.
 Tab to the edge and try Left, Right, Home, End and Enter, also with a screen

@@ -77,6 +77,12 @@ Only commit submits the final text through the checked replacement path.
 Even an identical commit retires the handle. A restart at the same target
 gets a fresh handle, so late callbacks cannot affect the new mark.
 
+The platform can finish a composition before GPUI delivers a pointer press.
+That commit is ordinary checked input with one undo step, whatever was pressed.
+Controls must not restore, repeat or drop it. A control that leaves focus in the
+text, such as Files opening a dock or its splitter, also leaves any mark that
+survives the press. Opening a sheet moves focus and cancels one.
+
 `Session::new` preserves the supplied text without imposing a byte limit.
 Undo can restore original controls. Both `Session::bounded` and
 `try_bound_fresh` check the entire initial text for size and raw controls.

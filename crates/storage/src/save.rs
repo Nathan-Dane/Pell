@@ -32,8 +32,15 @@ pub fn same_destination(bound: &Path, selected: &Path) -> io::Result<bool> {
     if bound == selected {
         return Ok(true);
     }
-    // Neither a handle nor canonicalization can identify a deleted leaf.
-    // Be conservative for case-insensitive volumes when the parent exists.
+    let selected_file = identity(selected)?;
+    if let Some(target) = &selected_file
+        && let Some(original) = identity(bound)?
+    {
+        // Even Windows and macOS can have case-sensitive directories.
+        return Ok(&original == target);
+    }
+    // A missing leaf has no handle. Preserve the existing conservative
+    // spelling check for a deleted destination on case-insensitive volumes.
     #[cfg(any(windows, target_os = "macos"))]
     if let (Some(left), Some(right)) = (bound.file_name(), selected.file_name())
         && left.to_string_lossy().to_uppercase() == right.to_string_lossy().to_uppercase()
@@ -43,10 +50,7 @@ pub fn same_destination(bound: &Path, selected: &Path) -> io::Result<bool> {
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     let _ = parents;
-    let Some(target) = identity(selected)? else {
-        return Ok(false);
-    };
-    Ok(identity(bound)?.as_ref() == Some(&target))
+    Ok(false)
 }
 
 /// Exact admitted bytes (including a BOM) and the handles that identify their
@@ -962,6 +966,23 @@ mod tests {
         fs::write(&path, "original")?;
         assert!(!version.same_object(&path)?);
         assert!(version.same_object(&moved)?);
+        Ok(())
+    }
+
+    #[test]
+    fn existing_case_variants_use_object_identity() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let lower = root.join("note");
+        let upper = root.join("NOTE");
+        fs::write(&lower, "first")?;
+        match File::create_new(&upper) {
+            Ok(_) => assert!(!same_destination(&lower, &upper)?),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                assert!(same_destination(&lower, &upper)?);
+            }
+            Err(e) => return Err(e),
+        }
         Ok(())
     }
 

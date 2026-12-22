@@ -511,7 +511,7 @@ impl Presenter {
             identity: self.file_identity()?,
             destination: self.destination(),
             version: match &self.0 {
-                Model::Editor(e) => e.session.saved.as_ref().and_then(Saved::version),
+                Model::Editor(e) => e.session.saved.as_deref().and_then(Saved::version),
                 _ => None,
             },
             read_only: false,

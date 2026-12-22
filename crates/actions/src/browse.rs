@@ -1,6 +1,6 @@
 //! Read-only browsing below a folder the user picked. Storage types and the
 //! authority to list stay inside this boundary. Every call that opens or reads
-//! a folder can block, so run it on a worker.
+//! a folder or file can block, so run it on a worker.
 use pell_storage::listing::{Batch, Entry, Kind, Listing, Root};
 use std::{
     ffi::{OsStr, OsString},
@@ -11,6 +11,8 @@ use std::{
 
 #[cfg(feature = "test-support")]
 mod fixture;
+mod pinned;
+pub use pinned::PinnedFile;
 
 /// What a folder reported about an entry. A link is never followed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,7 +43,8 @@ pub enum BrowseError {
     Replaced,
     /// A file or a link stands where a folder was expected.
     NotFolder,
-    /// The volume cannot identify its folders.
+    /// The volume cannot identify its folders, or something other than a
+    /// regular file, such as a link, stands where a file was expected.
     Unsupported,
     Failed,
 }
@@ -62,6 +65,15 @@ impl BrowseError {
             | ErrorKind::StaleNetworkFileHandle
             | ErrorKind::TimedOut => Self::Offline,
             _ => Self::Failed,
+        }
+    }
+
+    /// Classify a failure at or below an authorized root.
+    fn below_root(error: &io::Error) -> Self {
+        match error.kind() {
+            // Storage reports only a changed root identity this way.
+            ErrorKind::Other => Self::Replaced,
+            _ => Self::classify(error),
         }
     }
 }
@@ -93,7 +105,7 @@ impl BrowseFiles {
 }
 
 /// The picked folder. Clones share one authority to list it and the real
-/// folders below it. It grants no access to file contents.
+/// folders below it. File contents need a [`ListedFile`] and its checked open.
 #[derive(Clone)]
 pub struct BrowseRoot(Arc<Picked>);
 
@@ -119,12 +131,10 @@ impl BrowseRoot {
     pub fn list(&self, names: &[OsString]) -> Result<FolderReader, BrowseError> {
         let relative = relative(names).ok_or(BrowseError::Failed)?;
         match &self.0.source {
-            RootSource::Native(root) => match root.list(&relative) {
-                Ok(listing) => Ok(FolderReader(Source::Native(listing))),
-                // Storage reports only a changed root identity this way.
-                Err(error) if error.kind() == ErrorKind::Other => Err(BrowseError::Replaced),
-                Err(error) => Err(BrowseError::classify(&error)),
-            },
+            RootSource::Native(root) => root
+                .list(&relative)
+                .map(|listing| FolderReader(Source::Native(listing)))
+                .map_err(|error| BrowseError::below_root(&error)),
             #[cfg(feature = "test-support")]
             RootSource::Fixture(folders) => folders.list(names),
         }
@@ -141,7 +151,8 @@ impl BrowseRoot {
 }
 
 /// Where a file was listed. It is not evidence that the file is still there and
-/// grants no read or write. A checked Open must start from the root again.
+/// holds nothing open. Reading starts from the root again with [`Self::open`],
+/// and nothing here grants a write.
 #[derive(Clone)]
 pub struct ListedFile {
     root: BrowseRoot,
@@ -156,6 +167,21 @@ impl ListedFile {
     /// Original names from the root down to the file, one per level.
     pub fn components(&self) -> &[OsString] {
         &self.names
+    }
+
+    /// Open the regular file that has these names now, for reading only. Storage
+    /// checks the root and every step again, and refuses a link. There is no
+    /// fallback to a path, so a scripted root has no file to open.
+    pub fn open(&self) -> Result<PinnedFile, BrowseError> {
+        let relative = relative(&self.names).ok_or(BrowseError::Failed)?;
+        match &self.root.0.source {
+            RootSource::Native(root) => root
+                .open_file(&relative)
+                .map(PinnedFile::new)
+                .map_err(|error| BrowseError::below_root(&error)),
+            #[cfg(feature = "test-support")]
+            RootSource::Fixture(_) => Err(BrowseError::Unsupported),
+        }
     }
 }
 

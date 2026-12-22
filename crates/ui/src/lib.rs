@@ -286,7 +286,7 @@ impl Host {
                 let focus = focus.clone();
                 self.modal_press = None;
                 window.focus(&focus, cx);
-            } else if let Some(focus) = self.tab_filter_focus(cx) {
+            } else if let Some(focus) = self.tab_list_fallback(window, cx) {
                 window.focus(&focus, cx);
             } else if let Some(panel) = &self.panel {
                 window.focus(
@@ -436,10 +436,7 @@ impl Render for Host {
                 // release that restores the editor.
                 #[cfg(windows)]
                 if is_button_space(key)
-                    && ((host.panel.is_some()
-                        && host
-                            .tab_filter_focus(cx)
-                            .is_none_or(|field| !field.is_focused(window)))
+                    && ((host.panel.is_some() && !host.tab_filter_focused(window, cx))
                         || (host.showing_workspace()
                             && host
                                 .workspace

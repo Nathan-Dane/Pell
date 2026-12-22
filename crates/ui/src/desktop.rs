@@ -64,6 +64,8 @@ pub(super) struct Tabs {
     recent: Vec<PathBuf>,
     epoch: u64,
     pub menu: Option<Menu>,
+    /// The live list of open tabs. The surface that mounts it retires it.
+    list: Option<tab_list::TabList>,
     /// Focus follows a tab's identity, so it survives a move.
     focus: HashMap<OpenId, FocusHandle>,
     gesture: reorder::Gesture,
@@ -324,6 +326,13 @@ pub(super) enum Page {
     Actions,
 }
 
+impl Page {
+    /// Whether the menu mounts the live tab list on this page.
+    fn lists_tabs(self) -> bool {
+        matches!(self, Self::Tabs | Self::Overflow)
+    }
+}
+
 /// The header control a menu hangs from.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Trigger {
@@ -511,8 +520,6 @@ pub(super) struct Menu {
     page: Page,
     trigger: Trigger,
     rows: Vec<(String, Action, FocusHandle)>,
-    /// Present on the pages that list every open tab.
-    search: Option<tab_list::TabList>,
     scroll: ScrollHandle,
     revealed: Cell<Option<ActionReveal>>,
 }
@@ -528,7 +535,7 @@ impl Menu {
         pressing: bool,
     ) -> Option<usize> {
         let focused = focused
-            .filter(|_| self.search.is_none())
+            .filter(|_| !self.page.lists_tabs())
             .map(|item| ActionReveal {
                 item,
                 viewport: client,
@@ -557,8 +564,8 @@ impl Host {
     }
     pub(super) fn hide_desktop_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(menu) = self.tabs.menu.take() {
-            if let Some(search) = &menu.search {
-                search.retire(window, cx);
+            if menu.page.lists_tabs() {
+                self.retire_tab_list(window, cx);
             }
             self.tabs.epoch += 1;
             self.modal_press = None;
@@ -837,21 +844,20 @@ impl Host {
             }
         }
         self.tab_navigation = window.last_input_was_keyboard();
-        if let Some(search) = self.tabs.menu.take().and_then(|menu| menu.search) {
-            search.retire(window, cx);
+        let previous = self.tabs.menu.take();
+        if previous.is_some_and(|menu| menu.page.lists_tabs()) {
+            self.retire_tab_list(window, cx);
         }
-        let search = matches!(page, Page::Tabs | Page::Overflow)
-            .then(|| self.tab_list(rows.len(), window, cx));
-        let focus = match &search {
-            Some(search) => search.focus(cx),
-            None => rows[0].2.clone(),
+        let focus = if page.lists_tabs() {
+            self.mount_tab_list(window, cx)
+        } else {
+            rows[0].2.clone()
         };
         window.focus(&focus, cx);
         self.tabs.menu = Some(Menu {
             page,
             trigger,
             rows,
-            search,
             scroll: ScrollHandle::new(),
             revealed: Cell::new(None),
         });
@@ -921,7 +927,7 @@ impl Host {
             return;
         }
         let key = &event.keystroke;
-        if menu.search.is_some() && key.key != "escape" {
+        if menu.page.lists_tabs() && key.key != "escape" {
             self.tab_list_key(event, window, cx);
             return;
         }
@@ -988,8 +994,8 @@ impl Host {
         if let Some(item) = menu.reveal(focused, client, epoch, pressing) {
             menu.scroll.scroll_to_item(item);
         }
-        let searching = menu.search.is_some();
-        let (role, item_role) = if searching {
+        let list = self.tabs.list.as_ref().filter(|_| menu.page.lists_tabs());
+        let (role, item_role) = if list.is_some() {
             (Role::Dialog, Role::Button)
         } else {
             (Role::Menu, Role::MenuItem)
@@ -1074,7 +1080,7 @@ impl Host {
             .collect();
         let trailing = rows.split_off(menu.leading_controls().min(rows.len()));
         let card = card.children(rows);
-        let card = match &menu.search {
+        let card = match list {
             Some(search) => {
                 let inset = surfaces::recipe(p, SurfaceRole::Menu).geometry.inset;
                 let controls = pell_design::CONTROL_HEIGHT * menu.rows.len() as f32;
@@ -1751,7 +1757,6 @@ mod tests {
             page: Page::Actions,
             trigger: Trigger::More,
             rows: Vec::new(),
-            search: None,
             scroll: ScrollHandle::new(),
             revealed: Cell::new(None),
         };
@@ -1782,7 +1787,6 @@ mod tests {
             page: Page::Actions,
             trigger: Trigger::More,
             rows: Vec::new(),
-            search: None,
             scroll: ScrollHandle::new(),
             revealed: Cell::new(None),
         };

@@ -189,6 +189,12 @@ choosing its recipient. Actions matches the generation and original owner,
 then Views checks the receipt against that session. Inspection pages use
 their own tickets. The native kit owns focus, scroll and notice placement.
 
+The host keeps the live tab list apart from the menu that shows it. The list
+holds its filter, scroll position and one focus target per open identity. The
+surface that mounts it also retires it. A menu returns lost focus to the
+filter. Any other surface does so only for a list row that had focus and
+scrolled away, so a list that is merely visible never takes focus from the text.
+
 The shell projects tab labels and tree rows from supplied data. Listing
 and filter changes invalidate previous row targets. The tree is exercised
 with fixtures and grants no filesystem access.

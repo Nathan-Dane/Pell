@@ -54,9 +54,11 @@ history and viewport without accepting input meant for the previous tab.
    `cargo test -p pell-views --lib presentation::shell` for names and stale row targets.
    `OpenTabs` there owns the filter and locations in the open tab list. The
    [tab list](../crates/ui/src/desktop/tab_list.rs) keeps one focus target for each
-   `OpenId` and updates after a finished Open or save. Run
+   `OpenId` and updates after a finished Open or save. The host's `Tabs` owns
+   it apart from the menu page that shows it. If focus lands in the filter
+   instead of the text, start at `takes_lost_focus`. Run
    `cargo test -p pell-views --test open_tabs` for matching and identity, then
-   `cargo test -p pell-ui --lib tab_list` for keyboard order and list height.
+   `cargo test -p pell-ui --lib tab_list` for keyboard order, lost focus and list height.
 
 6. [Header placement](../crates/design/src/placement/shell.rs) centers the tabs
    and plus on the document pane, between Files and the island with File and

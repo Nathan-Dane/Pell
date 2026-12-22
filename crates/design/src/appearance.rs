@@ -227,6 +227,14 @@ pub struct SurfaceRecipe {
     pub shadow_details: &'static [Shadow],
 }
 
+/// Inclusive sRGB channel limits in RGB order for a locally filtered island.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LocalIsland {
+    pub recipe: SurfaceRecipe,
+    pub min_rgb: [u8; 3],
+    pub max_rgb: [u8; 3],
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Theme {
     pub scheme: ColorScheme,
@@ -261,6 +269,75 @@ impl Theme {
     }
 
     pub fn surface(self, role: SurfaceRole) -> SurfaceRecipe {
+        use ColorScheme::{Dark, Light};
+
+        let translucent = match (self.scheme, self.material) {
+            (Light, Material::Translucent(Underlay::Light { min_channel })) => min_channel >= 0xc0,
+            (Dark, Material::Translucent(Underlay::Dark { max_channel })) => max_channel <= 0x40,
+            _ => false,
+        };
+        self.surface_recipe(role, translucent)
+    }
+
+    /// Clamp each blurred sRGB pixel to these bounds before painting the
+    /// island tint. Use the opaque surface when local filtering is unavailable.
+    pub fn local_island(self) -> Option<LocalIsland> {
+        if self.borders == BorderPolicy::HighContrast {
+            return None;
+        }
+        // The pressed detail limits green to 36. Keeping red and blue at
+        // the paper's highest channel avoids clipping paper or shifting grays
+        // more than needed. The light floor also covers byte-rounded alpha.
+        let (min_rgb, max_rgb) = match self.scheme {
+            ColorScheme::Light => ([192; 3], [255; 3]),
+            ColorScheme::Dark => ([0; 3], [39, 36, 39]),
+        };
+        Some(LocalIsland {
+            recipe: self.surface_recipe(SurfaceRole::Island, true),
+            min_rgb,
+            max_rgb,
+        })
+    }
+
+    /// Verified native blur with sRGB compositing and no input channel bound.
+    /// Check window and island support separately. SelectedTab needs an island
+    /// underneath. Other surfaces keep their opaque material recipes.
+    pub fn blurred_surface(self, role: SurfaceRole) -> SurfaceRecipe {
+        use ColorScheme::{Dark, Light};
+        use SurfaceRole::*;
+
+        if self.borders == BorderPolicy::HighContrast
+            || !matches!(role, Window | Island | SelectedTab)
+        {
+            return self.surface_recipe(role, false);
+        }
+        let mut recipe = self.surface_recipe(role, true);
+        // Minimum 8-bit protection beneath the tint for both floating and
+        // byte-rounded alpha. Keep the tint's own contribution unchanged.
+        let protection: u8 = match (self.scheme, role) {
+            (Light, Window) => 188, // scroll thumb
+            (Light, Island) => 191, // pressed inactive tab and status
+            (Dark, Island) => 217,
+            // The opaque tab needs its own base for the pressed title.
+            (Dark, SelectedTab) => {
+                recipe.fill = Color::opaque(0x2c3441);
+                return recipe;
+            }
+            _ => return recipe,
+        };
+        let fill = recipe.fill;
+        let base = (1. - fill.alpha) * (f32::from(protection) / 255.);
+        let alpha = fill.alpha + base;
+        let neutral = if self.scheme == Light { 255. } else { 0. };
+        let channel = |shift: u32| {
+            let value = ((fill.rgb >> shift) & 255) as f32;
+            (((value * fill.alpha + neutral * base) / alpha).round() as u32) << shift
+        };
+        recipe.fill = Color::new(channel(16) | channel(8) | channel(0), alpha);
+        recipe
+    }
+
+    fn surface_recipe(self, role: SurfaceRole, translucent: bool) -> SurfaceRecipe {
         use SurfaceRole::*;
 
         let (radius, inset, border, elevation) = match role {
@@ -334,7 +411,7 @@ impl Theme {
             }
             _ => border.and_then(|role| self.border(role)),
         };
-        let (fill, backdrop) = self.surface_material(role);
+        let (fill, backdrop) = self.surface_material(role, translucent);
         SurfaceRecipe {
             fill,
             backdrop,
@@ -379,6 +456,12 @@ impl Theme {
             ColorScheme::Light => self.palette().quiet,
             ColorScheme::Dark => 0xc8d5e9,
         })
+    }
+
+    /// Inactive titles and status labels above a blurred island's quiet
+    /// button. Both need the same pressed-state contrast as file details.
+    pub fn blurred_island_detail(self) -> Color {
+        self.file_row_detail()
     }
 
     pub fn selected_tab_foreground(self) -> Color {
@@ -437,15 +520,10 @@ impl Theme {
         }
     }
 
-    fn surface_material(self, role: SurfaceRole) -> (Color, Option<Backdrop>) {
+    fn surface_material(self, role: SurfaceRole, translucent: bool) -> (Color, Option<Backdrop>) {
         use ColorScheme::{Dark, Light};
         use SurfaceRole::*;
 
-        let translucent = match (self.scheme, self.material) {
-            (Light, Material::Translucent(Underlay::Light { min_channel })) => min_channel >= 0xc0,
-            (Dark, Material::Translucent(Underlay::Dark { max_channel })) => max_channel <= 0x40,
-            _ => false,
-        };
         let (rgb, alpha, opaque, blur, saturation) = match (self.scheme, role) {
             (Light, Window) => (0xf6f8fb, 0.77, 0xeef1f6, 30., 0.78),
             (Dark, Window) => (0x1b1f27, 0.92, 0x1b1f27, 30., 0.78),

@@ -44,8 +44,18 @@ Use temporary examples for these checks.
 
 Pass a path or use + → Open… to edit an eligible UTF-8 note up to 128 KiB.
 Open a second note, switch back with Ctrl+Tab, and check that Undo still works.
-Reopen the first file to check it activates its existing tab. Check Files,
-Recent and the outline of a Markdown note. Close with Ctrl+W or ⌘W.
+Reopen the first file to check it activates its existing tab. Check the
+outline of a Markdown note in More. Close with Ctrl+W or ⌘W.
+
+For the Files sidebar, compose text with an input method and press Files with
+the pointer. The composition and caret should stay. Filter each list, scroll,
+then close and reopen Files and visit the overflow list. The filter and place
+should survive. Drag the window across 735 px with focus in the filter, on a
+row and in the note. Use Tab and Shift+Tab to move between the sidebar and the
+note, and check that they stay inside the sheet. Start a slow Open and type in
+the filter while it finishes. Change the file on disk and let a save fail with
+the sheet open. Undo afterwards to check that the note itself never changed.
+
 Use raw or larger files to check read-only inspection. Scroll in both axes
 to the pane edges behind the floating controls. On a file larger than 128 KiB,
 try Next and Previous with Space or Enter. Check the byte offsets. Pages

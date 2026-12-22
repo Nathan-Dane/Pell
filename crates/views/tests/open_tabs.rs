@@ -1,6 +1,9 @@
 use pell_views::{
     operations::OpenId,
-    presentation::{Inspection, shell::OpenTabs},
+    presentation::{
+        Inspection, Presenter,
+        shell::{OpenTabs, RecentFiles},
+    },
     window::Screen,
 };
 use std::path::{MAIN_SEPARATOR, PathBuf};
@@ -112,4 +115,58 @@ fn a_live_tab_list_keeps_its_query_and_identities() {
     assert!(replace(&mut list, &[ids[0], ids[3]], &moved, 0));
     assert_eq!(shown(&list), [ids[3]]);
     assert_eq!(list.ids().collect::<Vec<_>>(), [ids[0], ids[3]]);
+}
+
+#[test]
+fn unsaved_tabs_share_the_filter_and_identities_of_the_full_list() {
+    let mut screens = [
+        screen(Some("work/plan.md")),
+        Screen::Example(Presenter::untitled()),
+    ];
+    let ids: [OpenId; 2] = std::array::from_fn(|_| OpenId::new());
+    let mut list = OpenTabs::default();
+    let install = |list: &mut OpenTabs, screens: &[Screen]| {
+        let items = ids.iter().copied().zip(screens.iter().map(Screen::details));
+        list.replace(items, ids[0])
+    };
+    assert!(install(&mut list, &screens));
+    list.set_unsaved_only(true);
+    assert_eq!((list.count(), list.lead()), (0, None));
+
+    let Screen::Example(draft) = &mut screens[1] else {
+        panic!("draft")
+    };
+    let input = draft.source_input().expect("input");
+    draft.replace_source(&input, "text").expect("edit");
+    // The first edit changes the list. Later typing leaves it alone.
+    assert!(install(&mut list, &screens));
+    assert!(!install(&mut list, &screens));
+    assert_eq!(shown(&list), [ids[1]]);
+    // Enter without a query must not leave the active tab for a draft.
+    assert_eq!(list.lead(), None);
+    list.set_query("plan");
+    assert_eq!(list.count(), 0);
+    list.set_unsaved_only(false);
+    assert_eq!((shown(&list), list.query()), (vec![ids[0]], "plan"));
+}
+
+#[test]
+fn recent_files_need_a_query_before_enter_can_open_one() {
+    let paths = ["work/Plan.md", "home/notes.md"].map(PathBuf::from);
+    let mut recent = RecentFiles::default();
+    assert!(recent.replace(&paths));
+    assert!(!recent.replace(&paths));
+    assert_eq!((recent.count(), recent.lead()), (2, None));
+    recent.set_query("WORK plan");
+    assert_eq!((recent.count(), recent.lead()), (1, Some(0)));
+    assert_eq!(recent.row(0).map(|file| &*file.path), Some(&*paths[0]));
+    assert_eq!(recent.row(0).expect("match").label(), "Plan.md · work");
+
+    // A newly opened file moves to the front and the query stays.
+    let paths = ["work/plan-b.md", "work/Plan.md"].map(PathBuf::from);
+    assert!(recent.replace(&paths));
+    assert_eq!(recent.count(), 2);
+    assert_eq!(recent.paths().count(), 2);
+    recent.set_query("missing");
+    assert_eq!((recent.count(), recent.lead()), (0, None));
 }

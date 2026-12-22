@@ -3,7 +3,7 @@ mod note;
 pub(super) mod status;
 
 pub(super) use super::viewport::{CLEAR, Insets};
-use super::viewport::{document_pane, in_pane, mount, pane_bounds};
+use super::viewport::{in_pane, mount, pane_bounds};
 use super::{Host, Icon, Palette, Screen, application, island, surfaces};
 use gpui::{
     AnyElement, Bounds, Context, Div, Pixels, Stateful, Window, div, point, prelude::*, px, rgb,
@@ -130,7 +130,7 @@ impl Host {
         let metrics = presenter
             .status_metrics()
             .expect("editable document metrics");
-        let pane = document_pane(window);
+        let pane = self.document_pane(window);
         let client = window.viewport_size();
         let viewport = pane_bounds(pane, client.height);
         let file_feedback = self
@@ -196,7 +196,7 @@ impl Host {
         } else {
             self.note_focus = None;
             self.editor
-                .render(presenter, insets, self.panel.is_some(), window, cx)
+                .render(presenter, insets, self.modal_open(), window, cx)
         };
         let root = AccessibleFocus::Application
             .track(application("document", p), &self.focus, cx)
@@ -211,7 +211,7 @@ impl Host {
             .and_then(|item| item.activation)
             .filter(|&intent| {
                 self.files.is_some()
-                    && self.panel.is_none()
+                    && !self.modal_open()
                     && !self.file_in_flight()
                     && FileMenu::File
                         .commands(
@@ -226,6 +226,9 @@ impl Host {
             self.file_button(p, file, menu, chrome, cx)
                 .into_any_element()
         });
+        // A sheet shows the file messages beside itself and covers the rest.
+        let sheet = self.sheet_open();
+        let file_notices = if sheet { Vec::new() } else { file_notices };
         let surface = in_pane(pane, body)
             // Only the examples show this, where the pane fills the client.
             .when_some(destination, |surface, item| {
@@ -241,7 +244,7 @@ impl Host {
                         ),
                 )
             })
-            .when_some(lower.tools, |surface, bounds| {
+            .when_some(lower.tools.filter(|_| !sheet), |surface, bounds| {
                 surface.child(
                     island(p)
                         .absolute()
@@ -256,7 +259,7 @@ impl Host {
                         ),
                 )
             })
-            .children(status_island)
+            .children(status_island.filter(|_| !sheet))
             .children(file_notices);
         (mount(root, surface), view.new_note, file)
     }

@@ -62,6 +62,7 @@ pub(super) enum Target {
     File(FileScope, &'static str),
     FileMenu(FileScope, FileMenu, &'static str),
     Desktop(u64, usize),
+    Sidebar(u64, usize),
     Gallery(u64, Key),
 }
 
@@ -71,11 +72,18 @@ pub(super) struct Press {
     button: Option<KeyboardButton>,
 }
 
+impl Press {
+    pub(super) fn target(self) -> Target {
+        self.target
+    }
+}
+
 impl Target {
     fn current(self, host: &Host) -> bool {
         match self {
             Self::File(scope, _) | Self::FileMenu(scope, _, _) => host.file_scope() == scope,
             Self::Desktop(epoch, _) => host.desktop_current(epoch),
+            Self::Sidebar(epoch, _) => host.sidebar_current(epoch),
             Self::Gallery(serial, _) => host.patterns.as_ref().is_some_and(|g| g.serial == serial),
         }
     }
@@ -283,6 +291,19 @@ fn modal_release_requires_the_original_focused_action() {
     held = Some(save.pointer());
     assert!(save.accepts(&mut held, &click, true));
     assert!(!save.accepts(&mut held, &click, true));
+}
+
+#[test]
+fn a_sidebar_press_ends_with_the_surface_it_began_on() {
+    let click = ClickEvent::Mouse(Default::default());
+    let dock = Target::Sidebar(1, 0);
+    // The same control in the sheet that replaced the dock.
+    let sheet = Target::Sidebar(2, 0);
+    assert!(!sheet.accepts(&mut Some(dock.pointer()), &click, true));
+    // A header control in the same position is another target.
+    assert!(!Target::Desktop(1, 0).accepts(&mut Some(dock.pointer()), &click, true));
+    assert!(dock.accepts(&mut Some(dock.pointer()), &click, true));
+    assert!(dock.pointer().target() == dock);
 }
 
 #[test]

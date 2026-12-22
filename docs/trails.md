@@ -34,7 +34,7 @@ history and viewport without accepting input meant for the previous tab.
    tab and window close. Run `cargo test -p pell-actions workspace::tests`
    for switch, close and cancellation, then `cargo test -p pell-actions --test workspace`
    for Undo after a cancelled quit. The [desktop host](../crates/ui/src/desktop.rs)
-   restores parked viewports and builds the Files menu. Check active input retirement in [editor](../crates/ui/src/editor.rs).
+   restores parked viewports and builds the header menus. Check active input retirement in [editor](../crates/ui/src/editor.rs).
 3. [Heading extraction](../crates/views/src/presentation/desktop.rs) returns
    UTF-8 byte offsets. Check `outline_keeps_native_newlines_and_utf8_offsets`
    in `pell-views`. Check [file operations](../crates/views/tests/operations.rs)
@@ -54,11 +54,15 @@ history and viewport without accepting input meant for the previous tab.
    `cargo test -p pell-views --lib presentation::shell` for names and stale row targets.
    `OpenTabs` there owns the filter and locations in the open tab list. The
    [tab list](../crates/ui/src/desktop/tab_list.rs) keeps one focus target for each
-   `OpenId` and updates after a finished Open or save. The host's `Tabs` owns
-   it apart from the menu page that shows it. If focus lands in the filter
-   instead of the text, start at `takes_lost_focus`. Run
+   `OpenId` or recent path. The overflow menu and the sidebar own separate lists.
+   If focus lands in the filter instead of the text, start at `takes_lost_focus`. Run
    `cargo test -p pell-views --test open_tabs` for matching and identity, then
-   `cargo test -p pell-ui --lib tab_list` for keyboard order, lost focus and list height.
+   `cargo test -p pell-ui --lib tab_list` for keyboard order, lost focus, presses and list height.
+   The [sidebar](../crates/ui/src/sidebar.rs) decides between a dock and a sheet
+   from [its placement](../crates/design/src/placement/sidebar.rs). Run
+   `cargo test -p pell-design placement::sidebar` for breakpoints and
+   `cargo test -p pell-ui --lib sidebar` for transitions and stale presses.
+   Then follow the manual steps in [Contributing](../CONTRIBUTING.md).
 
 6. [Header placement](../crates/design/src/placement/shell.rs) centers the tabs
    and plus on the document pane, between Files and the island with File and
@@ -215,8 +219,9 @@ and handles input. Platform supplies native capabilities.
    [Windows bridge](../crates/platform/windows/src/lib.rs).
    If text, history, status or notices drift apart sideways, check that
    `document_pane` supplied the width and that only `in_pane` added the offset.
-   Run `cargo test --locked -p pell-ui --lib` with the `docked` filter, then
-   `shift_once`. Both place the same controls in full and offset panes.
+   Run `cargo test --locked -p pell-ui --lib` with the `docked` filter to place
+   the same controls in full and offset panes. Then use `shift_once`, which
+   compares editor layouts of equal width at different origins.
 2. For caret or row drift follow [layout](../crates/ui/src/editor/layout.rs)
    through [splice](../crates/ui/src/editor/layout/splice.rs),
    [row blocks](../crates/ui/src/editor/layout/blocks.rs) and

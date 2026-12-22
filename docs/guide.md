@@ -11,8 +11,10 @@ empty text. It is only a hint, so it is never saved, counted or selected, and
 it disappears with the first character, including one still being composed.
 The note's name appears in a tab at the top of the window, even when it is the
 only one. A dot marks unsaved edits. Use **+** after the tabs to create another
-note or open a file. Choose **Files** at the left to return to an open tab. When tabs run out of room, the arrow beside **+** opens
-a list of every open tab below it. It counts the hidden tabs if there is space
+note or open a file. Choose **Files** at the left to show
+[your tabs and recent files](#find-a-tab-or-recent-file) beside the note.
+When tabs run out of room, the arrow beside **+** opens a list of every open
+tab below it. It counts the hidden tabs if there is space
 beside the title.
 Each tab keeps its own place, selection and edit history. When two files share
 a name, their tabs include the parent folder where available. Hover over a tab
@@ -28,12 +30,12 @@ moves out of view, focus continues on the arrow that lists every tab. Moving a
 tab does not switch notes, and the order lasts until the window closes. Tabs
 stay put while a menu or close decision is open.
 
-Type in either list to filter open tabs. Every word must appear in the name or
-the folder shown beside it. This does not search the text of your notes. Files
-with the same name show enough of their path to tell them apart, and matching
-drafts show their tab position. Press Enter to choose the highlighted tab, or
-use the arrow keys to pick another. Tab moves past the list. Escape closes it
-and returns to the button you used, or to the note if that button is gone.
+Type in that list to filter it. Every word must appear in the name or the
+folder shown beside it. Files with the same name show enough of their path to
+tell them apart, and matching drafts show their tab position. Press Enter to
+choose the highlighted tab, or use the arrow keys to pick another. Escape
+closes the list and returns to the button you used, or to the note if that
+button is gone.
 
 The **File** icon at the right shows the current name, folder and save state,
 followed by Save, Save As, **File details** and Close tab. Details shows the full
@@ -45,7 +47,7 @@ there. Back from the details opens the rest of the File menu.
 
 **More**, the three dots at the far right, is always there. Choose **All
 actions** to see everything the current note or file supports, including Undo,
-**Outline** and your open tabs. Actions that cannot run now are left out.
+**Outline** and links to each list in Files. Actions that cannot run now are left out.
 For example, Save As and Close tab return once files finish opening. An open
 menu updates as the window or its files change.
 When the window gets too narrow for the active title, inactive tabs hide first.
@@ -73,15 +75,42 @@ original tab.
 | Move the focused tab | Alt+Left / Alt+Right | ⌥← / ⌥→ |
 | Close tab | Ctrl+W | ⌘W |
 
-**Outline**, in Files and More, finds lines that start with one to six `#`
+**Outline**, in More, finds lines that start with one to six `#`
 signs, a space and a heading. For example, type `## Packing list` at the start
 of a line, then choose that heading to jump back. This works on plain text
 too.
 
-**Recent** remembers paths in this window. **Unsaved tabs** lists open
-tabs with unsaved changes. Neither restores discarded work after the app
-closes. If you see a prompt to discard changes, choose **Cancel** to return
-to the draft.
+### Find a tab or recent file
+
+**Files** opens a sidebar beside the note when the window is at least 735
+pixels wide at 100% scale. In a narrower window it opens as a sheet over the
+note. Files starts closed in each new window. Choose it again to close it.
+
+- **Open tabs** lists every tab in order and marks the one you are in.
+- **Recent** remembers up to 20 files opened or saved in this window.
+- **Unsaved tabs** lists open tabs with unsaved changes.
+
+Neither **Recent** nor **Unsaved tabs** restores discarded work after the app
+closes. If you see a prompt to discard changes, choose **Cancel** to return to
+the draft. **New note** and **Open…** at the bottom work as they do in **+**.
+
+Type in the filter to narrow any of the three lists. It matches names and the
+folder shown beside them, not the text of your notes. Your filter and place in
+each list stay when you close Files or use another menu. Enter opens the
+highlighted row. In Recent and Unsaved tabs, type something first or move to a
+row with the arrow keys.
+
+Up and Down move through the filter, buttons and rows. Tab crosses the rows in
+one step. From the sidebar it continues to the rest of the window, while the
+sheet keeps it inside. Escape clears the filter first. Press it again to return
+to the note, which also closes the sheet.
+
+Showing or closing the sidebar with the pointer leaves your caret in the note.
+If the window becomes too narrow while you are using the sidebar, it turns into
+a sheet. Otherwise it folds away and comes back when there is room. Messages
+about a changed file or failed save stay visible beside the sheet.
+A file that finishes opening while you work in Files opens in the background.
+The sidebar's width is fixed, and it does not browse folders.
 
 ## Decide whether a file can be edited
 

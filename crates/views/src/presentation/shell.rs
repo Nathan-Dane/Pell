@@ -7,7 +7,7 @@ use super::{
 use pell_actions::OpenId;
 use std::{
     collections::HashMap,
-    path::{Component, MAIN_SEPARATOR_STR, Path},
+    path::{Component, MAIN_SEPARATOR_STR, Path, PathBuf},
     sync::Arc,
 };
 
@@ -84,6 +84,7 @@ pub struct OpenTab {
     pub modified: bool,
     pub name: String,
     pub location: Option<String>,
+    path: Option<PathBuf>,
     /// Lowercase name and location, prepared once per change.
     search: String,
 }
@@ -97,11 +98,12 @@ impl OpenTab {
     }
 }
 
-/// Every open document, filtered by the words in a query. Supply documents
-/// when they change, not once per frame. Painting reads rows by position.
+/// Every open document, filtered by the words in a query. Supplying the same
+/// documents again only compares them. Painting reads rows by position.
 #[derive(Default)]
 pub struct OpenTabs {
     tabs: Vec<OpenTab>,
+    unsaved_only: bool,
     query: String,
     matches: Vec<usize>,
 }
@@ -114,13 +116,33 @@ impl OpenTabs {
         items: impl Iterator<Item = (OpenId, Option<FileDetails<'a>>)>,
         active: OpenId,
     ) -> bool {
-        let tabs = open_tabs(items, active);
-        if self.tabs == tabs {
+        let items: Vec<_> = items.collect();
+        let unchanged = self.tabs.len() == items.len()
+            && self.tabs.iter().zip(&items).all(|(tab, (id, details))| {
+                let (name, modified, path) = match details {
+                    Some(d) => (d.identity.name.as_str(), d.identity.modified, d.path()),
+                    None => (labels::TITLE, false, None),
+                };
+                tab.id == *id
+                    && tab.active == (*id == active)
+                    && tab.modified == modified
+                    && tab.name == name
+                    && tab.path.as_deref() == path
+            });
+        if unchanged {
             return false;
         }
-        self.tabs = tabs;
+        self.tabs = open_tabs(items.into_iter(), active);
         self.refresh();
         true
+    }
+
+    /// List only documents with unsaved changes, or every document again.
+    pub fn set_unsaved_only(&mut self, unsaved_only: bool) {
+        if self.unsaved_only != unsaved_only {
+            self.unsaved_only = unsaved_only;
+            self.refresh();
+        }
     }
 
     pub fn set_query(&mut self, query: &str) {
@@ -163,13 +185,109 @@ impl OpenTabs {
 
     fn refresh(&mut self) {
         let query = self.query.to_lowercase();
-        let matches = |tab: &OpenTab| {
-            query
-                .split_whitespace()
-                .all(|word| tab.search.contains(word))
-        };
         self.matches = (0..self.tabs.len())
-            .filter(|&index| matches(&self.tabs[index]))
+            .filter(|&index| {
+                let tab = &self.tabs[index];
+                (tab.modified || !self.unsaved_only) && has_words(&tab.search, &query)
+            })
+            .collect();
+    }
+}
+
+/// Whether every word of a lowercase query appears in the prepared text.
+fn has_words(search: &str, query: &str) -> bool {
+    query.split_whitespace().all(|word| search.contains(word))
+}
+
+/// A file opened or saved in this window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecentFile {
+    pub path: Arc<Path>,
+    pub name: String,
+    /// The folder that contains it.
+    pub location: Option<String>,
+    search: String,
+}
+
+impl RecentFile {
+    fn new(path: &Path) -> Self {
+        let name = CloseRequest::native_label(path.file_name().unwrap_or(path.as_os_str()));
+        let location = parent_folders(path).into_iter().next();
+        let search = match &location {
+            Some(location) => format!("{name} {location}"),
+            None => name.clone(),
+        }
+        .to_lowercase();
+        Self {
+            path: path.into(),
+            name,
+            location,
+            search,
+        }
+    }
+
+    pub fn label(&self) -> String {
+        match &self.location {
+            Some(location) => format!("{} · {location}", self.name),
+            None => self.name.clone(),
+        }
+    }
+}
+
+/// Recent files in the supplied order, filtered like the open tabs.
+#[derive(Default)]
+pub struct RecentFiles {
+    files: Vec<RecentFile>,
+    query: String,
+    matches: Vec<usize>,
+}
+
+impl RecentFiles {
+    /// Install the current paths and keep the query. Return whether they changed.
+    pub fn replace(&mut self, paths: &[PathBuf]) -> bool {
+        let unchanged = self.files.len() == paths.len()
+            && self
+                .files
+                .iter()
+                .zip(paths)
+                .all(|(f, path)| *f.path == **path);
+        if unchanged {
+            return false;
+        }
+        self.files = paths.iter().map(|path| RecentFile::new(path)).collect();
+        self.refresh();
+        true
+    }
+
+    pub fn set_query(&mut self, query: &str) {
+        if self.query != query {
+            self.query = query.to_owned();
+            self.refresh();
+        }
+    }
+
+    /// Every path, including those the query hides.
+    pub fn paths(&self) -> impl Iterator<Item = &Arc<Path>> {
+        self.files.iter().map(|file| &file.path)
+    }
+
+    pub fn count(&self) -> usize {
+        self.matches.len()
+    }
+
+    pub fn row(&self, position: usize) -> Option<&RecentFile> {
+        Some(&self.files[*self.matches.get(position)?])
+    }
+
+    /// The row Enter opens. Without a query it must not open anything.
+    pub fn lead(&self) -> Option<usize> {
+        (!self.query.trim().is_empty() && !self.matches.is_empty()).then_some(0)
+    }
+
+    fn refresh(&mut self) {
+        let query = self.query.to_lowercase();
+        self.matches = (0..self.files.len())
+            .filter(|&index| has_words(&self.files[index].search, &query))
             .collect();
     }
 }
@@ -192,6 +310,10 @@ fn open_tabs<'a>(
             id,
             active: id == active,
             modified: details.as_ref().is_some_and(|d| d.identity.modified),
+            path: details
+                .as_ref()
+                .and_then(FileDetails::path)
+                .map(Path::to_owned),
             name: details.map_or_else(|| labels::TITLE.into(), |d| d.identity.name),
             location: None,
             search: String::new(),

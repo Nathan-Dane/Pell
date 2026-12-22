@@ -67,20 +67,7 @@ pub(super) fn paint_scroll_thumb(thumb: Bounds<Pixels>, quiet: u32, window: &mut
     window.paint_quad(fill(thumb, rgb(quiet).opacity(0.5)));
 }
 
-/// Horizontal bounds of the document in window coordinates. The document fills
-/// the client while no panel is docked.
-pub(super) fn document_pane(window: &Window) -> panels::Bounds {
-    panels::fit(
-        window.viewport_size().width.into(),
-        panels::MIN_EDITOR_WIDTH,
-        None,
-        None,
-        panels::Side::Leading,
-    )
-    .editor
-}
-
-/// The same pane as a window rectangle, for comparison with native controls.
+/// The document pane as a window rectangle, for comparison with native controls.
 pub(super) fn pane_bounds(pane: panels::Bounds, height: Pixels) -> Bounds<Pixels> {
     Bounds::new(
         point(px(pane.start), px(0.)),

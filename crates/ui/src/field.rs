@@ -96,6 +96,16 @@ impl TextField {
         !self.retired && !self.composing()
     }
 
+    /// Empty the committed text. Hosts leave Escape to an active composition.
+    pub(crate) fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.accepts_edits() {
+            self.edit(window, cx, |model, target| {
+                model.command(target, Command::SelectAll)?;
+                model.replace(&model.target(), None, "")
+            });
+        }
+    }
+
     pub(crate) fn retire(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.retired = true;
         self.end_input(window, cx);
@@ -356,7 +366,7 @@ impl TextField {
         let projection = field.model.projection();
         let painted = entity.clone();
         let entity = entity.clone();
-        let recipe = surfaces::recipe(p, SurfaceRole::Field);
+        let radius = surfaces::recipe(p, SurfaceRole::Field).geometry.radius;
         let content = canvas(
             move |bounds, window, cx| {
                 let style = window.text_style();
@@ -412,25 +422,17 @@ impl TextField {
         .size_full();
         let press = entity.clone();
         let key = entity;
-        accessibility::actions(surfaces::paint(div().id(id), recipe), &key, field)
+        accessibility::actions(field_face(div().id(id), p), &key, field)
             .track_focus(&focus)
             .role(Role::TextInput)
             .aria_label(label)
             .aria_value(field.model.value().to_owned())
-            .relative()
-            .flex_none()
-            .w_full()
-            .h(px(pell_design::CONTROL_HEIGHT))
-            .border_2()
-            .border_color(transparent_black())
-            .px(px(8.))
-            .text_color(gpui::rgb(p.ink))
             .cursor(CursorStyle::IBeam)
             .child(content)
             .when(keyboard_focus, |face| {
                 face.child(surfaces::focus_cue(
                     &focus,
-                    recipe.geometry.radius,
+                    radius,
                     p.theme.focus_ring().stroke,
                 ))
             })
@@ -441,6 +443,38 @@ impl TextField {
                 key.update(cx, |field, cx| field.key(event, window, cx))
             })
     }
+
+    /// The same face and text without focus, input or an accessible node.
+    pub(crate) fn paint_only(entity: &Entity<Self>, p: Palette, cx: &gpui::App) -> Div {
+        let field = entity.read(cx);
+        let projection = field.model.projection();
+        let offset = field.offset;
+        field_face(div(), p).child(
+            canvas(
+                move |bounds, window, _| {
+                    let style = window.text_style();
+                    let layout = Layout::new(&projection, bounds, offset, &style, window);
+                    (projection, layout)
+                },
+                move |_, (projection, layout), window, cx| {
+                    layout.paint(&projection, false, p, window, cx);
+                },
+            )
+            .size_full(),
+        )
+    }
+}
+
+fn field_face<E: Styled>(element: E, p: Palette) -> E {
+    surfaces::paint(element, surfaces::recipe(p, SurfaceRole::Field))
+        .relative()
+        .flex_none()
+        .w_full()
+        .h(px(pell_design::CONTROL_HEIGHT))
+        .border_2()
+        .border_color(transparent_black())
+        .px(px(8.))
+        .text_color(gpui::rgb(p.ink))
 }
 
 fn submission_value(

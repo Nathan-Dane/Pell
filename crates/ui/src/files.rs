@@ -6,6 +6,10 @@ pub(super) fn folder_icon(ink: u32) -> impl gpui::IntoElement {
 pub(super) fn note_icon(ink: u32) -> impl gpui::IntoElement {
     glyph::Glyph::Note.element(ICON_SIZES[0], ink)
 }
+/// The magnifier in front of a name filter.
+pub(super) fn filter_icon(ink: u32) -> impl gpui::IntoElement {
+    glyph::Glyph::Filter.element(14., ink)
+}
 mod placement;
 mod review;
 
@@ -640,7 +644,7 @@ impl Host {
             window.draw(cx).clear(cx);
             let _ = host.update(cx, |host, cx| {
                 if host.file_lifecycle.generation() != generation
-                    || host.panel.is_some()
+                    || host.modal_open()
                     || host.dialog.is_some()
                 {
                     return;
@@ -927,14 +931,14 @@ impl Host {
                 self.file_notice = Some(format!("{name} · {message}").into());
             }
             OpenResult::Opened(opened, focus) => {
-                if focus && self.open_can_focus() {
+                if focus && self.open_can_focus(window, cx) {
                     self.add_document(opened, window, cx);
                 } else {
                     self.add_background_document(opened);
                 }
             }
             OpenResult::Activate(id, focus) => {
-                if focus && self.open_can_focus() {
+                if focus && self.open_can_focus(window, cx) {
                     self.switch_tab(id, window, cx);
                 }
             }
@@ -944,12 +948,14 @@ impl Host {
         }
     }
 
-    /// The source is unchanged. Native modality and preedit still keep focus.
-    fn open_can_focus(&self) -> bool {
+    /// The source is unchanged. Native modality, preedit and work in the
+    /// sidebar still keep focus.
+    fn open_can_focus(&self, window: &Window, cx: &gpui::App) -> bool {
         let composing = matches!(self.sessions.active(), Screen::Example(p)
             if p.source_capture().is_some_and(|input| input.is_marked()));
         !composing
-            && self.panel.is_none()
+            && !self.modal_open()
+            && !self.sidebar_focused(window, cx)
             && self.dialog.is_none()
             && !self.file_in_flight()
             && self.file_lifecycle.review().is_none()
@@ -976,6 +982,9 @@ impl Host {
                     if let Some(panel) = self.panel.take() {
                         if matches!(self.sessions.active(), Screen::Example(_)) {
                             self.focus_editor(window, cx);
+                        } else if self.sidebar_owns(&panel.previous, cx) {
+                            // Focus left in Files would keep the result behind.
+                            self.focus_screen(window, cx);
                         } else {
                             self.restore_panel_focus(&panel, window, cx);
                         }

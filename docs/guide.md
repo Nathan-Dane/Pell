@@ -11,6 +11,12 @@ a file. Choose **Files** to return to an open tab. Each tab keeps its own
 place, selection and edit history. Opening the same recognized file again
 activates its tab.
 
+You can open another file while the first loads. Keep typing or switch
+tabs and the incoming files will open in the background. Up to eight
+files can load at once. Wait for them to finish before saving or closing.
+You can also switch tabs during a regular save. The save stays with the
+original tab.
+
 | Task | Windows and Linux | macOS |
 | --- | --- | --- |
 | New note | Ctrl+N | ⌘N |

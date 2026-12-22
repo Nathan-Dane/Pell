@@ -153,6 +153,7 @@ pub mod file {
     pub const OPENING: &str = "Opening…";
     pub const SAVING: &str = "Saving…";
     pub const ERROR: &str = "Could not open this file. Check access and try again.";
+    pub const FILES_BUSY: &str = "Files are opening. Try again shortly.";
     pub const SAVE_BUSY: &str = "Save busy. Try again shortly.";
     pub const SAVE_UNAVAILABLE: &str = "Save unavailable. Your edits are still open.";
     pub const WRITE: &str = "Could not save. Choose a different location and try again.";

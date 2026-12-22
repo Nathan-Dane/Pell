@@ -45,14 +45,16 @@ pub(super) struct Panel {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct ActionReveal {
-    item: usize,
-    viewport: Size<Pixels>,
-    generation: u64,
-    row_height: Pixels,
+pub(super) struct ActionReveal {
+    pub item: usize,
+    pub viewport: Size<Pixels>,
+    pub generation: u64,
+    pub row_height: Pixels,
 }
 
-fn reveal_action(
+/// The item to scroll to when focus or the space around it changed. Redraws
+/// after a manual scroll repeat the same state and leave the menu alone.
+pub(super) fn reveal_action(
     previous: &Cell<Option<ActionReveal>>,
     focused: Option<ActionReveal>,
     pressing: bool,

@@ -1,12 +1,14 @@
 //! Desktop tabs own independent presenters, undo histories and viewports.
 //! Only the mounted document receives native input. Saves follow their owner.
 use super::{
-    ButtonKind, ControlId, HeaderControls, Host, Palette, Screen, button, editor, frame,
+    ButtonKind, ControlId, HeaderControls, Host, Palette, Screen, button, editor,
+    files::{ActionReveal, reveal_action},
+    frame,
     icon::{Icon, hint_face},
     island, modal, surfaces,
 };
 use gpui::{
-    Context, Div, FocusHandle, FontWeight, KeyDownEvent, Pixels, Render, Role, ScrollHandle,
+    Context, Div, FocusHandle, FontWeight, KeyDownEvent, Pixels, Render, Role, ScrollHandle, Size,
     Stateful, WeakEntity, Window, div, prelude::*, px,
 };
 use pell_design::{
@@ -26,6 +28,7 @@ use pell_views::{
     window::WindowSessions,
 };
 use std::{
+    cell::Cell,
     collections::HashMap,
     path::{Path, PathBuf},
 };
@@ -489,9 +492,30 @@ pub(super) struct Menu {
     /// Present on the pages that list every open tab.
     search: Option<tab_list::TabList>,
     scroll: ScrollHandle,
+    revealed: Cell<Option<ActionReveal>>,
 }
 
 impl Menu {
+    /// The focused row to scroll to after a resize, new rows or a focus change.
+    /// Pages with a tab list keep their own scroll position.
+    fn reveal(
+        &self,
+        focused: Option<usize>,
+        client: Size<Pixels>,
+        epoch: u64,
+        pressing: bool,
+    ) -> Option<usize> {
+        let focused = focused
+            .filter(|_| self.search.is_none())
+            .map(|item| ActionReveal {
+                item,
+                viewport: client,
+                generation: epoch,
+                row_height: px(pell_design::CONTROL_HEIGHT),
+            });
+        reveal_action(&self.revealed, focused, pressing)
+    }
+
     /// Page links come before the tab list. Other rows follow it.
     fn leading_controls(&self) -> usize {
         self.rows
@@ -807,6 +831,7 @@ impl Host {
             rows,
             search,
             scroll: ScrollHandle::new(),
+            revealed: Cell::new(None),
         });
         cx.notify();
     }
@@ -934,6 +959,11 @@ impl Host {
             width.into(),
             client.width.into(),
         ));
+        let focused = menu.rows.iter().position(|row| row.2.is_focused(window));
+        let pressing = self.modal_press.is_some();
+        if let Some(item) = menu.reveal(focused, client, epoch, pressing) {
+            menu.scroll.scroll_to_item(item);
+        }
         let searching = menu.search.is_some();
         let (role, item_role) = if searching {
             (Role::Dialog, Role::Button)
@@ -1687,6 +1717,37 @@ mod tests {
             );
         }
         assert!(!retired.is_empty());
+    }
+
+    #[test]
+    fn a_shorter_window_reveals_the_focused_row_without_undoing_a_manual_scroll() {
+        let menu = Menu {
+            page: Page::Actions,
+            trigger: Trigger::More,
+            rows: Vec::new(),
+            search: None,
+            scroll: ScrollHandle::new(),
+            revealed: Cell::new(None),
+        };
+        let client = |height| gpui::size(px(430.), px(height));
+        let last = Some(11);
+        // End focuses the last row while the whole menu fits.
+        assert_eq!(menu.reveal(last, client(720.), 1, false), last);
+        // The rows stay the same, but the shorter window hides the focused one.
+        assert_eq!(menu.reveal(last, client(390.), 1, false), last);
+        // A wheel scroll redraws at the same size and keeps its position.
+        for _ in 0..2 {
+            assert_eq!(menu.reveal(last, client(390.), 1, false), None);
+        }
+        // Growing the window, moving focus and new rows each reveal it once.
+        assert_eq!(menu.reveal(last, client(500.), 1, false), last);
+        assert_eq!(menu.reveal(Some(0), client(500.), 1, false), Some(0));
+        assert_eq!(menu.reveal(Some(0), client(500.), 2, false), Some(0));
+        assert_eq!(menu.reveal(Some(0), client(500.), 2, false), None);
+        // A pointer press must not move the row beneath it, even afterwards.
+        assert_eq!(menu.reveal(Some(3), client(500.), 2, true), None);
+        assert_eq!(menu.reveal(Some(3), client(500.), 2, false), None);
+        assert_eq!(menu.reveal(None, client(390.), 2, false), None);
     }
 
     #[test]

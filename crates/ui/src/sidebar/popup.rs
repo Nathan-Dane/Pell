@@ -210,6 +210,10 @@ fn page_caption(key: &str, top: f32, shown: f32, limit: f32, painted: f32) -> Op
     if limit < painted / 2. {
         return None;
     }
+    // GPUI can round the text up by a device pixel, and it rounds the limit, so
+    // the pointer can go a little past the last line. Pages count from that line.
+    let end = ((limit / painted).round() * painted).min(limit);
+    let top = top.min(end);
     let page = (whole_lines(shown, painted) - 1.).max(1.);
     let line = match key {
         "pagedown" => whole_lines(top, painted) + page,
@@ -217,7 +221,7 @@ fn page_caption(key: &str, top: f32, shown: f32, limit: f32, painted: f32) -> Op
         "pageup" => (top / painted - 0.01).ceil() - page,
         _ => return None,
     };
-    Some((line * painted).clamp(0., limit))
+    Some((line * painted).clamp(0., end))
 }
 
 /// Each part of a menu this wide, from the menu's own corner.
@@ -820,6 +824,43 @@ mod tests {
                 assert_eq!(turn(key, 0.), None, "{key}");
             }
         }
+    }
+
+    #[test]
+    fn pages_end_at_the_last_line_when_the_limit_is_rounded() {
+        let space = browser::popup((430., 390.), Popup::at_origin().anchor, 0.);
+        for scale in [1_f32, 1.25, 1.5, 1.75, 2.] {
+            let painted = (CAPTION_LINE * scale).round() / scale;
+            for lines in [17, 60] {
+                let caption = caption_height(lines, painted);
+                let shown = fit_caption(FOLDER, 32., caption, painted, space.max_height);
+                let last = lines as f32 * painted - shown;
+                let page = shown - painted;
+                // The text can be a device pixel taller than its lines, and the
+                // limit has two decimals.
+                for extra in [0., 1.] {
+                    let limit = ((last + extra / scale) * 100.).round() / 100.;
+                    let turn = |key, top| {
+                        page_caption(key, top, shown, limit, painted).expect("a page key")
+                    };
+                    let mut top = 0.;
+                    for _ in 0..lines {
+                        top = turn("pagedown", top);
+                        assert!(top <= limit);
+                    }
+                    near(top, last);
+                    // The pointer stops at the limit itself. The first line there
+                    // becomes the last one of the page before.
+                    near(turn("pagedown", limit), last);
+                    near(turn("pageup", limit), (last - page).max(0.));
+                    assert_eq!(turn("pageup", limit), turn("pageup", top));
+                }
+            }
+        }
+        // 17 lines at 150%, with 14 shown and 79 device pixels to scroll.
+        let painted = 26. / 1.5;
+        let end = page_caption("pagedown", 0., 14. * painted, 52.67, painted);
+        near(end.expect("a page down") * 1.5, 78.);
     }
 
     #[test]

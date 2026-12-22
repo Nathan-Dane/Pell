@@ -41,6 +41,15 @@ impl ListedFile {
         self.identity == other.identity
     }
 
+    /// Query the held file directly, including all 128 identifier bits on Windows.
+    pub(crate) fn matches_handle(&self, file: &File) -> std::io::Result<bool> {
+        #[cfg(unix)]
+        let identity = native::identity(file)?;
+        #[cfg(windows)]
+        let identity = pell_file_metadata::identity(file)?;
+        Ok(self.identity == identity)
+    }
+
     /// Start inspecting this file, wherever it has moved. Each reader stamps the
     /// current length and time, so call this again to retry after
     /// [`Failure::Changed`]. Readers do not disturb each other's pages.

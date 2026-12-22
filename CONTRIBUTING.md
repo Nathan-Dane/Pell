@@ -63,6 +63,16 @@ Page Down afterwards. Start a slow Open and type in the filter while it
 finishes. Change the file on disk and let a save fail with the sheet open.
 Undo afterwards to check that the note itself never changed.
 
+Drag the sidebar's edge while composing in the note. The composition should stay
+and the candidate window should follow the text. Go down to 210 px and check
+that the three list buttons stay on one row and the list does not jump. Press
+Escape, right-click, switch apps or release outside the window during a drag.
+Later moves should do nothing. Choose 420 px, narrow the window to 735 px, then
+click the edge without moving it. Widen the window and check that 420 px returns.
+Tab to the edge and try Left, Right, Home, End and Enter, also with a screen
+reader. Narrow the window below 735 px from there. Focus should move to the
+filter. At 430 px, a failed save should stay readable beside the sheet.
+
 Use raw or larger files to check read-only inspection. Scroll in both axes
 to the pane edges behind the floating controls. On a file larger than 128 KiB,
 try Next and Previous with Space or Enter. Check the byte offsets. Pages

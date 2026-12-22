@@ -24,12 +24,16 @@ use pell_design::{
 };
 use pell_views::{operations::FileCommand, presentation::files::labels as text};
 
+mod resize;
+
 /// The Files control in the header.
 pub(super) const FILES_BUTTON: ControlId = ("desktop", 0);
 const COMMANDS: [FileCommand; 2] = [FileCommand::New, FileCommand::Open];
 /// Sidebar controls count up from zero. Rows count down from the largest slot.
 const FIRST_COMMAND: usize = Section::ALL.len();
-const CONTROLS: usize = FIRST_COMMAND + COMMANDS.len();
+/// The dock's resizable edge comes last in the focus order.
+const SPLITTER: usize = FIRST_COMMAND + COMMANDS.len();
+const CONTROLS: usize = SPLITTER + 1;
 const PADDING: f32 = 5.;
 
 fn control_id(slot: usize) -> ControlId {
@@ -58,7 +62,9 @@ pub(super) struct Sidebar {
     fits: bool,
     /// The Files button opened it, rather than a menu.
     from_button: bool,
+    /// The chosen dock width. A narrow window can show less of it.
     width: f32,
+    drag: Option<resize::Drag>,
     /// Changes with the mode, so a press cannot outlive the surface it began on.
     epoch: u64,
 }
@@ -71,6 +77,7 @@ impl Default for Sidebar {
             fits: false,
             from_button: false,
             width: panels::PREFERRED_WIDTH,
+            drag: None,
             epoch: 0,
         }
     }
@@ -91,6 +98,7 @@ impl Sidebar {
         let changed = self.mode() != before;
         if changed {
             self.epoch += 1;
+            self.drag = None;
         }
         changed
     }
@@ -215,6 +223,11 @@ impl Host {
         }
         // A menu, decision or native picker replaces the sheet.
         let mut changed = !self.sidebar_ready() && self.sidebar.dismiss_sheet();
+        if !self.sidebar_ready() {
+            self.sidebar.end_drag();
+        }
+        self.sidebar
+            .check_drag(window.viewport_size(), window.scale_factor());
         let client = f32::from(window.viewport_size().width);
         let fits = place(client, self.sidebar.width).docked;
         let focused = self.sidebar_focused(window, cx);
@@ -228,8 +241,12 @@ impl Host {
             self.modal_press = None;
         }
         if self.sidebar.mode() != Mode::Hidden {
-            self.mount_tab_list(Surface::Sidebar, window, cx);
+            let filter = self.mount_tab_list(Surface::Sidebar, window, cx);
             self.follow_tab_list(Surface::Sidebar, window, cx);
+            // A sheet has no splitter to keep focus.
+            if self.sheet_open() && self.splitter_focused(window) {
+                window.focus(&filter, cx);
+            }
         }
     }
 
@@ -318,10 +335,12 @@ impl Host {
         let count = if self.file_in_flight() {
             FIRST_COMMAND
         } else {
-            CONTROLS
+            SPLITTER
         };
+        let splitter = (self.sidebar.mode() == Mode::Dock).then_some(SPLITTER);
         Around {
             controls: (0..count)
+                .chain(splitter)
                 .map(|slot| self.button_focus(control_id(slot), cx).clone())
                 .collect(),
             before: FIRST_COMMAND,
@@ -339,6 +358,11 @@ impl Host {
             if matches!(key, "tab" | "escape") {
                 cx.stop_propagation();
             }
+            return;
+        }
+        if self.splitter_key(event, window, cx) {
+            window.prevent_default();
+            cx.stop_propagation();
             return;
         }
         if key == "escape" {
@@ -443,7 +467,7 @@ impl Host {
                 ButtonKind::Quiet
             };
             let id = ("sidebar-section", slot);
-            let face = button(self.tab_navigation, cx, p, id, section.label(), kind).px(px(5.));
+            let face = button(self.tab_navigation, cx, p, id, section.label(), kind).px(px(3.));
             let toggled = if selected {
                 Toggled::True
             } else {
@@ -455,7 +479,12 @@ impl Host {
                     cx.notify();
                 })
                 .when(live, |el| el.aria_toggled(toggled))
-                .child(gpui::Text::new_inaccessible(section.label().into())),
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .child(gpui::Text::new_inaccessible(section.caption().into())),
+                ),
             );
         }
         controls
@@ -476,7 +505,9 @@ impl Host {
         let mut controls = Vec::new();
         for (index, command) in COMMANDS.into_iter().enumerate() {
             let id = ("sidebar-command", index);
-            let face = button(self.tab_navigation, cx, p, id, command.label(), kind).flex_1();
+            let face = button(self.tab_navigation, cx, p, id, command.label(), kind)
+                .flex_1()
+                .whitespace_nowrap();
             let face = if live && saving {
                 face
             } else {
@@ -525,10 +556,11 @@ impl Host {
             return root;
         };
         let recipe = surfaces::recipe(p, SurfaceRole::Island);
+        let top = px(place.top).max(depth);
         let panel = surfaces::paint(div().id("files-sidebar"), recipe)
             .absolute()
             .left(px(place.panel.start))
-            .top(px(place.top).max(depth))
+            .top(top)
             .bottom(px(EDGE))
             .w(px(place.panel.width()))
             .overflow_hidden()
@@ -545,7 +577,8 @@ impl Host {
                     .when(live, |el| el.role(Role::Group).aria_label(text::FILE_LISTS))
                     .flex_none()
                     .flex()
-                    .flex_wrap()
+                    // One row at every width, so resizing never moves the list.
+                    .flex_nowrap()
                     .gap(px(controls::BUTTON_GAP))
                     .children(sections),
             )
@@ -573,12 +606,19 @@ impl Host {
             .aria_label(text::FILES)
             .child(desktop::press_release(cx));
         if mode == Mode::Dock {
-            return root.child(
-                panel
-                    .role(Role::Navigation)
-                    .capture_key_down(cx.listener(Self::sidebar_key))
-                    .capture_key_up(cx.listener(Self::sidebar_key_up)),
-            );
+            let splitter = self
+                .sidebar
+                .limits(client)
+                .map(|limits| self.sidebar_splitter(limits, place.panel.end, top, p, cx));
+            let root = root
+                .child(
+                    panel
+                        .role(Role::Navigation)
+                        .capture_key_down(cx.listener(Self::sidebar_key))
+                        .capture_key_up(cx.listener(Self::sidebar_key_up)),
+                )
+                .children(splitter);
+            return self.track_sidebar_drag(root, cx);
         }
         let backdrop = div()
             .absolute()

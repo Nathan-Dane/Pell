@@ -60,8 +60,10 @@ history and viewport without accepting input meant for the previous tab.
    `cargo test -p pell-ui --lib tab_list` for keyboard order, lost focus, presses and list height.
    The [sidebar](../crates/ui/src/sidebar.rs) decides between a dock and a sheet
    from [its placement](../crates/design/src/placement/sidebar.rs). Run
-   `cargo test -p pell-design placement::sidebar` for breakpoints and
+   `cargo test -p pell-design placement::sidebar` for breakpoints and limits, and
    `cargo test -p pell-ui --lib sidebar` for transitions and stale presses.
+   If a drag sticks or loses the chosen width, start at
+   [resize](../crates/ui/src/sidebar/resize.rs) and add `::resize` to that filter.
    Then follow the manual steps in [Contributing](../CONTRIBUTING.md).
 
 6. [Header placement](../crates/design/src/placement/shell.rs) centers the tabs

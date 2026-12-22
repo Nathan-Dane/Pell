@@ -5,18 +5,17 @@ use super::{Choice, Surface};
 use crate::{
     Host, Palette,
     desktop::current_hint,
-    icon::{HINT_WIDTH, hint_capacity, hint_face, hint_lines, pointer_hint},
+    icon::{HintMetrics, device_length, hint_face, hint_lines, pointer_hint},
 };
 use gpui::{
-    Anchor, AnchoredPositionMode, App, Bounds, Context, Div, FocusHandle, KeyDownEvent, Pixels,
-    Render, Subscription, Task, UniformListScrollHandle, WeakEntity, Window, anchored, deferred,
-    div, point, prelude::*, px, size,
+    AvailableSpace, Bounds, Context, FocusHandle, KeyDownEvent, Pixels, Render, Subscription, Task,
+    WeakEntity, Window, canvas, point, prelude::*, px, size,
 };
 use pell_views::{
     presentation::{CloseRequest, files::labels},
     window::WindowSessions,
 };
-use std::{cell::Cell, path::PathBuf, time::Duration};
+use std::{cell::Cell, path::PathBuf, rc::Rc, time::Duration};
 
 /// As long as GPUI waits before it shows a tooltip.
 const DELAY: Duration = Duration::from_millis(500);
@@ -31,9 +30,15 @@ const MARGIN: f32 = 8.;
 pub(super) struct KeyHint {
     serial: u64,
     request: Option<Request>,
-    page: Cell<usize>,
+    /// Shared with the row, which learns its page count when it is placed.
+    pages: Rc<Pages>,
+}
+
+#[derive(Default)]
+struct Pages {
+    current: Cell<usize>,
     /// The pages of the hint in the last frame, or zero without one.
-    pages: Cell<usize>,
+    count: Cell<usize>,
 }
 
 struct Request {
@@ -48,8 +53,8 @@ impl KeyHint {
     /// Replace any earlier request. The delay must return this serial.
     fn arm(&mut self, epoch: u64, choice: Choice) -> u64 {
         self.serial += 1;
-        self.page.set(0);
-        self.pages.set(0);
+        self.pages.current.set(0);
+        self.pages.count.set(0);
         self.request = Some(Request {
             epoch,
             choice,
@@ -72,7 +77,7 @@ impl KeyHint {
 
     /// Return whether a hint may have been showing.
     fn cancel(&mut self) -> bool {
-        self.pages.set(0);
+        self.pages.count.set(0);
         self.request.take().is_some_and(|request| request.ready)
     }
 
@@ -85,26 +90,28 @@ impl KeyHint {
 
     /// Forget the last frame's pages. Only a hint that paints sets them again.
     pub(super) fn clear_pages(&self) {
-        self.pages.set(0);
+        self.pages.count.set(0);
     }
+}
 
+impl Pages {
     /// Show the chosen page, or the last one if there are fewer now.
-    fn show(&self, pages: usize) -> usize {
-        self.pages.set(pages);
-        let page = self.page.get().min(pages - 1);
-        self.page.set(page);
+    fn show(&self, count: usize) -> usize {
+        self.count.set(count);
+        let page = self.current.get().min(count - 1);
+        self.current.set(page);
         page
     }
 
     /// Whether the key belongs to a hint with more pages. It stops at each end.
     fn turn(&self, key: &str) -> bool {
-        let pages = self.pages.get();
-        if pages < 2 {
+        let count = self.count.get();
+        if count < 2 {
             return false;
         }
-        let page = self.page.get();
-        self.page.set(match key {
-            "pagedown" => (page + 1).min(pages - 1),
+        let page = self.current.get();
+        self.current.set(match key {
+            "pagedown" => (page + 1).min(count - 1),
             "pageup" => page.saturating_sub(1),
             _ => return false,
         });
@@ -154,11 +161,9 @@ impl Host {
     ) -> bool {
         let key = &event.keystroke;
         let turned = !key.modifiers.modified()
-            && self
-                .tabs
-                .lists
-                .get(surface)
-                .is_some_and(|list| list.focused(window).is_some() && list.hint.turn(&key.key));
+            && self.tabs.lists.get(surface).is_some_and(|list| {
+                list.focused(window).is_some() && list.hint.pages.turn(&key.key)
+            });
         if turned {
             cx.notify();
             window.prevent_default();
@@ -177,100 +182,121 @@ impl Host {
     }
 }
 
-/// A row's vertical place in the window.
-#[derive(Clone, Copy)]
-pub(super) struct RowPlace {
-    top: f32,
-    height: f32,
+/// The space around a painted row, in whole device pixels of the window. At
+/// fractional scales GPUI rounds each row's height, so a place worked out from
+/// the row's index drifts further from the real one down a long list.
+#[derive(Clone, Copy, Debug)]
+struct Space {
+    top: i32,
+    bottom: i32,
+    /// The first and last pixels a hint can use.
+    start: i32,
+    end: i32,
+    gap: i32,
 }
 
-impl RowPlace {
-    /// The list settles its scroll position before it asks for rows.
-    pub(super) fn new(
-        scroll: &UniformListScrollHandle,
-        index: usize,
-        pitch: f32,
-        height: f32,
-    ) -> Self {
-        let scroll = scroll.0.borrow().base_handle.clone();
-        let list = scroll.bounds().top() + scroll.offset().y;
+impl Space {
+    /// `top` and `bottom` are the row's painted edges, already on whole pixels.
+    fn new([top, bottom]: [f32; 2], depth: f32, height: f32, scale: f32) -> Self {
         Self {
-            top: f32::from(list) + index as f32 * pitch,
-            height,
+            top: (top * scale).round() as i32,
+            bottom: (bottom * scale).round() as i32,
+            start: (MARGIN.max(depth) * scale).ceil() as i32,
+            end: ((height - MARGIN) * scale).floor() as i32,
+            gap: device_length(GAP, scale),
         }
     }
 
-    /// The most height a hint can take on one side without covering the row.
-    fn room(self, start: f32, end: f32) -> f32 {
-        let above = self.top - GAP - start;
-        let below = end - (self.top + self.height + GAP);
-        above.max(below)
+    fn above(self) -> i32 {
+        self.top - self.gap - self.start
+    }
+
+    fn below(self) -> i32 {
+        self.end - self.bottom - self.gap
+    }
+
+    /// How many text lines each page holds and how many pages there are. A
+    /// hint with several pages keeps its last line for the cue.
+    fn paginate(self, lines: usize, metrics: HintMetrics) -> Option<(usize, usize)> {
+        let capacity = metrics.capacity(self.above().max(self.below()));
+        if lines <= capacity {
+            return Some((lines, 1));
+        }
+        let page = capacity.checked_sub(1).filter(|page| *page > 0)?;
+        Some((page, lines.div_ceil(page)))
+    }
+
+    /// Where a hint of this height starts: under the row, or above it when it
+    /// only fits there. Never over the row.
+    fn place(self, height: i32) -> Option<i32> {
+        if height <= self.below() {
+            Some(self.bottom + self.gap)
+        } else if height <= self.above() {
+            Some(self.top - self.gap - height)
+        } else {
+            None
+        }
     }
 }
 
-/// How many text lines each page holds and how many pages there are. A hint
-/// with several pages keeps its last line for the cue.
-fn paginate(lines: usize, room: f32) -> Option<(usize, usize)> {
-    let capacity = hint_capacity(room);
-    if lines <= capacity {
-        return Some((lines, 1));
-    }
-    let page = capacity.checked_sub(1).filter(|page| *page > 0)?;
-    Some((page, lines.div_ceil(page)))
-}
-
-/// Place a hint under its row, or above it when it only fits there. It takes
-/// no input. The row's description already gives screen readers the path.
+/// Paint a hint beside its row once GPUI has placed the row. It takes no
+/// input. The row's description already gives screen readers the path.
 pub(super) fn key_hint(
     p: Palette,
     hint: &KeyHint,
-    row: RowPlace,
+    row_height: f32,
     depth: Pixels,
-    text: &str,
-    window: &Window,
-    cx: &App,
-) -> Option<Div> {
-    let start = MARGIN.max(depth.into());
-    let end = f32::from(window.viewport_size().height) - MARGIN;
-    let lines = hint_lines(text, window, cx);
-    let (size_of_page, pages) = paginate(lines.len(), row.room(start, end))?;
-    let page = hint.show(pages);
-    let shown = lines.chunks(size_of_page).nth(page)?;
-    let cue = (pages > 1).then(|| labels::hint_page(page + 1, pages));
-    let blank = if pages > 1 {
-        size_of_page - shown.len()
-    } else {
-        0
-    };
-    let face = hint_face(
-        p,
-        shown
-            .iter()
-            .map(|line| text[line.clone()].to_owned())
+    text: String,
+) -> impl IntoElement + use<> {
+    let pages = hint.pages.clone();
+    canvas(
+        move |row: Bounds<Pixels>, window, cx| {
+            let scale = window.scale_factor();
+            let client = window.viewport_size();
+            let edges = [row.top(), row.bottom()].map(f32::from);
+            let space = Space::new(edges, depth.into(), client.height.into(), scale);
+            let lines = hint_lines(&text, window, cx);
+            let Some((page_lines, count)) = space.paginate(lines.len(), HintMetrics::at(scale))
+            else {
+                return;
+            };
+            let page = pages.show(count);
+            let shown = lines.chunks(page_lines).nth(page).unwrap_or_default();
+            let cue = (count > 1).then(|| labels::hint_page(page + 1, count));
             // A short last page keeps the cue and the hint in place.
-            .chain(std::iter::repeat_n(String::new(), blank))
-            .chain(cue),
-    );
-    let target = Bounds::new(point(px(0.), px(0.)), size(px(0.), px(row.height)));
-    Some(
-        div()
-            .absolute()
-            .top_0()
-            .left_0()
-            // Leave the hint its own width, not the row's.
-            .w(px(HINT_WIDTH))
-            .child(
-                deferred(
-                    anchored()
-                        .position_mode(AnchoredPositionMode::Local)
-                        .attach(target, Anchor::BottomLeft)
-                        .offset(point(px(0.), px(GAP)))
-                        .snap_to_window_with_margin(px(MARGIN))
-                        .child(face),
-                )
-                .with_priority(1),
-            ),
+            let blank = if count > 1 {
+                page_lines - shown.len()
+            } else {
+                0
+            };
+            let mut face = hint_face(
+                p,
+                shown
+                    .iter()
+                    .map(|line| text[line.clone()].to_owned())
+                    .chain(std::iter::repeat_n(String::new(), blank))
+                    .chain(cue),
+            )
+            .into_any_element();
+            let natural = size(AvailableSpace::MaxContent, AvailableSpace::MaxContent);
+            let measured = face.layout_as_root(natural, window, cx);
+            let height = (f32::from(measured.height) * scale).round() as i32;
+            let Some(top) = space.place(height) else {
+                pages.count.set(0);
+                return;
+            };
+            let right = client.width - px(MARGIN) - measured.width;
+            let left = row.left().min(right).max(px(MARGIN));
+            // Draw above the surface, outside the list's clipped rows.
+            window.defer_draw(face, point(left, px(top as f32 / scale)), 1, None);
+        },
+        |_, (), _, _| (),
     )
+    .absolute()
+    .top_0()
+    .left_0()
+    .w_full()
+    .h(px(row_height))
 }
 
 /// The pointer's hint. GPUI keeps this view while the pointer rests on the row.
@@ -312,7 +338,6 @@ pub(super) fn row_hint(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::icon::hint_height;
     use pell_views::{
         operations::OpenId,
         presentation::{Inspection, Presenter, SourceCommand, files::labels as text},
@@ -410,40 +435,100 @@ mod tests {
         assert!(!hint.names(5, &row));
     }
 
+    /// Check a hint of about 42 lines, as for four folders of 200 wide letters.
+    fn assert_clear(space: Space, scale: f32) {
+        let metrics = HintMetrics::at(scale);
+        let (page, count) = space.paginate(42, metrics).expect("room for a page");
+        assert!(count > 1 && page * count >= 42 && page * (count - 1) < 42);
+        // The cue takes one more line.
+        let height = metrics.height(page + 1);
+        let top = space.place(height).expect("a clear side");
+        let bottom = top + height;
+        assert!(top >= space.start && bottom <= space.end, "{space:?}");
+        let clear = top >= space.bottom + space.gap || bottom <= space.top - space.gap;
+        assert!(clear, "{space:?} at {scale}");
+    }
+
+    const SCALES: [f32; 6] = [1., 1.1, 1.25, 1.5, 1.75, 2.];
+
     #[test]
     fn a_long_hint_fits_beside_its_row_in_the_smallest_window() {
-        // About 42 lines, as for four folders of 200 wide letters.
-        let (start, end) = (MARGIN, 390. - MARGIN);
-        for top in [40., 150., 181., 240., 354.] {
-            let row = RowPlace { top, height: 28. };
-            let room = row.room(start, end);
-            let (page, pages) = paginate(42, room).expect("room for a page");
-            assert!(pages > 1 && page * pages >= 42 && page * (pages - 1) < 42);
-            // The cue takes one more line, still clear of the row and window.
-            let height = hint_height(page + 1);
-            let below = top + row.height + GAP + height <= end;
-            let above = top - GAP - height >= start;
-            assert!(below || above, "row at {top}");
+        for scale in SCALES {
+            for depth in [0., 32.] {
+                let row = device_length(28., scale);
+                let client = (390. * scale) as i32;
+                // Every device pixel where the row can sit inside the window.
+                for top in 0..=client - row {
+                    let edges = [top, top + row].map(|edge| edge as f32 / scale);
+                    assert_clear(Space::new(edges, depth, 390., scale), scale);
+                }
+            }
         }
-        // A short hint has one page and no cue. No room means no hint.
-        assert_eq!(paginate(3, hint_height(3)), Some((3, 1)));
-        assert_eq!(paginate(4, hint_height(3)), Some((2, 2)));
-        assert_eq!(paginate(4, hint_height(1)), None);
-        assert_eq!(paginate(4, -10.), None);
+    }
+
+    #[test]
+    fn a_hint_clears_rows_deep_in_a_list_at_fractional_scales() {
+        use super::super::{ROW, ROW_GAP};
+        use pell_design::appearance::{COARSE_MENU_ROW_HEIGHT, MENU_ROW_HEIGHT};
+        // The overflow menu's rows touch. The sidebar leaves a gap, and its
+        // rows are taller for a coarse pointer.
+        let sidebar = [MENU_ROW_HEIGHT, COARSE_MENU_ROW_HEIGHT].map(|row| (row + ROW_GAP, row));
+        for (pitch, row) in sidebar.into_iter().chain([(ROW, ROW)]) {
+            for scale in SCALES {
+                // GPUI measures a snapped row, then adds up that height.
+                let snapped = f64::from(device_length(pitch, scale)) / f64::from(scale);
+                for index in [0_u32, 7, 200, 4999] {
+                    // The list starts at 90 and shows this row at each offset.
+                    for shown in [0., 13.3, 120., 240.] {
+                        let scrolled = snapped * f64::from(index) - shown;
+                        let origin = 90. + snapped * f64::from(index) - scrolled;
+                        let top = device_length(origin as f32, scale);
+                        let bottom = top + device_length(row, scale);
+                        let edges = [top, bottom].map(|edge| edge as f32 / scale);
+                        let space = Space::new(edges, 0., 390., scale);
+                        assert_eq!((space.top, space.bottom), (top, bottom));
+                        assert_clear(space, scale);
+                    }
+                }
+            }
+        }
+        // Counting 30 px rows instead would miss row 200 by 80 px at 125%.
+        let drift = 200. * (30. - device_length(30., 1.25) as f32 / 1.25);
+        assert!((drift - 80.).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_hint_without_room_stays_hidden() {
+        let metrics = HintMetrics::at(1.);
+        let space = |room: i32| Space {
+            top: 0,
+            bottom: 28,
+            start: 0,
+            end: 32 + room,
+            gap: 4,
+        };
+        let height = |lines| metrics.height(lines);
+        assert_eq!(space(height(3)).paginate(3, metrics), Some((3, 1)));
+        assert_eq!(space(height(3)).paginate(4, metrics), Some((2, 2)));
+        assert_eq!(space(height(1)).paginate(4, metrics), None);
+        assert_eq!(space(-10).paginate(4, metrics), None);
+        // A face taller than expected must not cover the row either.
+        assert_eq!(space(height(3)).place(height(3)), Some(32));
+        assert_eq!(space(height(3)).place(height(3) + 1), None);
     }
 
     #[test]
     fn page_keys_belong_only_to_a_hint_with_more_pages() {
         let row = file(&notes("first"));
         let mut hint = KeyHint::default();
-        assert!(!hint.turn("pagedown"));
+        assert!(!hint.pages.turn("pagedown"));
         let serial = hint.arm(1, row.clone());
-        assert!(!hint.turn("pagedown"));
+        assert!(!hint.pages.turn("pagedown"));
         assert!(hint.settle(serial));
-        hint.show(1);
-        assert!(!hint.turn("pagedown"));
+        hint.pages.show(1);
+        assert!(!hint.pages.turn("pagedown"));
 
-        hint.show(3);
+        hint.pages.show(3);
         for (key, page) in [
             ("pageup", 0),
             ("pagedown", 1),
@@ -451,25 +536,25 @@ mod tests {
             ("pagedown", 2),
             ("pageup", 1),
         ] {
-            assert!(hint.turn(key));
-            assert_eq!(hint.show(3), page);
+            assert!(hint.pages.turn(key));
+            assert_eq!(hint.pages.show(3), page);
         }
         for key in ["down", "home", "escape", "enter"] {
-            assert!(!hint.turn(key));
+            assert!(!hint.pages.turn(key));
         }
         // A taller window can leave fewer pages.
-        hint.turn("pagedown");
-        assert_eq!(hint.show(2), 1);
+        hint.pages.turn("pagedown");
+        assert_eq!(hint.pages.show(2), 1);
         // A frame without the hint gives the keys back.
         hint.clear_pages();
-        assert!(!hint.turn("pagedown"));
+        assert!(!hint.pages.turn("pagedown"));
         // So does the end of the hint, before any new frame.
-        hint.show(3);
+        hint.pages.show(3);
         assert!(hint.cancel());
-        assert!(!hint.turn("pageup"));
+        assert!(!hint.pages.turn("pageup"));
         // The next row starts from its first page.
         hint.arm(1, row);
-        assert_eq!(hint.show(3), 0);
+        assert_eq!(hint.pages.show(3), 0);
     }
 
     #[test]

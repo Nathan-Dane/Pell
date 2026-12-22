@@ -976,10 +976,7 @@ impl Host {
                     && target.focus.is_focused(window))
                 .then(|| hint::row_hint(&self.sessions, &self.tabs.recent, &choice))
                 .flatten()
-                .and_then(|text| {
-                    let row = hint::RowPlace::new(list.scroll(), index, pitch, height);
-                    hint::key_hint(p, &list.hint, row, depth, &text, window, cx)
-                });
+                .map(|text| hint::key_hint(p, &list.hint, height, depth, text));
                 let lead = filtering && !row.active && list.lead() == Some(index);
                 let id = ("open-tab", target.slot);
                 let face = button(self.tab_navigation, cx, p, id, text::OPEN_TABS, kind)

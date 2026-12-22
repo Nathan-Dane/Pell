@@ -89,8 +89,9 @@ the tab with its shortcut. No old hint should stay or return, and focus should
 move only where the key sent it. At 430 × 390 px, repeat with a file inside four
 folders with 200-character names, on the first, middle and last visible rows. The
 hint should stay in the window and off the focused row. Page Down and Page Up
-should reach the whole path without moving focus or the list. Point at the same
-rows and at the tab. The tooltip should fit and show both ends of the path. With
+should reach the whole path without moving focus or the list. Try this at 125%
+scale too, near the end of a list of 200 tabs in the sheet and the overflow menu.
+Point at the same rows and at the tab. The tooltip should fit and show both ends of the path. With
 either hint open, switch to another app. It should disappear. With a screen
 reader, check that each row reads its full path once, after its name.
 

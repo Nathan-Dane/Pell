@@ -33,16 +33,37 @@ const HINT_SLACK: f32 = 2.;
 /// How far the pointer can move over its control after the tooltip opens.
 const POINTER_TRAVEL: f32 = 40.;
 
-/// How many whole lines a hint of this height can show.
-pub(super) fn hint_capacity(height: f32) -> usize {
-    // A negative height saturates to zero.
-    ((height - 2. * HINT_END) / HINT_LINE).floor() as usize
+/// Round a length to whole device pixels as GPUI does before layout, with
+/// halves toward zero. Heights here are not negative.
+pub(super) fn device_length(value: f32, scale: f32) -> i32 {
+    (value * scale - 0.5).ceil() as i32
 }
 
-/// The height of a hint with this many lines.
-#[cfg(test)]
-pub(super) fn hint_height(lines: usize) -> f32 {
-    lines as f32 * HINT_LINE + 2. * HINT_END
+/// The painted size of a hint's lines and its top and bottom edges, in device
+/// pixels. At 125% an 18 px line takes 22 device pixels rather than 22.5.
+#[derive(Clone, Copy)]
+pub(super) struct HintMetrics {
+    line: i32,
+    edge: i32,
+}
+
+impl HintMetrics {
+    pub(super) fn at(scale: f32) -> Self {
+        Self {
+            line: device_length(HINT_LINE, scale),
+            edge: device_length(HINT_END, scale),
+        }
+    }
+
+    /// How many whole lines fit in this many device pixels.
+    pub(super) fn capacity(self, room: i32) -> usize {
+        ((room - 2 * self.edge).max(0) / self.line) as usize
+    }
+
+    #[cfg(test)]
+    pub(super) fn height(self, lines: usize) -> i32 {
+        lines as i32 * self.line + 2 * self.edge
+    }
 }
 
 /// Find where the text wraps by adding cached character widths. Callers shape
@@ -85,7 +106,9 @@ pub(super) fn pointer_hint(p: Palette, text: Option<String>, window: &Window, cx
     div().children(text.filter(|_| shown).map(|text| {
         let above = f32::from(window.mouse_position().y);
         let below = f32::from(window.viewport_size().height) - above;
-        let capacity = hint_capacity(above.max(below) - POINTER_TRAVEL);
+        let scale = window.scale_factor();
+        let room = (above.max(below) - POINTER_TRAVEL) * scale;
+        let capacity = HintMetrics::at(scale).capacity(room.floor() as i32);
         let lines = hint_lines(&text, window, cx);
         let line = |range: &Range<usize>| text[range.clone()].to_owned();
         match elide(lines.len(), capacity) {
@@ -219,9 +242,13 @@ fn a_long_tooltip_keeps_both_ends_within_its_room() {
         assert_eq!(head + 1 + tail, capacity);
     }
     // Whole lines only, and nothing from negative room.
-    for lines in [0, 1, 7] {
-        assert_eq!(hint_capacity(hint_height(lines)), lines);
-        assert_eq!(hint_capacity(hint_height(lines) + HINT_LINE - 1.), lines);
+    for scale in [1., 1.1, 1.25, 1.5, 1.75, 2.] {
+        let metrics = HintMetrics::at(scale);
+        for lines in [0, 1, 7, 40] {
+            let height = metrics.height(lines);
+            assert_eq!(metrics.capacity(height), lines);
+            assert_eq!(metrics.capacity(height + metrics.line - 1), lines);
+        }
+        assert_eq!(metrics.capacity(-20), 0);
     }
-    assert_eq!(hint_capacity(-20.), 0);
 }

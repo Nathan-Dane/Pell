@@ -210,8 +210,9 @@ identity and look up the path each time they draw. Its accessible description
 uses the path that `OpenTabs` or `RecentFiles` prepares when a document changes.
 The last input decides which hint can show. A keyboard hint belongs to one focus
 move and one form of the surface, and only a visible row can paint it. It fits on
-one side of that row and splits a longer path into pages, so only the lines on
-screen are shaped. Losing the active window ends it without waiting for a frame.
+one side of the row's painted bounds, measured in device pixels, and splits a
+longer path into pages, so only the lines on screen are shaped. Losing the
+active window ends it without waiting for a frame.
 `viewport::list_cue` paints the
 scroll position in the surface's inset, outside the rows and without input. The
 splitter's target and focus line start past it, so pressing the bar never resizes.

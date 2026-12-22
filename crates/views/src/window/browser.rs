@@ -17,9 +17,10 @@ use crate::presentation::{
 use listing::Item;
 use pell_actions::{OpenId, browse::BrowseFiles};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
+    mem,
     ops::Range,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
@@ -29,8 +30,9 @@ use tree::{Delivered, Tree};
 use work::{Choose, Done, Filter, Garbage, Job, Load, Projection};
 pub use work::{Reply, Work};
 
-/// Storage jobs in one window, and those that one root can hold. A blocked
-/// share must leave room for another location.
+/// Storage jobs and open folders in one window, and those that one picked
+/// location can hold. A folder keeps its place between batches and until a
+/// worker has closed it. A blocked share must leave room for another location.
 const STORAGE_JOBS: usize = 4;
 const ROOT_JOBS: usize = 2;
 /// Earlier locations keep their listings, so their number is bounded.
@@ -51,7 +53,11 @@ pub struct Browser {
     filter: NameFilter,
     opened: HashMap<RowKey, OpenId>,
     queue: VecDeque<Queued>,
+    /// Folders open between two batches. They run before anything new starts,
+    /// so the running jobs alone decide whether there is room.
+    held: VecDeque<(Arc<Path>, Load)>,
     running: Vec<Running>,
+    /// Never holds a folder this browser opened.
     garbage: Garbage,
 }
 
@@ -67,7 +73,7 @@ struct NameFilter {
 }
 
 struct Queued {
-    lane: u32,
+    lane: Arc<Path>,
     job: StorageJob,
 }
 
@@ -78,8 +84,16 @@ enum StorageJob {
 
 struct Running {
     id: u64,
-    /// The root a storage job can block on. Absent for work in memory.
-    lane: Option<u32>,
+    slot: Slot,
+}
+
+#[derive(PartialEq)]
+enum Slot {
+    /// The picked location a storage job can block on. Picking the same one
+    /// again shares its limit.
+    Storage(Arc<Path>),
+    Filter,
+    Release,
 }
 
 /// A displayed row from either the tree or the filter.
@@ -110,6 +124,7 @@ impl Browser {
             filter: NameFilter::default(),
             opened: HashMap::new(),
             queue: VecDeque::new(),
+            held: VecDeque::new(),
             running: Vec::new(),
             garbage: Garbage::new(),
         }
@@ -137,7 +152,7 @@ impl Browser {
         self.choice_error = None;
         self.opening = Some(picker.0);
         self.queue.push_back(Queued {
-            lane: picker.0,
+            lane: picked.as_path().into(),
             job: StorageJob::Choose(Choose {
                 serial: picker.0,
                 files: self.files.clone(),
@@ -271,7 +286,7 @@ impl Browser {
         let Some(tree) = &mut self.tree else {
             return false;
         };
-        let before = tree.open_folders().to_vec();
+        let before: HashSet<_> = tree.open_folders().iter().copied().collect();
         if !tree.expand(spot, serial) {
             return false;
         }
@@ -307,7 +322,7 @@ impl Browser {
         };
         if let Some(load) = tree.request(folder, serial) {
             self.queue.push_back(Queued {
-                lane: tree.lane,
+                lane: tree.lane.clone(),
                 job: StorageJob::Load(load),
             });
         }
@@ -318,15 +333,19 @@ impl Browser {
     /// The next job to run now, within the limits for storage work.
     pub fn next_work(&mut self) -> Option<Work> {
         self.drop_cancelled();
-        let (lane, job) = self.next_job()?;
+        let (slot, job) = self.next_job()?;
         let id = next_job_id();
-        self.running.push(Running { id, lane });
+        self.running.push(Running { id, slot });
         Some(Work { id, job })
     }
 
-    fn next_job(&mut self) -> Option<(Option<u32>, Job)> {
-        if !self.garbage.is_empty() {
-            return Some((None, Job::Release(std::mem::take(&mut self.garbage))));
+    fn next_job(&mut self) -> Option<(Slot, Job)> {
+        if let Some((lane, load)) = self.held.pop_front() {
+            // A cancelled one only closes its folder.
+            return Some((Slot::Storage(lane), Job::Load(load)));
+        }
+        if !self.garbage.is_empty() && !self.running.iter().any(|r| r.slot == Slot::Release) {
+            return Some((Slot::Release, Job::Release(mem::take(&mut self.garbage))));
         }
         if self.filter.outdated
             && self.filter.running.is_none()
@@ -341,37 +360,43 @@ impl Browser {
                 listings: tree.listings(),
                 cancel,
             };
-            return Some((None, Job::Filter(filter)));
+            return Some((Slot::Filter, Job::Filter(filter)));
         }
-        let storage = self.running.iter().filter(|r| r.lane.is_some()).count();
-        if storage >= STORAGE_JOBS {
+        let busy: Vec<&Arc<Path>> = self
+            .running
+            .iter()
+            .filter_map(|running| match &running.slot {
+                Slot::Storage(lane) => Some(lane),
+                Slot::Filter | Slot::Release => None,
+            })
+            .collect();
+        if busy.len() >= STORAGE_JOBS {
             return None;
         }
         let index = self.queue.iter().position(|queued| {
-            let busy = self.running.iter().filter(|r| r.lane == Some(queued.lane));
-            busy.count() < ROOT_JOBS
+            busy.iter().filter(|lane| ***lane == queued.lane).count() < ROOT_JOBS
         })?;
         let Queued { lane, job } = self.queue.remove(index)?;
         let job = match job {
             StorageJob::Choose(choose) => Job::Choose(choose),
             StorageJob::Load(load) => Job::Load(load),
         };
-        Some((Some(lane), job))
+        Some((Slot::Storage(lane), job))
     }
 
-    /// Release cancelled jobs on a worker, since that can close a folder.
+    /// Drop cancelled jobs that have not started. They hold no open folder, but
+    /// can share a large listing, so a worker releases them.
     fn drop_cancelled(&mut self) {
-        let mut index = 0;
-        while let Some(queued) = self.queue.get(index) {
-            let cancelled = match &queued.job {
-                StorageJob::Choose(choose) => self.opening != Some(choose.serial),
-                StorageJob::Load(load) => load.cancelled(),
-            };
-            if cancelled {
-                self.garbage.push(Box::new(self.queue.remove(index)));
-            } else {
-                index += 1;
-            }
+        let opening = self.opening;
+        let cancelled = |queued: &Queued| match &queued.job {
+            StorageJob::Choose(choose) => opening != Some(choose.serial),
+            StorageJob::Load(load) => load.cancelled(),
+        };
+        if self.queue.iter().any(cancelled) {
+            let (dropped, kept): (VecDeque<_>, VecDeque<_>) =
+                mem::take(&mut self.queue).into_iter().partition(cancelled);
+            self.queue = kept;
+            self.garbage.push(Box::new(dropped));
         }
     }
 
@@ -384,7 +409,7 @@ impl Browser {
             self.garbage.push(Box::new(reply));
             return false;
         };
-        self.running.swap_remove(job);
+        let Running { slot, .. } = self.running.swap_remove(job);
         match reply.done {
             Done::Released => false,
             Done::Chosen(serial, result) => {
@@ -395,7 +420,7 @@ impl Browser {
                 match result {
                     Ok(root) => {
                         let base = mint();
-                        self.visit(Tree::new(root, serial, Vec::new(), base));
+                        self.visit(Tree::new(root, Vec::new(), base));
                     }
                     Err(error) => self.choice_error = Some(error),
                 }
@@ -412,10 +437,17 @@ impl Browser {
                         self.garbage.push(Box::new(reply));
                         return false;
                     }
-                    Delivered::More(load) => self.queue.push_back(Queued {
-                        lane: tree.lane,
-                        job: StorageJob::Load(load),
-                    }),
+                    Delivered::Closing(load) => {
+                        if let Slot::Storage(lane) = slot {
+                            self.held.push_back((lane, load));
+                        }
+                        return false;
+                    }
+                    Delivered::More(load) => {
+                        if let Slot::Storage(lane) = slot {
+                            self.held.push_back((lane, load));
+                        }
+                    }
                     Delivered::Settled(garbage) => self.garbage.extend(garbage),
                 }
                 self.filter.invalidate();
@@ -426,11 +458,14 @@ impl Browser {
                 let Some(projection) = projection else {
                     return false;
                 };
-                let current = projection.query == self.filter.query
-                    && self
-                        .tree
-                        .as_ref()
-                        .is_some_and(|tree| tree.base == projection.base);
+                let tree = self.tree.as_ref().filter(|tree| {
+                    projection.query == self.filter.query && tree.base == projection.base
+                });
+                // A refresh can have replaced a listing since the match began.
+                let current = tree.is_some_and(|tree| tree.still_lists(&projection.listings));
+                if tree.is_some() && !current {
+                    self.filter.outdated = true;
+                }
                 let unused = if current {
                     self.filter.shown.replace(projection)
                 } else {
@@ -618,7 +653,8 @@ impl Browser {
     }
 
     /// Handle a tree key and return the focused row to scroll into view.
-    /// Without a focused row, focus starts at the nearest end.
+    /// Without a focused row, focus starts at the nearest end. Focus stays put
+    /// if a filtered row is gone and the new matches are not ready.
     pub fn move_focus(&mut self, step: Move) -> Option<usize> {
         let last = self.count().checked_sub(1)?;
         let row = match (step, self.focused_row()) {
@@ -632,7 +668,9 @@ impl Browser {
             (Move::Out, Some(row)) => self.step_out(row)?,
         };
         let spot = self.shown(row)?.spot;
-        self.tree.as_mut()?.focus = Some(spot);
+        let tree = self.tree.as_mut()?;
+        tree.item(spot)?;
+        tree.focus = Some(spot);
         Some(row)
     }
 

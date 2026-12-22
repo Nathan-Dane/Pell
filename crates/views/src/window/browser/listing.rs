@@ -68,6 +68,12 @@ impl Listing {
         self.len
     }
 
+    /// Whether both come from one reading of the folder, at any point of it.
+    /// Arrival indices and keys then agree.
+    pub fn same_observation(&self, other: &Self) -> bool {
+        self.serial == other.serial
+    }
+
     pub fn append(&mut self, entries: Vec<ListedEntry>) {
         if entries.is_empty() {
             return;

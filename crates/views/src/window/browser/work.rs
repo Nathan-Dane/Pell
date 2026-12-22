@@ -147,6 +147,10 @@ fn read(
     };
     match reader.next_batch(cancelled) {
         FolderBatch::Partial { entries, rest } => {
+            // Close the folder here if nobody waits for the rest.
+            if cancelled() {
+                return Step::Cancelled;
+            }
             listing.append(entries);
             Step::More(rest)
         }

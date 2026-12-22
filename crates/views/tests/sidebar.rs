@@ -8,7 +8,10 @@ use std::{
     collections::HashMap,
     ffi::{OsStr, OsString},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 const FILE: EntryKind = EntryKind::File;
@@ -615,6 +618,168 @@ fn a_foreign_reply_frees_no_storage_slot() {
     // Only the release of the foreign reply can run.
     settle(&mut browser);
     assert_eq!(row(&browser, "c").state, Some(FolderState::Loading));
+}
+
+#[derive(Default)]
+struct Cursors {
+    open: AtomicUsize,
+    peak: AtomicUsize,
+}
+
+/// A scripted folder that counts as open until it is dropped.
+struct Cursor {
+    entries: std::vec::IntoIter<ListedEntry>,
+    cursors: Arc<Cursors>,
+}
+
+impl Cursor {
+    fn new(entries: Vec<ListedEntry>, cursors: &Arc<Cursors>) -> Self {
+        let open = cursors.open.fetch_add(1, Ordering::Relaxed) + 1;
+        cursors.peak.fetch_max(open, Ordering::Relaxed);
+        Self {
+            entries: entries.into_iter(),
+            cursors: cursors.clone(),
+        }
+    }
+}
+
+impl Iterator for Cursor {
+    type Item = Result<ListedEntry, BrowseError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.entries.next().map(Ok)
+    }
+}
+
+impl Drop for Cursor {
+    fn drop(&mut self) {
+        self.cursors.open.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Run every job the browser allows at one time, then deliver all replies.
+fn run_together(browser: &mut Browser) -> Vec<Reply> {
+    std::iter::from_fn(|| browser.next_work())
+        .collect::<Vec<_>>()
+        .into_iter()
+        .map(Work::run)
+        .collect()
+}
+
+#[test]
+fn open_folders_stay_within_the_limit_between_batches() {
+    let cursors = Arc::new(Cursors::default());
+    let names: Vec<_> = (0..8).map(|index| format!("{index}")).collect();
+    let mut browser = Browser::new(BrowseFiles::fixture({
+        let cursors = cursors.clone();
+        let folders: Vec<_> = names.iter().map(|name| (name.as_str(), FOLDER)).collect();
+        let root = listed(&folders);
+        move |below| {
+            let entries = if below.is_empty() {
+                root.clone()
+            } else {
+                many(600)
+            };
+            Ok(FolderReader::fixture(Cursor::new(entries, &cursors)))
+        }
+    }));
+    let finish = |browser: &mut Browser| loop {
+        let replies = run_together(browser);
+        if replies.is_empty() {
+            break;
+        }
+        for reply in replies {
+            browser.deliver(reply);
+        }
+    };
+    pick(&mut browser, "/Engadin");
+    finish(&mut browser);
+    for name in &names {
+        toggle(&mut browser, name);
+    }
+    finish(&mut browser);
+    assert_eq!(browser.count(), 8 + 8 * 600);
+    assert_eq!(cursors.peak.load(Ordering::Relaxed), 2);
+
+    // Replace the requests while two replies still hold open folders. Those
+    // keep their places until a worker has closed them.
+    browser.refresh();
+    let mut late = run_together(&mut browser);
+    while cursors.open.load(Ordering::Relaxed) < 2 {
+        for reply in late {
+            browser.deliver(reply);
+        }
+        late = run_together(&mut browser);
+        assert!(!late.is_empty(), "eight folders need several batches");
+    }
+    browser.refresh();
+    for reply in late {
+        assert!(!browser.deliver(reply));
+    }
+    assert_eq!(cursors.open.load(Ordering::Relaxed), 2);
+    finish(&mut browser);
+    assert_eq!(cursors.peak.load(Ordering::Relaxed), 2);
+    assert_eq!(cursors.open.load(Ordering::Relaxed), 0);
+    for name in &names {
+        assert_eq!(row(&browser, name).children, Some(600));
+    }
+}
+
+#[test]
+fn repeated_choices_of_a_stalled_share_leave_room_for_another() {
+    let disk = Disk::default();
+    disk.put(&[], &[("lake.md", FILE)]);
+    let mut browser = disk.browse();
+    settle(&mut browser);
+    // Nothing on this share ever answers.
+    let mut stalled = Vec::new();
+    for _ in 0..2 {
+        pick(&mut browser, "/Share");
+        stalled.push(browser.next_work().expect("open the share"));
+    }
+    // Later attempts wait for one of those instead of taking another slot.
+    for _ in 0..4 {
+        pick(&mut browser, "/Share");
+        settle(&mut browser);
+        assert!(browser.is_opening());
+    }
+
+    pick(&mut browser, "/Local");
+    settle(&mut browser);
+    assert_eq!(browser.location().expect("location").label, "Local");
+    assert_eq!(labels(&browser), ["lake.md"]);
+}
+
+#[test]
+fn a_late_match_cannot_restore_or_focus_a_removed_file() {
+    let (disk, mut browser) = engadin();
+    toggle(&mut browser, "Transport");
+    settle(&mut browser);
+    browser.set_filter("timetable");
+    let late = browser.next_work().expect("filter").run();
+    disk.put(&["Transport"], &[("Route", FOLDER)]);
+    browser.refresh();
+    // The matching job is still out, so only the listings can finish.
+    settle(&mut browser);
+    assert!(!browser.deliver(late));
+    assert!(browser.is_filter_pending());
+    assert!(!labels(&browser).contains(&"Timetable.csv"));
+    settle(&mut browser);
+    assert_eq!(browser.count(), 0);
+
+    // Matches that are already displayed can outlive their file for a moment.
+    browser.set_filter("route");
+    settle(&mut browser);
+    assert_eq!(labels(&browser), ["Transport", "Route"]);
+    disk.put(&["Transport"], &[]);
+    let transport = target(&browser, "Transport");
+    assert!(browser.focus(&transport) && browser.retry(&transport));
+    assert!(step(&mut browser), "list the folder without Route");
+    assert_eq!(labels(&browser), ["Transport", "Route"]);
+    assert_eq!(browser.move_focus(Move::Last), None);
+    assert_eq!(focused(&browser), Some("Transport"));
+    settle(&mut browser);
+    assert_eq!(browser.count(), 0);
 }
 
 #[test]

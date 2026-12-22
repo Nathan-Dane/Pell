@@ -7,9 +7,10 @@ use super::{
 use crate::presentation::sidebar::{EntryKind, FolderState, RowKey, Spot};
 use pell_actions::browse::{BrowseRoot, ListedFile};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::OsString,
     mem,
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -18,8 +19,8 @@ use std::{
 
 pub(super) struct Tree {
     root: BrowseRoot,
-    /// Groups storage work by the root it can block on.
-    pub lane: u32,
+    /// The picked location. It groups the storage work that can block together.
+    pub lane: Arc<Path>,
     /// Names from the root down to the browsed folder.
     names: Vec<OsString>,
     pub base: RowKey,
@@ -129,20 +130,22 @@ pub(super) struct Placed {
 pub(super) enum Delivered {
     /// A reply to a cancelled or replaced request.
     Stale(LoadReply),
+    /// The same, with a folder left to close. Running the load closes it.
+    Closing(Load),
     More(Load),
     Settled(Garbage),
 }
 
 impl Tree {
-    pub fn new(root: BrowseRoot, lane: u32, names: Vec<OsString>, serial: u32) -> Self {
+    pub fn new(root: BrowseRoot, names: Vec<OsString>, serial: u32) -> Self {
         // No entry can carry this key, as no listing uses the same serial.
         let base = RowKey {
             listing: serial,
             entry: u32::MAX,
         };
         let mut tree = Self {
+            lane: root.path().into(),
             root,
-            lane,
             names,
             base,
             folders: HashMap::from([(base, Folder::new(None, OsString::new(), serial))]),
@@ -161,7 +164,7 @@ impl Tree {
             return None;
         }
         let names = self.names_to(folder)?;
-        Some(Self::new(self.root.clone(), self.lane, names, serial))
+        Some(Self::new(self.root.clone(), names, serial))
     }
 
     pub fn root(&self) -> &BrowseRoot {
@@ -201,6 +204,17 @@ impl Tree {
             .iter()
             .map(|(&key, folder)| (key, folder.listing.clone()))
             .collect()
+    }
+
+    /// Whether rows matched in these listings still name current entries. An
+    /// empty listing contributed no rows.
+    pub fn still_lists(&self, listings: &HashMap<RowKey, Listing>) -> bool {
+        listings.iter().all(|(folder, listing)| {
+            listing.len() == 0
+                || self
+                    .listing(*folder)
+                    .is_some_and(|current| current.same_observation(listing))
+        })
     }
 
     pub fn item(&self, spot: Spot) -> Option<&Item> {
@@ -296,8 +310,9 @@ impl Tree {
             folder.expanded = false;
         }
         self.arrange_rows();
+        let open: HashSet<_> = self.layout.open.iter().copied().collect();
         for key in before {
-            if !self.layout.open.contains(&key)
+            if !open.contains(&key)
                 && let Some(folder) = self.folders.get_mut(&key)
             {
                 folder.halt();
@@ -352,7 +367,25 @@ impl Tree {
                     .is_some_and(|request| request.serial == ticket.serial)
             });
         if !current {
-            return Delivered::Stale(reply);
+            return match reply {
+                LoadReply {
+                    ticket,
+                    cancel,
+                    listing,
+                    previous,
+                    step: Step::More(rest),
+                } => {
+                    cancel.store(true, Ordering::Relaxed);
+                    Delivered::Closing(Load {
+                        ticket,
+                        cancel,
+                        source: LoadSource::Continue(rest),
+                        listing,
+                        previous,
+                    })
+                }
+                reply => Delivered::Stale(reply),
+            };
         }
         let focus_row = self.focus.and_then(|spot| self.row_of(spot));
         let Some(folder) = self.folders.get_mut(&ticket.folder) else {
@@ -400,34 +433,29 @@ impl Tree {
             }
             Step::Cancelled => folder.halt(),
         }
-        self.prune(&mut garbage);
+        self.prune(ticket.folder, &mut garbage);
         self.arrange_rows();
         self.repair_focus(focus_row, filtering);
         Delivered::Settled(garbage)
     }
 
-    /// Drop folders whose row is gone, with everything below them.
-    fn prune(&mut self, garbage: &mut Garbage) {
-        loop {
-            let gone: Vec<RowKey> = self
-                .folders
-                .iter()
-                .filter(|(key, folder)| {
-                    folder.parent.is_some_and(|parent| {
-                        self.listing(parent)
-                            .is_none_or(|listing| listing.index_of(**key).is_none())
-                    })
-                })
-                .map(|(key, _)| *key)
-                .collect();
-            if gone.is_empty() {
-                break;
+    /// Drop the folders that a new listing no longer contains, with everything
+    /// below them.
+    fn prune(&mut self, changed: RowKey, garbage: &mut Garbage) {
+        let mut children: HashMap<RowKey, Vec<RowKey>> = HashMap::new();
+        for (&key, folder) in &self.folders {
+            if let Some(parent) = folder.parent {
+                children.entry(parent).or_default().push(key);
             }
-            for key in gone {
-                if let Some(mut folder) = self.folders.remove(&key) {
-                    folder.halt();
-                    garbage.push(Box::new(folder.listing));
-                }
+        }
+        let mut gone = children.remove(&changed).unwrap_or_default();
+        let listing = self.listing(changed);
+        gone.retain(|key| listing.is_none_or(|listing| listing.index_of(*key).is_none()));
+        while let Some(key) = gone.pop() {
+            gone.extend(children.remove(&key).into_iter().flatten());
+            if let Some(mut folder) = self.folders.remove(&key) {
+                folder.halt();
+                garbage.push(Box::new(folder.listing));
             }
         }
         if self.selected.is_some_and(|spot| self.item(spot).is_none()) {

@@ -4,6 +4,9 @@ use std::ffi::OsString;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
+mod file;
+pub use file::ListedFile;
+
 #[cfg(unix)]
 use unix as native;
 #[cfg(windows)]
@@ -51,10 +54,10 @@ pub enum Batch {
     Cancelled,
 }
 
-/// The authority to list one folder the user chose, and the real folders below
-/// it. It remembers the location and which folder was there, and holds nothing
-/// open while idle. A filesystem can give a deleted folder's identity to a new
-/// one.
+/// The authority to list one folder the user chose, and the real folders and
+/// files below it. It remembers the location and which folder was there, and
+/// holds nothing open while idle. A filesystem can give a deleted folder's
+/// identity to a new one.
 pub struct Root {
     path: PathBuf,
     identity: native::Identity,
@@ -64,7 +67,7 @@ impl Root {
     /// Authorize the folder at a location the user explicitly chose. A link at
     /// `path` is followed. Never pass a listed [`Entry::path`]. A volume that
     /// cannot identify its folders is [`io::ErrorKind::Unsupported`]. Run this and
-    /// [`Self::list`] off the input thread, since either can block on a slow or
+    /// the other methods off the input thread, since each can block on a slow or
     /// disconnected drive.
     pub fn open(path: &Path) -> io::Result<Self> {
         let folder = native::open_root(path)?;
@@ -82,6 +85,29 @@ impl Root {
     /// is [`io::ErrorKind::NotADirectory`] instead of a redirect. Another real
     /// folder with the same name is a new observation.
     pub fn list(&self, relative: &Path) -> io::Result<Listing> {
+        let folder = self.descend(relative)?;
+        Ok(Listing {
+            entries: Box::new(native::read(folder, self.path.join(relative))?),
+        })
+    }
+
+    /// Open a regular file the user activated, by the original child names that
+    /// lead to it.
+    ///
+    /// The folders are checked as in [`Self::list`], and the file is opened from
+    /// its open parent. A link, reparse point, folder or special file is
+    /// [`io::ErrorKind::Unsupported`]. Names alone cannot show that a real file
+    /// or folder was exchanged for another before this call.
+    pub fn open_file(&self, relative: &Path) -> io::Result<ListedFile> {
+        let name = relative.file_name().ok_or_else(not_child_names)?;
+        let above = relative.parent().unwrap_or(Path::new(""));
+        let (file, identity) = native::open_file(&self.descend(above)?, name)?;
+        let path = self.path.join(above).join(name);
+        Ok(ListedFile::new(path, file, identity))
+    }
+
+    /// Open a descendant folder, one checked child at a time.
+    fn descend(&self, relative: &Path) -> io::Result<native::Folder> {
         let mut folder = native::open_root(&self.path)?;
         // Check the handle that is used below, not the path.
         if native::identity(&folder)? != self.identity {
@@ -91,17 +117,19 @@ impl Root {
         }
         for component in relative.components() {
             let Component::Normal(name) = component else {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "expected only child names below the root",
-                ));
+                return Err(not_child_names());
             };
             folder = native::open_child(&folder, name)?;
         }
-        Ok(Listing {
-            entries: Box::new(native::read(folder, self.path.join(relative))?),
-        })
+        Ok(folder)
     }
+}
+
+fn not_child_names() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "expected only child names below the root",
+    )
 }
 
 /// An open folder that has not been read to its end. Dropping it closes the

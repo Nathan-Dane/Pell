@@ -8,8 +8,9 @@ use crate::{
     files, modal, surfaces,
 };
 use gpui::{
-    AnyElement, Context, Entity, FocusHandle, KeyDownEvent, KeyUpEvent, Pixels, Role,
-    ScrollStrategy, Stateful, UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
+    AnyElement, Context, Entity, FocusHandle, KeyDownEvent, KeyUpEvent, MouseDownEvent, Pixels,
+    Role, ScrollStrategy, Stateful, Subscription, UniformListScrollHandle, Window, canvas, div,
+    prelude::*, px, uniform_list,
 };
 use pell_design::CONTROL_HEIGHT;
 use pell_views::{
@@ -31,8 +32,24 @@ pub(super) struct TabList {
     /// Slots are never reused, so a press cannot land on a later tab.
     next_slot: usize,
     scroll: UniformListScrollHandle,
-    /// Enter in the filter acts on release. Its repeats must not reach the note.
-    armed: Option<OpenId>,
+    enter: EnterPress,
+    _blur: Subscription,
+}
+
+/// Enter in the filter acts on release, so its repeats cannot reach the note.
+/// Losing focus or pressing the pointer cancels it, even if focus returns.
+#[derive(Default)]
+struct EnterPress(Option<OpenId>);
+
+impl EnterPress {
+    fn cancel(&mut self) {
+        self.0 = None;
+    }
+
+    /// Take the press. It counts only if Enter still means the same tab.
+    fn release(&mut self, target: Option<OpenId>) -> Option<OpenId> {
+        self.0.take().filter(|&id| target == Some(id))
+    }
 }
 
 struct Target {
@@ -65,6 +82,15 @@ impl TabList {
         self.list.row(self.list.lead()?).map(|tab| tab.id)
     }
 
+    /// The tab Enter means now. None while composing, pasting or cutting.
+    fn enter_target(&self, cx: &gpui::App) -> Option<OpenId> {
+        if self.field.read(cx).submittable()? == self.list.query() {
+            self.lead()
+        } else {
+            None
+        }
+    }
+
     fn reveal_lead(&self, strategy: ScrollStrategy) {
         if let Some(lead) = self.list.lead() {
             self.scroll.scroll_to_item(lead, strategy);
@@ -82,7 +108,7 @@ impl TabList {
     }
 
     fn disarm(&mut self) {
-        self.armed = None;
+        self.enter.cancel();
     }
 
     pub(super) fn retire(&self, window: &mut Window, cx: &mut Context<Host>) {
@@ -182,13 +208,16 @@ impl Host {
         let field = cx.new(|cx| TextField::new(model, window, cx));
         cx.subscribe_in(&field, window, Self::tab_filter_event)
             .detach();
+        let focus = field.read(cx).focus().clone();
+        let blur = cx.on_blur(&focus, window, |host, _, _| host.disarm_tab_filter());
         let mut list = TabList {
             list: OpenTabs::default(),
             field,
             targets: HashMap::new(),
             next_slot: first_slot,
             scroll: UniformListScrollHandle::new(),
-            armed: None,
+            enter: EnterPress::default(),
+            _blur: blur,
         };
         list.sync(&self.sessions, cx);
         list.reveal_lead(ScrollStrategy::Center);
@@ -231,7 +260,7 @@ impl Host {
         Some(search.focus(cx))
     }
 
-    /// A release after the window was inactive belongs to another press.
+    /// Forget a held Enter when focus, the pointer or the window interrupts it.
     pub(crate) fn disarm_tab_filter(&mut self) {
         if let Some(search) = self
             .tabs
@@ -266,11 +295,7 @@ impl Host {
                 search.reveal_lead(ScrollStrategy::Nearest);
                 cx.notify();
             }
-            Event::Submit(value) => {
-                let current = emitter.read(cx).submittable() == Some(value.as_str())
-                    && search.list.query() == value;
-                search.armed = search.lead().filter(|_| current);
-            }
+            Event::Submit(_) => search.enter.0 = search.enter_target(cx),
             // The menu handles Escape before the field sees it.
             Event::Escape => {}
         }
@@ -293,12 +318,9 @@ impl Host {
         else {
             return;
         };
-        let armed = search.armed.take();
-        if let Some(id) = armed
-            && search.lead() == armed
-            && window.is_window_active()
-            && search.focus(cx).is_focused(window)
-        {
+        let ready = window.is_window_active() && search.focus(cx).is_focused(window);
+        let target = search.enter_target(cx).filter(|_| ready);
+        if let Some(id) = search.enter.release(target) {
             cx.stop_propagation();
             self.choose_tab(id, window, cx);
         }
@@ -420,6 +442,20 @@ impl Host {
                     ),
             )
         });
+        // Listen on the window because controls hide presses from the card.
+        let host = cx.weak_entity();
+        let presses = canvas(
+            |_, _, _| (),
+            move |_, (), window, _| {
+                window.on_mouse_event(move |_: &MouseDownEvent, phase, _, cx| {
+                    if phase.capture() {
+                        let _ = host.update(cx, |host, _| host.disarm_tab_filter());
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_0();
         let count = search.list.count();
         let room = f32::from(room) - CONTROL_HEIGHT;
         let rows = div()
@@ -430,6 +466,7 @@ impl Host {
             .flex_none()
             .w_full()
             .h(px(list_height(count, room)))
+            .child(presses)
             .child(
                 uniform_list(
                     "open-tab-rows",
@@ -613,6 +650,26 @@ mod tests {
             assert_eq!(empty.step(Stop::Filter, key, false), Some(Stop::Filter));
         }
         assert_eq!(empty.step(Stop::Filter, "tab", true), Some(Stop::Filter));
+    }
+
+    #[test]
+    fn an_interrupted_enter_cannot_choose_a_tab_after_focus_returns() {
+        let [first, second] = std::array::from_fn(|_| OpenId::new());
+        // Hold Enter, press a row, drag off it, then click back in the filter.
+        let mut enter = EnterPress(Some(first));
+        enter.cancel();
+        assert_eq!(enter.release(Some(first)), None);
+
+        // A changed match, composition or pending paste also refuses it for good.
+        for target in [Some(second), None] {
+            let mut enter = EnterPress(Some(first));
+            assert_eq!(enter.release(target), None);
+            assert_eq!(enter.release(Some(first)), None);
+        }
+
+        let mut enter = EnterPress(Some(first));
+        assert_eq!(enter.release(Some(first)), Some(first));
+        assert_eq!(enter.release(Some(first)), None);
     }
 
     #[test]

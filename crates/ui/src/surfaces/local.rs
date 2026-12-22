@@ -5,6 +5,7 @@ use super::{
     blur::{Blur, Output, Primitive},
     color, contour, paint_shadow, recipe,
 };
+use crate::viewport::PaintArea;
 use gpui::{
     App, BorderStyle, Bounds, Corners, Div, LineLayout, ParentElement, Pixels, Point, RenderImage,
     Styled, Window, canvas, div, px, quad, transparent_black,
@@ -118,7 +119,7 @@ impl Coverage {
 }
 
 pub(crate) struct Source {
-    clip: Bounds<Pixels>,
+    clip: PaintArea,
     scale: f32,
     complete: bool,
     ink: Vec<Ink>,
@@ -144,11 +145,11 @@ impl Ink {
 }
 
 impl Source {
-    fn new(clip: Bounds<Pixels>, scale: f32) -> Self {
+    fn new(clip: PaintArea, scale: f32) -> Self {
         Self {
             clip,
             scale,
-            complete: !clip.is_empty(),
+            complete: !clip.bounds.is_empty(),
             ink: Vec::new(),
         }
     }
@@ -178,7 +179,7 @@ impl Source {
 }
 
 impl Layer {
-    pub(crate) fn record(&self, clip: Bounds<Pixels>, scale: f32) -> Option<Source> {
+    pub(crate) fn record(&self, clip: PaintArea, scale: f32) -> Option<Source> {
         self.0.as_ref().map(|_| Source::new(clip, scale))
     }
 
@@ -400,7 +401,12 @@ mod tests {
 
     fn source() -> Source {
         Source::new(
-            Bounds::new(point(px(10.), px(12.)), size(px(100.), px(80.))),
+            PaintArea::new(
+                Bounds::new(point(px(10.), px(12.)), size(px(100.), px(80.))),
+                px(0.),
+                px(0.),
+                2.,
+            ),
             2.,
         )
     }
@@ -417,7 +423,7 @@ mod tests {
 
         let mut partial = source();
         for _ in 0..513 {
-            partial.rect(partial.clip, 0, 1.);
+            partial.rect(partial.clip.bounds, 0, 1.);
         }
         assert_eq!(partial.ink.len(), 512);
         let mut coverage = Coverage::Pending;
@@ -429,10 +435,10 @@ mod tests {
     fn source_keeps_paint_order_and_shares_an_existing_row() {
         let mut source = source();
         let row = Arc::new(LineLayout::default());
-        let origin = source.clip.origin;
-        source.rect(source.clip, 0xff0000, 1.);
+        let origin = source.clip.bounds.origin;
+        source.rect(source.clip.bounds, 0xff0000, 1.);
         source.line(origin, px(24.), &row, 0);
-        source.rect(source.clip, 0x112233, 0.7);
+        source.rect(source.clip.bounds, 0x112233, 0.7);
         let [
             Ink::Rect(_, selection),
             Ink::Line(start, height, line, _),

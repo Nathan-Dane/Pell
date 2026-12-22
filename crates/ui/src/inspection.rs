@@ -287,7 +287,7 @@ impl Host {
                         .pb_2()
                         .text_size(px(pell_design::LABEL_SIZE))
                         .text_color(rgb(p.quiet))
-                        .child(gpui::text!(label)),
+                        .child(viewport::listing_text(gpui::text!(label))),
                 )
             })
             .child(
@@ -296,7 +296,7 @@ impl Host {
                     .when(hex, |el| el.font_family(HEX_FONT))
                     .whitespace_nowrap()
                     .line_height(px(pell_design::SOURCE_LINE_HEIGHT))
-                    .child(gpui::text!(body)),
+                    .child(viewport::listing_text(gpui::text!(body))),
             );
         mount(
             listing

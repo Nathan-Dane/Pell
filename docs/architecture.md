@@ -486,8 +486,8 @@ The kit filters glyph coverage and solid fills over the theme’s paper color.
 This approximates the unseen window background under ink without sampling
 the screen. Blank areas use Design’s protected translucent island tint.
 Missing, partial, replayed or over-budget input uses opaque faces. Only the
-full-opacity desktop text path participates. Menus, dialog cards and caption
-masks stay opaque. The gallery and other platforms keep an opaque window.
+full-opacity desktop text path participates. Menus, dialog cards and Windows
+caption masks stay opaque. The gallery and other platforms keep an opaque window.
 
 Run `cargo run --locked -p pell-gallery -- --source` and switch to Note.
 At minimum window size, toggle one task and use the keyboard to undo it.
@@ -536,9 +536,12 @@ bytes, history and command validation in the existing session layers.
 
 ### Native caption overlays
 
-The kit mounts every renderer across its pane. Only stationary controls and
-caret clearance use native exclusions. macOS keeps its traffic lights. On
-Windows the platform asks AppWindow to extend the client and draws no buttons.
+The kit mounts every renderer across its pane. On macOS a transparent hit
+shield leaves the root tint continuous behind the traffic lights. Editor
+paint, local filtering and inspection text use disjoint regions below and
+beside the buttons. The gallery Note page clips both task hits and paint
+below the caption when the page overlaps it. Scroll geometry stays unchanged.
+On Windows the platform asks AppWindow to extend the client and draws no buttons.
 The system manages their size, tracking and actions. The native window title
 remains available to assistive technology even with the title strip hidden.
 

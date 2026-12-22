@@ -5,7 +5,8 @@ existing file. The gallery is a separate app for trying controls with sample
 data. Its examples do not describe what is stored on your computer.
 
 On macOS, the desktop window shows a faint tint of what's behind it.
-macOS controls the blur strength. Turn on **Reduce transparency** or
+The same tint continues behind the window buttons. Scrolling text stays
+clear of them. macOS controls the blur strength. Turn on **Reduce transparency** or
 **Increase contrast** in Accessibility → Display to make the window opaque.
 Allow about a second for a change to appear. In the editable text view, text
 and selections scrolling behind the tabs, history buttons and status can show

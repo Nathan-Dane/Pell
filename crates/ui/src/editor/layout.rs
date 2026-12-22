@@ -754,8 +754,18 @@ impl Layout {
                 bounds: self.bounds,
             }),
             |window| {
-                let mut source = layer.record(window.content_mask().bounds, window.scale_factor());
-                self.paint_live(input, active, &mut source, window, cx);
+                let area = viewport::PaintArea::current(window);
+                // Record one ordered stream. The local filter uses the same
+                // two regions, even if a glyph straddles the caption edge.
+                let mut source = layer.record(area, window.scale_factor());
+                let mut record = Some(&mut source);
+                area.paint(window, |window| {
+                    if let Some(target) = record.take() {
+                        self.paint_live(input, active, target, window, cx);
+                    } else {
+                        self.paint_live(input, active, &mut None, window, cx);
+                    }
+                });
                 source
             },
         )
@@ -855,7 +865,10 @@ impl Layout {
         cx: &mut App,
     ) {
         let shift = point(px(0.), clearance);
-        if let Some((font_size, run)) = &self.hint {
+        let bottom = window.content_mask().bounds.bottom();
+        if let Some((font_size, run)) = &self.hint
+            && self.origin(0).y + clearance < bottom
+        {
             let line = window.text_system().shape_line(
                 START_WRITING.into(),
                 *font_size,
@@ -870,8 +883,12 @@ impl Layout {
                 .expect("paint blank editor hint");
         }
         for i in self.paint_rows(clearance) {
-            let row = self.rows.at(i);
             let origin = self.origin(i) + shift;
+            // The second mask only needs the few rows beside the buttons.
+            if origin.y >= bottom {
+                break;
+            }
+            let row = self.rows.at(i);
             if let Some(source) = source.as_deref_mut() {
                 source.line(origin, self.height, row.line, self.palette.ink);
             }
@@ -896,8 +913,10 @@ impl Layout {
         );
         let bounds = self.bounds.intersect(&shifted);
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            self.paint_text(self.paint_clearance, None, window, cx);
-            self.paint_scroll_thumb(None, window);
+            viewport::PaintArea::current(window).paint(window, |window| {
+                self.paint_text(self.paint_clearance, None, window, cx);
+                self.paint_scroll_thumb(None, window);
+            });
         });
     }
 }

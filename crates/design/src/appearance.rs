@@ -319,8 +319,8 @@ impl Theme {
             // scroll thumb legible over black and dark islands raised over
             // white. The native compositor controls the window blur radius.
             recipe.fill = match self.scheme {
-                Light => Color::new(0xfcfdff, 0.925),
-                Dark => Color::new(0x161b27, 0.90),
+                Light => Color::new(0xfdfdfe, 0.925),
+                Dark => Color::new(0x16191e, 0.90),
             };
             return recipe;
         }

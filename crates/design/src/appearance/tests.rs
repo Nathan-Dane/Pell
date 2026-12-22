@@ -677,8 +677,8 @@ fn live_blur_keeps_geometry_and_respects_high_contrast_without_a_bound() {
 #[test]
 fn native_window_tints_are_independent_of_local_filter_strength() {
     for (scheme, tint) in [
-        (ColorScheme::Light, Color::new(0xfcfdff, 0.925)),
-        (ColorScheme::Dark, Color::new(0x161b27, 0.90)),
+        (ColorScheme::Light, Color::new(0xfdfdfe, 0.925)),
+        (ColorScheme::Dark, Color::new(0x16191e, 0.90)),
     ] {
         let theme = Theme {
             scheme,

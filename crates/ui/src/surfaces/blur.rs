@@ -51,7 +51,7 @@ impl Blur {
     pub(crate) fn render<'a>(
         &mut self,
         island: Bounds<Pixels>,
-        viewport: Bounds<Pixels>,
+        viewport: crate::viewport::PaintArea,
         scale: f32,
         paper: u32,
         fill: Color,
@@ -71,12 +71,13 @@ impl Blur {
         }
         let Some(mut grid) = Grid::new(
             island.map(f32::from),
-            viewport.map(f32::from),
+            viewport.bounds.map(f32::from),
             paper,
             backdrop.blur,
         ) else {
             return Output::Opaque;
         };
+        grid.clip_caption(viewport);
         if grid.clip.is_empty() {
             return Output::Clear;
         }
@@ -170,6 +171,7 @@ struct Grid {
     x: Axis,
     y: Axis,
     clip: Bounds<f32>,
+    regions: [Bounds<f32>; 2],
     pixels: Vec<Rgb>,
     remaining: usize,
     touched: bool,
@@ -190,23 +192,41 @@ impl Grid {
             point(x.start, y.start),
             size(x.step * x.padded() as f32, y.step * y.padded() as f32),
         );
+        let clip = padded.intersect(&viewport);
         Some(Self {
             x,
             y,
-            clip: padded.intersect(&viewport),
+            clip,
+            regions: [clip, Bounds::default()],
             pixels: vec![channels(paper); cells],
             remaining: 64_000,
             touched: false,
         })
     }
 
-    fn cost(&self, bounds: Bounds<f32>) -> usize {
-        let part = self.clip.intersect(&bounds);
-        if part.is_empty() {
-            return 0;
+    fn clip_caption(&mut self, viewport: crate::viewport::PaintArea) {
+        // Keep a single paint pass unless this padded tile actually
+        // reaches the excluded corner.
+        let [below, beside] = viewport.regions;
+        if self.clip.top() < f32::from(below.top())
+            && (beside.is_empty() || self.clip.left() < f32::from(beside.left()))
+        {
+            self.regions = viewport
+                .regions
+                .map(|region| self.clip.intersect(&region.map(f32::from)));
         }
-        self.x.cells(part.left(), part.right()).len()
-            * self.y.cells(part.top(), part.bottom()).len()
+    }
+
+    fn cost(&self, bounds: Bounds<f32>) -> usize {
+        self.regions
+            .iter()
+            .map(|region| region.intersect(&bounds))
+            .filter(|part| !part.is_empty())
+            .map(|part| {
+                self.x.cells(part.left(), part.right()).len()
+                    * self.y.cells(part.top(), part.bottom()).len()
+            })
+            .sum()
     }
 
     fn rect(&mut self, bounds: Bounds<f32>, color: Color) -> Option<()> {
@@ -224,7 +244,19 @@ impl Grid {
         bounds: Bounds<f32>,
         sample: impl Fn(Bounds<f32>) -> (Rgb, f32),
     ) -> Option<()> {
-        let bounds = self.clip.intersect(&bounds);
+        for region in self.regions {
+            if region.intersects(&bounds) {
+                self.paint_part(region.intersect(&bounds), &sample)?;
+            }
+        }
+        Some(())
+    }
+
+    fn paint_part(
+        &mut self,
+        bounds: Bounds<f32>,
+        sample: &impl Fn(Bounds<f32>) -> (Rgb, f32),
+    ) -> Option<()> {
         if bounds.is_empty() {
             return Some(());
         }

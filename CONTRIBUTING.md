@@ -160,7 +160,12 @@ between reads. These checks cannot detect every concurrent edit.
 On macOS put a high-contrast pattern behind the desktop window. Compare light
 and dark appearances. The background should look softly tinted, with no sharp
 detail from the pattern. macOS determines the blur strength. Scroll text
-behind the traffic lights and menus. It should stay hidden there. In the
+behind the traffic lights and menus. It should stay hidden there. Check for
+one continuous tint behind the window buttons, including over a bright
+backdrop. Scroll a selection and a read-only listing past that corner. Check
+the adjacent text for a doubled seam, try the native buttons and drag the
+window. In gallery Note, scroll a task into the caption band and check that
+clicking its previous position cannot toggle it while hidden. In the
 editable text view, scroll a selection, ordinary text and emoji under the
 header, history and status. Look for soft color moving with the ink and sharp
 controls above it. Check blank paper, the typing hint, marked text and caret.

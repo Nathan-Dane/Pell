@@ -85,3 +85,19 @@ fn reject_invalid_sizes_and_excessive_filter_or_paint_work() {
     grid.remaining = 1;
     assert!(grid.rect(view, BLACK).is_none());
 }
+
+#[test]
+fn traffic_light_exclusion_also_clips_the_island_halo() {
+    let viewport = rect(0., 0., 400., 200.);
+    let area =
+        crate::viewport::PaintArea::new(viewport.map(gpui::px), gpui::px(88.), gpui::px(48.), 2.);
+    let mut grid = Grid::new(rect(92., 8., 80., 40.), viewport, 0xffffff, 16.8).expect("island");
+    grid.clip_caption(area);
+    let hidden = rect(70., 20., 18., 28.);
+    assert_eq!(grid.cost(hidden), 0);
+    grid.rect(hidden, BLACK).expect("hidden");
+    assert!(!grid.touched);
+    grid.rect(rect(88., 20., 8., 8.), BLACK).expect("beside");
+    assert!(grid.touched);
+    assert!(grid.cost(rect(70., 48., 8., 8.)) > 0);
+}

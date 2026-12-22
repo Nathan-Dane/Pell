@@ -322,7 +322,9 @@ pub(super) fn window(
         );
     }
     root.child(
-        surfaces::paint(div(), surfaces::recipe(p, SurfaceRole::Window))
+        // Native buttons share the window tint. Scrollers exclude this area
+        // from their paint, while the transparent hit shield remains stationary.
+        div()
             .absolute()
             .top_0()
             .left_0()

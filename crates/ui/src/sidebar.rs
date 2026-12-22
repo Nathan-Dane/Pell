@@ -31,6 +31,7 @@ use pell_views::{
     window::browser::Browser,
 };
 
+mod lines;
 mod popup;
 mod resize;
 mod tree;

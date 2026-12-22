@@ -216,6 +216,22 @@ of the same name. Pointing at a row should show its full path. A screen reader
 should read the name, the path and which row is chosen, and report each button as
 expanded only while its list is open.
 
+Name a folder with several long Hebrew words, such as ראשון שני שלישי רביעי חמישי
+שישי שביעי שמיני תשיעי אחרון, and put another long Hebrew name inside it. Browse the
+inner one and open **Browse folders…** from both buttons in windows 430, 740 and
+1080 px wide. Open the options of each folder too. ראשון should be on the first line
+and אחרון on the last, with each line read from right to left. Repeat with one long
+Hebrew word, with vowel points and with Arabic. Then mix Hebrew, English, numbers
+and brackets, starting once with each language. The lines should follow the name's
+order, and a number should stay beside the same words as in a single line. A screen
+reader should read each name once and in one piece.
+
+Give both folders names of 235 to 240 letters and make the window 400 px high. Open
+**Browse folders…** and press End. **Open folder…** should show whole, with the same
+space below it as in a menu that fits. Home should return to the title and the space
+above it. Up and Down should bring each row into view, and Escape should return the
+focus to the button. Enter on **Open folder…** should open the system's picker.
+
 Dock Files at 420 px, open a few folders, search, scroll and focus a row. Choose
 **Full sidebar** from **Sort and browse**. It should come second, between
 **Browse folders…** and the line above **Sort by**, with corners that point

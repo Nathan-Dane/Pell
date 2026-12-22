@@ -278,6 +278,10 @@ control or tree it opened from. It closes when the window changes size, when its
 folder leaves the tree, when the location changes under its list of folders or
 when another surface takes over.
 
+`sidebar::lines` divides a long folder name into lines in reading order, for both
+measuring and painting. Each line keeps the direction of the whole name.
+Assistive technology still gets the name in one piece.
+
 `sidebar::resize` changes the saved width of a dock or a sheet by drag, key or
 accessibility action. Each request starts from the visible edge and is saved
 within Design's limits, even if this window cannot show it. Narrowing the window

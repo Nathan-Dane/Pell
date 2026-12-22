@@ -267,15 +267,17 @@ its own tests fill.
 6. [Its menus](../crates/ui/src/sidebar/popup.rs) list Sort and browse, the folders
    to browse and a folder's options. If a menu stays open too long, start at
    `settle_popup`. If a shortcut acts behind one, start at `reaches_window`. If its
-   rows, rule or caption are misplaced, start at `layout`, or at `wrapped_lines`
-   when a long folder name wraps in a caption or a row. A press that reaches the
-   wrong row starts at `Target` in [modal](../crates/ui/src/modal.rs). If the
-   folder's name above the search is missing, start at `location_parts` in
-   [sidebar](../crates/ui/src/sidebar.rs).
+   rows, rule or caption are misplaced, start at `layout`. If the focused item is
+   cut off in a low window, start at `resting`. If a long folder name breaks or
+   reads wrongly, start at `wrap` in [its lines](../crates/ui/src/sidebar/lines.rs).
+   A press that reaches the wrong row starts at `Target` in
+   [modal](../crates/ui/src/modal.rs). If the folder's name above the search is
+   missing, start at `location_parts` in [sidebar](../crates/ui/src/sidebar.rs).
 
 Run `cargo test --locked -p pell-ui --lib sidebar::tree` for rows, messages, focus and
 the search over real folders, and `cargo test --locked -p pell-ui --lib sidebar::popup`
-for menu items and keys. `cargo test --locked -p pell-ui --lib sidebar::tests` covers
+for menu items and keys. `cargo test --locked -p pell-ui --lib sidebar::lines` covers
+long names in either direction, and `cargo test --locked -p pell-ui --lib sidebar::tests`
 the name above the search. Follow the manual steps in
 [Contributing](../CONTRIBUTING.md) for focus and scrolling in a window.
 

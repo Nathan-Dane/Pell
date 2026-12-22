@@ -1,6 +1,6 @@
 //! The menus that open from the sidebar's own controls: sorting and browsing,
 //! and a folder's options. They list only what works now.
-use super::{BROWSE, CONTROLS, FIRST_ITEM, Mode, SORT, Sidebar, control_id};
+use super::{BROWSE, CONTROLS, FIRST_ITEM, Mode, SORT, Sidebar, control_id, lines};
 use crate::{
     Host, Palette,
     controls::{self, MENU_LINE_HEIGHT},
@@ -12,7 +12,7 @@ use crate::{
 };
 use gpui::{
     Context, Div, FocusHandle, FontWeight, KeyDownEvent, Pixels, Role, ScrollHandle, SharedString,
-    Size, Stateful, TextRun, Toggled, Window, WindowTextSystem, div, point, prelude::*, px, rgb,
+    Size, Stateful, Toggled, Window, div, point, prelude::*, px, rgb,
 };
 use pell_design::{
     CONTROL_HEIGHT, LABEL_SIZE,
@@ -256,22 +256,20 @@ fn caption_width(menu: f32) -> f32 {
     (menu - 2. * (MENU_INSET + CAPTION_INDENT)).max(0.)
 }
 
-/// The lines a caption or name wraps to. This shapes the text as painting does,
-/// with the same fonts, so a word too long for a line breaks at the same letter.
-fn wrapped_lines(
-    text: &WindowTextSystem,
-    name: SharedString,
-    size: f32,
-    run: TextRun,
-    width: f32,
-) -> usize {
-    text.shape_text(name, px(size), &[run], Some(px(width)), None)
-        .map_or(1, |lines| {
-            lines
-                .iter()
-                .map(|line| line.wrap_boundaries().len() + 1)
-                .sum()
-        })
+/// The part of the menu that an item is, and how far down the menu to be for it.
+/// The first and last items take the menu to its ends, with the space there.
+/// Another only has to be in view.
+fn resting(parts: &[Part], item: usize, limit: f32) -> Option<(usize, Option<f32>)> {
+    let items = parts.iter().enumerate();
+    let mut items = items.filter(|(_, part)| matches!(part, Part::Item(_)));
+    let (part, _) = items.nth(item)?;
+    Some(if items.next().is_none() {
+        (part, Some(limit))
+    } else if item == 0 {
+        (0, Some(0.))
+    } else {
+        (part, None)
+    })
 }
 
 /// The height of a caption with this many lines. Further lines have the height
@@ -404,10 +402,14 @@ impl Popup {
 
     /// Bring an item into view if the menu is taller than the window.
     fn reveal(&self, item: usize) {
-        let items = self.kind.parts().iter().enumerate();
-        let mut items = items.filter(|(_, part)| matches!(part, Part::Item(_)));
-        if let Some((part, _)) = items.nth(item) {
-            self.scroll.scroll_to_item(part);
+        let limit = self.scroll.max_offset().y.into();
+        let Some((part, top)) = resting(self.kind.parts(), item, limit) else {
+            return;
+        };
+        // This also replaces an earlier request that was not painted yet.
+        self.scroll.scroll_to_item(part);
+        if let Some(top) = top {
+            self.scroll.set_offset(point(px(0.), px(-top)));
         }
     }
 
@@ -651,24 +653,30 @@ impl Host {
         // Layout rounds the caption's width and line height to device pixels.
         let wrap = window.pixel_snap(px(caption_width(space.width)));
         let text = window.text_system();
-        let lines = wrapped_lines(text, caption.clone(), CAPTION_SIZE, run, wrap.into());
-        let painted = window.pixel_snap(px(CAPTION_LINE)).into();
-        let tall = caption_height(lines, painted);
+        let caption_lines = lines::wrap(text, &caption, CAPTION_SIZE, &run, wrap.into());
+        let caption_line = window.pixel_snap(px(CAPTION_LINE));
+        let painted = caption_line.into();
+        let tall = caption_height(caption_lines.len(), painted);
         let name_width = window.pixel_snap(px(name_width(space.width)));
-        let name_line: f32 = window.pixel_snap(px(MENU_LINE_HEIGHT)).into();
-        let rows: Vec<f32> = places
-            .iter()
+        let name_line = window.pixel_snap(px(MENU_LINE_HEIGHT));
+        let places: Vec<Option<(Place, Vec<SharedString>)>> = places
+            .into_iter()
             .map(|place| {
-                let Some(place) = place else {
-                    return row;
-                };
-                let name = SharedString::from(place.location.label.clone());
+                let place = place?;
+                let name = &place.location.label;
                 let mut run = window.text_style().to_run(name.len());
                 if place.current {
                     run.font.weight = FontWeight::SEMIBOLD;
                 }
-                let lines = wrapped_lines(text, name, LABEL_SIZE, run, name_width.into());
-                place_height(lines, name_line, row)
+                let lines = lines::wrap(text, name, LABEL_SIZE, &run, name_width.into());
+                Some((place, lines))
+            })
+            .collect();
+        let rows: Vec<f32> = places
+            .iter()
+            .map(|place| match place {
+                Some((_, lines)) => place_height(lines.len(), name_line.into(), row),
+                None => row,
             })
             .collect();
         let tall = fit_caption(parts, &rows, tall, painted, space.max_height);
@@ -700,18 +708,23 @@ impl Host {
                     .h(px(area.height))
                     .overflow_y_scroll()
                     .track_scroll(&scroll)
-                    .whitespace_normal()
                     .text_size(px(CAPTION_SIZE))
-                    .line_height(px(CAPTION_LINE))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(p.theme.files_secondary().rgb))
-                    .child(gpui::text!(id = "files-popup-name", caption.clone()))
+                    .child(
+                        lines::stack(caption_lines.clone(), caption_line)
+                            .id("files-popup-name")
+                            .role(Role::Label)
+                            .aria_value(caption.clone()),
+                    )
                     .into_any_element(),
                 Part::Item(item) => {
                     let row = match places.next().flatten() {
-                        Some(place) => self
-                            .popup_place(*item, place, name_width, slot, menu, cx)
-                            .h(px(area.height)),
+                        Some((place, lines)) => {
+                            let name = lines::stack(lines, name_line).flex_none().w(name_width);
+                            self.popup_place(*item, place, name, slot, menu, cx)
+                                .h(px(area.height))
+                        }
                         None => self.popup_item(*item, slot, menu, cx),
                     };
                     slot += 1;
@@ -769,12 +782,13 @@ impl Host {
         self.popup_action(row, item, slot, &focus, cx)
     }
 
-    /// A folder to browse. Its path tells it from another with the same name.
+    /// A folder to browse, with the lines of its name. Its path tells it from
+    /// another with the same name.
     fn popup_place(
         &mut self,
         item: Item,
         place: Place,
-        width: Pixels,
+        lines: Div,
         slot: usize,
         menu: controls::MenuStyle,
         cx: &Context<Self>,
@@ -795,16 +809,11 @@ impl Host {
             .justify_start()
             .role(Role::MenuItemRadio)
             .aria_toggled(toggled)
-            .aria_label(name.clone())
+            .aria_label(name)
             .aria_description(path)
             .tooltip(move |_, cx| cx.new(|_| Hint(p, hint.clone())).into())
             .child(item.glyph().element(ICON, ink))
-            .child(
-                div()
-                    .flex_none()
-                    .w(width)
-                    .child(gpui::Text::new_inaccessible(name)),
-            );
+            .child(lines);
         self.popup_action(row, item, slot, &focus, cx)
     }
 
@@ -826,7 +835,7 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{NoopTextSystem, TextSystem};
+    use gpui::{NoopTextSystem, TextSystem, WindowTextSystem};
     use pell_design::appearance::{COARSE_MENU_ROW_HEIGHT, MENU_ROW_HEIGHT};
     use std::sync::Arc;
 
@@ -1031,13 +1040,25 @@ mod tests {
     }
 
     #[test]
+    fn the_first_and_last_items_show_the_ends_of_a_menu() {
+        // The menu can move 71 px, 5 of them below Open folder….
+        assert_eq!(resting(NESTED, 0, 71.), Some((0, Some(0.))));
+        assert_eq!(resting(NESTED, 1, 71.), Some((2, None)));
+        assert_eq!(resting(NESTED, 2, 71.), Some((4, Some(71.))));
+        assert_eq!(resting(NESTED, 3, 71.), None);
+        assert_eq!(resting(PICKED, 1, 71.), Some((3, Some(71.))));
+        // The only item is the last. It has to be in view.
+        assert_eq!(resting(FOLDER, 0, 9.), Some((1, Some(9.))));
+    }
+
+    #[test]
     fn a_long_folder_name_wraps_between_words_and_inside_one() {
         let fonts = Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new())));
         let text = WindowTextSystem::new(fonts);
         // Every letter here is 7.2 px wide, and an emoji twice that.
         let lines = |name: &str, width| {
             let run = gpui::TextStyle::default().to_run(name.len());
-            wrapped_lines(&text, name.to_owned().into(), CAPTION_SIZE, run, width)
+            lines::wrap(&text, name, CAPTION_SIZE, &run, width).len()
         };
         let width = caption_width(294.);
         assert_eq!(width, 266.);

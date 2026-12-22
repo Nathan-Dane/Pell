@@ -14,7 +14,7 @@ use layout::{Layout, Measured, RowMetrics};
 use native::Native;
 use pell_views::presentation::{
     Affinity, Anchor, Direction, Presenter, Selection, SourceCapture, SourceChange, SourceCommand,
-    SourceInput, Zoom, source_rows,
+    SourceInput, Zoom, files::labels, source_rows,
 };
 use std::{cell::LazyCell, rc::Rc};
 
@@ -197,6 +197,7 @@ impl Editor {
             || presenter.source_input().expect("active source"),
             |full| RowMetrics::measure(full, window),
         );
+        let blank = rows.is_blank(&input);
         // The parent publishes synthetic children after canvas prepaint.
         let measured = value.as_ref().map(|_| Rc::new(std::cell::OnceCell::new()));
         let access = measured.clone();
@@ -275,6 +276,9 @@ impl Editor {
             .track(div().id("sample-editor"), &self.focus, cx)
             .role(Role::MultilineTextInput)
             .aria_label(label)
+            .when(blank, |editor| {
+                editor.aria_placeholder(labels::START_WRITING)
+            })
             .when_some(value.zip(access), |editor, (value, access)| {
                 editor
                     .aria_value(value.clone())

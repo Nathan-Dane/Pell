@@ -1,6 +1,6 @@
 //! The renderer owns the entire clipped client and its own scrolling.
 //! Siblings added after mounting are stationary, never children of the scroller.
-use gpui::{Div, Pixels, Stateful, div, prelude::*, px};
+use gpui::{Bounds, Div, Pixels, Stateful, Window, div, fill, point, prelude::*, px, rgb, size};
 use pell_design::placement;
 pub(super) use pell_design::placement::CLEAR;
 
@@ -37,6 +37,34 @@ impl Insets {
         logical.clear_top(obstruction.into());
         *self = logical.into();
     }
+}
+
+pub(super) const SCROLL_THUMB_WIDTH: Pixels = px(3.);
+pub(super) const SCROLL_THUMB_INSET: Pixels = px(2.);
+
+/// Where the visible page sits in the full content, scaled to the track.
+/// `scrolled` is the distance from the start of the content.
+pub(super) fn scroll_thumb(
+    track: Bounds<Pixels>,
+    page: Pixels,
+    overflow: Pixels,
+    scrolled: Pixels,
+) -> Option<Bounds<Pixels>> {
+    let length = track.size.height;
+    if overflow <= px(0.) || page <= px(0.) || length <= px(0.) {
+        return None;
+    }
+    let height = (length * (page / (page + overflow))).clamp(px(12.).min(length), length);
+    let top = (length - height) * (scrolled / overflow).clamp(0., 1.);
+    Some(Bounds::new(
+        track.origin + point(px(0.), top),
+        size(track.size.width, height),
+    ))
+}
+
+/// Position only. It takes no pointer input, focus or accessible node.
+pub(super) fn paint_scroll_thumb(thumb: Bounds<Pixels>, quiet: u32, window: &mut Window) {
+    window.paint_quad(fill(thumb, rgb(quiet).opacity(0.5)));
 }
 
 pub(super) fn mount(root: Stateful<Div>, renderer: impl IntoElement) -> Stateful<Div> {

@@ -216,6 +216,7 @@ pub mod file {
         }
     }
     pub const NEW_NOTE: &str = "New note";
+    pub const START_WRITING: &str = "Start writing…";
     pub const RECOVER_DRAFTS: &str = "Unsaved tabs";
     pub const OUTLINE: &str = "Outline";
     pub const MORE: &str = "More";

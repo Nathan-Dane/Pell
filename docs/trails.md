@@ -215,6 +215,13 @@ and handles input. Platform supplies native capabilities.
 3. Check [drag](../crates/ui/src/editor/drag.rs) and native callbacks before
    repaint. For long-line Undo inspect [Windows layout retention](../crates/ui/src/editor/layout/retention.rs).
    Reuse can avoid reshaping a known line. A new line can still be expensive.
+4. The blank editor hint is painted from `Layout::hint` at the first row and
+   reported as the accessible placeholder. It must never enter the source
+   projection or the rows. `scroll_thumb` in [viewport](../crates/ui/src/viewport.rs)
+   places the position bar for the editor and File details. Run
+   `cargo test --locked -p pell-ui --lib hint_marks`, then use the
+   `scroll_thumb` and `scroll_cue` filters. By hand, compose and cancel
+   in a blank note and compare the hint with the first typed character.
 
 Run `cargo test --locked -p pell-ui --lib editor::layout` or filter on
 `native_endpoints_match_projected_ranges`. Check focus, screen reader names,

@@ -211,38 +211,50 @@ choosing its recipient. Actions matches the generation and original owner,
 then Views checks the receipt against that session. Inspection pages use
 their own tickets. The native kit owns focus, scroll and notice placement.
 
-The overflow menu and the Files sidebar each keep their own live list. A list
-holds its filter, sections, scroll positions and one focus target per open
-identity or recent path. The menu retires its list when it closes. The
-sidebar's list lasts as long as the window, so hiding it or visiting another
-menu keeps its filter and place. Mounting never replaces a list that is already
-there. Row slots are never reused in a window, and only a press on a list's own
-rows is cancelled when that list changes. A menu or sheet returns lost focus to
-the filter. A dock does so only for its own row or control, so a visible list
-never takes focus from the text. A row's tooltip and keyboard hint keep only its
-identity and look up the path each time they draw. Its accessible description
-uses the path that `OpenTabs` or `RecentFiles` prepares when a document changes.
-The last input decides which hint can show. A keyboard hint belongs to one focus
-move and one form of the surface, and only a visible row can paint it. It fits on
-one side of the row's painted bounds, measured in device pixels, and splits a
-longer path into pages, so only the lines on screen are shaped. Losing the
-active window ends it without waiting for a frame.
-`viewport::list_cue` paints the
-scroll position in the surface's inset, outside the rows and without input. The
-splitter's target and focus line start past it, so pressing the bar never resizes.
+The header menus show one live list at a time: open tabs, recent files or
+unsaved tabs. `Page::List` names it, and the list stays under the menu that led
+to it. Each visit starts a new list with an empty filter, its own scroll
+position and one focus target per open identity or recent path. The menu retires
+it when it closes. Row slots are never reused in a window, and only a press on
+the list's own rows is cancelled when that list changes. The menu returns lost
+focus to the filter. A row's tooltip and keyboard hint keep only its identity
+and look up the path each time they draw. Its accessible description uses the
+path that `OpenTabs` or `RecentFiles` prepares when a document changes. The last
+input decides which hint can show. A keyboard hint belongs to one focus move and
+one menu page, and only a visible row can paint it. It fits on one side of the
+row's painted bounds, measured in device pixels, and splits a longer path into
+pages, so only the lines on screen are shaped. Losing the active window ends it
+without waiting for a frame. `viewport::list_cue` paints the scroll position in
+the surface's inset, outside the rows and without input. The sidebar's splitter
+starts past it, so pressing the bar never resizes.
 
 The UI's `sidebar` module owns whether Files is hidden, docked or a sheet.
 Design's `placement::browser` decides which form fits and places the panel, its
-edge and the document pane together. Design's `Space` surface role supplies the
-color, edge and shadow. An empty window draws no sidebar and leaves its form,
-width and list for the next document. Every change of form
-starts a new epoch, which retires pointer presses and held keys from the
-previous one. New, Open and row choices run the same host actions as the
-menus. A docked sidebar behind a menu or decision only paints, so the document
-does not move. A sheet makes the document inert like a menu does. Save
-conflicts, decisions and native pickers replace it. A finished Open cannot
-take focus from either form. Dismissing a sheet returns to the button that
-opened it, or to the document after a menu route.
+edge and the document pane together, then everything inside the panel. Design's
+`Space` surface role supplies the color, edge and shadow. An empty window draws
+no sidebar and leaves its form, width, search and place for the next document.
+Every change of form starts a new epoch, which retires pointer presses, held
+keys and the open menu from the previous one. A docked sidebar behind a menu or
+decision only paints, so the document does not move. A sheet makes the document
+inert like a menu does. Save conflicts, decisions and native file pickers
+replace it. A finished Open cannot take focus from either form. A sheet returns
+lost focus to its search. A dock does so only for its own controls, so it never
+takes focus from the text. Dismissing a sheet returns to the Files button.
+
+`sidebar::tree` draws the window's [Browser](#one-browser-per-window) and passes
+on keys, presses and accessibility actions. It keeps only the search field, one
+focus handle for the whole tree and the scroll position. Files, links and
+unavailable items are drawn without an action. It runs every job on a background
+worker and delivers every reply. The search field and the browser's filter stay
+the same text, including when a new location empties the filter. A keyboard
+move, a row that moved or a new number of visible rows brings the focused row
+into view. Other redraws leave the scroll position alone.
+
+`sidebar::popup` owns the two menus inside Files, for sorting and browsing and
+for one folder. An open one takes input from everything behind it, including
+window and document shortcuts, and returns focus to the control or tree it
+opened from. It closes when the window changes size, when its folder leaves the
+tree or when another surface takes over.
 
 `sidebar::resize` changes the saved width of a dock or a sheet by drag, key or
 accessibility action. Each request starts from the visible edge and is saved
@@ -310,8 +322,9 @@ captured revision and decision.
 ## Folder browsing
 
 Storage reads folders, Actions hides how, and Views owns what a window shows.
-The desktop does not draw this tree or open files from it yet. Actions can read a
-listed file, but no tab, Save or other write accepts one.
+The desktop's Files sidebar draws this tree and lists folders, but does not open
+files from it. Actions can read a listed file. No tab, Save or other write accepts
+one, and nothing in the desktop asks for it.
 `Tree` in Views' `shell` module is separate. It filters rows supplied by its own
 tests and never reads a folder.
 

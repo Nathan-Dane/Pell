@@ -231,9 +231,10 @@ scroll position in the surface's inset, outside the rows and without input. The
 splitter's target and focus line start past it, so pressing the bar never resizes.
 
 The UI's `sidebar` module owns whether Files is hidden, docked or a sheet.
-Design's `placement::sidebar` decides which form fits and its `Space` surface
-role supplies the color, edge and shadow. An empty window draws no sidebar and
-leaves its form, width and list for the next document. Every change of form
+Design's `placement::browser` decides which form fits and places the panel, its
+edge and the document pane together. Design's `Space` surface role supplies the
+color, edge and shadow. An empty window draws no sidebar and leaves its form,
+width and list for the next document. Every change of form
 starts a new epoch, which retires pointer presses and held keys from the
 previous one. New, Open and row choices run the same host actions as the
 menus. A docked sidebar behind a menu or decision only paints, so the document
@@ -242,13 +243,18 @@ conflicts, decisions and native pickers replace it. A finished Open cannot
 take focus from either form. Dismissing a sheet returns to the button that
 opened it, or to the document after a menu route.
 
-`sidebar::resize` changes the saved width by drag, key or accessibility action.
-Design's `Limits` clamp each request and refuse one that would not move the
-dock, so a window too narrow for the saved width never replaces it. The width
-belongs to the window and is not persisted. A drag remembers the client size and
-scale it was measured in. Any change to those or to the form ends it, as do
-Escape, another button, lost activation or a menu. The splitter follows the
-list's controls in focus order. When a dock folds, it hands focus to the filter.
+`sidebar::resize` changes the saved width of a dock or a sheet by drag, key or
+accessibility action. Each request starts from the visible edge and is saved
+within Design's limits, even if this window cannot show it. Narrowing the window
+only limits the visible width and keeps the saved one. The width belongs to the
+window and is not persisted. A drag remembers the client size and scale it was
+measured in. Any change to those or to the form ends it, as do Escape, another
+button, lost activation or a menu. Two uninterrupted clicks on the edge restore
+the default width on the second release. During a drag a shield blocks the other
+controls. The edge stays in front of it, so a quick second press still arrives
+before the next frame. The splitter follows the list's controls in focus order
+and keeps focus when a dock folds into an open sheet. A sheet that leaves too
+little room beside it holds the file messages itself.
 
 Document details is a page of the desktop menu. Views' `document_facts` supplies
 the counts, estimate and file facts, and the host adds its current file

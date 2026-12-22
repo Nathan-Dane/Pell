@@ -645,7 +645,9 @@ impl Host {
                     .capture_key_up(cx.listener(Self::sidebar_key_up))
             };
             let panel = panel.role(Role::Navigation).aria_label(text::FILES);
-            let root = root.child(keys(panel)).children(splitter.map(keys));
+            let root = root
+                .child(keys(panel))
+                .children(self.sidebar_edge(splitter.map(keys)));
             return self.track_sidebar_drag(root, cx);
         }
         let backdrop = div()
@@ -668,8 +670,8 @@ impl Host {
             .aria_label(text::FILES)
             .a11y_synthetic_children(|b| b.parent_node().set_modal())
             .child(panel)
-            .children(splitter)
-            .children(beside.then(|| self.sheet_notices(place.panel.right(), p, window)));
+            .children(beside.then(|| self.sheet_notices(place.panel.right(), p, window)))
+            .children(self.sidebar_edge(splitter));
         // The root hears every key here, including those on the edge.
         let root = root
             .capture_key_down(cx.listener(Self::sidebar_key))

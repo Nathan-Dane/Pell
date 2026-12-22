@@ -193,6 +193,12 @@ impl Sidebar {
     }
 }
 
+/// Back to front. The shield stays until the next frame, so a press that comes
+/// sooner after a release must still find the edge in front of it.
+fn edge_layers<T>(shield: Option<T>, edge: Option<T>) -> impl Iterator<Item = T> {
+    shield.into_iter().chain(edge)
+}
+
 impl Host {
     pub(super) fn splitter_focused(&self, window: &Window) -> bool {
         self.buttons
@@ -445,17 +451,24 @@ impl Host {
             host.escape_sidebar_drag(event, window, cx);
         }))
         .child(pointer)
-        // Keep the resize cursor when the pointer runs ahead of the edge.
-        .when(self.sidebar.resizing(), |root| {
-            root.child(
-                div()
-                    .id("files-resize-cursor")
-                    .absolute()
-                    .inset_0()
-                    .occlude()
-                    .cursor_col_resize(),
-            )
-        })
+    }
+
+    /// The edge as the front of the sidebar. During a drag a shield behind it
+    /// keeps the resize cursor and stops other controls from reacting when the
+    /// pointer runs ahead. Paint nothing that takes input after these.
+    pub(super) fn sidebar_edge(
+        &self,
+        splitter: Option<Stateful<Div>>,
+    ) -> impl Iterator<Item = Stateful<Div>> + use<> {
+        let shield = self.sidebar.resizing().then(|| {
+            div()
+                .id("files-resize-shield")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .cursor_col_resize()
+        });
+        edge_layers(shield, splitter)
     }
 
     fn drag_sidebar(&mut self, event: &MouseMoveEvent, window: &Window, cx: &mut Context<Self>) {
@@ -595,6 +608,44 @@ mod tests {
         let mut hidden = Sidebar::default();
         assert!(!hidden.press_edge(at(300.), 1, window(1080.), 1.));
         assert!(!hidden.release_edge(at(300.), true, window(1080.), 1.));
+    }
+
+    /// What a press reaches in the frame painted during a drag. Both layers
+    /// block input, so the front one under the pointer takes it.
+    fn reached(sidebar: &Sidebar, client: f32, at: Point<Pixels>) -> Option<&'static str> {
+        use gpui::Bounds;
+        let edge = sidebar.place(window(client), px(0.)).splitter;
+        let edge = Bounds::new(
+            point(px(edge.left), px(edge.top)),
+            size(px(edge.width), px(edge.height)),
+        );
+        let shield = Bounds::new(point(px(0.), px(0.)), window(client));
+        edge_layers(Some(("shield", shield)), Some(("edge", edge)))
+            .filter(|(_, bounds)| bounds.contains(&at))
+            .last()
+            .map(|(name, _)| name)
+    }
+
+    #[test]
+    fn a_second_press_before_the_next_frame_still_reaches_the_edge() {
+        // The sheet and the dock.
+        for (client, shown) in [(430., 365.), (735., 330.), (1080., MAX_WIDTH)] {
+            for drags in [false, true] {
+                let mut sidebar = open(client, MAX_WIDTH);
+                let view = window(client);
+                assert!(sidebar.press_edge(at(shown), 1, view, 1.));
+                // This frame has the shield. No other is painted below.
+                assert_eq!(reached(&sidebar, client, at(shown)), Some("edge"));
+                assert_eq!(reached(&sidebar, client, at(shown - 60.)), Some("shield"));
+                assert!(sidebar.release_edge(at(shown), true, view, 1.));
+                assert!(sidebar.press_edge(at(shown), 2, view, 1.));
+                let end = if drags { shown - 30. } else { shown };
+                assert_eq!(sidebar.drag_to(at(end)), drags);
+                assert!(sidebar.release_edge(at(end), true, view, 1.));
+                let width = if drags { end } else { DEFAULT_WIDTH };
+                assert_eq!(sidebar.width, width);
+            }
+        }
     }
 
     #[test]

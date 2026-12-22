@@ -71,10 +71,10 @@ history and viewport without accepting input meant for the previous tab.
    `cargo test -p pell-views --test open_tabs` for matching and identity, then
    `cargo test -p pell-ui --lib tab_list` for keyboard order, lost focus, presses and list height.
    The [sidebar](../crates/ui/src/sidebar.rs) decides between a dock and a sheet
-   from [its placement](../crates/design/src/placement/sidebar.rs). Run
-   `cargo test -p pell-design placement::sidebar` for breakpoints and limits, and
+   from [its placement](../crates/design/src/placement/browser.rs). Run
+   `cargo test -p pell-design placement::browser` for breakpoints and limits, and
    `cargo test -p pell-ui --lib sidebar` for transitions and stale presses.
-   If a drag sticks or loses the chosen width, start at
+   If a drag sticks, a double-click misses or the chosen width is lost, start at
    [resize](../crates/ui/src/sidebar/resize.rs) and add `::resize` to that filter.
    If a row's tooltip or keyboard hint is wrong, start at `row_hint` and `KeyHint`
    in [hint](../crates/ui/src/desktop/tab_list/hint.rs) and add `::hint` to the

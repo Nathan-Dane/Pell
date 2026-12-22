@@ -46,6 +46,7 @@ fn layout(lines: Vec<LineLayout>) -> Layout {
         height: px(20.),
         maximum: Point::default(),
         paint_clearance: px(0.),
+        hint: None,
     }
 }
 

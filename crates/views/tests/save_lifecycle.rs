@@ -35,7 +35,7 @@ impl Disk {
         self.generation += 1;
         self.files
             .insert(path.to_owned(), (self.generation, text.into()));
-        DiskVersion::new(text.into(), self.generation)
+        DiskVersion::fixture(text, self.generation)
     }
 
     fn probe(&self, path: &Path) -> io::Result<DiskVersion> {
@@ -43,7 +43,7 @@ impl Disk {
             return Err(ErrorKind::PermissionDenied.into());
         }
         let (generation, text) = self.files.get(path).ok_or(ErrorKind::NotFound)?;
-        Ok(DiskVersion::new(text.clone(), *generation))
+        Ok(DiskVersion::fixture(text.clone(), *generation))
     }
 }
 
@@ -76,14 +76,13 @@ const FILES: Files = Files {
             })
         })
     },
-    save_new: |_, _| panic!("checked writes must use the checked adapter"),
-    checked: Some(CheckedFiles {
+    checked: CheckedFiles::Fixture(pell_actions::files::Fixture {
         same_object: |v, path| {
             DISK.with_borrow(|disk| {
                 Ok(disk
                     .files
                     .get(path)
-                    .is_some_and(|(id, _)| Some(id) == v.token::<u64>()))
+                    .is_some_and(|(id, _)| Some(id) == v.generation()))
             })
         },
         same_destination: |bound, selected| {
@@ -112,7 +111,7 @@ const FILES: Files = Files {
                 if disk.deny {
                     return Err(ErrorKind::PermissionDenied.into());
                 }
-                if current.token::<u64>() != expected.token::<u64>()
+                if current.generation() != expected.generation()
                     || current.text() != expected.text()
                 {
                     return Err(ErrorKind::AlreadyExists.into());
@@ -251,12 +250,14 @@ fn mismatched_write_result_cannot_replace_the_baseline() {
     insert(&mut p, &"a🌱".repeat(1024));
     let mut flow = FileLifecycle::default();
     let mut files = FILES;
-    let checked = files.checked.as_mut().expect("checked files");
+    let CheckedFiles::Fixture(ref mut checked) = files.checked else {
+        unreachable!()
+    };
     checked.replace = |_, _, parts| {
         let mut text = proposed_text(parts);
         assert_eq!(text.pop(), Some('\n'));
         text.push('!');
-        Ok(DiskVersion::new(text, ()))
+        Ok(DiskVersion::fixture(text, 0))
     };
     checked.create = |path, parts| {
         let mut text = proposed_text(parts);
@@ -265,7 +266,7 @@ fn mismatched_write_result_cannot_replace_the_baseline() {
         } else {
             assert_eq!(text.remove(0), '\u{feff}');
         }
-        Ok(DiskVersion::new(text, ()))
+        Ok(DiskVersion::fixture(text, 0))
     };
     for path in ["bound", "suffix", "missing-prefix"] {
         flow.open_menu();
@@ -377,11 +378,10 @@ fn unversioned_save_keeps_a_typed_bom_without_granting_direct_save() {
     flow.open_menu();
     let job = select(&mut flow, &p, "new");
     let delivery = job.execute(Files {
-        checked: None,
-        save_new: |_, text| {
+        checked: pell_actions::files::CheckedFiles::CreateOnly(|_, text| {
             assert_eq!(text, INITIAL);
             Ok(())
-        },
+        }),
         ..FILES
     });
     assert!(matches!(

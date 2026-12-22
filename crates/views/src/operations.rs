@@ -323,7 +323,7 @@ enum WriteResult {
 impl WriteResult {
     fn conflict(checked: CheckedFiles, path: &Path, bound_conflict: bool) -> Self {
         Self::Review {
-            disk: (checked.probe)(path).ok(),
+            disk: checked.probe(path).ok(),
             expected: None,
             bound_conflict,
         }
@@ -489,8 +489,7 @@ fn canceled_save_as_picker_errors_and_open_never_capture_a_draft() {
 
     let files = Files {
         inspect: |_| Inspection::new(|_| Err(ReadError::Failed)),
-        save_new: |_, _| unreachable!(),
-        checked: None,
+        checked: pell_actions::files::CheckedFiles::CreateOnly(|_, _| unreachable!()),
     };
     let other = OpenId::new();
     let open = || {
@@ -530,8 +529,7 @@ fn composition_started_after_picker_creation_blocks_save_as_and_open_delivery() 
         .expect("open job")
         .execute(Files {
             inspect: |_| Inspection::new(|_| Err(ReadError::Failed)),
-            save_new: |_, _| unreachable!(),
-            checked: None,
+            checked: pell_actions::files::CheckedFiles::CreateOnly(|_, _| unreachable!()),
         });
 
     p.mark_source(&p.source_input().expect("input"), None, "日", None)
@@ -554,13 +552,12 @@ fn checked_writes_only_materialize_the_draft_for_review() {
         .expect("insert");
     let mut files = Files {
         inspect: |_| unreachable!(),
-        save_new: |_, _| unreachable!(),
-        checked: Some(CheckedFiles {
+        checked: CheckedFiles::Fixture(pell_actions::files::Fixture {
             same_object: |_, _| Ok(false),
             same_destination: |a, b| Ok(a == b),
-            probe: |_| Ok(DiskVersion::new("outside".into(), ())),
-            create: |_, _| Ok(DiskVersion::new("draft".into(), ())),
-            replace: |_, _, _| Ok(DiskVersion::new("draft".into(), ())),
+            probe: |_| Ok(DiskVersion::fixture("outside", 0)),
+            create: |_, _| Ok(DiskVersion::fixture("draft", 0)),
+            replace: |_, _, _| Ok(DiskVersion::fixture("draft", 0)),
         }),
     };
     let mut flow = FileLifecycle::default();
@@ -599,8 +596,10 @@ fn checked_writes_only_materialize_the_draft_for_review() {
         .expect("direct save");
     deliver(&mut flow, &mut p, replace);
 
-    files.checked.as_mut().expect("checked").replace =
-        |_, _, _| Err(ErrorKind::AlreadyExists.into());
+    let CheckedFiles::Fixture(ref mut fixture) = files.checked else {
+        unreachable!()
+    };
+    fixture.replace = |_, _, _| Err(ErrorKind::AlreadyExists.into());
     let conflict = flow
         .start_save(FileSource::Document(&p))
         .expect("direct save")
@@ -647,7 +646,7 @@ fn checked_writes_only_materialize_the_draft_for_review() {
 #[test]
 fn receipt_for_an_unread_draft_cannot_bind_a_destination() {
     let mut p = Presenter::untitled();
-    for version in [None, Some(DiskVersion::new(String::new(), ()))] {
+    for version in [None, Some(DiskVersion::fixture(String::new(), 0))] {
         let draft = p.draft().expect("draft");
         let receipt = CreateReceipt {
             _lease: draft.try_write().expect("available gate"),
@@ -665,71 +664,37 @@ fn review_text_and_a_different_capture_cannot_prove_a_checked_write() {
     let mut p = Presenter::untitled();
     let mut draft = p.draft().expect("draft");
     assert_eq!(draft.text(), "");
-    assert!(draft.verify_write(&DiskVersion::new(String::new(), ())));
+    assert!(draft.verify_write(&DiskVersion::fixture(String::new(), 0)));
     let receipt = CreateReceipt {
         _lease: draft.try_write().expect("available gate"),
         draft,
         path: "unwritten".into(),
-        version: Some(DiskVersion::new(String::new(), ())),
+        version: Some(DiskVersion::fixture(String::new(), 0)),
     };
     assert!(!receipt.record(&mut p));
     assert!(p.destination().is_none());
 }
 
-/// A held object can route an Open after a rename. It never grants a write.
 fn resolve_open(
-    checked: Option<CheckedFiles>,
+    checked: CheckedFiles,
     selected: &Path,
     tabs: &[(OpenId, OpenTarget)],
     write: Option<&WriteJob>,
 ) -> Result<Option<OpenId>, FileError> {
-    let writing = write.is_some();
-    let direct = matches!(write, Some(job)
-        if job.draft.version().is_some() && job.draft.destination() == Some(selected));
-    let mut found = None;
-    for (id, target) in tabs {
-        let bound = if target.path == selected {
-            true
-        } else if let Some(host) = checked {
-            match (host.same_destination)(&target.path, selected) {
-                Ok(same) => same,
-                // Only a new write destination needs proof against every
-                // other writable binding. Inspections have no write claim.
-                Err(_) if writing && !direct && target.version.is_some() => {
-                    return Err(FileError::Write);
-                }
-                Err(_) => false,
-            }
-        } else {
-            false
-        };
-        if !bound {
-            // A replacement over our own path must reach the checked
-            // writer so that it can present the changed bytes for review.
-            if direct {
-                continue;
-            }
-            let (Some(host), Some(version)) = (checked, &target.version) else {
-                continue;
-            };
-            match (host.same_object)(version, selected) {
-                Ok(false) => continue,
-                Ok(true) if writing => return Err(FileError::Exists),
-                Ok(true) => (),
-                Err(_) if writing => return Err(FileError::Write),
-                Err(_) => continue,
-            }
-        }
-        if found.is_some() {
-            return Err(if writing {
-                FileError::Exists
-            } else {
-                FileError::Ambiguous
-            });
-        }
-        found = Some(*id);
-    }
-    Ok(found)
+    use pell_actions::files::{Intent, Resolution, ResolveError};
+    let intent = match write {
+        None => Intent::Open,
+        Some(job) => Intent::Write {
+            bound: job.draft.version().and(job.draft.destination()),
+        },
+    };
+    Resolution::new(selected, tabs, intent)
+        .execute(checked)
+        .map_err(|error| match error {
+            ResolveError::Write => FileError::Write,
+            ResolveError::Exists => FileError::Exists,
+            ResolveError::Ambiguous => FileError::Ambiguous,
+        })
 }
 
 enum ReadOutcome {
@@ -824,7 +789,8 @@ impl WriteJob {
         let Some(bound) = self.draft.destination() else {
             return Ok(false);
         };
-        (checked.same_destination)(bound, path)
+        checked
+            .same_destination(bound, path)
             .map(|same| same || bound == path)
             .map_err(|error| FileError::write(error.kind()))
     }
@@ -834,7 +800,7 @@ impl WriteJob {
         if bound && self.draft.version().is_none() {
             return Failed(FileError::Write);
         }
-        let disk = match (checked.probe)(path) {
+        let disk = match checked.probe(path) {
             Ok(disk) => disk,
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 return Review {
@@ -864,11 +830,12 @@ impl WriteJob {
 
     fn execute(&mut self, files: Files, path: &Path) -> WriteResult {
         use WriteResult::{Failed, Saved};
-        let Some(checked) = files.checked else {
+        let checked = files.checked;
+        if let Some(create) = checked.create_only() {
             if self.replace.is_some() || self.draft.version().is_some() {
                 return Failed(FileError::Write);
             }
-            return match (files.save_new)(path, self.draft.text()) {
+            return match create(path, self.draft.text()) {
                 Ok(()) => Saved(None),
                 Err(error) => Failed(FileError::write(error.kind())),
             };
@@ -893,7 +860,9 @@ impl WriteJob {
             {
                 return Failed(FileError::Stale);
             }
-            let result = (checked.replace)(path, expected, self.draft.parts());
+            let result = checked
+                .publish(path, Some(expected), self.draft.parts())
+                .execute();
             if matches!(&result, Err(error) if matches!(error.kind(), ErrorKind::AlreadyExists | ErrorKind::NotFound))
             {
                 return WriteResult::conflict(checked, path, bound);
@@ -903,7 +872,7 @@ impl WriteJob {
         if bound {
             return self.review(checked, path, bound);
         }
-        match (checked.create)(path, self.draft.parts()) {
+        match checked.publish(path, None, self.draft.parts()).execute() {
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {
                 match self.is_bound_destination(checked, path) {
                     Ok(bound) => self.review(checked, path, bound),

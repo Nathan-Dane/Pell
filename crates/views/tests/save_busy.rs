@@ -27,17 +27,16 @@ const FILES: Files = Files {
             })
         })
     },
-    save_new: |_, _| unreachable!(),
-    checked: Some(CheckedFiles {
+    checked: CheckedFiles::Fixture(pell_actions::files::Fixture {
         same_object: |_, _| Ok(false),
         same_destination: |a, b| Ok(a == b),
-        probe: |_| Ok(DiskVersion::new("before".into(), ())),
+        probe: |_| Ok(DiskVersion::fixture("before", 0)),
         create: |path, (prefix, content)| {
             assert_eq!(path, Path::new("copy"));
             let mut text = prefix.to_owned();
             text.extend(content.chunks(0..content.len_bytes()).expect("full draft"));
             assert_eq!(text, "edit before");
-            Ok(DiskVersion::new(text, ()))
+            Ok(DiskVersion::fixture(text, 0))
         },
         replace: |_, _, _| panic!("review did not authorize replacement"),
     }),

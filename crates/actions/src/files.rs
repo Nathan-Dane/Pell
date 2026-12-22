@@ -1,0 +1,200 @@
+//! Background file work. Callers authorize a destination before dispatch.
+//! Native handles and version checks stay inside this boundary.
+use crate::{OpenId, TextSnapshot};
+use pell_storage::save;
+use std::{
+    io,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+mod pages;
+pub use pages::{PageReader, ReadError, SourcePage, SourceSpan};
+mod resolve;
+pub use resolve::{Intent, OpenTarget, Resolution, ResolveError};
+#[cfg(feature = "test-support")]
+mod fixture;
+#[cfg(feature = "test-support")]
+pub use fixture::Fixture;
+
+/// A clone shares the exact capture, including its held file identity.
+#[derive(Clone)]
+pub struct DiskVersion(Arc<Evidence>);
+
+enum Evidence {
+    Native(save::Version),
+    #[cfg(feature = "test-support")]
+    Fixture(Arc<str>, u64),
+}
+
+impl DiskVersion {
+    fn native(version: save::Version) -> Self {
+        Self(Arc::new(Evidence::Native(version)))
+    }
+    fn version(&self) -> io::Result<&save::Version> {
+        match &*self.0 {
+            Evidence::Native(version) => Ok(version),
+            #[cfg(feature = "test-support")]
+            Evidence::Fixture(..) => Err(io::ErrorKind::InvalidInput.into()),
+        }
+    }
+    pub fn text(&self) -> &str {
+        match &*self.0 {
+            Evidence::Native(version) => version.text(),
+            #[cfg(feature = "test-support")]
+            Evidence::Fixture(text, _) => text,
+        }
+    }
+    pub fn same_capture(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl DiskVersion {
+    pub fn fixture(text: impl Into<Arc<str>>, generation: u64) -> Self {
+        Self(Arc::new(Evidence::Fixture(text.into(), generation)))
+    }
+    pub fn generation(&self) -> Option<&u64> {
+        match &*self.0 {
+            Evidence::Fixture(_, id) => Some(id),
+            Evidence::Native(_) => None,
+        }
+    }
+}
+
+/// Production has a single backend. Only test builds can inject a fake disk.
+#[derive(Clone, Copy)]
+pub enum CheckedFiles {
+    Native,
+    #[cfg(feature = "test-support")]
+    Fixture(Fixture),
+    #[cfg(feature = "test-support")]
+    CreateOnly(fn(&Path, &str) -> io::Result<()>),
+}
+
+type CreateOnly = fn(&Path, &str) -> io::Result<()>;
+impl CheckedFiles {
+    /// An unversioned fixture can create a copy but never bind it.
+    pub fn create_only(self) -> Option<CreateOnly> {
+        match self {
+            #[cfg(feature = "test-support")]
+            Self::CreateOnly(create) => Some(create),
+            _ => None,
+        }
+    }
+
+    pub fn probe(self, path: &Path) -> io::Result<DiskVersion> {
+        match self {
+            Self::Native => save::probe(path).map(DiskVersion::native),
+            #[cfg(feature = "test-support")]
+            Self::Fixture(f) => (f.probe)(path),
+            #[cfg(feature = "test-support")]
+            Self::CreateOnly(_) => Err(io::ErrorKind::Unsupported.into()),
+        }
+    }
+
+    pub fn same_destination(self, bound: &Path, path: &Path) -> io::Result<bool> {
+        match self {
+            Self::Native => save::same_destination(bound, path),
+            #[cfg(feature = "test-support")]
+            Self::Fixture(f) => (f.same_destination)(bound, path),
+            #[cfg(feature = "test-support")]
+            Self::CreateOnly(_) => Ok(bound == path),
+        }
+    }
+
+    fn same_object(self, version: &DiskVersion, path: &Path) -> io::Result<bool> {
+        match self {
+            Self::Native => version.version()?.same_object(path),
+            #[cfg(feature = "test-support")]
+            Self::Fixture(f) => (f.same_object)(version, path),
+            #[cfg(feature = "test-support")]
+            Self::CreateOnly(_) => Ok(false),
+        }
+    }
+
+    pub fn publish<'a>(
+        self,
+        path: &'a Path,
+        expected: Option<&'a DiskVersion>,
+        parts: (&'a str, &'a TextSnapshot),
+    ) -> Publication<'a> {
+        Publication {
+            backend: self,
+            path,
+            expected,
+            parts,
+        }
+    }
+}
+
+/// A missing expectation means exclusive creation. Replacement always
+/// checks the held version, even if the new content is byte-identical.
+pub struct Publication<'a> {
+    backend: CheckedFiles,
+    path: &'a Path,
+    expected: Option<&'a DiskVersion>,
+    parts: (&'a str, &'a TextSnapshot),
+}
+
+impl Publication<'_> {
+    pub fn execute(self) -> io::Result<DiskVersion> {
+        let Self {
+            backend,
+            path,
+            expected,
+            parts,
+        } = self;
+        match backend {
+            CheckedFiles::Native => match expected {
+                Some(version) => save::replace_snapshot(path, version.version()?, parts.0, parts.1),
+                None => save::create_snapshot(path, parts.0, parts.1),
+            }
+            .map(DiskVersion::native),
+            #[cfg(feature = "test-support")]
+            CheckedFiles::Fixture(f) => match expected {
+                Some(version) => (f.replace)(path, version, parts),
+                None => (f.create)(path, parts),
+            },
+            #[cfg(feature = "test-support")]
+            CheckedFiles::CreateOnly(_) => Err(io::ErrorKind::Unsupported.into()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn simulated_evidence_cannot_authorize_native_replacement() {
+        let version = DiskVersion::fixture("body", 1);
+        let content = crate::Session::new("edited".to_owned());
+        let result = CheckedFiles::Native
+            .publish(
+                Path::new(""),
+                Some(&version),
+                ("", content.document().content()),
+            )
+            .execute();
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::InvalidInput));
+    }
+
+    #[test]
+    fn native_capture_shares_bytes_but_reopening_is_distinct() -> io::Result<()> {
+        let path = std::env::temp_dir()
+            .canonicalize()?
+            .join(format!("pell-capture-{}", std::process::id()));
+        let original = "\u{feff}港\r\n🌱\re\u{301}\n";
+        save::save_new(&path, original)?;
+        {
+            let disk = CheckedFiles::Native.probe(&path)?;
+            assert_eq!(disk.text(), original);
+            assert!(std::ptr::eq(disk.text(), disk.version()?.text()));
+            assert!(disk.same_capture(&disk.clone()));
+            assert!(!disk.same_capture(&CheckedFiles::Native.probe(&path)?));
+        }
+        std::fs::remove_file(path)
+    }
+}

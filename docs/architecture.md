@@ -9,7 +9,7 @@ See [why GPUI](decisions/0001-desktop.md),
 ## Ownership map
 
 Follow an edit from UI through Views and Actions into Document. Follow a
-save from Views through the file adapter supplied by Desktop into Storage.
+save from Views through Actions into Storage.
 Only the second path can change a file on disk.
 
 [Edits](#changes-have-one-owner) · [Input](#input-and-composition) ·
@@ -20,7 +20,7 @@ Only the second path can change a file on disk.
 | Package group | Responsibility |
 | --- | --- |
 | document | Revisioned content and one undo and redo history |
-| actions, mcp | Session-bound edits and admission in actions, an in-process edit grant in MCP |
+| actions, mcp | Session-bound edits, file jobs and admission in Actions, an in-process edit grant in MCP |
 | storage | Bounded inspection, disk versions and checked file publication |
 | file-metadata | Platform-specific file metadata checks for storage |
 | navigation | Source anchors and grapheme movement |
@@ -144,8 +144,9 @@ enrollment before its first edit.
 Views owns the portable `FileLifecycle`, including the operation generation,
 kind, selected path and retry state. Its pending Close, New or staged Open
 decision survives cancellation or failure of a child Save As. The kit owns
-focus, press guards and scheduling. Desktop supplies storage-backed file I/O,
-which the kit schedules off the input thread. Views checks picker and worker
+focus, press guards and scheduling. Desktop supplies format hints. The kit schedules
+file work off the input thread. Actions resolves open targets, converts
+inspection pages and submits checked snapshot writes to Storage. Views checks picker and worker
 replies against the current operation and source.
 
 A picker holds target metadata. Open needs no draft. Direct Save and an
@@ -195,8 +196,11 @@ follows its originating OpenId across tab changes. Its receipt updates that
 session's saved baseline, even if a different tab is now active. Close
 decisions and native pickers remain modal.
 
-Storage owns the file identity and version. Desktop supplies the adapter
-that carries this opaque token alongside the exact bytes, including any BOM.
+Storage owns the file identity and version. Only Actions depends directly on
+Storage. Its opaque `DiskVersion` shares a held version and the exact bytes,
+including any BOM. Clones identify one capture. A fresh probe creates a
+distinct capture even for identical bytes. The in-memory backend is enabled
+only for tests via the Actions `test-support` feature.
 Views binds it to the saved destination. Save checks that version even when
 the bytes need no update. Save As first tries exclusive creation. Replacing
 an occupied destination requires a fresh decision for the specific document

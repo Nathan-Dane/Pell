@@ -1,5 +1,6 @@
 //! The shared mutation path. Callers must authorize access before dispatch.
 mod disposal;
+pub mod files;
 mod resources;
 mod workspace;
 

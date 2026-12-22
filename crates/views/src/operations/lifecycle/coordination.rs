@@ -175,15 +175,10 @@ impl WindowSessions {
 
 fn same_targets(before: &[(OpenId, OpenTarget)], now: &[(OpenId, OpenTarget)]) -> bool {
     before.len() == now.len()
-        && before.iter().zip(now).all(|((a, x), (b, y))| {
-            a == b
-                && x.path == y.path
-                && match (&x.version, &y.version) {
-                    (None, None) => true,
-                    (Some(old), Some(new)) => old.same_capture(new),
-                    _ => false,
-                }
-        })
+        && before
+            .iter()
+            .zip(now)
+            .all(|((a, x), (b, y))| a == b && x.same_binding(y))
 }
 
 impl OpenWork {

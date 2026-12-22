@@ -122,11 +122,10 @@ fn inspection() -> Inspection {
 
 const FILES: Files = Files {
     inspect: |_| inspection(),
-    save_new: |_, _| unreachable!(),
-    checked: Some(CheckedFiles {
+    checked: CheckedFiles::Fixture(pell_actions::files::Fixture {
         same_object: |_, _| Ok(false),
         same_destination: |bound, path| Ok(bound == path),
-        probe: |_| Ok(DiskVersion::new("loaded".into(), ())),
+        probe: |_| Ok(DiskVersion::fixture("loaded", 0)),
         create: |_, _| unreachable!(),
         replace: |_, _, _| unreachable!(),
     }),

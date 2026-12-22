@@ -57,8 +57,8 @@ history and viewport without accepting input meant for the previous tab.
 Reading bytes, offering a temporary copy and authorizing an update to disk
 are three different decisions.
 
-1. [Desktop adapter](../apps/desktop/src/source.rs) supplies the extension
-   hint and maps [reader pages](../crates/storage/src/inspection/reader.rs)
+1. [Desktop](../apps/desktop/src/source.rs) supplies the extension hint.
+   [PageReader](../crates/actions/src/files/pages.rs) maps [reader pages](../crates/storage/src/inspection/reader.rs)
    into text and raw spans. Check [page boundaries](../crates/storage/src/inspection.rs)
    if bytes disappear at a seam.
 2. [Inspection](../crates/views/src/presentation/inspection.rs) decides
@@ -149,15 +149,19 @@ A successful write can update the baseline even when a pending close is stale.
    generations and destinations before accepting results.
 2. [Presenter::draft](../crates/views/src/presentation/files.rs) captures
    one shared reader. Follow its prefix and chunks through the
-   [desktop adapter](../apps/desktop/src/source.rs) to
+   [Actions publication job](../crates/actions/src/files.rs) to
    [checked publication](../crates/storage/src/save.rs) and
    [metadata checks](../crates/storage/metadata/src/lib.rs).
 3. Follow a conflict into [review](../crates/ui/src/files/review.rs) or
    a pending decision into [close](../crates/views/src/presentation/close.rs).
    Busy must preserve the draft and any still-valid comparison.
 
-Check [busy retry](../crates/views/tests/save_busy.rs),
-[close](../crates/views/tests/close.rs) or
+Check [busy retry](../crates/views/tests/save_busy.rs) and
+[close](../crates/views/tests/close.rs).
+[Target resolution](../crates/actions/src/files/resolve.rs) keeps a held
+object match from authorizing a write. See the alias regression in
+[save_lifecycle](../crates/views/tests/save_lifecycle.rs). Run
+`cargo test --locked -p pell-actions --features test-support --lib files` and
 `cargo test --locked -p pell-storage --lib snapshot_round_trip`.
 Use disposable paths and compare exact bytes on success and refusal.
 

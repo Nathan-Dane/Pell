@@ -3608,6 +3608,7 @@ name = "pell-actions"
 version = "0.0.0"
 dependencies = [
  "pell-document",
+ "pell-storage",
 ]
 
 [[package]]
@@ -3630,7 +3631,6 @@ dependencies = [
  "pell-format-core",
  "pell-format-csv",
  "pell-format-tsv",
- "pell-storage",
  "pell-ui",
  "pell-views",
 ]
@@ -3689,7 +3689,6 @@ dependencies = [
 name = "pell-layout"
 version = "0.0.0"
 dependencies = [
- "pell-actions",
  "pell-settings",
 ]
 
@@ -6349,6 +6348,7 @@ name = "xtask"
 version = "0.0.0"
 dependencies = [
  "serde_json",
+ "syn 2.0.119",
  "toml 1.2.3+spec-1.1.0",
 ]
 

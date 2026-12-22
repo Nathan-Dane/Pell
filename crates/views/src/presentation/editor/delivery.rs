@@ -130,11 +130,10 @@ fn canceling_a_picker_preserves_the_decision_and_undo_invalidates_it() -> Result
         .expect("write selected")
         .execute(Files {
             inspect: |_| panic!("Save As should not inspect"),
-            checked: None,
-            save_new: |_, text| {
+            checked: pell_actions::files::CheckedFiles::CreateOnly(|_, text| {
                 assert_eq!(text, "ab");
                 Ok(())
-            },
+            }),
         });
     deliver_external_undo(&mut p)?;
     assert!(matches!(p.draft(), Err(pell_actions::Rejection::Stale)));

@@ -1185,6 +1185,8 @@ mod tests {
             std::env::temp_dir().join(format!("pell-tab-hint-{}-{unique}", std::process::id()));
         // Fail on a collision. Cleanup must only touch what this test created.
         std::fs::create_dir(&dir).expect("new test directory");
+        // Checked saves refuse the symlink in the usual macOS temporary path.
+        let dir = dir.canonicalize().expect("resolved test directory");
         let path = dir.join("saved note.txt");
 
         let mut sessions = WindowSessions::new(untitled());

@@ -99,6 +99,19 @@ fn entry_row(browser: &mut Browser) -> Option<usize> {
     }
 }
 
+/// Filter by this text and return the row to bring into view. A focused tree
+/// keeps its row in view, or the closest folder around it once clearing hides
+/// that row again. The search shows the matches from the top. Text that is
+/// already applied leaves the scroll position alone.
+fn apply_filter(browser: &mut Browser, text: &str, in_tree: bool) -> Option<usize> {
+    if browser.filter() == text {
+        return None;
+    }
+    browser.set_filter(text);
+    let row = if in_tree { entry_row(browser) } else { None };
+    Some(row.unwrap_or_default())
+}
+
 /// What an empty tree says. Nothing while matches are still on their way.
 fn empty_message(
     state: Option<FolderState>,
@@ -225,15 +238,15 @@ impl Host {
         let Event::Change(value) = event else {
             return;
         };
-        let browser = self.sessions.browser_mut();
+        let view = self.sidebar.view.as_ref();
+        let in_tree = view.is_some_and(|view| view.tree.is_focused(window));
         // A new location already emptied its own filter and chose its place.
-        if browser.filter() == value {
+        let Some(row) = apply_filter(self.sessions.browser_mut(), value, in_tree) else {
             return;
-        }
-        browser.set_filter(value);
+        };
         // Typing a name claims focus from a file that is still opening.
         self.sessions.yield_focus();
-        self.scroll_tree(0);
+        self.scroll_tree(row);
         self.run_browser(window, cx);
         cx.notify();
     }
@@ -1121,6 +1134,58 @@ mod tests {
         browser.set_filter("nothing like this");
         finish(&mut browser);
         assert_eq!(entry_row(&mut browser), None);
+    }
+
+    #[test]
+    fn clearing_the_search_keeps_a_focused_match_in_view() {
+        let names: Vec<String> = (0..40).map(|n| format!("{n:02}.md")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let folder = Folder::new("clear", &names);
+        for (in_tree, shown) in [(true, 39), (false, 0)] {
+            let mut browser = browse(&folder.0);
+            assert_eq!(apply_filter(&mut browser, "39", false), Some(0));
+            finish(&mut browser);
+            assert_eq!(browser.count(), 1);
+            // Down enters the tree at the only match.
+            assert_eq!(browser.move_focus(Move::First), Some(0));
+
+            assert_eq!(apply_filter(&mut browser, "", in_tree), Some(shown));
+            let row = browser.row(39).expect("last entry");
+            assert!(row.focused);
+            assert_eq!(row.label, "39.md");
+            // The same text again must not undo a manual scroll.
+            assert_eq!(apply_filter(&mut browser, "", in_tree), None);
+        }
+    }
+
+    #[test]
+    fn clearing_the_search_shows_the_closed_folder_around_a_focused_match() {
+        let folder = Folder::new("around", &["a.md", "b.md", "outer/inner/deep.md", "z.md"]);
+        let mut browser = browse(&folder.0);
+        let at = |browser: &Browser, label: &str| {
+            let row = labels(browser).iter().position(|shown| shown == label);
+            row.expect("listed row")
+        };
+        for label in ["outer", "inner"] {
+            let row = at(&browser, label);
+            let entry = browser.row(row).expect("folder").target;
+            assert!(browser.toggle(&entry));
+            finish(&mut browser);
+        }
+        let outer = at(&browser, "outer");
+        let entry = browser.row(outer).expect("outer folder").target;
+        assert!(browser.toggle(&entry));
+        let closed = labels(&browser);
+        assert!(!closed.iter().any(|label| label == "deep.md"));
+
+        apply_filter(&mut browser, "deep", false);
+        finish(&mut browser);
+        assert_eq!(browser.move_focus(Move::Last), Some(2));
+        assert_eq!(browser.row(2).expect("match").label, "deep.md");
+
+        assert_eq!(apply_filter(&mut browser, "", true), Some(outer));
+        assert_eq!(labels(&browser), closed);
+        assert!(browser.row(outer).expect("outer folder").focused);
     }
 
     #[test]

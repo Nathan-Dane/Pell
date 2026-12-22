@@ -162,6 +162,8 @@ fn only_the_latest_picker_answer_authorizes_a_root() {
 
     let old = browser.begin_choice();
     let new = browser.begin_choice();
+    assert!(!browser.is_current_picker(&old));
+    assert!(browser.is_current_picker(&new));
     assert!(!browser.finish_choice(old, Some("/Old".into())));
     assert!(!browser.finish_choice(new, None));
     assert!(browser.next_work().is_none());
@@ -175,6 +177,147 @@ fn only_the_latest_picker_answer_authorizes_a_root() {
     settle(&mut native);
     assert_eq!(native.choice_error(), Some(BrowseError::Missing));
     assert!(native.location().is_none());
+    let picker = native.begin_choice();
+    assert!(!native.finish_choice(picker, None));
+    assert_eq!(native.choice_error(), Some(BrowseError::Missing));
+}
+
+#[test]
+fn a_new_picker_retires_queued_and_running_opens_even_when_cancelled() {
+    fn check(mut browser: Browser, path: PathBuf, held: bool, cancel_first: bool) {
+        let before = browser.location().map(|location| location.label);
+        let first = browser.begin_choice();
+        assert!(browser.finish_choice(first, Some(path)));
+        let reply = held.then(|| browser.next_work().expect("open root").run());
+        let second = browser.begin_choice();
+        assert!(!browser.is_opening());
+
+        let deliver_old = |browser: &mut Browser| {
+            if let Some(reply) = reply {
+                assert!(!browser.deliver(reply));
+            }
+            // Queued work may need releasing, but must never change the display.
+            while let Some(work) = browser.next_work() {
+                assert!(!browser.deliver(work.run()));
+            }
+        };
+        if cancel_first {
+            assert!(!browser.finish_choice(second, None));
+            deliver_old(&mut browser);
+        } else {
+            deliver_old(&mut browser);
+            assert!(browser.is_current_picker(&second));
+            assert!(!browser.finish_choice(second, None));
+        }
+        assert_eq!(browser.location().map(|location| location.label), before);
+        assert_eq!(browser.choice_error(), None);
+    }
+
+    for held in [false, true] {
+        for cancel_first in [false, true] {
+            check(engadin().1, "/Other".into(), held, cancel_first);
+            // A regular file cannot open as a folder.
+            check(
+                Browser::default(),
+                std::env::current_exe().expect("test binary"),
+                held,
+                cancel_first,
+            );
+        }
+    }
+}
+
+#[test]
+fn cancelling_preserves_the_filtered_tree_and_its_pending_listing() {
+    let (disk, mut browser) = engadin();
+    let transport = target(&browser, "Transport");
+    assert!(browser.enter(&transport));
+    settle(&mut browser);
+    browser.set_filter("time");
+    settle(&mut browser);
+    let timetable = target(&browser, "Timetable.csv");
+    assert!(browser.focus(&timetable));
+    disk.put(
+        &["Transport"],
+        &[("Timetable.csv", FILE), ("Times.md", FILE)],
+    );
+    browser.refresh();
+    let listing = browser.next_work().expect("refresh").run();
+    let picker = browser.begin_choice();
+    assert!(!browser.finish_choice(picker, None));
+    assert_eq!(browser.filter(), "time");
+    assert_eq!(focused(&browser), Some("Timetable.csv"));
+    assert_eq!(labels(&browser), ["Timetable.csv"]);
+    assert!(browser.deliver(listing));
+    settle(&mut browser);
+    assert_eq!(labels(&browser), ["Times.md", "Timetable.csv"]);
+    assert!(browser.back());
+    assert_eq!(browser.location().expect("location").label, "Engadin");
+}
+
+#[test]
+fn only_successful_navigation_retires_a_picker_or_open() {
+    fn navigate(browser: &mut Browser, entering: bool) {
+        if entering {
+            let folder = target(browser, "Transport");
+            assert!(browser.enter(&folder));
+        } else {
+            assert!(browser.back());
+        }
+    }
+
+    let (_, mut browser) = engadin();
+    for entering in [true, false] {
+        let picker = browser.begin_choice();
+        if entering {
+            let file = target(&browser, "lake.md");
+            assert!(!browser.enter(&file));
+            assert!(!browser.back());
+            assert!(browser.is_current_picker(&picker));
+        }
+        navigate(&mut browser, entering);
+        assert!(!browser.is_current_picker(&picker));
+        assert!(!browser.finish_choice(picker, Some("/Other".into())));
+        settle(&mut browser);
+    }
+
+    for entering in [true, false] {
+        pick(&mut browser, "/Other");
+        let reply = browser.next_work().expect("open root").run();
+        if entering {
+            let file = target(&browser, "lake.md");
+            assert!(!browser.enter(&file));
+            assert!(!browser.back());
+            assert!(browser.is_opening());
+        }
+        navigate(&mut browser, entering);
+        assert!(!browser.is_opening());
+        assert!(!browser.deliver(reply));
+        settle(&mut browser);
+        assert_eq!(
+            browser.location().expect("location").label,
+            if entering { "Transport" } else { "Engadin" }
+        );
+    }
+}
+
+#[test]
+fn retired_opens_hold_their_slots_until_delivery() {
+    let (_, mut browser) = engadin();
+    pick(&mut browser, "/Share");
+    let first = browser.next_work().expect("first open").run();
+    pick(&mut browser, "/Share");
+    let second = browser.next_work().expect("second open").run();
+    let picker = browser.begin_choice();
+    assert!(!browser.finish_choice(picker, None));
+    pick(&mut browser, "/Share");
+    assert!(browser.next_work().is_none());
+    assert!(!browser.deliver(first));
+    let current = browser.next_work().expect("freed slot").run();
+    assert!(!browser.deliver(second));
+    assert!(browser.deliver(current));
+    settle(&mut browser);
+    assert_eq!(browser.location().expect("location").label, "Share");
 }
 
 #[test]
@@ -606,7 +749,9 @@ fn nothing_from_another_browser_is_accepted() {
 
     let foreign = first.begin_choice();
     let own = second.begin_choice();
+    assert!(!second.is_current_picker(&foreign));
     assert!(!second.finish_choice(foreign, Some("/Foreign".into())));
+    assert!(second.is_current_picker(&own));
     assert!(second.finish_choice(own, Some("/Own".into())));
     pick(&mut first, "/Foreign");
     let chosen = first.next_work().expect("open the root").run();

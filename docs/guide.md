@@ -19,11 +19,12 @@ Opening the same recognized file again activates its tab. Closing the only tab
 closes the window.
 
 Drag a tab onto another to put it in that place. The tabs between them move
-along. Press Escape before letting go to leave the order alone. From the
-keyboard, press Tab until a tab in the header has focus, then hold Alt and press
-Left or Right. If the tab moves out of view, focus continues on the arrow that
-lists every tab. Moving a tab does not switch notes, and the order lasts until
-the window closes. Tabs stay put while a menu or close decision is open.
+along. Press Escape before letting go to leave the order alone. Switching to
+another app or tab also cancels the move. From the keyboard, press Tab until a
+tab in the header has focus, then hold Alt and press Left or Right. If the tab
+moves out of view, focus continues on the arrow that lists every tab. Moving a
+tab does not switch notes, and the order lasts until the window closes. Tabs
+stay put while a menu or close decision is open.
 
 Type in either list to filter open tabs. Every word must appear in the name or
 the folder shown beside it. This does not search the text of your notes. Files

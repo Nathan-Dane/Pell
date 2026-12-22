@@ -3,29 +3,122 @@
 use super::{MAX_TAB, TAB_PADDING, TAB_TITLE_SIZE, tab_title};
 use crate::{ButtonKind, Host, Palette, island, surfaces};
 use gpui::{
-    Context, Div, FocusHandle, KeyDownEvent, Keystroke, MouseButton, MouseUpEvent, Render, Role,
-    SharedString, Stateful, Window, div, prelude::*, px,
+    App, Context, Div, FocusHandle, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Render, Role, SharedString, Stateful, WeakEntity, Window, canvas,
+    div, prelude::*, px,
 };
 use pell_views::{operations::OpenId, presentation::files::labels as text, window::Shift};
 
-/// The dragged tab by identity. Tabs can open, close or move before the drop.
+/// One pointer gesture, from the press on a tab to its drop. GPUI keeps its
+/// own pending press after a cancellation, so only this may start a drag.
+#[derive(Default)]
+pub(super) struct Gesture(Option<Held>);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Held {
+    epoch: u64,
+    id: OpenId,
+    dragging: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Next {
+    Keep,
+    /// Abandon the gesture and return focus to the document.
+    Cancel,
+    /// Let a drop take the gesture first, then cancel what remains.
+    Settle,
+}
+
+impl Gesture {
+    fn press(&mut self, epoch: u64, id: OpenId) {
+        self.0 = Some(Held {
+            epoch,
+            id,
+            dragging: false,
+        });
+    }
+
+    /// Only the original, uninterrupted press may become a drag.
+    fn start(&mut self, epoch: u64, id: OpenId) -> bool {
+        match &mut self.0 {
+            Some(held) if held.epoch == epoch && held.id == id && !held.dragging => {
+                held.dragging = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn dragging(&self, epoch: u64, id: OpenId) -> bool {
+        self.0
+            == Some(Held {
+                epoch,
+                id,
+                dragging: true,
+            })
+    }
+
+    fn release(&mut self, button: MouseButton) -> Next {
+        match self.0 {
+            None => Next::Keep,
+            Some(_) if button != MouseButton::Left => Next::Cancel,
+            Some(held) if held.dragging => Next::Settle,
+            // An ordinary click. Its button decides what happens.
+            Some(_) => {
+                self.0 = None;
+                Next::Keep
+            }
+        }
+    }
+
+    /// A release outside the window arrives as a move without the left button.
+    fn motion(&self, pressed: Option<MouseButton>) -> Next {
+        if self.0.is_some() && pressed != Some(MouseButton::Left) {
+            Next::Cancel
+        } else {
+            Next::Keep
+        }
+    }
+
+    pub(super) fn cancel(&mut self) -> bool {
+        self.0.take().is_some()
+    }
+}
+
+/// The dragged tab by identity.
 struct TabDrag {
     id: OpenId,
     title: SharedString,
 }
 
+impl TabDrag {
+    fn current(&self, host: &WeakEntity<Host>, cx: &App) -> bool {
+        host.upgrade().is_some_and(|host| {
+            let tabs = &host.read(cx).tabs;
+            tabs.gesture.dragging(tabs.epoch, self.id)
+        })
+    }
+}
+
 struct Preview {
-    title: SharedString,
+    drag: TabDrag,
+    host: WeakEntity<Host>,
     p: Palette,
 }
 
 impl Render for Preview {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        island(self.p)
-            .max_w(px(MAX_TAB))
-            .px(px(2. * TAB_PADDING))
-            .text_size(px(TAB_TITLE_SIZE))
-            .child(div().min_w_0().truncate().child(self.title.clone()))
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // GPUI can still carry a gesture that has already been cancelled.
+        div().when(self.drag.current(&self.host, cx), |el| {
+            el.child(
+                island(self.p)
+                    .max_w(px(MAX_TAB))
+                    .px(px(2. * TAB_PADDING))
+                    .text_size(px(TAB_TITLE_SIZE))
+                    .child(div().min_w_0().truncate().child(self.drag.title.clone())),
+            )
+        })
     }
 }
 
@@ -46,15 +139,22 @@ pub(super) fn movable(
     tab: Stateful<Div>,
     id: OpenId,
     title: &str,
+    epoch: u64,
     p: Palette,
     cx: &Context<Host>,
 ) -> Stateful<Div> {
+    let host = cx.weak_entity();
     let drag = TabDrag {
         id,
         title: title.to_owned().into(),
     };
     drop_target(tab, id, p, cx)
         .aria_keyshortcuts("Alt+ArrowLeft Alt+ArrowRight")
+        .capture_any_mouse_down(cx.listener(move |host, event: &MouseDownEvent, _, _| {
+            if event.button == MouseButton::Left && host.tabs_movable() {
+                host.tabs.gesture.press(epoch, id);
+            }
+        }))
         .on_key_down(cx.listener(move |host, event: &KeyDownEvent, window, cx| {
             let Some(shift) = shift(&event.keystroke) else {
                 return;
@@ -65,9 +165,14 @@ pub(super) fn movable(
                 host.shift_tab(id, shift, cx);
             }
         }))
-        .on_drag(drag, move |drag, _, _, cx| {
-            let title = drag.title.clone();
-            cx.new(|_| Preview { title, p })
+        .on_drag(drag, move |drag, _, window, cx| {
+            let _ = host.update(cx, |host, cx| host.start_drag(epoch, drag.id, window, cx));
+            let drag = TabDrag {
+                id: drag.id,
+                title: drag.title.clone(),
+            };
+            let host = host.clone();
+            cx.new(|_| Preview { drag, host, p })
         })
 }
 
@@ -79,40 +184,55 @@ pub(super) fn drop_target(
     cx: &Context<Host>,
 ) -> Stateful<Div> {
     let fill = surfaces::color(p.theme.control(ButtonKind::Quiet).hover);
-    // GPUI drops on the release of any button. Only the left one started this.
-    el.capture_any_mouse_up(cx.listener(|_, event: &MouseUpEvent, window, cx| {
-        if event.button != MouseButton::Left {
-            cx.stop_active_drag(window);
+    let host = cx.weak_entity();
+    el.drag_over::<TabDrag>(move |style, drag, _, cx| {
+        if drag.id != id && drag.current(&host, cx) {
+            style.bg(fill)
+        } else {
+            style
         }
-    }))
-    .drag_over::<TabDrag>(
-        move |style, drag, _, _| {
-            if drag.id == id { style } else { style.bg(fill) }
-        },
-    )
+    })
     .on_drop(cx.listener(move |host, drag: &TabDrag, window, cx| {
         host.drop_tab(drag.id, id, window, cx);
     }))
 }
 
-/// End a drag that Escape, a lost release or an empty destination abandons.
+/// End a gesture that Escape, another button, a lost release or an empty
+/// destination abandons.
 pub(super) fn drag_surface(root: Stateful<Div>, cx: &Context<Host>) -> Stateful<Div> {
+    // Listen on the window because controls hide releases from the root.
+    let host = cx.weak_entity();
+    let pointer = canvas(
+        |_, _, _| (),
+        move |_, (), window, _| {
+            let released = host.clone();
+            window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                if phase.capture() {
+                    let _ = released.update(cx, |host, cx| {
+                        let next = host.tabs.gesture.release(event.button);
+                        host.advance_drag(next, window, cx);
+                    });
+                }
+            });
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                if phase.capture() {
+                    let _ = host.update(cx, |host, cx| {
+                        let next = host.tabs.gesture.motion(event.pressed_button);
+                        host.advance_drag(next, window, cx);
+                    });
+                }
+            });
+        },
+    )
+    .absolute()
+    .size_0();
     root.capture_key_down(cx.listener(|host, event: &KeyDownEvent, window, cx| {
-        if event.keystroke.key == "escape" && cx.stop_active_drag(window) {
+        if event.keystroke.key == "escape" && host.cancel_drag(window, cx) {
             window.prevent_default();
             cx.stop_propagation();
-            host.leave_drag(window, cx);
         }
     }))
-    .on_drag_move(
-        cx.listener(|_, event: &gpui::DragMoveEvent<TabDrag>, window, cx| {
-            // A release outside the window arrives as a move without a button.
-            if event.event.pressed_button != Some(MouseButton::Left) {
-                cx.stop_active_drag(window);
-            }
-        }),
-    )
-    .on_drop(cx.listener(|host, _: &TabDrag, window, cx| host.leave_drag(window, cx)))
+    .child(pointer)
 }
 
 impl Host {
@@ -127,6 +247,24 @@ impl Host {
         }
     }
 
+    /// The guarded press is cleared by a key, blur or another button.
+    fn start_drag(&mut self, epoch: u64, id: OpenId, window: &mut Window, cx: &mut Context<Self>) {
+        let pressed = self.modal_press.take().is_some();
+        let current = self.tabs.epoch == epoch && self.tabs_movable() && window.is_window_active();
+        if !(pressed && current && self.tabs.gesture.start(epoch, id)) {
+            self.cancel_drag(window, cx);
+            Self::stop_native_drag(window, cx);
+        }
+    }
+
+    /// GPUI installs a drag after its start callback returns, even a refused
+    /// one. Left alone it would swallow the next click.
+    pub(super) fn stop_native_drag(window: &Window, cx: &mut Context<Self>) {
+        cx.defer_in(window, |_, window, cx| {
+            cx.stop_active_drag(window);
+        });
+    }
+
     fn drop_tab(
         &mut self,
         id: OpenId,
@@ -134,17 +272,46 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.tabs_movable() && self.sessions.move_tab(id, target) {
+        if self.tabs.gesture.dragging(self.tabs.epoch, id)
+            && self.tabs_movable()
+            && window.is_window_active()
+            && self.sessions.move_tab(id, target)
+        {
             self.tab_moved(id, cx);
         }
-        self.leave_drag(window, cx);
+        self.cancel_drag(window, cx);
     }
 
-    /// The press that began the drag took focus from the document.
-    fn leave_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.tabs_movable() {
+    fn advance_drag(&mut self, next: Next, window: &mut Window, cx: &mut Context<Self>) {
+        match next {
+            Next::Keep => {}
+            Next::Cancel => {
+                self.cancel_drag(window, cx);
+            }
+            Next::Settle => cx.defer_in(window, |host, window, cx| {
+                host.cancel_drag(window, cx);
+            }),
+        }
+    }
+
+    /// End the gesture, including a press that has not become a drag.
+    pub(super) fn end_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let ended = self.tabs.gesture.cancel();
+        if ended {
+            self.modal_press = None;
+            cx.stop_active_drag(window);
+            cx.notify();
+        }
+        ended
+    }
+
+    /// End the gesture and return the focus its press took from the document.
+    pub(crate) fn cancel_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let ended = self.end_drag(window, cx);
+        if ended && self.tabs_movable() {
             self.focus_screen(window, cx);
         }
+        ended
     }
 
     fn tab_moved(&mut self, id: OpenId, cx: &mut Context<Self>) {
@@ -218,5 +385,82 @@ mod tests {
         ] {
             assert_eq!(parse(key), None, "{key}");
         }
+    }
+
+    const EPOCH: u64 = 7;
+    const LEFT: MouseButton = MouseButton::Left;
+
+    fn pressed() -> (Gesture, OpenId) {
+        let id = OpenId::new();
+        let mut gesture = Gesture::default();
+        gesture.press(EPOCH, id);
+        (gesture, id)
+    }
+
+    #[test]
+    fn a_press_cancelled_before_the_drag_cannot_start_or_drop() {
+        // Escape and blur both cancel here while GPUI keeps its pending press.
+        let (mut gesture, id) = pressed();
+        assert!(gesture.cancel(), "focus returns to the document");
+        assert!(!gesture.start(EPOCH, id));
+        assert!(!gesture.dragging(EPOCH, id));
+        assert_eq!(gesture.release(LEFT), Next::Keep);
+        assert!(!gesture.cancel(), "a later Escape belongs to the document");
+
+        // A fresh press works again.
+        gesture.press(EPOCH, id);
+        assert!(gesture.start(EPOCH, id));
+        assert!(gesture.dragging(EPOCH, id));
+    }
+
+    #[test]
+    fn a_cancelled_drag_cannot_drop_or_resume() {
+        let (mut gesture, id) = pressed();
+        assert!(gesture.start(EPOCH, id));
+        assert!(gesture.cancel());
+        assert!(!gesture.dragging(EPOCH, id));
+        assert!(!gesture.start(EPOCH, id));
+    }
+
+    #[test]
+    fn a_drag_keeps_its_original_tab_and_epoch() {
+        let (mut gesture, id) = pressed();
+        assert!(!gesture.start(EPOCH + 1, id));
+        assert!(!gesture.start(EPOCH, OpenId::new()));
+        assert!(gesture.start(EPOCH, id));
+        assert!(!gesture.dragging(EPOCH + 1, id));
+        assert!(!gesture.dragging(EPOCH, OpenId::new()));
+        assert!(gesture.dragging(EPOCH, id));
+    }
+
+    #[test]
+    fn a_wrong_or_lost_button_cancels_and_returns_focus() {
+        for drag in [false, true] {
+            let (mut gesture, id) = pressed();
+            if drag {
+                assert!(gesture.start(EPOCH, id));
+            }
+            assert_eq!(gesture.motion(Some(LEFT)), Next::Keep);
+            assert_eq!(gesture.motion(None), Next::Cancel);
+            assert_eq!(gesture.motion(Some(MouseButton::Right)), Next::Cancel);
+            assert_eq!(gesture.release(MouseButton::Right), Next::Cancel);
+            // `Host::cancel_drag` returns focus only if a gesture was held.
+            assert!(gesture.cancel());
+            assert_eq!(gesture.motion(None), Next::Keep);
+            assert_eq!(gesture.release(MouseButton::Right), Next::Keep);
+        }
+    }
+
+    #[test]
+    fn a_click_ends_quietly_and_a_drop_settles_after_its_target() {
+        let (mut gesture, id) = pressed();
+        assert_eq!(gesture.release(LEFT), Next::Keep);
+        assert!(!gesture.cancel());
+
+        gesture.press(EPOCH, id);
+        assert!(gesture.start(EPOCH, id));
+        assert_eq!(gesture.release(LEFT), Next::Settle);
+        assert!(gesture.dragging(EPOCH, id), "the drop still needs it");
+        assert!(gesture.cancel());
     }
 }

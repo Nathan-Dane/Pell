@@ -63,6 +63,7 @@ pub(super) struct Tabs {
     pub menu: Option<Menu>,
     /// Focus follows a tab's identity, so it survives a move.
     focus: HashMap<OpenId, FocusHandle>,
+    gesture: reorder::Gesture,
     /// Where the last moved tab went, for screen readers.
     moved: Option<gpui::SharedString>,
     /// The painted header, which menus use as their anchor.
@@ -115,6 +116,7 @@ impl Host {
     }
 
     fn mounted(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.end_drag(window, cx);
         self.tabs.epoch += 1;
         self.tabs.moved = None;
         self.tabs.pristine = false;
@@ -861,6 +863,10 @@ impl Host {
         );
         let passive = state == HeaderState::Passive;
         let movable = state == HeaderState::Live && tabs.len() > 1;
+        // Nothing listens for the release behind a menu or decision.
+        if !movable && self.tabs.gesture.cancel() {
+            Self::stop_native_drag(window, cx);
+        }
         let (plus, file) = if passive {
             let face = |id, label| passive_face(button(false, cx, p, id, label, ButtonKind::Quiet));
             let plus = Icon::New
@@ -966,7 +972,7 @@ impl Host {
                                 .aria_selected(tab.active)
                                 .aria_position_in_set(index)
                         })
-                        .when(movable, |el| reorder::movable(el, id, title, p, cx))
+                        .when(movable, |el| reorder::movable(el, id, title, epoch, p, cx))
                         .min_w_0()
                         .w(px(width - if tab.active { TAB_CLOSE } else { 0. }))
                         .justify_start()

@@ -255,9 +255,7 @@ impl Host {
             self.press = None;
             self.modal_press = None;
             self.disarm_tab_filter();
-            if self.files.is_some() {
-                cx.stop_active_drag(window);
-            }
+            self.cancel_drag(window, cx);
             if let Some(review) = &mut self.review {
                 review.clear_press();
             }

@@ -67,7 +67,9 @@ history and viewport without accepting input meant for the previous tab.
    pass them to `Workspace::relocate`, the only place that changes the order. Run
    `cargo test -p pell-actions --lib relocation` for order, close and pending jobs, then
    `cargo test -p pell-views --test save_lifecycle moved_tabs` for saves, Opens
-   and Undo. Check drag, focus return and spoken positions by hand.
+   and Undo. `Gesture` in reorder ties a drop to its original press. Run
+   `cargo test -p pell-ui --lib reorder` for cancelled drags. Check drag,
+   focus return and spoken positions by hand.
 
 ## Open and inspect
 

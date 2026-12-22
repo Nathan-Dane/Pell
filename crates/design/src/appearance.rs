@@ -184,6 +184,15 @@ impl Color {
     const fn opaque(rgb: u32) -> Self {
         Self::new(rgb, 1.)
     }
+
+    fn over(self, backdrop: u32) -> Self {
+        let channel = |shift: u32| {
+            let top = ((self.rgb >> shift) & 255) as f32;
+            let base = ((backdrop >> shift) & 255) as f32;
+            ((base + self.alpha * (top - base)).round() as u32) << shift
+        };
+        Self::opaque(channel(16) | channel(8) | channel(0))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -229,10 +238,13 @@ pub struct SurfaceRecipe {
     pub shadow_details: &'static [Shadow],
 }
 
-/// Inclusive sRGB channel limits in RGB order for a locally filtered island.
+/// A surface over locally filtered editor content, with inclusive sRGB channel
+/// limits in RGB order for that content.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct LocalIsland {
+pub struct LocalSurface {
     pub recipe: SurfaceRecipe,
+    /// Replaces the tint where nothing was painted beneath.
+    pub clear: Color,
     pub min_rgb: [u8; 3],
     pub max_rgb: [u8; 3],
 }
@@ -282,24 +294,39 @@ impl Theme {
     }
 
     /// Clamp each blurred sRGB pixel to these bounds before painting the
-    /// island tint. Use the opaque surface when local filtering is unavailable.
-    pub fn local_island(self) -> Option<LocalIsland> {
+    /// surface tint. Only islands and the Files sheet float over the editor.
+    /// Use the opaque surface when local filtering is unavailable.
+    pub fn local_surface(self, role: SurfaceRole) -> Option<LocalSurface> {
+        use ColorScheme::{Dark, Light};
+        use SurfaceRole::{Island, SpaceSheet};
+
         if self.borders == BorderPolicy::HighContrast {
             return None;
         }
         // Keep pressed details legible after byte rounding. The light tint
         // needs a higher floor. The dark tint admits enough paper to match the
         // unfiltered face at rest, which leaves room for ink to show below the
-        // brightest face that those details allow.
-        let (alpha, min_rgb, max_rgb) = match self.scheme {
-            ColorScheme::Light => (0.665, [195; 3], [255; 3]),
-            ColorScheme::Dark => (0.80, [0; 3], [43, 43, 49]),
+        // brightest face that those details allow. The sheet's rows are easier
+        // to read than an island's, so its dark face can brighten further.
+        let (alpha, blur, min_rgb, max_rgb) = match (self.scheme, role) {
+            (Light, Island) => (0.665, 16.8, [195; 3], [255; 3]),
+            (Dark, Island) => (0.80, 16.8, [0; 3], [43, 43, 49]),
+            (Light, SpaceSheet) => (0.70, 20., [195; 3], [255; 3]),
+            (Dark, SpaceSheet) => (0.80, 20., [0; 3], [82, 82, 88]),
+            _ => return None,
         };
-        let mut recipe = self.surface_recipe(SurfaceRole::Island, true);
+        let mut recipe = self.surface_recipe(role, true);
         recipe.fill.alpha = alpha;
-        recipe.backdrop.as_mut()?.blur = 16.8;
-        Some(LocalIsland {
+        recipe.backdrop.as_mut()?.blur = blur;
+        let clear = match role {
+            Island => self.blurred_surface(Island).fill,
+            // A sheet covers most of the window. Blank paper beneath it looks
+            // the same as the filter's own blank areas.
+            _ => recipe.fill.over(self.palette().paper),
+        };
+        Some(LocalSurface {
             recipe,
+            clear,
             min_rgb,
             max_rgb,
         })
@@ -307,13 +334,15 @@ impl Theme {
 
     /// Verified native blur with sRGB compositing and no input channel bound.
     /// Check window and island support separately. SelectedTab needs an island
-    /// underneath. Other surfaces keep their opaque material recipes.
+    /// underneath, and Space the window tint. Paint Space's drop shadows only
+    /// outside its edge, because they would show through. Other surfaces keep
+    /// their opaque material recipes.
     pub fn blurred_surface(self, role: SurfaceRole) -> SurfaceRecipe {
         use ColorScheme::{Dark, Light};
         use SurfaceRole::*;
 
         if self.borders == BorderPolicy::HighContrast
-            || !matches!(role, Window | Island | SelectedTab)
+            || !matches!(role, Window | Island | Space | SelectedTab)
         {
             return self.surface_recipe(role, false);
         }
@@ -325,6 +354,14 @@ impl Theme {
             recipe.fill = match self.scheme {
                 Light => Color::new(0xfdfdfe, 0.925),
                 Dark => Color::new(0x16191e, 0.90),
+            };
+            return recipe;
+        }
+        if role == Space {
+            // The window tint already bounds the desktop beneath the dock.
+            recipe.fill.alpha = match self.scheme {
+                Light => 0.50,
+                Dark => 0.60,
             };
             return recipe;
         }

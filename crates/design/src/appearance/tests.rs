@@ -704,7 +704,10 @@ fn live_blur_keeps_geometry_and_respects_high_contrast_without_a_bound() {
         for role in ROLES {
             let solid = theme.surface(role);
             let glass = theme.blurred_surface(role);
-            if matches!(role, SurfaceRole::Island | SurfaceRole::Window) {
+            if matches!(
+                role,
+                SurfaceRole::Island | SurfaceRole::Window | SurfaceRole::Space
+            ) {
                 assert!(glass.backdrop.is_some());
                 assert!(glass.fill.alpha < 1.);
                 assert_eq!(
@@ -816,7 +819,9 @@ fn local_island_preserves_paper_and_limits_extreme_pixels_before_tinting() {
             scheme,
             ..Theme::default()
         };
-        let local = theme.local_island().expect("standard contrast");
+        let local = theme
+            .local_surface(SurfaceRole::Island)
+            .expect("standard contrast");
         assert_eq!((local.min_rgb, local.max_rgb), (min, max));
         assert_eq!(local.recipe.fill, tint);
         assert_eq!(local.recipe.backdrop.expect("local filter").blur, 16.8);
@@ -825,7 +830,7 @@ fn local_island_preserves_paper_and_limits_extreme_pixels_before_tinting() {
                 borders: BorderPolicy::HighContrast,
                 ..theme
             }
-            .local_island()
+            .local_surface(SurfaceRole::Island)
             .is_none()
         );
 
@@ -863,7 +868,9 @@ fn ink_behind_an_island_shows_without_moving_its_resting_color() {
             ..Theme::default()
         };
         let p = theme.palette();
-        let local = theme.local_island().expect("standard contrast");
+        let local = theme
+            .local_surface(SurfaceRole::Island)
+            .expect("standard contrast");
         let face = |backdrop: u32| {
             let [_, r, g, b] = backdrop.to_be_bytes();
             let [r, g, b] =
@@ -887,6 +894,95 @@ fn ink_behind_an_island_shows_without_moving_its_resting_color() {
                     "{inked:06x} over {blank:06x}"
                 );
             }
+        }
+    }
+}
+
+fn assert_files_controls(theme: Theme, parent: u32) {
+    assert_foregrounds(theme, parent);
+    let p = theme.palette();
+    let thumb = Color::new(p.quiet, SCROLL_THUMB_OPACITY);
+    contrast(composite(thumb, parent), parent, 3.);
+    let row = theme.control(ControlRole::Quiet);
+    let secondary = theme.files_secondary().rgb;
+    for (state, minimum) in [(row.fill, 4.5), (row.hover, 4.5), (row.pressed, 3.)] {
+        let bg = composite(state, parent);
+        contrast(secondary, bg, minimum);
+        contrast(p.ink, bg, 4.5);
+        contrast(p.focus, bg, 3.);
+    }
+}
+
+#[test]
+fn a_docked_sidebar_shows_the_desktop_through_the_window_tint_and_stays_readable() {
+    for scheme in [ColorScheme::Light, ColorScheme::Dark] {
+        let theme = Theme {
+            scheme,
+            ..Theme::default()
+        };
+        let solid = theme.surface(SurfaceRole::Space);
+        let glass = theme.blurred_surface(SurfaceRole::Space);
+        assert_eq!(glass.fill.rgb, solid.fill.rgb);
+        let window = theme.blurred_surface(SurfaceRole::Window).fill;
+        let [black, white] = [0, 0xffffff].map(|desktop| {
+            let parents = composite_variants(window, desktop);
+            for parent in parents {
+                for face in composite_variants(glass.fill, parent) {
+                    assert_files_controls(theme, face);
+                }
+            }
+            composite(glass.fill, parents[0])
+        });
+        for shift in [0_u32, 8, 16] {
+            let channel = |rgb: u32| (rgb >> shift) & 255;
+            assert!(channel(white) - channel(black) >= 8);
+            // Whatever is behind the window, the face stays near its solid tone.
+            for face in [black, white] {
+                assert!(channel(face).abs_diff(channel(solid.fill.rgb)) <= 20);
+            }
+        }
+    }
+}
+
+#[test]
+fn the_files_sheet_shows_ink_beneath_it_and_stays_readable() {
+    for (scheme, visible) in [(ColorScheme::Light, 8), (ColorScheme::Dark, 6)] {
+        let theme = Theme {
+            scheme,
+            ..Theme::default()
+        };
+        let p = theme.palette();
+        let role = SurfaceRole::SpaceSheet;
+        let local = theme.local_surface(role).expect("standard contrast");
+        assert_eq!(
+            local.recipe.fill.rgb,
+            theme.surface_recipe(role, true).fill.rgb
+        );
+        let low = u32::from_be_bytes([0, local.min_rgb[0], local.min_rgb[1], local.min_rgb[2]]);
+        let high = u32::from_be_bytes([0, local.max_rgb[0], local.max_rgb[1], local.max_rgb[2]]);
+        for pixel in [low, high, p.paper] {
+            for face in composite_variants(local.recipe.fill, pixel) {
+                assert_files_controls(theme, face);
+            }
+        }
+        let blank = composite(local.recipe.fill, p.paper);
+        assert_eq!(local.clear, Color::opaque(blank));
+        // Ordinary prose stays inside the limits, so its shape survives them.
+        let prose = composite(Color::new(p.ink, 0.15), p.paper);
+        let inked = composite(local.recipe.fill, prose);
+        for shift in [8_u32, 16] {
+            let channel = |rgb: u32| (rgb >> shift) & 255;
+            assert!((channel(low)..=channel(high)).contains(&channel(prose)));
+            assert!(channel(blank).abs_diff(channel(inked)) >= visible);
+        }
+        for role in ROLES {
+            let expected = matches!(role, SurfaceRole::Island | SurfaceRole::SpaceSheet);
+            assert_eq!(theme.local_surface(role).is_some(), expected);
+            let high = Theme {
+                borders: BorderPolicy::HighContrast,
+                ..theme
+            };
+            assert_eq!(high.local_surface(role), None);
         }
     }
 }

@@ -425,6 +425,10 @@ the tint and opaque masks. For macOS traffic lights compare the transparent
 Run `cargo test --locked -p pell-ui --lib traffic_light`. For the editor islands follow [live paint](../crates/ui/src/editor/layout.rs)
 through [local surfaces](../crates/ui/src/surfaces/local.rs) to the
 [filter](../crates/ui/src/surfaces/blur.rs) and [glyph admission](../crates/ui/src/surfaces/blur/glyph/cache.rs).
+The Files sheet takes its face from `Layer::backdrop` there and a dock from
+`docked_backdrop` in the surface recipes. Both are chosen in `sidebar_layer` in
+the [sidebar](../crates/ui/src/sidebar.rs). For their contrast run
+`cargo test --locked -p pell-design appearance`.
 Run `cargo test --locked -p pell-ui --lib surfaces::` for paint order, coverage,
 tile reuse and work limits. See [manual checks](../CONTRIBUTING.md#check-window-translucency).
 

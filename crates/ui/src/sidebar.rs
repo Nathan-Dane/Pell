@@ -902,7 +902,23 @@ impl Host {
         } else {
             SurfaceRole::SpaceSheet
         };
-        let recipe = surfaces::recipe(p, role);
+        // The editor never reaches a dock, which shows the window's own blur. The
+        // layer is live only where the sheet covers the text view.
+        let backdrop = if mode == Mode::Dock {
+            let capabilities = self.materials.as_ref().map(|m| m.capabilities());
+            surfaces::docked_backdrop(p, capabilities.unwrap_or_default())
+        } else {
+            self.local.layer.backdrop(p, role)
+        };
+        let panel = div().id("files-sidebar");
+        let panel = if backdrop.is_some() {
+            panel
+        } else {
+            surfaces::paint(panel, surfaces::recipe(p, role))
+        };
+        // Outside the panel's clip, so its shadow survives.
+        let root =
+            root.children(backdrop.map(|face| within(div(), place.panel, (0., 0.)).child(face)));
         // A dock's messages are in the document pane.
         let warnings = (mode != Mode::Dock && !beside)
             .then(|| self.sheet_warnings(contents.tree.width, p, window))
@@ -912,23 +928,19 @@ impl Host {
             height: place.panel.bottom() - PANEL_PADDING - contents.tree.top,
             ..contents.tree
         };
-        let panel = within(
-            surfaces::paint(div().id("files-sidebar"), recipe),
-            place.panel,
-            (0., 0.),
-        )
-        .rounded(px(PANEL_RADIUS))
-        .overflow_hidden()
-        .text_color(rgb(p.ink))
-        .text_size(px(pell_design::LABEL_SIZE))
-        .children(tools)
-        .child(
-            within(div(), slot, origin)
-                .flex()
-                .flex_col()
-                .child(body)
-                .children(warnings),
-        );
+        let panel = within(panel, place.panel, (0., 0.))
+            .rounded(px(PANEL_RADIUS))
+            .overflow_hidden()
+            .text_color(rgb(p.ink))
+            .text_size(px(pell_design::LABEL_SIZE))
+            .children(tools)
+            .child(
+                within(div(), slot, origin)
+                    .flex()
+                    .flex_col()
+                    .child(body)
+                    .children(warnings),
+            );
         let notices = (mode != Mode::Dock && beside)
             .then(|| self.sheet_notices(place.panel.right(), p, window));
         if !live {

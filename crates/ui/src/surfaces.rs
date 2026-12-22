@@ -5,8 +5,8 @@ pub(crate) use local::{Layer, Local, Source};
 
 use super::Palette;
 use gpui::{
-    BorderStyle, Bounds, BoxShadow, Canvas, FocusHandle, Hsla, PaintQuad, Pixels, Styled, canvas,
-    px, quad, rgb, transparent_black,
+    BorderStyle, Bounds, BoxShadow, Canvas, ContentMask, Corners, FocusHandle, Hsla, PaintQuad,
+    Pixels, Styled, Window, canvas, point, px, quad, rgb, transparent_black,
 };
 use pell_design::appearance::{
     BorderPlacement, Color, ControlRecipe, DockSide, Material, Shadow, Stroke, SurfaceRecipe,
@@ -20,6 +20,106 @@ pub(super) fn window_recipe(p: Palette, capabilities: MaterialCapabilities) -> S
     } else {
         recipe(p, SurfaceRole::Window)
     }
+}
+
+/// The docked sidebar's face over the window tint, or none when the window is
+/// opaque and the ordinary recipe applies. It fills its parent. Mount it outside
+/// the panel's own clip, which would cut off its shadow.
+pub(super) fn docked_backdrop(
+    p: Palette,
+    capabilities: MaterialCapabilities,
+) -> Option<Canvas<()>> {
+    let face = capabilities
+        .window_blur
+        .then(|| p.theme.blurred_surface(SurfaceRole::Space))
+        .filter(|face| face.backdrop.is_some())?;
+    Some(
+        canvas(
+            |_, _, _| (),
+            move |bounds, (), window, _| paint_glass(face, bounds, window),
+        )
+        .absolute()
+        .inset_0(),
+    )
+}
+
+fn paint_glass(face: SurfaceRecipe, bounds: Bounds<Pixels>, window: &mut Window) {
+    let corners = Corners::from(px(face.geometry.radius));
+    let shadows: Vec<_> = face
+        .shadow
+        .into_iter()
+        .chain(face.shadow_details.iter().copied())
+        .map(paint_shadow)
+        .chain(
+            face.border
+                .map(|stroke| contour(stroke, face.border_placement, false)),
+        )
+        .collect();
+    let client = Bounds::new(Default::default(), window.viewport_size());
+    for bounds_outside in outside(bounds, face.geometry.radius, client) {
+        let mask = ContentMask {
+            bounds: bounds_outside,
+        };
+        window.with_content_mask(Some(mask), |window| {
+            window.paint_drop_shadows(bounds, corners, &shadows);
+        });
+    }
+    window.paint_quad(quad(
+        bounds,
+        corners,
+        color(face.fill),
+        px(0.),
+        transparent_black(),
+        BorderStyle::default(),
+    ));
+    window.paint_inset_shadows(bounds, corners, &shadows);
+}
+
+/// Disjoint strips that cover the client around a rounded face. GPUI paints a
+/// drop shadow under the whole shape, where a translucent fill would show it.
+/// The corners follow the curve in steps of one pixel.
+fn outside(face: Bounds<Pixels>, radius: f32, client: Bounds<Pixels>) -> Vec<Bounds<Pixels>> {
+    let strip = |left, top, right, bottom| {
+        Bounds::from_corners(point(left, top), point(right, bottom)).intersect(&client)
+    };
+    let steps = radius.max(0.).ceil() as usize;
+    let depth = px(steps as f32);
+    let mut strips = vec![
+        strip(client.left(), client.top(), client.right(), face.top()),
+        strip(
+            client.left(),
+            face.bottom(),
+            client.right(),
+            client.bottom(),
+        ),
+        strip(
+            client.left(),
+            face.top() + depth,
+            face.left(),
+            face.bottom() - depth,
+        ),
+        strip(
+            face.right(),
+            face.top() + depth,
+            client.right(),
+            face.bottom() - depth,
+        ),
+    ];
+    for step in 0..steps {
+        // Measure at the row's inner edge, so no strip reaches the fill.
+        let rise = (radius - (step + 1) as f32).max(0.);
+        let inset = px((radius - (radius * radius - rise * rise).sqrt()).floor());
+        let (near, far) = (px(step as f32), px((step + 1) as f32));
+        for (top, bottom) in [
+            (face.top() + near, face.top() + far),
+            (face.bottom() - far, face.bottom() - near),
+        ] {
+            strips.push(strip(client.left(), top, face.left() + inset, bottom));
+            strips.push(strip(face.right() - inset, top, client.right(), bottom));
+        }
+    }
+    strips.retain(|strip| !strip.is_empty());
+    strips
 }
 
 // Keep the default opaque. Only a live editor layer can supply local ink.
@@ -676,6 +776,45 @@ mod tests {
                     .background
                     .is_none()
             );
+        }
+    }
+
+    #[test]
+    fn a_docked_face_needs_window_blur_and_keeps_its_shadow_outside() {
+        let blurred = MaterialCapabilities {
+            window_blur: true,
+            local_blur: false,
+        };
+        let p = Palette::for_scheme(ColorScheme::Light);
+        assert!(docked_backdrop(p, blurred).is_some());
+        assert!(docked_backdrop(p, MaterialCapabilities::default()).is_none());
+        let high = Palette::new(Theme {
+            borders: BorderPolicy::HighContrast,
+            ..Theme::default()
+        });
+        assert!(docked_backdrop(high, blurred).is_none());
+
+        let client = Bounds::new(gpui::point(px(0.), px(0.)), gpui::size(px(300.), px(200.)));
+        let face = Bounds::new(gpui::point(px(8.), px(48.)), gpui::size(px(244.), px(144.)));
+        let radius = 12.;
+        let strips = outside(face, radius, client);
+        for y in 0..200 {
+            for x in 0..300 {
+                let at = gpui::point(px(x as f32 + 0.5), px(y as f32 + 0.5));
+                let hits = strips.iter().filter(|strip| strip.contains(&at)).count();
+                assert!(hits <= 1, "{at:?} is painted twice");
+                // Distance past the rounded edge, positive outside.
+                let half = gpui::point(face.size.width / 2., face.size.height / 2.);
+                let away = at - face.origin - half;
+                let dx = f32::from(away.x).abs() - f32::from(half.x) + radius;
+                let dy = f32::from(away.y).abs() - f32::from(half.y) + radius;
+                let distance = dx.max(0.).hypot(dy.max(0.)) + dx.max(dy).min(0.) - radius;
+                if distance < -0.75 {
+                    assert_eq!(hits, 0, "{at:?} shows through the face");
+                } else if distance > 1.5 {
+                    assert_eq!(hits, 1, "{at:?} lost its shadow");
+                }
+            }
         }
     }
 

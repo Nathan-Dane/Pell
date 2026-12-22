@@ -120,11 +120,11 @@ struct Axis {
 }
 
 impl Axis {
-    fn new(origin: f32, extent: f32, sigma: f32) -> Option<Self> {
+    fn new(origin: f32, extent: f32, sigma: f32, detail: f32) -> Option<Self> {
         if !origin.is_finite() || !(1.0..=8192.).contains(&extent) {
             return None;
         }
-        let count = (extent / (sigma / 3.).max(2.)).ceil() as usize;
+        let count = (extent / (sigma / detail).max(2.)).ceil() as usize;
         let step = extent / count as f32;
         let pad = (3. * sigma / step).ceil() as usize;
         let mut weights: Vec<_> = (0..=2 * pad)
@@ -182,12 +182,16 @@ impl Grid {
         if !(1.0..=32.).contains(&sigma) {
             return None;
         }
-        let x = Axis::new(island.left(), island.size.width, sigma)?;
-        let y = Axis::new(island.top(), island.size.height, sigma)?;
+        // Sample a large surface more coarsely before giving up on it. Two
+        // samples per standard deviation still describe the filtered image.
+        let (x, y) = [3., 2.5, 2.].into_iter().find_map(|detail| {
+            let x = Axis::new(island.left(), island.size.width, sigma, detail)?;
+            let y = Axis::new(island.top(), island.size.height, sigma, detail)?;
+            let cells = x.padded() * y.padded();
+            (cells <= 48_000 && cells * (x.weights.len() + y.weights.len()) <= 2_000_000)
+                .then_some((x, y))
+        })?;
         let cells = x.padded() * y.padded();
-        if cells > 48_000 || cells * (x.weights.len() + y.weights.len()) > 2_000_000 {
-            return None;
-        }
         let padded = Bounds::new(
             point(x.start, y.start),
             size(x.step * x.padded() as f32, y.step * y.padded() as f32),

@@ -556,7 +556,12 @@ No document bytes or revision state enter the filter.
 
 The kit filters glyph coverage and solid fills over the theme’s paper color.
 This approximates the unseen window background under ink without sampling
-the screen. Blank areas use Design’s protected translucent island tint.
+the screen. Blank areas under islands use Design’s protected translucent tint.
+The Files sheet and full sidebar use the same layer with their own tint and
+limits. Their face sits beside the panel, outside its clip, and blank areas are
+opaque. Large surfaces are sampled more coarsely within the same work limits. A
+dock has no editor content behind it. It paints a translucent tint over the
+window's own and clips its shadow to the outside.
 Missing, partial, replayed or over-budget input uses opaque faces. Only the
 full-opacity desktop text path participates. Menus, dialog cards and Windows
 caption masks stay opaque. The gallery and other platforms keep an opaque window.

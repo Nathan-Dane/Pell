@@ -87,6 +87,29 @@ fn reject_invalid_sizes_and_excessive_filter_or_paint_work() {
 }
 
 #[test]
+fn a_full_sidebar_is_sampled_more_coarsely_within_the_same_limits() {
+    for (width, height, fits) in [
+        (244., 700., true),
+        (1424., 844., true),
+        (1904., 1024., true),
+        (2544., 1384., true),
+        (5104., 1384., false),
+    ] {
+        let area = rect(8., 48., width, height);
+        let grid = Grid::new(area, area, 0, 20.);
+        assert_eq!(grid.is_some(), fits, "{width} {height}");
+        let Some(grid) = grid else { continue };
+        assert!(grid.pixels.len() <= 48_000);
+        assert!(grid.x.step <= 10. && grid.y.step <= 10.);
+        // The tile and its guard texels fit the atlas.
+        assert!(grid.x.count <= 510 && grid.y.count <= 510);
+    }
+    let island = rect(0., 0., 600., 40.);
+    let grid = Grid::new(island, island, 0, 16.8).expect("island");
+    assert!(grid.x.step <= 16.8 / 3., "small surfaces keep full detail");
+}
+
+#[test]
 fn traffic_light_exclusion_also_clips_the_island_halo() {
     let viewport = rect(0., 0., 400., 200.);
     let area =

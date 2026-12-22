@@ -12,9 +12,9 @@ use gpui::{
 pub(super) use interaction::{AccessibleFocus, Press, document_button};
 pub(super) use note::NoteFocus;
 pub(super) use notice::FileNotice;
-use pell_design::placement;
 pub(super) use pell_design::placement::{GROUP, TOP};
 use pell_design::{CONTROL_HEIGHT, ISLAND_INSET};
+use pell_design::{appearance::SurfaceRole, placement};
 use pell_views::operations::{FileMenu, FileTarget};
 use pell_views::presentation::{Content, Control, Presentation};
 
@@ -183,14 +183,15 @@ impl Host {
             });
         // Only this direct, full-opacity editor path has complete paint coverage.
         // GPUI keeps inherited opacity private, so admit only this known ancestry.
-        // Overlays, paint-only documents and other renderers keep opaque shells.
+        // The Files sheet and its menus sit above the same path. Panels, paint-only
+        // documents and other renderers keep opaque shells.
         if lines.is_none()
             && self.dialog.is_none()
-            && !self.modal_open()
+            && self.panel.is_none()
             && self.file_lifecycle.review().is_none()
             && self.tabs.menu.is_none()
             && file_notices.is_empty()
-            && p.theme.local_island().is_some()
+            && p.theme.local_surface(SurfaceRole::Island).is_some()
             && let Some(materials) = &self.materials
         {
             self.local.enable(materials, cx);

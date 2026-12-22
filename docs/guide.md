@@ -10,9 +10,11 @@ clear of them. macOS controls the blur strength. Turn on **Reduce transparency**
 **Increase contrast** in Accessibility → Display to make the window opaque.
 Allow about a second for a change to appear. In the editable text view, text
 and selections scrolling behind the tabs, history buttons and status can show
-as soft color. The labels stay sharp. These controls can switch to opaque
-fills for complex text, large areas, notices and overlays. Read-only inspection
-and dialogs keep opaque controls.
+as soft color. The labels stay sharp. Files does the same when it covers the
+text as a sheet or fills the window. Beside the document it shows a little of
+the window's own blur instead. These surfaces can switch to opaque
+fills for complex text, very large windows, notices and header menus. Read-only
+inspection and dialogs keep opaque controls.
 Windows, Linux and the gallery use opaque backgrounds.
 
 ## Write and navigate

@@ -297,6 +297,10 @@ header, history and status. Look for soft color moving with the ink and sharp
 controls above it. Check blank paper, the typing hint, marked text and caret.
 Switch tabs and resize with Files docked. Check for stale color or an offset.
 A long line or many distinct glyphs can trigger an opaque fallback.
+Open Files as a sheet over text, then let it fill a window of about
+1920 × 1080. Look for soft color behind sharp names, and open Sort to check
+that the face does not change. Dock Files over a bright and a dark backdrop.
+Check for a faint tint, an even face and a shadow only outside its edge.
 Open a close decision on an edited note. Check the dimmed document, opaque
 dialog and text alignment, then cancel and keep typing.
 

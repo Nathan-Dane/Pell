@@ -7,10 +7,10 @@ use super::{
 };
 use crate::viewport::PaintArea;
 use gpui::{
-    App, BorderStyle, Bounds, Corners, Div, LineLayout, ParentElement, Pixels, Point, RenderImage,
-    Styled, Window, canvas, div, px, quad, transparent_black,
+    App, BorderStyle, Bounds, Canvas, Corners, Div, LineLayout, ParentElement, Pixels, Point,
+    RenderImage, Styled, Window, canvas, div, px, quad, transparent_black,
 };
-use pell_design::appearance::{Color, SurfaceRecipe, SurfaceRole};
+use pell_design::appearance::{Color, LocalSurface, SurfaceRecipe, SurfaceRole};
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 #[derive(Default)]
@@ -91,11 +91,18 @@ impl Coverage {
         };
     }
 
-    fn output(&self, blur: &mut Blur, bounds: Bounds<Pixels>, p: Palette, scale: f32) -> Output {
+    fn output(
+        &self,
+        blur: &mut Blur,
+        bounds: Bounds<Pixels>,
+        local: Option<LocalSurface>,
+        p: Palette,
+        scale: f32,
+    ) -> Output {
         let Self::Complete(source) = self else {
             return Output::Opaque;
         };
-        let Some(local) = p.theme.local_island() else {
+        let Some(local) = local else {
             return Output::Opaque;
         };
         let Some(effect) = local.recipe.backdrop else {
@@ -234,21 +241,31 @@ impl Layer {
     }
 
     pub(crate) fn shell(&self, p: Palette) -> Div {
-        let Some(frame) = self.0.clone() else {
-            return super::paint(div(), recipe(p, SurfaceRole::Island));
-        };
-        div().rounded(px(p.theme.shape.surface_radius)).child(
+        match self.backdrop(p, SurfaceRole::Island) {
+            Some(face) => div().rounded(px(p.theme.shape.surface_radius)).child(face),
+            None => super::paint(div(), recipe(p, SurfaceRole::Island)),
+        }
+    }
+
+    /// The face of a surface over the live editor, filling its parent. Mount it
+    /// outside any clip of the surface's own content, which would cut off its
+    /// shadow. Without a live layer, paint the opaque recipe instead.
+    pub(crate) fn backdrop(&self, p: Palette, role: SurfaceRole) -> Option<Canvas<()>> {
+        let frame = self.0.clone()?;
+        Some(
             canvas(
                 |_, _, _| (),
                 move |bounds, (), window, _| {
+                    let local = p.theme.local_surface(role);
                     let mut cache = frame.cache.borrow_mut();
                     let output = frame.source.borrow().output(
                         &mut cache.blur,
                         bounds,
+                        local,
                         p,
                         window.scale_factor(),
                     );
-                    cache.face(p, bounds, output, window);
+                    cache.face(recipe(p, role), local, bounds, output, window);
                 },
             )
             .absolute()
@@ -338,24 +355,36 @@ impl Images {
 }
 
 impl Cache {
-    fn face(&mut self, p: Palette, bounds: Bounds<Pixels>, output: Output, window: &mut Window) {
-        let opaque = recipe(p, SurfaceRole::Island);
-        let (face, image) = match output {
-            Output::Opaque => (opaque, None),
-            Output::Clear => (p.theme.blurred_surface(SurfaceRole::Island), None),
-            Output::Image {
-                width,
-                height,
-                bgra,
-            } => match (
-                p.theme.local_island(),
-                self.images.image(width, height, bgra),
-            ) {
-                (Some(local), Some(image)) => (
+    fn face(
+        &mut self,
+        opaque: SurfaceRecipe,
+        local: Option<LocalSurface>,
+        bounds: Bounds<Pixels>,
+        output: Output,
+        window: &mut Window,
+    ) {
+        let (face, image) = match (output, local) {
+            (Output::Opaque, _) | (_, None) => (opaque, None),
+            (Output::Clear, Some(local)) => (
+                SurfaceRecipe {
+                    fill: local.clear,
+                    ..local.recipe
+                },
+                None,
+            ),
+            (
+                Output::Image {
+                    width,
+                    height,
+                    bgra,
+                },
+                Some(local),
+            ) => match self.images.image(width, height, bgra) {
+                Some(image) => (
                     local.recipe,
                     Some((image, image_bounds(bounds, width, height))),
                 ),
-                _ => (opaque, None),
+                None => (opaque, None),
             },
         };
         let corners = Corners::from(px(face.geometry.radius));
@@ -366,7 +395,7 @@ impl Cache {
             .map(paint_shadow)
             .chain(
                 face.border
-                    .map(|stroke| contour(stroke, face.border_placement, face.fill.alpha == 1.)),
+                    .map(|stroke| contour(stroke, face.border_placement, face.backdrop.is_none())),
             )
             .collect();
         window.paint_drop_shadows(bounds, corners, &shadows);

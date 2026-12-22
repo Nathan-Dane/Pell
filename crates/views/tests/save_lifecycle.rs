@@ -1,11 +1,11 @@
 use pell_views::{
     operations::{
         Continuation, Decision, FileCommand, FileCompletion, FileError, FileJob, FileKind,
-        FileLifecycle, FilePhase, FileSource::Document, OpenId, OpenResult, OpenWork,
+        FileLifecycle, FilePhase, FileSource, FileSource::Document, OpenId, OpenResult, OpenWork,
         PickerCompletion, Transition,
     },
     presentation::{
-        CloseAnswer, Inspection, Presenter, SourceCommand, SourcePage, SourceSpan,
+        CloseAnswer, Inspection, Presenter, ReadError, SourceCommand, SourcePage, SourceSpan,
         files::{CheckedFiles, DiskVersion, Files, Opened, labels},
     },
     window::{Screen, Shift, WindowSessions},
@@ -925,7 +925,7 @@ fn request(
     flow: &mut FileLifecycle,
     path: &str,
 ) -> Result<OpenWork, FileError> {
-    let source = workspace.file_source().expect("source");
+    let source = workspace.file_source();
     flow.open_menu();
     let picker = flow.start_picker(FileKind::Open, source).expect("picker");
     let Some(PickerCompletion::Job(job)) =
@@ -1121,11 +1121,7 @@ fn parked_save_conflict_stays_with_its_tab_until_reviewed() {
     assert!(w.activate(owner));
     let mut review = w.take_review(owner).expect("parked comparison");
     assert_eq!(review.review().expect("comparison").disk(), Some("outside"));
-    assert!(
-        review
-            .confirm_replace(w.file_source().expect("source"))
-            .is_some()
-    );
+    assert!(review.confirm_replace(w.file_source()).is_some());
     assert!(w.take_review(owner).is_none());
 }
 
@@ -1382,9 +1378,7 @@ fn workspace_last_tab_leaves_only_after_its_save_succeeds() {
 
     // A running or failed write keeps the tab, its text and the decision.
     DISK.with_borrow_mut(|disk| disk.deny = true);
-    let job = flow
-        .start_save(w.file_source().expect("source"))
-        .expect("save");
+    let job = flow.start_save(w.file_source()).expect("save");
     let work = w.start_write(&mut flow, job).expect("admitted");
     let failed = w.deliver_write(&mut flow, work.execute(FILES));
     assert!(matches!(failed, Some((id, FileCompletion::Failed)) if id == only));
@@ -1394,9 +1388,7 @@ fn workspace_last_tab_leaves_only_after_its_save_succeeds() {
 
     DISK.with_borrow_mut(|disk| disk.deny = false);
     flow.open_menu();
-    let job = flow
-        .start_save(w.file_source().expect("source"))
-        .expect("retry");
+    let job = flow.start_save(w.file_source()).expect("retry");
     let work = w.start_write(&mut flow, job).expect("admitted");
     let saved = w.deliver_write(&mut flow, work.execute(FILES));
     assert!(matches!(
@@ -1419,7 +1411,7 @@ fn workspace_without_a_document_refuses_file_work_begun_for_one() {
     // Both jobs were chosen while the document was open, then it closed.
     let mut saving = FileLifecycle::default();
     let write = save(&mut saving, editor(w.active_mut()));
-    let source = w.file_source().expect("source");
+    let source = w.file_source();
     opening.open_menu();
     let picker = opening
         .start_picker(FileKind::Open, source)
@@ -1431,7 +1423,7 @@ fn workspace_without_a_document_refuses_file_work_begun_for_one() {
     };
     w.begin_tab_close();
     assert!(matches!(w.finish_close(), CloseStep::Removed(_)));
-    assert!(w.active().is_none() && w.file_source().is_none());
+    assert!(w.active().is_none() && matches!(w.file_source(), FileSource::Empty));
 
     assert!(matches!(
         w.start_write(&mut saving, write),
@@ -1450,4 +1442,183 @@ fn workspace_without_a_document_refuses_file_work_begun_for_one() {
 
     w.begin_window_close();
     assert_eq!(w.finish_close(), CloseStep::Window);
+}
+
+/// A window whose only document has closed.
+fn emptied() -> WindowSessions {
+    let mut w = WindowSessions::new(Screen::Example(opened()));
+    w.begin_tab_close();
+    assert!(matches!(
+        w.finish_close(),
+        pell_views::CloseStep::Removed(_)
+    ));
+    w
+}
+
+#[test]
+fn empty_window_shows_the_first_open_and_keeps_the_rest_behind_it() {
+    // The second request names another file, or the same one again.
+    for second in ["second", "first"] {
+        for reverse in [false, true] {
+            let mut w = emptied();
+            let mut flow = FileLifecycle::default();
+            install("first", INITIAL);
+            install("second", INITIAL);
+            let a = request(&mut w, &mut flow, "first").expect("first");
+            let b = request(&mut w, &mut flow, second).expect("second");
+            let (early, late) = if reverse { (b, a) } else { (a, b) };
+            let (early, late) = (early.execute(FILES), late.execute(FILES));
+            let OpenResult::Opened(Opened::Editable(p), true) = w.finish_open(early) else {
+                panic!("the first result has nothing to interrupt")
+            };
+            let shown = w.add(Screen::Example(p));
+            insert(editor(w.active_mut()), "typing");
+
+            let OpenResult::Retry(work) = w.finish_open(late) else {
+                panic!("recheck ownership")
+            };
+            match w.finish_open(work.execute(FILES)) {
+                OpenResult::Activate(id, false) if second == "first" => assert_eq!(id, shown),
+                OpenResult::Opened(opened, false) if second == "second" => {
+                    w.add_background(opened.into());
+                }
+                _ => panic!("a later result must stay behind"),
+            }
+            assert_eq!(w.active_id(), Some(shown));
+            assert_eq!(w.count(), if second == "first" { 1 } else { 2 });
+            assert!(w.active().is_some_and(Screen::dirty) && !w.opening());
+        }
+    }
+}
+
+#[test]
+fn empty_window_picker_outlives_the_arrival_of_a_document() {
+    let mut w = emptied();
+    let mut flow = FileLifecycle::default();
+    install("first", INITIAL);
+    install("second", INITIAL);
+    let first = request(&mut w, &mut flow, "first").expect("first");
+    flow.open_menu();
+    let picker = flow
+        .start_picker(FileKind::Open, w.file_source())
+        .expect("picker");
+    let OpenResult::Opened(opened, true) = w.finish_open(first.execute(FILES)) else {
+        panic!("first document")
+    };
+    let shown = w.add_background(opened.into());
+    insert(editor(w.active_mut()), "typing");
+    let before = editor(w.active_mut()).source_capture().expect("source");
+
+    // The choice is still wanted, but it cannot interrupt the new document.
+    assert!(flow.awaits(&picker));
+    let Some(PickerCompletion::Job(job)) =
+        flow.picked(picker, w.file_source(), Ok::<_, ()>(Some("second".into())))
+    else {
+        panic!("the chosen file must not go stale")
+    };
+    let work = w.start_open(&mut flow, job).expect("admitted");
+    assert!(matches!(
+        w.finish_open(work.execute(FILES)),
+        OpenResult::Opened(_, false)
+    ));
+    assert_eq!(w.active_id(), Some(shown));
+    editor(w.active_mut())
+        .source_command(&before, SourceCommand::Undo)
+        .expect("the document kept its input");
+}
+
+#[test]
+fn empty_window_ignores_replies_to_a_superseded_picker() {
+    // The older picker began either for a document or while nothing was open.
+    for from_document in [true, false] {
+        for selected in [Ok(None), Ok(Some(PathBuf::from("first"))), Err(())] {
+            let mut w = if from_document {
+                WindowSessions::new(Screen::Example(opened()))
+            } else {
+                emptied()
+            };
+            let mut flow = FileLifecycle::default();
+            flow.open_menu();
+            let old = flow
+                .start_picker(FileKind::Open, w.file_source())
+                .expect("old picker");
+            if from_document {
+                w.begin_tab_close();
+                assert!(matches!(
+                    w.finish_close(),
+                    pell_views::CloseStep::Removed(_)
+                ));
+            }
+            flow.open_menu();
+            let next = flow
+                .start_picker(FileKind::Open, w.file_source())
+                .expect("new picker");
+            let generation = flow.generation();
+
+            assert!(!flow.awaits(&old));
+            assert!(flow.picked(old, w.file_source(), selected).is_none());
+            assert!(flow.awaits(&next));
+            assert_eq!(flow.generation(), generation);
+            assert!(matches!(flow.phase(), FilePhase::Picking(FileKind::Open)));
+            assert!(matches!(
+                flow.picked(next, w.file_source(), Ok::<_, ()>(Some("bound".into()))),
+                Some(PickerCompletion::Job(_))
+            ));
+        }
+    }
+}
+
+#[test]
+fn empty_window_recovers_from_a_cancelled_or_failed_open() {
+    let mut w = emptied();
+    let mut flow = FileLifecycle::default();
+    let pick = |flow: &mut FileLifecycle, w: &WindowSessions, selected| {
+        flow.open_menu();
+        let picker = flow
+            .start_picker(FileKind::Open, w.file_source())
+            .expect("picker");
+        flow.picked(picker, w.file_source(), selected)
+    };
+    assert!(pick(&mut flow, &w, Ok(None)).is_none());
+    assert!(matches!(flow.phase(), FilePhase::Idle));
+    assert!(matches!(
+        pick(&mut flow, &w, Err(())),
+        Some(PickerCompletion::Failed)
+    ));
+    assert!(matches!(
+        flow.phase(),
+        FilePhase::Failed {
+            kind: FileKind::Open,
+            error: FileError::Read,
+            ..
+        }
+    ));
+
+    let work = request(&mut w, &mut flow, "bound").expect("admitted");
+    let failed = w.finish_open(work.execute(Files {
+        inspect: |_| Inspection::new(|_| Err(ReadError::Failed)),
+        ..FILES
+    }));
+    assert!(matches!(failed, OpenResult::Failed(path, FileError::Read)
+        if path == Path::new("bound")));
+    assert!(w.active().is_none() && !w.opening());
+    let retry = request(&mut w, &mut flow, "bound").expect("retry");
+    assert!(matches!(
+        w.finish_open(retry.execute(FILES)),
+        OpenResult::Opened(_, true)
+    ));
+}
+
+#[test]
+fn empty_window_drops_an_open_that_finishes_after_it_closes() {
+    let mut w = emptied();
+    let mut flow = FileLifecycle::default();
+    let pending = request(&mut w, &mut flow, "bound").expect("pending");
+    w.begin_window_close();
+    assert_eq!(w.finish_close(), pell_views::CloseStep::Window);
+    assert!(matches!(
+        w.finish_open(pending.execute(FILES)),
+        OpenResult::Ignore
+    ));
+    assert_eq!(w.count(), 0);
 }

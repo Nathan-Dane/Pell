@@ -236,11 +236,8 @@ impl Host {
                     return;
                 }
                 let Some(files) = self.files else { return };
-                if let Some(job) = self
-                    .sessions
-                    .file_source()
-                    .and_then(|source| self.file_lifecycle.confirm_replace(source))
-                {
+                let source = self.sessions.file_source();
+                if let Some(job) = self.file_lifecycle.confirm_replace(source) {
                     if self.dialog.is_some() {
                         self.panel = None;
                         self.focus_leave_save(window, cx);

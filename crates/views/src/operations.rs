@@ -20,6 +20,8 @@ pub use lifecycle::{OpenReply, OpenResult, OpenWork, WriteWork};
 pub enum FileSource<'a> {
     Document(&'a Presenter),
     Inspection(&'a Inspection),
+    /// No document is open. Only New and Open have something to do.
+    Empty,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -130,14 +132,22 @@ impl FileMenu {
 #[derive(Clone, Copy)]
 pub struct FileTarget {
     scope: FileScope,
-    intent: Option<Intent>,
+    /// None when the source offered nothing or a pending request is the target.
+    origin: Option<Origin>,
+}
+
+/// What a command outside a confirmation was offered for.
+#[derive(Clone, Copy)]
+enum Origin {
+    Displayed(Intent),
+    Empty,
 }
 
 impl FileTarget {
     pub fn displayed(intent: Intent) -> Self {
         Self {
             scope: FileScope::Background,
-            intent: Some(intent),
+            origin: Some(Origin::Displayed(intent)),
         }
     }
 
@@ -154,8 +164,12 @@ impl FileTarget {
                             && (command != FileCommand::Save || p.can_save()))
             }
             FileScope::Background | FileScope::Panel(_, None) => {
-                let Some(intent) = self.intent.filter(|i| i.is_new()) else {
-                    return false;
+                let intent = match (self.origin, current) {
+                    (Some(Origin::Empty), FileSource::Empty) => {
+                        return matches!(command, FileCommand::New | FileCommand::Open);
+                    }
+                    (Some(Origin::Displayed(intent)), _) if intent.is_new() => intent,
+                    _ => return false,
                 };
                 match current {
                     FileSource::Document(p) => {
@@ -172,6 +186,7 @@ impl FileTarget {
                         matches!(command, FileCommand::New | FileCommand::Open)
                             && i.accepts_new(intent)
                     }
+                    FileSource::Empty => false,
                 }
             }
         }
@@ -180,20 +195,21 @@ impl FileTarget {
 
 impl<'a> FileSource<'a> {
     pub fn target(self, scope: FileScope) -> FileTarget {
-        let intent = match scope {
+        let origin = match scope {
             FileScope::Background | FileScope::Panel(_, None) => match self {
-                Self::Document(p) => p.new_intent(),
-                Self::Inspection(i) => i.new_note().activation,
+                Self::Document(p) => p.new_intent().map(Origin::Displayed),
+                Self::Inspection(i) => i.new_note().activation.map(Origin::Displayed),
+                Self::Empty => Some(Origin::Empty),
             },
             _ => None,
         };
-        FileTarget { scope, intent }
+        FileTarget { scope, origin }
     }
 
     fn document(self) -> Option<&'a Presenter> {
         match self {
             Self::Document(p) => Some(p),
-            Self::Inspection(_) => None,
+            Self::Inspection(_) | Self::Empty => None,
         }
     }
 
@@ -213,13 +229,23 @@ impl<'a> FileSource<'a> {
 enum ReadSource {
     Document(DraftTarget),
     Page(u64),
+    Empty,
 }
 
 impl ReadSource {
+    /// Whether the read may continue. One begun without a document captured
+    /// nothing that a later arrival could make stale.
     fn matches(&self, current: FileSource<'_>) -> bool {
+        matches!(self, Self::Empty) || self.unchanged(current)
+    }
+
+    /// Whether the window still shows what the read began from. Only then can
+    /// its result take focus.
+    fn unchanged(&self, current: FileSource<'_>) -> bool {
         match self {
             Self::Document(target) => current.document().is_some_and(|p| p.accepts_target(target)),
             Self::Page(id) => matches!(current, FileSource::Inspection(i) if *id == i.page_id()),
+            Self::Empty => matches!(current, FileSource::Empty),
         }
     }
 }
@@ -423,6 +449,7 @@ impl Picker {
                 Operation::Read(ReadSource::Document(p.draft_target()?))
             }
             FileSource::Inspection(i) if !save => Operation::Read(ReadSource::Page(i.page_id())),
+            FileSource::Empty if !save => Operation::Read(ReadSource::Empty),
             _ => return None,
         };
         Some(Self { id, operation })

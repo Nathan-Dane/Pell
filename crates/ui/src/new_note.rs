@@ -32,9 +32,12 @@ impl Host {
         }
         if self.files.is_some()
             && let Some(intent) = item.activation
-            && let Some(source) = self.sessions.file_source()
             && FileMenu::leading(chrome.show_identity)
-                .commands(FileTarget::displayed(intent), source, self.file_scope())
+                .commands(
+                    FileTarget::displayed(intent),
+                    self.sessions.file_source(),
+                    self.file_scope(),
+                )
                 .any(|command| command == FileCommand::SaveAs)
         {
             item.label = labels::START_WITH_SAVE;
@@ -68,9 +71,7 @@ impl Host {
         if command != FileCommand::New && self.files.is_none() {
             return false;
         }
-        let Some(source) = self.sessions.file_source() else {
-            return false;
-        };
+        let source = self.sessions.file_source();
         let target = source.target(FileScope::Background);
         // Keep reserved file shortcuts consumed even on a read-only page.
         if matches!(command, FileCommand::New) && !target.allows(command, source, self.file_scope())

@@ -50,7 +50,9 @@ history and viewport without accepting input meant for the previous tab.
    `cargo test -p pell-views --test save_lifecycle concurrent_open` for both
    reply orders, competing aliases, capacity and a save to a parked tab.
    Use the same command with `workspace_` for refused writes, cancelled quit
-   and a failed save while the last tab closes.
+   and a failed save while the last tab closes, or `empty_window` for Opens
+   without a document. If a late picker reply closes a newer one, start at
+   `awaits` in [lifecycle](../crates/views/src/operations/lifecycle.rs).
 5. [Shell projections](../crates/views/src/presentation/shell.rs) qualify duplicate
    tab names and filter supplied listings. Run
    `cargo test -p pell-views --lib presentation::shell` for names and stale row targets.

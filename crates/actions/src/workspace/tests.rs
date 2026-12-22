@@ -87,6 +87,20 @@ fn work_begun_while_empty_never_claims_a_later_item() {
 }
 
 #[test]
+fn the_first_open_to_finish_in_an_empty_workspace_takes_focus() {
+    for (early, late) in [(1, 2), (2, 1)] {
+        let mut w = emptied();
+        assert!(w.reserve_open(1) && w.reserve_open(2));
+        // A recheck keeps the slot and settles focus on final delivery.
+        assert_eq!(w.resolve_open(early, true), Some(true));
+        assert_eq!(w.resolve_open(early, false), Some(true));
+        let first = w.add("first");
+        assert_eq!(w.resolve_open(late, false), Some(false));
+        assert_eq!((w.active_id(), w.opening()), (Some(first), false));
+    }
+}
+
+#[test]
 fn the_last_item_can_close_after_a_cancelled_quit() {
     let mut w = Workspace::new("only");
     let only = w.active_id().expect("active item");

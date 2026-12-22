@@ -272,7 +272,7 @@ impl Host {
 
     fn leave_save_command(&self, request: CloseRequest) -> Option<FileCommand> {
         self.files?;
-        let source = self.sessions.file_source()?;
+        let source = self.sessions.file_source();
         let confirmation = FileScope::Confirmation(request);
         let target = source.target(confirmation);
         [FileCommand::Save, FileCommand::SaveAs]
@@ -293,10 +293,7 @@ impl Host {
         if self.file_lifecycle.decision().map(Decision::request) != Some(request) {
             return;
         }
-        let Some(target) = self.file_target() else {
-            return;
-        };
-        self.run_file(target, command, window, cx);
+        self.run_file(self.file_target(), command, window, cx);
     }
 
     // The paint-only document and native caption masks sit below this overlay.

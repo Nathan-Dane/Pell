@@ -493,9 +493,8 @@ impl Host {
     }
 
     /// What a file command would act on now.
-    pub(super) fn file_target(&self) -> Option<FileTarget> {
-        let source = self.sessions.file_source()?;
-        Some(source.target(self.file_scope()))
+    pub(super) fn file_target(&self) -> FileTarget {
+        self.sessions.file_source().target(self.file_scope())
     }
 
     pub(super) fn file_in_flight(&self) -> bool {
@@ -564,9 +563,7 @@ impl Host {
     }
 
     fn allows_file(&self, target: FileTarget, command: FileCommand) -> bool {
-        self.sessions
-            .file_source()
-            .is_some_and(|source| target.allows(command, source, self.file_scope()))
+        target.allows(command, self.sessions.file_source(), self.file_scope())
     }
 
     pub(super) fn open_menu(
@@ -728,15 +725,12 @@ impl Host {
     }
 
     pub(super) fn pick_file(&mut self, save: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(target) = self.file_target() else {
-            return;
-        };
         let command = if save {
             FileCommand::SaveAs
         } else {
             FileCommand::Open
         };
-        self.run_file(target, command, window, cx);
+        self.run_file(self.file_target(), command, window, cx);
     }
 
     pub(super) fn run_file(
@@ -793,9 +787,7 @@ impl Host {
                 if matches!(self.file_lifecycle.phase(), FilePhase::Failed { .. }) {
                     self.file_lifecycle.open_menu();
                 }
-                let Some(source) = self.sessions.file_source() else {
-                    return;
-                };
+                let source = self.sessions.file_source();
                 match self.file_lifecycle.start_save(source) {
                     Ok(job) => {
                         self.restore_file_invoker(window, cx);
@@ -830,11 +822,8 @@ impl Host {
         } else {
             FileKind::Open
         };
-        let Some(request) = self
-            .sessions
-            .file_source()
-            .and_then(|source| self.file_lifecycle.start_picker(kind, source))
-        else {
+        let source = self.sessions.file_source();
+        let Some(request) = self.file_lifecycle.start_picker(kind, source) else {
             self.cancel_panel(window, cx);
             if self.dialog.is_some() {
                 self.file_lifecycle.dismiss();
@@ -857,32 +846,24 @@ impl Host {
         cx.spawn_in(window, async move |host, cx| {
             let selected = picker.await;
             let _ = host.update_in(cx, |host, window, cx| {
-                let was_picking = matches!(host.file_lifecycle.phase(), FilePhase::Picking(_));
-                let canceled = matches!(&selected, Ok(None));
-                let Some(source) = host.sessions.file_source() else {
-                    // The document that asked is gone. Its picker must not
-                    // keep the window busy.
-                    if was_picking {
-                        host.file_lifecycle.dismiss();
-                        host.focus_screen(window, cx);
-                        cx.notify();
-                    }
+                // A superseded reply leaves the newer attempt and focus alone,
+                // whether or not a document is open.
+                if !host.file_lifecycle.awaits(&request) {
                     return;
-                };
+                }
+                let canceled = matches!(&selected, Ok(None));
+                let source = host.sessions.file_source();
                 let Some(picked) = host.file_lifecycle.picked(request, source, selected) else {
-                    // A current cancellation unlocks the underlying decision.
-                    // A superseded callback leaves the phase and focus alone.
-                    if was_picking && !host.file_in_flight() {
-                        if host.file_lifecycle.review().is_some() {
-                            host.panel = panel;
-                            host.focus_file_review(window, cx);
-                        } else if canceled && host.dialog.is_some() {
-                            host.focus_leave_save(window, cx);
-                        } else if let Some(panel) = &panel {
-                            host.restore_panel_focus(panel, window, cx);
-                        }
-                        cx.notify();
+                    // The attempt is over. This unlocks the underlying decision.
+                    if host.file_lifecycle.review().is_some() {
+                        host.panel = panel;
+                        host.focus_file_review(window, cx);
+                    } else if canceled && host.dialog.is_some() {
+                        host.focus_leave_save(window, cx);
+                    } else if let Some(panel) = &panel {
+                        host.restore_panel_focus(panel, window, cx);
                     }
+                    cx.notify();
                     return;
                 };
                 host.press = None;
@@ -1165,9 +1146,7 @@ impl Host {
         }
         let key = &event.keystroke;
         retire_press(&mut self.modal_press, event);
-        let Some(target) = self.file_target() else {
-            return;
-        };
+        let target = self.file_target();
         let menu = panel.menu(window, self);
         if let Some(command) = super::new_note::file_shortcut(event) {
             let authorized =
@@ -1238,11 +1217,7 @@ impl Host {
         menu: FileMenu,
         target: FileTarget,
     ) -> impl Iterator<Item = FileCommand> {
-        let scope = self.file_scope();
-        self.sessions
-            .file_source()
-            .into_iter()
-            .flat_map(move |source| menu.commands(target, source, scope))
+        menu.commands(target, self.sessions.file_source(), self.file_scope())
     }
 
     fn panel_items(&self, menu: FileMenu, target: FileTarget) -> Vec<MenuItem> {
@@ -1322,9 +1297,7 @@ impl Host {
         let style = controls::MenuStyle::new(p, pell_platform::primary_pointer(window));
         let id = self.file_lifecycle.generation();
         let phase = self.file_lifecycle.phase();
-        let Some(target) = self.file_target() else {
-            return div();
-        };
+        let target = self.file_target();
         let menu = panel.menu(window, self);
         let trailing = menu == FileMenu::File;
         let details = self.menu_details(menu);

@@ -11,9 +11,9 @@ use crate::{
     files, modal, surfaces,
 };
 use gpui::{
-    AnyElement, Context, Div, Entity, FocusHandle, KeyDownEvent, KeyUpEvent, MouseDownEvent, Role,
-    ScrollStrategy, Subscription, UniformListScrollHandle, Window, canvas, div, prelude::*, px,
-    uniform_list,
+    AnyElement, Context, Div, Entity, FocusHandle, KeyDownEvent, KeyUpEvent, MouseDownEvent,
+    Pixels, Role, ScrollStrategy, Size, Subscription, UniformListScrollHandle, Window, canvas, div,
+    prelude::*, px, uniform_list,
 };
 use pell_design::{CONTROL_HEIGHT, appearance::SurfaceRole};
 use pell_views::{
@@ -147,8 +147,21 @@ struct TabList {
     targets: HashMap<Choice, Target>,
     /// Each section keeps its own place.
     scroll: [UniformListScrollHandle; Section::ALL.len()],
+    extent: Extent,
     enter: EnterPress,
     _blur: Subscription,
+}
+
+/// The visible size of the rows in the last frame.
+#[derive(Default)]
+struct Extent(Option<Size<Pixels>>);
+
+impl Extent {
+    /// Whether the space changed. Scrolling and other redraws repeat the size,
+    /// so they leave the list where the reader put it.
+    fn changed(&mut self, size: Size<Pixels>) -> bool {
+        self.0.replace(size).is_some_and(|before| before != size)
+    }
 }
 
 /// Enter in the filter acts on release, so its repeats cannot reach the note.
@@ -449,6 +462,7 @@ impl Host {
             field,
             targets: HashMap::new(),
             scroll: std::array::from_fn(|_| UniformListScrollHandle::new()),
+            extent: Extent::default(),
             enter: EnterPress::default(),
             _blur: blur,
         };
@@ -504,6 +518,17 @@ impl Host {
             }
         }
         true
+    }
+
+    /// Keep a focused row in full view when the space for the rows changes.
+    /// This runs before the rows are placed, so it takes effect in that frame.
+    fn resize_tab_list(&mut self, surface: Surface, size: Size<Pixels>, window: &Window) {
+        if let Some(list) = self.tabs.lists.slot(surface)
+            && list.extent.changed(size)
+            && let Some(row) = list.focused_row(window)
+        {
+            list.scroll().scroll_to_item(row, ScrollStrategy::Nearest);
+        }
     }
 
     /// The filter, when it should take over focus that left the tree.
@@ -793,6 +818,17 @@ impl Host {
         )
         .absolute()
         .size_0();
+        let host = cx.weak_entity();
+        let extent = canvas(
+            move |bounds, window, cx| {
+                let _ = host.update(cx, |host, _| {
+                    host.resize_tab_list(surface, bounds.size, window);
+                });
+            },
+            |_, (), _, _| (),
+        )
+        .absolute()
+        .inset_0();
         let rows = uniform_list(
             "open-tab-rows",
             count,
@@ -810,6 +846,8 @@ impl Host {
                     .aria_label(list.section.label())
                     .aria_size_of_set(count)
                     .child(presses)
+                    // Measure before the rows below take their scroll position.
+                    .child(extent)
             })
             .child(rows);
         let empty = (count == 0).then(|| list.section.empty(!blank));
@@ -1176,6 +1214,23 @@ mod tests {
         // A menu or sheet keeps focus inside whatever had it before.
         for lost_row in [false, true] {
             assert!(takes_lost_focus(true, lost_row, true));
+        }
+    }
+
+    #[test]
+    fn only_a_new_size_reveals_the_focused_row() {
+        let size = |width, height| gpui::size(px(width), px(height));
+        let mut extent = Extent::default();
+        // Mounting keeps the place that opening the list chose.
+        assert!(!extent.changed(size(242., 300.)));
+        // Wheel scrolling and hover redraw at the same size.
+        for _ in 0..3 {
+            assert!(!extent.changed(size(242., 300.)));
+        }
+        // Each resize reveals once, in either direction.
+        for next in [size(242., 120.), size(242., 300.), size(200., 300.)] {
+            assert!(extent.changed(next));
+            assert!(!extent.changed(next));
         }
     }
 

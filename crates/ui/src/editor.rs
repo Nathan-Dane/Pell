@@ -246,8 +246,7 @@ impl Editor {
                     if scroll != (host.editor.offset, host.editor.track_caret)
                         || host.editor.insets != insets
                         || registered != host.editor.handler.as_ref().map(|h| h.entity_id())
-                        || inert != host.panel.is_some()
-                        || host.dialog.is_some()
+                        || !frame_is_current(inert, host.modal_open(), host.dialog.is_some())
                         || registered.is_some() != host.input_presenter(window).is_some()
                     {
                         return;
@@ -434,11 +433,16 @@ impl Host {
         });
     }
 
+    /// Whether a menu, sheet or decision keeps input from the text.
+    fn input_blocked(&self) -> bool {
+        self.modal_open() || self.dialog.is_some()
+    }
+
     fn input_presenter(&self, window: &Window) -> Option<&Presenter> {
         let Screen::Example(presenter) = self.sessions.active() else {
             return None;
         };
-        if self.panel.is_some() || self.dialog.is_some() || !self.editor.active(window) {
+        if self.input_blocked() || !self.editor.active(window) {
             return None;
         }
         Some(presenter)
@@ -520,7 +524,7 @@ impl Host {
     }
 
     fn scroll_source(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.panel.is_some() || self.dialog.is_some() {
+        if self.input_blocked() {
             return;
         }
         let mut delta = event.delta.pixel_delta(
@@ -548,7 +552,7 @@ impl Host {
     }
 
     fn place_caret(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.panel.is_some() || self.dialog.is_some() {
+        if self.input_blocked() {
             return;
         }
         self.press = None;
@@ -702,6 +706,13 @@ impl Host {
     }
 }
 
+/// Whether a painted frame may update the editor's bounds and reading place.
+/// An inert frame still can while the menu or sheet above it is open. A frame
+/// from before that changed cannot, nor can the backdrop of a decision.
+fn frame_is_current(inert: bool, modal: bool, decision: bool) -> bool {
+    inert == modal && !decision
+}
+
 #[cfg(any(windows, test))]
 fn needs_input_draw(was_focused: bool, focused: bool, registered: bool) -> bool {
     focused && (!was_focused || !registered)
@@ -720,6 +731,19 @@ mod tests {
         }
         assert!(needs_input_draw(true, true, false));
         assert!(!needs_input_draw(true, true, true));
+    }
+
+    #[test]
+    fn frames_beneath_a_sheet_keep_the_editor_geometry_current() {
+        // Resizing under a menu or sheet updates the inert text's bounds.
+        assert!(frame_is_current(true, true, false));
+        assert!(frame_is_current(false, false, false));
+        // Opening or closing the sheet retires the frame before the change.
+        assert!(!frame_is_current(false, true, false));
+        assert!(!frame_is_current(true, false, false));
+        for (inert, modal) in [(true, true), (false, false)] {
+            assert!(!frame_is_current(inert, modal, true));
+        }
     }
 
     #[test]

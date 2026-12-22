@@ -1,7 +1,7 @@
 use pell_views::{
     operations::OpenId,
     presentation::{
-        Inspection, Presenter,
+        Inspection, Presenter, SourceCommand,
         shell::{OpenState, OpenTabs, RecentFiles},
     },
     window::Screen,
@@ -191,13 +191,28 @@ fn unchanged_documents_do_not_need_new_labels() {
     assert!(changed(&mut seen, &ids, &screens, 0));
     assert!(changed(&mut seen, &ids, &screens, 1));
 
-    // The first edit marks the tab. More typing changes no label, but Undo does.
-    for (text, expected) in [("a", true), ("ab", false), ("", true)] {
+    // The first edit marks the tab. More typing changes no label. Undo clears
+    // the mark only once the draft is empty again, and Redo restores it.
+    let steps = [
+        (Ok("a"), "a", true),
+        (Ok("b"), "ab", false),
+        (Err(SourceCommand::Undo), "a", false),
+        (Err(SourceCommand::Undo), "", true),
+        (Err(SourceCommand::Redo), "a", true),
+    ];
+    for (step, text, expected) in steps {
         let Screen::Example(draft) = &mut screens[1] else {
             panic!("draft")
         };
         let input = draft.source_input().expect("input");
-        draft.replace_source(&input, text).expect("edit");
+        match step {
+            Ok(typed) => draft.insert_source(&input, None, typed).expect("type"),
+            Err(command) => {
+                draft.source_command(&input, command).expect("history");
+            }
+        }
+        assert_eq!(draft.source_input().expect("input").text, text);
+        assert_eq!(screens[1].dirty(), !text.is_empty(), "{text}");
         assert_eq!(changed(&mut seen, &ids, &screens, 1), expected, "{text}");
     }
 

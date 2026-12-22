@@ -53,11 +53,15 @@ then close and reopen Files and visit the overflow list. The filter and place
 should survive. Drag the window across 735 px with focus in the filter, on a
 row and in the note. Use Tab and Shift+Tab to move between the sidebar and the
 note, and check that they stay inside the sheet. Hold Enter on a Recent match,
-cross 735 px, then release. Nothing should open. Close the sheet with Escape and
-by pressing outside, opened from Files and from a menu, and check where focus
-returns. In a read-only file opened from a menu, try Page Down afterwards. Start a slow Open and type in
-the filter while it finishes. Change the file on disk and let a save fail with
-the sheet open. Undo afterwards to check that the note itself never changed.
+cross 735 px, then release. Nothing should open. Focus the last visible row
+and shorten the window. The whole row should stay visible, and scrolling away
+from it afterwards should hold. Resize the window with the sheet open, then
+close it and check that the text, caret and clicks still line up. Close the
+sheet with Escape and by pressing outside, opened from Files and from a menu,
+and check where focus returns. In a read-only file opened from a menu, try
+Page Down afterwards. Start a slow Open and type in the filter while it
+finishes. Change the file on disk and let a save fail with the sheet open.
+Undo afterwards to check that the note itself never changed.
 
 Use raw or larger files to check read-only inspection. Scroll in both axes
 to the pane edges behind the floating controls. On a file larger than 128 KiB,

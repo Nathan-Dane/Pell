@@ -261,6 +261,60 @@ impl Theme {
     }
 
     pub fn surface(self, role: SurfaceRole) -> SurfaceRecipe {
+        use ColorScheme::{Dark, Light};
+
+        let translucent = match (self.scheme, self.material) {
+            (Light, Material::Translucent(Underlay::Light { min_channel })) => min_channel >= 0xc0,
+            (Dark, Material::Translucent(Underlay::Dark { max_channel })) => max_channel <= 0x40,
+            _ => false,
+        };
+        self.surface_recipe(role, translucent)
+    }
+
+    /// Use only for verified live blur with sRGB compositing. No channel bound
+    /// is assumed. The caller must check window and local support separately.
+    /// Cards, rows and tabs still need their containing surface underneath.
+    pub fn blurred_surface(self, role: SurfaceRole) -> SurfaceRecipe {
+        use ColorScheme::{Dark, Light};
+        use SurfaceRole::*;
+
+        if self.borders == BorderPolicy::HighContrast {
+            return self.surface_recipe(role, false);
+        }
+        let mut recipe = self.surface_recipe(role, true);
+        // Smallest whole-percent white or black overlay for each limiting
+        // foreground. Fold it into the fill to preserve a single paint pass.
+        let tint = match (self.scheme, role) {
+            (Light, Window) => 0.67, // scroll thumb
+            (Light, Island) => 0.75, // pressed inactive tab
+            (Dark, Island) => 0.49,
+            (Light, Space) => 0.84, // pressed active tab
+            (Dark, Space) => 0.31,
+            (Light, Menu) => 0.70, // pressed shortcuts
+            (Dark, Menu) => 0.47,
+            (Light, Panel | Dock(_)) => 0.70, // file row details
+            (Dark, Panel | Dock(_)) => 0.30,
+            // Header controls paint hover and press over this opaque tab.
+            (Dark, SelectedTab) => 0.32,
+            (Light, SelectedTab)
+            | (Dark, Window)
+            | (_, Sheet | Popup | Dialog | Card | FileRow { .. } | Field) => {
+                return recipe;
+            }
+        };
+        let fill = recipe.fill;
+        let base = fill.alpha * (1. - tint);
+        let alpha = base + tint;
+        let overlay = if self.scheme == Light { 255. } else { 0. };
+        let channel = |shift: u32| {
+            let value = ((fill.rgb >> shift) & 255) as f32;
+            (((value * base + overlay * tint) / alpha).round() as u32) << shift
+        };
+        recipe.fill = Color::new(channel(16) | channel(8) | channel(0), alpha);
+        recipe
+    }
+
+    fn surface_recipe(self, role: SurfaceRole, translucent: bool) -> SurfaceRecipe {
         use SurfaceRole::*;
 
         let (radius, inset, border, elevation) = match role {
@@ -334,7 +388,7 @@ impl Theme {
             }
             _ => border.and_then(|role| self.border(role)),
         };
-        let (fill, backdrop) = self.surface_material(role);
+        let (fill, backdrop) = self.surface_material(role, translucent);
         SurfaceRecipe {
             fill,
             backdrop,
@@ -437,15 +491,10 @@ impl Theme {
         }
     }
 
-    fn surface_material(self, role: SurfaceRole) -> (Color, Option<Backdrop>) {
+    fn surface_material(self, role: SurfaceRole, translucent: bool) -> (Color, Option<Backdrop>) {
         use ColorScheme::{Dark, Light};
         use SurfaceRole::*;
 
-        let translucent = match (self.scheme, self.material) {
-            (Light, Material::Translucent(Underlay::Light { min_channel })) => min_channel >= 0xc0,
-            (Dark, Material::Translucent(Underlay::Dark { max_channel })) => max_channel <= 0x40,
-            _ => false,
-        };
         let (rgb, alpha, opaque, blur, saturation) = match (self.scheme, role) {
             (Light, Window) => (0xf6f8fb, 0.77, 0xeef1f6, 30., 0.78),
             (Dark, Window) => (0x1b1f27, 0.92, 0x1b1f27, 30., 0.78),

@@ -639,3 +639,118 @@ fn elevated_surfaces_keep_exact_keylines_light_and_drop_layers() {
         }
     }
 }
+
+#[test]
+fn live_blur_keeps_geometry_and_respects_high_contrast_without_a_bound() {
+    for scheme in [ColorScheme::Light, ColorScheme::Dark] {
+        let theme = Theme {
+            scheme,
+            material: Material::Translucent(Underlay::Unknown),
+            ..Theme::default()
+        };
+        for role in ROLES {
+            let solid = theme.surface(role);
+            let glass = theme.blurred_surface(role);
+            assert_eq!(glass.backdrop.is_some(), samples_backdrop(role));
+            assert_eq!(
+                SurfaceRecipe {
+                    fill: solid.fill,
+                    backdrop: None,
+                    ..glass
+                },
+                solid
+            );
+            if samples_backdrop(role) {
+                assert!(glass.fill.alpha < 1.);
+            }
+            let high = Theme {
+                borders: BorderPolicy::HighContrast,
+                ..theme
+            };
+            assert_eq!(high.blurred_surface(role), high.surface(role));
+        }
+    }
+}
+
+#[test]
+fn live_blur_protects_text_focus_and_scroll_tracks_at_both_srgb_extremes() {
+    use SurfaceRole::*;
+
+    for scheme in [ColorScheme::Light, ColorScheme::Dark] {
+        let theme = Theme {
+            scheme,
+            ..Theme::default()
+        };
+        let p = theme.palette();
+        for backdrop in [0, 0xffffff] {
+            for role in ROLES.into_iter().filter(|role| samples_backdrop(*role)) {
+                let parent = composite(theme.blurred_surface(role).fill, backdrop);
+                assert_foregrounds(theme, parent);
+                if matches!(role, Window | Space | Menu) {
+                    // The thumb occupies its own gutter outside the row.
+                    let thumb = Color::new(p.quiet, SCROLL_THUMB_OPACITY);
+                    contrast(composite(thumb, parent), parent, 3.);
+                }
+                match role {
+                    Island | Space | Menu => assert_blurred_controls(theme, role, parent),
+                    Panel | Dock(_) => {
+                        for active in [false, true] {
+                            let row = theme.blurred_surface(FileRow { active });
+                            for fill in [row.fill, theme.file_row_hover()] {
+                                let bg = composite(fill, parent);
+                                contrast(theme.file_row_foreground(active).rgb, bg, 4.5);
+                                contrast(p.quiet, bg, 4.5);
+                                contrast(p.focus, bg, 3.);
+                            }
+                        }
+                    }
+                    Dialog => assert_foregrounds(
+                        theme,
+                        composite(theme.blurred_surface(Card).fill, parent),
+                    ),
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+fn assert_blurred_controls(theme: Theme, role: SurfaceRole, parent: u32) {
+    use ControlRole::*;
+    use SurfaceRole::*;
+
+    let p = theme.palette();
+    if matches!(role, Island | Space) {
+        let tab = composite(theme.blurred_surface(SelectedTab).fill, parent);
+        let button = theme.control(Quiet);
+        for state in [button.fill, button.hover, button.pressed] {
+            let bg = composite(state, tab);
+            contrast(theme.selected_tab_foreground().rgb, bg, 4.5);
+            contrast(p.focus, bg, 3.);
+        }
+    }
+    for kind in [Quiet, Selected, InlineAffirmative] {
+        let face = if role == Menu {
+            theme.menu_row(kind)
+        } else {
+            theme.control(kind)
+        };
+        for state in [face.fill, face.hover, face.pressed] {
+            let bg = composite(state, parent);
+            contrast(face.foreground.rgb, bg, 4.5);
+            contrast(face.focus.expect("enabled focus").color.rgb, bg, 3.);
+            contrast(p.ink, bg, 3.);
+            if kind == Quiet && matches!(role, Space | Menu) {
+                contrast(theme.file_row_detail().rgb, bg, 4.5);
+            }
+            // Inactive tab titles and command shortcuts retain quiet ink.
+            if (role == Island && kind == Quiet) || (role == Menu && kind != Selected) {
+                contrast(p.quiet, bg, 4.5);
+            }
+            // Sidebar pointer states replace the active tab fill.
+            if role == Space && kind == Quiet && state != face.fill {
+                contrast(theme.selected_tab_foreground().rgb, bg, 4.5);
+            }
+        }
+    }
+}

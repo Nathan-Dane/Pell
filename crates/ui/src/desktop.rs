@@ -1,9 +1,13 @@
 //! Desktop tabs own independent presenters, undo histories and viewports.
 //! Only the mounted document receives native input. Saves follow their owner.
-use super::{ButtonKind, Host, Palette, Screen, button, editor, frame, island, modal, surfaces};
+use super::{
+    ButtonKind, Host, Palette, Screen, button, editor, frame,
+    icon::{Icon, hint_face},
+    island, modal, surfaces,
+};
 use gpui::{
-    AnyElement, Context, Div, FocusHandle, FontWeight, KeyDownEvent, Pixels, Role, ScrollHandle,
-    Stateful, Window, div, prelude::*, px,
+    AnyElement, Context, Div, FocusHandle, FontWeight, KeyDownEvent, Pixels, Render, Role,
+    ScrollHandle, Stateful, WeakEntity, Window, div, prelude::*, px,
 };
 use pell_design::{
     appearance::{ICON_SIZES, SurfaceRole},
@@ -16,9 +20,10 @@ use pell_views::{
     },
     presentation::{
         Affinity, Anchor, CloseRequest, Selection,
-        files::{Opened, labels as text},
+        files::{FileDetails, Opened, labels as text},
         shell::{self, Tab},
     },
+    window::WindowSessions,
 };
 use std::{
     collections::HashMap,
@@ -682,7 +687,8 @@ impl Host {
     }
 
     /// Place Files, the centered tabs and plus. The document surface paints
-    /// File at the trailing edge using the same bounds.
+    /// File at the trailing edge using the same bounds. Behind a leave
+    /// decision this paints every face, including File, without interaction.
     pub(super) fn desktop_header(
         &mut self,
         root: Stateful<Div>,
@@ -719,10 +725,38 @@ impl Host {
             self.caption,
             client,
         ));
-        let disabled = self.file_locked() || self.panel.is_some();
+        let state = HeaderState::new(
+            self.dialog.is_some(),
+            self.file_locked() || self.panel.is_some(),
+        );
+        let passive = state == HeaderState::Passive;
+        let (plus, file) = if passive {
+            let face = |id, label| passive_face(button(false, cx, p, id, label, ButtonKind::Quiet));
+            let plus = Icon::New
+                .face(face("passive-new", text::START), p, true)
+                .min_w(chrome.button)
+                .w(chrome.button)
+                .into_any_element();
+            let file = header
+                .file
+                .and_then(|_| self.sessions.active().details())
+                .map(|details| {
+                    super::files::file_face(
+                        face("passive-file", text::TITLE),
+                        p,
+                        details.identity,
+                        self.disk_warning().is_some(),
+                        p.ink,
+                        chrome,
+                    )
+                });
+            (Some(plus), file)
+        } else {
+            (plus, None)
+        };
+        let host = cx.weak_entity();
         let mut control = |id: usize, label: String, action: Action| {
-            let focus = self.button_focus(("desktop", id), cx).clone();
-            let kind = if disabled {
+            let kind = if state == HeaderState::Disabled {
                 ButtonKind::Disabled
             } else {
                 ButtonKind::Quiet
@@ -738,9 +772,12 @@ impl Host {
             .aria_label(label)
             .flex_none()
             .px(px(TAB_PADDING));
-            if disabled {
-                return el;
+            match state {
+                HeaderState::Live => {}
+                HeaderState::Disabled => return el,
+                HeaderState::Passive => return passive_face(el),
             }
+            let focus = self.button_focus(("desktop", id), cx).clone();
             self.guarded_action(
                 el,
                 modal::Target::Desktop(epoch, id),
@@ -770,8 +807,9 @@ impl Host {
             } => {
                 let mut row = div()
                     .id("document-tabs")
-                    .role(Role::TabList)
-                    .aria_label(text::OPEN_TABS)
+                    .when(!passive, |el| {
+                        el.role(Role::TabList).aria_label(text::OPEN_TABS)
+                    })
                     .flex()
                     .flex_none()
                     .items_center()
@@ -784,20 +822,22 @@ impl Host {
                         widths[index]
                     };
                     let label = text::tab_name(title, tab.modified);
-                    let ink = if tab.active { p.ink } else { p.quiet };
+                    let ink = tab_ink(p, tab.active);
+                    let (host, id) = (host.clone(), tab.id);
                     let select = control(3 + index, label, Action::Switch(tab.id))
-                        .role(Role::Tab)
-                        .aria_selected(tab.active)
+                        .when(!passive, |el| el.role(Role::Tab).aria_selected(tab.active))
                         .min_w_0()
                         .w(px(width - if tab.active { TAB_CLOSE } else { 0. }))
                         .justify_start()
                         .gap_0()
                         .text_size(px(TAB_TITLE_SIZE))
                         .font_weight(TAB_TITLE_WEIGHT)
-                        .text_color(if tab.active {
-                            surfaces::color(p.theme.selected_tab_foreground())
-                        } else {
-                            gpui::rgb(p.quiet).into()
+                        .text_color(gpui::rgb(ink))
+                        .when(state == HeaderState::Live, |el| {
+                            el.tooltip(move |_, cx| {
+                                let host = host.clone();
+                                cx.new(|_| TabHint { host, id }).into()
+                            })
                         })
                         .when(icons, |el| {
                             el.child(
@@ -875,7 +915,44 @@ impl Host {
                 .child(files),
         )
         .child(strip.children(plus))
+        .children(file)
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeaderState {
+    Live,
+    Disabled,
+    /// Painted behind a leave decision, which owns all input.
+    Passive,
+}
+
+impl HeaderState {
+    /// A save started by the decision must not change the faces behind it.
+    fn new(deciding: bool, unavailable: bool) -> Self {
+        if deciding {
+            Self::Passive
+        } else if unavailable {
+            Self::Disabled
+        } else {
+            Self::Live
+        }
+    }
+}
+
+/// Keep only the style of a button that has no children yet. Focus, listeners,
+/// its accessible role and its hit area all stay behind.
+fn passive_face(mut button: Stateful<Div>) -> Stateful<Div> {
+    let id = button
+        .interactivity()
+        .element_id
+        .take()
+        .expect("buttons have an ID");
+    let mut face = div().id(id);
+    *face.style() = std::mem::take(button.style());
+    // A cursor style alone would create a hit area.
+    face.style().mouse_cursor = None;
+    face
 }
 
 const TAB_PADDING: f32 = 4.;
@@ -889,7 +966,7 @@ const TAB_MARK: f32 = 14.;
 const TAB_CLOSE_FACE: f32 = 24.;
 const TAB_CLOSE: f32 = TAB_CLOSE_FACE + 3.;
 const MIN_TAB: f32 = 52.;
-const MAX_TAB: f32 = 160.;
+const MAX_TAB: f32 = 185.;
 
 fn title_width(window: &Window, title: &str) -> f32 {
     let mut run = window.text_style().to_run(title.len());
@@ -947,10 +1024,50 @@ fn tab_title(tab: &Tab) -> String {
     clean.label()
 }
 
+/// The title and its icon share one ink. Selected ink is opaque in every theme.
+fn tab_ink(p: Palette, active: bool) -> u32 {
+    if active {
+        p.theme.selected_tab_foreground().rgb
+    } else {
+        p.quiet
+    }
+}
+
+/// GPUI keeps this view while the pointer rests, even as the tab changes.
+struct TabHint {
+    host: WeakEntity<Host>,
+    id: OpenId,
+}
+
+impl Render for TabHint {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let text = self
+            .host
+            .upgrade()
+            .and_then(|host| current_hint(&host.read(cx).sessions, self.id));
+        // A closed or replaced tab leaves nothing to describe.
+        div().children(text.map(|text| hint_face(super::window_palette(window), text)))
+    }
+}
+
+fn current_hint(sessions: &WindowSessions, id: OpenId) -> Option<String> {
+    let (_, screen) = sessions.at(sessions.position(id)?)?;
+    screen.details().map(|details| tab_hint(&details))
+}
+
+/// The full name, then the complete path or the lack of a saved destination.
+fn tab_hint(details: &FileDetails<'_>) -> String {
+    let file = &details.identity;
+    format!(
+        "{}\n{}",
+        text::tab_name(&file.name, file.modified),
+        details.destination_label()
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pell_views::window::WindowSessions;
 
     #[test]
     fn tabs_reserve_the_modified_mark_and_an_active_close_control() {
@@ -958,7 +1075,76 @@ mod tests {
         assert_eq!(tab_width(60., true, true), 133.);
         assert_eq!(tab_width(60., false, true), 113.);
         assert_eq!(tab_width(1., false, false), MIN_TAB);
-        assert_eq!(tab_width(900., true, true), MAX_TAB + TAB_CLOSE);
+        // The title's button stops at 185 px. The close control adds its own width.
+        assert_eq!(tab_width(900., true, false), 185.);
+        assert_eq!(tab_width(900., true, true), 212.);
+    }
+
+    #[test]
+    fn a_decision_keeps_the_header_passive_through_its_own_save() {
+        assert_eq!(HeaderState::new(false, false), HeaderState::Live);
+        assert_eq!(HeaderState::new(false, true), HeaderState::Disabled);
+        for saving in [false, true] {
+            assert_eq!(HeaderState::new(true, saving), HeaderState::Passive);
+        }
+    }
+
+    #[test]
+    fn a_passive_face_keeps_the_style_without_a_role_or_cursor() {
+        let mut live = div()
+            .id("tab")
+            .role(Role::Tab)
+            .aria_label("Notes")
+            .w(px(185.))
+            .text_size(px(TAB_TITLE_SIZE))
+            .cursor_pointer();
+        assert_eq!(gpui::Element::a11y_role(&live), Some(Role::Tab));
+        let mut expected = live.style().clone();
+        assert!(expected.mouse_cursor.is_some());
+        expected.mouse_cursor = None;
+
+        let mut passive = passive_face(live);
+        assert_eq!(gpui::Element::a11y_role(&passive), None);
+        assert_eq!(*passive.style(), expected);
+    }
+
+    #[test]
+    fn the_selected_icon_uses_the_title_ink_in_both_schemes() {
+        use pell_design::appearance::ColorScheme;
+        for scheme in [ColorScheme::Light, ColorScheme::Dark] {
+            let p = Palette::for_scheme(scheme);
+            let selected = p.theme.selected_tab_foreground();
+            assert_eq!(selected.alpha, 1.);
+            assert_eq!(tab_ink(p, true), selected.rgb);
+            assert_eq!(tab_ink(p, false), p.quiet);
+        }
+    }
+
+    #[test]
+    fn a_tab_hint_keeps_the_full_name_and_location() {
+        use pell_views::presentation::Inspection;
+        let name = format!("{}.txt", "long-name-".repeat(12));
+        let path = Path::new("projects").join("renovation").join(&name);
+        let reader =
+            Inspection::new(|_| unreachable!("the hint reads nothing")).with_path(path.clone());
+        let screen = Screen::Inspection(reader);
+        let details = screen.details().expect("file details");
+        let location = CloseRequest::native_label(path.as_os_str());
+        assert_eq!(tab_hint(&details), format!("{name}\n{location}"));
+
+        let screen = untitled();
+        let mut details = screen.details().expect("draft details");
+        let draft = details.identity.name.clone();
+        assert_eq!(
+            tab_hint(&details),
+            format!("{draft}\n{}", text::NO_DESTINATION)
+        );
+        details.identity.modified = true;
+        let edited = text::tab_name(&draft, true);
+        assert_eq!(
+            tab_hint(&details),
+            format!("{edited}\n{}", text::NO_DESTINATION)
+        );
     }
 
     #[test]
@@ -983,6 +1169,75 @@ mod tests {
         let mut plain = press("w", false);
         plain.keystroke.modifiers = Default::default();
         assert_eq!(close_request(&plain, true), None);
+    }
+
+    #[test]
+    fn a_retained_tab_hint_follows_edits_save_as_and_close() {
+        use pell_views::{
+            operations::FileLifecycle,
+            presentation::{Inspection, files::Files},
+        };
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("pell-tab-hint-{}-{unique}", std::process::id()));
+        // Fail on a collision. Cleanup must only touch what this test created.
+        std::fs::create_dir(&dir).expect("new test directory");
+        // Checked saves refuse the symlink in the usual macOS temporary path.
+        let dir = dir.canonicalize().expect("resolved test directory");
+        let path = dir.join("saved note.txt");
+
+        let mut sessions = WindowSessions::new(untitled());
+        let id = sessions.active_id();
+        let clean = current_hint(&sessions, id).expect("draft hint");
+        assert!(clean.ends_with(text::NO_DESTINATION));
+
+        let Screen::Example(presenter) = sessions.active_mut() else {
+            panic!("editor")
+        };
+        let input = presenter.source_input().expect("input");
+        presenter.replace_source(&input, "text").expect("edit");
+        let edited = current_hint(&sessions, id).expect("edited hint");
+        assert!(edited.contains(text::MODIFIED));
+
+        let mut flow = FileLifecycle::default();
+        flow.open_menu();
+        let picker = flow
+            .start_picker(FileKind::SaveAs, sessions.active().file_source())
+            .expect("picker");
+        let Some(PickerCompletion::Job(job)) = flow.picked(
+            picker,
+            sessions.active().file_source(),
+            Ok::<_, ()>(Some(path.clone())),
+        ) else {
+            panic!("save job")
+        };
+        let Ok(work) = sessions.start_write(&mut flow, job) else {
+            panic!("write")
+        };
+        let delivery = work.execute(Files::native(Inspection::from_path));
+        let settled = sessions.deliver_write(&mut flow, delivery);
+        assert!(matches!(settled, Some((owner, FileCompletion::Saved)) if owner == id));
+
+        // Another tab becomes active and moves nothing the hint relies on.
+        let other = sessions.add(untitled());
+        let saved = current_hint(&sessions, id).expect("saved hint");
+        assert!(saved.starts_with("saved note.txt\n"));
+        assert!(saved.ends_with("saved note.txt"));
+        assert!(!saved.contains(text::MODIFIED) && !saved.contains(text::NO_DESTINATION));
+
+        assert!(sessions.activate(id));
+        sessions.begin_tab_close();
+        assert!(matches!(sessions.finish_close(), CloseStep::Removed(closed) if closed == id));
+        assert_eq!(current_hint(&sessions, id), None);
+        assert_eq!(current_hint(&sessions, other), Some(clean));
+
+        // Windows cannot remove a file while a saved version holds it open.
+        drop((sessions, flow));
+        std::fs::remove_file(&path).expect("remove saved note");
+        std::fs::remove_dir(&dir).expect("remove empty test directory");
     }
 
     #[test]

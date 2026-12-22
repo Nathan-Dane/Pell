@@ -33,7 +33,7 @@ pub const DISCARD: &str = "Discard";
 pub const READ_ONLY: &str = "Read-only";
 pub const EDIT_COPY: &str = "Edit a copy";
 pub const INSPECTION_COPY: &str = "Edits apply to a separate copy.";
-pub const INSPECTION_PAGED: &str = "Too large to edit";
+pub const INSPECTION_PAGED: &str = "Read-only pages";
 pub const INSPECTION_RAW: &str = "Source contains raw bytes.";
 pub const INSPECTION_RESTRICTED: &str = "Source cannot be edited as text.";
 pub const INSPECTION_REASON: &str = "Inspecting the original source.";
@@ -220,7 +220,7 @@ pub mod file {
     pub const OUTLINE: &str = "Outline";
     pub const NO_HEADINGS: &str = "No headings";
     pub const NO_RECENT: &str = "No recent files";
-    pub const NO_DRAFTS: &str = "No drafts";
+    pub const NO_DRAFTS: &str = "No unsaved tabs";
     pub fn more_tabs(hidden: usize) -> String {
         let unit = if hidden == 1 { "tab" } else { "tabs" };
         format!("{hidden} more {unit}")

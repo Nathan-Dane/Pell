@@ -18,15 +18,21 @@ struct Hint(Palette, &'static str);
 
 impl Render for Hint {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .bg(rgb(self.0.ink))
-            .text_color(rgb(self.0.paper))
-            .text_size(px(pell_design::LABEL_SIZE))
-            .rounded(px(pell_design::CONTROL_RADIUS))
-            .px_2()
-            .py_1()
-            .child(self.1)
+        hint_face(self.0, self.1)
     }
+}
+
+pub(super) fn hint_face(p: Palette, text: impl IntoElement) -> Div {
+    div()
+        .bg(rgb(p.ink))
+        .text_color(rgb(p.paper))
+        .text_size(px(pell_design::LABEL_SIZE))
+        .rounded(px(pell_design::CONTROL_RADIUS))
+        .max_w(px(280.))
+        .whitespace_normal()
+        .px_2()
+        .py_1()
+        .child(text)
 }
 
 impl Icon {
@@ -38,6 +44,12 @@ impl Icon {
         label: &'static str,
         enabled: bool,
     ) -> Stateful<Div> {
+        self.face(button, p, enabled)
+            .tooltip(move |_, cx| cx.new(|_| Hint(p, label)).into())
+    }
+
+    /// Size the button and draw its glyph without adding any interaction.
+    pub(super) fn face(self, button: Stateful<Div>, p: Palette, enabled: bool) -> Stateful<Div> {
         let side = if matches!(self, Self::New) { 20. } else { 18. };
         let scale = side / 24.;
         let glyph = canvas(
@@ -108,7 +120,6 @@ impl Icon {
             .px_0()
             .size(px(CONTROL_HEIGHT))
             .flex_none()
-            .tooltip(move |_, cx| cx.new(|_| Hint(p, label)).into())
             .child(glyph)
     }
 }

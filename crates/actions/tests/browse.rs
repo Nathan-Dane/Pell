@@ -162,7 +162,7 @@ fn a_listed_file_opens_itself_and_never_a_sibling() -> io::Result<()> {
     assert_eq!(listed.len(), 1);
     let file = listed[0].file().expect("listed as a file");
     let path = [OsStr::new("Transport"), OsStr::new("Blåbær 🌱.md")];
-    assert!(file.components().eq(path));
+    assert_eq!(file.components(), path);
     // The token stands on its own once its listing and root are gone.
     drop((listed, root));
     let pinned = file.open().expect("the listed file");

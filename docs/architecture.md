@@ -22,7 +22,7 @@ Only the second path can change a file on disk.
 | --- | --- |
 | document | Revisioned content and one undo and redo history |
 | actions, mcp | Session-bound edits, file jobs, folder reads and admission in Actions, an in-process edit grant in MCP |
-| storage | Bounded inspection, folder listing, disk versions and checked file publication |
+| storage | Bounded inspection, folder listing, reads of listed files, disk versions and checked file publication |
 | file-metadata | Platform-specific file metadata checks and Windows folder handles for storage |
 | navigation | Source anchors and grapheme movement |
 | settings, layout | Reserved boundaries for preferences and configurable island layout |
@@ -291,9 +291,9 @@ attributes must match the captured snapshot and survive staging exactly.
 Storage alone calls the file-metadata bridge. On Windows it rejects extra
 streams and unsupported attributes and compares the owner, group and DACL
 with the empty sibling before writing any document data. The bridge also opens
-Windows folders for listing, read-only and relative to a parent handle, which
-the stable standard library can only do by path. It denies unsafe code outside
-its platform modules.
+Windows folders for listing and the files listed in them, read-only and relative
+to a parent handle, which the stable standard library can only do by path. It
+denies unsafe code outside its platform modules.
 
 Only a successful matching delivery yields a single-use receipt for the
 captured bytes and destination. An accepted receipt can record those bytes
@@ -304,7 +304,8 @@ captured revision and decision.
 ## Folder browsing
 
 Storage reads folders, Actions hides how, and Views owns what a window shows.
-The desktop does not draw this tree yet, and no checked Open accepts its files.
+The desktop does not draw this tree or open files from it yet. Actions can read a
+listed file, but no tab, Save or other write accepts one.
 `Tree` in Views' `shell` module is separate. It filters rows supplied by its own
 tests and never reads a folder.
 
@@ -318,9 +319,10 @@ discards late replies. Only a partial batch can continue. Completion, failure
 and cancellation close the folder, and a failure keeps the entries read so far
 without claiming the folder is complete.
 
-A `Root` is the authority to list. Create it only from a location the user
-explicitly chose, never from a listed path. It remembers that location and the
-identity of the folder found there, and keeps nothing open while idle. Every
+A `Root` is the authority to list and to open listed files for reading. Create it
+only from a location the user explicitly chose, never from a listed path. It
+remembers that location and the identity of the folder found there, and keeps
+nothing open while idle. Every
 listing opens the location again, compares the identity on that same handle and
 refuses a different folder. It then opens each original child name from the
 handle of its parent. A link or Windows reparse point below the root is an
@@ -339,17 +341,59 @@ Network filesystems may resolve names on the server, where these guarantees
 depend on that server. An entry's path is for display. Neither it nor a listing
 identifies a file for a later action, which needs its own check.
 
+### Reading a listed file
+
+`Root::open_file` opens one regular file by the original names that lead to it. It
+checks the root and each folder as a listing does, then opens the file from its
+open parent. A link, reparse point, folder or special file in its place is
+refused. Unix looks before opening, does not follow a link or wait for a pipe, and
+checks the opened object again. Windows checks the opened handle.
+
+The result holds that one file open for reading, along with its identity. Two
+results match if they opened the same file, by any name. Holding the file keeps
+its identifier from being reused, and a match never permits a write. On Windows
+this needs the full identifier described above, so a volume without it refuses
+listed files as well. Opening a file through the picker does not need it.
+
+Each reader takes its own length and modification time and reads at its own
+offsets, so readers do not disturb each other. A file that is renamed or replaced
+by name is still read from the original handle. An edit in place ends the readers
+that saw the earlier state, within the limits of comparing length and time. A new
+reader from the same result accepts the edit. The file closes when the last result
+and reader are gone. Until then Windows refuses to rename the folders above it.
+
+Names cannot show that a real file was exchanged for another between the listing
+and the open. The file that has the name at that moment is the one opened.
+
 ### Actions boundary
 
 Actions' `browse` module wraps a `Root` as a `BrowseRoot` and translates entries
-and errors, so no storage type reaches Views. A `BrowseRoot` can list folders
-below the picked location by their original names and grants no access to file
-contents. Names that are not a single child are refused before they are joined.
+and errors, so no storage type reaches Views. A `BrowseRoot` gives the picked
+folder itself and accepts no names. Everything below it comes from a
+`ListedEntry`, which only a listing creates and nothing can alter. An entry
+reported as a folder gives a `ListedFolder`, which can be listed. One reported as
+a file gives a `ListedFile`. Neither gives access to its root or a sibling. Links
+and special files give nothing.
 
-`ListedFile` is meant for a later checked Open. It carries the root and the
-original names down to a file. It is not evidence that the file still exists and
-permits no read or write. Never open a file from a row's label or a location's
-path. Both are for display.
+Each folder holds its own name and shares the ones above it with the folder that
+listed it. Entries share their folder, so a row holds no path and no open handle,
+and a deep tree keeps each folder name once however many listings it retains. A
+long chain is released in a loop. The names are checked and joined for one request
+at a time, on the worker that lists the folder or opens the file. A name that is
+not a single child is refused there.
+
+`ListedFile` is not evidence that the file still exists. `ListedFile::open` starts
+from the root again through `Root::open_file` and returns a `PinnedFile`, which
+holds that file for reading. `same_file` compares two pins and only routes to an
+open item. It does not compare a pin with a tab opened through the picker. Each
+`reader` is an independent `PageReader` on the pinned file. After
+`ReadError::Changed`, take another reader from the pin to retry. Opening, reading
+and dropping the last holder can all block, so do them on a worker. A `PageReader`
+made from a path still opens that path as before.
+
+A pin's label, a row's label and a location's path are for display. Never open a
+file from one of them. There is no fallback to a path, and scripted folders in
+tests give files that always refuse to open.
 
 ### One browser per window
 
@@ -378,6 +422,10 @@ A folder shows its entries in arrival order while it loads and sorts them by
 lowercase name once it is complete. A refresh keeps the current rows until the new
 listing is complete. A stopped or failed first listing keeps what it read, and a
 failed refresh keeps the rows it meant to replace. `FolderState` reports either.
+
+Each row keeps the entry its folder reported. `resolve_file` checks the target
+first and then asks that entry for its file, so a stale or foreign target, a folder
+or a link gives none.
 
 A row's key survives sorting, collapsing and a refresh that finds the same native
 name and kind. Keys are unique in the process and are never reused. A `Target` is

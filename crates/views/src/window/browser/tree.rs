@@ -86,24 +86,53 @@ struct Run {
     depth: u16,
 }
 
+/// A folder whose rows are being placed.
+struct Placing {
+    folder: RowKey,
+    depth: u16,
+    /// The next known subfolder to visit and the next entry without a run.
+    child: usize,
+    start: usize,
+}
+
+impl Placing {
+    fn new(folder: RowKey, depth: u16) -> Self {
+        Self {
+            folder,
+            depth,
+            child: 0,
+            start: 0,
+        }
+    }
+}
+
 impl Layout {
-    /// Visit only expanded folders. Their children are already in order.
-    fn place(&mut self, folders: &HashMap<RowKey, Folder>, key: RowKey, depth: u16) {
-        self.open.push(key);
-        let Some(folder) = folders.get(&key) else {
-            return;
-        };
-        let mut start = 0;
-        for &child in &folder.children {
+    /// Visit only expanded folders. Their children are already in order. Depth
+    /// has no limit, so the open levels live on the heap.
+    fn place(&mut self, folders: &HashMap<RowKey, Folder>, base: RowKey) {
+        self.open.push(base);
+        let mut levels = vec![Placing::new(base, 0)];
+        while let Some(level) = levels.last_mut() {
+            let (key, depth) = (level.folder, level.depth);
+            let Some(folder) = folders.get(&key) else {
+                levels.pop();
+                continue;
+            };
+            let Some(&child) = folder.children.get(level.child) else {
+                self.push(key, level.start, folder.listing.len(), depth);
+                levels.pop();
+                continue;
+            };
+            level.child += 1;
             if folders.get(&child).is_some_and(|child| child.expanded)
                 && let Some(position) = folder.listing.position_of(child)
             {
-                self.push(key, start, position + 1, depth);
-                self.place(folders, child, depth.saturating_add(1));
-                start = position + 1;
+                self.push(key, level.start, position + 1, depth);
+                level.start = position + 1;
+                self.open.push(child);
+                levels.push(Placing::new(child, depth.saturating_add(1)));
             }
         }
-        self.push(key, start, folder.listing.len(), depth);
     }
 
     fn push(&mut self, folder: RowKey, start: usize, end: usize, depth: u16) {
@@ -499,7 +528,7 @@ impl Tree {
 
     fn arrange_rows(&mut self) {
         let mut layout = Layout::default();
-        layout.place(&self.folders, self.base, 0);
+        layout.place(&self.folders, self.base);
         self.layout = layout;
     }
 

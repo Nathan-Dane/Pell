@@ -202,13 +202,46 @@ pub(super) struct Hit {
     pub siblings: usize,
 }
 
+/// A folder whose entries are being matched.
+struct Matching<'a> {
+    folder: RowKey,
+    listing: &'a Listing,
+    depth: u16,
+    position: usize,
+    /// The hit that stands for this folder. The base has none.
+    row: Option<usize>,
+    /// Kept hits directly in this folder.
+    siblings: Vec<usize>,
+}
+
+impl<'a> Matching<'a> {
+    fn new(folder: RowKey, listing: &'a Listing, depth: u16, row: Option<usize>) -> Self {
+        Self {
+            folder,
+            listing,
+            depth,
+            position: 0,
+            row,
+            siblings: Vec::new(),
+        }
+    }
+
+    /// Keep the hit at `row` if it leads to a later one or matches itself.
+    /// Otherwise it is the last hit and goes away.
+    fn settle(&mut self, row: usize, hits: &mut Vec<Hit>, query: &str) {
+        if hits.len() > row + 1 {
+            hits[row].expanded = Some(true);
+        } else if !self.listing.item(hits[row].index).search.contains(query) {
+            hits.pop();
+            return;
+        }
+        self.siblings.push(row);
+    }
+}
+
 impl Filter {
     fn run(self) -> Option<Projection> {
-        let mut hits = Vec::new();
-        let mut folders = Vec::new();
-        if !self.visit(self.base, 0, &mut hits, &mut folders) {
-            return None;
-        }
+        let (hits, folders) = self.matches()?;
         Some(Projection {
             base: self.base,
             query: self.query,
@@ -223,54 +256,60 @@ impl Filter {
         })
     }
 
-    /// Return false once cancelled.
-    fn visit(
-        &self,
-        folder: RowKey,
-        depth: u16,
-        hits: &mut Vec<Hit>,
-        folders: &mut Vec<RowKey>,
-    ) -> bool {
+    /// Return the hits in display order and the folders that list them, or
+    /// nothing once cancelled. Depth has no limit, so the open levels live on
+    /// the heap.
+    fn matches(&self) -> Option<(Vec<Hit>, Vec<RowKey>)> {
         const CHECK_EVERY: usize = 1024;
-        let Some(listing) = self.listings.get(&folder) else {
-            return true;
-        };
-        let mut siblings = Vec::new();
-        for position in 0..listing.len() {
-            if position % CHECK_EVERY == 0 && self.cancel.load(Ordering::Relaxed) {
-                return false;
+        let mut hits: Vec<Hit> = Vec::new();
+        let mut folders = Vec::new();
+        let mut levels: Vec<_> = self
+            .listings
+            .get(&self.base)
+            .map(|listing| Matching::new(self.base, listing, 0, None))
+            .into_iter()
+            .collect();
+        while let Some(level) = levels.last_mut() {
+            if level.position.is_multiple_of(CHECK_EVERY) && self.cancel.load(Ordering::Relaxed) {
+                return None;
             }
-            let index = listing.index_at(position);
-            let item = listing.item(index);
-            let key = listing.key(index);
-            let is_folder = item.kind == EntryKind::Folder;
-            let row = hits.len();
-            hits.push(Hit {
-                folder,
-                key,
-                index,
-                depth,
-                expanded: is_folder.then_some(false),
-                place: siblings.len(),
-                siblings: 0,
-            });
-            if is_folder && !self.visit(key, depth.saturating_add(1), hits, folders) {
-                return false;
-            }
-            if hits.len() > row + 1 {
-                hits[row].expanded = Some(true);
-            } else if !item.search.contains(&self.query) {
-                hits.pop();
+            if level.position == level.listing.len() {
+                for (place, &row) in level.siblings.iter().enumerate() {
+                    hits[row].place = place;
+                    hits[row].siblings = level.siblings.len();
+                }
+                if !level.siblings.is_empty() {
+                    folders.push(level.folder);
+                }
+                let row = level.row;
+                levels.pop();
+                if let (Some(row), Some(parent)) = (row, levels.last_mut()) {
+                    parent.settle(row, &mut hits, &self.query);
+                }
                 continue;
             }
-            siblings.push(row);
+            let index = level.listing.index_at(level.position);
+            level.position += 1;
+            let key = level.listing.key(index);
+            let is_folder = level.listing.item(index).kind == EntryKind::Folder;
+            let row = hits.len();
+            hits.push(Hit {
+                folder: level.folder,
+                key,
+                index,
+                depth: level.depth,
+                expanded: is_folder.then_some(false),
+                place: 0,
+                siblings: 0,
+            });
+            if is_folder && let Some(listing) = self.listings.get(&key) {
+                // Settled once everything below it was matched.
+                let depth = level.depth.saturating_add(1);
+                levels.push(Matching::new(key, listing, depth, Some(row)));
+            } else {
+                level.settle(row, &mut hits, &self.query);
+            }
         }
-        if !siblings.is_empty() {
-            folders.push(folder);
-        }
-        for &row in &siblings {
-            hits[row].siblings = siblings.len();
-        }
-        true
+        Some((hits, folders))
     }
 }

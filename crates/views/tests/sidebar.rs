@@ -464,6 +464,49 @@ fn the_filter_keeps_ancestors_and_restores_the_expansion() {
 }
 
 #[test]
+fn matches_keep_their_order_and_places_around_nested_ones() {
+    let disk = Disk::default();
+    disk.put(
+        &[],
+        &[
+            ("a x.md", FILE),
+            ("b", FOLDER),
+            ("c", FOLDER),
+            ("d x", FOLDER),
+            ("e.md", FILE),
+        ],
+    );
+    disk.put(
+        &["b"],
+        &[("1.md", FILE), ("2 x.md", FILE), ("3 x.md", FILE)],
+    );
+    disk.put(&["c"], &[("none.md", FILE)]);
+    disk.put(&["d x"], &[("none.md", FILE)]);
+    let mut browser = disk.browse();
+    settle(&mut browser);
+    for name in ["b", "c", "d x"] {
+        toggle(&mut browser, name);
+        settle(&mut browser);
+    }
+    browser.set_filter("x");
+    settle(&mut browser);
+    let rows: Vec<_> = browser
+        .rows(0..browser.count())
+        .map(|row| (row.label, row.depth, row.expanded, row.place, row.siblings))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("a x.md", 0, None, 0, 3),
+            ("b", 0, Some(true), 1, 3),
+            ("2 x.md", 1, None, 0, 2),
+            ("3 x.md", 1, None, 1, 2),
+            ("d x", 0, Some(false), 2, 3),
+        ]
+    );
+}
+
+#[test]
 fn a_superseded_filter_never_replaces_a_newer_one() {
     let (_, mut browser) = engadin();
     browser.set_filter("lake");

@@ -29,7 +29,8 @@ fn note_page(insets: Insets) -> Div {
         .flex_col()
         .text_size(px(NOTE_SIZE))
         .line_height(px(NOTE_LINE_HEIGHT))
-        .px(insets.side)
+        .pl(insets.leading + insets.side)
+        .pr(insets.side)
         .pt(insets.start)
         .pb(insets.end)
 }

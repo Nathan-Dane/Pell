@@ -227,13 +227,20 @@ impl Host {
         cx.notify();
     }
 
-    fn open_heading(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
+    /// Move the caret to a heading. A refusal keeps the page and lists the
+    /// current text again.
+    pub(super) fn reach_heading(
+        &mut self,
+        row: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let menu = self.tabs.menu.as_ref();
         let Some(found) = menu
             .and_then(|menu| menu.overview.as_ref())
             .and_then(Overview::found)
         else {
-            return;
+            return false;
         };
         if found.jump(row, &mut self.sessions).is_err() {
             // The text changed behind the menu. List it again, and retire every
@@ -251,15 +258,9 @@ impl Host {
             }
             self.scan_headings(window, cx);
             cx.notify();
-            return;
+            return false;
         }
-        self.hide_desktop_menu(window, cx);
-        self.panel = None;
-        self.file_lifecycle.dismiss();
-        self.sessions.yield_focus();
-        self.editor.reveal();
-        self.focus_editor(window, cx);
-        cx.notify();
+        true
     }
 
     pub(super) fn overview_key(
@@ -365,7 +366,7 @@ impl Host {
                     // Measure before the rows below take their scroll position.
                     .child(extent)
                     .child(rows)
-                    .child(crate::viewport::list_cue(p, &overview.scroll, None))
+                    .child(crate::viewport::list_cue(p, &overview.scroll))
             });
         Some([status.into_any_element(), list.into_any_element()])
     }
@@ -432,7 +433,7 @@ impl Host {
                 );
                 let target = modal::Target::Desktop(epoch, row);
                 let open = move |host: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
-                    host.open_heading(row, window, cx);
+                    host.activate_desktop(Action::Heading(row), window, cx);
                 };
                 let face = self.guarded_action(face, target, &focus[row], cx, open);
                 Some(face.into_any_element())

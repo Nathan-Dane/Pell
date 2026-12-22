@@ -4,7 +4,7 @@ use super::{
     frame::{GROUP, TOP},
     surfaces,
 };
-use gpui::{Div, MouseButton, Pixels, Stateful, Window, div, prelude::*, px};
+use gpui::{Bounds, Div, MouseButton, Pixels, Stateful, Window, div, prelude::*, px};
 use pell_design::appearance::SurfaceRole;
 use pell_design::placement::{self, shell};
 use pell_platform::Caption;
@@ -229,6 +229,17 @@ impl Chrome {
         .filter(|(left, top, right, bottom)| left < right && top < bottom)
     }
 
+    /// Where macOS draws its window buttons, or none when they are elsewhere.
+    pub(super) fn lights(caption: Caption, width: Pixels) -> Option<Bounds<Pixels>> {
+        let edge = px(placement::header(width.into()).edge);
+        (caption == Caption::TrafficLights).then(|| {
+            Bounds::new(
+                gpui::point(edge, px(HEIGHT / 2. - 8.)),
+                gpui::size(px(LIGHTS), px(16.)),
+            )
+        })
+    }
+
     pub(super) fn layout(caption: Caption, width: Pixels) -> Self {
         let placement::Header { edge, gap, button } = placement::header(width.into());
         let leading = px(if caption == Caption::TrafficLights {
@@ -266,6 +277,7 @@ pub(super) fn window(
     caption: Caption,
     islands: Islands,
     p: Palette,
+    workspace_gallery: bool,
 ) -> Div {
     let mut root = div()
         .relative()
@@ -322,7 +334,7 @@ pub(super) fn window(
         );
     }
     root.child(
-        surfaces::paint(div(), surfaces::recipe(p, SurfaceRole::Window))
+        traffic_light_shield(p, workspace_gallery)
             .absolute()
             .top_0()
             .left_0()
@@ -332,6 +344,29 @@ pub(super) fn window(
             .h(layout.depth)
             .rounded_br(px(10.)),
     )
+}
+
+// The workspace gallery scrolls its own listing through the caption.
+// Desktop tabs also use WorkspaceIslands, but their text dims by itself.
+fn traffic_light_shield(p: Palette, workspace_gallery: bool) -> Div {
+    div().when(workspace_gallery, |shield| {
+        surfaces::paint(shield, surfaces::recipe(p, SurfaceRole::Window))
+    })
+}
+
+#[test]
+fn traffic_light_shield_only_paints_the_workspace_gallery() {
+    use pell_design::appearance::ColorScheme;
+    for scheme in [ColorScheme::Light, ColorScheme::Dark] {
+        let p = Palette::for_scheme(scheme);
+        let fill = surfaces::recipe(p, SurfaceRole::Window).fill;
+        assert_eq!(fill.alpha, 1.);
+        assert_eq!(
+            traffic_light_shield(p, true).style().background,
+            div().bg(surfaces::color(fill)).style().background
+        );
+        assert!(traffic_light_shield(p, false).style().background.is_none());
+    }
 }
 
 #[test]
@@ -359,7 +394,8 @@ fn centered_tabs_leave_drag_space_between_controls() {
 
 #[test]
 fn document_header_drags_beside_every_island_and_clears_native_buttons() {
-    for width in [430., 630., 630.25, 930., 1080., 5120.] {
+    use placement::{browser, panels};
+    for width in [430., 630., 630.25, 735., 930., 1080., 5120.] {
         let client = px(width);
         for caption in [
             Caption::System,
@@ -378,18 +414,17 @@ fn document_header_drags_beside_every_island_and_clears_native_buttons() {
                 (&[120.][..], 0., None),
                 (&[212., 185., 185.][..], 40., None),
                 (&[212.; 120][..], 43., None),
-                (&[120.][..], 0., Some(252.)),
-                (&[212., 185., 185.][..], 40., Some(252.)),
-                (&[212.; 120][..], 43., Some(252.)),
+                (&[120.][..], 0., Some(panels::MAX_WIDTH)),
+                (&[212., 185., 185.][..], 40., Some(panels::MAX_WIDTH)),
+                (&[212.; 120][..], 43., Some(panels::MAX_WIDTH)),
             ] {
-                let pane = placement::panels::fit(
-                    width,
-                    0.,
-                    docked,
-                    None,
-                    placement::panels::Side::Leading,
-                )
-                .editor;
+                // At 735 the widest dock leaves the narrowest pane.
+                let whole = panels::Bounds {
+                    start: 0.,
+                    end: width,
+                };
+                let pane =
+                    docked.map_or(whole, |saved| browser::place((width, 720.), 0., saved).pane);
                 let header = frame.document_header(client, pane, true, tabs, 0, overflow);
                 let trailing = header.trailing;
                 let islands = Islands {

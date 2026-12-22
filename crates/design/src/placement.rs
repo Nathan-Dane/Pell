@@ -2,11 +2,11 @@
 //! insets constrain overlays, while editor insets govern scrolling and reveal.
 use crate::{CONTROL_HEIGHT, ISLAND_INSET};
 
+pub mod browser;
 pub mod menu;
 pub mod panels;
 pub mod ruler;
 pub mod shell;
-pub mod sidebar;
 pub mod workspace;
 
 pub const EDGE: f32 = 14.;

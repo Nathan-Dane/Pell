@@ -97,6 +97,13 @@ impl AccessibleFocus {
         true
     }
 
+    fn blocked(self, host: &Host) -> bool {
+        match self {
+            Self::Button(intent) => host.control_blocked(intent),
+            _ => host.modal_open(),
+        }
+    }
+
     pub(crate) fn track(
         self,
         element: Stateful<Div>,
@@ -110,7 +117,7 @@ impl AccessibleFocus {
             move |_, window, cx| {
                 let _ = host.update(cx, |host, cx| {
                     if host.dialog.is_none()
-                        && !host.modal_open()
+                        && !self.blocked(host)
                         && let Some(Screen::Example(presenter)) = host.sessions.active()
                         && self.begin(presenter, focus.is_focused(window), &mut host.press)
                     {
@@ -174,7 +181,7 @@ pub(crate) fn document_button(
         .capture_key_down(cx.listener(move |host, event: &KeyDownEvent, window, _| {
             let available = window.is_window_active()
                 && host.dialog.is_none()
-                && !host.modal_open()
+                && !host.control_blocked(intent)
                 && host
                     .buttons
                     .get(&id)
@@ -226,7 +233,7 @@ impl Host {
     ) {
         self.press = None;
         if self.dialog.is_none()
-            && !self.modal_open()
+            && !self.control_blocked(intent)
             && let Some(Screen::Example(presenter)) = self.sessions.active()
             && presenter.accepts_document_intent(intent)
         {

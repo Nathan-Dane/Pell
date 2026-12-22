@@ -41,7 +41,7 @@ use controls::{
 };
 use gpui::{Context, Div, FocusHandle, Render, Role, Stateful, Window, div, prelude::*, px, rgb};
 use icon::Icon;
-use pell_design::appearance::{ColorScheme, SurfaceRole, Theme};
+use pell_design::appearance::{ColorScheme, Theme};
 use pell_views::{
     presentation::{Content, Control, Inspection, Intent, Presentation, Presenter},
     window::{Screen, WindowSessions},
@@ -155,8 +155,12 @@ fn launch(
         })
         .detach();
         let mut host = Host {
+            materials: files
+                .as_ref()
+                .map(|_| pell_platform::WindowMaterials::new(window, cx)),
             #[cfg(target_os = "macos")]
             lights: None,
+            local: Default::default(),
             islands: Default::default(),
             caption: pell_platform::caption(window),
             #[cfg(windows)]
@@ -219,6 +223,8 @@ struct HeaderControls {
 }
 
 struct Host {
+    materials: Option<pell_platform::WindowMaterials>,
+    local: surfaces::Local,
     islands: chrome::Islands,
     caption: pell_platform::Caption,
     #[cfg(windows)]
@@ -296,8 +302,9 @@ impl Host {
                 self.modal_press = None;
                 window.focus(&focus, cx);
             } else if let Some(focus) = self
-                .tab_list_fallback(window, cx)
+                .tab_list_fallback(cx)
                 .or_else(|| self.overview_fallback(window))
+                .or_else(|| self.sidebar_fallback(window, cx))
             {
                 window.focus(&focus, cx);
             } else if let Some(panel) = &self.panel {
@@ -311,10 +318,10 @@ impl Host {
                 );
             } else if let Some(dialog) = &self.dialog {
                 window.focus(&dialog.cancel, cx);
-            } else if let Some(focus) = self.hidden_tab_focus(window).or_else(|| {
-                let focused = window.focused(cx)?;
-                self.folded_focus(&focused)
-            }) {
+            } else if let Some(focus) = window
+                .focused(cx)
+                .and_then(|focused| self.header_fallback(&focused, window))
+            {
                 window.focus(&focus, cx);
             } else if let Some(Screen::Example(presenter)) = self.sessions.active()
                 && presenter.is_editable()
@@ -362,22 +369,20 @@ fn effective_gallery_palette_keeps_the_native_window_scale() {
     assert_eq!(effective.scale_factor, 4.);
 }
 
-fn application(id: impl Into<gpui::ElementId>, p: Palette) -> Stateful<Div> {
-    surfaces::paint(div().id(id), surfaces::recipe(p, SurfaceRole::Window))
-        .role(Role::Application)
+fn content_layer(id: impl Into<gpui::ElementId>, p: Palette) -> Stateful<Div> {
+    div()
+        .id(id)
         .size_full()
         .text_color(rgb(p.ink))
         .text_size(px(pell_design::BODY_SIZE))
 }
 
+fn application(id: impl Into<gpui::ElementId>, p: Palette) -> Stateful<Div> {
+    content_layer(id, p).role(Role::Application)
+}
+
 fn island(p: Palette) -> Div {
-    let recipe = surfaces::recipe(p, SurfaceRole::Island);
-    surfaces::paint(div(), recipe)
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap(px(BUTTON_GAP))
-        .p(px(recipe.geometry.inset))
+    surfaces::Layer::default().island(p)
 }
 
 fn heading(title: &'static str) -> Stateful<Div> {
@@ -391,6 +396,7 @@ fn heading(title: &'static str) -> Stateful<Div> {
 
 impl Render for Host {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.local.reset();
         self.islands = Default::default();
         self.settle_sidebar(window, cx);
         #[cfg(not(windows))]
@@ -412,7 +418,8 @@ impl Render for Host {
                 window.set_traffic_light_position(gpui::point(left, px(24.)));
             }
         }
-        let (body, p, workspace_decision) = if self.showing_workspace() {
+        let workspace_gallery = self.showing_workspace();
+        let (body, p, workspace_decision) = if workspace_gallery {
             let p = self.workspace_palette(window_palette(window));
             let (body, decision) = self.gallery_workspace(p, window, cx);
             (body, p, decision)
@@ -467,6 +474,9 @@ impl Render for Host {
                     cx.stop_propagation();
                     return;
                 }
+                if host.hold_popup_key(event, window, cx) {
+                    return;
+                }
                 if host.workspace.is_none()
                     && host.review.is_none()
                     && host.patterns.is_none()
@@ -509,13 +519,33 @@ impl Render for Host {
             }));
         #[cfg(windows)]
         self.sync_caption(window, cx);
-        if let Some(backdrop) = backdrop {
+        let frame = |body| {
+            chrome::window(
+                body,
+                window,
+                self.caption,
+                self.islands,
+                p,
+                workspace_gallery,
+            )
+        };
+        let root = if let Some(backdrop) = backdrop {
             // Put the decision above the caption paint. The full-client
             // overlay is nonblocking outside its own controls.
-            chrome::window(backdrop, window, self.caption, self.islands, p).child(content)
+            frame(backdrop).child(content)
         } else {
-            chrome::window(content, window, self.caption, self.islands, p)
-        }
+            frame(content)
+        };
+        // One background below both the live document and passive modal content.
+        let capabilities = self
+            .materials
+            .as_ref()
+            .map(|m| m.capabilities())
+            .unwrap_or_default();
+        surfaces::paint(
+            self.local.finish(root),
+            surfaces::window_recipe(p, capabilities),
+        )
     }
 }
 
@@ -531,6 +561,7 @@ impl Host {
         };
         // Decisions keep the header, and with it the title.
         let body = if self.files.is_some() {
+            let body = self.sidebar_backdrop(body, cx);
             self.desktop_header(body, p, controls, window, cx)
         } else {
             let chrome = self.chrome(window);
@@ -602,7 +633,7 @@ impl Host {
                 let new = session.new_note();
                 let generation = self.file_lifecycle.generation();
                 let menu = new.activation.filter(|_| {
-                    self.files.is_some() && !self.modal_open() && !self.file_in_flight()
+                    self.files.is_some() && !self.menu_open() && !self.file_in_flight()
                 });
                 let plus = div()
                     .id(inspection::action_id("inspection-new", page, generation))
@@ -649,7 +680,7 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.dialog.is_some() || self.modal_open() || self.showing_pattern() {
+        if self.dialog.is_some() || self.control_blocked(intent) || self.showing_pattern() {
             return;
         }
         if intent.is_new() {
@@ -712,7 +743,11 @@ impl Host {
         icon: Option<Icon>,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        if self.modal_open() {
+        let blocked = match item.activation {
+            Some(intent) => self.control_blocked(intent),
+            None => self.modal_open(),
+        };
+        if blocked {
             let enabled = item.activation.take().is_some();
             if let Some(icon) = icon {
                 let face = button(false, cx, p, item.id, item.label, ButtonKind::Disabled);

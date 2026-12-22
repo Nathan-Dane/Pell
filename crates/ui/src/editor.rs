@@ -140,6 +140,11 @@ impl Editor {
         self.drag = None;
     }
 
+    /// Whether the last painted text was scrolled away from its left edge.
+    pub(super) fn scrolled_sideways(&self) -> bool {
+        self.displayed_offset.x > px(0.)
+    }
+
     pub(super) fn reveal(&mut self) {
         self.track_caret = true;
     }
@@ -170,6 +175,7 @@ impl Editor {
         presenter: &Presenter,
         insets: Insets,
         inert: bool,
+        layer: crate::surfaces::Layer,
         window: &Window,
         cx: &mut Context<Host>,
     ) -> Stateful<Div> {
@@ -229,7 +235,7 @@ impl Editor {
                 {
                     window.invalidate_character_coordinates();
                 }
-                layout.paint(&frame.input, active, window, cx);
+                let source = layout.paint(&frame.input, active, &layer, window, cx);
                 entity.update(cx, |host, cx| {
                     // A tab switch can retain focus while retiring this frame's handler.
                     // Queue the live adapter, but keep the render identity for geometry.
@@ -260,6 +266,9 @@ impl Editor {
                     {
                         return;
                     }
+                    if let Some(source) = source {
+                        layer.publish(source);
+                    }
                     host.editor.bounds = Some(bounds);
                     host.editor.adopt_offset(&frame.layout, frame.metrics);
                     host.editor
@@ -282,6 +291,11 @@ impl Editor {
                 editor
                     .aria_value(value.clone())
                     .a11y_synthetic_children(move |builder| {
+                        super::viewport::report_beside_dock(
+                            builder.parent_node(),
+                            insets.leading,
+                            scale,
+                        );
                         report_selection(
                             builder,
                             &value,
@@ -411,8 +425,10 @@ fn at(byte: usize) -> Anchor {
 }
 
 impl Host {
+    /// Focus the text, or Files while it covers the text.
     pub(super) fn focus_editor(&self, window: &mut Window, cx: &mut Context<Self>) {
-        self.focus_control(&self.editor.focus, window, cx);
+        let cover = self.cover_focus(cx);
+        self.focus_control(cover.as_ref().unwrap_or(&self.editor.focus), window, cx);
     }
 
     pub(super) fn end_input(&mut self, _: &mut Window, cx: &mut Context<Self>) {

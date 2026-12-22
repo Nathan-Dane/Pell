@@ -1,18 +1,71 @@
-//! The renderer owns its entire clipped pane and its own scrolling.
+//! The renderer covers the whole window and owns its own scrolling.
 //! Siblings added after mounting are stationary, never children of the scroller.
-use super::{Palette, surfaces};
+use super::Palette;
 use gpui::{
-    Bounds, Div, Pixels, Stateful, UniformListScrollHandle, Window, canvas, div, fill, point,
-    prelude::*, px, rgb, size,
+    Bounds, Div, Pixels, Stateful, UniformListScrollHandle, Window, accesskit, canvas, div, fill,
+    point, prelude::*, px, rgb, size,
 };
 pub(super) use pell_design::placement::CLEAR;
 use pell_design::{
-    appearance::{SCROLL_THUMB_OPACITY, Stroke},
+    appearance::SCROLL_THUMB_OPACITY,
     placement::{self, panels},
 };
 
+/// Text dims towards the macOS window buttons, so that it passes behind them
+/// without competing. Nothing is painted there, so the window's tint continues.
+#[derive(Clone, Copy, Default)]
+pub(super) struct ButtonFade(Option<Bounds<Pixels>>);
+
+impl ButtonFade {
+    const REACH: f32 = 26.;
+    const FAINTEST: f32 = 0.16;
+    /// Few enough steps to compare exactly, too fine to see.
+    const STEPS: f32 = 32.;
+
+    #[cfg(test)]
+    pub fn at(width: Pixels) -> Self {
+        Self(super::chrome::Chrome::lights(
+            pell_platform::Caption::TrafficLights,
+            width,
+        ))
+    }
+
+    pub fn current(window: &Window) -> Self {
+        let width = window.viewport_size().width;
+        Self(super::chrome::Chrome::lights(
+            pell_platform::caption(window),
+            width,
+        ))
+    }
+
+    /// Whether a row between these edges can come close enough to dim.
+    pub fn reaches(self, top: Pixels, bottom: Pixels) -> bool {
+        self.0.is_some_and(|lights| {
+            bottom > lights.top() - px(Self::REACH) && top < lights.bottom() + px(Self::REACH)
+        })
+    }
+
+    /// The opacity of a glyph centered here.
+    pub fn opacity(self, at: gpui::Point<Pixels>) -> f32 {
+        let Some(lights) = self.0 else { return 1. };
+        let outside = |v: Pixels, low: Pixels, high: Pixels| f32::from(v - v.clamp(low, high));
+        let away = outside(at.x, lights.left(), lights.right()).hypot(outside(
+            at.y,
+            lights.top(),
+            lights.bottom(),
+        ));
+        let t = (away / Self::REACH).min(1.);
+        let eased = t * t * (3. - 2. * t);
+        let opacity = Self::FAINTEST + (1. - Self::FAINTEST) * eased;
+        (opacity * Self::STEPS).round() / Self::STEPS
+    }
+}
+
 #[derive(Clone, Copy, Default, PartialEq)]
 pub(super) struct Insets {
+    /// Width at the left that a dock covers. Text scrolls beneath it, but rests
+    /// and reveals to the right of it.
+    pub leading: Pixels,
     pub side: Pixels,
     pub start: Pixels,
     pub end: Pixels,
@@ -23,6 +76,7 @@ pub(super) struct Insets {
 impl From<placement::Insets> for Insets {
     fn from(value: placement::Insets) -> Self {
         Self {
+            leading: px(0.),
             side: px(value.side),
             start: px(value.start),
             end: px(value.end),
@@ -42,14 +96,15 @@ impl Insets {
             below: self.below.into(),
         };
         logical.clear_top(obstruction.into());
-        *self = logical.into();
+        *self = Self {
+            leading: self.leading,
+            ..logical.into()
+        };
     }
 }
 
 pub(super) const SCROLL_THUMB_WIDTH: Pixels = px(3.);
 pub(super) const SCROLL_THUMB_INSET: Pixels = px(2.);
-/// Keeps an edge rule inside the gap around a list.
-const LIST_RULE_GAP: Pixels = px(2.);
 
 /// Where the visible page sits in the full content, scaled to the track.
 /// `scrolled` is the distance from the start of the content.
@@ -84,20 +139,10 @@ pub(super) fn list_track(list: Bounds<Pixels>) -> Bounds<Pixels> {
     )
 }
 
-/// Whether rows continue above and below what a list shows.
-fn hidden_rows(overflow: Pixels, scrolled: Pixels) -> [bool; 2] {
-    let hidden = |distance: Pixels| distance >= px(1.);
-    [hidden(scrolled.min(overflow)), hidden(overflow - scrolled)]
-}
-
 /// The position of a list, painted in the surface's inset so it never covers a
-/// row or its focus ring. With a rule, a line also marks each edge where rows
-/// continue. It takes no layout space or input, so scrolling is unaffected.
-pub(super) fn list_cue(
-    p: Palette,
-    scroll: &UniformListScrollHandle,
-    rule: Option<Stroke>,
-) -> impl IntoElement + use<> {
+/// row or its focus ring. It takes no layout space or input, so scrolling is
+/// unaffected.
+pub(super) fn list_cue(p: Palette, scroll: &UniformListScrollHandle) -> impl IntoElement + use<> {
     let scroll = scroll.0.borrow().base_handle.clone();
     canvas(
         |_, _, _| (),
@@ -106,20 +151,6 @@ pub(super) fn list_cue(
             let track = list_track(list);
             if let Some(thumb) = scroll_thumb(track, list.size.height, overflow, scrolled) {
                 paint_scroll_thumb(thumb, p.quiet, window);
-            }
-            let Some(rule) = rule else {
-                return;
-            };
-            let width = px(rule.width);
-            let edges = [
-                list.top() - LIST_RULE_GAP - width,
-                list.bottom() + LIST_RULE_GAP,
-            ];
-            for (y, hidden) in edges.into_iter().zip(hidden_rows(overflow, scrolled)) {
-                if hidden {
-                    let line = Bounds::new(point(list.left(), y), size(list.size.width, width));
-                    window.paint_quad(fill(line, surfaces::color(rule.color)));
-                }
             }
         },
     )
@@ -135,9 +166,9 @@ pub(super) fn pane_bounds(pane: panels::Bounds, height: Pixels) -> Bounds<Pixels
     )
 }
 
-/// Clip a renderer and its fixed controls to the document pane. This parent
-/// supplies the pane's offset, so place its children in pane coordinates.
-pub(super) fn in_pane(pane: panels::Bounds, renderer: impl IntoElement) -> Div {
+/// Clip fixed controls to the document pane. This parent supplies the pane's
+/// offset, so place its children in pane coordinates.
+pub(super) fn in_pane(pane: panels::Bounds) -> Div {
     div()
         .absolute()
         .top_0()
@@ -145,7 +176,40 @@ pub(super) fn in_pane(pane: panels::Bounds, renderer: impl IntoElement) -> Div {
         .w(px(pane.width()))
         .h_full()
         .overflow_hidden()
+}
+
+/// Mount a renderer across the whole window, also behind a dock. It clears the
+/// dock with [`Insets::leading`]. Text can show in the margin around the dock,
+/// where a press must not reach it. Scrolling still does.
+pub(super) fn beneath_dock(pane: panels::Bounds, renderer: impl IntoElement) -> Div {
+    div()
+        .size_full()
         .child(renderer)
+        .when(pane.start > 0., |stack| {
+            stack.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .w(px(pane.start))
+                    .h_full()
+                    .block_mouse_except_scroll(),
+            )
+        })
+}
+
+/// Start an accessible frame at the right edge of a dock. The element itself
+/// spans the window, so that its text and input reach beneath the dock, but
+/// assistive technology must not find it over Files. Call this while adding
+/// synthetic children, when GPUI has set the frame. `leading` is logical.
+pub(super) fn report_beside_dock(node: &mut accesskit::Node, leading: Pixels, scale: f32) {
+    if leading > px(0.)
+        && let Some(mut frame) = node.bounds()
+    {
+        let edge = f64::from(f32::from(leading) * scale);
+        frame.x0 = frame.x0.max(edge.min(frame.x1));
+        node.set_bounds(frame);
+    }
 }
 
 pub(super) fn mount(root: Stateful<Div>, renderer: impl IntoElement) -> Stateful<Div> {
@@ -161,37 +225,89 @@ pub(super) fn mount(root: Stateful<Div>, renderer: impl IntoElement) -> Stateful
 }
 
 #[test]
-fn list_edges_mark_only_the_directions_with_more_rows() {
-    let page = px(300.);
-    assert_eq!(hidden_rows(px(0.), px(0.)), [false, false]);
-    assert_eq!(hidden_rows(page, px(0.)), [false, true]);
-    assert_eq!(hidden_rows(page, px(12.5)), [true, true]);
-    assert_eq!(hidden_rows(page, page), [true, false]);
-    // Rounding at either end is not another row.
-    assert_eq!(hidden_rows(page, px(0.4)), [false, true]);
-    assert_eq!(hidden_rows(page, page - px(0.4)), [true, false]);
-}
-
-#[test]
 fn list_cues_fit_inside_every_surface_that_holds_a_list() {
     use pell_design::appearance::{SurfaceRole, Theme};
-    for role in [SurfaceRole::Space, SurfaceRole::Menu] {
+    for role in [
+        SurfaceRole::Space,
+        SurfaceRole::SpaceSheet,
+        SurfaceRole::Menu,
+    ] {
         let inset = px(Theme::default().surface(role).geometry.inset);
         // The thumb starts at the rows' edge and keeps its usual margin.
         assert_eq!(inset, SCROLL_THUMB_WIDTH + SCROLL_THUMB_INSET, "{role:?}");
-        assert!(LIST_RULE_GAP + px(1.) < inset);
+    }
+}
+
+#[test]
+fn accessible_frames_start_beside_a_dock() {
+    use accesskit::{Node, Rect, Role};
+    let report = |x0, x1, leading, scale| {
+        let mut node = Node::new(Role::Group);
+        node.set_bounds(Rect::new(x0, 10., x1, 900.));
+        report_beside_dock(&mut node, px(leading), scale);
+        let frame = node.bounds().expect("frame");
+        assert_eq!((frame.y0, frame.y1), (10., 900.));
+        (frame.x0, frame.x1)
+    };
+    // The editor and listing span the window. Files covers its left part.
+    assert_eq!(report(0., 1480., 274., 1.), (274., 1480.));
+    assert_eq!(report(0., 2960., 274., 2.), (548., 2960.));
+    // Without a dock nothing changes, even for text scrolled off the window.
+    assert_eq!(report(0., 1480., 0., 1.), (0., 1480.));
+    assert_eq!(report(-900., 2804., 0., 1.), (-900., 2804.));
+    // Listing text at rest, scrolled beneath the dock and scrolled past it.
+    assert_eq!(report(296., 4000., 274., 1.), (296., 4000.));
+    assert_eq!(report(-900., 2804., 274., 1.), (274., 2804.));
+    assert_eq!(report(-900., 120., 274., 1.), (120., 120.));
+    let mut unplaced = Node::new(Role::Group);
+    report_beside_dock(&mut unplaced, px(274.), 1.);
+    assert_eq!(unplaced.bounds(), None);
+}
+
+#[test]
+fn text_dims_smoothly_towards_the_window_buttons_and_nowhere_else() {
+    use pell_platform::Caption;
+    let lights = super::chrome::Chrome::lights(Caption::TrafficLights, px(740.));
+    let fade = ButtonFade(lights);
+    let bounds = lights.expect("buttons");
+    assert_eq!(fade.opacity(bounds.center()), 0.15625);
+    // Every direction eases to full strength, so no edge shows.
+    for (x, y) in [(1., 0.), (0., 1.), (0.7, 0.7)] {
+        let mut last = fade.opacity(bounds.bottom_right());
+        for step in 1..60 {
+            let away = point(px(x * step as f32), px(y * step as f32));
+            let next = fade.opacity(bounds.bottom_right() + away);
+            assert!(next >= last && next - last <= 0.0625, "{x} {y} {step}");
+            last = next;
+        }
+        assert_eq!(last, 1.);
+    }
+    assert!(fade.reaches(px(-10.), px(14.)));
+    assert!(!fade.reaches(px(72.), px(96.)));
+    for caption in [
+        Caption::System,
+        Caption::Overlay {
+            right: px(138.),
+            height: px(32.),
+        },
+    ] {
+        let none = ButtonFade(super::chrome::Chrome::lights(caption, px(740.)));
+        assert_eq!(none.opacity(bounds.center()), 1.);
+        assert!(!none.reaches(px(0.), px(48.)));
     }
 }
 
 #[test]
 fn captions_change_clearance_without_insetting_the_pane() {
     let mut inset = Insets {
+        leading: px(274.),
         side: px(16.),
         start: px(16.),
         end: px(74.),
         ..Default::default()
     };
     inset.clear_top(px(32.));
+    assert_eq!(inset.leading, px(274.));
     assert_eq!(inset.start, px(48.));
     assert_eq!(inset.side, px(16.));
     assert_eq!(inset.end, px(74.));
@@ -208,7 +324,7 @@ fn only_the_pane_parent_carries_the_docked_offset() {
         let bounds = pane_bounds(pane, px(720.));
         assert_eq!(bounds.origin, point(px(start), px(0.)));
         assert_eq!(bounds.size, size(px(width), px(720.)));
-        let mut parent = in_pane(pane, div());
+        let mut parent = in_pane(pane);
         let style = parent.style();
         assert_eq!(style.inset.left, Some(px(start).into()));
         assert_eq!(style.size.width, Some(px(width).into()));

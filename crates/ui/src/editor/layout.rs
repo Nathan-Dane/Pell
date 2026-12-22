@@ -3,10 +3,11 @@ use super::{
 };
 use crate::Palette;
 use crate::frame::{CLEAR, passive_clearance};
-use crate::viewport;
+use crate::surfaces::{Layer, Source};
+use crate::viewport::{self, ButtonFade};
 use gpui::{
-    App, Bounds, ContentMask, DecorationRun, LineLayout, Pixels, Point, TextAlign, TextRun, Window,
-    fill, font, point, px, rgb, size,
+    App, Bounds, ContentMask, DecorationRun, FontId, GlyphId, LineLayout, Pixels, Point, TextAlign,
+    TextRun, Window, fill, font, point, px, rgb, size,
 };
 
 use pell_views::presentation::{
@@ -107,11 +108,82 @@ fn row_decoration(source: SourceRow, ink: u32) -> DecorationRun {
     }
 }
 
+/// A glyph as GPUI places it, with its own opacity.
+#[derive(Debug, PartialEq)]
+struct DimmedGlyph {
+    font: FontId,
+    id: GlyphId,
+    at: Point<Pixels>,
+    emoji: bool,
+    opacity: f32,
+}
+
+/// The glyphs of a row that can show in `clip`, in paint order and exactly where
+/// `ShapedLine::paint` puts them. Opacity follows the place on screen. Styles
+/// follow bytes, which run right to left or jump in bidirectional text.
+/// `reach` is the widest glyph of a font.
+fn dimmed_glyphs(
+    line: &LineLayout,
+    origin: Point<Pixels>,
+    height: Pixels,
+    clip: Range<Pixels>,
+    fade: ButtonFade,
+    reach: impl Fn(FontId) -> Pixels,
+) -> impl Iterator<Item = DimmedGlyph> {
+    let baseline = origin.y + (height - line.ascent - line.descent) / 2. + line.ascent;
+    let (middle, half) = (origin.y + height * 0.5, line.font_size * 0.3);
+    line.runs.iter().flat_map(move |run| {
+        let (font, clip) = (run.font_id, clip.start - reach(run.font_id)..clip.end);
+        run.glyphs.iter().filter_map(move |glyph| {
+            let x = origin.x + glyph.position.x;
+            (clip.start < x && x < clip.end).then(|| DimmedGlyph {
+                font,
+                id: glyph.id,
+                at: point(x, baseline + glyph.position.y),
+                emoji: glyph.is_emoji,
+                opacity: fade.opacity(point(x + half, middle)),
+            })
+        })
+    })
+}
+
+/// Paint a row beside the window buttons. The filter still receives full ink,
+/// which it cannot tell apart after blurring. Color emoji keep full strength.
+fn paint_dimmed(
+    line: &LineLayout,
+    origin: Point<Pixels>,
+    height: Pixels,
+    ink: u32,
+    fade: ButtonFade,
+    window: &mut Window,
+) -> gpui::Result<()> {
+    window.paint_layer(|window| {
+        let clip = window.content_mask().bounds;
+        let text = window.text_system().clone();
+        let reach = |font| text.bounding_box(font, line.font_size).size.width;
+        let clip = clip.left()..clip.right();
+        for glyph in dimmed_glyphs(line, origin, height, clip, fade, reach) {
+            if glyph.emoji {
+                window.paint_emoji(glyph.at, glyph.font, glyph.id, line.font_size)?;
+            } else {
+                let color = gpui::Hsla::from(rgb(ink)).opacity(glyph.opacity);
+                window.paint_glyph(glyph.at, glyph.font, glyph.id, line.font_size, color)?;
+            }
+        }
+        Ok(())
+    })
+}
+
 pub(super) fn clamp_offset(offset: Point<Pixels>, maximum: Point<Pixels>) -> Point<Pixels> {
     point(
         offset.x.clamp(px(0.), maximum.x),
         offset.y.clamp(px(0.), maximum.y),
     )
+}
+
+fn clear_of_dock(bounds: Bounds<Pixels>, insets: Insets) -> Bounds<Pixels> {
+    let left = (bounds.left() + insets.leading).min(bounds.right());
+    Bounds::from_corners(point(left, bounds.top()), bounds.bottom_right())
 }
 
 fn scroll_limit(
@@ -484,7 +556,7 @@ impl Layout {
         layout.offset = scroll_position(
             layout.offset,
             layout.maximum,
-            bounds,
+            layout.content_bounds(),
             insets,
             caret,
             layout.height,
@@ -521,7 +593,13 @@ impl Layout {
         rows: Rc<RowMetrics>,
     ) -> Self {
         let height = line_height(input.viewport().zoom);
-        let maximum = scroll_limit(bounds, insets, rows.width, rows.len(), height);
+        let maximum = scroll_limit(
+            clear_of_dock(bounds, insets),
+            insets,
+            rows.width,
+            rows.len(),
+            height,
+        );
         let hint = rows
             .is_blank(input)
             .then(|| row_style(input, palette.quiet, START_WRITING.len()));
@@ -581,7 +659,7 @@ impl Layout {
     fn origin(&self, row: usize) -> Point<Pixels> {
         self.bounds.origin - self.offset
             + point(
-                self.insets.side,
+                self.insets.leading + self.insets.side,
                 self.insets.start + self.height * row as f32,
             )
     }
@@ -608,7 +686,7 @@ impl Layout {
     }
 
     pub fn hit(&self, pos: Point<Pixels>) -> Option<usize> {
-        self.bounds.localize(&pos)?;
+        self.content_bounds().localize(&pos)?;
         Some(self.drag_hit(pos))
     }
 
@@ -618,14 +696,17 @@ impl Layout {
         let index = ((pos.y - first_top) / self.height) as usize;
         let first = visible.start.min(self.rows.len() - 1);
         let last = visible.end.saturating_sub(1).max(first);
+        let visible = self.content_bounds();
         self.closest(
             index.clamp(first, last),
-            pos.x.clamp(self.bounds.left(), self.bounds.right()),
+            pos.x.clamp(visible.left(), visible.right()),
         )
     }
 
+    /// The part of the canvas beside a dock. Text is painted beyond it, but
+    /// reveals, answers presses and reports its position only within it.
     pub(super) fn content_bounds(&self) -> Bounds<Pixels> {
-        self.bounds
+        clear_of_dock(self.bounds, self.insets)
     }
 
     pub fn vertical(
@@ -740,43 +821,74 @@ impl Layout {
             .map(move |rect| rect.intersect(&clip))
     }
 
-    pub fn paint(&self, input: &SourceCapture, active: bool, window: &mut Window, cx: &mut App) {
+    pub fn paint(
+        &self,
+        input: &SourceCapture,
+        active: bool,
+        layer: &Layer,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Source> {
         window.with_content_mask(
             Some(ContentMask {
                 bounds: self.bounds,
             }),
             |window| {
-                self.paint_live(input, active, window, cx);
+                let clip = window.content_mask().bounds;
+                let mut source = layer.record(clip, window.scale_factor());
+                self.paint_live(input, active, &mut source, window, cx);
+                source
             },
-        );
+        )
     }
 
-    fn paint_live(&self, input: &SourceCapture, active: bool, window: &mut Window, cx: &mut App) {
-        let accent = rgb(self.palette.accent);
-        if !input.selected().is_empty() {
-            for rect in self.rects(input.selected()) {
-                window.paint_quad(fill(rect, rgb(self.palette.selection)));
+    fn paint_live(
+        &self,
+        input: &SourceCapture,
+        active: bool,
+        source: &mut Option<Source>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        fn solid(
+            bounds: Bounds<Pixels>,
+            ink: u32,
+            source: &mut Option<Source>,
+            window: &mut Window,
+        ) {
+            window.paint_quad(fill(bounds, rgb(ink)));
+            if let Some(source) = source {
+                source.rect(bounds, ink, 1.);
             }
         }
-        self.paint_text(px(0.), window, cx);
+        if !input.selected().is_empty() {
+            for rect in self.rects(input.selected()) {
+                solid(rect, self.palette.selection, source, window);
+            }
+        }
+        self.paint_text(px(0.), source.as_mut(), window, cx);
         if let Some(mark) = input.marked() {
             for rect in self.rects(mark) {
-                window.paint_quad(fill(
+                solid(
                     Bounds::new(
                         point(rect.left(), rect.bottom() - px(2.)),
                         size(rect.size.width, px(2.)),
                     ),
-                    accent,
-                ));
+                    self.palette.accent,
+                    source,
+                    window,
+                );
             }
         }
         if active {
-            window.paint_quad(fill(
+            solid(
                 self.caret(input.selection().head.byte),
-                rgb(self.palette.ink),
-            ));
+                self.palette.ink,
+                source,
+                window,
+            );
         }
-        self.paint_scroll_thumb(window);
+        self.paint_scroll_thumb(source.as_mut(), window);
     }
 
     fn scroll_thumb(&self) -> Option<Bounds<Pixels>> {
@@ -796,9 +908,16 @@ impl Layout {
         )
     }
 
-    fn paint_scroll_thumb(&self, window: &mut Window) {
+    fn paint_scroll_thumb(&self, source: Option<&mut Source>, window: &mut Window) {
         if let Some(thumb) = self.scroll_thumb() {
             viewport::paint_scroll_thumb(thumb, self.palette.quiet, window);
+            if let Some(source) = source {
+                source.rect(
+                    thumb,
+                    self.palette.quiet,
+                    pell_design::appearance::SCROLL_THUMB_OPACITY,
+                );
+            }
         }
     }
 
@@ -809,30 +928,53 @@ impl Layout {
         visible_rows(self.bounds, first_top, self.height, self.rows.len())
     }
 
-    fn paint_text(&self, clearance: Pixels, window: &mut Window, cx: &mut App) {
+    fn paint_text(
+        &self,
+        clearance: Pixels,
+        mut source: Option<&mut Source>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
         let shift = point(px(0.), clearance);
-        if let Some((font_size, run)) = &self.hint {
+        let fade = ButtonFade::current(window);
+        let bottom = window.content_mask().bounds.bottom();
+        if let Some((font_size, run)) = &self.hint
+            && self.origin(0).y + clearance < bottom
+        {
             let line = window.text_system().shape_line(
                 START_WRITING.into(),
                 *font_size,
                 std::slice::from_ref(run),
                 None,
             );
-            line.paint(
-                self.origin(0) + shift,
-                self.height,
-                TextAlign::Left,
-                None,
-                window,
-                cx,
-            )
-            .expect("paint blank editor hint");
+            let origin = self.origin(0) + shift;
+            if let Some(source) = source.as_deref_mut() {
+                source.line(origin, self.height, &line, self.palette.quiet);
+            }
+            line.paint(origin, self.height, TextAlign::Left, None, window, cx)
+                .expect("paint blank editor hint");
         }
         for i in self.paint_rows(clearance) {
+            let origin = self.origin(i) + shift;
+            if origin.y >= bottom {
+                break;
+            }
             let row = self.rows.at(i);
-            row.line
-                .paint(
-                    self.origin(i) + shift,
+            if let Some(source) = source.as_deref_mut() {
+                source.line(origin, self.height, row.line, self.palette.ink);
+            }
+            if fade.reaches(origin.y, origin.y + self.height) {
+                paint_dimmed(
+                    row.line,
+                    origin,
+                    self.height,
+                    self.palette.ink,
+                    fade,
+                    window,
+                )
+            } else {
+                row.line.paint(
+                    origin,
                     self.height,
                     TextAlign::Left,
                     None,
@@ -840,7 +982,8 @@ impl Layout {
                     window,
                     cx,
                 )
-                .expect("paint measured source row");
+            }
+            .expect("paint measured source row");
         }
     }
 
@@ -851,8 +994,8 @@ impl Layout {
         );
         let bounds = self.bounds.intersect(&shifted);
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            self.paint_text(self.paint_clearance, window, cx);
-            self.paint_scroll_thumb(window);
+            self.paint_text(self.paint_clearance, None, window, cx);
+            self.paint_scroll_thumb(None, window);
         });
     }
 }
@@ -899,6 +1042,75 @@ mod tests {
                 assert_eq!(decoration.strikethrough, run.strikethrough);
             }
         }
+    }
+
+    #[test]
+    fn rows_beside_the_window_buttons_dim_by_place_in_every_direction() {
+        use gpui::{ShapedGlyph, ShapedRun};
+        const COUNT: usize = 90;
+        let fade = ButtonFade::at(px(740.));
+        let origin = point(px(4.), px(20.));
+        let everything = px(-1000.)..px(5000.);
+        // The byte index of each glyph from left to right, two bytes apiece.
+        let row = |index: &dyn Fn(usize) -> usize| LineLayout {
+            font_size: px(14.),
+            ascent: px(13.),
+            descent: px(3.),
+            len: 2 * COUNT,
+            runs: (0..COUNT)
+                .collect::<Vec<_>>()
+                .chunks(30)
+                .enumerate()
+                .map(|(run, places)| ShapedRun {
+                    font_id: FontId(run),
+                    glyphs: places
+                        .iter()
+                        .map(|&i| ShapedGlyph {
+                            id: GlyphId(i as u32),
+                            position: point(px(8. * i as f32), px((i % 3) as f32)),
+                            index: 2 * index(i),
+                            is_emoji: i == 40,
+                        })
+                        .collect(),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let dim = |line: &LineLayout, clip: Range<Pixels>| {
+            dimmed_glyphs(line, origin, px(HEIGHT), clip, fade, |_| px(20.)).collect::<Vec<_>>()
+        };
+        let left_to_right = dim(&row(&|i| i), everything.clone());
+        assert_eq!(left_to_right.len(), COUNT);
+        for (i, glyph) in left_to_right.iter().enumerate() {
+            // The same place GPUI derives for an unwrapped, left-aligned line.
+            let x = origin.x + px(8. * i as f32);
+            let y = origin.y + px((HEIGHT - 16.) / 2. + 13. + (i % 3) as f32);
+            assert_eq!(
+                (glyph.at, glyph.id, glyph.font, glyph.emoji),
+                (point(x, y), GlyphId(i as u32), FontId(i / 30), i == 40)
+            );
+        }
+        let faintest = |glyphs: &[DimmedGlyph]| glyphs.iter().map(|g| g.opacity).fold(1., f32::min);
+        assert!(faintest(&left_to_right) < 0.2);
+        // Dimming is local: it starts, eases and ends within the row.
+        assert!(left_to_right[20..].iter().all(|glyph| glyph.opacity == 1.));
+        for pair in left_to_right.windows(2) {
+            assert!((pair[1].opacity - pair[0].opacity).abs() < 0.5);
+        }
+        // Hebrew or Arabic, then a reversed middle run, then reversed runs.
+        let orders: [&dyn Fn(usize) -> usize; 3] = [
+            &|i| COUNT - 1 - i,
+            &|i| if i / 30 == 1 { 89 - i } else { i },
+            &|i| (2 - i / 30) * 30 + i % 30,
+        ];
+        for order in orders {
+            assert_eq!(dim(&row(order), everything.clone()), left_to_right);
+        }
+        // A long row only considers what can show.
+        let shown = dim(&row(&|i| COUNT - 1 - i), px(100.)..px(200.));
+        assert_eq!(shown, left_to_right[10..25]);
+        assert!(!fade.reaches(px(90.), px(90. + HEIGHT)));
+        assert!(!ButtonFade::default().reaches(px(20.), px(20. + HEIGHT)));
     }
 
     #[test]
@@ -964,6 +1176,45 @@ mod tests {
     }
 
     #[test]
+    fn text_scrolls_beneath_a_dock_but_reveals_and_answers_beside_it() {
+        let bounds = Bounds::new(Point::default(), size(px(900.), px(400.)));
+        let mut layout = newline_layout("one\ntwo", bounds);
+        layout.insets = Insets {
+            leading: px(274.),
+            side: px(16.),
+            ..Default::default()
+        };
+        let insets = layout.insets;
+        let beside = layout.content_bounds();
+        assert_eq!((beside.left(), beside.right()), (px(274.), px(900.)));
+        assert_eq!(layout.origin(0).x, px(290.));
+        layout.maximum = scroll_limit(beside, insets, px(1200.), 2, px(HEIGHT));
+        // The end of the line stops clear of the window's right edge.
+        assert_eq!(
+            layout.origin(0).x + px(1200.) - layout.maximum.x,
+            bounds.right() - px(2. + CLEAR)
+        );
+        // Text keeps its canvas position beneath the dock.
+        layout.offset.x = px(200.);
+        assert_eq!(layout.origin(0).x, px(90.));
+        assert_eq!(layout.bounds, bounds);
+        assert!(!layout.paint_rows(px(0.)).is_empty());
+        assert_eq!(layout.hit(point(px(100.), px(5.))), None);
+        assert!(layout.hit(point(px(300.), px(5.))).is_some());
+        // A caret hidden by the dock comes back beside it.
+        let hidden = point(px(120.), px(5.));
+        let revealed = scroll_position(
+            layout.offset,
+            layout.maximum,
+            beside,
+            insets,
+            Some(hidden),
+            px(HEIGHT),
+        );
+        assert_eq!(hidden.x + layout.offset.x - revealed.x, px(290.));
+    }
+
+    #[test]
     fn caret_input_rectangles_and_hits_shift_once_with_the_pane() {
         let mut p = Presenter::untitled();
         let empty = p.source_capture().expect("active");
@@ -973,14 +1224,20 @@ mod tests {
         let input = p.source_input().expect("marked");
         let mark = input.marked().expect("composition");
         let insets = Insets {
+            leading: px(0.),
             side: px(116.),
             start: px(92.),
             end: px(132.),
             above: px(67.),
             below: px(74.),
         };
-        let place = |left| {
-            let bounds = Bounds::new(point(px(left), px(0.)), size(px(828.), px(200.)));
+        let place = |leading| {
+            // The canvas always spans the window. Only the insets know the dock.
+            let insets = Insets {
+                leading: px(leading),
+                ..insets
+            };
+            let bounds = Bounds::new(Point::default(), size(px(828. + leading), px(200.)));
             let rows = newline_layout(&input.text, bounds).rows;
             let palette = Palette::for_scheme(crate::ColorScheme::Light);
             let mut layout = Layout::place(
@@ -996,7 +1253,7 @@ mod tests {
             layout.offset = scroll_position(
                 layout.offset,
                 layout.maximum,
-                bounds,
+                layout.content_bounds(),
                 insets,
                 caret,
                 layout.height,
@@ -1309,6 +1566,7 @@ mod tests {
     fn partial_rows_remain_visible_while_automatic_reveal_uses_clearance() {
         let bounds = Bounds::new(point(px(10.), px(20.)), size(px(430.), px(420.)));
         let insets = Insets {
+            leading: px(0.),
             side: px(34.4),
             start: px(89.),
             end: px(132.),
@@ -1530,6 +1788,7 @@ mod tests {
 
         let small = Bounds::new(point(px(0.), px(0.)), size(px(430.), px(390.)));
         let mut insets = Insets {
+            leading: px(0.),
             side: px(16.),
             start: px(67.),
             end: px(74.),
@@ -1595,6 +1854,7 @@ mod tests {
     fn idle_scroll_keeps_terminal_empty_row_until_caret_moves() {
         let bounds = Bounds::new(point(px(30.), px(50.)), size(px(430.), px(390.)));
         let insets = Insets {
+            leading: px(0.),
             side: px(16.),
             start: px(89.),
             end: px(132.),

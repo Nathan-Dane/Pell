@@ -276,10 +276,40 @@ pub mod file {
     /// This filters names in the list. It does not search file contents.
     pub const FILTER_FILES: &str = "Filter by name or folder";
     pub const NO_MATCHING_FILES: &str = "No matching files";
-    pub const FILE_LISTS: &str = "File lists";
-    /// The visible form of [`RECOVER_DRAFTS`] where three lists share a row.
-    pub const UNSAVED: &str = "Unsaved";
     pub const FILES_WIDTH: &str = "Files sidebar width";
+    /// This matches the names loaded so far, not file contents.
+    pub const SEARCH_FILES: &str = "Search files";
+    pub const CLEAR_SEARCH: &str = "Clear search";
+    pub const SORT: &str = "Sort and browse";
+    pub fn sort_in(location: &str) -> String {
+        format!("{SORT} · {location}")
+    }
+    pub const FULL_SIDEBAR: &str = "Full sidebar";
+    pub const RESTORE_SIDEBAR: &str = "Restore sidebar";
+    pub const SORT_BY: &str = "Sort by";
+    pub const SORT_NAME: &str = "Name";
+    pub const BROWSE_FOLDERS: &str = "Browse folders…";
+    pub const BROWSE_LOCATIONS: &str = "Browse locations";
+    pub const PREVIOUS_LOCATION: &str = "Previous location";
+    pub const BROWSE_FOLDER: &str = "Browse folder";
+    pub const FOLDER_OPTIONS: &str = "Folder options";
+    pub const LOADING_FOLDER: &str = "Loading…";
+    pub const EMPTY_FOLDER: &str = "Empty folder";
+    pub const NO_MATCHES: &str = "No matches";
+    pub const FOLDER_LINK: &str = "Link";
+    pub const ENTRY_UNAVAILABLE: &str = "Unavailable item";
+    pub const FOLDER_MISSING: &str = "Folder not found";
+    pub const FOLDER_DENIED: &str = "Folder access denied";
+    pub const FOLDER_OFFLINE: &str = "Folder is offline";
+    pub const FOLDER_REPLACED: &str = "Folder changed · Choose it again";
+    pub const NOT_FOLDER: &str = "This is not a folder";
+    pub const FOLDER_UNSUPPORTED: &str = "This drive cannot be browsed";
+    pub const FOLDER_FAILED: &str = "Could not read this folder";
+    pub const PICKER_FAILED: &str = "Could not open the folder picker";
+    pub fn listed_items(count: usize) -> String {
+        let unit = if count == 1 { "item" } else { "items" };
+        format!("{count} {unit} listed")
+    }
     pub fn listed_files(count: usize) -> String {
         let unit = if count == 1 { "file" } else { "files" };
         format!("{count} {unit} listed")
@@ -308,7 +338,7 @@ pub mod file {
     pub const OPENING: &str = "Opening…";
     pub const SAVING: &str = "Saving…";
     pub const ERROR: &str = "Could not open this file. Check access and try again.";
-    pub const AMBIGUOUS: &str = "This file matches multiple tabs. Choose a tab in Files.";
+    pub const AMBIGUOUS: &str = "This file matches multiple tabs. Choose a tab in Open tabs.";
     pub const FILES_BUSY: &str = "Files are opening. Try again shortly.";
     pub const SAVE_BUSY: &str = "Save busy. Try again shortly.";
     pub const SAVE_UNAVAILABLE: &str = "Save unavailable. Your edits are still open.";

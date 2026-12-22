@@ -1,24 +1,163 @@
 //! Paint portable surface recipes onto existing GPUI elements.
+mod blur;
+mod local;
+pub(crate) use local::{Layer, Local, Source};
+
 use super::Palette;
 use gpui::{
-    BorderStyle, Bounds, BoxShadow, Canvas, FocusHandle, Hsla, PaintQuad, Pixels, Styled, canvas,
-    px, quad, rgb, transparent_black,
+    BorderStyle, Bounds, BoxShadow, Canvas, ContentMask, Corners, FocusHandle, Hsla, PaintQuad,
+    Pixels, Styled, Window, canvas, point, px, quad, rgb, transparent_black,
 };
 use pell_design::appearance::{
     BorderPlacement, Color, ControlRecipe, DockSide, Material, Shadow, Stroke, SurfaceRecipe,
     SurfaceRole,
 };
-use pell_platform::{Backdrop, Surface};
+use pell_platform::MaterialCapabilities;
 
+pub(super) fn window_recipe(p: Palette, capabilities: MaterialCapabilities) -> SurfaceRecipe {
+    if capabilities.window_blur {
+        p.theme.blurred_surface(SurfaceRole::Window)
+    } else {
+        recipe(p, SurfaceRole::Window)
+    }
+}
+
+/// The docked sidebar's face over the window tint, or none when the window is
+/// opaque. [`Layer::dock`] chooses between it and the filtered text.
+fn docked_face(
+    p: Palette,
+    capabilities: MaterialCapabilities,
+    radius: f32,
+) -> Option<SurfaceRecipe> {
+    let mut face = capabilities
+        .window_blur
+        .then(|| p.theme.blurred_surface(SurfaceRole::Space))
+        .filter(|face| face.backdrop.is_some())?;
+    face.geometry.radius = radius;
+    Some(face)
+}
+
+fn paint_glass(face: SurfaceRecipe, bounds: Bounds<Pixels>, window: &mut Window) {
+    let corners = Corners::from(px(face.geometry.radius));
+    let shadows = layers(face, false);
+    paint_outside(bounds, face.geometry.radius, &shadows, window);
+    window.paint_quad(quad(
+        bounds,
+        corners,
+        color(face.fill),
+        px(0.),
+        transparent_black(),
+        BorderStyle::default(),
+    ));
+    window.paint_inset_shadows(bounds, corners, &shadows);
+}
+
+/// The drop shadows that every floating surface casts, for an opaque face with
+/// its own colors.
+pub(super) fn floating_shadows(p: Palette) -> Vec<BoxShadow> {
+    let recipe = recipe(p, SurfaceRole::Menu);
+    recipe
+        .shadow
+        .into_iter()
+        .chain(recipe.shadow_details.iter().copied())
+        .map(paint_shadow)
+        .collect()
+}
+
+/// The drop shadows, inset light and edge of a face, back to front.
+fn layers(face: SurfaceRecipe, opaque: bool) -> Vec<BoxShadow> {
+    face.shadow
+        .into_iter()
+        .chain(face.shadow_details.iter().copied())
+        .map(paint_shadow)
+        .chain(
+            face.border
+                .map(|stroke| contour(stroke, face.border_placement, opaque)),
+        )
+        .collect()
+}
+
+/// Paint drop shadows around a translucent face, but not beneath it. GPUI
+/// paints them under the whole shape, where they would darken the fill.
+fn paint_outside(bounds: Bounds<Pixels>, radius: f32, shadows: &[BoxShadow], window: &mut Window) {
+    let corners = Corners::from(px(radius));
+    let client = Bounds::new(Default::default(), window.viewport_size());
+    for bounds_outside in outside(bounds, radius, client, window.scale_factor()) {
+        let mask = ContentMask {
+            bounds: bounds_outside,
+        };
+        window.with_content_mask(Some(mask), |window| {
+            window.paint_drop_shadows(bounds, corners, shadows);
+        });
+    }
+}
+
+/// Disjoint strips that cover the client around a rounded face. The corners
+/// follow the curve to the nearest device pixel, so the shadow meets the edge.
+fn outside(
+    face: Bounds<Pixels>,
+    radius: f32,
+    client: Bounds<Pixels>,
+    scale: f32,
+) -> Vec<Bounds<Pixels>> {
+    let strip = |left, top, right, bottom| {
+        Bounds::from_corners(point(left, top), point(right, bottom)).intersect(&client)
+    };
+    let radius = radius.max(0.) * scale;
+    let steps = radius.ceil() as usize;
+    let device = |pixels: f32| px(pixels / scale);
+    let depth = device(steps as f32);
+    let mut strips = vec![
+        strip(client.left(), client.top(), client.right(), face.top()),
+        strip(
+            client.left(),
+            face.bottom(),
+            client.right(),
+            client.bottom(),
+        ),
+        strip(
+            client.left(),
+            face.top() + depth,
+            face.left(),
+            face.bottom() - depth,
+        ),
+        strip(
+            face.right(),
+            face.top() + depth,
+            client.right(),
+            face.bottom() - depth,
+        ),
+    ];
+    // How far the curve is from the side, through the middle of a pixel row.
+    let inset = |step: usize| {
+        let rise = (radius - step as f32 - 0.5).max(0.);
+        (radius - (radius * radius - rise * rise).sqrt()).round()
+    };
+    let mut start = 0;
+    while start < steps {
+        // Rows near the straight side share an inset, and so a strip.
+        let same = (start..steps).take_while(|&step| inset(step) == inset(start));
+        let end = start + same.count();
+        let (near, far) = (device(start as f32), device(end as f32));
+        let inset = device(inset(start));
+        for (top, bottom) in [
+            (face.top() + near, face.top() + far),
+            (face.bottom() - far, face.bottom() - near),
+        ] {
+            strips.push(strip(client.left(), top, face.left() + inset, bottom));
+            strips.push(strip(face.right() - inset, top, client.right(), bottom));
+        }
+        start = end;
+    }
+    strips.retain(|strip| !strip.is_empty());
+    strips
+}
+
+// Keep the default opaque. Only a live editor layer can supply local ink.
+// Native window blur cannot sample pixels inside the client.
 pub(crate) fn recipe(p: Palette, role: SurfaceRole) -> SurfaceRecipe {
-    let surface = match role {
-        SurfaceRole::Window => Surface::Window,
-        _ => Surface::Local,
-    };
     let mut theme = p.theme;
-    theme.material = match pell_platform::backdrop(surface) {
-        Backdrop::Opaque => Material::Opaque,
-    };
+    theme.material = Material::Opaque;
     rasterize_exterior(theme.surface(role), p.scale_factor)
 }
 
@@ -119,6 +258,31 @@ fn focus_quad(bounds: Bounds<Pixels>, radius: f32, stroke: Stroke) -> PaintQuad 
     )
 }
 
+/// A line around the element that holds this, touching its edge. The center
+/// stays clear, so a translucent fill keeps its color. It takes no space or
+/// input.
+pub(super) fn outside_edge(radius: f32, stroke: Stroke) -> Canvas<()> {
+    canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            window.paint_quad(outside_quad(bounds, radius, stroke, window.scale_factor()));
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
+/// The width is a whole number of device pixels, so the line never overlaps the
+/// element or leaves a gap beside it.
+fn outside_quad(bounds: Bounds<Pixels>, radius: f32, stroke: Stroke, scale: f32) -> PaintQuad {
+    let width = (stroke.width * scale).round().max(1.) / scale;
+    focus_quad(
+        bounds.dilate(px(width)),
+        radius + width,
+        Stroke { width, ..stroke },
+    )
+}
+
 pub(super) fn paint_control<E: Styled>(element: E, recipe: ControlRecipe) -> E {
     element
         .bg(color(recipe.fill))
@@ -138,17 +302,7 @@ pub(crate) fn paint<E: Styled>(element: E, recipe: SurfaceRecipe) -> E {
     // Opaque fills hide the center of an exterior shadow. On translucent
     // faces paint the contour one stroke-width inward so it cannot tint the
     // center. This also keeps it visible inside a scrolling surface's clip.
-    let shadows = recipe
-        .shadow
-        .into_iter()
-        .chain(recipe.shadow_details.iter().copied())
-        .map(paint_shadow)
-        .chain(
-            recipe
-                .border
-                .map(|stroke| contour(stroke, recipe.border_placement, recipe.fill.alpha == 1.)),
-        )
-        .collect();
+    let shadows = layers(recipe, recipe.fill.alpha == 1.);
     element
         .bg(color(recipe.fill))
         .rounded(px(recipe.geometry.radius))
@@ -217,6 +371,7 @@ mod tests {
                 (SurfaceRole::Window, 0.),
                 (SurfaceRole::Island, 12.),
                 (SurfaceRole::Space, 12.),
+                (SurfaceRole::SpaceSheet, 12.),
                 (SurfaceRole::Popup, 12.),
                 (SurfaceRole::Menu, 12.),
                 (SurfaceRole::Dialog, 20.),
@@ -332,13 +487,14 @@ mod tests {
                 );
                 let mut element = paint(div(), face);
                 let shadows = element.style().box_shadow.as_deref().expect("menu paint");
-                let [shadow, edge] = shadows else {
+                let [soft, near, edge] = shadows else {
                     panic!("expected an elevation shadow and an exterior outline");
                 };
                 assert_eq!(
-                    *shadow,
+                    *soft,
                     paint_shadow(portable.shadow.expect("menu elevation"))
                 );
+                assert_eq!(*near, paint_shadow(portable.shadow_details[0]));
                 assert_eq!(edge.color, color(border.color));
                 assert_eq!(edge.blur_radius, px(0.));
                 assert!(!edge.inset);
@@ -447,6 +603,37 @@ mod tests {
                 outline.background,
                 gpui::Background::from(transparent_black())
             );
+        }
+    }
+
+    #[test]
+    fn an_outside_edge_surrounds_the_element_and_leaves_its_center_clear() {
+        let field = Bounds::new(gpui::point(px(24.), px(75.)), gpui::size(px(182.), px(30.)));
+        let stroke = Stroke {
+            width: 1.,
+            ..Theme::default().focus_ring().stroke
+        };
+        for (scale, device) in [(1., 1.), (1.25, 1.), (1.5, 2.), (2., 2.)] {
+            let edge = outside_quad(field, 7., stroke, scale);
+            let width = edge.border_widths.top;
+            assert!((f32::from(width) * scale - device).abs() < 1e-4, "{scale}");
+            assert_eq!(edge.border_widths, gpui::Edges::from(width));
+            assert_eq!(edge.bounds, field.dilate(width));
+            assert_eq!(edge.corner_radii, gpui::Corners::from(px(7.) + width));
+            assert_eq!(edge.background, gpui::Background::from(transparent_black()));
+            assert_eq!(edge.border_color, color(stroke.color));
+        }
+    }
+
+    #[test]
+    fn pointer_hints_cast_the_shadow_of_a_menu_without_its_edge() {
+        for scheme in [ColorScheme::Light, ColorScheme::Dark] {
+            let p = Palette::for_scheme(scheme);
+            let hint = floating_shadows(p);
+            let island = layers(recipe(p, SurfaceRole::Island), true);
+            assert_eq!(hint.len(), 2);
+            assert_eq!(hint, island[..2]);
+            assert!(hint.iter().all(|layer| !layer.inset));
         }
     }
 
@@ -587,6 +774,88 @@ mod tests {
         assert_eq!(shadow.blur_radius, px(0.));
         let hole = (bounds + shadow.offset).dilate(-shadow.spread_radius);
         bounds.contains(&point) && !hole.contains(&point)
+    }
+
+    #[test]
+    fn only_the_window_root_paints_the_native_tint() {
+        use SurfaceRole::{Dialog, Island, Menu, Window};
+        for scheme in [ColorScheme::Light, ColorScheme::Dark] {
+            let p = Palette::for_scheme(scheme);
+            let native = MaterialCapabilities {
+                window_blur: true,
+                local_blur: false,
+            };
+            let tint = window_recipe(p, native);
+            assert_eq!(tint, p.theme.blurred_surface(Window));
+            assert!(tint.fill.alpha < 1.);
+            assert_eq!(
+                window_recipe(p, MaterialCapabilities::default()),
+                recipe(p, Window)
+            );
+            // The caption mask uses the ordinary Window recipe.
+            for role in [Window, Dialog, Menu, Island] {
+                let face = recipe(p, role);
+                assert_eq!(face.fill.alpha, 1.);
+                assert!(face.backdrop.is_none());
+            }
+            assert!(
+                crate::application("document", p)
+                    .style()
+                    .background
+                    .is_none()
+            );
+            assert!(
+                crate::content_layer("document-backdrop", p)
+                    .style()
+                    .background
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn a_docked_face_needs_window_blur_and_keeps_its_shadow_outside() {
+        let blurred = MaterialCapabilities {
+            window_blur: true,
+            local_blur: false,
+        };
+        let p = Palette::for_scheme(ColorScheme::Light);
+        let radius = pell_design::placement::browser::PANEL_RADIUS;
+        let face = docked_face(p, blurred, radius).expect("translucent dock");
+        assert_eq!(face.geometry.radius, radius);
+        assert!(docked_face(p, MaterialCapabilities::default(), radius).is_none());
+        let high = Palette::new(Theme {
+            borders: BorderPolicy::HighContrast,
+            ..Theme::default()
+        });
+        assert!(docked_face(high, blurred, radius).is_none());
+
+        let client = Bounds::new(gpui::point(px(0.), px(0.)), gpui::size(px(300.), px(200.)));
+        let face = Bounds::new(gpui::point(px(8.), px(48.)), gpui::size(px(244.), px(144.)));
+        for (scale, radius) in [(1., radius), (1.25, radius), (2., radius), (2., 12.)] {
+            let strips = outside(face, radius, client, scale);
+            assert!(strips.len() <= 4 + 4 * 24, "{}", strips.len());
+            for y in 0..(200. * scale) as usize {
+                for x in 0..(300. * scale) as usize {
+                    let at =
+                        gpui::point(px((x as f32 + 0.5) / scale), px((y as f32 + 0.5) / scale));
+                    let hits = strips.iter().filter(|strip| strip.contains(&at)).count();
+                    assert!(hits <= 1, "{at:?} is painted twice");
+                    // Distance past the rounded edge, positive outside.
+                    let half = gpui::point(face.size.width / 2., face.size.height / 2.);
+                    let away = at - face.origin - half;
+                    let dx = f32::from(away.x).abs() - f32::from(half.x) + radius;
+                    let dy = f32::from(away.y).abs() - f32::from(half.y) + radius;
+                    let distance = dx.max(0.).hypot(dy.max(0.)) + dx.max(dy).min(0.) - radius;
+                    // Within a device pixel the edge itself is partly covered.
+                    if distance * scale < -1. {
+                        assert_eq!(hits, 0, "{at:?} shows through the face");
+                    } else if distance * scale > 1. {
+                        assert_eq!(hits, 1, "{at:?} lost its shadow");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

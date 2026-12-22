@@ -72,6 +72,13 @@ pub struct Version {
 }
 
 impl Version {
+    /// Whether a listed read refers to this open object, even after a rename.
+    /// Run on a worker. An identity query failure leaves the match unresolved.
+    /// This neither checks the current destination nor authorizes a write.
+    pub fn same_listed(&self, listed: &crate::listing::ListedFile) -> io::Result<bool> {
+        listed.matches_handle(self.file.as_file())
+    }
+
     /// Compare with the held object even after its original name was replaced.
     /// This is routing evidence only. A write still needs a checked destination.
     pub fn same_object(&self, selected: &Path) -> io::Result<bool> {

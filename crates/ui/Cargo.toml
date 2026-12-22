@@ -13,3 +13,4 @@ pell-design = { path = "../design" }
 pell-platform = { path = "../platform" }
 pell-views = { path = "../views" }
 gpui.workspace = true
+image = { version = "=0.25.10", default-features = false }

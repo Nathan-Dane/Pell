@@ -1,4 +1,7 @@
 //! Shared native window lifecycle for the desktop and component gallery.
+mod materials;
+pub use materials::{MaterialCapabilities, WindowMaterials};
+
 use gpui::{
     App, AppContext, Bounds, Context, Render, TitlebarOptions, Window, WindowBounds, WindowOptions,
     px, size,
@@ -8,7 +11,12 @@ pub fn run<V: Render + 'static>(
     title: &'static str,
     build: impl FnOnce(&mut Window, &mut Context<V>) -> V + 'static,
 ) {
-    gpui_platform::application().run(move |cx: &mut App| {
+    let platform = gpui_platform::current_platform(false);
+    #[cfg(target_os = "macos")]
+    let text = platform.text_system();
+    gpui::Application::with_platform(platform).run(move |cx: &mut App| {
+        #[cfg(target_os = "macos")]
+        materials::install_text_system(cx, text);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
@@ -60,23 +68,6 @@ pub fn guard_close<V: Render + 'static>(
 /// Call in the same window update that authorized removal.
 pub fn close(window: &mut Window) {
     window.remove_window();
-}
-
-/// Window composition and effects on individual surfaces are independent.
-pub enum Surface {
-    Window,
-    Local,
-}
-
-pub enum Backdrop {
-    Opaque,
-}
-
-pub fn backdrop(surface: Surface) -> Backdrop {
-    match surface {
-        Surface::Window => Backdrop::Opaque,
-        Surface::Local => Backdrop::Opaque,
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -172,14 +163,7 @@ pub fn pick_file(
 ) -> impl Future<Output = Result<Option<std::path::PathBuf>, PickerFailed>> + use<> {
     let save_rx =
         save.then(|| cx.prompt_for_new_path(&std::env::home_dir().unwrap_or_default(), None));
-    let open_rx = (!save).then(|| {
-        cx.prompt_for_paths(gpui::PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: None,
-        })
-    });
+    let open = (!save).then(|| pick_existing(cx, false));
     async move {
         if let Some(rx) = save_rx {
             return rx
@@ -187,8 +171,29 @@ pub fn pick_file(
                 .map_err(|_| PickerFailed)?
                 .map_err(|_| PickerFailed);
         }
-        match open_rx
-            .ok_or(PickerFailed)?
+        open.ok_or(PickerFailed)?.await
+    }
+}
+
+/// Like [`pick_file`], for one existing folder.
+pub fn pick_folder(
+    cx: &App,
+) -> impl Future<Output = Result<Option<std::path::PathBuf>, PickerFailed>> + use<> {
+    pick_existing(cx, true)
+}
+
+fn pick_existing(
+    cx: &App,
+    folder: bool,
+) -> impl Future<Output = Result<Option<std::path::PathBuf>, PickerFailed>> + use<> {
+    let paths = cx.prompt_for_paths(gpui::PathPromptOptions {
+        files: !folder,
+        directories: folder,
+        multiple: false,
+        prompt: None,
+    });
+    async move {
+        match paths
             .await
             .map_err(|_| PickerFailed)?
             .map_err(|_| PickerFailed)?

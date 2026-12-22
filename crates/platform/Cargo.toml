@@ -13,6 +13,9 @@ pell-clipboard = { path = "clipboard" }
 gpui.workspace = true
 gpui_platform.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSWorkspace", "NSAccessibility"] }
+
 [target.'cfg(windows)'.dependencies]
 pell-windows-caption = { path = "windows" }
 

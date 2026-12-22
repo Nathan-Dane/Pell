@@ -3713,6 +3713,7 @@ version = "0.0.0"
 dependencies = [
  "gpui",
  "gpui_platform",
+ "objc2-app-kit 0.3.2",
  "pell-clipboard",
  "pell-windows-caption",
  "raw-window-handle",
@@ -3740,6 +3741,7 @@ name = "pell-ui"
 version = "0.0.0"
 dependencies = [
  "gpui",
+ "image",
  "pell-design",
  "pell-platform",
  "pell-views",

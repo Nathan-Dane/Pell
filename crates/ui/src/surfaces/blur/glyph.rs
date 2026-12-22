@@ -1,0 +1,322 @@
+//! The GPUI-dependent part of sampling left-aligned, already shaped editor rows.
+use std::{collections::HashSet, sync::Arc};
+
+use super::{Color, Grid, Primitive, Rgb, channels};
+use gpui::{
+    Bounds, LineLayout, Pixels, PlatformTextSystem, Point, RenderGlyphParams, SUBPIXEL_VARIANTS_X,
+    SUBPIXEL_VARIANTS_Y, point, size,
+};
+
+mod cache;
+
+pub(super) struct Budget {
+    islands: usize,
+    primitives: usize,
+    filter: usize,
+    paint: usize,
+    queries: usize,
+    pinned: HashSet<RenderGlyphParams>,
+    pinned_bytes: usize,
+    runs: usize,
+    scan: usize,
+    visits: usize,
+    misses: usize,
+    pixels: usize,
+}
+
+impl Budget {
+    pub(super) fn new() -> Self {
+        Self {
+            islands: 8,
+            primitives: 1024,
+            filter: 3_000_000,
+            paint: 96_000,
+            queries: 256,
+            pinned: HashSet::new(),
+            pinned_bytes: 0,
+            // Emoji and mixed scripts split one row into many short runs.
+            runs: 4096,
+            // The editor does not wrap, so a paragraph is one long row that
+            // mostly lies outside the window. Passing over a glyph costs about
+            // a nanosecond. Only those near a surface count as visits.
+            scan: 4 * 1024 * 1024,
+            visits: 16_384,
+            // Admission is all or nothing, so text with more distinct glyphs
+            // than this never warms the cache and its island stays opaque.
+            // Varied prose under a wide tab strip needs about 130.
+            misses: 256,
+            pixels: 384_000,
+        }
+    }
+
+    pub(super) fn take_island(&mut self) -> bool {
+        if self.islands == 0 {
+            return false;
+        }
+        self.islands -= 1;
+        true
+    }
+}
+
+enum Draw {
+    Rect(Bounds<f32>, Color),
+    Glyph(RenderGlyphParams, Point<f32>, Color),
+}
+
+pub(super) struct Cache {
+    text: Arc<dyn PlatformTextSystem>,
+    masks: cache::Masks,
+}
+
+impl Cache {
+    pub(super) fn new(text: Arc<dyn PlatformTextSystem>) -> Self {
+        Self {
+            text,
+            masks: cache::Masks::default(),
+        }
+    }
+
+    pub(super) fn paint<'a>(
+        &mut self,
+        grid: &mut Grid,
+        budget: &mut Budget,
+        scale: f32,
+        source: impl IntoIterator<Item = Primitive<'a>>,
+    ) -> Option<()> {
+        budget.filter = budget
+            .filter
+            .checked_sub(grid.pixels.len() * (grid.x.weights.len() + grid.y.weights.len()))?;
+        let mut draws = Vec::new();
+        for (i, primitive) in source.into_iter().enumerate() {
+            if i >= 512 {
+                return None;
+            }
+            budget.primitives = budget.primitives.checked_sub(1)?;
+            match primitive {
+                Primitive::Rect(bounds, color) => {
+                    draws.push(Draw::Rect(bounds.map(f32::from), color))
+                }
+                Primitive::Line {
+                    origin,
+                    height,
+                    layout,
+                    ink,
+                } => self.line(grid, budget, scale, origin, height, layout, ink, &mut draws)?,
+            }
+        }
+        let text = &self.text;
+        self.masks.prepare(
+            grid,
+            budget,
+            &draws,
+            |key| text.glyph_raster_bounds(key).ok(),
+            |key, bounds| text.rasterize_glyph(key, bounds).ok(),
+        )?;
+        for draw in draws {
+            match draw {
+                Draw::Rect(bounds, color) => grid.rect(bounds, color)?,
+                Draw::Glyph(key, origin, ink) => {
+                    let mask = self.masks.get(&key)?;
+                    let start = origin + mask.offset;
+                    let bounds = mask.bounds(origin, scale);
+                    grid.paint(bounds, |part| {
+                        let local = part.map(|v| v * scale);
+                        mask.sample(
+                            Bounds::new(local.origin - start, local.size),
+                            ink,
+                            key.is_emoji,
+                            scale,
+                        )
+                    })?;
+                }
+            }
+        }
+        Some(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn line(
+        &self,
+        grid: &Grid,
+        budget: &mut Budget,
+        scale: f32,
+        origin: Point<Pixels>,
+        height: Pixels,
+        layout: &LineLayout,
+        ink: Color,
+        draws: &mut Vec<Draw>,
+    ) -> Option<()> {
+        let baseline = origin.y + ((height - layout.ascent - layout.descent) / 2. + layout.ascent);
+        let em = f32::from(layout.font_size);
+        if !(1.0..=128.).contains(&em) {
+            return None;
+        }
+        // Every surface in a frame offers all visible rows to one shared budget.
+        // Leave out rows that cannot reach this one before charging for them.
+        // Allow a line of vertical offset within the row, plus the glyph itself.
+        let line = f32::from(height.max(layout.ascent + layout.descent)).max(em);
+        let above = f32::from(baseline) - line - grid.clip.bottom();
+        let below = grid.clip.top() - f32::from(baseline) - line;
+        let distance = above.max(below);
+        // Masks stop at 256 device pixels, so nothing taller is ever sampled.
+        if distance > (256. / scale).max(4. * em) {
+            return Some(());
+        }
+        let dilation = self.text.glyph_dilation_for_color(super::super::color(ink));
+        // Paint order need not be monotonic, so look at each position instead of
+        // searching. Reject oversized runs in constant time before the scan.
+        budget.runs = budget.runs.checked_sub(layout.runs.len())?;
+        for run in &layout.runs {
+            let bbox = self
+                .text
+                .font_metrics(run.font_id)
+                .bounding_box(layout.font_size);
+            let reach = bbox.size.map(|v| f32::from(v).max(em) + 2. / scale);
+            if distance > reach.height {
+                continue;
+            }
+            budget.scan = budget.scan.checked_sub(run.glyphs.len())?;
+            for glyph in &run.glyphs {
+                let x = f32::from(origin.x + glyph.position.x);
+                let y = f32::from(baseline + glyph.position.y);
+                if x + reach.width < grid.clip.left()
+                    || x - reach.width > grid.clip.right()
+                    || y + reach.height < grid.clip.top()
+                    || y - reach.height > grid.clip.bottom()
+                {
+                    continue;
+                }
+                budget.visits = budget.visits.checked_sub(1)?;
+                let emoji = glyph.is_emoji;
+                let (x, sx) = quantize(x * scale, if emoji { 1 } else { SUBPIXEL_VARIANTS_X });
+                let (y, sy) = quantize(y * scale, if emoji { 1 } else { SUBPIXEL_VARIANTS_Y });
+                let params = RenderGlyphParams {
+                    font_id: run.font_id,
+                    glyph_id: glyph.id,
+                    font_size: layout.font_size,
+                    subpixel_variant: point(sx, sy),
+                    scale_factor: scale,
+                    is_emoji: emoji,
+                    subpixel_rendering: false,
+                    dilation: if emoji { 0 } else { dilation },
+                };
+                draws.push(Draw::Glyph(params, point(x, y), ink));
+            }
+        }
+        Some(())
+    }
+}
+
+// Match Window::paint_glyph and paint_emoji, including ties towards zero.
+fn quantize(value: f32, variants: u8) -> (f32, u8) {
+    let n = variants as f32;
+    let q = ((value * n).abs() - 0.5).ceil().copysign(value) / n;
+    (q.trunc(), (q.fract() * n) as u8)
+}
+
+// Summed areas of premultiplied RGBA let a blur cell sample even a large
+// glyph in constant time. A8 stores coverage only and takes the live ink.
+#[derive(Default)]
+struct Mask {
+    offset: Point<f32>,
+    width: usize,
+    height: usize,
+    sums: Vec<[u32; 4]>,
+}
+
+impl Mask {
+    fn bounds(&self, origin: Point<f32>, scale: f32) -> Bounds<f32> {
+        Bounds::new(
+            (origin + self.offset).map(|v| v / scale),
+            size(self.width as f32 / scale, self.height as f32 / scale),
+        )
+    }
+
+    fn bytes(&self) -> usize {
+        self.sums.capacity() * size_of::<[u32; 4]>()
+    }
+
+    fn new(
+        offset: Point<f32>,
+        width: usize,
+        height: usize,
+        emoji: bool,
+        bytes: &[u8],
+    ) -> Option<Self> {
+        let stride = if emoji { 4 } else { 1 };
+        if width > 256 || height > 256 || bytes.len() != width * height * stride {
+            return None;
+        }
+        let pitch = width + 1;
+        let mut sums = vec![[0; 4]; pitch * (height + 1)];
+        for (i, p) in bytes.chunks_exact(stride).enumerate() {
+            let at = (i / width + 1) * pitch + i % width + 1;
+            let rgba = if emoji {
+                let a = p[3] as u32;
+                let premul = |v: u8| (v as u32 * a + 127) / 255;
+                [premul(p[2]), premul(p[1]), premul(p[0]), a]
+            } else {
+                [0, 0, 0, p[0] as u32]
+            };
+            sums[at] = std::array::from_fn(|c| {
+                rgba[c] + sums[at - 1][c] + sums[at - pitch][c] - sums[at - pitch - 1][c]
+            });
+        }
+        Some(Self {
+            offset,
+            width,
+            height,
+            sums,
+        })
+    }
+
+    fn sample(&self, part: Bounds<f32>, ink: Color, emoji: bool, scale: f32) -> (Rgb, f32) {
+        let at = |x: f32, y: f32| {
+            self.sums[(y.round() as usize).min(self.height) * (self.width + 1)
+                + (x.round() as usize).min(self.width)]
+        };
+        let tl = at(part.left(), part.top());
+        let tr = at(part.right(), part.top());
+        let bl = at(part.left(), part.bottom());
+        let br = at(part.right(), part.bottom());
+        let sum = |i: usize| (br[i] + tl[i] - tr[i] - bl[i]) as f32;
+        let alpha = sum(3);
+        let coverage = alpha / (255. * scale * scale);
+        if emoji && alpha > 0. {
+            (std::array::from_fn(|i| sum(i) * 255. / alpha), coverage)
+        } else {
+            (channels(ink.rgb), coverage * ink.alpha)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coverage_is_clipped_and_recolored_without_rasterizing_again() {
+        let mask = Mask::new(point(0., 0.), 2, 1, false, &[0, 255]).expect("A8");
+        let right = Bounds::new(point(1., 0.), size(1., 1.));
+        for rgb in [0xabcdef, 0x123456] {
+            assert_eq!(
+                mask.sample(right, Color { rgb, alpha: 0.5 }, false, 1.),
+                (channels(rgb), 0.5)
+            );
+        }
+        let emoji =
+            Mask::new(point(0., 0.), 2, 1, true, &[255, 0, 0, 255, 0, 0, 255, 128]).expect("BGRA");
+        assert_eq!(
+            emoji.sample(right, Color { rgb: 0, alpha: 1. }, true, 1.),
+            ([255., 0., 0.], 128. / 255.)
+        );
+        assert!(Mask::new(point(0., 0.), 1, 1, true, &[255]).is_none());
+    }
+
+    #[test]
+    fn phase_and_integer_origin_follow_window_rounding() {
+        assert_eq!(quantize(10.375, 4), (10., 1));
+        assert_eq!(quantize(10.9, 4), (11., 0));
+        assert_eq!(quantize(-10.5, 1), (-10., 0));
+    }
+}

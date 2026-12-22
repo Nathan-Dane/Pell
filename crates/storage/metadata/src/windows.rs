@@ -1,3 +1,6 @@
+pub mod folder;
+pub mod identity;
+
 use std::fs::File;
 use std::io;
 use std::os::windows::{fs::MetadataExt, io::AsRawHandle};

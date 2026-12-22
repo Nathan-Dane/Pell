@@ -26,6 +26,7 @@ pub(crate) struct TextField {
     offset: Pixels,
     dragging: bool,
     composing: bool,
+    text_size: Pixels,
     clipboard: Option<(ClipboardCommand, std::sync::Arc<()>, gpui::Task<()>)>,
     retired: bool,
 }
@@ -65,9 +66,15 @@ impl TextField {
             offset: px(0.),
             dragging: false,
             composing: false,
+            text_size: px(14.),
             clipboard: None,
             retired: false,
         }
+    }
+
+    pub(crate) fn with_text_size(mut self, size: Pixels) -> Self {
+        self.text_size = size;
+        self
     }
 
     pub(crate) fn focus(&self) -> &FocusHandle {
@@ -80,6 +87,11 @@ impl TextField {
             self.retired || self.composing,
             self.clipboard.as_ref().map(|(command, ..)| *command),
         )
+    }
+
+    /// The committed text.
+    pub(crate) fn value(&self) -> &str {
+        self.model.value()
     }
 
     /// Whether an input method may still own Enter, Escape and arrow keys.
@@ -364,12 +376,14 @@ impl TextField {
         let field = entity.read(cx);
         let focus = field.focus.clone();
         let projection = field.model.projection();
+        let text_size = field.text_size;
         let painted = entity.clone();
         let entity = entity.clone();
         let radius = surfaces::recipe(p, SurfaceRole::Field).geometry.radius;
         let content = canvas(
             move |bounds, window, cx| {
-                let style = window.text_style();
+                let mut style = window.text_style();
+                style.font_size = text_size.into();
                 let layout =
                     Layout::new(&projection, bounds, painted.read(cx).offset, &style, window);
                 (painted, projection, style, layout)
@@ -448,11 +462,12 @@ impl TextField {
     pub(crate) fn paint_only(entity: &Entity<Self>, p: Palette, cx: &gpui::App) -> Div {
         let field = entity.read(cx);
         let projection = field.model.projection();
-        let offset = field.offset;
+        let (offset, text_size) = (field.offset, field.text_size);
         field_face(div(), p).child(
             canvas(
                 move |bounds, window, _| {
-                    let style = window.text_style();
+                    let mut style = window.text_style();
+                    style.font_size = text_size.into();
                     let layout = Layout::new(&projection, bounds, offset, &style, window);
                     (projection, layout)
                 },

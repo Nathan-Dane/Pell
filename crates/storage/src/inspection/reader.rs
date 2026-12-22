@@ -1,5 +1,6 @@
 use super::{EDITABLE_LIMIT, MAX_READ_LIMIT, MIN_READ_LIMIT, Page, boundary, read_from};
 use std::fs::{self, File};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::SystemTime;
 
@@ -20,8 +21,8 @@ impl From<std::io::Error> for Failure {
     }
 }
 
-/// A dedicated handle for a user-selected path. Run open and page off the input
-/// thread. Replacement leaves us reading the original handle. Length and
+/// An open file for a user-selected path or a listed file. Run open and page off
+/// the input thread. Replacement leaves us reading the original handle. Length and
 /// modification time detect common in-place changes, not a frozen snapshot.
 pub struct Reader {
     file: File,
@@ -48,7 +49,11 @@ impl Reader {
             // Don't wait for a writer or acquire a controlling terminal.
             options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
         }
-        let file = options.open(path)?;
+        Self::from_file(options.open(path)?)
+    }
+
+    /// The handle can share its cursor, which paging neither uses nor trusts.
+    pub(crate) fn from_file(file: File) -> Result<Self, Failure> {
         let stamp = stamp(&file)?;
         Ok(Self { file, stamp })
     }
@@ -81,8 +86,12 @@ impl Reader {
 
     fn read(&mut self, index: u64, start: u64) -> Result<Page, Failure> {
         let len = self.stamp.0;
+        let mut source = At {
+            file: &self.file,
+            offset: 0,
+        };
         if index == 0 && len > WINDOW as u64 && len <= EDITABLE_LIMIT as u64 {
-            let complete = read_from(&mut self.file, 0, len as usize)?;
+            let complete = read_from(&mut source, 0, len as usize)?;
             if !complete.more
                 && complete.bytes.len() as u64 == len
                 && complete.safe_text().is_some()
@@ -90,7 +99,34 @@ impl Reader {
                 return Ok(complete);
             }
         }
-        Ok(read_from(&mut self.file, start, WINDOW)?)
+        Ok(read_from(&mut source, start, WINDOW)?)
+    }
+}
+
+/// Reads at its own offset instead of the cursor that cloned handles share.
+struct At<'a> {
+    file: &'a File,
+    offset: u64,
+}
+
+impl Read for At<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        #[cfg(unix)]
+        let count = std::os::unix::fs::FileExt::read_at(self.file, buf, self.offset)?;
+        #[cfg(windows)]
+        let count = std::os::windows::fs::FileExt::seek_read(self.file, buf, self.offset)?;
+        self.offset += count as u64;
+        Ok(count)
+    }
+}
+
+impl Seek for At<'_> {
+    fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+        let SeekFrom::Start(offset) = from else {
+            return Err(io::ErrorKind::Unsupported.into());
+        };
+        self.offset = offset;
+        Ok(offset)
     }
 }
 

@@ -8,10 +8,13 @@ use crate::{
         files::{FileDetails, Opened},
     },
 };
+use browser::Browser;
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
 };
+
+pub mod browser;
 
 pub enum Screen {
     Example(Presenter),
@@ -59,6 +62,7 @@ pub enum Shift {
 pub struct WindowSessions {
     pub(crate) workspace: Workspace<Screen>,
     pub(crate) parked: HashMap<OpenId, FileLifecycle>,
+    browser: Browser,
 }
 
 impl WindowSessions {
@@ -66,7 +70,16 @@ impl WindowSessions {
         Self {
             workspace: Workspace::new(screen),
             parked: HashMap::new(),
+            browser: Browser::default(),
         }
+    }
+
+    /// The folder this window browses. It is independent of the open documents.
+    pub fn browser(&self) -> &Browser {
+        &self.browser
+    }
+    pub fn browser_mut(&mut self) -> &mut Browser {
+        &mut self.browser
     }
 
     pub fn active(&self) -> Option<&Screen> {
@@ -136,6 +149,7 @@ impl WindowSessions {
     pub fn replace_active(&mut self, screen: Screen) -> OpenId {
         if let Some(id) = self.active_id() {
             self.parked.remove(&id);
+            self.browser.forget_open(id);
         }
         self.workspace.replace_active(screen)
     }
@@ -198,6 +212,7 @@ impl WindowSessions {
         let step = self.workspace.finish_close();
         if let CloseStep::Removed(id) = &step {
             self.parked.remove(id);
+            self.browser.forget_open(*id);
         }
         step
     }

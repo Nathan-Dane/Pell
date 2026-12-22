@@ -1,0 +1,404 @@
+//! The Files browser in logical pixels: its inset panel, the controls above the
+//! tree and the parts of each row. A saved width is measured from the window
+//! edge, so it includes the inset before the visible panel.
+use super::{
+    EDGE, GROUP, TOP,
+    panels::{Bounds, MAX_WIDTH, MIN_WIDTH},
+};
+
+/// The width to save on reset. The visible panel is [`EDGE`] narrower.
+pub const DEFAULT_WIDTH: f32 = 274.;
+/// One keyboard resize.
+pub const RESIZE_STEP: f32 = 12.;
+pub const PANEL_RADIUS: f32 = 16.;
+/// Between the panel's edge and everything inside it.
+pub const PANEL_PADDING: f32 = 10.;
+/// Search and the two tools beside it.
+pub const TOOL_RADIUS: f32 = 7.;
+/// Rows, their context controls and the location buttons.
+pub const ROW_RADIUS: f32 = 8.;
+/// Painted inside a focused row or button, so the viewport cannot clip it.
+pub const FOCUS_INSIDE: f32 = 2.;
+/// Painted outside the search field while its input has focus.
+pub const SEARCH_FOCUS_OUTSIDE: f32 = 1.;
+/// From one row to the next, including the gap after each row.
+pub const ROW_PITCH: f32 = ROW_HEIGHT + GAP;
+
+const ROW_HEIGHT: f32 = 32.;
+const GAP: f32 = 2.;
+const SECTION_GAP: f32 = 8.;
+const LOCATION_HEIGHT: f32 = 28.;
+const TOOL_HEIGHT: f32 = 30.;
+const SORT_WIDTH: f32 = 28.;
+const ICON: f32 = 16.;
+const ADD_ICON: f32 = 18.;
+/// The width of Back and of a row's options.
+const NARROW_BUTTON: f32 = 26.;
+const INDENT: f32 = 17.;
+const MAX_DEPTH: usize = 4;
+/// Deep rows keep most of a narrow tree for their names.
+const MAX_INDENT: f32 = 0.23;
+const POPUP_WIDTH: f32 = 294.;
+const POPUP_GAP: f32 = 6.;
+/// Kept between a popup and every edge of the window.
+const POPUP_MARGIN: f32 = 8.;
+/// The least of the window's height a long popup leaves free.
+const POPUP_REVEAL: f32 = 80.;
+const SPLITTER_WIDTH: f32 = 8.;
+const SPLITTER_INSET: f32 = 12.;
+/// The browser docks from this client width and is a sheet below it.
+const DOCK_MIN_CLIENT: f32 = 735.;
+/// Room kept beside a dock and beside a sheet, measured from the saved width's
+/// edge. [`MIN_WIDTH`] takes priority.
+const DOCK_REVEAL: f32 = 405.;
+const SHEET_REVEAL: f32 = 65.;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Area {
+    pub left: f32,
+    pub top: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl Area {
+    fn new(left: f32, top: f32, width: f32, height: f32) -> Self {
+        Self {
+            left,
+            top,
+            width: width.max(0.),
+            height: height.max(0.),
+        }
+    }
+
+    fn icon(self, left: f32, size: f32) -> Self {
+        let top = self.top + (self.height - size) / 2.;
+        Self::new(self.left + left, top, size, size)
+    }
+
+    pub fn right(self) -> f32 {
+        self.left + self.width
+    }
+
+    pub fn bottom(self) -> f32 {
+        self.top + self.height
+    }
+}
+
+/// A button's press target and the icon it paints.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Button {
+    pub target: Area,
+    pub icon: Area,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Placement {
+    /// The visible panel in client coordinates.
+    pub panel: Area,
+    /// The document's bounds. A sheet covers it without moving it.
+    pub pane: Bounds,
+    pub docked: bool,
+    /// The resizable edge, centered on the panel's right side. A full panel has
+    /// none.
+    pub splitter: Option<Area>,
+}
+
+/// Fit the open browser. `caption_depth` is the native caption's measured
+/// height, or zero without one over the client. A panel narrowed by the window
+/// leaves the saved width unchanged.
+pub fn place(client: (f32, f32), caption_depth: f32, saved: f32) -> Placement {
+    let (width, height) = client;
+    let width = width.max(0.);
+    let docked = docks(width);
+    let reserved = fit(width, saved);
+    let top = (TOP + GROUP + EDGE).max(caption_depth);
+    let visible = (reserved - EDGE).min(width - 2. * EDGE);
+    let panel = Area::new(EDGE, top, visible, height - EDGE - top);
+    Placement {
+        panel,
+        pane: Bounds {
+            start: if docked { reserved } else { 0. },
+            end: width,
+        },
+        docked,
+        splitter: Some(Area::new(
+            panel.right() - SPLITTER_WIDTH / 2.,
+            panel.top + SPLITTER_INSET,
+            SPLITTER_WIDTH,
+            panel.height - 2. * SPLITTER_INSET,
+        )),
+    }
+}
+
+/// The width a dock or sheet shows and the widest it can show, both measured
+/// from the window edge like the saved width.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Limits {
+    pub width: f32,
+    pub max: f32,
+}
+
+pub fn limits(client_width: f32, saved: f32) -> Limits {
+    Limits {
+        width: fit(client_width, saved),
+        max: fit(client_width, MAX_WIDTH),
+    }
+}
+
+/// The width to save for a drag, key or reset, or none if it is already saved.
+/// Measure a drag or key step from the visible [`Limits::width`] and a drag's
+/// movement from where it began. The result can exceed [`Limits::max`], and a
+/// wider window then shows the rest. A window that narrows on its own never
+/// calls this, so the saved width returns with the space.
+pub fn resize(saved: f32, requested: f32) -> Option<f32> {
+    let width = whole_width(requested);
+    (width != saved).then_some(width)
+}
+
+fn docks(client: f32) -> bool {
+    client >= DOCK_MIN_CLIENT
+}
+
+fn fit(client: f32, saved: f32) -> f32 {
+    let reveal = if docks(client) {
+        DOCK_REVEAL
+    } else {
+        SHEET_REVEAL
+    };
+    let room = (client - reveal).max(MIN_WIDTH);
+    whole_width(saved).min(room.round())
+}
+
+fn whole_width(width: f32) -> f32 {
+    if width.is_nan() {
+        DEFAULT_WIDTH
+    } else {
+        width.round().clamp(MIN_WIDTH, MAX_WIDTH)
+    }
+}
+
+/// The row above search. It appears away from the opened folder, or while there
+/// is a previous location to return to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocationRow {
+    Hidden,
+    Current,
+    CurrentWithBack,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Location {
+    pub back: Option<Button>,
+    pub browse: Button,
+    pub label: Area,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Search {
+    pub field: Area,
+    pub icon: Area,
+    pub input: Area,
+    /// Present only while the field has text.
+    pub clear: Option<Button>,
+}
+
+/// Everything inside the panel, in client coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Contents {
+    pub location: Option<Location>,
+    pub search: Search,
+    /// Sort and browse.
+    pub sort: Button,
+    /// Create or add.
+    pub add: Button,
+    /// The tree's scroll viewport, a whole number of rows high.
+    pub tree: Area,
+    pub visible_rows: usize,
+}
+
+impl Placement {
+    /// Widen the panel to the window's insets, over a document that stays where
+    /// it is. The height is the same, so the tree keeps its rows.
+    pub fn full(self) -> Self {
+        Self {
+            panel: Area {
+                width: (self.pane.end - 2. * EDGE).max(0.),
+                ..self.panel
+            },
+            splitter: None,
+            ..self
+        }
+    }
+
+    pub fn contents(&self, location: LocationRow, has_filter: bool) -> Contents {
+        let left = self.panel.left + PANEL_PADDING;
+        let width = (self.panel.width - 2. * PANEL_PADDING).max(0.);
+        let mut top = self.panel.top + PANEL_PADDING;
+        let location = (location != LocationRow::Hidden).then(|| {
+            let row = Area::new(left, top, width, LOCATION_HEIGHT);
+            top = row.bottom() + SECTION_GAP;
+            place_location(row, location == LocationRow::CurrentWithBack)
+        });
+
+        let add = Area::new(left + width - TOOL_HEIGHT, top, TOOL_HEIGHT, TOOL_HEIGHT);
+        let sort = Area::new(add.left - GAP - SORT_WIDTH, top, SORT_WIDTH, TOOL_HEIGHT);
+        let field = Area::new(left, top, sort.left - GAP - left, TOOL_HEIGHT);
+
+        let tree_top = field.bottom() + SECTION_GAP;
+        let room = (self.panel.bottom() - PANEL_PADDING - tree_top).max(0.);
+        let visible_rows = (room / ROW_PITCH) as usize;
+        Contents {
+            location,
+            search: place_search(field, has_filter),
+            sort: Button {
+                target: sort,
+                icon: sort.icon(6., ICON),
+            },
+            add: Button {
+                target: add,
+                icon: add.icon(6., ADD_ICON),
+            },
+            tree: Area::new(left, tree_top, width, visible_rows as f32 * ROW_PITCH),
+            visible_rows,
+        }
+    }
+}
+
+fn place_location(row: Area, has_back: bool) -> Location {
+    // The buttons are a little taller than the row that spaces them.
+    let button = |left: f32, width: f32| {
+        let top = row.top - (TOOL_HEIGHT - row.height) / 2.;
+        Area::new(left, top, width, TOOL_HEIGHT)
+    };
+    let back = has_back.then(|| {
+        let target = button(row.left, NARROW_BUTTON);
+        Button {
+            target,
+            icon: target.icon(8., ICON),
+        }
+    });
+    let start = back.map_or(row.left, |back| back.target.right() + GAP);
+    let browse = button(start, row.right() - start);
+    let label = browse.left + 30.;
+    Location {
+        back,
+        browse: Button {
+            target: browse,
+            icon: browse.icon(6., ICON),
+        },
+        label: Area::new(
+            label,
+            browse.top,
+            browse.right() - 6. - label,
+            browse.height,
+        ),
+    }
+}
+
+fn place_search(field: Area, has_filter: bool) -> Search {
+    let clear = has_filter.then(|| {
+        let target = Area::new(field.right() - 36., field.top + 3., 28., 24.);
+        Button {
+            target,
+            icon: target.icon(6., ICON),
+        }
+    });
+    let start = field.left + 30.;
+    let end = clear.map_or(field.right() - 8., |clear| clear.target.left - 6.);
+    Search {
+        field,
+        icon: field.icon(8., ICON),
+        input: Area::new(start, field.top, end - start, field.height),
+        clear,
+    }
+}
+
+/// Below the control that opened it and level with one of its edges.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Popup {
+    pub left: f32,
+    pub top: f32,
+    pub width: f32,
+    /// Its content scrolls beyond this.
+    pub max_height: f32,
+}
+
+/// Place a menu of this height inside the client. One opened from the far half
+/// of the window ends with its trigger instead of starting with it. A menu
+/// without room below moves up and can cover the trigger.
+pub fn popup(client: (f32, f32), trigger: Area, height: f32) -> Popup {
+    let (client_width, client_height) = client;
+    let width = POPUP_WIDTH.min(client_width - 2. * POPUP_MARGIN).max(0.);
+    let wanted = if trigger.left > client_width / 2. {
+        trigger.right() - width
+    } else {
+        trigger.left
+    };
+    let max_height = (client_height - POPUP_REVEAL).max(0.);
+    let height = height.min(max_height);
+    let last = |room: f32| room.max(POPUP_MARGIN);
+    Popup {
+        left: wanted.clamp(POPUP_MARGIN, last(client_width - POPUP_MARGIN - width)),
+        top: (trigger.bottom() + POPUP_GAP)
+            .clamp(POPUP_MARGIN, last(client_height - POPUP_MARGIN - height)),
+        width,
+        max_height,
+    }
+}
+
+/// The nearest scroll offset that starts at a row and stays inside the content.
+pub fn snap(scroll: f32, visible_rows: usize, rows: usize) -> f32 {
+    let last = rows.saturating_sub(visible_rows);
+    let row = (scroll / ROW_PITCH).round().max(0.) as usize;
+    row.min(last) as f32 * ROW_PITCH
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowKind {
+    Folder,
+    File,
+}
+
+/// One row, measured from the tree's left edge and the row's own top.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Row {
+    /// The hover and selection fill, including the trailing column.
+    pub face: Area,
+    /// Opens a file or discloses a folder. Its focus line stays inside.
+    pub target: Area,
+    /// The folder's arrow. A file leaves the space empty to align its icon.
+    pub disclosure: Option<Area>,
+    pub icon: Area,
+    pub label: Area,
+    /// Row options, revealed by hover or by focus anywhere in the row. The space
+    /// is always reserved, so revealing them never moves the name.
+    pub context: Area,
+}
+
+/// Place a row in a tree of this width. Depth starts at zero.
+pub fn row(tree_width: f32, depth: usize, kind: RowKind) -> Row {
+    let indent = (INDENT * depth.min(MAX_DEPTH) as f32).min(tree_width * MAX_INDENT);
+    let face = Area::new(indent, 0., tree_width - indent, ROW_HEIGHT);
+    let context = Area::new(
+        tree_width - NARROW_BUTTON,
+        (ROW_HEIGHT - TOOL_HEIGHT) / 2.,
+        NARROW_BUTTON,
+        TOOL_HEIGHT,
+    );
+    let target = Area::new(indent, 0., context.left - GAP - indent, ROW_HEIGHT);
+    let icon = target.icon(22., ICON);
+    let label = icon.right() + 6.;
+    Row {
+        face,
+        target,
+        disclosure: (kind == RowKind::Folder)
+            .then(|| Area::new(indent + 4., icon.top, 12., icon.height)),
+        icon,
+        label: Area::new(label, icon.top, target.right() - label, icon.height),
+        context,
+    }
+}
+
+#[cfg(test)]
+mod tests;

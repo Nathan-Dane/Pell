@@ -24,7 +24,7 @@ use pell_views::operations::{
     PickerCompletion,
 };
 use pell_views::presentation::{
-    CloseRequest, Intent, NoteIdentity,
+    CloseRequest, FileFact, FileFacts, Intent, NoteIdentity,
     files::{FileDetails, Opened, labels as text},
 };
 use std::cell::Cell;
@@ -100,6 +100,7 @@ fn reading_offset(key: &str, offset: Pixels, page: Pixels, limit: Pixels) -> Opt
 
 const DETAILS_LINE_HEIGHT: f32 = 21.;
 const DETAILS_PADDING: f32 = 4.;
+const DETAILS_LABEL_WIDTH: f32 = 68.;
 
 fn details_scroll_budget(card_height: Pixels, card_inset: f32, row_height: Pixels) -> Pixels {
     let chrome = row_height + px(MENU_GROUP_GAP + 2. * (card_inset + DETAILS_PADDING));
@@ -125,6 +126,7 @@ fn destination_body(
     style: controls::MenuStyle,
     details: &FileDetails<'_>,
     state: &'static str,
+    facts: Option<FileFacts>,
     scroll: &ScrollHandle,
     card_height: Pixels,
 ) -> Div {
@@ -145,19 +147,45 @@ fn destination_body(
                         id = "destination-file",
                         details.identity.name.clone()
                     ))
-                    .child(div().text_color(rgb(p.quiet)).child(state))
                     .child(
                         div()
                             .text_color(rgb(p.quiet))
-                            .child(details.location_label()),
+                            .child(gpui::text!(id = "destination-state", state)),
                     )
+                    .child(div().text_color(rgb(p.quiet)).child(gpui::text!(
+                        id = "destination-location",
+                        details.location_label()
+                    )))
                     .child(gpui::text!(
                         id = "file-destination",
                         details.destination_label()
-                    )),
+                    ))
+                    .children(facts.into_iter().flatten().map(|fact| fact_row(p, fact))),
             )
             .child(scroll_cue(p, scroll)),
     )
+}
+
+/// Label and value are separate text nodes, read in order.
+fn fact_row(p: Palette, fact: FileFact) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .gap(px(MENU_ROW_PADDING))
+        .child(
+            div()
+                .flex_none()
+                .w(px(DETAILS_LABEL_WIDTH))
+                .text_color(rgb(p.quiet))
+                .child(gpui::text!(id = (fact.id, 0usize), fact.label)),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .whitespace_normal()
+                .child(gpui::text!(id = (fact.id, 1usize), fact.value)),
+        )
 }
 
 fn scroll_cue(p: Palette, scroll: &ScrollHandle) -> impl IntoElement {
@@ -1167,6 +1195,13 @@ impl Host {
         }
     }
 
+    fn file_facts(&self) -> Option<FileFacts> {
+        match self.sessions.active() {
+            Screen::Example(p) => p.file_facts(),
+            Screen::Inspection(i) => Some(i.file_facts()),
+        }
+    }
+
     fn details_state(&self, details: &FileDetails<'_>) -> &'static str {
         match self.sessions.active() {
             Screen::Example(p) => self.file_state(p),
@@ -1261,6 +1296,7 @@ impl Host {
                     style,
                     details,
                     self.details_state(details),
+                    self.file_facts(),
                     &panel.scroll,
                     fit.max_height(),
                 ))

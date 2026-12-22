@@ -59,6 +59,7 @@ impl Gallery {
             new_note: None,
             identity: None,
             status_is_refusal: false,
+            near_limit: false,
             notice: None,
             modes: modes(self.source, None),
             undo: Control::new("undo", crate::en::UNDO, State::Normal, None),

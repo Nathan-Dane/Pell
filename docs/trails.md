@@ -11,7 +11,7 @@ Read [AGENTS.md](../AGENTS.md) for workflow rules and
 | Unexpected read-only mode, raw bytes or format label | [Open and inspect](#open-and-inspect) |
 | Wrong caret, composition, selection or pasted text | [Input and clipboard](#input-and-clipboard) |
 | Undo, stale commands, corrupted chunks or retained memory | [Edits and history](#edits-and-history) |
-| Wrong counts or Modified indicator | [Status and saved state](#status-and-saved-state) |
+| Wrong counts, file size, encoding or Modified indicator | [Status and saved state](#status-and-saved-state) |
 | Save, conflict, picker, close or file permissions | [Save and close](#save-and-close) |
 | Rendering, hit testing, focus, captions or screen readers | [Native presentation](#native-presentation) |
 | New component, sample, dependency or CI failure | [Gallery and workspace](#gallery-and-workspace) |
@@ -140,7 +140,11 @@ differs from the saved body, even if revisions differ.
 2. [Editor](../crates/views/src/presentation/editor.rs) tracks the saved
    baseline. A local mismatch proves a change. A possible restoration needs
    exact equality across the body. Keep the original BOM outside this range.
-3. Check [status](../crates/views/tests/status.rs) and
+3. [File facts](../crates/views/src/presentation/file_facts.rs) supplies
+   format, encoding, size and writing lines for File details. Inspection
+   describes only its current page. Check
+   [operations](../crates/views/tests/operations.rs) with `file_facts`.
+4. Check [status](../crates/views/tests/status.rs) and
    [save lifecycle](../crates/views/tests/save_lifecycle.rs). Restore two
    disjoint edits one at a time and test a save receipt after further typing.
 

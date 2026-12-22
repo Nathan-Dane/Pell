@@ -115,6 +115,8 @@ impl FileDetails<'_> {
 pub(super) struct Saved {
     path: PathBuf,
     pub(super) snapshot: Snapshot,
+    /// Describes the extension of `path`, never its content.
+    pub(super) extension_hint: Option<&'static str>,
     content: SavedContent,
 }
 
@@ -354,13 +356,19 @@ impl Presenter {
         self.accepts_target(&draft.target)
     }
 
-    fn initialize_opened_baseline(&mut self, path: PathBuf, version: DiskVersion) {
+    fn initialize_opened_baseline(
+        &mut self,
+        path: PathBuf,
+        version: DiskVersion,
+        extension_hint: Option<&'static str>,
+    ) {
         let Model::Editor(e) = &mut self.0 else {
             unreachable!("inspection promotion creates an editor");
         };
         e.session.set_saved(Saved {
             path,
             snapshot: e.session.actions.snapshot(),
+            extension_hint,
             content: SavedContent::Checked(version),
         });
     }
@@ -391,9 +399,17 @@ impl Presenter {
             }
             _ => return false,
         };
+        // Only the host can match an extension to a format.
+        let extension_hint = e
+            .session
+            .saved
+            .as_ref()
+            .filter(|saved| saved.path.extension() == path.extension())
+            .and_then(|saved| saved.extension_hint);
         e.session.set_saved(Saved {
             path,
             snapshot: draft.target.snapshot,
+            extension_hint,
             content,
         });
         e.session.write_gate.retire();
@@ -524,10 +540,11 @@ impl Files {
         else {
             return Ok(Opened::ReadOnly(i.with_path(path)));
         };
+        let hint = i.extension_hint();
         let mut p = i
             .promote(control.activation.ok_or(ReadError::Failed)?)
             .ok_or(ReadError::Failed)?;
-        p.initialize_opened_baseline(path, version);
+        p.initialize_opened_baseline(path, version, hint);
         Ok(Opened::Editable(p))
     }
 }

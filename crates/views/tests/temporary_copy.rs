@@ -48,7 +48,7 @@ fn status(editor: &Presenter) -> &'static str {
     let Content::Source { status, .. } = view.content else {
         panic!("source only")
     };
-    status
+    status.expect("a temporary copy always states its status")
 }
 
 #[test]

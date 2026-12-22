@@ -62,10 +62,7 @@ pub fn inspection_title(name: &str) -> String {
 
 pub fn range(start: u64, end: u64, hint: Option<&str>) -> String {
     match hint {
-        Some(id) => format!(
-            "Byte offsets {start}–{end} · {} by extension only",
-            id.to_ascii_uppercase()
-        ),
+        Some(id) => format!("Byte offsets {start}–{end} · {}", facts::extension_only(id)),
         None => format!("Byte offsets {start}–{end}"),
     }
 }
@@ -77,7 +74,8 @@ pub const UNTITLED_NAME: &str = "Untitled";
 pub const UNTITLED: &str = "Untitled — Pell";
 pub const MODIFIED: &str = "Untitled · Modified — Pell";
 pub const DRAFT_EDITOR: &str = "Untitled note editor";
-pub const DRAFT_STATUS: &str = "131,072 byte limit";
+pub const NEAR_LIMIT: &str = "Near 131,072 byte limit";
+pub const COPY_NEAR_LIMIT: &str = "Temporary copy · Near 131,072 byte limit";
 pub const COPY_NAME: &str = "Copy";
 pub fn file_title(name: &str, modified: bool) -> String {
     if modified {
@@ -119,6 +117,70 @@ pub(super) mod status {
     }
 }
 
+pub(super) mod facts {
+    pub const FORMAT: &str = "Format";
+    pub const ENCODING: &str = "Encoding";
+    pub const SIZE: &str = "Size";
+    pub const LIMIT: &str = "Edit limit";
+    pub const WRITING: &str = "Writing";
+
+    pub const UTF8: &str = "UTF-8";
+    pub const UTF8_BOM: &str = "UTF-8 with BOM";
+    pub const UNKNOWN: &str = "Not determined";
+    pub const CHECKED_SAVE: &str = "Save checks for changes on disk first.";
+    pub const SAVE_AS: &str = "Use Save As to create a file.";
+    pub const SOURCE: &str = "Read-only.";
+    pub const SOURCE_COPY: &str = "The original is read-only. Edits need a separate copy.";
+    pub const SOURCE_RAW: &str = "Read-only. This page contains raw bytes.";
+    pub const SOURCE_INCOMPLETE: &str =
+        "Read-only. Editing needs complete, supported text within the limit.";
+
+    fn grouped(value: u64) -> String {
+        let digits = value.to_string();
+        let mut text = String::new();
+        for (index, digit) in digits.chars().enumerate() {
+            if index > 0 && (digits.len() - index).is_multiple_of(3) {
+                text.push(',');
+            }
+            text.push(digit);
+        }
+        text
+    }
+
+    fn bytes(count: u64) -> String {
+        let unit = if count == 1 { "byte" } else { "bytes" };
+        format!("{} {unit}", grouped(count))
+    }
+
+    pub fn size(count: u64, modified: bool) -> String {
+        if modified {
+            format!("{} with unsaved edits", bytes(count))
+        } else {
+            bytes(count)
+        }
+    }
+
+    pub fn more_than(count: u64) -> String {
+        format!("More than {}", bytes(count))
+    }
+
+    pub fn limit(count: u64) -> String {
+        format!("{} including any BOM", bytes(count))
+    }
+
+    pub fn extension_only(id: &str) -> String {
+        format!("{} by extension only", id.to_ascii_uppercase())
+    }
+
+    pub fn text_format(hint: Option<&str>) -> String {
+        const TEXT: &str = "Plain text";
+        match hint {
+            Some(id) => format!("{TEXT} · {}", extension_only(id)),
+            None => TEXT.into(),
+        }
+    }
+}
+
 pub mod file {
     pub const TITLE: &str = "File";
     pub fn button_name(name: &str) -> String {
@@ -154,7 +216,7 @@ pub mod file {
         }
     }
     pub const NEW_NOTE: &str = "New note";
-    pub const RECOVER_DRAFTS: &str = "Recover drafts";
+    pub const RECOVER_DRAFTS: &str = "Unsaved tabs";
     pub const OUTLINE: &str = "Outline";
     pub const NO_HEADINGS: &str = "No headings";
     pub const NO_RECENT: &str = "No recent files";

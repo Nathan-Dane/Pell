@@ -207,7 +207,8 @@ rows is cancelled when that list changes. A menu or sheet returns lost focus to
 the filter. A dock does so only for its own row or control, so a visible list
 never takes focus from the text. A row's tooltip keeps only its identity and
 looks up the name and path each time it draws. `viewport::list_cue` paints the
-scroll position in the surface's inset, outside the rows and without input.
+scroll position in the surface's inset, outside the rows and without input. The
+splitter's target and focus line start past it, so pressing the bar never resizes.
 
 The UI's `sidebar` module owns whether Files is hidden, docked or a sheet.
 Design's `placement::sidebar` decides which form fits and its `Space` surface

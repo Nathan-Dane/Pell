@@ -7,7 +7,7 @@ use gpui::{
 };
 pub(super) use pell_design::placement::CLEAR;
 use pell_design::{
-    appearance::Stroke,
+    appearance::{SCROLL_THUMB_OPACITY, Stroke},
     placement::{self, panels},
 };
 
@@ -73,7 +73,15 @@ pub(super) fn scroll_thumb(
 
 /// Position only. It takes no pointer input, focus or accessible node.
 pub(super) fn paint_scroll_thumb(thumb: Bounds<Pixels>, quiet: u32, window: &mut Window) {
-    window.paint_quad(fill(thumb, rgb(quiet).opacity(0.5)));
+    window.paint_quad(fill(thumb, rgb(quiet).opacity(SCROLL_THUMB_OPACITY)));
+}
+
+/// Where a list's thumb travels, just outside the rows.
+pub(super) fn list_track(list: Bounds<Pixels>) -> Bounds<Pixels> {
+    Bounds::new(
+        point(list.right(), list.top()),
+        size(SCROLL_THUMB_WIDTH, list.size.height),
+    )
 }
 
 /// Whether rows continue above and below what a list shows.
@@ -95,10 +103,7 @@ pub(super) fn list_cue(
         |_, _, _| (),
         move |list, (), window, _| {
             let (overflow, scrolled) = (scroll.max_offset().y, -scroll.offset().y);
-            let track = Bounds::new(
-                point(list.right(), list.top()),
-                size(SCROLL_THUMB_WIDTH, list.size.height),
-            );
+            let track = list_track(list);
             if let Some(thumb) = scroll_thumb(track, list.size.height, overflow, scrolled) {
                 paint_scroll_thumb(thumb, p.quiet, window);
             }

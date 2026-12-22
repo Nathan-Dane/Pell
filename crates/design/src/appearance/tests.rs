@@ -515,6 +515,29 @@ fn the_sidebar_changes_only_the_tint_and_inset_of_an_island() {
 }
 
 #[test]
+fn list_details_and_scroll_indicators_stay_visible_in_both_themes() {
+    for scheme in [ColorScheme::Light, ColorScheme::Dark] {
+        let theme = Theme {
+            scheme,
+            ..Theme::default()
+        };
+        let row = theme.control(ControlRole::Quiet);
+        for role in [SurfaceRole::Space, SurfaceRole::Menu] {
+            let rest = theme.surface(role).fill.rgb;
+            for state in [row.fill, row.hover, row.pressed] {
+                contrast(theme.file_row_detail().rgb, composite(state, rest), 4.5);
+            }
+        }
+        // The editor scrolls over the window, lists over the other two.
+        let thumb = Color::new(theme.palette().quiet, SCROLL_THUMB_OPACITY);
+        for role in [SurfaceRole::Window, SurfaceRole::Space, SurfaceRole::Menu] {
+            let track = theme.surface(role).fill.rgb;
+            contrast(composite(thumb, track), track, 3.);
+        }
+    }
+}
+
+#[test]
 fn elevated_surfaces_keep_exact_keylines_light_and_drop_layers() {
     use SurfaceRole::*;
     let stroke = |value| {

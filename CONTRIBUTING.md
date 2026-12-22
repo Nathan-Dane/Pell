@@ -83,7 +83,9 @@ room than folders. Point at long and duplicate names in all three lists and in
 the overflow menu. The tooltip should show the full name and path, and disappear
 when the tab closes. Fill a list past its height and scroll from end to end. The
 bar and edge lines should follow without moving rows or covering a focused row.
-Check the sidebar in light and dark.
+Pressing the bar should not resize the sidebar or show the resize cursor. Tab to
+the edge and check that its focus line leaves the bar visible. Check the sidebar
+in light and dark, and hold a row down to check that its folder stays readable.
 
 Tab to the edge and try Left, Right, Home, End and Enter, also with a screen
 reader. Narrow the window below 735 px from there. Focus should move to the

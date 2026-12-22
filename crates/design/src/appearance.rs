@@ -17,6 +17,8 @@ pub const COARSE_MENU_ROW_HEIGHT: f32 = CONTROL_HEIGHTS[3];
 pub const MENU_GROUP_GAP: f32 = 7.;
 pub const MENU_INSET: f32 = 5.;
 pub const SPACE_INSET: f32 = 5.;
+/// Keeps a quiet scroll indicator at 3:1 or more on the surfaces that scroll.
+pub const SCROLL_THUMB_OPACITY: f32 = 0.7;
 pub const MENU_ROW_PADDING: f32 = SPACING[3];
 pub const DIALOG_INSET: f32 = 18.;
 pub const COMPACT_DIALOG_INSET: f32 = 16.;
@@ -368,6 +370,15 @@ impl Theme {
         } else {
             self.text_ink()
         }
+    }
+
+    /// A listed file's folder. It stays readable while its row is pressed, which
+    /// needs more light than quiet text on the dark theme.
+    pub fn file_row_detail(self) -> Color {
+        Color::opaque(match self.scheme {
+            ColorScheme::Light => self.palette().quiet,
+            ColorScheme::Dark => 0xc8d5e9,
+        })
     }
 
     pub fn selected_tab_foreground(self) -> Color {

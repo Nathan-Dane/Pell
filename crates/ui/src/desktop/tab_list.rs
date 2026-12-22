@@ -1063,7 +1063,9 @@ impl RowFace {
                     .max_w(gpui::relative(LOCATION_SHARE))
                     .truncate()
                     .text_size(px(12.))
-                    .when(!self.active, |el| el.text_color(gpui::rgb(p.quiet)))
+                    .when(!self.active, |el| {
+                        el.text_color(surfaces::color(p.theme.file_row_detail()))
+                    })
                     .child(gpui::Text::new_inaccessible(location.into()))
             }))
             .children(

@@ -2,7 +2,7 @@ use std::ops::Range;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Fit {
-    /// There are fewer than two documents.
+    /// There are no tabs to show. [`fit`] also hides a single document.
     Hidden,
     /// Use the overflow affordance alone when the tab run has no room.
     OverflowOnly,
@@ -35,6 +35,24 @@ pub fn fit(
     if widths.len() < 2 {
         return Fit::Hidden;
     }
+    fit_open(widths, active, min_active_width, room, gap, overflow_budget)
+}
+
+/// Fit the same measurements but keep a single document visible. It shortens
+/// without an overflow affordance because no other tab is hidden.
+pub fn fit_open(
+    widths: &[f32],
+    active: usize,
+    min_active_width: f32,
+    room: f32,
+    gap: f32,
+    overflow_budget: f32,
+) -> Fit {
+    if widths.is_empty() {
+        return Fit::Hidden;
+    }
+    let several = widths.len() > 1;
+    let overflow_budget = if several { overflow_budget } else { 0. };
 
     let Some(&active_width) = widths.get(active) else {
         return Fit::OverflowOnly;
@@ -63,7 +81,7 @@ pub fn fit(
         return Fit::Visible {
             tabs: active..active + 1,
             active_width: shortened,
-            overflow: true,
+            overflow: several,
         };
     }
 
@@ -96,6 +114,24 @@ mod tests {
     fn zero_or_one_document_hides_the_strip() {
         assert_eq!(fit(&[], 0, 24., 0., 4., 30.), Fit::Hidden);
         assert_eq!(fit(&[70.], 0, 24., 400., 4., 30.), Fit::Hidden);
+    }
+
+    #[test]
+    fn an_open_strip_keeps_one_document_and_shortens_it_without_overflow() {
+        let one = |room| fit_open(&[70.], 0, 24., room, 4., 30.);
+        let visible = |active_width| Fit::Visible {
+            tabs: 0..1,
+            active_width,
+            overflow: false,
+        };
+        assert_eq!(fit_open(&[], 0, 24., 400., 4., 30.), Fit::Hidden);
+        assert_eq!(one(400.), visible(70.));
+        assert_eq!(one(24.), visible(24.));
+        assert_eq!(one(23.75), Fit::OverflowOnly);
+        assert_eq!(
+            fit_open(&[40., 60.], 1, 35.25, 63., 4., 27.75),
+            fit(&[40., 60.], 1, 35.25, 63., 4., 27.75)
+        );
     }
 
     #[test]

@@ -52,6 +52,12 @@ history and viewport without accepting input meant for the previous tab.
    tab names and filter supplied listings. Run
    `cargo test -p pell-views --lib presentation::shell` for names and stale row targets.
 
+6. [Header placement](../crates/design/src/placement/shell.rs) centers the tabs
+   and plus between Files and File. [Chrome](../crates/ui/src/chrome.rs) turns the
+   same bounds into drag regions and the desktop host anchors its menus to them.
+   Run `cargo test -p pell-design placement::shell` for fitting and
+   `cargo test -p pell-ui --lib chrome` for native button clearance.
+
 ## Open and inspect
 
 Reading bytes, offering a temporary copy and authorizing an update to disk

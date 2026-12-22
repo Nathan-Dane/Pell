@@ -494,14 +494,21 @@ impl Host {
         if self.review.is_some() {
             return (self.gallery_review(p, window, cx), p);
         }
-        let (body, p) = self.screen_content(p, window, cx);
-        let body = if self.files.is_some()
-            && self.dialog.is_none()
-            && self.file_lifecycle.review().is_none()
-        {
-            self.desktop_header(body, p, window, cx)
+        let (body, p, plus) = self.screen_content(p, window, cx);
+        // A save comparison keeps the disabled header, and with it the title.
+        let body = if self.files.is_some() && self.dialog.is_none() {
+            self.desktop_header(body, p, plus, window, cx)
         } else {
-            body
+            let left = self.chrome(window).new_left();
+            body.when_some(plus, |body, plus| {
+                body.child(
+                    island(p)
+                        .absolute()
+                        .top(px(frame::TOP))
+                        .left(left)
+                        .child(plus),
+                )
+            })
         };
         if self.tabs.menu.is_some() {
             return (self.desktop_menu(body, p, window, cx), p);
@@ -526,7 +533,7 @@ impl Host {
         p: Palette,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> (Stateful<Div>, Palette) {
+    ) -> (Stateful<Div>, Palette, Option<gpui::AnyElement>) {
         let presenter = match self.sessions.active() {
             Screen::Example(presenter) => presenter,
             Screen::Inspection(session) => {
@@ -562,21 +569,19 @@ impl Host {
                 let menu = new.activation.filter(|_| {
                     self.files.is_some() && self.panel.is_none() && !self.file_in_flight()
                 });
+                let plus = div()
+                    .id(inspection::action_id("inspection-new", page, generation))
+                    .flex_none()
+                    .child(self.new_button(p, new, window, cx));
                 return (
-                    root.child(
-                        self.new_button(p, new, window, cx)
-                            .id(inspection::action_id("inspection-new", page, generation)),
-                    )
-                    .when_some(
-                        identity.filter(|_| chrome.show_identity),
-                        |root, file| {
-                            root.child(
-                                self.file_button(p, file, menu, chrome, cx)
-                                    .id(inspection::action_id("inspection-file", page, generation)),
-                            )
-                        },
-                    ),
+                    root.when_some(identity.filter(|_| chrome.show_identity), |root, file| {
+                        root.child(
+                            self.file_button(p, file, menu, chrome, cx)
+                                .id(inspection::action_id("inspection-file", page, generation)),
+                        )
+                    }),
                     p,
+                    Some(plus.into_any_element()),
                 );
             }
         };
@@ -589,12 +594,12 @@ impl Host {
         }
         let view = presenter.present();
         let p = effective_palette(p, &view);
-        let body = if matches!(view.content, Content::Gallery { .. }) {
-            self.gallery_controls(p, view, window, cx)
-        } else {
-            self.document_frame(p, view, window, cx)
-        };
-        (body, p)
+        if matches!(view.content, Content::Gallery { .. }) {
+            return (self.gallery_controls(p, view, window, cx), p, None);
+        }
+        let (body, new) = self.document_frame(p, view, window, cx);
+        let plus = new.map(|new| self.new_button(p, new, window, cx).into_any_element());
+        (body, p, plus)
     }
 }
 

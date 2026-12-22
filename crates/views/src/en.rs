@@ -141,13 +141,28 @@ pub mod file {
     pub const FILES: &str = "Files";
     pub const RECENT: &str = "Recent";
     pub const CLOSE_TAB: &str = "Close tab";
+    pub const CLOSE_TAB_KEY: &str = if cfg!(target_os = "macos") {
+        "⌘W"
+    } else {
+        "Ctrl+W"
+    };
+    pub fn tab_name(title: &str, modified: bool) -> String {
+        if modified {
+            format!("{title} · {MODIFIED}")
+        } else {
+            title.to_owned()
+        }
+    }
     pub const NEW_NOTE: &str = "New note";
     pub const RECOVER_DRAFTS: &str = "Recover drafts";
     pub const OUTLINE: &str = "Outline";
     pub const NO_HEADINGS: &str = "No headings";
     pub const NO_RECENT: &str = "No recent files";
     pub const NO_DRAFTS: &str = "No drafts";
-    pub const MORE_TABS: &str = "More tabs";
+    pub fn more_tabs(hidden: usize) -> String {
+        let unit = if hidden == 1 { "tab" } else { "tabs" };
+        format!("{hidden} more {unit}")
+    }
     pub const SAVE_CURRENT: &str = "Save";
     pub const SAVE: &str = "Save As…";
     pub const OPENING: &str = "Opening…";

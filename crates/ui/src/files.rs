@@ -3,6 +3,9 @@ mod glyph;
 pub(super) fn folder_icon(ink: u32) -> impl gpui::IntoElement {
     glyph::Glyph::Folder.element(18., ink)
 }
+pub(super) fn note_icon(ink: u32) -> impl gpui::IntoElement {
+    glyph::Glyph::Note.element(ICON_SIZES[0], ink)
+}
 mod placement;
 mod review;
 
@@ -32,6 +35,7 @@ pub(super) struct Panel {
     previous: FocusHandle,
     actions: [FocusHandle; FileCommand::ALL.len()],
     details: FocusHandle,
+    close: FocusHandle,
     back: FocusHandle,
     menu: FileMenu,
     previous_was_file: bool,
@@ -271,6 +275,7 @@ enum MenuItem {
     Command(FileCommand),
     Identity,
     Details,
+    Close,
     Rule,
 }
 
@@ -294,7 +299,7 @@ fn menu_items(commands: impl Iterator<Item = FileCommand>, identity: bool) -> Ve
     }
     items.extend(commands.map(MenuItem::Command));
     if identity {
-        items.extend([MenuItem::Rule, MenuItem::Details]);
+        items.extend([MenuItem::Rule, MenuItem::Details, MenuItem::Close]);
     }
     items
 }
@@ -343,6 +348,7 @@ impl Host {
             }
             Screen::Inspection(_) => None,
         };
+        let warning = self.disk_warning().is_some();
         let hint = description.as_ref().map_or_else(
             || file.title.clone(),
             |description| format!("{} · {description}", file.title),
@@ -381,13 +387,13 @@ impl Host {
             .when(!chrome.compact_file, |el| {
                 el.child(filename_line(file.name))
             })
-            .when(file.modified, |el| {
+            .when(file.modified || warning, |el| {
                 el.child(
                     div()
                         .flex_none()
                         .size(px(5.))
                         .rounded_full()
-                        .bg(rgb(p.accent))
+                        .bg(rgb(if warning { p.danger } else { p.accent }))
                         .when(chrome.compact_file, |dot| {
                             dot.absolute().top(px(2.)).right(px(1.))
                         }),
@@ -568,6 +574,7 @@ impl Host {
             focus,
             actions: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             details: cx.focus_handle().tab_stop(true),
+            close: cx.focus_handle().tab_stop(true),
             back: cx.focus_handle().tab_stop(true),
             menu,
             previous_was_file: self.file_button_focused(window),
@@ -1083,17 +1090,24 @@ impl Host {
             cx.stop_propagation();
             return;
         }
+        let offered =
+            !panel.showing_destination && self.panel_items(menu, target).contains(&MenuItem::Close);
+        if let Some(close) = super::desktop::close_request(event, offered) {
+            if close {
+                self.close_from_menu(window, cx);
+            }
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         if let Some(navigation) = MenuNavigation::for_key(key, panel.showing_destination) {
             let handles = if panel.showing_destination {
                 vec![&panel.back]
             } else {
-                menu_items(
-                    self.panel_commands(menu, target),
-                    self.menu_details(menu).is_some(),
-                )
-                .into_iter()
-                .filter_map(|item| panel.item_focus(item))
-                .collect::<Vec<_>>()
+                self.panel_items(menu, target)
+                    .into_iter()
+                    .filter_map(|item| panel.item_focus(item))
+                    .collect::<Vec<_>>()
             };
             let current = handles.iter().position(|f| f.is_focused(window));
             if let Some(next) = navigation.index(current, handles.len()) {
@@ -1133,6 +1147,13 @@ impl Host {
             target,
             self.sessions.active().file_source(),
             self.file_scope(),
+        )
+    }
+
+    fn panel_items(&self, menu: FileMenu, target: FileTarget) -> Vec<MenuItem> {
+        menu_items(
+            self.panel_commands(menu, target),
+            self.menu_details(menu).is_some(),
         )
     }
 
@@ -1206,7 +1227,7 @@ impl Host {
         let chrome = self.chrome(window);
         let fit = placement::Fit::new(
             client,
-            menu_trigger(chrome, client.width, trailing),
+            menu_trigger(chrome, client.width, trailing, self.plus_left(chrome)),
             trailing,
             caption_bounds(self.caption, chrome, client.width),
         );
@@ -1251,7 +1272,7 @@ impl Host {
                     el.child(feedback_line(id, message, false, Some(path), p))
                 })
         } else {
-            let items = menu_items(self.panel_commands(menu, target), details.is_some());
+            let items = self.panel_items(menu, target);
             let focused = items.iter().position(|&item| {
                 panel
                     .item_focus(item)
@@ -1290,6 +1311,9 @@ impl Host {
                         MenuItem::Details => self
                             .detail_row(style, panel, menu, false, cx)
                             .into_any_element(),
+                        MenuItem::Close => {
+                            self.close_row(style, panel, menu, cx).into_any_element()
+                        }
                         MenuItem::Command(command) => self
                             .file_command_row(style, panel, menu, target, command, cx)
                             .into_any_element(),
@@ -1369,18 +1393,80 @@ impl Host {
                 return;
             }
             let Some(panel) = &host.panel else { return };
-            if panel.showing_destination
-                || panel.menu(window, host) != menu
-                || host.menu_details(menu).is_none()
-            {
-                return;
+            if !panel.showing_destination && panel.menu(window, host) == menu {
+                host.show_destination(window, cx);
             }
-            let panel = host.panel.as_mut().expect("active file panel");
-            panel.showing_destination = true;
-            panel.revealed.set(None);
-            panel.scroll.set_offset(Default::default());
-            window.focus(&panel.back, cx);
-            cx.notify();
+        })
+    }
+
+    /// Show details in the open file panel. Back returns to that panel's menu.
+    pub(super) fn show_destination(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel) = &self.panel else { return };
+        if self.menu_details(panel.menu(window, self)).is_none() {
+            return;
+        }
+        let panel = self.panel.as_mut().expect("active file panel");
+        panel.showing_destination = true;
+        panel.revealed.set(None);
+        panel.scroll.set_offset(Default::default());
+        window.focus(&panel.back, cx);
+        cx.notify();
+    }
+
+    fn close_row(
+        &self,
+        style: controls::MenuStyle,
+        panel: &Panel,
+        menu: FileMenu,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        const KEY: &str = "close-tab";
+        let shortcut = if cfg!(target_os = "macos") {
+            "Meta+W"
+        } else {
+            "Control+W"
+        };
+        let row = controls::styled_menu_row(
+            self.tab_navigation,
+            cx,
+            style,
+            KEY,
+            text::CLOSE_TAB,
+            ButtonKind::Quiet,
+            &panel.close,
+        )
+        .role(Role::MenuItem)
+        .line_height(style.file_line_height)
+        .font_weight(FontWeight::MEDIUM)
+        .aria_keyshortcuts(shortcut)
+        .child(
+            div()
+                .flex_none()
+                .w(px(ICON_SIZES[0]))
+                .text_center()
+                .child(gpui::Text::new_inaccessible("×".into())),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .child(gpui::Text::new_inaccessible(text::CLOSE_TAB.into())),
+        )
+        .child(
+            div()
+                .flex_none()
+                .text_size(px(type_size::DETAIL))
+                .text_color(rgb(style.palette.quiet))
+                .child(gpui::Text::new_inaccessible(text::CLOSE_TAB_KEY.into())),
+        );
+        self.file_menu_action(row, menu, KEY, &panel.close, cx, move |host, window, cx| {
+            if host
+                .panel
+                .as_ref()
+                .is_some_and(|panel| !panel.showing_destination && panel.menu(window, host) == menu)
+            {
+                host.close_from_menu(window, cx);
+            }
         })
     }
 
@@ -1543,6 +1629,7 @@ impl Panel {
         match item {
             MenuItem::Command(command) => Some(&self.actions[command.index()]),
             MenuItem::Details => Some(&self.details),
+            MenuItem::Close => Some(&self.close),
             MenuItem::Identity | MenuItem::Rule => None,
         }
     }
@@ -1594,15 +1681,20 @@ fn menu_home_and_end_focus_the_first_and_last_available_actions() {
     let items = menu_items([FileCommand::SaveAs].into_iter(), true);
     let actions = items
         .into_iter()
-        .filter(|item| matches!(item, MenuItem::Command(_) | MenuItem::Details))
+        .filter(|item| {
+            matches!(
+                item,
+                MenuItem::Command(_) | MenuItem::Details | MenuItem::Close
+            )
+        })
         .collect::<Vec<_>>();
     for (key, expected) in [
         ("home", MenuItem::Command(FileCommand::SaveAs)),
-        ("end", MenuItem::Details),
+        ("end", MenuItem::Close),
     ] {
         let key = gpui::Keystroke::parse(key).expect("menu edge key");
         let navigation = MenuNavigation::for_key(&key, false).expect("menu navigation");
-        for current in [None, Some(0), Some(1)] {
+        for current in [None, Some(0), Some(1), Some(2)] {
             assert_eq!(
                 navigation.index(current, actions.len()).map(|i| actions[i]),
                 Some(expected)
@@ -1900,14 +1992,19 @@ fn caption_bounds(
     }
 }
 
-fn menu_trigger(chrome: super::chrome::Chrome, client: Pixels, trailing: bool) -> Bounds<Pixels> {
+fn menu_trigger(
+    chrome: super::chrome::Chrome,
+    client: Pixels,
+    trailing: bool,
+    plus_left: Pixels,
+) -> Bounds<Pixels> {
     use pell_design::ISLAND_INSET;
 
     let (left, width) = if trailing {
         let width = chrome.file_island_width();
         (client - chrome.trailing - width, width)
     } else {
-        (chrome.new_left(), chrome.button + px(2. * ISLAND_INSET))
+        (plus_left, chrome.button + px(2. * ISLAND_INSET))
     };
     let face = pell_design::placement::menu::header_trigger(left.into(), width.into());
     Bounds::new(
@@ -1919,7 +2016,7 @@ fn menu_trigger(chrome: super::chrome::Chrome, client: Pixels, trailing: bool) -
 #[test]
 fn standard_menus_only_contain_supported_commands_and_compact_status() {
     use FileCommand::{New, Open, Save, SaveAs};
-    use MenuItem::{Command, Details, Identity, Rule};
+    use MenuItem::{Close, Command, Details, Identity, Rule};
 
     assert_eq!(
         menu_items([New, Open].into_iter(), false),
@@ -1927,11 +2024,11 @@ fn standard_menus_only_contain_supported_commands_and_compact_status() {
     );
     assert_eq!(
         menu_items([SaveAs].into_iter(), true),
-        [Identity, Rule, Command(SaveAs), Rule, Details]
+        [Identity, Rule, Command(SaveAs), Rule, Details, Close]
     );
     assert_eq!(
         menu_items(std::iter::empty(), true),
-        [Identity, Rule, Details]
+        [Identity, Rule, Details, Close]
     );
     assert_eq!(
         menu_items([New, Open, SaveAs].into_iter(), true),
@@ -1943,7 +2040,8 @@ fn standard_menus_only_contain_supported_commands_and_compact_status() {
             Rule,
             Command(SaveAs),
             Rule,
-            Details
+            Details,
+            Close
         ]
     );
     assert_eq!(
@@ -1958,6 +2056,7 @@ fn standard_menus_only_contain_supported_commands_and_compact_status() {
             Command(SaveAs),
             Rule,
             Details,
+            Close,
         ]
     );
     assert_eq!(save_command(Save, true), Save);
@@ -2055,8 +2154,8 @@ fn popup_tracks_its_invoker_and_stays_inside_the_client() {
         ] {
             let client = size(px(width), px(380.));
             let frame = super::chrome::Chrome::layout(native, client.width);
-            let plus = menu_trigger(frame, client.width, false);
-            let identity = menu_trigger(frame, client.width, true);
+            let plus = menu_trigger(frame, client.width, false, frame.new_left());
+            let identity = menu_trigger(frame, client.width, true, frame.new_left());
             let caption = caption_bounds(native, frame, client.width);
             let start = placement::Fit::new(client, plus, false, caption);
             let end = placement::Fit::new(client, identity, true, caption);

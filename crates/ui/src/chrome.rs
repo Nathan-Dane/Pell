@@ -6,7 +6,7 @@ use super::{
 };
 use gpui::{Div, MouseButton, Pixels, Stateful, Window, div, prelude::*, px};
 use pell_design::appearance::SurfaceRole;
-use pell_design::placement;
+use pell_design::placement::{self, shell};
 use pell_platform::Caption;
 
 const HEIGHT: f32 = 48.;
@@ -43,6 +43,27 @@ impl From<placement::workspace::HeaderIslands> for WorkspaceIslands {
     }
 }
 
+impl WorkspaceIslands {
+    /// Leave the gaps beside the centered strip to the native drag region.
+    pub(super) fn document(
+        header: &shell::DocumentHeader,
+        caption: Caption,
+        client: Pixels,
+    ) -> Self {
+        let native_right = match caption {
+            Caption::Overlay { right, .. } => right,
+            _ => px(0.),
+        };
+        Self {
+            files: (px(header.files.start), px(header.strip.end)),
+            gap: Some((px(header.files.end), px(header.strip.start))),
+            tabs: header.file.map(|file| (px(file.start), px(file.end))),
+            native_edge: client - native_right,
+            results_cover_caption: false,
+        }
+    }
+}
+
 #[cfg(windows)]
 pub(super) type CaptionKey = (gpui::Size<Pixels>, f32, bool, bool, Islands);
 
@@ -66,6 +87,25 @@ impl Chrome {
 
     pub(super) fn file_island_width(self) -> Pixels {
         self.file_face + px(2. * pell_design::ISLAND_INSET)
+    }
+
+    pub(super) fn document_header(
+        self,
+        client: Pixels,
+        file: bool,
+        tabs: &[f32],
+        active: usize,
+        overflow: f32,
+    ) -> shell::DocumentHeader {
+        shell::document_header(shell::HeaderInput {
+            client: client.into(),
+            leading: self.new_left().into(),
+            trailing: self.trailing.into(),
+            file,
+            tabs,
+            active,
+            overflow,
+        })
     }
 
     pub(super) fn workspace_lane(
@@ -316,6 +356,51 @@ fn centered_tabs_leave_drag_space_between_controls() {
 }
 
 #[test]
+fn document_header_drags_beside_every_island_and_clears_native_buttons() {
+    for width in [430., 630., 630.25, 930., 1080., 5120.] {
+        let client = px(width);
+        for caption in [
+            Caption::System,
+            Caption::TrafficLights,
+            Caption::Overlay {
+                right: px(138.25),
+                height: px(32.),
+            },
+        ] {
+            let native_right = match caption {
+                Caption::Overlay { right, .. } => right,
+                _ => px(0.),
+            };
+            let frame = Chrome::layout(caption, client);
+            for tabs in [&[120.][..], &[187., 160., 160.]] {
+                let header = frame.document_header(client, true, tabs, 0, 40.);
+                let file = header.file.expect("File");
+                let islands = Islands {
+                    workspace: Some(WorkspaceIslands::document(&header, caption, client)),
+                    ..Islands::default()
+                };
+                let draggable = |x: f32| {
+                    frame.regions(client, native_right, islands).any(
+                        |(left, top, right, bottom)| {
+                            left <= px(x) && px(x) < right && top <= px(31.) && px(31.) < bottom
+                        },
+                    )
+                };
+                assert!(px(header.files.start) >= frame.leading);
+                assert!(px(file.end) <= client - native_right);
+                for island in [header.files, header.strip, file] {
+                    assert!(!draggable(island.start + 0.5));
+                    assert!(!draggable(0.5 * (island.start + island.end)));
+                    assert!(!draggable(island.end - 0.5));
+                }
+                assert!(draggable(0.5 * (header.files.end + header.strip.start)));
+                assert!(draggable(0.5 * (header.strip.end + file.start)));
+            }
+        }
+    }
+}
+
+#[test]
 fn native_decorations_reserve_no_client_space() {
     for width in [430., 740., 5120.] {
         let frame = Chrome::layout(Caption::System, px(width));
@@ -347,7 +432,13 @@ fn header_buttons_follow_window_width_without_affecting_the_document() {
 
 impl super::Host {
     pub(super) fn chrome(&self, window: &Window) -> Chrome {
-        Chrome::layout(self.caption, window.viewport_size().width)
+        let mut chrome = Chrome::layout(self.caption, window.viewport_size().width);
+        if self.files.is_some() {
+            // The active tab carries the name, so File needs only its icon.
+            chrome.compact_file = true;
+            chrome.file_face = chrome.button;
+        }
+        chrome
     }
 
     #[cfg(windows)]

@@ -154,3 +154,179 @@ fn kinds(entries: &[Entry]) -> Vec<(OsString, Kind)> {
     kinds.sort_by(|a, b| a.0.cmp(&b.0));
     kinds
 }
+
+#[cfg(unix)]
+mod expansion {
+    use super::*;
+    use pell_storage::listing::Root;
+    use rustix::io::Errno;
+    use std::ffi::OsStr;
+    use std::os::unix::fs::symlink;
+
+    /// `root/outer/inner/kept.md` beside `elsewhere/inner/secret.md`.
+    fn fixture() -> io::Result<tempfile::TempDir> {
+        let dir = tempfile::tempdir()?;
+        fs::create_dir_all(dir.path().join("root/outer/inner"))?;
+        fs::create_dir_all(dir.path().join("elsewhere/inner"))?;
+        File::create_new(dir.path().join("root/outer/inner/kept.md"))?;
+        File::create_new(dir.path().join("elsewhere/inner/secret.md"))?;
+        Ok(dir)
+    }
+
+    #[test]
+    fn expands_original_child_names_from_the_root() -> io::Result<()> {
+        let dir = fixture()?;
+        let path = dir.path().join("root");
+        let root = Root::open(&path)?;
+        // Each listing has its own position, so the root can be listed again.
+        for _ in 0..2 {
+            let top = complete(root.list(Path::new(""))?);
+            assert_eq!(names(&top), ["outer"]);
+            assert_eq!(top[0].path, path.join("outer"));
+        }
+        let inner = complete(root.list(Path::new("outer/inner"))?);
+        assert_eq!(names(&inner), ["kept.md"]);
+        assert_eq!(inner[0].path, path.join("outer/inner/kept.md"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_folder_exchanged_for_a_link_is_refused() -> io::Result<()> {
+        let dir = fixture()?;
+        let root = Root::open(&dir.path().join("root"))?;
+        assert_eq!(names(&complete(root.list(Path::new("outer"))?)), ["inner"]);
+
+        let inner = dir.path().join("root/outer/inner");
+        fs::rename(&inner, dir.path().join("moved"))?;
+        symlink(dir.path().join("elsewhere/inner"), &inner)?;
+        // A trailing separator must not turn the link into its target.
+        for relative in ["outer/inner", "outer/inner/"] {
+            assert_refused(root.list(Path::new(relative)));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_ancestor_exchanged_for_a_link_is_refused() -> io::Result<()> {
+        let dir = fixture()?;
+        let root = Root::open(&dir.path().join("root"))?;
+        let outer = dir.path().join("root/outer");
+        fs::rename(&outer, dir.path().join("moved"))?;
+        symlink(dir.path().join("elsewhere"), &outer)?;
+        // The path itself now resolves to a real folder outside the root.
+        assert!(fs::exists(outer.join("inner/secret.md"))?);
+        assert_refused(root.list(Path::new("outer/inner")));
+        Ok(())
+    }
+
+    #[test]
+    fn a_replaced_root_path_does_not_redirect_an_open_root() -> io::Result<()> {
+        let dir = fixture()?;
+        let path = dir.path().join("root");
+        let root = Root::open(&path)?;
+        fs::rename(&path, dir.path().join("moved"))?;
+        fs::create_dir(dir.path().join("other"))?;
+        symlink(dir.path().join("elsewhere"), dir.path().join("other/outer"))?;
+        symlink(dir.path().join("other"), &path)?;
+        assert!(fs::exists(path.join("outer/inner/secret.md"))?);
+
+        let inner = complete(root.list(Path::new("outer/inner"))?);
+        assert_eq!(names(&inner), ["kept.md"]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_swap_between_batches_keeps_reading_the_open_folder() -> io::Result<()> {
+        let dir = fixture()?;
+        let inner = dir.path().join("root/outer/inner");
+        for index in 0..BATCH_LIMIT {
+            File::create_new(inner.join(index.to_string()))?;
+        }
+        let root = Root::open(&dir.path().join("root"))?;
+        let Batch::Partial { mut entries, rest } =
+            root.list(Path::new("outer/inner"))?.next_batch(|| false)
+        else {
+            panic!("more than one batch");
+        };
+        fs::rename(&inner, dir.path().join("moved"))?;
+        symlink(dir.path().join("elsewhere/inner"), &inner)?;
+        entries.extend(complete(rest));
+
+        let names = names(&entries);
+        assert_eq!(names.len(), BATCH_LIMIT + 1);
+        assert!(names.contains(&OsStr::new("kept.md")));
+        assert!(!names.contains(&OsStr::new("secret.md")));
+        Ok(())
+    }
+
+    #[test]
+    fn only_child_names_below_the_root_are_accepted() -> io::Result<()> {
+        let dir = fixture()?;
+        let root = Root::open(&dir.path().join("root"))?;
+        for relative in ["..", "outer/../..", "/"] {
+            let error = root.list(Path::new(relative)).err().expect("not a child");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        }
+        let missing = root.list(Path::new("gone")).err().expect("missing child");
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+        Ok(())
+    }
+
+    // Only Linux exposes the path behind each descriptor without extra calls.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn every_outcome_releases_the_expanded_folder() -> io::Result<()> {
+        let dir = fixture()?;
+        let path = dir.path().canonicalize()?.join("root");
+        let inner = path.join("outer/inner");
+        let root = Root::open(&path)?;
+        let list = || root.list(Path::new("outer/inner"));
+        let open = |path: &Path| -> io::Result<usize> {
+            Ok(fs::read_dir("/proc/self/fd")?
+                .flatten()
+                .filter(|fd| fs::read_link(fd.path()).is_ok_and(|target| target == path))
+                .count())
+        };
+
+        let listing = list()?;
+        assert_eq!(open(&inner)?, 1);
+        assert_eq!(open(&path.join("outer"))?, 0);
+        drop(listing);
+        assert_eq!(open(&inner)?, 0);
+
+        assert!(matches!(list()?.next_batch(|| true), Batch::Cancelled));
+        assert_eq!(open(&inner)?, 0);
+
+        let entries = complete(list()?);
+        assert_eq!(names(&entries), ["kept.md"]);
+        assert_eq!(open(&inner)?, 0);
+
+        assert_eq!(open(&path)?, 1);
+        drop(root);
+        assert_eq!(open(&path)?, 0);
+        Ok(())
+    }
+
+    fn complete(listing: Listing) -> Vec<Entry> {
+        match listing.next_batch(|| false) {
+            Batch::Complete(entries) => entries,
+            _ => panic!("the remaining entries fit in one batch"),
+        }
+    }
+
+    fn names(entries: &[Entry]) -> Vec<&OsStr> {
+        entries.iter().map(|entry| entry.name.as_os_str()).collect()
+    }
+
+    // Systems disagree on which error a refused link reports.
+    fn assert_refused(result: io::Result<Listing>) {
+        let error = result.err().expect("a link is not a child folder");
+        assert!(
+            matches!(
+                Errno::from_io_error(&error),
+                Some(Errno::LOOP | Errno::NOTDIR)
+            ),
+            "{error}"
+        );
+    }
+}

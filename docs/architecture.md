@@ -14,18 +14,19 @@ Only the second path can change a file on disk.
 
 [Edits](#changes-have-one-owner) · [Input](#input-and-composition) ·
 [History](#document-history-and-lifetime) · [Files](#file-operations) ·
+[Folders](#folder-browsing) ·
 [Native UI](#native-presentation) · [Clipboard](#plain-text-clipboard) ·
 [Formats](#extend-a-format) · [Checks](#pull-request-gates)
 
 | Package group | Responsibility |
 | --- | --- |
 | document | Revisioned content and one undo and redo history |
-| actions, mcp | Session-bound edits, file jobs and admission in Actions, an in-process edit grant in MCP |
+| actions, mcp | Session-bound edits, file jobs, folder reads and admission in Actions, an in-process edit grant in MCP |
 | storage | Bounded inspection, folder listing, disk versions and checked file publication |
 | file-metadata | Platform-specific file metadata checks and Windows folder handles for storage |
 | navigation | Source anchors and grapheme movement |
 | settings, layout | Reserved boundaries for preferences and configurable island layout |
-| views | Portable pane state, presentation, intent routing and file lifecycle |
+| views | Portable pane state, presentation, intent routing, file lifecycle and the folder each window browses |
 | design, ui | Portable tokens and placement rules in design, GPUI composition and controls in the kit |
 | platform | Activation, window geometry and native capabilities |
 | windows-caption, clipboard | Isolated native caption and plain-text clipboard bridges |
@@ -271,35 +272,6 @@ The shell projects tab labels and tree rows from supplied data. Listing
 and filter changes invalidate previous row targets. The tree is exercised
 with fixtures and grants no filesystem access.
 
-Storage's `listing` module reads one physical folder level on request. No
-view uses it yet. Each step returns at most 256 entries in native order with
-their original names. A child link is reported as a link and its target is never
-read. The caller keeps its own request generation, runs the blocking calls off
-the input thread and discards late replies. Only a partial batch can continue.
-Completion, failure and cancellation close the folder, and a failure keeps the
-entries read so far without claiming the folder is complete.
-
-A `Root` is the authority to list. Create it only from a location the user
-explicitly chose, never from a listed path. It remembers that location and the
-identity of the folder found there, and keeps nothing open while idle. Every
-listing opens the location again, compares the identity on that same handle and
-refuses a different folder. It then opens each original child name from the
-handle of its parent. A link or Windows reparse point below the root is an
-error, so exchanging a folder or an ancestor for one cannot redirect a listing.
-Expand a child with a new request, and only if it was reported as a folder.
-
-The identity is the device and inode on Unix, and the volume and full 128-bit
-file identifier on Windows. A Windows volume that cannot supply that identifier
-cannot be listed. There is no fallback to the older 64-bit identifier, which
-different folders on one volume can share.
-
-These checks have limits. A filesystem can reuse the identifier of a deleted
-folder, so a new folder at the chosen location could pass for the old one.
-Another real folder with the same child name is listed as a new observation.
-Network filesystems may resolve names on the server, where these guarantees
-depend on that server. An entry's path is for display. Neither it nor a listing
-identifies a file for a later action, which needs its own check.
-
 A window serializes writes against other file operations. A normal save
 follows its originating OpenId across tab changes. Its receipt updates that
 session's saved baseline, even if a different tab is now active. Close
@@ -334,6 +306,108 @@ captured bytes and destination. An accepted receipt can record those bytes
 for the same session after further edits. An older receipt cannot replace a
 newer recorded baseline. Resuming a pending decision also requires the exact
 captured revision and decision.
+
+## Folder browsing
+
+Storage reads folders, Actions hides how, and Views owns what a window shows.
+The desktop does not draw this tree yet, and no checked Open accepts its files.
+`Tree` in Views' `shell` module is separate. It filters rows supplied by its own
+tests and never reads a folder.
+
+### Reading a folder
+
+Storage's `listing` module reads one physical folder level on request. Each
+step returns at most 256 entries in native order with their original names. A
+child link is reported as a link and its target is never read. The caller keeps
+its own request generation, runs the blocking calls off the input thread and
+discards late replies. Only a partial batch can continue. Completion, failure
+and cancellation close the folder, and a failure keeps the entries read so far
+without claiming the folder is complete.
+
+A `Root` is the authority to list. Create it only from a location the user
+explicitly chose, never from a listed path. It remembers that location and the
+identity of the folder found there, and keeps nothing open while idle. Every
+listing opens the location again, compares the identity on that same handle and
+refuses a different folder. It then opens each original child name from the
+handle of its parent. A link or Windows reparse point below the root is an
+error, so exchanging a folder or an ancestor for one cannot redirect a listing.
+Expand a child with a new request, and only if it was reported as a folder.
+
+The identity is the device and inode on Unix, and the volume and full 128-bit
+file identifier on Windows. A Windows volume that cannot supply that identifier
+cannot be listed. There is no fallback to the older 64-bit identifier, which
+different folders on one volume can share.
+
+These checks have limits. A filesystem can reuse the identifier of a deleted
+folder, so a new folder at the chosen location could pass for the old one.
+Another real folder with the same child name is listed as a new observation.
+Network filesystems may resolve names on the server, where these guarantees
+depend on that server. An entry's path is for display. Neither it nor a listing
+identifies a file for a later action, which needs its own check.
+
+### Actions boundary
+
+Actions' `browse` module wraps a `Root` as a `BrowseRoot` and translates entries
+and errors, so no storage type reaches Views. A `BrowseRoot` can list folders
+below the picked location by their original names and grants no access to file
+contents. Names that are not a single child are refused before they are joined.
+
+`ListedFile` is meant for a later checked Open. It carries the root and the
+original names down to a file. It is not evidence that the file still exists and
+permits no read or write. Never open a file from a row's label or a location's
+path. Both are for display.
+
+### One browser per window
+
+`WindowSessions` holds one `Browser`, independent of the open documents. It owns
+the location, up to eight earlier ones, expansion, focus, selection and the name
+filter. Its only way to a new root is the answer to its own latest folder picker.
+The current location stays until the new one has opened. Entering a listed folder
+keeps the same root.
+
+The host takes jobs from `next_work`, runs each on a worker and passes every reply
+to `deliver`, even after the window has moved on. A job keeps its slot until then.
+Reading, sorting, filtering and releasing large listings all happen in jobs.
+
+One browser runs at most four storage jobs, and two for one picked path. A folder
+that is open between batches keeps its slot until it is finished or closed on a
+worker, so these numbers also bound its open folders. While two very large folders
+load, a third under the same root waits until either frees its slot. Picking a
+stalled path again shares its two slots and leaves room for another location. Only
+equal paths share them. Different folders on one stalled volume count separately and can fill
+all four, because asking which volume holds a path can block as well. The limits
+apply to each window, not to the process.
+
+### Rows and late replies
+
+A folder shows its entries in arrival order while it loads and sorts them by
+lowercase name once it is complete. A refresh keeps the current rows until the new
+listing is complete. A stopped or failed first listing keeps what it read, and a
+failed refresh keeps the rows it meant to replace. `FolderState` reports either.
+
+A row's key survives sorting, collapsing and a refresh that finds the same native
+name and kind. Keys are unique in the process and are never reused. A `Target` is
+refused while its row is hidden or another location is shown. It works again once
+the same entry is displayed, for example after Back or expanding its folder. An entry that is gone stays
+refused. `mark_open` is the exception. It also accepts a known entry that is hidden
+or belongs to an earlier location still in the history, because a checked Open can
+finish after the window has moved on.
+
+Focus moves to a nearby row if its own row disappears. Selection does not move. The
+document opened from a row is recorded separately from both.
+
+Each request replaces the earlier one for its folder. A reply applies only if this
+browser started the job and the request is still current. Pickers, replies and
+targets from another browser are refused.
+
+The filter matches names that are already loaded, including those in collapsed
+folders, and keeps the folders that lead to a match. The earlier rows stay until a
+worker has matched. A result is refused and matched again if a listing with entries
+behind it was replaced or removed. A replaced empty listing contributed no rows, so
+it does not refuse the result. The new listing's own delivery asks for another match.
+Refresh also lists folders that only the filter holds open. Clearing the filter
+restores the expansion. Matching does not normalize Unicode, so a decomposed name can
+miss composed text.
 
 ## Native presentation
 

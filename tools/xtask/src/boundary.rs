@@ -51,13 +51,18 @@ pub(super) fn portable(lock: &str) -> Result<()> {
 }
 
 pub(super) fn exports(dir: &Path) -> Result<()> {
+    let mut files = Vec::new();
+    collect(dir, &mut files)?;
+    check_sources(&files)
+}
+
+fn collect(dir: &Path, files: &mut Vec<syn::File>) -> Result<()> {
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
         if path.is_dir() {
-            exports(&path)?;
+            collect(&path, files)?;
         } else if path.extension().is_some_and(|ext| ext == "rs") {
-            check_source(&fs::read_to_string(&path)?)
-                .map_err(|error| format!("{}: {error}", path.display()))?;
+            files.push(syn::parse_file(&fs::read_to_string(&path)?)?);
         }
     }
     Ok(())
@@ -92,6 +97,7 @@ impl Imports {
             UseTree::Rename(r) if storage => {
                 self.names.insert(r.rename.to_string());
             }
+            UseTree::Name(n) if storage && n.ident == "self" => self.leaked = true,
             UseTree::Name(n) if storage => {
                 self.names.insert(n.ident.to_string());
             }
@@ -105,6 +111,16 @@ impl<'ast> Visit<'ast> for Imports {
     fn visit_item_use(&mut self, item: &syn::ItemUse) {
         self.tree(&item.tree, false, matches!(item.vis, Visibility::Public(_)));
     }
+    fn visit_item_type(&mut self, item: &syn::ItemType) {
+        let mut surface = Surface {
+            storage: &self.names,
+            leaked: false,
+        };
+        surface.visit_type(&item.ty);
+        if surface.leaked {
+            self.names.insert(item.ident.to_string());
+        }
+    }
     fn visit_item_extern_crate(&mut self, item: &syn::ItemExternCrate) {
         if item.ident == "pell_storage" {
             self.leaked = true;
@@ -112,24 +128,130 @@ impl<'ast> Visit<'ast> for Imports {
     }
 }
 
-fn check_source(source: &str) -> Result<()> {
-    let file = syn::parse_file(source)?;
+// Reserve storage import names across the crate so a child cannot export
+// an alias via super. Inspect signatures and public data, never method bodies.
+struct Surface<'a> {
+    storage: &'a HashSet<String>,
+    leaked: bool,
+}
+
+fn public(vis: &Visibility) -> bool {
+    matches!(vis, Visibility::Public(_))
+}
+
+impl<'ast> Visit<'ast> for Surface<'_> {
+    fn visit_path(&mut self, path: &syn::Path) {
+        self.leaked |= path
+            .segments
+            .iter()
+            .any(|s| self.storage.contains(&s.ident.to_string()));
+        syn::visit::visit_path(self, path);
+    }
+    fn visit_block(&mut self, _: &syn::Block) {}
+    fn visit_item(&mut self, item: &syn::Item) {
+        use syn::Item;
+        match item {
+            Item::Mod(m) => self.visit_item_mod(m),
+            Item::Fn(f) if public(&f.vis) => self.visit_signature(&f.sig),
+            Item::Type(t) if public(&t.vis) => self.visit_item_type(t),
+            Item::Trait(t) if public(&t.vis) => self.visit_item_trait(t),
+            Item::Const(c) if public(&c.vis) => self.visit_type(&c.ty),
+            Item::Static(s) if public(&s.vis) => self.visit_type(&s.ty),
+            Item::Enum(e) if public(&e.vis) => self.visit_item_enum(e),
+            Item::Struct(s) if public(&s.vis) => {
+                self.visit_generics(&s.generics);
+                for field in &s.fields {
+                    if public(&field.vis) {
+                        self.visit_type(&field.ty);
+                    }
+                }
+            }
+            Item::Impl(i) => {
+                if i.trait_.is_some() {
+                    self.visit_item_impl(i);
+                } else {
+                    for member in &i.items {
+                        match member {
+                            syn::ImplItem::Fn(f) if public(&f.vis) => self.visit_signature(&f.sig),
+                            syn::ImplItem::Const(c) if public(&c.vis) => self.visit_type(&c.ty),
+                            _ => (),
+                        }
+                    }
+                }
+            }
+            _ => (),
+        }
+    }
+}
+
+fn check_sources(files: &[syn::File]) -> Result<()> {
     let mut imports = Imports::default();
     imports.names.insert("pell_storage".into());
     loop {
         let count = imports.names.len();
-        imports.visit_file(&file);
+        for file in files {
+            imports.visit_file(file);
+        }
         if imports.leaked {
             return Err("keep storage private to Actions".into());
         }
         if imports.names.len() == count {
-            return Ok(());
+            let mut surface = Surface {
+                storage: &imports.names,
+                leaked: false,
+            };
+            for file in files {
+                surface.visit_file(file);
+            }
+            return if surface.leaked {
+                Err("storage type in public Actions API".into())
+            } else {
+                Ok(())
+            };
         }
     }
 }
 
 #[test]
+fn public_storage_types_are_rejected() {
+    let import = "use pell_storage::save;";
+    for source in [
+        "pub type Version=save::Version;",
+        "type V=save::Version; pub fn probe()->V{todo!()}",
+        "pub fn file()->Option<save::Version>{todo!()}",
+        "impl Disk {pub fn file(&self, v:&save::Version){}}",
+        "pub struct Disk {pub v:save::Version}",
+        "pub enum Disk {Native(save::Version)}",
+        "impl From<save::Version> for Disk {}",
+        "pub use super::save::Version;",
+        "pub trait Disk {fn file()->save::Version;}",
+    ] {
+        assert!(
+            check_sources(&[
+                syn::parse_file(import).expect("fixture"),
+                syn::parse_file(source).expect("fixture")
+            ])
+            .is_err(),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn test_support_is_dev_only() {
+    for kind in ["normal", "build", "dev"] {
+        let package = serde_json::json!({"dependencies":[{"name":"pell-actions","kind":kind,"features":["test-support"]}]});
+        assert_eq!(
+            super::check_dependencies("views", &package, "=0.3.0").is_ok(),
+            kind == "dev"
+        );
+    }
+}
+
+#[test]
 fn storage_is_private() {
+    assert!(super::check_edge("storage", "pell-platform").is_err());
+    let check_source = |text: &str| check_sources(&[syn::parse_file(text).expect("fixture")]);
     for owner in [
         "ui",
         "desktop",

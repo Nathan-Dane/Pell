@@ -197,10 +197,10 @@ session's saved baseline, even if a different tab is now active. Close
 decisions and native pickers remain modal.
 
 Storage owns the file identity and version. Only Actions depends directly on
-Storage. Its opaque \`DiskVersion\` shares a held version and the exact bytes,
+Storage. Its opaque `DiskVersion` shares a held version and the exact bytes,
 including any BOM. Clones identify one capture. A fresh probe creates a
 distinct capture even for identical bytes. The in-memory backend is enabled
-only for tests via the Actions \`test-support\` feature.
+only for tests via the Actions `test-support` feature.
 Views binds it to the saved destination. Save checks that version even when
 the bytes need no update. Save As first tries exclusive creation. Replacing
 an occupied destination requires a fresh decision for the specific document

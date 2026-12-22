@@ -3689,7 +3689,6 @@ dependencies = [
 name = "pell-layout"
 version = "0.0.0"
 dependencies = [
- "pell-actions",
  "pell-settings",
 ]
 

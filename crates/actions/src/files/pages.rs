@@ -1,4 +1,4 @@
-use pell_storage::inspection::{Failure, Reader, Span};
+use pell_storage::inspection::{Failure, Reader as StorageReader, Span};
 use std::path::PathBuf;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -43,7 +43,7 @@ pub enum ReadError {
 /// keep the handle across pages so a changed source can be detected.
 pub struct PageReader {
     path: PathBuf,
-    reader: Option<Reader>,
+    reader: Option<StorageReader>,
 }
 
 impl PageReader {
@@ -54,7 +54,7 @@ impl PageReader {
     pub fn page(&mut self, index: u64) -> Result<SourcePage, ReadError> {
         let reader = match &mut self.reader {
             Some(reader) => reader,
-            slot => slot.insert(Reader::open(&self.path).map_err(classify)?),
+            slot => slot.insert(StorageReader::open(&self.path).map_err(classify)?),
         };
         let page = reader.page(index).map_err(classify)?;
         let mut spans = Vec::new();

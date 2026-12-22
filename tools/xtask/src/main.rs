@@ -45,7 +45,7 @@ fn allowed(name: &str) -> Option<&'static str> {
         "navigation" => "document",
         "storage" => "document file-metadata",
         "actions" => "document storage",
-        "layout" => "actions settings",
+        "layout" => "settings",
         "ui" => "design platform views",
         "views" => "navigation actions",
         "mcp" => "actions",
@@ -80,6 +80,14 @@ fn check_dependencies(owner: &str, package: &Value, version: &str) -> Result<()>
     {
         let target = dep["name"].as_str().ok_or("missing dependency name")?;
         check_edge(owner, target)?;
+        if target == "pell-actions"
+            && dep["kind"] != "dev"
+            && dep["features"]
+                .as_array()
+                .is_some_and(|features| features.iter().any(|name| name == "test-support"))
+        {
+            return Err("Actions test-support requires a dev-dependency".into());
+        }
         if target == "pell-storage" && !dep["rename"].is_null() {
             return Err("keep the storage dependency explicit".into());
         }
@@ -236,7 +244,7 @@ fn session_and_composition_boundaries() {
     assert!(check_edge("actions", "pell-document").is_ok());
     assert!(check_edge("views", "pell-actions").is_ok());
     assert!(check_edge("views", "pell-navigation").is_ok());
-    assert!(check_edge("layout", "pell-actions").is_ok());
+    assert!(check_edge("layout", "pell-actions").is_err());
     assert!(check_edge("layout", "pell-settings").is_ok());
     assert!(check_edge("mcp", "pell-actions").is_ok());
     assert!(check_edge("desktop", "pell-actions").is_ok());

@@ -255,6 +255,7 @@ impl Host {
             self.press = None;
             self.modal_press = None;
             self.disarm_tab_filter();
+            self.cancel_drag(window, cx);
             if let Some(review) = &mut self.review {
                 review.clear_press();
             }
@@ -291,6 +292,8 @@ impl Host {
                 );
             } else if let Some(dialog) = &self.dialog {
                 window.focus(&dialog.cancel, cx);
+            } else if let Some(focus) = self.hidden_tab_focus(window) {
+                window.focus(&focus, cx);
             } else if let Screen::Example(presenter) = self.sessions.active()
                 && presenter.is_editable()
             {
@@ -437,7 +440,8 @@ impl Render for Host {
                         || host
                             .buttons
                             .values()
-                            .any(|button| button.is_focused(window)))
+                            .any(|button| button.is_focused(window))
+                        || host.tab_focused(window))
                 {
                     cx.stop_propagation();
                     return;

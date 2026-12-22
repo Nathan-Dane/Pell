@@ -161,6 +161,8 @@ Other readable inputs stay in inspection. Launch paths use the same eligibility 
 The Actions workspace owns the ordered open items, the active identity and
 the close sequence. Each desktop item contains an editor with its own session
 or a read-only inspection. Switching changes which item receives native input.
+Moving a tab names two open identities. The workspace refuses a retired one or
+a move during a close, and keeps the active item and pending jobs unchanged.
 The kit keeps the parked viewport and scroll handle keyed by open identity.
 During window close, the workspace reviews the active item first and keeps
 every item alive until the window closes. Cancel returns to the original

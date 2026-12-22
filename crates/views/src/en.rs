@@ -225,6 +225,9 @@ pub mod file {
         let unit = if hidden == 1 { "tab" } else { "tabs" };
         format!("{hidden} more {unit}")
     }
+    pub fn moved_tab(name: &str, position: usize, count: usize) -> String {
+        format!("{name} moved to tab {position} of {count}")
+    }
     pub const FILTER_TABS: &str = "Filter tabs by name or folder";
     pub const NO_MATCHING_TABS: &str = "No matching tabs";
     pub fn listed_tabs(count: usize) -> String {

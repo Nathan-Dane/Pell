@@ -88,6 +88,23 @@ impl<T> Workspace<T> {
         true
     }
 
+    /// Move an item into the place `target` holds. The items between them
+    /// shift by one. The active item, pending jobs and their owners stay the
+    /// same. Refuse retired identities and any close in progress.
+    pub fn relocate(&mut self, id: OpenId, target: OpenId) -> bool {
+        if self.closing.is_some() || id == target {
+            return false;
+        }
+        let (Some(from), Some(to)) = (self.position(id), self.position(target)) else {
+            return false;
+        };
+        let active = self.active_id();
+        let item = self.items.remove(from);
+        self.items.insert(to, item);
+        self.active = self.position(active).expect("relocation keeps every item");
+        true
+    }
+
     pub fn add(&mut self, value: T) -> OpenId {
         let id = self.add_background(value);
         self.yield_focus();

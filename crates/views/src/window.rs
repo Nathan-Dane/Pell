@@ -49,6 +49,13 @@ impl Screen {
     }
 }
 
+/// One place towards either end of the tab order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shift {
+    Earlier,
+    Later,
+}
+
 pub struct WindowSessions {
     pub(crate) workspace: Workspace<Screen>,
     pub(crate) parked: HashMap<OpenId, FileLifecycle>,
@@ -101,6 +108,20 @@ impl WindowSessions {
             return false;
         }
         self.workspace.activate(id)
+    }
+    /// Move a tab into another tab's place. Both must still be open, and no
+    /// close may be waiting for a decision.
+    pub fn move_tab(&mut self, id: OpenId, target: OpenId) -> bool {
+        self.workspace.relocate(id, target)
+    }
+    /// Move a tab past one neighbor. The ends of the order refuse.
+    pub fn shift_tab(&mut self, id: OpenId, shift: Shift) -> bool {
+        let neighbor = self.position(id).and_then(|at| match shift {
+            Shift::Earlier => at.checked_sub(1),
+            Shift::Later => at.checked_add(1),
+        });
+        let target = neighbor.and_then(|at| self.at(at)).map(|(id, _)| id);
+        target.is_some_and(|target| self.move_tab(id, target))
     }
     pub fn add(&mut self, screen: Screen) -> OpenId {
         self.workspace.add(screen)

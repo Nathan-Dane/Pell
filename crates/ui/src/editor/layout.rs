@@ -3,12 +3,15 @@ use super::{
 };
 use crate::Palette;
 use crate::frame::{CLEAR, passive_clearance};
+use crate::viewport;
 use gpui::{
     App, Bounds, ContentMask, DecorationRun, LineLayout, Pixels, Point, TextAlign, TextRun, Window,
     fill, font, point, px, rgb, size,
 };
 
-use pell_views::presentation::{SourceBinding, SourceRow, source_rows};
+use pell_views::presentation::{
+    SourceBinding, SourceRow, files::labels::START_WRITING, source_rows,
+};
 use std::{ops::Range, rc::Rc, sync::Arc};
 
 mod blocks;
@@ -57,6 +60,11 @@ impl RowMetrics {
             line: shape(&input.text[source.start..source.end]),
         });
         Rc::new(Self::from_rows(rows))
+    }
+
+    /// Rows measure the displayed text, so a composition is never blank.
+    pub fn is_blank(&self, input: &SourceCapture) -> bool {
+        self.bytes == 0 && !input.is_marked()
     }
 }
 
@@ -297,6 +305,8 @@ pub(super) struct Layout {
     height: Pixels,
     pub maximum: Point<Pixels>,
     paint_clearance: Pixels,
+    // Style of the hint in a blank editor. The hint never becomes a row.
+    hint: Option<(Pixels, TextRun)>,
 }
 
 // Only a live canvas can publish its rows, after adopting the painted scroll
@@ -512,6 +522,9 @@ impl Layout {
     ) -> Self {
         let height = line_height(input.viewport().zoom);
         let maximum = scroll_limit(bounds, insets, rows.width, rows.len(), height);
+        let hint = rows
+            .is_blank(input)
+            .then(|| row_style(input, palette.quiet, START_WRITING.len()));
         let mut layout = Self {
             palette,
             rows,
@@ -521,6 +534,7 @@ impl Layout {
             height,
             offset,
             paint_clearance: px(0.),
+            hint,
         };
         if let Some(previous) = offset_metrics {
             layout.offset.y = previous.resolve(offset.y, input, insets.start, height, || {
@@ -762,6 +776,30 @@ impl Layout {
                 rgb(self.palette.ink),
             ));
         }
+        self.paint_scroll_thumb(window);
+    }
+
+    fn scroll_thumb(&self) -> Option<Bounds<Pixels>> {
+        let right = self.bounds.right() - viewport::SCROLL_THUMB_INSET;
+        let track = Bounds::from_corners(
+            point(
+                right - viewport::SCROLL_THUMB_WIDTH,
+                self.bounds.top() + self.insets.above,
+            ),
+            point(right, self.bounds.bottom() - self.insets.below),
+        );
+        viewport::scroll_thumb(
+            track,
+            self.bounds.size.height,
+            self.maximum.y,
+            self.offset.y,
+        )
+    }
+
+    fn paint_scroll_thumb(&self, window: &mut Window) {
+        if let Some(thumb) = self.scroll_thumb() {
+            viewport::paint_scroll_thumb(thumb, self.palette.quiet, window);
+        }
     }
 
     fn paint_rows(&self, clearance: Pixels) -> Range<usize> {
@@ -773,6 +811,23 @@ impl Layout {
 
     fn paint_text(&self, clearance: Pixels, window: &mut Window, cx: &mut App) {
         let shift = point(px(0.), clearance);
+        if let Some((font_size, run)) = &self.hint {
+            let line = window.text_system().shape_line(
+                START_WRITING.into(),
+                *font_size,
+                std::slice::from_ref(run),
+                None,
+            );
+            line.paint(
+                self.origin(0) + shift,
+                self.height,
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            )
+            .expect("paint blank editor hint");
+        }
         for i in self.paint_rows(clearance) {
             let row = self.rows.at(i);
             row.line
@@ -797,6 +852,7 @@ impl Layout {
         let bounds = self.bounds.intersect(&shifted);
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             self.paint_text(self.paint_clearance, window, cx);
+            self.paint_scroll_thumb(window);
         });
     }
 }
@@ -823,6 +879,7 @@ mod tests {
             height: px(HEIGHT),
             maximum: Point::default(),
             paint_clearance: px(0.),
+            hint: None,
         }
     }
 
@@ -842,6 +899,84 @@ mod tests {
                 assert_eq!(decoration.strikethrough, run.strikethrough);
             }
         }
+    }
+
+    #[test]
+    fn hint_marks_only_blank_unmarked_text_at_the_first_row() {
+        let bounds = Bounds::new(point(px(10.), px(20.)), size(px(740.), px(510.)));
+        let insets = Insets {
+            side: px(72.),
+            start: px(89.),
+            ..Default::default()
+        };
+        let place = |p: &Presenter| {
+            let input = p.source_input().expect("source");
+            Layout::place(
+                &input,
+                bounds,
+                insets,
+                Point::default(),
+                None,
+                Palette::for_scheme(crate::ColorScheme::Light),
+                newline_layout(&input.text, bounds).rows,
+            )
+        };
+        let mut p = Presenter::untitled();
+        let title = p.title();
+        let blank = p.source_capture().expect("blank");
+        let layout = place(&p);
+        let (font_size, run) = layout.hint.as_ref().expect("blank hint");
+        assert_eq!(*font_size, px(14.));
+        assert_eq!(run.len, START_WRITING.len());
+        assert_eq!(run.color, gpui::Hsla::from(rgb(layout.palette.quiet)));
+        assert_eq!(layout.origin(0), point(px(82.), px(109.)));
+        assert_eq!(layout.caret(0).origin, layout.origin(0));
+        assert_eq!((layout.rows.len(), layout.maximum), (1, Point::default()));
+
+        p.mark_source(&blank, None, "中", None).expect("compose");
+        assert!(place(&p).hint.is_none());
+        let mark = p.source_capture().expect("marked");
+        p.cancel_source(&mark).expect("cancel");
+        assert!(place(&p).hint.is_some());
+
+        for (key, factor) in [("-", 0.7), ("+", 2.)] {
+            for _ in 0..15 {
+                let input = p.source_capture().expect("zoom");
+                let zoom = super::super::zoom_key(input.viewport().zoom, key).expect("key");
+                p.zoom_source(&input, zoom).expect("zoom");
+            }
+            let layout = place(&p);
+            assert_eq!(
+                layout.hint.as_ref().expect("zoomed hint").0,
+                px(14. * factor)
+            );
+            assert_eq!(layout.origin(0), point(px(82.), px(109.)));
+        }
+
+        let after = p.source_input().expect("unchanged");
+        assert_eq!(after.text, "");
+        assert!(after.binding().same_binding(blank.binding()));
+        assert_eq!(after.change_from(&blank), SourceChange::Unchanged);
+        assert_eq!(p.title(), title);
+
+        p.insert_source(&after, None, "\n").expect("newline");
+        assert!(place(&p).hint.is_none());
+    }
+
+    #[test]
+    fn scroll_thumb_stays_between_the_islands_and_reaches_both_ends() {
+        let bounds = Bounds::new(point(px(10.), px(20.)), size(px(430.), px(400.)));
+        let mut layout = newline_layout("", bounds);
+        layout.insets.above = px(68.);
+        layout.insets.below = px(82.);
+        assert_eq!(layout.scroll_thumb(), None);
+        layout.maximum.y = px(400.);
+        let thumb = |y| Bounds::new(point(px(435.), px(y)), size(px(3.), px(125.)));
+        assert_eq!(layout.scroll_thumb(), Some(thumb(88.)));
+        layout.offset.y = px(400.);
+        assert_eq!(layout.scroll_thumb(), Some(thumb(213.)));
+        layout.insets.below = px(400.);
+        assert_eq!(layout.scroll_thumb(), None);
     }
 
     #[test]

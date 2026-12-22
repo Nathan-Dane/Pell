@@ -9,7 +9,7 @@ pub(super) fn note_icon(ink: u32) -> impl gpui::IntoElement {
 mod placement;
 mod review;
 
-use super::{ButtonKind, Host, Palette, Screen, controls, frame, modal};
+use super::{ButtonKind, Host, Palette, Screen, controls, frame, modal, viewport};
 use glyph::Glyph;
 use gpui::{
     Bounds, Context, Div, FocusHandle, FontWeight, Pixels, Render, Role, ScrollHandle, Size,
@@ -118,19 +118,6 @@ fn details_scroll_budget(card_height: Pixels, card_inset: f32, row_height: Pixel
     (available / line).floor() * line
 }
 
-fn details_scroll_thumb(
-    page: Pixels,
-    overflow: Pixels,
-    offset: Pixels,
-) -> Option<(Pixels, Pixels)> {
-    if overflow <= px(0.) || page <= px(0.) {
-        return None;
-    }
-    let height = (page * (page / (page + overflow))).clamp(px(12.).min(page), page);
-    let top = (page - height) * (-offset / overflow).clamp(0., 1.);
-    Some((top, height))
-}
-
 fn destination_body(
     style: controls::MenuStyle,
     details: &FileDetails<'_>,
@@ -202,22 +189,21 @@ fn scroll_cue(p: Palette, scroll: &ScrollHandle) -> impl IntoElement {
     gpui::canvas(
         |_, _, _| (),
         move |bounds, (), window, _| {
-            if let Some((top, height)) =
-                details_scroll_thumb(bounds.size.height, scroll.max_offset().y, scroll.offset().y)
-            {
-                let thumb = Bounds::new(
-                    bounds.origin + point(px(0.), top),
-                    size(bounds.size.width, height),
-                );
-                window.paint_quad(gpui::fill(thumb, rgb(p.quiet).opacity(0.5)));
+            if let Some(thumb) = viewport::scroll_thumb(
+                bounds,
+                bounds.size.height,
+                scroll.max_offset().y,
+                -scroll.offset().y,
+            ) {
+                viewport::paint_scroll_thumb(thumb, p.quiet, window);
             }
         },
     )
     .absolute()
     .top_0()
     .bottom_0()
-    .right(px(2.))
-    .w(px(3.))
+    .right(viewport::SCROLL_THUMB_INSET)
+    .w(viewport::SCROLL_THUMB_WIDTH)
 }
 
 #[derive(Clone, Copy)]
@@ -1907,15 +1893,12 @@ fn compact_menu_measures_and_hits_revealed_rows() {
 #[test]
 fn destination_scroll_cue_only_paints_for_overflow_and_tracks_the_end() {
     let page = px(294.);
-    assert_eq!(details_scroll_thumb(page, px(0.), px(0.)), None);
-    assert_eq!(
-        details_scroll_thumb(page, page, px(0.)),
-        Some((px(0.), px(147.)))
-    );
-    assert_eq!(
-        details_scroll_thumb(page, page, -page),
-        Some((px(147.), px(147.)))
-    );
+    let track = Bounds::new(point(px(5.), px(7.)), size(px(3.), page));
+    let thumb = |overflow, scrolled| viewport::scroll_thumb(track, page, overflow, scrolled);
+    let half = |top| Bounds::new(point(px(5.), px(top)), size(px(3.), px(147.)));
+    assert_eq!(thumb(px(0.), px(0.)), None);
+    assert_eq!(thumb(page, px(0.)), Some(half(7.)));
+    assert_eq!(thumb(page, page), Some(half(154.)));
 }
 
 #[test]

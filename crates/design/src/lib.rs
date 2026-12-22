@@ -44,7 +44,7 @@ pub const LIGHT: Palette = Palette {
     pressed: 0xd7e3f6,
     selected: 0xffffff,
     danger: 0xa1273c,
-    selection: 0xc3d7fb,
+    selection: 0xbdd5ff,
 };
 
 pub const DARK: Palette = Palette {
@@ -61,7 +61,7 @@ pub const DARK: Palette = Palette {
     pressed: 0x354563,
     selected: 0x303f58,
     danger: 0xffb3bc,
-    selection: 0x364e77,
+    selection: 0x3e6095,
 };
 
 #[cfg(test)]

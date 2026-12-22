@@ -6,10 +6,12 @@ data. Its examples do not describe what is stored on your computer.
 
 ## Write and navigate
 
-Start typing in the blank note. Its name appears in a tab at the top of the
-window, even when it is the only one. A dot marks unsaved edits. Use **+** after
-the tabs to create another note or open a file. Choose **Files** at the left to
-return to an open tab. When tabs run out of room, the arrow beside **+** opens
+Start typing in the blank note. **Start writing…** marks the first line of any
+empty text. It is only a hint, so it is never saved, counted or selected, and
+it disappears with the first character, including one still being composed.
+The note's name appears in a tab at the top of the window, even when it is the
+only one. A dot marks unsaved edits. Use **+** after the tabs to create another
+note or open a file. Choose **Files** at the left to return to an open tab. When tabs run out of room, the arrow beside **+** opens
 a list of every open tab below it. It counts the hidden tabs if there is space
 beside the title.
 Each tab keeps its own place, selection and edit history. When two files share
@@ -121,6 +123,9 @@ have unsaved edits or after another program changes the file.
 Undo reverses an edit. Redo restores it until you make a different edit.
 Scrolling, selecting and zooming leave the saved bytes alone. During input
 method composition, the marked text is provisional until committed.
+
+A thin bar at the right edge shows your place when the text does not fit the
+height of the window. It cannot be dragged. Scroll or use the keyboard to move.
 
 Document counts sit at the lower right. Selecting text adds the selection's
 own counts above them and leaves the document counts in place. Counts can give

@@ -7,7 +7,6 @@ pub mod menu;
 pub mod panels;
 pub mod ruler;
 pub mod shell;
-pub mod sidebar;
 pub mod workspace;
 
 pub const EDGE: f32 = 14.;

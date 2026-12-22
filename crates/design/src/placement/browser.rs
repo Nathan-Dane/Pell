@@ -11,6 +11,8 @@ pub const DEFAULT_WIDTH: f32 = 274.;
 /// One keyboard resize.
 pub const RESIZE_STEP: f32 = 12.;
 pub const PANEL_RADIUS: f32 = 16.;
+/// Between the panel's edge and everything inside it.
+pub const PANEL_PADDING: f32 = 10.;
 /// Search and the two tools beside it.
 pub const TOOL_RADIUS: f32 = 7.;
 /// Rows, their context controls and the location buttons.
@@ -24,7 +26,6 @@ pub const ROW_PITCH: f32 = ROW_HEIGHT + GAP;
 
 const ROW_HEIGHT: f32 = 32.;
 const GAP: f32 = 2.;
-const PADDING: f32 = 10.;
 const SECTION_GAP: f32 = 8.;
 const LOCATION_HEIGHT: f32 = 28.;
 const TOOL_HEIGHT: f32 = 30.;
@@ -211,9 +212,9 @@ pub struct Contents {
 
 impl Placement {
     pub fn contents(&self, location: LocationRow, has_filter: bool) -> Contents {
-        let left = self.panel.left + PADDING;
-        let width = (self.panel.width - 2. * PADDING).max(0.);
-        let mut top = self.panel.top + PADDING;
+        let left = self.panel.left + PANEL_PADDING;
+        let width = (self.panel.width - 2. * PANEL_PADDING).max(0.);
+        let mut top = self.panel.top + PANEL_PADDING;
         let location = (location != LocationRow::Hidden).then(|| {
             let row = Area::new(left, top, width, LOCATION_HEIGHT);
             top = row.bottom() + SECTION_GAP;
@@ -225,7 +226,7 @@ impl Placement {
         let field = Area::new(left, top, sort.left - GAP - left, TOOL_HEIGHT);
 
         let tree_top = field.bottom() + SECTION_GAP;
-        let room = (self.panel.bottom() - PADDING - tree_top).max(0.);
+        let room = (self.panel.bottom() - PANEL_PADDING - tree_top).max(0.);
         let visible_rows = (room / ROW_PITCH) as usize;
         Contents {
             location,

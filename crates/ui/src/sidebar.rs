@@ -11,15 +11,14 @@ use super::{
     files, modal, surfaces,
 };
 use gpui::{
-    AnyElement, Context, Div, FocusHandle, KeyDownEvent, KeyUpEvent, Role, Stateful, Toggled,
-    Window, div, prelude::*, px, rgb,
+    AnyElement, Context, Div, FocusHandle, KeyDownEvent, KeyUpEvent, Pixels, Role, Size, Stateful,
+    Toggled, Window, div, prelude::*, px, rgb,
 };
 use pell_design::{
     appearance::SurfaceRole,
     placement::{
-        EDGE,
-        panels::{self, Bounds},
-        sidebar::place,
+        browser::{self, DEFAULT_WIDTH, PANEL_PADDING, PANEL_RADIUS, Placement},
+        panels::Bounds,
     },
 };
 use pell_views::{operations::FileCommand, presentation::files::labels as text};
@@ -31,11 +30,14 @@ pub(super) const FILES_BUTTON: ControlId = ("desktop", 0);
 const COMMANDS: [FileCommand; 2] = [FileCommand::New, FileCommand::Open];
 /// Sidebar controls count up from zero. Rows count down from the largest slot.
 const FIRST_COMMAND: usize = Section::ALL.len();
-/// The dock's resizable edge comes last in the focus order.
+/// The resizable edge comes last in the focus order.
 const SPLITTER: usize = FIRST_COMMAND + COMMANDS.len();
 const CONTROLS: usize = SPLITTER + 1;
 /// New and Open keep their labels at the narrowest width.
 const COMMAND_PADDING: f32 = 6.;
+/// The narrowest place for file messages beside a sheet. The default width
+/// leaves this much in the smallest window. A wider sheet lists them inside.
+const NOTICE_LANE: f32 = 156.;
 
 fn control_id(slot: usize) -> ControlId {
     ("sidebar", slot)
@@ -63,7 +65,7 @@ pub(super) struct Sidebar {
     fits: bool,
     /// The Files button opened it, rather than a menu.
     from_button: bool,
-    /// The chosen dock width. A narrow window can show less of it.
+    /// The chosen width from the window's edge. A narrow window can show less.
     width: f32,
     drag: Option<resize::Drag>,
     /// Changes with the mode, so a press cannot outlive the surface it began on.
@@ -77,7 +79,7 @@ impl Default for Sidebar {
             sheet: false,
             fits: false,
             from_button: false,
-            width: panels::PREFERRED_WIDTH,
+            width: DEFAULT_WIDTH,
             drag: None,
             epoch: 0,
         }
@@ -158,16 +160,28 @@ impl Sidebar {
         self.epoch
     }
 
+    /// Where Files goes in this window, whether or not it is showing. The panel,
+    /// the document pane and the resizable edge all come from here.
+    fn place(&self, client: Size<Pixels>, depth: Pixels) -> Placement {
+        let client = (client.width.into(), client.height.into());
+        browser::place(client, depth.into(), self.width)
+    }
+
     /// The document's horizontal bounds in window coordinates.
-    fn pane(&self, client: f32) -> Bounds {
+    fn pane(&self, place: &Placement) -> Bounds {
         match self.mode() {
-            Mode::Dock => place(client, self.width).pane,
+            Mode::Dock => place.pane,
             Mode::Hidden | Mode::Sheet => Bounds {
                 start: 0.,
-                end: client,
+                end: place.pane.end,
             },
         }
     }
+}
+
+/// Whether file messages fit between a sheet and the window's edge.
+fn notices_beside(place: &Placement) -> bool {
+    place.pane.end - place.panel.right() >= NOTICE_LANE
 }
 
 impl Host {
@@ -181,7 +195,12 @@ impl Host {
     }
 
     pub(super) fn document_pane(&self, window: &Window) -> Bounds {
-        self.sidebar.pane(window.viewport_size().width.into())
+        self.sidebar.pane(&self.sidebar_place(window))
+    }
+
+    fn sidebar_place(&self, window: &Window) -> Placement {
+        let depth = self.chrome(window).depth;
+        self.sidebar.place(window.viewport_size(), depth)
     }
 
     /// Whether nothing above the sidebar owns input.
@@ -231,8 +250,7 @@ impl Host {
         }
         self.sidebar
             .check_drag(window.viewport_size(), window.scale_factor());
-        let client = f32::from(window.viewport_size().width);
-        let fits = place(client, self.sidebar.width).docked;
+        let fits = self.sidebar_place(window).docked;
         let focused = self.sidebar_focused(window, cx);
         changed |= self.sidebar.settle(fits, focused);
         if changed
@@ -244,12 +262,8 @@ impl Host {
             self.modal_press = None;
         }
         if self.sidebar.mode() != Mode::Hidden {
-            let filter = self.mount_tab_list(Surface::Sidebar, window, cx);
+            self.mount_tab_list(Surface::Sidebar, window, cx);
             self.follow_tab_list(Surface::Sidebar, window, cx);
-            // A sheet has no splitter to keep focus.
-            if self.sheet_open() && self.splitter_focused(window) {
-                window.focus(&filter, cx);
-            }
         }
     }
 
@@ -341,10 +355,9 @@ impl Host {
         } else {
             SPLITTER
         };
-        let splitter = (self.sidebar.mode() == Mode::Dock).then_some(SPLITTER);
         Around {
             controls: (0..count)
-                .chain(splitter)
+                .chain([SPLITTER])
                 .map(|slot| self.button_focus(control_id(slot), cx).clone())
                 .collect(),
             before: FIRST_COMMAND,
@@ -353,6 +366,9 @@ impl Host {
     }
 
     fn sidebar_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.escape_sidebar_drag(event, window, cx) {
+            return;
+        }
         // Rows see this key later and can start their own press.
         files::retire_press(&mut self.modal_press, event);
         if self.key_hint_key(Surface::Sidebar, event, window, cx) {
@@ -560,27 +576,30 @@ impl Host {
             return root;
         }
         let live = self.sidebar_ready();
-        let client = f32::from(window.viewport_size().width);
-        let place = place(client, self.sidebar.width);
-        let depth = self.chrome(window).depth;
+        let place = self.sidebar_place(window);
+        let beside = notices_beside(&place);
         let sections = self.sidebar_sections(p, live, cx);
         let commands = self.sidebar_commands(p, live, cx);
         let Some([filter, rows, status]) = self.tab_list_body(Surface::Sidebar, live, p, cx) else {
             return root;
         };
         let recipe = surfaces::recipe(p, SurfaceRole::Space);
-        let top = px(place.top).max(depth);
+        // A dock's messages are in the document pane.
+        let warnings = (mode == Mode::Sheet && !beside)
+            .then(|| self.sheet_warnings(place.panel.width - 2. * PANEL_PADDING, p, window))
+            .flatten();
         let panel = surfaces::paint(div().id("files-sidebar"), recipe)
             .absolute()
-            .left(px(place.panel.start))
-            .top(top)
-            .bottom(px(EDGE))
-            .w(px(place.panel.width()))
+            .left(px(place.panel.left))
+            .top(px(place.panel.top))
+            .w(px(place.panel.width))
+            .h(px(place.panel.height))
+            .rounded(px(PANEL_RADIUS))
             .overflow_hidden()
             .flex()
             .flex_col()
             .gap(px(recipe.geometry.inset))
-            .p(px(recipe.geometry.inset))
+            .p(px(PANEL_PADDING))
             .text_color(rgb(p.ink))
             .text_size(px(pell_design::LABEL_SIZE))
             .child(filter)
@@ -604,6 +623,7 @@ impl Host {
                     .child(div().absolute().inset_0().child(rows)),
             )
             .child(status)
+            .children(warnings)
             .child(
                 div()
                     .flex_none()
@@ -614,23 +634,15 @@ impl Host {
         if !live {
             return root.child(panel);
         }
-        let panel = panel
-            .occlude()
-            .aria_label(text::FILES)
-            .child(desktop::press_release(cx));
+        let panel = panel.occlude().child(desktop::press_release(cx));
+        let splitter = self.sidebar_splitter(&place, p, window, cx);
         if mode == Mode::Dock {
-            let splitter = self
-                .sidebar
-                .limits(client)
-                .map(|limits| self.sidebar_splitter(limits, place.panel.end, top, p, cx));
-            let root = root
-                .child(
-                    panel
-                        .role(Role::Navigation)
-                        .capture_key_down(cx.listener(Self::sidebar_key))
-                        .capture_key_up(cx.listener(Self::sidebar_key_up)),
-                )
-                .children(splitter);
+            let keys = |el: Stateful<Div>| {
+                el.capture_key_down(cx.listener(Self::sidebar_key))
+                    .capture_key_up(cx.listener(Self::sidebar_key_up))
+            };
+            let panel = panel.role(Role::Navigation).aria_label(text::FILES);
+            let root = root.child(keys(panel)).children(splitter.map(keys));
             return self.track_sidebar_drag(root, cx);
         }
         let backdrop = div()
@@ -643,15 +655,47 @@ impl Host {
                 host.dismiss_sheet(window, cx);
                 cx.stop_propagation();
             }));
-        root.capture_key_down(cx.listener(Self::sidebar_key))
+        // The edge reaches past the panel, which clips its children. This keeps
+        // both, and the messages, inside the modal surface for screen readers.
+        let sheet = div()
+            .id("files-sheet")
+            .absolute()
+            .inset_0()
+            .role(Role::Dialog)
+            .aria_label(text::FILES)
+            .a11y_synthetic_children(|b| b.parent_node().set_modal())
+            .child(panel)
+            .children(splitter)
+            .children(beside.then(|| self.sheet_notices(place.panel.right(), p, window)));
+        // The root hears every key here, including those on the edge.
+        let root = root
+            .capture_key_down(cx.listener(Self::sidebar_key))
             .capture_key_up(cx.listener(Self::sidebar_key_up))
             .child(backdrop)
-            .child(
-                panel
-                    .role(Role::Dialog)
-                    .a11y_synthetic_children(|b| b.parent_node().set_modal()),
-            )
-            .child(self.sheet_notices(place.panel.end, p, window))
+            .child(sheet);
+        self.track_sidebar_drag(root, cx)
+    }
+
+    /// File warnings inside a sheet too wide to leave room beside it. They take
+    /// height from the list, never from the controls, and scroll if they must.
+    fn sheet_warnings(&self, width: f32, p: Palette, window: &Window) -> Option<AnyElement> {
+        let progress = self.background_file_feedback();
+        // Scrolling clips here, so leave a pixel for each message's outline.
+        let notices = self.listed_file_notices(p, width - 2., progress, window);
+        (!notices.is_empty()).then(|| {
+            div()
+                .id("sheet-warnings")
+                .min_h_0()
+                // Many messages scroll before the filter above them gives way.
+                .flex_shrink(1000.)
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .p(px(1.))
+                .gap(px(pell_design::ISLAND_INSET))
+                .children(notices)
+                .into_any_element()
+        })
     }
 
     /// File warnings stay readable beside the sheet that covers the document.
@@ -793,18 +837,50 @@ mod tests {
             end: client,
         };
         let mut sidebar = Sidebar::default();
-        for (client, start) in [(734., None), (735., Some(262.)), (1080., Some(266.))] {
-            let fits = place(client, sidebar.width).docked;
+        for (client, start) in [(734., None), (735., Some(274.)), (1080., Some(274.))] {
+            let place = sidebar.place(gpui::size(px(client), px(720.)), px(0.));
+            let fits = place.docked;
             assert_eq!(fits, start.is_some());
             sidebar.close();
             sidebar.settle(fits, false);
-            assert_eq!(sidebar.pane(client), full(client));
+            assert_eq!(sidebar.pane(&place), full(client));
             sidebar.show(true);
             let expected = Bounds {
                 start: start.unwrap_or_default(),
                 end: client,
             };
-            assert_eq!(sidebar.pane(client), expected);
+            assert_eq!(sidebar.pane(&place), expected);
+            if fits {
+                assert_eq!(place.panel.right(), expected.start);
+            }
+        }
+    }
+
+    #[test]
+    fn messages_move_into_a_sheet_that_leaves_no_room_beside_it() {
+        use pell_design::placement::panels::MAX_WIDTH;
+        for (client, saved, beside) in [
+            (430., DEFAULT_WIDTH, true),
+            (430., 275., false),
+            (430., MAX_WIDTH, false),
+            (575., MAX_WIDTH, false),
+            (576., MAX_WIDTH, true),
+            (734., MAX_WIDTH, true),
+        ] {
+            let sidebar = Sidebar {
+                width: saved,
+                ..Sidebar::default()
+            };
+            let place = sidebar.place(gpui::size(px(client), px(390.)), px(48.));
+            assert!(!place.docked);
+            assert_eq!(notices_beside(&place), beside, "{client} {saved}");
+            // Either place gives a message more room than the smallest lane.
+            let lane = if beside {
+                client - place.panel.right()
+            } else {
+                place.panel.width - 2. * PANEL_PADDING
+            };
+            assert!(lane >= NOTICE_LANE);
         }
     }
 

@@ -112,6 +112,22 @@ impl Host {
             .collect()
     }
 
+    /// The same messages in the normal flow of a surface this wide.
+    pub(super) fn listed_file_notices(
+        &self,
+        p: Palette,
+        width: f32,
+        progress: Option<&'static str>,
+        window: &Window,
+    ) -> Vec<Stateful<Div>> {
+        self.file_messages(progress)
+            .map(|(id, message)| {
+                let named = self.file_notice.as_ref().filter(|_| id == "other-file");
+                status::listed_notice(window, p, id, message, named, width)
+            })
+            .collect()
+    }
+
     /// Build the document surface. The caller places the returned New control
     /// and File button.
     pub(super) fn document_frame(
@@ -248,7 +264,7 @@ impl Host {
             self.file_button(p, file, menu, chrome, cx)
                 .into_any_element()
         });
-        // A sheet shows the file messages beside itself and covers the rest.
+        // A sheet shows the file messages itself and covers the rest.
         let sheet = self.sheet_open();
         let file_notices = if sheet { Vec::new() } else { file_notices };
         let surface = in_pane(pane, body)

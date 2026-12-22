@@ -1,46 +1,33 @@
-//! Resizing the docked Files sidebar by pointer, keyboard and assistive
-//! technology. Design's placement limits every request. The saved width changes
-//! only when the visible edge moves or someone resets it.
+//! Resizing the Files sidebar by pointer, keyboard and assistive technology, as
+//! a dock or a sheet. Each step is measured from the visible edge and saved,
+//! even where the window cannot show it. Nothing else changes the saved width.
 use super::{Mode, SPLITTER, Sidebar, control_id};
 use crate::{Host, Palette, controls, surfaces};
 use gpui::{
     Context, Div, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    Role, Size, Stateful, Window,
+    Point, Role, Size, Stateful, Window,
     accesskit::{Action, Orientation},
     canvas, div, fill,
     prelude::*,
     px,
 };
-use pell_design::{
-    appearance::SurfaceRole,
-    placement::{
-        EDGE,
-        panels::{Bounds, MIN_WIDTH, PREFERRED_WIDTH},
-        sidebar::{Limits, limits},
-    },
+use pell_design::placement::{
+    browser::{self, DEFAULT_WIDTH, Limits, Placement, RESIZE_STEP},
+    panels::MIN_WIDTH,
 };
 use pell_views::presentation::files::labels as text;
 
-/// The pointer target. Only a sliver is inside the panel, which leaves a gap
-/// before the list's scroll bar.
-const HIT_WIDTH: f32 = 8.;
-const HIT_INSIDE: f32 = 1.;
-const STEP: f32 = 16.;
+const GROUP: &str = "files-splitter";
+/// The line under a pointer. Keyboard focus paints it at full strength.
+const HOVER_OPACITY: f32 = 0.65;
 
-fn hit_area(edge: f32) -> Bounds {
-    let start = edge - HIT_INSIDE;
-    Bounds {
-        start,
-        end: start + HIT_WIDTH,
-    }
-}
-
-/// A pointer held on the splitter, with the window it was measured in.
+/// A pointer held on the edge, with the window it was measured in.
 pub(super) struct Drag {
+    /// Where the press began, and the width visible then.
     x: Pixels,
-    /// The saved width to keep until the edge moves, and again if it returns.
-    saved: f32,
-    limits: Limits,
+    width: f32,
+    /// The last position seen. Some platforms repeat it without any movement.
+    at: Point<Pixels>,
     viewport: Size<Pixels>,
     scale: f32,
 }
@@ -55,8 +42,8 @@ enum Change {
 impl Change {
     fn from_key(key: &str) -> Option<Self> {
         Some(match key {
-            "left" => Self::By(-STEP),
-            "right" => Self::By(STEP),
+            "left" => Self::By(-RESIZE_STEP),
+            "right" => Self::By(RESIZE_STEP),
             "home" => Self::To(MIN_WIDTH),
             "end" => Self::To(f32::MAX),
             "enter" => Self::Reset,
@@ -66,34 +53,58 @@ impl Change {
 }
 
 impl Sidebar {
-    /// The visible dock's width and room to resize.
+    /// The visible width and the widest this window can show.
     pub(super) fn limits(&self, client: f32) -> Option<Limits> {
-        limits(client, self.width).filter(|_| self.mode() == Mode::Dock)
+        (self.mode() != Mode::Hidden).then(|| browser::limits(client, self.width))
     }
 
     pub(super) fn resizing(&self) -> bool {
         self.drag.is_some()
     }
 
-    fn start_drag(&mut self, x: Pixels, viewport: Size<Pixels>, scale: f32) -> bool {
-        self.drag = self.limits(viewport.width.into()).map(|limits| Drag {
-            x,
-            saved: self.width,
-            limits,
+    /// Begin a drag, or restore the default width on the second press of a
+    /// double click. Return whether anything changed.
+    fn press_edge(
+        &mut self,
+        at: Point<Pixels>,
+        clicks: usize,
+        viewport: Size<Pixels>,
+        scale: f32,
+    ) -> bool {
+        let client = viewport.width.into();
+        if clicks == 2 {
+            return self.resize(Change::Reset, client);
+        }
+        self.drag = self.limits(client).map(|limits| Drag {
+            x: at.x,
+            width: limits.width,
+            at,
             viewport,
             scale,
         });
         self.resizing()
     }
 
-    /// Follow the pointer. Return whether the saved width changed.
-    fn drag_to(&mut self, x: Pixels) -> bool {
-        let Some(drag) = &self.drag else {
+    /// Follow the pointer. Return whether the saved width changed. Any real
+    /// movement saves, so moving along the edge keeps the width on screen.
+    fn drag_to(&mut self, at: Point<Pixels>) -> bool {
+        let Some(drag) = &mut self.drag else {
             return false;
         };
-        let requested = drag.limits.width + f32::from(x - drag.x);
-        let width = drag.limits.request(requested).unwrap_or(drag.saved);
-        std::mem::replace(&mut self.width, width) != width
+        if drag.at == at {
+            return false;
+        }
+        drag.at = at;
+        let requested = drag.width + f32::from(at.x - drag.x);
+        self.save_width(requested)
+    }
+
+    fn save_width(&mut self, requested: f32) -> bool {
+        let Some(width) = browser::resize(self.width, requested) else {
+            return false;
+        };
+        self.width = width;
+        true
     }
 
     /// Stop following the pointer and keep the last width.
@@ -115,12 +126,11 @@ impl Sidebar {
         let Some(limits) = self.limits(client) else {
             return false;
         };
-        let width = match change {
-            Change::By(delta) => limits.request(limits.width + delta),
-            Change::To(width) => limits.request(width),
-            Change::Reset => Some(PREFERRED_WIDTH),
-        };
-        width.is_some_and(|width| std::mem::replace(&mut self.width, width) != width)
+        self.save_width(match change {
+            Change::By(delta) => limits.width + delta,
+            Change::To(width) => width,
+            Change::Reset => DEFAULT_WIDTH,
+        })
     }
 }
 
@@ -139,11 +149,28 @@ impl Host {
         ended
     }
 
+    /// Escape ends a drag before it can clear the filter or close a sheet.
+    pub(super) fn escape_sidebar_drag(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let ended = event.keystroke.key == "escape" && self.end_sidebar_drag(cx);
+        if ended {
+            window.prevent_default();
+            cx.stop_propagation();
+        }
+        ended
+    }
+
     fn resize_sidebar(&mut self, change: Change, window: &Window, cx: &mut Context<Self>) {
-        self.tab_navigation = true;
-        self.sidebar
-            .resize(change, window.viewport_size().width.into());
-        cx.notify();
+        self.end_sidebar_drag(cx);
+        let cued = std::mem::replace(&mut self.tab_navigation, true);
+        let client = window.viewport_size().width.into();
+        if self.sidebar.resize(change, client) || !cued {
+            cx.notify();
+        }
     }
 
     /// Handle a resize key on the focused splitter. Other keys move through the
@@ -167,29 +194,31 @@ impl Host {
         true
     }
 
-    /// An unpainted strip over the dock's edge. A pointer press leaves focus
+    /// The strip centered on the panel's edge. A pointer press leaves focus
     /// where it was. The platform may finish a composition before the press
     /// arrives. The drag leaves that text, or a mark that survives, alone.
+    /// The caller adds the sidebar's keys unless an ancestor has them.
     pub(super) fn sidebar_splitter(
         &mut self,
-        limits: Limits,
-        edge: f32,
-        top: Pixels,
+        place: &Placement,
         p: Palette,
+        window: &Window,
         cx: &Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> Option<Stateful<Div>> {
+        let limits = self.sidebar.limits(window.viewport_size().width.into())?;
         let epoch = self.sidebar.epoch();
         let focus = self.button_focus(control_id(SPLITTER), cx).clone();
         let destination = focus.clone();
         let host = cx.weak_entity();
-        let hit = hit_area(edge);
+        let area = place.splitter;
         let strip = div()
             .id("files-splitter")
+            .group(GROUP)
             .absolute()
-            .left(px(hit.start))
-            .top(top)
-            .bottom(px(EDGE))
-            .w(px(hit.width()))
+            .left(px(area.left))
+            .top(px(area.top))
+            .w(px(area.width))
+            .h(px(area.height))
             .occlude()
             .cursor_col_resize()
             .track_focus(&focus)
@@ -200,7 +229,7 @@ impl Host {
             .aria_numeric_value(f64::from(limits.width))
             .aria_min_numeric_value(f64::from(MIN_WIDTH))
             .aria_max_numeric_value(f64::from(limits.max))
-            .aria_numeric_value_step(f64::from(STEP));
+            .aria_numeric_value_step(f64::from(RESIZE_STEP));
         let strip = controls::pointer_focus(strip, cx)
             .capture_any_mouse_down(
                 cx.listener(move |host, event: &MouseDownEvent, window, cx| {
@@ -212,14 +241,13 @@ impl Host {
                         host.modal_press = None;
                         let viewport = window.viewport_size();
                         let scale = window.scale_factor();
-                        if host.sidebar.start_drag(event.position.x, viewport, scale) {
+                        let (at, clicks) = (event.position, event.click_count);
+                        if host.sidebar.press_edge(at, clicks, viewport, scale) {
                             cx.notify();
                         }
                     }
                 }),
             )
-            .capture_key_down(cx.listener(Self::sidebar_key))
-            .capture_key_up(cx.listener(Self::sidebar_key_up))
             .on_a11y_action(Action::Focus, move |_, window, cx| {
                 let _ = host.update(cx, |host, cx| {
                     if host.sidebar_current(epoch) {
@@ -229,23 +257,39 @@ impl Host {
                     }
                 });
             });
-        let strip = [(Action::Decrement, -STEP), (Action::Increment, STEP)]
-            .into_iter()
-            .fold(strip, |strip, (action, delta)| {
-                let host = cx.weak_entity();
-                strip.on_a11y_action(action, move |_, window, cx| {
-                    let _ = host.update(cx, |host, cx| {
-                        if host.sidebar_current(epoch) {
-                            host.resize_sidebar(Change::By(delta), window, cx);
-                        }
-                    });
-                })
-            });
-        // One line along the straight part of the panel's edge. An outline of the
-        // whole target would crowd the scroll bar.
+        let strip = [
+            (Action::Decrement, -RESIZE_STEP),
+            (Action::Increment, RESIZE_STEP),
+        ]
+        .into_iter()
+        .fold(strip, |strip, (action, delta)| {
+            let host = cx.weak_entity();
+            strip.on_a11y_action(action, move |_, window, cx| {
+                let _ = host.update(cx, |host, cx| {
+                    if host.sidebar_current(epoch) {
+                        host.resize_sidebar(Change::By(delta), window, cx);
+                    }
+                });
+            })
+        });
+        // One line down the middle of the strip, on the panel's edge.
         let stroke = p.theme.focus_ring().stroke;
-        let corner = surfaces::recipe(p, SurfaceRole::Space).geometry.radius;
-        strip.when(self.tab_navigation, |el| {
+        let inset = (area.width - stroke.width) / 2.;
+        let hover = div()
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left(px(inset))
+            .w(px(stroke.width))
+            .bg(surfaces::color(stroke.color))
+            // The pointer can run ahead of the edge during a drag.
+            .opacity(if self.sidebar.resizing() {
+                HOVER_OPACITY
+            } else {
+                0.
+            })
+            .group_hover(GROUP, |line| line.opacity(HOVER_OPACITY));
+        let strip = strip.child(hover).when(self.tab_navigation, |el| {
             el.child(
                 canvas(
                     |_, _, _| (),
@@ -256,12 +300,13 @@ impl Host {
                     },
                 )
                 .absolute()
-                .left_0()
-                .w(px(stroke.width))
-                .top(px(corner))
-                .bottom(px(corner)),
+                .top_0()
+                .bottom_0()
+                .left(px(inset))
+                .w(px(stroke.width)),
             )
-        })
+        });
+        Some(strip)
     }
 
     /// Follow a drag anywhere in the window until a release, Escape or another
@@ -301,10 +346,7 @@ impl Host {
         .absolute()
         .size_0();
         root.capture_key_down(cx.listener(|host, event: &KeyDownEvent, window, cx| {
-            if event.keystroke.key == "escape" && host.end_sidebar_drag(cx) {
-                window.prevent_default();
-                cx.stop_propagation();
-            }
+            host.escape_sidebar_drag(event, window, cx);
         }))
         .child(pointer)
         // Keep the resize cursor when the pointer runs ahead of the edge.
@@ -333,7 +375,7 @@ impl Host {
         let stale = self
             .sidebar
             .check_drag(window.viewport_size(), window.scale_factor());
-        if stale || self.sidebar.drag_to(event.position.x) {
+        if stale || self.sidebar.drag_to(event.position) {
             cx.notify();
         }
     }
@@ -342,86 +384,131 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::size;
-    use pell_design::placement::{panels::MAX_WIDTH, sidebar::place};
+    use gpui::{point, size};
+    use pell_design::placement::{browser::PANEL_PADDING, panels::MAX_WIDTH};
     use pell_views::presentation::{Presenter, SourceChange, SourceCommand, SourceInput};
 
     fn window(width: f32) -> Size<Pixels> {
         size(px(width), px(720.))
     }
 
-    fn dock(client: f32, saved: f32) -> Sidebar {
+    /// Files open in the form this window has room for.
+    fn open(client: f32, saved: f32) -> Sidebar {
         let mut sidebar = Sidebar {
             width: saved,
             ..Sidebar::default()
         };
-        sidebar.settle(place(client, saved).docked, false);
+        let docked = sidebar.place(window(client), px(0.)).docked;
+        sidebar.settle(docked, false);
         sidebar.show(true);
         sidebar
     }
 
+    fn at(x: f32) -> Point<Pixels> {
+        point(px(x), px(200.))
+    }
+
     fn drag(client: f32, saved: f32) -> Sidebar {
-        let mut sidebar = dock(client, saved);
-        assert!(sidebar.start_drag(px(300.), window(client), 1.));
+        let mut sidebar = open(client, saved);
+        assert!(sidebar.press_edge(at(300.), 1, window(client), 1.));
         sidebar
     }
 
-    #[test]
-    fn the_splitter_and_its_focus_line_stay_clear_of_the_scroll_bar() {
-        use crate::viewport;
-        use gpui::{Bounds, point};
-        use pell_design::appearance::Theme;
-        let theme = Theme::default();
-        let inset = theme.surface(SurfaceRole::Space).geometry.inset;
-        for client in [735., 1080.] {
-            for saved in [MIN_WIDTH, PREFERRED_WIDTH, MAX_WIDTH] {
-                let panel = place(client, saved).panel;
-                let list = Bounds::from_corners(
-                    point(px(panel.start + inset), px(100.)),
-                    point(px(panel.end - inset), px(400.)),
-                );
-                let bar = viewport::list_track(list);
-                let hit = hit_area(panel.end);
-                // Rows keep the full width, then the bar, a gap and the target.
-                assert_eq!(bar.left(), list.right());
-                assert_eq!(px(hit.start) - bar.right(), px(1.));
-                assert_eq!(hit.width(), 8.);
-                assert_eq!((hit.start, hit.end), (panel.end - 1., panel.end + 7.));
-            }
-        }
-        // The focus line begins with the target and centers on the edge.
-        assert_eq!(theme.focus_ring().stroke.width, 2. * HIT_INSIDE);
+    fn visible(sidebar: &Sidebar, client: f32) -> Option<f32> {
+        sidebar.limits(client).map(|limits| limits.width)
     }
 
     #[test]
-    fn a_press_that_moves_nothing_keeps_a_wider_saved_width() {
-        // At 735 the dock shows 295 of the saved 420.
-        let mut sidebar = drag(735., MAX_WIDTH);
-        assert!(!sidebar.drag_to(px(300.)));
-        assert!(!sidebar.drag_to(px(360.)));
-        assert_eq!(sidebar.width, MAX_WIDTH);
-        assert!(sidebar.drag_to(px(280.)));
-        assert_eq!(sidebar.width, 275.);
-        assert!(sidebar.drag_to(px(0.)));
-        assert_eq!(sidebar.width, MIN_WIDTH);
-        // Returning to the start leaves the choice as it was.
-        assert!(sidebar.drag_to(px(300.)));
-        assert_eq!(sidebar.width, MAX_WIDTH);
-        assert!(sidebar.end_drag());
-        assert_eq!(sidebar.width, MAX_WIDTH);
+    fn the_edge_stays_clear_of_the_scroll_bar_in_both_forms() {
+        use crate::viewport;
+        use gpui::Bounds;
+        for client in [430., 735., 1080.] {
+            for saved in [MIN_WIDTH, DEFAULT_WIDTH, MAX_WIDTH] {
+                let sidebar = open(client, saved);
+                let place = sidebar.place(window(client), px(0.));
+                let (panel, edge) = (place.panel, place.splitter);
+                let list = Bounds::from_corners(
+                    point(px(panel.left + PANEL_PADDING), px(100.)),
+                    point(px(panel.right() - PANEL_PADDING), px(400.)),
+                );
+                let bar = viewport::list_track(list);
+                assert!(bar.right() < px(edge.left));
+                // The visible width, the panel and the target share one edge.
+                assert_eq!(visible(&sidebar, client), Some(panel.right()));
+                assert_eq!(edge.left + edge.width / 2., panel.right());
+            }
+        }
+    }
+
+    #[test]
+    fn a_press_without_movement_keeps_a_wider_saved_width() {
+        // The dock shows 330 of the saved 420, and the sheet 365.
+        for (client, shown) in [(735., 330.), (430., 365.)] {
+            let mut sidebar = drag(client, MAX_WIDTH);
+            assert_eq!(visible(&sidebar, client), Some(shown));
+            // Some platforms report the press position again as a move.
+            assert!(!sidebar.drag_to(at(300.)));
+            assert!(sidebar.end_drag());
+            assert_eq!(sidebar.width, MAX_WIDTH);
+        }
+    }
+
+    #[test]
+    fn a_drag_starts_at_the_visible_edge_and_saves_what_it_asks_for() {
+        for (client, shown) in [(735., 330.), (430., 365.)] {
+            let mut sidebar = drag(client, MAX_WIDTH);
+            // Moving along the edge asks for the width on screen.
+            assert!(sidebar.drag_to(point(px(300.), px(240.))));
+            assert_eq!(sidebar.width, shown);
+            // The edge cannot follow, but a wider window will show this.
+            assert!(sidebar.drag_to(at(312.)));
+            assert_eq!(sidebar.width, shown + 12.);
+            assert_eq!(visible(&sidebar, client), Some(shown));
+            assert_eq!(visible(&sidebar, 1080.), Some(shown + 12.));
+            assert!(sidebar.drag_to(at(280.)));
+            assert_eq!(visible(&sidebar, client), Some(shown - 20.));
+            assert!(sidebar.drag_to(at(0.)));
+            assert!(!sidebar.drag_to(at(-40.)), "already at the minimum");
+            assert_eq!(sidebar.width, MIN_WIDTH);
+        }
+    }
+
+    #[test]
+    fn a_double_click_restores_the_default_without_starting_a_drag() {
+        for client in [430., 735., 1080.] {
+            let mut sidebar = open(client, MAX_WIDTH);
+            let mut press = |clicks| sidebar.press_edge(at(300.), clicks, window(client), 1.);
+            assert!(press(1));
+            assert!(press(2));
+            assert!(!press(2), "nothing left to restore");
+            assert_eq!(sidebar.width, DEFAULT_WIDTH);
+            assert!(!sidebar.resizing());
+            assert!(!sidebar.drag_to(at(340.)));
+            // A third press is an ordinary one.
+            assert!(sidebar.press_edge(at(300.), 3, window(client), 1.));
+            assert!(sidebar.resizing());
+        }
+        let mut hidden = Sidebar {
+            width: MAX_WIDTH,
+            ..Sidebar::default()
+        };
+        for clicks in [1, 2] {
+            assert!(!hidden.press_edge(at(300.), clicks, window(1080.), 1.));
+        }
+        assert_eq!(hidden.width, MAX_WIDTH);
     }
 
     #[test]
     fn an_ended_drag_keeps_its_last_width_and_ignores_later_moves() {
-        let mut sidebar = drag(1080., PREFERRED_WIDTH);
-        assert!(sidebar.drag_to(px(340.)));
+        let mut sidebar = drag(1080., DEFAULT_WIDTH);
+        assert!(sidebar.drag_to(at(340.)));
         assert!(sidebar.end_drag());
-        assert!(!sidebar.drag_to(px(400.)));
+        assert!(!sidebar.drag_to(at(400.)));
         assert!(
             !sidebar.end_drag(),
             "a later Escape belongs to the document"
         );
-        assert_eq!(sidebar.width, 292.);
+        assert_eq!(sidebar.width, 314.);
     }
 
     #[test]
@@ -431,11 +518,11 @@ mod tests {
             ..window(1080.)
         };
         for (viewport, scale) in [(window(1079.), 1.), (resized, 1.), (window(1080.), 1.5)] {
-            let mut sidebar = drag(1080., PREFERRED_WIDTH);
+            let mut sidebar = drag(1080., DEFAULT_WIDTH);
             assert!(!sidebar.check_drag(window(1080.), 1.));
             assert!(sidebar.check_drag(viewport, scale));
-            assert!(!sidebar.drag_to(px(400.)));
-            assert_eq!(sidebar.width, PREFERRED_WIDTH);
+            assert!(!sidebar.drag_to(at(400.)));
+            assert_eq!(sidebar.width, DEFAULT_WIDTH);
         }
         let forms: [fn(&mut Sidebar); 3] = [
             |sidebar| sidebar.close(),
@@ -443,13 +530,20 @@ mod tests {
             |sidebar| assert!(sidebar.settle(false, true)),
         ];
         for change in forms {
-            let mut sidebar = drag(1080., PREFERRED_WIDTH);
+            let mut sidebar = drag(1080., DEFAULT_WIDTH);
             change(&mut sidebar);
             assert!(!sidebar.resizing());
-            // Neither a hidden sidebar nor a sheet can be resized.
-            assert!(!sidebar.start_drag(px(300.), window(1080.), 1.));
-            assert!(!sidebar.resize(Change::By(STEP), 1080.));
+            assert!(!sidebar.drag_to(at(400.)));
+            assert_eq!(sidebar.width, DEFAULT_WIDTH);
+            // Only a hidden sidebar has no edge to press or move.
+            let hidden = sidebar.mode() == Mode::Hidden;
+            assert_eq!(sidebar.press_edge(at(300.), 1, window(700.), 1.), !hidden);
+            assert_eq!(sidebar.resize(Change::By(RESIZE_STEP), 700.), !hidden);
         }
+        // Closing the sheet ends its drag too.
+        let mut sheet = drag(430., DEFAULT_WIDTH);
+        assert!(sheet.dismiss_sheet());
+        assert!(!sheet.resizing());
     }
 
     fn input(presenter: &Presenter) -> SourceInput {
@@ -466,15 +560,15 @@ mod tests {
             assert_eq!(after.change_from(&before), SourceChange::Unchanged);
             assert_eq!(input(presenter).text, text);
         };
-        let mut sidebar = dock(1080., PREFERRED_WIDTH);
+        let mut sidebar = open(1080., DEFAULT_WIDTH);
         check();
         sidebar.close();
         check();
         sidebar.show(true);
-        assert!(sidebar.start_drag(px(300.), window(1080.), 1.));
+        assert!(sidebar.press_edge(at(300.), 1, window(1080.), 1.));
         check();
         for x in [340., 280.] {
-            assert!(sidebar.drag_to(px(x)));
+            assert!(sidebar.drag_to(at(x)));
             check();
         }
         assert!(sidebar.end_drag());
@@ -530,44 +624,56 @@ mod tests {
 
     #[test]
     fn keys_step_reach_the_limits_and_reset() {
-        let mut sidebar = dock(735., PREFERRED_WIDTH);
-        let mut press = |key| {
-            let change = Change::from_key(key).expect("resize key");
-            (sidebar.resize(change, 735.), sidebar.width)
-        };
-        assert_eq!(press("right"), (true, 268.));
-        assert_eq!(press("left"), (true, 252.));
-        assert_eq!(press("home"), (true, MIN_WIDTH));
-        assert_eq!(press("left"), (false, MIN_WIDTH));
-        assert_eq!(press("end"), (true, 295.));
-        assert_eq!(press("right"), (false, 295.));
-        assert_eq!(press("enter"), (true, PREFERRED_WIDTH));
+        for client in [735., 430.] {
+            let mut sidebar = open(client, DEFAULT_WIDTH);
+            let mut press = |key| {
+                let change = Change::from_key(key).expect("resize key");
+                (sidebar.resize(change, client), sidebar.width)
+            };
+            assert_eq!(press("right"), (true, 286.));
+            assert_eq!(press("left"), (true, DEFAULT_WIDTH));
+            assert_eq!(press("home"), (true, MIN_WIDTH));
+            assert_eq!(press("left"), (false, MIN_WIDTH));
+            assert_eq!(press("end"), (true, MAX_WIDTH));
+            assert_eq!(press("end"), (false, MAX_WIDTH));
+            assert_eq!(press("enter"), (true, DEFAULT_WIDTH));
+            assert_eq!(press("enter"), (false, DEFAULT_WIDTH));
+        }
         for key in ["up", "down", "tab", "escape", "space"] {
             assert!(Change::from_key(key).is_none(), "{key}");
-        }
-
-        // A key that cannot move a narrowed dock keeps the wider choice.
-        let mut sidebar = dock(735., MAX_WIDTH);
-        for key in ["right", "end"] {
-            let change = Change::from_key(key).expect("resize key");
-            assert!(!sidebar.resize(change, 735.));
-            assert_eq!(sidebar.width, MAX_WIDTH);
         }
     }
 
     #[test]
-    fn a_resized_dock_survives_folding_and_the_sheet() {
-        let mut sidebar = dock(1080., PREFERRED_WIDTH);
-        assert!(sidebar.resize(Change::To(MAX_WIDTH), 1080.));
-        for client in [860., 859., 735., 734., 430., 734., 735., 859.] {
-            sidebar.settle(place(client, sidebar.width).docked, true);
-            assert_eq!(sidebar.width, MAX_WIDTH, "{client}");
+    fn a_key_steps_from_the_visible_edge_and_saves_the_request() {
+        for (client, shown) in [(735., 330.), (430., 365.)] {
+            let mut sidebar = open(client, MAX_WIDTH);
+            let right = Change::from_key("right").expect("resize key");
+            assert!(sidebar.resize(right, client));
+            assert_eq!(sidebar.width, shown + 12.);
+            assert_eq!(visible(&sidebar, client), Some(shown));
+            assert_eq!(visible(&sidebar, 1080.), Some(shown + 12.));
+            assert!(!sidebar.resize(right, client), "the same request again");
         }
-        sidebar.settle(true, false);
-        assert_eq!(sidebar.limits(735.).map(|limits| limits.width), Some(295.));
-        assert_eq!(
-            sidebar.limits(1080.).map(|limits| limits.width),
-            Some(MAX_WIDTH)
-        );
+    }
+
+    #[test]
+    fn a_saved_width_survives_folding_and_the_sheet() {
+        let mut sidebar = open(1080., DEFAULT_WIDTH);
+        assert!(sidebar.resize(Change::To(MAX_WIDTH), 1080.));
+        for (client, shown) in [
+            (825., 420.),
+            (824., 419.),
+            (735., 330.),
+            (734., 420.),
+            (430., 365.),
+            (735., 330.),
+            (1080., 420.),
+        ] {
+            let docked = sidebar.place(window(client), px(0.)).docked;
+            sidebar.settle(docked, true);
+            assert_eq!(visible(&sidebar, client), Some(shown), "{client}");
+            assert_eq!(sidebar.width, MAX_WIDTH);
+        }
     }
 }

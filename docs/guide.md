@@ -134,20 +134,22 @@ Showing or closing the sidebar with the pointer keeps you typing in the note.
 Opening the sheet moves you to its filter instead.
 If the window becomes too narrow while you are using the sidebar, it turns into
 a sheet. Otherwise it folds away and comes back when there is room. Messages
-about a changed file or failed save stay visible beside the sheet.
+about a changed file or failed save stay visible beside the sheet, or inside it
+when it leaves too little room.
 A file that finishes opening while you work in Files opens in the background.
 The sidebar does not browse folders.
 
-Drag the sidebar's right edge to make it between 210 and 420 pixels wide. The
-note keeps at least 430 pixels, so a small window can show less than you chose.
-Your width returns when there is room, and lasts until the window closes.
+Drag the right edge of the sidebar or sheet to choose where it ends, between 210
+and 420 pixels from the left of the window. Double-click the edge to restore the
+original width. A small window can show less than you chose. The rest returns
+when there is room, and your choice lasts until the window closes. Moving the
+edge in a small window makes a new choice, starting from the width you can see.
 Press Escape while dragging to stop at the current width. Switching to another
 app or resizing the window also stops it. Dragging keeps you typing in the note.
 
 From the keyboard, press Tab past **Open…** to reach the edge. Left and Right
-change the width in steps, Home and End go to the narrowest and widest, and
-Enter restores the original width. The sheet cannot be resized. In a very small
-window it stays narrow enough to leave room for messages.
+change the width in steps, Home and End choose the narrowest and widest, and
+Enter restores the original width.
 
 ## Decide whether a file can be edited
 

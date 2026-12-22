@@ -168,7 +168,7 @@ impl Host {
         let file_notices = self.file_notices(p, pane.width(), depth, progress, window, |bottom| {
             insets.clear_top(bottom.into());
         });
-        // A sheet shows the file messages beside itself and covers the rest.
+        // A sheet shows the file messages itself and covers the rest.
         let sheet = self.sheet_open();
         let file_notices = if sheet { Vec::new() } else { file_notices };
         let mount = |listing: Stateful<Div>| {

@@ -607,7 +607,59 @@ pub(super) fn notice_height(text: Pixels) -> Pixels {
     text + px(2. * ROW_PAD)
 }
 
+/// What fits on screen. Only a name is ever shortened.
+fn notice_text(
+    window: &Window,
+    message: &SharedString,
+    named: Option<&super::FileNotice>,
+    room: f32,
+) -> SharedString {
+    named.map_or_else(
+        || message.clone(),
+        |notice| {
+            notice.fit(room, |text| {
+                let run = window.text_style().to_run(text.len());
+                label_width(window, text.to_owned().into(), run)
+            })
+        },
+    )
+}
+
 /// Screen readers get the whole message, whatever fits on screen.
+fn notice_face(
+    p: Palette,
+    id: &'static str,
+    message: SharedString,
+    shown: SharedString,
+) -> Stateful<Div> {
+    status_shell(p)
+        .id(id)
+        .px(px(ROW_PAD))
+        .py(px(ROW_PAD))
+        .text_size(px(LABEL_SIZE))
+        .line_height(px(LINE_HEIGHT))
+        .whitespace_normal()
+        .role(Role::Status)
+        .aria_label(message)
+        .a11y_synthetic_children(|b| b.parent_node().set_live(gpui::accesskit::Live::Polite))
+        .child(gpui::Text::new_inaccessible(shown))
+}
+
+/// A file message that fills the width of the surface listing it.
+pub(super) fn listed_notice(
+    window: &Window,
+    p: Palette,
+    id: &'static str,
+    message: SharedString,
+    named: Option<&super::FileNotice>,
+    width: f32,
+) -> Stateful<Div> {
+    let room = (width - 2. * ROW_PAD - 3.).max(1.);
+    let shown = notice_text(window, &message, named, room);
+    notice_face(p, id, message, shown).flex_none().w_full()
+}
+
+/// A file message over the document pane, and where it ends.
 pub(super) fn file_notice(
     window: &Window,
     p: Palette,
@@ -618,34 +670,17 @@ pub(super) fn file_notice(
     pane_width: f32,
 ) -> (Pixels, Stateful<Div>) {
     let run = |text: &str| window.text_style().to_run(text.len());
-    let shown = named.map_or_else(
-        || message.clone(),
-        |notice| {
-            notice.fit(notice_room(pane_width), |text| {
-                label_width(window, text.to_owned().into(), run(text))
-            })
-        },
-    );
+    let shown = notice_text(window, &message, named, notice_room(pane_width));
     let available = (pane_width - 2. * CLEAR).max(1.);
     let width =
         (label_width(window, shown.clone(), run(&shown)) + 2. * ROW_PAD + 3.).min(available);
     let text_width = (width - 2. * ROW_PAD).max(1.);
     let height = notice_height(label_height(window, shown.clone(), run(&shown), text_width));
-    let warning = status_shell(p)
-        .id(id)
+    let warning = notice_face(p, id, message, shown)
         .absolute()
         .top(top)
         .right(px(CLEAR))
-        .w(px(width))
-        .px(px(ROW_PAD))
-        .py(px(ROW_PAD))
-        .text_size(px(LABEL_SIZE))
-        .line_height(px(LINE_HEIGHT))
-        .whitespace_normal()
-        .role(Role::Status)
-        .aria_label(message)
-        .a11y_synthetic_children(|b| b.parent_node().set_live(gpui::accesskit::Live::Polite))
-        .child(gpui::Text::new_inaccessible(shown));
+        .w(px(width));
     (top + height, warning)
 }
 
@@ -725,6 +760,33 @@ mod tests {
         stacked.apply_clearance(&mut insets);
         assert_eq!(insets.end, shell.bottom + shell.height + CLEAR);
         assert_eq!(insets.below, insets.end);
+    }
+
+    #[test]
+    fn the_narrowest_docked_pane_fits_every_lower_control() {
+        use placement::{browser, panels::MAX_WIDTH};
+        let pane = browser::place((735., 390.), 0., MAX_WIDTH).pane.width();
+        assert_eq!(pane, 405.);
+        let inside = |bounds: LowerBounds| {
+            bounds.left >= placement::EDGE - 0.01
+                && bounds.left + bounds.width <= pane - placement::EDGE + 0.01
+        };
+        // The row holds a notice such as "No recovery".
+        for selection in [None, Some(200.), Some(600.)] {
+            let layout = lower(pane, 88., selection, true, false);
+            let tools = layout.tools.expect("history");
+            let status = layout.status.expect("status");
+            assert!(!status.stacked);
+            assert_eq!(tools.left, (pane - HISTORY_WIDTH) / 2.);
+            assert!(inside(tools) && inside(status.shell));
+            assert!(tools.left + tools.width + 10. <= status.shell.left + 0.01);
+        }
+        // Inspection has wider tools, so a long notice goes above them.
+        let inspection = inspection_lower(pane, 169., 360.);
+        let tools = inspection.tools.expect("navigation");
+        let notice = inspection.status.expect("notice");
+        assert!(notice.stacked && inside(tools) && inside(notice.shell));
+        assert!(notice.shell.bottom >= tools.bottom + tools.height);
     }
 
     #[test]

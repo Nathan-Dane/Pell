@@ -93,9 +93,15 @@ finish the composition here too. The text should appear once, focus should stay
 in the note, and Escape during the drag should leave the text alone. If the
 composition continues, its candidate window should follow the text. Go down to
 210 px and check that the three list buttons stay on one row and the list does
-not jump. Press Escape, right-click, switch apps or release outside the window during a drag.
+not jump. Double-click the edge and check that it returns to 274 px from the left
+of the window. Repeat the drag and double click in the sheet at 430 × 390 px.
+Neither should close it, and Escape during a drag should only end the drag.
+Press Escape, right-click, switch apps or release outside the window during a drag.
 Later moves should do nothing. Choose 420 px, narrow the window to 735 px, then
 click the edge without moving it. Widen the window and check that 420 px returns.
+Narrow it again and press Right on the edge. It should stay at 330 px, then show
+342 px in a wider window. With the edge at 330 px, check that the header, history
+and status fit in the note without touching.
 At 210 px, also check that **New note** and **Open…** fit and that names have more
 room than folders. Point at long and duplicate names in all three lists and in
 the overflow menu. The tooltip should show the full name and path, and disappear
@@ -117,13 +123,15 @@ reader, check that each row reads its full path once, after its name.
 
 Fill a list past its height and scroll from end to end. The
 bar and edge lines should follow without moving rows or covering a focused row.
-Pressing the bar should not resize the sidebar or show the resize cursor. Tab to
-the edge and check that its focus line leaves the bar visible. Check the sidebar
-in light and dark, and hold a row down to check that its folder stays readable.
+Pressing the bar should not resize the sidebar or show the resize cursor. Point
+at the edge and Tab to it, and check that its line leaves the bar visible. Check
+the sidebar in light and dark, and hold a row down to check that its folder stays readable.
 
 Tab to the edge and try Left, Right, Home, End and Enter, also with a screen
-reader. Narrow the window below 735 px from there. Focus should move to the
-filter. At 430 px, a failed save should stay readable beside the sheet.
+reader. Narrow the window below 735 px from there. Focus should stay on the edge,
+and Tab should stay inside the sheet. At 430 × 390 px, a failed save should stay
+readable beside a sheet of the original width. Widen the sheet and check that the
+message moves inside it, above **New note** and **Open…**, without covering them.
 
 Press the document status at the lower right, then close its card with Escape
 and by pressing outside. The caret, selection and scroll position should not

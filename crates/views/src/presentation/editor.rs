@@ -130,7 +130,15 @@ impl Presenter {
     }
 }
 
+/// Warn once this many bytes or fewer remain before the edit limit.
+const NEAR_LIMIT: usize = EDITABLE_LIMIT / 16;
+
 impl EditorSession {
+    pub(super) fn near_limit(&self) -> bool {
+        let len = self.actions.document().content().len_bytes();
+        self.source_only() && self.limit().saturating_sub(len) <= NEAR_LIMIT
+    }
+
     pub fn is_untitled(&self) -> bool {
         matches!(self.origin, Origin::Untitled)
     }
@@ -391,18 +399,22 @@ impl Editor {
         Ok(outcome)
     }
 
-    pub fn status(&self, available: bool) -> &'static str {
-        self.pane.message.unwrap_or(
+    /// An ordinary note has nothing to report until it approaches the limit.
+    pub fn status(&self, available: bool) -> Option<&'static str> {
+        let near = self.session.near_limit();
+        self.pane.message.or_else(|| {
             if self.session.saved.is_some() || self.session.is_untitled() {
-                en::DRAFT_STATUS
+                near.then_some(en::NEAR_LIMIT)
+            } else if near {
+                Some(en::COPY_NEAR_LIMIT)
             } else if self.session.source_only() {
-                en::COPY_TITLE
+                Some(en::COPY_TITLE)
             } else if available {
-                en::SAMPLE
+                Some(en::SAMPLE)
             } else {
-                en::SOURCE_ONLY
-            },
-        )
+                Some(en::SOURCE_ONLY)
+            }
+        })
     }
 }
 

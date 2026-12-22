@@ -11,7 +11,7 @@ use pell_views::{
     },
     presentation::{
         CloseAnswer::{Cancel, Discard},
-        Inspection, Presenter, ReadError, SourceCommand, SourcePage, SourceSpan,
+        FileFacts, Inspection, Presenter, ReadError, SourceCommand, SourcePage, SourceSpan,
         files::{CheckedFiles, DiskVersion, Files, Opened, labels},
     },
 };
@@ -205,6 +205,158 @@ fn file_details_expose_saved_destination_and_modified_state() {
     assert_eq!(modified.destination_label(), path);
     assert_eq!(modified.state(), labels::UNSAVED_EDITS);
     assert!(modified.identity.title.contains(labels::MODIFIED));
+}
+
+fn values(facts: FileFacts) -> [String; 5] {
+    facts.map(|fact| fact.value)
+}
+
+/// Facts for one displayed page of a source with a CSV extension hint.
+fn page_facts(index: u64, spans: Vec<SourceSpan>, more: bool) -> [String; 5] {
+    let mut spans = Some(spans);
+    let mut i = Inspection::new(move |page| {
+        Ok(SourcePage {
+            offset: page * 8189,
+            more: page < index || more,
+            spans: if page == index {
+                spans.take().expect("one read")
+            } else {
+                vec![SourceSpan::Text("x".into())]
+            },
+            editable: None,
+        })
+    })
+    .with_extension_hint(Some("csv"));
+    for page in 0..=index {
+        let read = i.take_read().expect("page").execute();
+        assert!(i.deliver(read));
+        if page < index {
+            i.activate(i.present().navigation[1].activation.expect("next"));
+        }
+    }
+    values(i.file_facts())
+}
+
+#[test]
+fn file_facts_follow_committed_bytes_and_a_typed_bom() {
+    let mut p = Presenter::untitled();
+    let facts = p.file_facts().expect("blank note");
+    assert_eq!(
+        facts.each_ref().map(|fact| fact.label),
+        ["Format", "Encoding", "Size", "Edit limit", "Writing"]
+    );
+    assert_eq!(
+        values(facts),
+        [
+            "Plain text",
+            "UTF-8",
+            "0 bytes",
+            "131,072 bytes including any BOM",
+            "Use Save As to create a file.",
+        ]
+    );
+
+    p.insert_source(&p.source_input().expect("input"), None, "\u{feff}🌱")
+        .expect("type");
+    p.mark_source(&p.source_input().expect("input"), None, "日本", None)
+        .expect("preedit");
+    let [_, encoding, size, ..] = values(p.file_facts().expect("draft"));
+    assert_eq!(encoding, "UTF-8 with BOM");
+    assert_eq!(size, "7 bytes with unsaved edits");
+    assert!(Presenter::source_fixture().file_facts().is_none());
+}
+
+#[test]
+fn opened_file_facts_count_the_hidden_bom_and_keep_the_extension_hint() {
+    let files = Files {
+        inspect: |_| {
+            Inspection::new(|_| {
+                Ok(SourcePage {
+                    offset: 0,
+                    more: false,
+                    spans: vec![SourceSpan::Text("\u{feff}a,é".into())],
+                    editable: Some(("\u{feff}".as_bytes(), "a,é".into())),
+                })
+            })
+            .with_extension_hint(Some("csv"))
+        },
+        checked: CheckedFiles::Fixture(pell_actions::files::Fixture {
+            same_object: |_, _| Ok(false),
+            same_destination: |bound, path| Ok(bound == path),
+            probe: |_| Ok(DiskVersion::fixture("\u{feff}a,é", 0)),
+            create: |_, _| unreachable!(),
+            replace: |_, _, _| unreachable!(),
+        }),
+    };
+    let Some(Opened::Editable(p)) = files.open("table.csv".into()) else {
+        panic!("editable file");
+    };
+    assert_eq!(p.source_input().expect("body").text, "a,é");
+    assert_eq!(
+        values(p.file_facts().expect("opened")),
+        [
+            "Plain text · CSV by extension only",
+            "UTF-8 with BOM",
+            "7 bytes",
+            "131,072 bytes including any BOM",
+            "Save checks for changes on disk first.",
+        ]
+    );
+}
+
+#[test]
+fn inspection_facts_never_extend_one_page_to_the_whole_file() {
+    let text = || SourceSpan::Text("ab".into());
+    let raw = || SourceSpan::Raw(vec![0xff]);
+    for (index, spans, more, encoding, size, writing) in [
+        (0, vec![], false, "UTF-8", "0 bytes", "Read-only. Editing"),
+        (
+            0,
+            vec![text()],
+            false,
+            "UTF-8",
+            "2 bytes",
+            "Read-only. Editing",
+        ),
+        (
+            0,
+            vec![text(), raw()],
+            false,
+            "Not determined",
+            "3 bytes",
+            "Read-only. This page contains raw bytes.",
+        ),
+        (
+            0,
+            vec![text()],
+            true,
+            "Not determined",
+            "More than 2 bytes",
+            "Read-only. Editing",
+        ),
+        (
+            1,
+            vec![text()],
+            false,
+            "Not determined",
+            "8,191 bytes",
+            "Read-only. Editing",
+        ),
+    ] {
+        let facts = page_facts(index, spans, more);
+        assert_eq!(facts[0], "CSV by extension only");
+        assert_eq!(facts[1], encoding);
+        assert_eq!(facts[2], size);
+        assert!(facts[4].starts_with(writing), "{}", facts[4]);
+    }
+
+    let unread = Inspection::new(|_| Err(ReadError::Failed));
+    let [format, encoding, size, _, writing] = values(unread.file_facts());
+    assert_eq!(
+        [format, encoding, size].map(|v| v == "Not determined"),
+        [true; 3]
+    );
+    assert_eq!(writing, "Read-only.");
 }
 
 #[test]

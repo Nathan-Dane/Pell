@@ -1,4 +1,6 @@
-use super::{Action, Control, Intent, Presenter, State, en, files::FileDetails};
+use super::{
+    Action, Control, FileFacts, Intent, Presenter, State, en, file_facts, files::FileDetails,
+};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -63,6 +65,19 @@ fn ticket() -> u64 {
         .expect("inspection identifiers exhausted")
 }
 
+/// The offset just past the page, measured from its original bytes.
+fn page_end(page: &SourcePage) -> u64 {
+    let len: usize = page
+        .spans
+        .iter()
+        .map(|span| match span {
+            SourceSpan::Text(text) => text.len(),
+            SourceSpan::Raw(bytes) => bytes.len(),
+        })
+        .sum();
+    page.offset + len as u64
+}
+
 impl Inspection {
     pub fn from_path(path: PathBuf) -> Self {
         let source_path = std::path::absolute(&path).unwrap_or_else(|_| path.clone());
@@ -104,6 +119,54 @@ impl Inspection {
 
     pub fn file_details(&self) -> Option<FileDetails<'_>> {
         self.path.as_deref().map(FileDetails::inspection)
+    }
+
+    /// Describe the file from the current page. A partial read stays partial.
+    pub fn file_facts(&self) -> FileFacts {
+        use en::facts as labels;
+        let format = self
+            .extension_hint
+            .map_or_else(|| labels::UNKNOWN.into(), labels::extension_only);
+        let Some(Ok((page, copy))) = &self.result else {
+            return file_facts::facts(
+                format,
+                labels::UNKNOWN,
+                labels::UNKNOWN.into(),
+                labels::SOURCE,
+            );
+        };
+        let raw = page
+            .spans
+            .iter()
+            .any(|span| matches!(span, SourceSpan::Raw(_)));
+        let complete = self.index == 0 && !page.more;
+        // One page can prove the encoding only when it holds the whole file.
+        let encoding = if complete && !raw {
+            file_facts::utf8(matches!(page.spans.first(),
+                Some(SourceSpan::Text(text)) if text.starts_with('\u{feff}')))
+        } else {
+            labels::UNKNOWN
+        };
+        let end = page_end(page);
+        let size = if page.spans.is_empty() && !complete {
+            labels::UNKNOWN.into()
+        } else if page.more {
+            labels::more_than(end)
+        } else {
+            labels::size(end, false)
+        };
+        let writing = if copy.is_some() {
+            labels::SOURCE_COPY
+        } else if raw {
+            labels::SOURCE_RAW
+        } else {
+            labels::SOURCE_INCOMPLETE
+        };
+        file_facts::facts(format, encoding, size, writing)
+    }
+
+    pub(super) fn extension_hint(&self) -> Option<&'static str> {
+        self.extension_hint
     }
 
     pub fn with_extension_hint(mut self, hint: Option<&'static str>) -> Self {
@@ -190,17 +253,10 @@ impl Inspection {
                 if page.more {
                     next = self.index.checked_add(1);
                 }
-                let len = spans
-                    .iter()
-                    .map(|span| match span {
-                        SourceSpan::Text(text) => text.len(),
-                        SourceSpan::Raw(bytes) => bytes.len(),
-                    })
-                    .sum::<usize>();
                 let hint = self
                     .extension_hint
                     .filter(|_| spans.iter().all(|span| matches!(span, SourceSpan::Text(_))));
-                en::range(page.offset, page.offset + len as u64 - 1, hint)
+                en::range(page.offset, page_end(page) - 1, hint)
             }
         };
         let button = |id, label, target: Option<u64>| {

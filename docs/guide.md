@@ -17,7 +17,8 @@ closes the window.
 
 The **File** icon at the right shows the current name, folder and save state,
 followed by Save, Save As, **File details** and Close tab. Details shows the full
-path. Its dot marks unsaved edits, or a file that changed on disk in the
+path and [what Pell knows about the file](#check-file-details). A dot on the
+icon marks unsaved edits, or a file that changed on disk in the
 warning color. On Windows, File is hidden in full screen and when the system
 draws the title bar. Use **+** for Save, Save As and File details there. Back
 from the details opens the rest of the File menu.
@@ -43,7 +44,7 @@ original tab.
 heading. For example, type `## Packing list` at the start of a line, then
 choose that heading to jump back. This works on plain text too.
 
-**Recent** remembers paths in this window. **Recover drafts** lists open
+**Recent** remembers paths in this window. **Unsaved tabs** lists open
 tabs with unsaved changes. Neither restores discarded work after the app
 closes. If you see a prompt to discard changes, choose **Cancel** to return
 to the draft.
@@ -68,6 +69,21 @@ read-only tab first**, then open the file again. Choosing Open while the
 tab is still there takes you back to that tab without rereading the file.
 Length and modification checks cannot detect every change.
 
+### Check File details
+
+Choose **File**, then **File details**. Scroll with Page Up and Page Down.
+
+| Detail | What it reports |
+| --- | --- |
+| Format | Plain text for anything you can edit. A CSV or TSV hint comes from the extension only. After Save As with a different extension, reopen the file to refresh the hint. |
+| Encoding | UTF-8, and whether the text starts with a BOM. Shows Not determined unless the whole file was read as text. |
+| Size | UTF-8 bytes in the open text, including any BOM and unsaved edits. A read-only file shows More than until you reach its last page. |
+| Edit limit | The most bytes the editor accepts. |
+| Writing | Whether to use Save or Save As, or what keeps the file read-only. |
+
+Size counts committed text. It can differ from the file on disk while you
+have unsaved edits or after another program changes the file.
+
 ## Edit, select and count
 
 Undo reverses an edit. Redo restores it until you make a different edit.
@@ -78,10 +94,16 @@ Document counts sit at the lower right. Selecting text adds the selection's
 own counts above them and leaves the document counts in place. Counts can give
 way to other messages in a narrow window.
 
+**No recovery** means unsaved text is lost if Pell stops unexpectedly. A
+temporary copy also reminds you to use Save As. The status stays quiet about
+size until 8,192 bytes or fewer remain, then shows **Near 131,072 byte limit**.
+An edit that would pass the limit is refused and the reason appears there.
+
 A word is a run of non-whitespace characters. Character counts use Unicode
 scalar values, including whitespace. A CRLF line ending counts as two.
 A visible character can contain several scalars and take several UTF-8 bytes,
-so the character count cannot tell you how much space remains.
+so the character count cannot tell you how much space remains. Compare Size
+with Edit limit in [File details](#check-file-details).
 
 Copy and paste use plain text where the platform supports it. Cut removes
 the selection only after Pell verifies the clipboard contents. If an

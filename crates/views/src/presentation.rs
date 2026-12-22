@@ -4,6 +4,7 @@ mod close;
 pub mod desktop;
 mod editor;
 pub mod field;
+mod file_facts;
 pub mod files;
 pub(crate) mod gallery;
 mod input;
@@ -18,6 +19,7 @@ use super::{EditIntent, SAMPLE, en, task_marker};
 pub use clipboard::{ClipboardCommand, ClipboardReply, ClipboardRequest};
 pub use close::{CloseAnswer, CloseRequest};
 use editor::Editor;
+pub use file_facts::{FileFact, FileFacts};
 pub use gallery::Gallery;
 pub use gallery::appearance as gallery_appearance;
 pub use gallery::documents as gallery_documents;
@@ -112,6 +114,8 @@ pub struct Presentation {
     pub notice: Option<&'static str>,
     /// Whether the current status explains a refused action.
     pub status_is_refusal: bool,
+    /// Whether little room remains before edits are refused for size.
+    pub near_limit: bool,
     pub undo: Control,
     pub content: Content,
 }
@@ -120,11 +124,11 @@ pub enum Content {
     Note {
         lines: Vec<Line>,
         redo: Control,
-        status: &'static str,
+        status: Option<&'static str>,
     },
     Source {
         redo: Control,
-        status: &'static str,
+        status: Option<&'static str>,
     },
     Gallery {
         title: &'static str,
@@ -287,13 +291,16 @@ impl Presenter {
                     )),
                     identity: self.file_identity(),
                     status_is_refusal: editor.pane.message.is_some(),
-                    notice: Some(if editor.session.saved.is_some() {
-                        en::SAVED_NOTICE
-                    } else if editor.session.source_only() {
-                        en::COPY_NOTICE
-                    } else {
-                        en::SAMPLE_NOTICE
-                    }),
+                    near_limit: editor.session.near_limit(),
+                    notice: Some(
+                        if editor.session.saved.is_some() || editor.session.is_untitled() {
+                            en::SAVED_NOTICE
+                        } else if editor.session.source_only() {
+                            en::COPY_NOTICE
+                        } else {
+                            en::SAMPLE_NOTICE
+                        },
+                    ),
                     modes,
                     undo: history("undo", en::UNDO, HistoryCommand::Undo),
                     content: if editor.pane.in_source() {
@@ -385,7 +392,7 @@ mod tests {
         assert!(matches!(
             presenter.present().content,
             Content::Note {
-                status: en::CONFLICT,
+                status: Some(en::CONFLICT),
                 ..
             }
         ));

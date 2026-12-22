@@ -131,8 +131,8 @@ impl Host {
         let (lower, status_island) = status::layout(
             window,
             p,
-            [file_feedback.unwrap_or(status), notice],
-            file_feedback.is_some() || view.status_is_refusal,
+            (file_feedback.or(status), notice),
+            file_feedback.is_some() || view.status_is_refusal || view.near_limit,
             metrics,
             lines.is_none(),
             sheet_open,

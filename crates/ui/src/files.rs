@@ -438,7 +438,7 @@ impl Host {
         };
         let keyboard = self.tab_navigation;
         let description = match self.sessions.active() {
-            Screen::Example(p) => {
+            Some(Screen::Example(p)) => {
                 let mut description = self.file_state(p).to_owned();
                 if let Some(warning) = additional_warning(&description, p.disk_warning()) {
                     description.push_str(" · ");
@@ -457,7 +457,7 @@ impl Host {
                 }
                 Some(description)
             }
-            Screen::Inspection(_) => None,
+            Some(Screen::Inspection(_)) | None => None,
         };
         let warning = self.disk_warning().is_some();
         let hint = description.as_ref().map_or_else(
@@ -490,6 +490,12 @@ impl Host {
 
     pub(super) fn file_scope(&self) -> FileScope {
         self.file_lifecycle.scope()
+    }
+
+    /// What a file command would act on now.
+    pub(super) fn file_target(&self) -> Option<FileTarget> {
+        let source = self.sessions.file_source()?;
+        Some(source.target(self.file_scope()))
     }
 
     pub(super) fn file_in_flight(&self) -> bool {
@@ -543,7 +549,7 @@ impl Host {
     fn displayed_phase(&self) -> Option<&FilePhase> {
         self.sessions
             .writer()
-            .is_none_or(|id| id == self.sessions.active_id())
+            .is_none_or(|id| Some(id) == self.sessions.active_id())
             .then(|| self.file_lifecycle.phase())
     }
 
@@ -558,11 +564,9 @@ impl Host {
     }
 
     fn allows_file(&self, target: FileTarget, command: FileCommand) -> bool {
-        target.allows(
-            command,
-            self.sessions.active().file_source(),
-            self.file_scope(),
-        )
+        self.sessions
+            .file_source()
+            .is_some_and(|source| target.allows(command, source, self.file_scope()))
     }
 
     pub(super) fn open_menu(
@@ -590,7 +594,7 @@ impl Host {
             if !file_visible {
                 return;
             }
-            if matches!(self.sessions.active(), Screen::Inspection(_)) {
+            if matches!(self.sessions.active(), Some(Screen::Inspection(_))) {
                 if self.menu_details(menu).is_some()
                     && self.retire_for_file(target, FileCommand::New, window, cx)
                 {
@@ -599,14 +603,7 @@ impl Host {
                 return;
             }
         }
-        let Some(command) = menu
-            .commands(
-                target,
-                self.sessions.active().file_source(),
-                self.file_scope(),
-            )
-            .next()
-        else {
+        let Some(command) = self.panel_commands(menu, target).next() else {
             return;
         };
         if self.retire_for_file(target, command, window, cx) {
@@ -670,8 +667,9 @@ impl Host {
     fn panel_return_focus<'a>(&'a self, panel: &'a Panel, window: &Window) -> &'a FocusHandle {
         if panel.previous_was_file && !self.chrome(window).show_identity {
             let id = match self.sessions.active() {
-                Screen::Example(_) => ("new-note", 0),
-                Screen::Inspection(i) => i.new_note().id,
+                Some(Screen::Example(_)) => ("new-note", 0),
+                Some(Screen::Inspection(i)) => i.new_note().id,
+                None => return &self.focus,
             };
             self.buttons.get(&id).unwrap_or(&self.focus)
         } else {
@@ -702,7 +700,7 @@ impl Host {
                     host.focus_control(&focus, window, cx);
                 } else if let Some(more) = host.folded_focus(&focus) {
                     host.focus_control(&more, window, cx);
-                } else if let Screen::Example(presenter) = host.sessions.active() {
+                } else if let Some(Screen::Example(presenter)) = host.sessions.active() {
                     let view = presenter.present();
                     host.focus_document(&view, None, window, cx);
                 } else {
@@ -730,11 +728,9 @@ impl Host {
     }
 
     pub(super) fn pick_file(&mut self, save: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let target = self
-            .sessions
-            .active()
-            .file_source()
-            .target(self.file_scope());
+        let Some(target) = self.file_target() else {
+            return;
+        };
         let command = if save {
             FileCommand::SaveAs
         } else {
@@ -758,7 +754,7 @@ impl Host {
         }
         let command = save_command(
             command,
-            matches!(self.sessions.active(), Screen::Example(p) if p.can_save()),
+            matches!(self.sessions.active(), Some(Screen::Example(p)) if p.can_save()),
         );
         if !self.allows_file(target, command)
             || (self.file_lifecycle.review().is_some() && command != FileCommand::SaveAs)
@@ -797,10 +793,10 @@ impl Host {
                 if matches!(self.file_lifecycle.phase(), FilePhase::Failed { .. }) {
                     self.file_lifecycle.open_menu();
                 }
-                match self
-                    .file_lifecycle
-                    .start_save(self.sessions.active().file_source())
-                {
+                let Some(source) = self.sessions.file_source() else {
+                    return;
+                };
+                match self.file_lifecycle.start_save(source) {
                     Ok(job) => {
                         self.restore_file_invoker(window, cx);
                         self.spawn_file(job, files, window, cx);
@@ -835,8 +831,9 @@ impl Host {
             FileKind::Open
         };
         let Some(request) = self
-            .file_lifecycle
-            .start_picker(kind, self.sessions.active().file_source())
+            .sessions
+            .file_source()
+            .and_then(|source| self.file_lifecycle.start_picker(kind, source))
         else {
             self.cancel_panel(window, cx);
             if self.dialog.is_some() {
@@ -862,11 +859,17 @@ impl Host {
             let _ = host.update_in(cx, |host, window, cx| {
                 let was_picking = matches!(host.file_lifecycle.phase(), FilePhase::Picking(_));
                 let canceled = matches!(&selected, Ok(None));
-                let Some(picked) = host.file_lifecycle.picked(
-                    request,
-                    host.sessions.active().file_source(),
-                    selected,
-                ) else {
+                let Some(source) = host.sessions.file_source() else {
+                    // The document that asked is gone. Its picker must not
+                    // keep the window busy.
+                    if was_picking {
+                        host.file_lifecycle.dismiss();
+                        host.focus_screen(window, cx);
+                        cx.notify();
+                    }
+                    return;
+                };
+                let Some(picked) = host.file_lifecycle.picked(request, source, selected) else {
                     // A current cancellation unlocks the underlying decision.
                     // A superseded callback leaves the phase and focus alone.
                     if was_picking && !host.file_in_flight() {
@@ -1000,7 +1003,7 @@ impl Host {
     /// The source is unchanged. Native modality, preedit and work in the
     /// sidebar still keep focus.
     fn open_can_focus(&self, window: &Window, cx: &gpui::App) -> bool {
-        let composing = matches!(self.sessions.active(), Screen::Example(p)
+        let composing = matches!(self.sessions.active(), Some(Screen::Example(p))
             if p.source_capture().is_some_and(|input| input.is_marked()));
         !composing
             && !self.modal_open()
@@ -1029,7 +1032,7 @@ impl Host {
                     // The read continues without a modal. Return to the text.
                     self.modal_press = None;
                     if let Some(panel) = self.panel.take() {
-                        if matches!(self.sessions.active(), Screen::Example(_)) {
+                        if matches!(self.sessions.active(), Some(Screen::Example(_))) {
                             self.focus_editor(window, cx);
                         } else if self.sidebar_owns(&panel.previous, cx) {
                             // Focus left in Files would keep the result behind.
@@ -1067,7 +1070,7 @@ impl Host {
             return;
         };
         cx.notify();
-        if owner != self.sessions.active_id() {
+        if Some(owner) != self.sessions.active_id() {
             self.settle_parked_save(owner, result);
             return;
         }
@@ -1162,14 +1165,13 @@ impl Host {
         }
         let key = &event.keystroke;
         retire_press(&mut self.modal_press, event);
-        let target = self
-            .sessions
-            .active()
-            .file_source()
-            .target(self.file_scope());
+        let Some(target) = self.file_target() else {
+            return;
+        };
         let menu = panel.menu(window, self);
         if let Some(command) = super::new_note::file_shortcut(event) {
-            let authorized = matches!(self.sessions.active(), Screen::Example(p) if p.can_save());
+            let authorized =
+                matches!(self.sessions.active(), Some(Screen::Example(p)) if p.can_save());
             let command = save_command(command, authorized);
             if !panel.showing_destination
                 && !event.is_held
@@ -1231,16 +1233,16 @@ impl Host {
         cx.stop_propagation();
     }
 
-    fn panel_commands(
+    pub(super) fn panel_commands(
         &self,
         menu: FileMenu,
         target: FileTarget,
     ) -> impl Iterator<Item = FileCommand> {
-        menu.commands(
-            target,
-            self.sessions.active().file_source(),
-            self.file_scope(),
-        )
+        let scope = self.file_scope();
+        self.sessions
+            .file_source()
+            .into_iter()
+            .flat_map(move |source| menu.commands(target, source, scope))
     }
 
     fn panel_items(&self, menu: FileMenu, target: FileTarget) -> Vec<MenuItem> {
@@ -1254,14 +1256,11 @@ impl Host {
         if menu == FileMenu::Leading || self.dialog.is_some() {
             return None;
         }
-        match self.sessions.active() {
-            Screen::Example(p) => p.file_details(),
-            Screen::Inspection(i) => i.file_details(),
-        }
+        self.sessions.active()?.details()
     }
 
     fn file_facts(&self) -> Option<FileFacts> {
-        match self.sessions.active() {
+        match self.sessions.active()? {
             Screen::Example(p) => p.file_facts(),
             Screen::Inspection(i) => Some(i.file_facts()),
         }
@@ -1269,13 +1268,13 @@ impl Host {
 
     fn details_state(&self, details: &FileDetails<'_>) -> &'static str {
         match self.sessions.active() {
-            Screen::Example(p) => self.file_state(p),
-            Screen::Inspection(_) => details.state(),
+            Some(Screen::Example(p)) => self.file_state(p),
+            Some(Screen::Inspection(_)) | None => details.state(),
         }
     }
 
     pub(super) fn disk_warning(&self) -> Option<&'static str> {
-        match self.sessions.active() {
+        match self.sessions.active()? {
             Screen::Example(p) => p.disk_warning(),
             Screen::Inspection(_) => None,
         }
@@ -1323,11 +1322,9 @@ impl Host {
         let style = controls::MenuStyle::new(p, pell_platform::primary_pointer(window));
         let id = self.file_lifecycle.generation();
         let phase = self.file_lifecycle.phase();
-        let target = self
-            .sessions
-            .active()
-            .file_source()
-            .target(self.file_scope());
+        let Some(target) = self.file_target() else {
+            return div();
+        };
         let menu = panel.menu(window, self);
         let trailing = menu == FileMenu::File;
         let details = self.menu_details(menu);

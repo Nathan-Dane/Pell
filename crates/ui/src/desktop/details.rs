@@ -182,7 +182,7 @@ impl Host {
             .w(px(place.width))
             .max_h(px(place.max_height))
             .aria_keyshortcuts("Escape PageUp PageDown Home End");
-        let Screen::Example(presenter) = self.sessions.active() else {
+        let Some(Screen::Example(presenter)) = self.sessions.active() else {
             return card.children(rows);
         };
         let view = presenter.present();

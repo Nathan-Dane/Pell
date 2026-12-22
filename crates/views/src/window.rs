@@ -69,14 +69,18 @@ impl WindowSessions {
         }
     }
 
-    pub fn active(&self) -> &Screen {
+    pub fn active(&self) -> Option<&Screen> {
         self.workspace.active()
     }
-    pub fn active_mut(&mut self) -> &mut Screen {
+    pub fn active_mut(&mut self) -> Option<&mut Screen> {
         self.workspace.active_mut()
     }
-    pub fn active_id(&self) -> OpenId {
+    pub fn active_id(&self) -> Option<OpenId> {
         self.workspace.active_id()
+    }
+    /// File commands act on the active document. Without one there is no source.
+    pub fn file_source(&self) -> Option<FileSource<'_>> {
+        self.active().map(Screen::file_source)
     }
     pub fn active_index(&self) -> usize {
         self.workspace.active_index()
@@ -130,7 +134,9 @@ impl WindowSessions {
         self.workspace.add_background(screen)
     }
     pub fn replace_active(&mut self, screen: Screen) -> OpenId {
-        self.parked.remove(&self.active_id());
+        if let Some(id) = self.active_id() {
+            self.parked.remove(&id);
+        }
         self.workspace.replace_active(screen)
     }
 
@@ -170,7 +176,7 @@ impl WindowSessions {
             .is_some_and(|flow| flow.review().is_some())
     }
     pub fn take_review(&mut self, id: OpenId) -> Option<FileLifecycle> {
-        if self.active_id() != id {
+        if self.active_id() != Some(id) {
             return None;
         }
         self.parked
@@ -189,10 +195,9 @@ impl WindowSessions {
         self.workspace.cancel_close()
     }
     pub fn finish_close(&mut self) -> CloseStep {
-        let previous = self.active_id();
         let step = self.workspace.finish_close();
-        if matches!(step, CloseStep::Removed(_)) {
-            self.parked.remove(&previous);
+        if let CloseStep::Removed(id) = &step {
+            self.parked.remove(id);
         }
         step
     }

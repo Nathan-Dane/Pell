@@ -68,7 +68,7 @@ pub(super) fn navigate(session: &mut Inspection, intent: Intent) -> bool {
 
 impl Host {
     pub(super) fn schedule_read(&mut self, cx: &mut Context<Self>) {
-        let Screen::Inspection(session) = self.sessions.active_mut() else {
+        let Some(Screen::Inspection(session)) = self.sessions.active_mut() else {
             return;
         };
         let Some(effect) = session.take_read() else {
@@ -83,7 +83,7 @@ impl Host {
                 let Some(id) = host.sessions.deliver_page(ticket, response) else {
                     return;
                 };
-                if id == host.sessions.active_id() {
+                if Some(id) == host.sessions.active_id() {
                     host.scroll.set_offset(Default::default());
                     cx.notify();
                 } else {

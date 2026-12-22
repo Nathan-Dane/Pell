@@ -805,7 +805,7 @@ mod tests {
         presenter.select_source(&input, caret).expect("caret");
         let sessions = WindowSessions::new(Screen::Example(presenter));
         let state = |sessions: &WindowSessions| {
-            let Screen::Example(presenter) = sessions.active() else {
+            let Some(Screen::Example(presenter)) = sessions.active() else {
                 panic!("editor")
             };
             let input = presenter.source_input().expect("input");
@@ -813,7 +813,7 @@ mod tests {
             (
                 input.text.clone(),
                 capture.selection(),
-                sessions.active().dirty(),
+                sessions.active().is_some_and(Screen::dirty),
             )
         };
         let before = state(&sessions);
@@ -823,7 +823,7 @@ mod tests {
             sidebar.settle(step % 3 != 0, step % 2 == 0);
             sidebar.show(true);
             let items = sessions.items().map(|(id, screen)| (id, screen.details()));
-            list.replace(items, sessions.active_id());
+            list.replace(items, sessions.active_id().expect("active tab"));
             list.set_query(if step % 2 == 0 { "one" } else { "" });
             sidebar.close();
             assert_eq!(state(&sessions), before);

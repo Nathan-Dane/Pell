@@ -186,18 +186,18 @@ fn launch(
             editor: editor::Editor::new(window, cx),
             scroll: gpui::ScrollHandle::new(),
         };
-        if let Screen::Example(presenter) = host.sessions.active_mut()
+        if let Some(Screen::Example(presenter)) = host.sessions.active_mut()
             && let Some(decision) = pell_views::operations::Decision::at_launch(presenter)
         {
             // The supplied presenter may already be waiting to close.
             host.sessions.begin_window_close();
             host.show_confirmation(decision, window, cx);
-        } else if matches!(host.sessions.active(), Screen::Example(presenter) if presenter.source_capture().is_some())
+        } else if matches!(host.sessions.active(), Some(Screen::Example(presenter)) if presenter.source_capture().is_some())
         {
             host.focus_editor(window, cx);
         }
         host.tabs.pristine =
-            matches!(host.sessions.active(),Screen::Example(p) if p.destination().is_none());
+            matches!(host.sessions.active(), Some(Screen::Example(p)) if p.destination().is_none());
         host.remember_current();
         if let Some(path) = initial {
             host.start_open(path, window, cx);
@@ -310,7 +310,7 @@ impl Host {
                 self.folded_focus(&focused)
             }) {
                 window.focus(&focus, cx);
-            } else if let Screen::Example(presenter) = self.sessions.active()
+            } else if let Some(Screen::Example(presenter)) = self.sessions.active()
                 && presenter.is_editable()
             {
                 self.focus_document(&presenter.present(), None, window, cx);
@@ -519,7 +519,10 @@ impl Host {
         if self.review.is_some() {
             return (self.gallery_review(p, window, cx), p);
         }
-        let (body, p, controls) = self.screen_content(p, window, cx);
+        let Some((body, p, controls)) = self.screen_content(p, window, cx) else {
+            // No document, so nothing for a header, sidebar or menu to act on.
+            return (application("no-document", p).track_focus(&self.focus), p);
+        };
         // Decisions keep the header, and with it the title.
         let body = if self.files.is_some() {
             self.desktop_header(body, p, controls, window, cx)
@@ -559,8 +562,8 @@ impl Host {
         p: Palette,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> (Stateful<Div>, Palette, HeaderControls) {
-        let presenter = match self.sessions.active() {
+    ) -> Option<(Stateful<Div>, Palette, HeaderControls)> {
+        let presenter = match self.sessions.active()? {
             Screen::Example(presenter) => presenter,
             Screen::Inspection(session) => {
                 let chrome = self.chrome(window);
@@ -610,7 +613,7 @@ impl Host {
                     plus: Some(plus.into_any_element()),
                     file,
                 };
-                return (root, p, controls);
+                return Some((root, p, controls));
             }
         };
         let title = presenter
@@ -624,11 +627,11 @@ impl Host {
         let p = effective_palette(p, &view);
         if matches!(view.content, Content::Gallery { .. }) {
             let body = self.gallery_controls(p, view, window, cx);
-            return (body, p, HeaderControls::default());
+            return Some((body, p, HeaderControls::default()));
         }
         let (body, new, file) = self.document_frame(p, view, window, cx);
         let plus = new.map(|new| self.new_button(p, new, window, cx).into_any_element());
-        (body, p, HeaderControls { plus, file })
+        Some((body, p, HeaderControls { plus, file }))
     }
 }
 
@@ -652,7 +655,7 @@ impl Host {
             return;
         }
         if intent.is_inspection() {
-            let Screen::Inspection(session) = self.sessions.active_mut() else {
+            let Some(Screen::Inspection(session)) = self.sessions.active_mut() else {
                 return;
             };
             if let Some(presenter) = session.promote(intent) {
@@ -673,7 +676,7 @@ impl Host {
             return;
         }
         self.end_input(window, cx);
-        if let Screen::Example(presenter) = self.sessions.active_mut() {
+        if let Some(Screen::Example(presenter)) = self.sessions.active_mut() {
             let before = presenter.source_capture();
             presenter.activate(intent);
             if !presenter.is_editable() {

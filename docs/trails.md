@@ -33,7 +33,8 @@ history and viewport without accepting input meant for the previous tab.
 2. [Workspace](../crates/actions/src/workspace.rs) owns open items and sequences
    tab and window close. Run `cargo test -p pell-actions workspace::tests`
    for switch, close and cancellation, then `cargo test -p pell-actions --test workspace`
-   for Undo after a cancelled quit. The [desktop host](../crates/ui/src/desktop.rs)
+   for Undo after a cancelled quit. The active item is optional. Run
+   `cargo test -p pell-actions empty` for a workspace without one. The [desktop host](../crates/ui/src/desktop.rs)
    restores parked viewports and builds the header menus. Check active input retirement in [editor](../crates/ui/src/editor.rs).
 3. [Heading extraction](../crates/views/src/presentation/desktop.rs) returns
    UTF-8 byte offsets. Check `outline_keeps_native_newlines_and_utf8_offsets`
@@ -48,7 +49,8 @@ history and viewport without accepting input meant for the previous tab.
    before [native feedback](../crates/ui/src/files.rs). Run
    `cargo test -p pell-views --test save_lifecycle concurrent_open` for both
    reply orders, competing aliases, capacity and a save to a parked tab.
-   Use the same command with `workspace_` for refused writes and cancelled quit.
+   Use the same command with `workspace_` for refused writes, cancelled quit
+   and a failed save while the last tab closes.
 5. [Shell projections](../crates/views/src/presentation/shell.rs) qualify duplicate
    tab names and filter supplied listings. Run
    `cargo test -p pell-views --lib presentation::shell` for names and stale row targets.

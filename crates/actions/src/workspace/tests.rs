@@ -3,40 +3,109 @@ use super::*;
 #[test]
 fn background_add_preserves_mount_and_invalidates_an_older_close() {
     let mut workspace = Workspace::new("active");
-    let origin = workspace.active_id();
+    let origin = workspace.active_id().expect("active item");
     workspace.begin_tab_close();
     let incoming = workspace.add_background("incoming");
-    assert_eq!(workspace.active_id(), origin);
+    assert_eq!(workspace.active_id(), Some(origin));
     assert_eq!(workspace.finish_close(), CloseStep::Stale);
     assert!(workspace.activate(incoming));
-    assert_eq!(*workspace.active(), "incoming");
+    assert_eq!(workspace.active(), Some(&"incoming"));
 }
 
 #[test]
 fn tab_close_only_retires_its_target() {
     let mut w = Workspace::new("a");
-    let a = w.active_id();
+    let a = w.active_id().expect("active item");
     let b = w.add("b");
     let c = w.add("c");
     assert!(w.activate(b));
     w.begin_tab_close();
     assert_eq!(w.finish_close(), CloseStep::Removed(b));
-    assert_eq!(w.active_id(), c);
+    assert_eq!(w.active_id(), Some(c));
     assert_eq!(w.position(c), Some(1));
     assert!(!w.activate(b));
     w.begin_tab_close();
     assert_eq!(w.finish_close(), CloseStep::Removed(c));
-    assert_eq!(w.active_id(), a);
+    assert_eq!(w.active_id(), Some(a));
     w.begin_tab_close();
-    assert_eq!(w.finish_close(), CloseStep::Window);
-    assert_eq!(w.active(), &"a");
+    assert_eq!(w.finish_close(), CloseStep::Removed(a));
+    assert_eq!((w.count(), w.active_id(), w.active()), (0, None, None));
     assert_eq!(w.finish_close(), CloseStep::Stale);
+}
+
+/// A workspace whose only item has closed.
+fn emptied() -> Workspace<&'static str> {
+    let mut w = Workspace::new("closed");
+    let closed = w.active_id().expect("active item");
+    w.begin_tab_close();
+    assert_eq!(w.finish_close(), CloseStep::Removed(closed));
+    w
+}
+
+#[test]
+fn an_empty_workspace_has_no_tab_to_close_but_its_window_can() {
+    let mut w = emptied();
+    w.begin_tab_close();
+    assert_eq!(w.finish_close(), CloseStep::Stale);
+    w.begin_window_close(|_| panic!("nothing to review"));
+    assert_eq!(w.cancel_close(), None);
+    assert_eq!(w.finish_close(), CloseStep::Stale);
+    w.begin_window_close(|_| panic!("nothing to review"));
+    assert_eq!(w.finish_close(), CloseStep::Window);
+}
+
+#[test]
+fn the_first_item_in_an_empty_workspace_is_always_active() {
+    type Add = fn(&mut Workspace<&'static str>, &'static str) -> OpenId;
+    let adds: [Add; 3] = [
+        Workspace::add,
+        Workspace::add_background,
+        Workspace::replace_active,
+    ];
+    for add in adds {
+        let mut w = emptied();
+        w.begin_window_close(|_| true);
+        let first = add(&mut w, "first");
+        assert_eq!((w.active_id(), w.active()), (Some(first), Some(&"first")));
+        // A close that began while empty never reviewed this item.
+        assert_eq!(w.finish_close(), CloseStep::Stale);
+        w.add_background("second");
+        assert_eq!((w.count(), w.active_id()), (2, Some(first)));
+    }
+}
+
+#[test]
+fn work_begun_while_empty_never_claims_a_later_item() {
+    let mut w = emptied();
+    assert!(!w.reserve_write(1));
+    assert_eq!(w.writer(), None);
+    assert!(w.reserve_open(2));
+    assert_eq!(w.resolve_open(2, false), Some(true));
+    assert!(w.reserve_open(3));
+    w.add_background("first");
+    assert_eq!(w.resolve_open(3, false), Some(false));
+}
+
+#[test]
+fn the_last_item_can_close_after_a_cancelled_quit() {
+    let mut w = Workspace::new("only");
+    let only = w.active_id().expect("active item");
+    assert!(w.reserve_open(1));
+    w.begin_tab_close();
+    assert_eq!(w.finish_close(), CloseStep::Stale);
+    w.begin_window_close(|_| true);
+    assert_eq!(w.cancel_close(), Some(only));
+    w.begin_tab_close();
+    assert_eq!(w.finish_close(), CloseStep::Removed(only));
+    // The read abandoned by the quit still settles without an item.
+    assert_eq!(w.resolve_open(1, false), None);
+    assert_eq!(w.count(), 0);
 }
 
 #[test]
 fn replacement_and_unexpected_switch_invalidate_close() {
     let mut w = Workspace::new("a");
-    let first = w.active_id();
+    let first = w.active_id().expect("active item");
     let second = w.add("b");
     w.begin_tab_close();
     assert!(w.activate(first));
@@ -47,7 +116,7 @@ fn replacement_and_unexpected_switch_invalidate_close() {
     let replacement = w.replace_active("copy");
     assert_eq!(w.finish_close(), CloseStep::Stale);
     assert!(!w.activate(second));
-    assert_eq!(w.active_id(), replacement);
+    assert_eq!(w.active_id(), Some(replacement));
     w.begin_window_close(|_| true);
     assert_eq!(w.finish_close(), CloseStep::Review(first));
     assert!(w.activate(first));
@@ -57,7 +126,7 @@ fn replacement_and_unexpected_switch_invalidate_close() {
 #[test]
 fn generation_and_owner_must_both_match_before_settlement() {
     let mut w = Workspace::new("first");
-    let owner = w.active_id();
+    let owner = w.active_id().expect("active item");
     assert!(w.reserve_write(3));
     assert!(!w.reserve_open(4));
     assert!(!w.reserve_write(4));
@@ -67,7 +136,7 @@ fn generation_and_owner_must_both_match_before_settlement() {
     assert!(w.settle_write(4).is_none());
     assert_eq!(w.writer(), Some(owner));
     assert_eq!(w.settle_write(3), Some(owner));
-    assert_eq!(w.active_id(), next);
+    assert_eq!(w.active_id(), Some(next));
     assert!(w.settle_write(3).is_none());
 
     assert!(w.reserve_write(5));
@@ -75,7 +144,7 @@ fn generation_and_owner_must_both_match_before_settlement() {
     assert_eq!(w.settle_write(5), Some(next));
     assert!(w.position(next).is_none());
     assert_eq!(w.writer(), None);
-    assert_eq!(*w.active(), "replacement");
+    assert_eq!(w.active(), Some(&"replacement"));
 }
 
 #[test]
@@ -85,7 +154,7 @@ fn cancelled_quit_keeps_abandoned_slots_until_reply() {
         assert!(w.reserve_open(id));
     }
     w.begin_window_close(|_| true);
-    assert_eq!(w.cancel_close(), Some(w.active_id()));
+    assert_eq!(w.cancel_close(), w.active_id());
     assert!(!w.reserve_open(9));
     assert_eq!(w.resolve_open(1, false), None);
     assert!(w.reserve_open(9));
@@ -99,7 +168,7 @@ fn cancelled_quit_keeps_abandoned_slots_until_reply() {
 #[test]
 fn relocation_takes_the_target_place_and_keeps_the_active_item() {
     let mut w = Workspace::new("a");
-    let a = w.active_id();
+    let a = w.active_id().expect("active item");
     let b = w.add("b");
     let c = w.add("c");
     let d = w.add("d");
@@ -113,7 +182,7 @@ fn relocation_takes_the_target_place_and_keeps_the_active_item() {
     ] {
         assert!(w.relocate(id, target));
         assert_eq!(order(&w), expected);
-        assert_eq!((w.active_id(), *w.active()), (b, "b"));
+        assert_eq!((w.active_id(), w.active()), (Some(b), Some(&"b")));
     }
     assert!(!w.relocate(b, b));
     w.begin_tab_close();
@@ -125,7 +194,7 @@ fn relocation_takes_the_target_place_and_keeps_the_active_item() {
 #[test]
 fn relocation_waits_for_a_close_and_leaves_its_sequence_alone() {
     let mut w = Workspace::new("a");
-    let a = w.active_id();
+    let a = w.active_id().expect("active item");
     let b = w.add("b");
     w.begin_tab_close();
     assert!(!w.relocate(a, b));
@@ -143,7 +212,7 @@ fn relocation_waits_for_a_close_and_leaves_its_sequence_alone() {
 #[test]
 fn relocation_keeps_pending_jobs_with_their_owner() {
     let mut w = Workspace::new("a");
-    let a = w.active_id();
+    let a = w.active_id().expect("active item");
     let b = w.add("b");
     assert!(w.reserve_open(1));
     assert!(w.relocate(b, a));

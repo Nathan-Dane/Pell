@@ -365,10 +365,10 @@ Reading, sorting, filtering and releasing large listings all happen in jobs.
 
 One browser runs at most four storage jobs, and two for one picked path. A folder
 that is open between batches keeps its slot until it is finished or closed on a
-worker, so these numbers also bound its open folders. Two very large folders
-therefore finish before a third under the same root starts. Picking a stalled path
-again shares its two slots and leaves room for another location. Only equal paths
-share them. Different folders on one stalled volume count separately and can fill
+worker, so these numbers also bound its open folders. While two very large folders
+load, a third under the same root waits until either frees its slot. Picking a
+stalled path again shares its two slots and leaves room for another location. Only
+equal paths share them. Different folders on one stalled volume count separately and can fill
 all four, because asking which volume holds a path can block as well. The limits
 apply to each window, not to the process.
 
@@ -381,8 +381,13 @@ failed refresh keeps the rows it meant to replace. `FolderState` reports either.
 
 A row's key survives sorting, collapsing and a refresh that finds the same native
 name and kind. Keys are unique in the process and are never reused. A `Target` is
-refused once its location was left, its entry is gone or its row is hidden. Focus
-moves to a nearby row if its own row disappears. Selection does not move. The
+refused while its row is hidden or another location is shown. It works again once
+the same entry is displayed, for example after Back or expanding its folder. An entry that is gone stays
+refused. `mark_open` is the exception. It also accepts a known entry that is hidden
+or belongs to an earlier location still in the history, because a checked Open can
+finish after the window has moved on.
+
+Focus moves to a nearby row if its own row disappears. Selection does not move. The
 document opened from a row is recorded separately from both.
 
 Each request replaces the earlier one for its folder. A reply applies only if this
@@ -391,10 +396,12 @@ targets from another browser are refused.
 
 The filter matches names that are already loaded, including those in collapsed
 folders, and keeps the folders that lead to a match. The earlier rows stay until a
-worker has matched. A result is refused and matched again if a listing behind it
-was replaced. Refresh also lists folders that only the filter holds open. Clearing
-the filter restores the expansion. Matching does not normalize Unicode, so a
-decomposed name can miss composed text.
+worker has matched. A result is refused and matched again if a listing with entries
+behind it was replaced or removed. A replaced empty listing contributed no rows, so
+it does not refuse the result. The new listing's own delivery asks for another match.
+Refresh also lists folders that only the filter holds open. Clearing the filter
+restores the expansion. Matching does not normalize Unicode, so a decomposed name can
+miss composed text.
 
 ## Native presentation
 

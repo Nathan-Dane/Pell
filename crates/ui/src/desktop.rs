@@ -963,7 +963,7 @@ mod tests {
 
     #[test]
     fn close_shortcut_runs_once_and_only_where_it_is_offered() {
-        let press = |key: &str, is_held| {
+        let press = |key: &'static str, is_held| {
             let mut keystroke = gpui::Keystroke::parse(key).expect("close key");
             keystroke.modifiers.platform = cfg!(target_os = "macos");
             keystroke.modifiers.control = !cfg!(target_os = "macos");

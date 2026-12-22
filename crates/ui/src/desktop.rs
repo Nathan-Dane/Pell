@@ -86,6 +86,11 @@ pub(super) struct Tabs {
 }
 
 impl Tabs {
+    /// Changes when the mounted document or menu does, which retires presses.
+    pub(super) fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
     /// A failure without a comparison waits with its tab's native state.
     fn set_failure(&mut self, id: OpenId, message: Option<&'static str>) {
         self.parked

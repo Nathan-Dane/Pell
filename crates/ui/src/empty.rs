@@ -99,7 +99,7 @@ impl Host {
             self.file_notices(p, client.width.into(), depth, progress, window, |bottom| {
                 messages = messages.max(bottom.into())
             });
-        let epoch = self.tabs.epoch;
+        let epoch = self.tabs.epoch();
         let buttons = COMMANDS.map(|command| {
             let focus = self.empty_focus(command, cx);
             let id = control_id(command);

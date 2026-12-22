@@ -56,6 +56,27 @@ fn activations_match_by_file_and_not_by_name() -> io::Result<()> {
 }
 
 #[test]
+fn a_held_version_matches_the_renamed_file_even_after_both_names_change() -> io::Result<()> {
+    let (_dir, base) = fixture()?;
+    let root = base.join("root");
+    let original = root.join(NOTE);
+    let version = pell_storage::save::probe(&original)?;
+    let moved = root.join("moved.md");
+    fs::rename(&original, &moved)?;
+    fs::write(&original, TEXT)?;
+
+    let listed = activate(&root, "moved.md")?;
+    let replacement = activate(&root, NOTE)?;
+    fs::rename(&moved, root.join("again.md"))?;
+    fs::write(&moved, TEXT)?;
+
+    assert!(version.same_listed(&listed)?);
+    assert!(!version.same_listed(&replacement)?);
+    assert!(!version.same_listed(&activate(&root, "moved.md")?)?);
+    Ok(())
+}
+
+#[test]
 fn a_substitute_is_neither_matched_nor_read() -> io::Result<()> {
     let (_dir, base) = fixture()?;
     let root = base.join("root");

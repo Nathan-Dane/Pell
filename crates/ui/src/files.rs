@@ -691,7 +691,7 @@ impl Host {
             window.draw(cx).clear(cx);
             let _ = host.update(cx, |host, cx| {
                 if host.file_lifecycle.generation() != generation
-                    || host.modal_open()
+                    || host.menu_open()
                     || host.dialog.is_some()
                 {
                     return;

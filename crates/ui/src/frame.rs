@@ -236,8 +236,16 @@ impl Host {
             .text_size(px(pell_design::BODY_SIZE));
             return (mount(root, in_pane(pane, body)), None, None);
         }
+        // A sheet shows the file messages itself and covers the rest, which
+        // screen readers must not reach either.
+        let sheet = self.sheet_open();
         let body = if let Some(lines) = lines {
-            self.note(p, lines, insets, viewport.size, window, cx)
+            if sheet {
+                self.note_focus = None;
+                self.note_paint_only(p, lines, insets, None, viewport, Default::default())
+            } else {
+                self.note(p, lines, insets, viewport.size, window, cx)
+            }
         } else {
             self.note_focus = None;
             self.editor
@@ -256,7 +264,7 @@ impl Host {
             .and_then(|item| item.activation)
             .filter(|&intent| {
                 self.files.is_some()
-                    && !self.modal_open()
+                    && !self.menu_open()
                     && !self.file_in_flight()
                     && self
                         .panel_commands(FileMenu::File, FileTarget::displayed(intent))
@@ -267,8 +275,6 @@ impl Host {
             self.file_button(p, file, menu, chrome, cx)
                 .into_any_element()
         });
-        // A sheet shows the file messages itself and covers the rest.
-        let sheet = self.sheet_open();
         let file_notices = if sheet { Vec::new() } else { file_notices };
         let surface = in_pane(pane, body)
             // Only the examples show this, where the pane fills the client.

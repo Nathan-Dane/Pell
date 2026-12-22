@@ -168,7 +168,8 @@ impl Host {
         let file_notices = self.file_notices(p, pane.width(), depth, progress, window, |bottom| {
             insets.clear_top(bottom.into());
         });
-        // A sheet shows the file messages itself and covers the rest.
+        // A sheet shows the file messages itself and covers the rest, which
+        // screen readers must not reach either.
         let sheet = self.sheet_open();
         let file_notices = if sheet { Vec::new() } else { file_notices };
         let mount = |listing: Stateful<Div>| {
@@ -183,7 +184,7 @@ impl Host {
         let focus = &self.buttons[&LISTING];
         let listing = div()
             .id("inspection")
-            .role(Role::Group)
+            .when(!sheet, |el| el.role(Role::Group))
             .when(!self.modal_open(), |el| el.track_focus(focus))
             .absolute()
             .inset_0()
@@ -287,7 +288,11 @@ impl Host {
                         .pb_2()
                         .text_size(px(pell_design::LABEL_SIZE))
                         .text_color(rgb(p.quiet))
-                        .child(gpui::text!(label)),
+                        .child(if sheet {
+                            gpui::Text::new_inaccessible(label.into())
+                        } else {
+                            gpui::text!(label)
+                        }),
                 )
             })
             .child(
@@ -296,7 +301,11 @@ impl Host {
                     .when(hex, |el| el.font_family(HEX_FONT))
                     .whitespace_nowrap()
                     .line_height(px(pell_design::SOURCE_LINE_HEIGHT))
-                    .child(gpui::text!(body)),
+                    .child(if sheet {
+                        gpui::Text::new_inaccessible(body.into())
+                    } else {
+                        gpui::text!(body)
+                    }),
             );
         mount(
             listing

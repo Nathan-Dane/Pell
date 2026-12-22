@@ -235,19 +235,30 @@ edge and the document pane together, then everything inside the panel. Design's
 color over the document. An empty window draws
 no sidebar and leaves its form, width, search and place for the next document.
 Every change of form starts a new epoch, which retires pointer presses, held
-keys and the open menu from the previous one. A docked sidebar behind a menu or
-decision only paints, so the document does not move. A sheet makes the document
-inert like a menu does. Save conflicts, decisions and native file pickers
-replace it. A finished Open cannot take focus from either form. A sheet returns
-lost focus to its search. A dock does so only for its own controls, so it never
-takes focus from the text. Dismissing a sheet returns to the Files button.
+keys and the open menu from the previous one. A sidebar behind a header menu, and
+a dock behind a decision, only paint, so nothing moves. Save conflicts, decisions
+and native file pickers replace a sheet. A direct Save does not. A finished Open
+cannot take focus from either form. A sheet returns lost focus to its search. A
+dock does so only for its own controls, so it never takes focus from the text.
+
+Covering the document is separate from holding the window. `modal_open` keeps
+input from the document under a menu, panel or sheet. `menu_open` is the narrower
+check for the header, so a sheet leaves its controls live. `control_blocked`
+chooses between them by intent. The backdrop goes between the document and the
+header. The covered document only paints, without focus or an accessible node,
+and focus meant for it goes to the search. Escape follows `escape`: it clears the
+search and stays, or closes Files from any other control in it. A sheet also
+closes from the header or by a press on the backdrop. Closing Files returns to its
+button. Leaving a sheet in a narrow window closes Files, so no dock returns when it
+widens. Only a dock that folded away by itself does.
 
 The full sidebar replaces a dock or a sheet and follows a sheet's rules for input
 and messages. `Placement::full` widens the panel and removes its edge, and leaves
 the document pane where it was. Neither that nor a resize changes the saved width.
 Crossing the docking width changes only what it restores to. A document, decision
-or locked file takes it away and keeps the dock. Dismissing it closes the dock as
-well, unless the dock is waiting for a wider window. Hiding Files always ends it.
+or picker takes it away, which leaves the dock in a wide window and closes Files in
+a narrow one. A press on its margin closes Files only in a narrow window. Hiding
+Files always ends it.
 
 `sidebar::tree` draws the window's [Browser](#one-browser-per-window) and passes
 on keys, presses and accessibility actions. It keeps only the search field, one

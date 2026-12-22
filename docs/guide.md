@@ -147,9 +147,7 @@ open folders again.
 **Search files** matches names in the folders you have opened in this location,
 including ones you have closed again. It does not look inside files or in folders
 that have not been read. Folders around a match stay open while you search.
-Clearing the search brings back the folders as you left them. If you had moved to
-a match, its row stays in view. If that row is inside a closed folder, you land on
-the closed folder instead.
+Clearing the search brings back the folders as you left them.
 
 If a folder cannot be read, its row turns to the warning color. Point at it for
 the reason, such as **Folder access denied**. Close and open that folder to try
@@ -178,27 +176,42 @@ An open menu in Files keeps the keyboard. The arrow keys and Tab move through
 it, and Escape closes it. Ctrl+Tab and the shortcuts for New, Open, Save and
 Close tab do nothing until then.
 
-Tab crosses the rows in one step. From the sidebar it continues to the rest of
-the window, while the sheet keeps it inside. Escape clears the search first.
-Press it again to go from the sidebar to the note, or to close the sheet. Closing
-the sheet this way or by pressing outside it returns to the **Files** button.
+Tab crosses the rows in one step, then continues to the rest of the window. While
+Files covers the note, Tab moves between Files and the row of buttons at the top
+and skips the note.
+
+In the search, Escape clears the text and stays there, even when it is already
+empty. Anywhere else in Files, Escape closes Files, goes to its button and keeps
+the search for next time. In a narrow window Escape also closes Files from the
+buttons at the top. While you type in a note beside the sidebar, it leaves Files
+open.
 
 Showing or closing the sidebar with the pointer keeps you typing in the note.
 Opening the sheet moves you to its search instead.
 If the window becomes too narrow while you are using the sidebar, it turns into
-a sheet. Otherwise it folds away and comes back when there is room. Messages
-about a changed file or failed save stay visible beside the sheet, or inside it
-when it leaves too little room.
-A file that finishes opening while you work in Files opens in the background.
+a sheet. Otherwise it folds away and comes back when there is room. A sheet that
+you close stays closed when the window widens. So does one that a file picker or
+a question about a file replaces. Messages about a changed file or failed save
+stay visible beside the sheet, or inside it when it leaves too little room. A
+file that finishes opening while you work in Files opens in the background.
 
 The full sidebar covers the note but not the row of buttons above it. Your folders,
 search, place and chosen width stay the same, and messages about files appear
-inside it. The rest of the window waits until you leave it, as it does behind a
-sheet. It stays full when you resize the window. **Restore sidebar** then goes back
-to a sidebar or a sheet, whichever fits. Escape, after clearing the search, or a
-press outside closes Files completely, and it opens at its usual width next time.
-Switching tabs, saving or a question about a file only takes the full sidebar away.
-Its edge cannot be dragged.
+inside it. It stays full when you resize the window. **Restore sidebar** then goes
+back to a sidebar or a sheet, whichever fits. Its edge cannot be dragged.
+
+A sheet and the full sidebar both leave the buttons at the top working:
+
+- One press on a tab, even the current one, shows its note. In a wide window the
+  sidebar goes back to its usual width. In a narrow one Files closes. A new note,
+  a file from **Recent** and a command that changes the note do the same.
+- The menus of **+**, **File** and **More** open over Files, and closing one leaves
+  Files as it was.
+- In a narrow window, a press on the uncovered part of the note closes Files. In a
+  wide one, a press on the margin around the full sidebar does nothing.
+- **Save** to a file that already has a place leaves Files open. A file picker, as
+  in **Open…** and **Save As**, or a question about a file takes the full sidebar or
+  sheet away.
 
 Drag the right edge of the sidebar or sheet to choose where it ends, between 210
 and 420 pixels from the left of the window. Double-click the edge to restore the

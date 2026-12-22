@@ -76,15 +76,16 @@ reach the search. Compose in the search too, then press a folder. A row that
 moves when the text is entered must not open a different folder. Search, scroll,
 then close and reopen Files. The text and place should survive. Drag the window
 across 735 px with focus in the search, in the tree and in the note. Use Tab and
-Shift+Tab to move between the sidebar and the note, and check that they stay
-inside the sheet. Focus the last visible row and shorten the window. The whole
-row should stay visible, and scrolling away from it afterwards should hold.
-Resize the window with the sheet open, then close it and check that the text,
-caret and clicks still line up. Close the sheet with Escape and by pressing
-outside, and check that focus returns to **Files**. Start a slow Open and type
-in the search while it finishes. Change the file on disk and let a save fail
-with the sheet open. Undo afterwards to check that the note itself never
-changed.
+Shift+Tab to move between the sidebar and the note. Over a sheet they should go
+round Files and the header and never stop in the note. Focus the last visible
+row and shorten the window. The whole row should stay visible, and scrolling
+away from it afterwards should hold. Resize the window with the sheet open, then
+close it and check that the text, caret and clicks still line up. Close the
+sheet with Escape from the tree and from a header button, and by pressing the
+note beside it. Focus should return to **Files**, and widening the window should
+not bring Files back. Start a slow Open and type in the search while it
+finishes. Change the file on disk and let a save fail with the sheet open. Undo
+afterwards to check that the note itself never changed.
 
 Compose in the note, then press the sidebar's edge and drag it. The press can
 finish the composition here too. The text should appear once, focus should stay
@@ -147,18 +148,21 @@ by row, Right and Left should open, enter, leave and close folders, and holding
 Enter or Space should act once. Press Shift+F10 on a folder, choose **Browse
 folder**, then go back with **Previous location**. The earlier place and open
 folders should return. Repeat with the pointer from a row's options. Escape
-should close the menu first, then clear the search, then leave Files. Compose a
-name in the search and check that Escape, Enter and the arrow keys stay with the
+should close the menu and return to the tree. In the search it should clear the
+text and stay, also when the field is already empty. From the tree or a button
+it should close Files, focus **Files** and keep the search text, in a dock too.
+With focus in the note beside a dock, it should leave Files open. Compose a name
+in the search and check that Escape, Enter and the arrow keys stay with the
 input method. Search for a name in an open folder and in one that has never been
 opened. Only loaded names should match.
 
 In a folder with at least 40 files, search for the last one, press Down, then
-Escape. The search should empty while focus stays on that file, in view at the
-end of the tree. Scroll away with the pointer. The tree should stay where you
-left it. Repeat with **Clear search**. That should focus the search and show the
-top. Then open a folder inside another, close the outer one and search for a file
-in the inner one. Press Down until you reach the file, then Escape. Focus should
-move to the outer folder, in view and still closed.
+choose **Clear search**. That should focus the search and show the top. Press Down.
+Focus should return to that file, in view at the end of the tree. Scroll away with
+the pointer. The tree should stay where you left it. Then open a folder inside
+another, close the outer one and search for a file in the inner one. Press Down
+until you reach the file and clear the search again. Down should now lead to the
+outer folder, in view and still closed.
 
 Open **Sort and browse**, then a folder's options. In each, try Ctrl+Tab,
 Ctrl+Shift+Tab, and the shortcuts for New, Open, Save and Close tab. Hold them
@@ -169,25 +173,41 @@ the menu, and resizing the window should close it as well. Close it and check
 that Ctrl+Tab switches tabs again.
 
 Dock Files at 420 px, open a few folders, search, scroll and focus a row. Choose
-**Full sidebar** from **Sort and browse**. It should come second, between **Browse
-folders…** and the line above **Sort by**, with corners that point outwards. The
-panel should reach 14 px from each side and the bottom, stay below the header, and
-keep its rows, search and place. Focus should be on **Sort and browse**. The note
-behind it should not move, and typing should not reach it. Tab and Shift+Tab should
-go round inside without stopping at an edge, and no resize cursor should appear.
+**Full sidebar** from **Sort and browse**. It should come second, between
+**Browse folders…** and the line above **Sort by**, with corners that point
+outwards. The panel should reach 14 px from each side and the bottom, stay below
+the header, and keep its rows, search and place. Focus should be on **Sort and
+browse**. The note behind it should not move, and neither typing nor a screen
+reader should reach it. Tab and Shift+Tab should go round Files and the header
+without stopping at an edge or in the note, and no resize cursor should appear.
 Its menu should now offer **Restore sidebar**, with corners that point inwards.
 Drag the window across 735 px and back while it is full. It should stay full and
 keep its place. Restore it on each side. The dock should return at 420 px where
-that fits, and otherwise the sheet. Clear the search. Then go full and press Escape, press the
-header, and press the margin beside the panel. Each should close Files and focus
-its button, and Files should open at its usual width again. Go full from a dock,
-narrow the window, press Escape and widen the window. The dock should return.
-Press Ctrl+Tab while it is full. The other note should show beside the usual dock,
-or alone in a narrow window. Go full while a slow save is running, once letting it
-fail and once with the file changed on disk. Messages should be readable inside,
-below the tree, and a decision should take the full sidebar away. Repeat at 430 ×
-390 px, in light, dark and high contrast, at 125% scale, in full screen and with a
-screen reader.
+that fits, and otherwise the sheet.
+
+Go full in a wide window and press the margin beside the panel. Files should stay
+full. Press Escape in the tree. Files should close, focus its button and open at
+its usual width again. Go full once more, focus a header button and press Escape.
+Nothing should close. In a narrow window, that key and a press on the margin should
+both close Files, also when it is full. Go full from a dock, narrow the window,
+press Escape in the tree and widen the window. Files should stay closed.
+
+Cover the note in both widths, with the full sidebar and with a sheet. Press another
+tab once, then repeat with the current tab, Ctrl+Tab and a new note. The note should
+show beside the usual dock, or alone in a narrow window. Widening that window should
+not bring Files back. Press between two header buttons. Nothing should happen. Drag a
+tab to another place, once ending with Escape. Files should stay. Open **+**, **File**
+and **More**, then press Escape. The menu should open over Files and return to its
+button. Choose Undo from **More**. The note should show.
+
+Edit a note that has a file, cover it and press Ctrl+S or ⌘S. The file should be
+saved with Files still open, and focus should not move. Repeat with **Save** in the
+**File** menu, where focus should go to the search. Let a slow save fail. The message
+should be readable inside the full sidebar, below the tree. Save again with the file
+changed on disk. The comparison should take the full sidebar or sheet away. Save As,
+**Open…** and the first save of a new note should do the same when their picker opens.
+Repeat all of this at 430 × 390 px, in light, dark and high contrast, at 125% scale,
+in full screen and with a screen reader.
 
 Remove a folder, take away its permissions and disconnect its drive, then open
 it or reopen Files. The row or tree should give a reason and never look empty.
@@ -205,10 +225,9 @@ level, place and whether it is open, and that match counts are announced.
 
 Tab to the edge and try Left, Right, Home, End and Enter, also with a screen
 reader. Narrow the window below 735 px from there. Focus should stay on the
-edge, and Tab should stay inside the sheet. At 430 × 390 px, a failed save
-should stay readable beside a sheet of the original width. Widen the sheet and
-check that the message moves inside it, below the tree, without covering the
-search.
+edge, and Tab should go on to the header. At 430 × 390 px, a failed save should
+stay readable beside a sheet of the original width. Widen the sheet and check
+that the message moves inside it, below the tree, without covering the search.
 
 Press the document status at the lower right, then close its card with Escape
 and by pressing outside. The caret, selection and scroll position should not

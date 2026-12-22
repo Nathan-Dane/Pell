@@ -342,6 +342,7 @@ impl Host {
             return;
         };
         match reading_focus(screen) {
+            Some(_) if self.sheet_open() => self.focus_editor(window, cx),
             Some(listing) => window.focus(self.button_focus(listing, cx), cx),
             None => self.focus_editor(window, cx),
         }
@@ -660,7 +661,7 @@ impl Host {
             && self.dialog.is_none()
             && !self.file_locked()
             && self.file_lifecycle.review().is_none()
-            && !self.sidebar_modal()
+            && !self.sidebar_menu_open()
             && (self.tabs.menu.is_some() || self.panel.is_none())
     }
     pub(super) fn hide_desktop_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -684,6 +685,7 @@ impl Host {
             self.cancel_panel(window, cx);
             return;
         }
+        self.sidebar.dismiss_sheet();
         if self.panel.is_none() {
             self.begin_panel(
                 FileMenu::leading(self.chrome(window).show_identity),
@@ -731,6 +733,10 @@ impl Host {
         }
         self.panel = None;
         self.file_lifecycle.dismiss();
+        if matches!(action, Action::Control(..) | Action::Heading(_)) {
+            // These change the note, so it must show.
+            self.sidebar.dismiss_sheet();
+        }
         match action {
             Action::Switch(id) => self.switch_tab(id, window, cx),
             Action::Control(id, intent) => {
@@ -1287,7 +1293,7 @@ impl Host {
         ));
         let state = HeaderState::new(
             self.dialog.is_some(),
-            self.file_locked() || self.modal_open(),
+            self.file_locked() || self.menu_open(),
         );
         let passive = state == HeaderState::Passive;
         let movable = state == HeaderState::Live && tabs.len() > 1;
@@ -1320,8 +1326,6 @@ impl Host {
         } else {
             (controls.plus, controls.file)
         };
-        // A sheet's backdrop covers Files, so a pointer press here dismisses the
-        // sheet instead of reaching the toggle.
         let available = !self.file_locked() && self.panel.is_none();
         let files = self
             .files_toggle(p, available, passive, cx)
@@ -1492,7 +1496,11 @@ impl Host {
             );
         }
         let files_left = px(header.files.start);
+        // A press between the buttons must not reach what is behind them, which
+        // could close a sheet.
+        let covered = self.sheet_open();
         let trailing = island(p)
+            .when(covered, |el| el.occlude())
             .flex_nowrap()
             .gap(px(header_layout::GAP))
             .absolute()
@@ -1501,7 +1509,9 @@ impl Host {
             .w(px(header.trailing.width()))
             .children(file.filter(|_| header.file.is_some()))
             .child(more);
-        let strip = strip.children(plus.filter(|_| header.plus.is_some()));
+        let strip = strip
+            .when(covered, |el| el.occlude())
+            .children(plus.filter(|_| header.plus.is_some()));
         self.tabs.header = Some(header);
         let root = if movable {
             reorder::drag_surface(root, cx)
@@ -1510,6 +1520,7 @@ impl Host {
         };
         root.child(
             island(p)
+                .when(covered, |el| el.occlude())
                 .absolute()
                 .top(px(frame::TOP))
                 .left(files_left)

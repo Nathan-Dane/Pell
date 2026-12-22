@@ -259,17 +259,13 @@ impl Host {
         })
     }
 
-    /// Empty the search. Return false when there was nothing to clear.
-    pub(super) fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(view) = &self.sidebar.view else {
-            return false;
-        };
-        let filled = !view.search.read(cx).blank();
-        if filled {
+    pub(super) fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(view) = &self.sidebar.view
+            && !view.search.read(cx).blank()
+        {
             view.search
                 .update(cx, |search, cx| search.clear(window, cx));
         }
-        filled
     }
 
     pub(super) fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {

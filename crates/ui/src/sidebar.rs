@@ -26,7 +26,7 @@ use pell_design::{
         panels::Bounds,
     },
 };
-use pell_views::presentation::files::labels as text;
+use pell_views::presentation::{Intent, files::labels as text};
 
 mod popup;
 mod resize;
@@ -64,42 +64,42 @@ fn within<E: Styled>(child: E, area: Area, (left, top): (f32, f32)) -> E {
         .h(px(area.height))
 }
 
-/// A place for focus, in the order Tab visits them.
+/// Where the focus is when Escape arrives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Stop {
-    Control(usize),
+enum Focus {
     Search,
-    /// One stop, whatever it lists. Its own keys move between the rows.
-    Tree,
+    /// Another control in Files, or its tree.
+    Files,
+    /// The header, or nothing Files owns.
+    Outside,
 }
 
-fn stops(
-    location: LocationRow,
-    has_filter: bool,
-    has_tree: bool,
-    has_edge: bool,
-) -> impl Iterator<Item = Stop> {
-    let shown = |control: usize, shown: bool| shown.then_some(Stop::Control(control));
-    [
-        shown(BACK, location == LocationRow::CurrentWithBack),
-        shown(BROWSE, location != LocationRow::Hidden),
-        Some(Stop::Search),
-        shown(CLEAR, has_filter),
-        shown(SORT, true),
-        if has_tree {
-            Some(Stop::Tree)
-        } else {
-            shown(CHOOSE, true)
-        },
-        shown(SPLITTER, has_edge),
-    ]
-    .into_iter()
-    .flatten()
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Escape {
+    /// Empty the search and stay there, even when it is already empty.
+    Clear,
+    Close,
 }
 
-/// Whether lost focus belongs to the search. A cover keeps focus inside. A dock
-/// only recovers focus that one of its own controls had, while its search can
-/// still take over.
+/// What Escape does without a menu open. A sheet closes from anywhere in the
+/// window. A dock and the wide full sidebar only close from inside.
+fn escape(narrow_cover: bool, focus: Focus) -> Option<Escape> {
+    match focus {
+        Focus::Search => Some(Escape::Clear),
+        Focus::Files => Some(Escape::Close),
+        Focus::Outside => narrow_cover.then_some(Escape::Close),
+    }
+}
+
+/// Whether a control must wait. A menu or panel is above everything. Files only
+/// covers the document, so the header's own controls keep working.
+fn blocked(menu: bool, covered: bool, header: bool) -> bool {
+    menu || (covered && !header)
+}
+
+/// Whether lost focus belongs to the search. Under a cover there is no text to
+/// return to. A dock only recovers focus that one of its own controls had, while
+/// its search can still take over.
 fn takes_lost_focus(sheet: bool, owned: bool, search_rendered: bool) -> bool {
     sheet || (owned && search_rendered)
 }
@@ -123,8 +123,8 @@ enum Mode {
     Full,
 }
 
-/// Whether Files is showing. The dock is a lasting choice. A sheet is one
-/// visit, so leaving it brings back a dock once the window is wide enough.
+/// Whether Files is showing. A dock that folds away in a narrow window returns
+/// with the space. Leaving a sheet closes Files, so nothing returns.
 pub(super) struct Sidebar {
     open: bool,
     sheet: bool,
@@ -181,6 +181,12 @@ impl Sidebar {
     /// Whether Files keeps input from the document it covers.
     fn covers(&self) -> bool {
         matches!(self.mode(), Mode::Sheet | Mode::Full)
+    }
+
+    /// Whether it covers a window too narrow for a dock. Only then does a press
+    /// beside it close Files.
+    fn covers_narrow(&self) -> bool {
+        self.covers() && !self.fits
     }
 
     fn visible(&self) -> bool {
@@ -251,23 +257,14 @@ impl Sidebar {
         self.change(|sidebar| sidebar.full = !sidebar.full);
     }
 
-    /// Uncover the document without giving up a dock, even one that is waiting
-    /// for space.
+    /// Uncover the document. A wide window keeps the dock. A narrow one closes
+    /// Files, unless its dock had already folded away.
     pub(super) fn dismiss_sheet(&mut self) -> bool {
         self.change(|sidebar| {
+            sidebar.open &= !sidebar.sheet;
             sidebar.sheet = false;
             sidebar.full = false;
         })
-    }
-
-    /// Close what covers the document. A full dock closes with it, while one
-    /// that is waiting for space stays.
-    fn close_cover(&mut self) -> bool {
-        self.covers()
-            && self.change(|sidebar| {
-                sidebar.open &= !sidebar.fits;
-                sidebar.sheet = false;
-            })
     }
 
     /// Where Files goes in this window, whether or not it is showing. The panel,
@@ -329,15 +326,32 @@ impl Host {
         self.sidebar.covers()
     }
 
-    /// Whether the sidebar keeps input from the rest of the window, as a sheet
-    /// or with one of its menus.
-    pub(super) fn sidebar_modal(&self) -> bool {
-        self.sheet_open() || self.sidebar.popup.is_some()
+    pub(super) fn sidebar_menu_open(&self) -> bool {
+        self.sidebar.popup.is_some()
     }
 
-    /// Whether a menu, decision panel or sheet keeps input from the document.
+    /// Whether a menu or panel keeps input from everything else, including the
+    /// header.
+    pub(super) fn menu_open(&self) -> bool {
+        self.panel.is_some() || self.sidebar_menu_open()
+    }
+
+    /// Whether a menu, panel or sheet keeps input from the document.
     pub(super) fn modal_open(&self) -> bool {
-        self.panel.is_some() || self.sidebar_modal()
+        blocked(self.menu_open(), self.sheet_open(), false)
+    }
+
+    /// Whether a control for this intent must wait. New and File menus belong to
+    /// the header, and every other intent to the document.
+    pub(super) fn control_blocked(&self, intent: Intent) -> bool {
+        blocked(self.menu_open(), self.sheet_open(), intent.is_new())
+    }
+
+    /// Where focus meant for a covered document goes instead.
+    pub(super) fn cover_focus(&self, cx: &gpui::App) -> Option<FocusHandle> {
+        let view = self.sidebar.view.as_ref()?;
+        self.sheet_open()
+            .then(|| view.search.read(cx).focus().clone())
     }
 
     pub(super) fn document_pane(&self, window: &Window) -> Bounds {
@@ -409,8 +423,11 @@ impl Host {
             self.sidebar.popup = None;
             return;
         }
-        // A menu, decision or native picker replaces what covers the document.
-        let mut changed = !self.sidebar_ready() && self.sidebar.dismiss_sheet();
+        // A decision or native picker replaces what covers the document. A menu
+        // from the header opens over it.
+        let replaced =
+            self.dialog.is_some() || self.file_locked() || self.file_lifecycle.review().is_some();
+        let mut changed = replaced && self.sidebar.dismiss_sheet();
         if !self.sidebar_ready() {
             self.sidebar.end_drag();
         }
@@ -475,19 +492,20 @@ impl Host {
         if !self.sidebar_ready() {
             return;
         }
-        self.modal_press = None;
         if !self.sidebar.visible() {
+            self.modal_press = None;
             // A pointer press opens the dock without taking focus. A sheet
             // always takes it, which cancels a mark that survived the press.
             self.open_sidebar(keyboard, window, cx);
             return;
         }
-        let inside = self.sheet_open() || self.sidebar_focused(window, cx);
-        self.sidebar.close();
-        if inside {
-            self.focus_files(window, cx);
+        if self.sheet_open() || self.sidebar_focused(window, cx) {
+            self.close_files(window, cx);
+        } else {
+            self.modal_press = None;
+            self.sidebar.close();
+            cx.notify();
         }
-        cx.notify();
     }
 
     fn focus_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -495,23 +513,17 @@ impl Host {
         window.focus(&files, cx);
     }
 
-    /// Escape or a press outside closes a sheet or the full sidebar and gives
-    /// focus to the Files button. Leaving for a document goes to its text instead.
-    fn dismiss_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.sidebar.close_cover() {
-            return;
-        }
+    /// Close Files and give focus to its button. Leaving for a document goes to
+    /// its text instead.
+    fn close_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar.close();
         self.modal_press = None;
-        if self.sidebar_ready() {
-            self.focus_files(window, cx);
-        } else {
-            self.focus_screen(window, cx);
-        }
+        self.focus_files(window, cx);
         cx.notify();
     }
 
-    /// Leave a sheet or the full sidebar for the document. A dock stays, at its
-    /// usual width.
+    /// Leave a sheet or the full sidebar for the document. In a wide window the
+    /// dock stays, at its usual width.
     pub(super) fn leave_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.sidebar.dismiss_sheet() {
             self.modal_press = None;
@@ -540,7 +552,6 @@ impl Host {
         } else {
             self.splitter_key(event, window, cx)
                 || self.escape_sidebar(event, window, cx)
-                || self.wrap_sheet(event, window, cx)
                 || self.tree_key(event, window, cx)
         };
         if used {
@@ -549,73 +560,35 @@ impl Host {
         }
     }
 
-    /// Escape empties the search, then leaves Files. Only a dock stays open.
+    /// Escape empties the focused search. From the rest of Files it closes Files
+    /// and leaves the search as it is.
     fn escape_sidebar(
         &mut self,
         event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(escape) = modal::Escape::from_event(event) else {
+        let Some(key) = modal::Escape::from_event(event) else {
             return false;
         };
-        if escape == modal::Escape::Fresh && !self.clear_search(window, cx) {
-            if self.sheet_open() {
-                self.dismiss_sheet(window, cx);
-            } else {
-                self.focus_screen(window, cx);
+        let search = self.sidebar.view.as_ref().map(|view| &view.search);
+        let focus = if search.is_some_and(|search| search.read(cx).focus().is_focused(window)) {
+            Focus::Search
+        } else if self.sidebar_focused(window, cx) {
+            Focus::Files
+        } else {
+            Focus::Outside
+        };
+        let Some(action) = escape(self.sidebar.covers_narrow(), focus) else {
+            return false;
+        };
+        if key == modal::Escape::Fresh {
+            match action {
+                Escape::Clear => self.clear_search(window, cx),
+                Escape::Close => self.close_files(window, cx),
             }
         }
         true
-    }
-
-    /// Keep Tab inside a sheet or the full sidebar at either end. Between them,
-    /// and in a dock, the window moves focus in the order everything is placed.
-    fn wrap_sheet(
-        &mut self,
-        event: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        if !self.sheet_open() || !controls::is_traversal(&event.keystroke) {
-            return false;
-        }
-        let (location, has_filter) = self.sidebar_parts(cx);
-        let has_edge = self.sidebar.mode() != Mode::Full;
-        let order: Vec<Stop> = stops(location, has_filter, self.has_tree(), has_edge).collect();
-        let at = order
-            .iter()
-            .position(|stop| self.at_stop(*stop, window, cx));
-        let last = order.len() - 1;
-        let next = match (at, event.keystroke.modifiers.shift) {
-            // Assistive technology can move focus outside the sheet.
-            (None, _) => Stop::Search,
-            (Some(0), true) => order[last],
-            (Some(at), false) if at == last => order[0],
-            _ => return false,
-        };
-        let focus = match next {
-            Stop::Control(slot) => Some(self.button_focus(control_id(slot), cx).clone()),
-            Stop::Search => Some(self.mount_browser(window, cx)),
-            Stop::Tree => self.tree_focus(),
-        };
-        self.tab_navigation = true;
-        if let Some(focus) = focus {
-            window.focus(&focus, cx);
-        }
-        cx.notify();
-        true
-    }
-
-    fn at_stop(&self, stop: Stop, window: &Window, cx: &gpui::App) -> bool {
-        let view = self.sidebar.view.as_ref();
-        match stop {
-            Stop::Control(slot) => self.sidebar_control_focused(slot, window),
-            Stop::Search => {
-                view.is_some_and(|view| view.search.read(cx).focus().is_focused(window))
-            }
-            Stop::Tree => view.is_some_and(|view| view.tree.is_focused(window)),
-        }
     }
 
     /// Give the Files button its toggle. A pointer press does not take focus,
@@ -868,8 +841,34 @@ impl Host {
         tools
     }
 
-    /// Place the sidebar above the document and header. Behind a menu or
-    /// decision a dock keeps its place but takes no input.
+    /// Keep the pointer from the document that Files covers. The header goes in
+    /// front of this, and Files in front of both.
+    pub(super) fn sidebar_backdrop(
+        &self,
+        root: Stateful<Div>,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        root.when(self.sheet_open(), |root| {
+            root.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .on_any_mouse_down(cx.listener(|host, event, window, cx| {
+                        window.prevent_default();
+                        controls::clear_focus_cues(host, event, window, cx);
+                        // The margin around the wide full sidebar closes nothing.
+                        if host.sidebar.covers_narrow() && host.sidebar_ready() {
+                            host.close_files(window, cx);
+                        }
+                        cx.stop_propagation();
+                    })),
+            )
+        })
+    }
+
+    /// Place the sidebar in front of the document and header. Behind a menu it
+    /// keeps its place but takes no input, as a dock also does behind a decision.
     pub(super) fn sidebar_layer(
         &mut self,
         root: Stateful<Div>,
@@ -920,49 +919,32 @@ impl Host {
                 .child(body)
                 .children(warnings),
         );
+        let notices = (mode != Mode::Dock && beside)
+            .then(|| self.sheet_notices(place.panel.right(), p, window));
         if !live {
-            return root.child(panel);
+            return root.child(panel).children(notices);
         }
-        let panel = panel.occlude().child(desktop::press_release(cx));
+        let panel = panel
+            .occlude()
+            .role(Role::Navigation)
+            .aria_label(text::FILES)
+            .child(desktop::press_release(cx));
         let splitter = self.sidebar_splitter(&place, p, window, cx);
         let popup = self.popup_layer(p, window, cx);
-        if mode == Mode::Dock {
+        let root = if mode == Mode::Dock {
             let keys = |el: Stateful<Div>| el.capture_key_down(cx.listener(Self::sidebar_key));
-            let panel = panel.role(Role::Navigation).aria_label(text::FILES);
-            let root = root
-                .child(keys(panel))
+            root.child(keys(panel))
                 .children(self.sidebar_edge(splitter.map(keys)))
-                .children(popup.map(keys));
-            return self.track_sidebar_drag(root, cx);
-        }
-        let backdrop = div()
-            .absolute()
-            .inset_0()
-            .occlude()
-            .on_any_mouse_down(cx.listener(|host, event, window, cx| {
-                window.prevent_default();
-                controls::clear_focus_cues(host, event, window, cx);
-                host.dismiss_sheet(window, cx);
-                cx.stop_propagation();
-            }));
-        // The edge reaches past the panel, which clips its children. This keeps
-        // both, and the messages, inside the modal surface for screen readers.
-        let sheet = div()
-            .id("files-sheet")
-            .absolute()
-            .inset_0()
-            .role(Role::Dialog)
-            .aria_label(text::FILES)
-            .a11y_synthetic_children(|b| b.parent_node().set_modal())
-            .child(panel)
-            .children(beside.then(|| self.sheet_notices(place.panel.right(), p, window)))
-            .children(self.sidebar_edge(splitter))
-            .children(popup);
-        // The root hears every key here, including those on the edge.
-        let root = root
-            .capture_key_down(cx.listener(Self::sidebar_key))
-            .child(backdrop)
-            .child(sheet);
+                .children(popup.map(keys))
+        } else {
+            // The document behind takes no keys, so the root hears every one.
+            // Escape closes a sheet from the header too.
+            root.capture_key_down(cx.listener(Self::sidebar_key))
+                .child(panel)
+                .children(notices)
+                .children(self.sidebar_edge(splitter))
+                .children(popup)
+        };
         self.track_sidebar_drag(root, cx)
     }
 
@@ -1053,16 +1035,18 @@ mod tests {
         assert!(used.settle(false, true));
         assert_eq!(used.mode(), Mode::Sheet);
         assert_ne!(used.epoch(), epoch);
-        // Leaving the sheet keeps the dock for a wider window.
-        assert!(used.dismiss_sheet());
-        assert_eq!(used.mode(), Mode::Hidden);
-        assert!(used.settle(true, false));
-        assert_eq!(used.mode(), Mode::Dock);
-        // Closing Files does not.
-        used.close();
-        used.settle(false, false);
-        used.settle(true, false);
-        assert_eq!(used.mode(), Mode::Hidden);
+        // However the sheet goes away, a wider window brings back no dock.
+        let leave: [fn(&mut Sidebar); 2] =
+            [|sidebar| assert!(sidebar.dismiss_sheet()), Sidebar::close];
+        for leave in leave {
+            let mut used = wide();
+            used.show();
+            used.settle(false, true);
+            leave(&mut used);
+            assert_eq!(used.mode(), Mode::Hidden);
+            assert!(!used.settle(true, false));
+            assert_eq!(used.mode(), Mode::Hidden);
+        }
     }
 
     #[test]
@@ -1070,7 +1054,7 @@ mod tests {
         let mut sidebar = wide();
         sidebar.show();
         sidebar.width = 300.;
-        // Closing the last tab dismisses only a sheet. Nothing settles until
+        // Closing the last tab leaves a dock alone. Nothing settles until
         // the next document, by which time the window may be narrower.
         sidebar.dismiss_sheet();
         assert!(sidebar.settle(false, false));
@@ -1171,43 +1155,45 @@ mod tests {
     }
 
     #[test]
-    fn tab_visits_what_is_shown_and_ends_at_the_edge() {
-        use LocationRow::{CurrentWithBack, Hidden};
-        let order = |location, has_filter, has_tree| {
-            stops(location, has_filter, has_tree, true).collect::<Vec<_>>()
-        };
-        let control = Stop::Control;
-        // Before a folder is chosen, its button stands in for the tree.
-        assert_eq!(
-            order(Hidden, false, false),
-            [
-                Stop::Search,
-                control(SORT),
-                control(CHOOSE),
-                control(SPLITTER)
-            ]
-        );
-        assert_eq!(
-            order(Hidden, false, true),
-            [Stop::Search, control(SORT), Stop::Tree, control(SPLITTER)]
-        );
-        assert_eq!(
-            order(CurrentWithBack, true, true),
-            [
-                control(BACK),
-                control(BROWSE),
-                Stop::Search,
-                control(CLEAR),
-                control(SORT),
-                Stop::Tree,
-                control(SPLITTER),
-            ]
-        );
-        // The full sidebar ends at the tree, or the way to one.
-        for (has_tree, last) in [(true, Stop::Tree), (false, control(CHOOSE))] {
-            let full: Vec<_> = stops(Hidden, false, has_tree, false).collect();
-            assert_eq!(full, [Stop::Search, control(SORT), last]);
+    fn escape_clears_the_search_and_closes_files_from_the_rest() {
+        for narrow in [false, true] {
+            assert_eq!(escape(narrow, Focus::Search), Some(Escape::Clear));
+            assert_eq!(escape(narrow, Focus::Files), Some(Escape::Close));
         }
+        // From the header it closes a sheet, but not the wide full sidebar.
+        assert_eq!(escape(true, Focus::Outside), Some(Escape::Close));
+        assert_eq!(escape(false, Focus::Outside), None);
+    }
+
+    #[test]
+    fn only_a_narrow_cover_closes_from_outside() {
+        for (fits, full, covers, narrow) in [
+            (true, false, false, false),
+            (true, true, true, false),
+            (false, false, true, true),
+            (false, true, true, true),
+        ] {
+            let mut sidebar = Sidebar::default();
+            sidebar.settle(fits, false);
+            assert!(!sidebar.covers_narrow());
+            sidebar.show();
+            if full {
+                sidebar.toggle_full();
+            }
+            assert_eq!(sidebar.covers(), covers);
+            assert_eq!(sidebar.covers_narrow(), narrow);
+        }
+    }
+
+    #[test]
+    fn covering_the_document_leaves_the_header_usable() {
+        for header in [false, true] {
+            assert!(!blocked(false, false, header));
+            // A menu holds everything, whether or not Files is beneath it.
+            assert!(blocked(true, false, header) && blocked(true, true, header));
+        }
+        assert!(blocked(false, true, false));
+        assert!(!blocked(false, true, true));
     }
 
     #[test]
@@ -1282,29 +1268,21 @@ mod tests {
             assert!(sidebar.dismiss_sheet());
             assert_eq!(sidebar.mode(), after);
         }
-        // Escape, a press outside and the Files button close Files. It opens at
-        // its usual width afterwards.
-        let close: [fn(&mut Sidebar); 2] =
-            [|sidebar| assert!(sidebar.close_cover()), Sidebar::close];
-        for close in close {
-            for (fits, usual) in [(true, Mode::Dock), (false, Mode::Sheet)] {
-                let mut sidebar = full(fits);
-                close(&mut sidebar);
-                assert_eq!(sidebar.mode(), Mode::Hidden);
-                sidebar.show();
-                assert_eq!(sidebar.mode(), usual);
-            }
+        // Escape and the Files button close Files. It opens at its usual width
+        // afterwards.
+        for (fits, usual) in [(true, Mode::Dock), (false, Mode::Sheet)] {
+            let mut sidebar = full(fits);
+            sidebar.close();
+            assert_eq!(sidebar.mode(), Mode::Hidden);
+            sidebar.show();
+            assert_eq!(sidebar.mode(), usual);
         }
-        // A dock is not a cover, and one waiting for space outlives it.
-        let mut sidebar = wide();
-        sidebar.show();
-        assert!(!sidebar.close_cover());
-        sidebar.toggle_full();
+        // One that a narrow window closed stays closed in a wide one.
+        let mut sidebar = full(true);
         sidebar.settle(false, true);
-        assert!(sidebar.close_cover());
+        assert!(sidebar.dismiss_sheet());
+        assert!(!sidebar.settle(true, false));
         assert_eq!(sidebar.mode(), Mode::Hidden);
-        sidebar.settle(true, false);
-        assert_eq!(sidebar.mode(), Mode::Dock);
     }
 
     #[test]

@@ -534,6 +534,7 @@ impl Host {
         };
         // Decisions keep the header, and with it the title.
         let body = if self.files.is_some() {
+            let body = self.sidebar_backdrop(body, cx);
             self.desktop_header(body, p, controls, window, cx)
         } else {
             let chrome = self.chrome(window);
@@ -605,7 +606,7 @@ impl Host {
                 let new = session.new_note();
                 let generation = self.file_lifecycle.generation();
                 let menu = new.activation.filter(|_| {
-                    self.files.is_some() && !self.modal_open() && !self.file_in_flight()
+                    self.files.is_some() && !self.menu_open() && !self.file_in_flight()
                 });
                 let plus = div()
                     .id(inspection::action_id("inspection-new", page, generation))
@@ -652,7 +653,7 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.dialog.is_some() || self.modal_open() || self.showing_pattern() {
+        if self.dialog.is_some() || self.control_blocked(intent) || self.showing_pattern() {
             return;
         }
         if intent.is_new() {
@@ -715,7 +716,11 @@ impl Host {
         icon: Option<Icon>,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        if self.modal_open() {
+        let blocked = match item.activation {
+            Some(intent) => self.control_blocked(intent),
+            None => self.modal_open(),
+        };
+        if blocked {
             let enabled = item.activation.take().is_some();
             if let Some(icon) = icon {
                 let face = button(false, cx, p, item.id, item.label, ButtonKind::Disabled);

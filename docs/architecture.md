@@ -344,8 +344,8 @@ captured revision and decision.
 
 Storage reads folders, Actions hides how, and Views owns what a window shows.
 The desktop's Files sidebar draws this tree and lists folders, but does not open
-files from it. Actions can read a listed file. No tab, Save or other write accepts
-one, and nothing in the desktop asks for it.
+files from it. Actions can read a listed file and tell which open item holds it. No
+tab, Save or other write accepts one, and nothing in the desktop asks for either.
 `Tree` in Views' `shell` module is separate. It filters rows supplied by its own
 tests and never reads a folder.
 
@@ -425,15 +425,47 @@ not a single child is refused there.
 `ListedFile` is not evidence that the file still exists. `ListedFile::open` starts
 from the root again through `Root::open_file` and returns a `PinnedFile`, which
 holds that file for reading. `same_file` compares two pins and only routes to an
-open item. It does not compare a pin with a tab opened through the picker. Each
-`reader` is an independent `PageReader` on the pinned file. After
-`ReadError::Changed`, take another reader from the pin to retry. Opening, reading
-and dropping the last holder can all block, so do them on a worker. A `PageReader`
-made from a path still opens that path as before.
+open item. [Held owners](#finding-who-holds-a-listed-file) also compares a pin
+with the disk version an open item holds. Each `reader` is an independent `PageReader` on the pinned file.
+After `ReadError::Changed`, take another reader from the pin to retry. Opening,
+reading and dropping the last holder can all block, so do them on a worker. A
+`PageReader` made from a path still opens that path as before.
 
 A pin's label, a row's label and a location's path are for display. Never open a
 file from one of them. There is no fallback to a path, and scripted folders in
 tests give files that always refuse to open.
+
+### Finding who holds a listed file
+
+`HeldOwner::find` in Actions compares a `PinnedFile` with the files that open items
+hold. The caller supplies them as pairs of an `OpenId` and a `HeldFile`, which is a
+`DiskVersion` or another pin. An item may supply several. For a version, Storage's
+`Version::same_listed` queries the identity of the open handle and compares it with
+the listed file's. On Windows that is the full 128-bit identifier. Names, paths and
+bytes play no part, so a renamed file still matches and an identical copy does not.
+
+| Outcome | What it means |
+| --- | --- |
+| `Unmatched` | Every supplied file was compared and none is the pinned one |
+| `One` | Only this item matched, and every comparison succeeded |
+| `Competing` | At least two items hold the file, whatever else failed |
+| `Unknown` | A comparison failed and no two items matched, so another owner may exist |
+
+The order of the items does not matter. Several matches from one item still count
+as one owner. A failed query is never read as a different file, so one match beside
+a failure stays `Unknown`. The scripted versions used in tests always fail this way.
+
+An inspection opened by path holds no file, so it has nothing to supply. The caller
+must account for it separately. `Unmatched` does not show that such an inspection
+shows another file, or that no item claims this one.
+
+No outcome admits a file to a tab, names a save destination or grants a write. A
+write still needs its own checked destination. This lookup is also separate from
+`Resolution`, which starts from a selected path. The answer describes the supplied
+files at the time of the call, so compare again if the open items change.
+
+Both calls query open handles and can block. Run them on a worker, never on the
+input thread.
 
 ### One browser per window
 

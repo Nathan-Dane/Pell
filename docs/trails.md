@@ -11,6 +11,7 @@ Read [AGENTS.md](../AGENTS.md) for workflow rules and
 | Unexpected read-only mode, raw bytes or format label | [Open and inspect](#open-and-inspect) |
 | Missing folder entries, followed links or a listing that looks complete too early | [List a folder](#list-a-folder) |
 | A listed file that is refused, or one that reads the wrong bytes | [Read a listed file](#read-a-listed-file) |
+| A listed file matched to the wrong open item, or to none | [Match a listed file to an open item](#match-a-listed-file-to-an-open-item) |
 | Lost folder rows, focus or filter matches, or a folder that never loads | [Browse a folder tree](#browse-a-folder-tree) |
 | Wrong caret, composition, selection or pasted text | [Input and clipboard](#input-and-clipboard) |
 | Undo, stale commands, corrupted chunks or retained memory | [Edits and history](#edits-and-history) |
@@ -205,6 +206,34 @@ unlisted siblings, stale roots, exact bytes and retry. Without the feature, the
 scripted cases are left out. Run `cargo test --locked -p pell-actions --doc` to
 check that names and kinds cannot be altered. CI does not run that one. On Windows
 run `cargo test --locked -p pell-file-metadata identity` for full identifiers.
+
+## Match a listed file to an open item
+
+This compares files that are already open. It never opens a tab or permits a write,
+and the desktop does not call it. The outcomes are in
+[architecture](architecture.md#finding-who-holds-a-listed-file).
+
+1. [Owners](../crates/actions/src/files/owners.rs) holds `HeldOwner::find`. If the
+   wrong item wins, check which `OpenId` the caller paired with each file. If the
+   outcome is `Unknown`, a comparison failed, even if another matched.
+   `Competing` needs two different items.
+2. `DiskVersion::same_listed` in [files](../crates/actions/src/files.rs) passes on a
+   held version. A scripted one has no file and always gives an error.
+3. `Version::same_listed` in [save](../crates/storage/src/save.rs) asks
+   `matches_handle` in the [open file](../crates/storage/src/listing/file.rs) to
+   query the version's handle. Start there if a renamed file stops matching or a
+   replacement with the same name does.
+4. If the outcome is `Unmatched` while the file is on screen, look for an
+   inspection opened by path. It holds no file, so the caller must account for it.
+
+`find` and `same_listed` query open handles and can block. If the window stalls, check
+that they run on a worker.
+
+Run `cargo test --locked -p pell-actions --test browse held` for renames, identical
+copies, order and competing items. Add `--features test-support` and use the filter
+`evidence` for comparisons that fail. Without the feature that test is left out. Run
+`cargo test --locked -p pell-storage --test listing activation::a_held_version` for
+a held version after both names were replaced.
 
 ## Browse a folder tree
 

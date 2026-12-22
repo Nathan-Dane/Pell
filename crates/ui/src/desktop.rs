@@ -464,6 +464,7 @@ impl Host {
             Action::Switch(id) => self.switch_tab(id, window, cx),
             Action::Close => self.close_tab(window, cx),
             Action::Heading(byte) => {
+                self.operations.yield_focus();
                 if let Screen::Example(p) = self.sessions.active_mut()
                     && let Some(input) = p.source_input()
                 {

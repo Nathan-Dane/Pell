@@ -13,6 +13,9 @@ use std::{
 mod fixture;
 #[cfg(feature = "test-support")]
 pub use fixture::{FixtureEntry, FixtureFolder};
+mod folder;
+use folder::Folder;
+pub use folder::ListedFolder;
 mod pinned;
 pub use pinned::PinnedFile;
 
@@ -37,27 +40,10 @@ pub enum EntryKind {
 /// }
 /// ```
 pub struct ListedEntry {
+    /// The folder that listed it, shared by all entries of that listing.
     folder: Arc<Folder>,
     name: OsString,
     kind: EntryKind,
-}
-
-/// The folder that listed an entry. All entries of one listing share it, so
-/// none of them holds a path of its own. It keeps nothing open.
-struct Folder {
-    root: BrowseRoot,
-    /// Checked child names from the root down to this folder.
-    relative: PathBuf,
-}
-
-impl Folder {
-    fn entry(folder: &Arc<Self>, name: OsString, kind: EntryKind) -> ListedEntry {
-        ListedEntry {
-            folder: folder.clone(),
-            name,
-            kind,
-        }
-    }
 }
 
 impl ListedEntry {
@@ -76,6 +62,13 @@ impl ListedEntry {
             folder: self.folder.clone(),
             name: self.name.clone(),
         })
+    }
+
+    /// Name this entry for a later listing. This reads nothing and refuses
+    /// anything but a folder.
+    pub fn folder(&self) -> Option<ListedFolder> {
+        (self.kind == EntryKind::Folder)
+            .then(|| ListedFolder::child(&self.folder, self.name.clone()))
     }
 }
 
@@ -152,7 +145,7 @@ impl BrowseFiles {
 }
 
 /// The picked folder. Clones share one authority to list it and the real
-/// folders below it. It cannot name a file. Only a [`ListedEntry`] can.
+/// folders below it. It cannot name any of them. Only a [`ListedEntry`] can.
 #[derive(Clone)]
 pub struct BrowseRoot(Arc<Picked>);
 
@@ -173,25 +166,9 @@ impl BrowseRoot {
         &self.0.path
     }
 
-    /// Open one folder below the root by its original child names. No names
-    /// means the root itself. Storage checks the root and every step again.
-    pub fn list(&self, names: &[OsString]) -> Result<FolderReader, BrowseError> {
-        let relative = relative(names).ok_or(BrowseError::Failed)?;
-        let source = match &self.0.source {
-            RootSource::Native(root) => Source::Native(
-                root.list(&relative)
-                    .map_err(|error| BrowseError::below_root(&error))?,
-            ),
-            #[cfg(feature = "test-support")]
-            RootSource::Fixture(folders) => Source::Fixture(folders.list(names)?),
-        };
-        Ok(FolderReader {
-            folder: Arc::new(Folder {
-                root: self.clone(),
-                relative,
-            }),
-            source,
-        })
+    /// The picked folder itself. Every folder below it comes from a listing.
+    pub fn folder(&self) -> ListedFolder {
+        ListedFolder::picked(self.clone())
     }
 }
 
@@ -216,18 +193,22 @@ pub struct ListedFile {
 
 impl ListedFile {
     /// Original names from the root down to the file, one per level. They
-    /// describe the file and cannot be used to open one.
-    pub fn components(&self) -> impl Iterator<Item = &OsStr> {
-        self.folder.relative.iter().chain([self.name.as_os_str()])
+    /// describe the file and cannot be used to open one. The cost grows with the
+    /// depth.
+    pub fn components(&self) -> Vec<&OsStr> {
+        let mut names = self.folder.names();
+        names.push(&self.name);
+        names
     }
 
     /// Open the regular file that has these names now, for reading only. Storage
     /// checks the root and every step again, and refuses a link. There is no
     /// fallback to a path, so a scripted root has no file to open.
     pub fn open(&self) -> Result<PinnedFile, BrowseError> {
+        let relative = relative(&self.components()).ok_or(BrowseError::Failed)?;
         match &self.folder.root.0.source {
             RootSource::Native(root) => root
-                .open_file(&self.folder.relative.join(&self.name))
+                .open_file(&relative)
                 .map(PinnedFile::new)
                 .map_err(|error| BrowseError::below_root(&error)),
             #[cfg(feature = "test-support")]
@@ -306,7 +287,7 @@ fn convert(folder: &Arc<Folder>, entries: Vec<Entry>) -> Vec<ListedEntry> {
 
 /// Join child names. A server can report a name that contains a separator or
 /// `..`, and joining it would silently name a different entry.
-fn relative(names: &[OsString]) -> Option<PathBuf> {
+fn relative(names: &[&OsStr]) -> Option<PathBuf> {
     names
         .iter()
         .all(|name| is_child_name(name))

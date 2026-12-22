@@ -236,7 +236,7 @@ fn a_large_folder_loads_in_batches_and_sorts_once_complete() {
     assert_eq!(browser.focused_row(), Some(TOTAL - 1));
     assert_eq!(browser.selected_row(), Some(TOTAL - 1));
     let file = browser.resolve_file(&first).expect("same file");
-    assert!(file.components().eq([OsStr::new("099999.md")]));
+    assert_eq!(file.components(), [OsStr::new("099999.md")]);
 
     // A refresh keeps every row in place until it is complete.
     browser.refresh();
@@ -424,7 +424,7 @@ fn a_file_carries_native_names_from_the_picked_root() {
     settle(&mut browser);
     let file = browser.resolve_file(&target(&browser, "a.md"));
     let names = [OsStr::new("line\nbreak"), OsStr::new("a.md")];
-    assert!(file.expect("file").components().eq(names));
+    assert_eq!(file.expect("file").components(), names);
 }
 
 #[test]

@@ -5,7 +5,6 @@
 //! each on a worker and pass its reply to [`Browser::deliver`]. Nothing here
 //! reads a disk, sorts or filters on the calling thread.
 mod listing;
-mod path;
 mod tree;
 mod work;
 
@@ -19,7 +18,6 @@ use crate::presentation::{
     },
 };
 use listing::Item;
-use path::FolderPath;
 use pell_actions::{OpenId, browse::BrowseFiles};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -438,8 +436,8 @@ impl Browser {
                 self.opening = None;
                 match result {
                     Ok(root) => {
-                        let base = mint();
-                        self.visit(Tree::new(root, FolderPath::default(), base));
+                        let folder = root.folder();
+                        self.visit(Tree::new(root, folder, mint()));
                     }
                     Err(error) => self.choice_error = Some(error),
                 }

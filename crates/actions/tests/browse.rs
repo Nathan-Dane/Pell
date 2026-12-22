@@ -1,6 +1,6 @@
 use pell_actions::browse::{
     BrowseError, BrowseFiles, BrowseRoot, EntryKind, FolderBatch, ListedEntry, ListedFile,
-    PinnedFile,
+    ListedFolder, PinnedFile,
 };
 use pell_actions::files::{PageReader, ReadError, SourcePage, SourceSpan};
 use std::{
@@ -34,19 +34,31 @@ impl Drop for Folder {
     }
 }
 
-fn names(names: &[&str]) -> Vec<OsString> {
-    names.iter().map(OsString::from).collect()
-}
-
 fn open(root: &Path) -> Result<BrowseRoot, BrowseError> {
     BrowseFiles::Native.open(root.to_owned())
 }
 
-fn entries(root: &BrowseRoot, below: &[&str]) -> Result<Vec<ListedEntry>, BrowseError> {
-    match root.list(&names(below))?.next_batch(|| false) {
+fn read(folder: &ListedFolder) -> Result<Vec<ListedEntry>, BrowseError> {
+    match folder.list()?.next_batch(|| false) {
         FolderBatch::Complete(entries) => Ok(entries),
         _ => panic!("a small folder completes in one batch"),
     }
+}
+
+/// Reach a folder through the listing of each one above it.
+fn below(root: &BrowseRoot, names: &[&str]) -> Result<ListedFolder, BrowseError> {
+    let mut folder = root.folder();
+    for name in names {
+        let entries = read(&folder)?;
+        let entry = entries.iter().find(|entry| entry.name() == *name);
+        let listed = entry.expect("listed entry").folder();
+        folder = listed.expect("listed as a folder");
+    }
+    Ok(folder)
+}
+
+fn entries(root: &BrowseRoot, names: &[&str]) -> Result<Vec<ListedEntry>, BrowseError> {
+    read(&below(root, names)?)
 }
 
 fn list(root: &Path, below: &[&str]) -> Result<Vec<(OsString, EntryKind)>, BrowseError> {
@@ -91,11 +103,14 @@ fn a_picked_root_lists_real_folders_one_level_at_a_time() -> io::Result<()> {
         list(&folder.0, &["Transport"]),
         Ok(vec![entry("Route.csv", EntryKind::File)])
     );
-    assert_eq!(list(&folder.0, &["Gone"]), Err(BrowseError::Missing));
-    assert_eq!(
-        list(&folder.0, &["Lake Sils.md"]),
-        Err(BrowseError::NotFolder)
-    );
+
+    // The same names lead to nothing, and then to a file.
+    let root = open(&folder.0).expect("picked folder");
+    let transport = below(&root, &["Transport"]).expect("listed folder");
+    fs::remove_dir_all(folder.0.join("Transport"))?;
+    assert_eq!(read(&transport).err(), Some(BrowseError::Missing));
+    fs::write(folder.0.join("Transport"), "")?;
+    assert_eq!(read(&transport).err(), Some(BrowseError::NotFolder));
     Ok(())
 }
 
@@ -108,9 +123,9 @@ fn a_replaced_root_is_told_apart_from_other_failures() -> io::Result<()> {
         panic!("the picked folder opens");
     };
     fs::rename(&picked, folder.0.join("moved"))?;
-    assert!(matches!(root.list(&[]), Err(BrowseError::Missing)));
+    assert!(matches!(root.folder().list(), Err(BrowseError::Missing)));
     fs::create_dir(&picked)?;
-    assert!(matches!(root.list(&[]), Err(BrowseError::Replaced)));
+    assert!(matches!(root.folder().list(), Err(BrowseError::Replaced)));
     Ok(())
 }
 
@@ -118,25 +133,17 @@ fn a_replaced_root_is_told_apart_from_other_failures() -> io::Result<()> {
 #[test]
 fn a_link_is_reported_and_never_followed() -> io::Result<()> {
     let folder = Folder::new()?;
-    std::os::unix::fs::symlink(&folder.0, folder.0.join("loop"))?;
-    assert_eq!(
-        list(&folder.0, &[]),
-        Ok(vec![entry("loop", EntryKind::Link)])
-    );
-    assert_eq!(list(&folder.0, &["loop"]), Err(BrowseError::NotFolder));
-    Ok(())
-}
-
-#[test]
-fn a_root_lists_only_by_child_names() -> io::Result<()> {
-    let folder = Folder::new()?;
+    let path = folder.0.join("loop");
+    fs::create_dir(&path)?;
     let root = open(&folder.0).expect("picked folder");
-    for hostile in ["", ".", "..", "/", "a/b", "a/", "/etc"] {
-        assert!(
-            matches!(root.list(&names(&[hostile])), Err(BrowseError::Failed)),
-            "{hostile}"
-        );
-    }
+    let listed = below(&root, &["loop"]).expect("listed folder");
+
+    fs::remove_dir(&path)?;
+    std::os::unix::fs::symlink(&folder.0, &path)?;
+    assert_eq!(read(&listed).err(), Some(BrowseError::NotFolder));
+    let entries = entries(&root, &[]).expect("listed folder");
+    assert_eq!(entries[0].kind(), EntryKind::Link);
+    assert!(entries[0].folder().is_none() && entries[0].file().is_none());
     Ok(())
 }
 
@@ -347,13 +354,73 @@ fn a_scripted_entry_cannot_forge_a_file() -> io::Result<()> {
     // A server can report any name. None of these is a child.
     for name in ["", ".", "..", "/", "a/b", "note.md/", "../note.md", "/etc"] {
         assert!(script(vec![(name, EntryKind::File)])[0].file().is_none());
+        let listed = script(vec![(name, EntryKind::Folder)])[0].folder();
+        let refused = read(&listed.expect("scripted folder")).err();
+        assert_eq!(refused, Some(BrowseError::Failed), "{name}");
     }
     for kind in [EntryKind::Folder, EntryKind::Link, EntryKind::Unavailable] {
-        assert!(script(vec![("note.md", kind)])[0].file().is_none());
+        let entry = &script(vec![("note.md", kind)])[0];
+        assert!(entry.file().is_none());
+        assert_eq!(entry.folder().is_some(), kind == EntryKind::Folder);
     }
     // The name leads to a real file, but a scripted root never reads one.
     let file = script(vec![("note.md", EntryKind::File)])[0].file();
     let refused = file.expect("scripted file").open().err();
     assert_eq!(refused, Some(BrowseError::Unsupported));
     Ok(())
+}
+
+/// Whole paths of these names would take about 500 MB. The stack leaves about
+/// 130 bytes for each level, so releasing one inside another would overflow it.
+#[cfg(feature = "test-support")]
+#[test]
+fn retained_listings_of_long_names_share_every_prefix() {
+    use pell_actions::browse::{FixtureEntry, FixtureFolder};
+    const DEPTH: usize = 2000;
+
+    let run = || {
+        let long = "x".repeat(255);
+        let files = BrowseFiles::fixture(move |_| {
+            let entries = [
+                ("note.md", EntryKind::File),
+                (long.as_str(), EntryKind::Folder),
+            ];
+            let entries = entries.map(|(name, kind)| {
+                Ok(FixtureEntry {
+                    name: name.into(),
+                    kind,
+                })
+            });
+            Ok(FixtureFolder::new(entries.into_iter()))
+        });
+        let root = files.open("/Engadin".into()).expect("scripted root");
+        let mut folder = root.folder();
+        let mut retained = Vec::new();
+        for _ in 0..DEPTH {
+            // Two listings of one folder, as during a refresh.
+            for _ in 0..2 {
+                let entries = read(&folder).expect("scripted folder");
+                let child = entries[1].folder().expect("listed folder");
+                assert!(child.shares(&folder), "names were copied");
+                retained.push(entries);
+            }
+            let newest = retained.last().expect("listing");
+            folder = newest[1].folder().expect("listed folder");
+        }
+        assert_eq!(folder.components().len(), DEPTH);
+        let file = retained.last().expect("listing")[0].file();
+        let file = file.expect("listed file");
+        assert_eq!(file.components().len(), DEPTH);
+
+        // The deepest file alone keeps the chain until it is released.
+        drop((retained, folder, root));
+        assert_eq!(file.components().len(), DEPTH);
+        drop(file);
+    };
+    std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(run)
+        .expect("start a thread")
+        .join()
+        .expect("deep listings");
 }

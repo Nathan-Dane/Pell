@@ -4,11 +4,11 @@ use crate::presentation::{
     CloseRequest,
     sidebar::{EntryKind, RowKey},
 };
-use pell_actions::browse::{ListedEntry, ListedFile};
+use pell_actions::browse::{ListedEntry, ListedFile, ListedFolder};
 use std::{collections::HashMap, ffi::OsStr, sync::Arc};
 
 pub(super) struct Item {
-    /// What the folder reported. Only this can name the file.
+    /// What the folder reported. Only this can name the file or folder.
     entry: ListedEntry,
     pub label: String,
     /// Lowercase label for sorting and filtering.
@@ -26,6 +26,10 @@ impl Item {
 
     pub fn file(&self) -> Option<ListedFile> {
         self.entry.file()
+    }
+
+    pub fn folder(&self) -> Option<ListedFolder> {
+        self.entry.folder()
     }
 }
 

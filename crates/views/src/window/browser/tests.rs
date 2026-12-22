@@ -23,12 +23,14 @@ fn settle(browser: &mut Browser) {
 }
 
 fn deep_tree() {
-    // Every folder holds one folder, and the deepest holds one file.
-    let mut browser = Browser::new(BrowseFiles::fixture(|names| {
+    // Every folder holds one folder, and the deepest holds one file. Whole
+    // paths of these names would take about 500 MB if every listing kept one.
+    let long = format!("deeper{}", "x".repeat(249));
+    let mut browser = Browser::new(BrowseFiles::fixture(move |names| {
         let (name, kind) = if names.len() == DEPTH {
             ("last.md", EntryKind::File)
         } else {
-            ("deeper", EntryKind::Folder)
+            (long.as_str(), EntryKind::Folder)
         };
         Ok(FixtureFolder::new(std::iter::once(Ok(FixtureEntry {
             name: name.into(),
@@ -50,19 +52,27 @@ fn deep_tree() {
         .iter()
         .map(|queued| match &queued.job {
             StorageJob::Load(Load {
-                source: LoadSource::Open(_, path),
+                source: LoadSource::Open(path),
                 ..
-            }) => path,
+            }) => path.clone(),
             _ => panic!("a refresh only opens folders"),
         })
         .collect();
     assert_eq!(paths.len(), DEPTH + 1);
     for pair in paths.windows(2) {
-        assert!(pair[1].shares(pair[0]), "names were copied");
+        assert!(pair[1].shares(&pair[0]), "names were copied");
     }
     assert_eq!(paths[DEPTH].components().len(), DEPTH);
     settle(&mut browser);
     assert_eq!(browser.count(), DEPTH + 1);
+    // The entries of every retained listing share those names as well.
+    let tree = browser.tree.as_ref().expect("location");
+    for (depth, path) in paths[..DEPTH].iter().enumerate() {
+        let spot = browser.row(depth).expect("folder").target.spot;
+        let listed = tree.item(spot).and_then(Item::folder);
+        assert!(listed.expect("listed folder").shares(path));
+    }
+    drop(paths);
 
     // A replaced query stops its job, and only the folders match the next one.
     browser.set_filter("last");
@@ -93,7 +103,7 @@ fn deep_tree() {
     assert_eq!((last.label, usize::from(last.depth)), ("last.md", DEPTH));
     assert_eq!((last.place, last.siblings), (0, 1));
     let file = browser.resolve_file(&last.target).expect("listed file");
-    assert_eq!(file.components().count(), DEPTH + 1);
+    assert_eq!(file.components().len(), DEPTH + 1);
 
     // Clearing restores the closed folder, and opening it shows every level.
     browser.set_filter("");
@@ -113,7 +123,7 @@ fn listed(serial: usize, entries: Vec<FixtureEntry>) -> Listing {
     let files =
         BrowseFiles::fixture(move |_| Ok(FixtureFolder::new(entries.clone().into_iter().map(Ok))));
     let root = files.open("/Engadin".into()).expect("scripted root");
-    let mut reader = root.list(&[]).expect("scripted folder");
+    let mut reader = root.folder().list().expect("scripted folder");
     loop {
         match reader.next_batch(|| false) {
             FolderBatch::Partial { entries, rest } => {

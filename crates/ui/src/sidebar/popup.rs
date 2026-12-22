@@ -434,7 +434,7 @@ mod tests {
 
     #[test]
     fn window_and_document_shortcuts_stop_at_the_menu() {
-        let event = |key: &str, primary: bool| {
+        let event = |key: &'static str, primary: bool| {
             let mut keystroke = gpui::Keystroke::parse(key).expect("key");
             if primary {
                 keystroke.modifiers.platform = cfg!(target_os = "macos");

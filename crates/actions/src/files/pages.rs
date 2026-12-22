@@ -1,5 +1,5 @@
 use pell_storage::inspection::{Failure, Reader as StorageReader, Span};
-use pell_storage::listing::ListedFile;
+use pell_storage::listing::ListedFile as StorageListedFile;
 use std::path::PathBuf;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -50,7 +50,7 @@ pub struct PageReader {
 enum Source {
     Path(PathBuf),
     /// An open file. Its path is never used to reach it again.
-    Pinned(ListedFile),
+    Pinned(StorageListedFile),
 }
 
 impl Source {
@@ -67,7 +67,7 @@ impl PageReader {
         Self::from_source(Source::Path(path))
     }
 
-    pub(crate) fn pinned(file: ListedFile) -> Self {
+    pub(crate) fn pinned(file: StorageListedFile) -> Self {
         Self::from_source(Source::Pinned(file))
     }
 

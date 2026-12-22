@@ -1,5 +1,5 @@
-//! Read-only folder handles. Children are opened from the parent handle rather
-//! than a path, so a replaced component cannot redirect them.
+//! Read-only folder handles. Child folders and files are opened from the parent
+//! handle rather than a path, so a replaced component cannot redirect them.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
@@ -18,19 +18,20 @@ use windows_sys::Wdk::Storage::FileSystem::{
     NtCreateFile,
 };
 use windows_sys::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES,
-    ERROR_NOT_SUPPORTED, RtlNtStatusToDosError, UNICODE_STRING,
+    ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, RtlNtStatusToDosError, UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FULL_DIR_INFO, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FileFullDirectoryInfo, FileIdInfo,
+    FILE_FULL_DIR_INFO, FILE_GENERIC_READ, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileFullDirectoryInfo,
     GetFileInformationByHandleEx, SYNCHRONIZE,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
+use super::identity::{FileIdentity, identity};
+
 const ACCESS: u32 = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
-// Never stop other programs from renaming or deleting the folder.
+// Never stop other programs from renaming or deleting what is open.
 const SHARE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 
 const BUFFER_LEN: usize = 16 * 1024;
@@ -61,6 +62,28 @@ impl Folder {
     /// Open one direct child folder by its original name, refusing any reparse
     /// point such as a symbolic link or junction.
     pub fn open_child(&self, name: &OsStr) -> io::Result<Self> {
+        let file = self.open_relative(name, ACCESS, FILE_DIRECTORY_FILE)?;
+        // The check uses the opened object, so a later swap cannot affect it.
+        if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::ErrorKind::NotADirectory.into());
+        }
+        Ok(Self(file))
+    }
+
+    /// Open one direct child for reading by its original name. A folder or any
+    /// reparse point is [`io::ErrorKind::Unsupported`].
+    pub fn open_file(&self, name: &OsStr) -> io::Result<File> {
+        let file = self.open_relative(name, FILE_GENERIC_READ, 0)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        Ok(file)
+    }
+
+    /// Open one existing child from this handle without following a reparse
+    /// point. The caller checks what was opened.
+    fn open_relative(&self, name: &OsStr, access: u32, options: u32) -> io::Result<File> {
         let mut units = child_name(name)?;
         let length = u16::try_from(units.len() * size_of::<u16>())
             .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
@@ -87,14 +110,14 @@ impl Folder {
         let status = unsafe {
             NtCreateFile(
                 &mut handle,
-                ACCESS,
+                access,
                 &attributes,
                 &mut status_block,
                 ptr::null(),
                 FILE_ATTRIBUTE_NORMAL,
                 SHARE,
                 FILE_OPEN,
-                FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+                options | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
                 ptr::null(),
                 0,
             )
@@ -106,41 +129,12 @@ impl Folder {
         }
         // SAFETY: The call succeeded, so it returned a new handle that nothing
         // else owns or closes.
-        let file = File::from(unsafe { OwnedHandle::from_raw_handle(handle) });
-        // The check uses the opened object, so a later swap cannot affect it.
-        if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(io::ErrorKind::NotADirectory.into());
-        }
-        Ok(Self(file))
+        Ok(File::from(unsafe { OwnedHandle::from_raw_handle(handle) }))
     }
 
-    /// Read which folder this handle refers to. A volume that cannot say is
-    /// [`io::ErrorKind::Unsupported`]. There is no fallback to the older 64-bit
-    /// index, which two live folders on one ReFS volume can share.
-    pub fn identity(&self) -> io::Result<FolderIdentity> {
-        let mut info = FILE_ID_INFO::default();
-        // SAFETY: `self` keeps the synchronous handle live. The exclusively
-        // borrowed value is initialized, has the layout this class writes and
-        // is writable for its full size.
-        let ok = unsafe {
-            GetFileInformationByHandleEx(
-                self.0.as_raw_handle(),
-                FileIdInfo,
-                ptr::from_mut(&mut info).cast(),
-                size_of::<FILE_ID_INFO>() as u32,
-            )
-        };
-        if ok == 0 {
-            let error = io::Error::last_os_error();
-            return match error.raw_os_error().map(|code| code as u32) {
-                // How volumes without this query refuse it.
-                Some(ERROR_INVALID_FUNCTION | ERROR_INVALID_PARAMETER | ERROR_NOT_SUPPORTED) => {
-                    Err(no_identity())
-                }
-                _ => Err(error),
-            };
-        }
-        FolderIdentity::new(&info)
+    /// Read which folder this handle refers to, as [`identity`] does.
+    pub fn identity(&self) -> io::Result<FileIdentity> {
+        identity(&self.0)
     }
 
     /// Read the direct children in native order, one bounded buffer at a time.
@@ -210,35 +204,6 @@ impl Folder {
             _ => Err(error),
         }
     }
-}
-
-/// A volume serial number and the full 128-bit file identifier on that volume.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FolderIdentity {
-    volume: u64,
-    file: [u8; 16],
-}
-
-impl FolderIdentity {
-    /// Refuse the reserved values that stand for a missing identifier. Every
-    /// folder on such a volume would otherwise compare equal.
-    fn new(info: &FILE_ID_INFO) -> io::Result<Self> {
-        let file = info.FileId.Identifier;
-        if file == [0; 16] || file == [u8::MAX; 16] {
-            return Err(no_identity());
-        }
-        Ok(Self {
-            volume: info.VolumeSerialNumber,
-            file,
-        })
-    }
-}
-
-fn no_identity() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::Unsupported,
-        "this volume does not identify its folders",
-    )
 }
 
 /// One direct child as the folder reported it.

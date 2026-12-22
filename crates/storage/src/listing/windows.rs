@@ -1,11 +1,11 @@
 //! Folder access through the metadata bridge, relative to open handles.
 
 use std::ffi::OsStr;
+use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use pell_file_metadata::Folder;
-pub(super) use pell_file_metadata::FolderIdentity as Identity;
+pub(super) use pell_file_metadata::{FileIdentity as Identity, Folder};
 
 use super::{Entry, Kind};
 
@@ -20,6 +20,13 @@ pub(super) fn open_root(path: &Path) -> io::Result<Folder> {
 /// Open one direct child, refusing a link.
 pub(super) fn open_child(folder: &Folder, name: &OsStr) -> io::Result<Folder> {
     folder.open_child(name)
+}
+
+/// Open one direct child that is a regular file, and read which file it is.
+pub(super) fn open_file(folder: &Folder, name: &OsStr) -> io::Result<(File, Identity)> {
+    let file = folder.open_file(name)?;
+    let identity = pell_file_metadata::identity(&file)?;
+    Ok((file, identity))
 }
 
 pub(super) fn identity(folder: &Folder) -> io::Result<Identity> {

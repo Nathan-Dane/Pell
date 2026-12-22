@@ -186,6 +186,9 @@ fn windows_path(path: &Path) -> std::path::PathBuf {
     path.components().collect()
 }
 
+#[path = "listing/activation.rs"]
+mod activation;
+
 mod expansion {
     use super::*;
 
@@ -370,15 +373,15 @@ mod expansion {
     }
 
     #[cfg(target_os = "linux")]
-    fn is_open(path: &Path) -> io::Result<bool> {
+    pub(super) fn is_open(path: &Path) -> io::Result<bool> {
         Ok(fs::read_dir("/proc/self/fd")?
             .flatten()
             .any(|fd| fs::read_link(fd.path()).is_ok_and(|target| target == path)))
     }
 
-    /// Exclusive access fails while any other handle can read the folder.
+    /// Exclusive access fails while any other handle can read the path.
     #[cfg(windows)]
-    fn is_open(path: &Path) -> io::Result<bool> {
+    pub(super) fn is_open(path: &Path) -> io::Result<bool> {
         use std::os::windows::fs::OpenOptionsExt;
         const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
         const ERROR_SHARING_VIOLATION: i32 = 32;

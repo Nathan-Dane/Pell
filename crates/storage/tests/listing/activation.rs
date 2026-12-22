@@ -143,6 +143,30 @@ fn file_links_and_special_files_are_refused_without_waiting() -> io::Result<()> 
     Ok(())
 }
 
+/// Creating a file link needs Developer Mode or an elevated account. Without
+/// either, only the junction case above covers a linked leaf.
+#[cfg(windows)]
+#[test]
+fn file_links_are_refused_where_they_can_be_created() -> io::Result<()> {
+    use std::os::windows::fs::symlink_file;
+    const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
+
+    let dir = tempfile::tempdir()?;
+    fs::write(dir.path().join("note.md"), TEXT)?;
+    let root = Root::open(dir.path())?;
+    for (target, name) in [("note.md", "link"), ("missing", "dangling")] {
+        match symlink_file(target, dir.path().join(name)) {
+            Err(error) if error.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD) => {
+                eprintln!("skipped, this account cannot create file links");
+                return Ok(());
+            }
+            created => created?,
+        }
+        assert_refused(root.open_file(Path::new(name)), io::ErrorKind::Unsupported);
+    }
+    Ok(())
+}
+
 #[test]
 fn only_child_names_that_end_in_a_file_are_accepted() -> io::Result<()> {
     let (_dir, base) = fixture()?;
@@ -214,6 +238,57 @@ fn readers_page_independently_and_keep_the_file_after_a_swap() -> io::Result<()>
         &mut last,
     );
     assert!(last.ends_with(b"more"));
+    Ok(())
+}
+
+#[test]
+fn cloned_files_serve_different_pages_at_the_same_time() -> io::Result<()> {
+    use std::sync::Barrier;
+    const PAGES: usize = 3;
+    const ROUNDS: usize = 300;
+
+    let (_dir, base) = fixture()?;
+    let input: Vec<u8> = (0..20_000_u32).map(|index| (index % 251) as u8).collect();
+    fs::write(base.join("root").join("large.bin"), &input)?;
+    let listed = activate(&base.join("root"), "large.bin")?;
+
+    // Pages read alone, which together are the whole file.
+    let mut alone = open_reader(&listed);
+    let expected: Vec<Vec<u8>> = (0..PAGES)
+        .map(|index| {
+            let mut bytes = Vec::new();
+            append(&alone.page(index as u64).expect("page"), &mut bytes);
+            bytes
+        })
+        .collect();
+    assert_eq!(expected.concat(), input);
+
+    let barrier = Barrier::new(2);
+    let run = |mut reader: Reader, first: usize| {
+        let mut wrong = Vec::new();
+        for round in 0..ROUNDS {
+            let index = (first + round) % PAGES;
+            barrier.wait();
+            // Panicking here would leave the other thread waiting forever.
+            let matches = reader.page(index as u64).is_ok_and(|page| {
+                let mut bytes = Vec::new();
+                append(&page, &mut bytes);
+                bytes == expected[index]
+            });
+            if !matches {
+                wrong.push((round, index));
+            }
+        }
+        wrong
+    };
+    let left = open_reader(&listed.clone());
+    let right = open_reader(&listed);
+    let (left, right) = std::thread::scope(|scope| {
+        let left = scope.spawn(|| run(left, 0));
+        let right = run(right, 1);
+        (left.join().expect("reader thread"), right)
+    });
+    assert_eq!((left, right), (Vec::new(), Vec::new()));
     Ok(())
 }
 

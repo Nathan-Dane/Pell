@@ -53,6 +53,11 @@ impl StatusMetrics {
         labels::document(self.document.words, self.document.characters)
     }
 
+    /// Names the control that opens Document details, whatever the row shows.
+    pub fn details_accessible_label(self) -> String {
+        labels::details(self.document.words, self.document.characters)
+    }
+
     pub fn selection_accessible_label(self) -> Option<String> {
         let selection = self.selection?;
         Some(labels::selection(selection.words, selection.characters))

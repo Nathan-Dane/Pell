@@ -229,6 +229,14 @@ scale it was measured in. Any change to those or to the form ends it, as do
 Escape, another button, lost activation or a menu. The splitter follows the
 list's controls in focus order. When a dock folds, it hands focus to the filter.
 
+Document details is a page of the desktop menu. Views' `document_facts` supplies
+the counts, estimate and file facts, and the host adds its current file
+messages. They are built only while the card is open. The status keeps
+its text, size and selection counts behind the card. Design's `StatusCard`
+places the card above it. The button beneath the status shares the menu's epoch,
+so a press cannot reach another document. File details still owns the path and
+save state.
+
 The header and lists compare Views' `OpenState` on each frame. They project file
 details again only when a document, its order or its modified state changes.
 

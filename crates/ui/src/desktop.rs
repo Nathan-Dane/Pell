@@ -35,6 +35,7 @@ use std::{
 };
 use tab_list::{Around, Section, Surface};
 
+mod details;
 mod reorder;
 pub(super) mod tab_list;
 
@@ -79,6 +80,8 @@ pub(super) struct Tabs {
     moved: Option<gpui::SharedString>,
     /// The painted header, which menus use as their anchor.
     header: Option<header_layout::DocumentHeader>,
+    /// The painted document status, local to its pane. Its details open above it.
+    pub status: Option<pell_design::placement::LowerBounds>,
     pub pristine: bool,
 }
 
@@ -334,12 +337,19 @@ pub(super) enum Page {
     More,
     /// Every action the active document supports.
     Actions,
+    /// What the document status reports, with a link to File details.
+    Document,
 }
 
 impl Page {
     /// Whether the menu mounts the live tab list on this page.
     fn lists_tabs(self) -> bool {
         self == Self::Overflow
+    }
+
+    /// Whether the menu's scroll position belongs to its rows.
+    fn scrolls_rows(self) -> bool {
+        !matches!(self, Self::Overflow | Self::Document)
     }
 }
 
@@ -352,12 +362,13 @@ enum Trigger {
 }
 
 impl Trigger {
-    /// Pages reached from More stay under it.
+    /// Pages reached from More stay under it. Document details needs the same
+    /// File menu beneath but takes its place from the status.
     fn new(page: Page) -> Self {
         match page {
             Page::Start => Self::Plus,
             Page::Overflow => Self::Overflow,
-            Page::Outline | Page::More | Page::Actions => Self::More,
+            Page::Outline | Page::More | Page::Actions | Page::Document => Self::More,
         }
     }
 }
@@ -444,6 +455,11 @@ fn actions(screen: &Screen, pending: Pending) -> Vec<(Home, &'static str, Action
     ));
     if matches!(screen, Screen::Example(_)) {
         list.push((Home::More, text::OUTLINE, Action::Page(Page::Outline)));
+        list.push((
+            Home::Window,
+            text::DOCUMENT_DETAILS,
+            Action::Page(Page::Document),
+        ));
     }
     list.retain(|(.., action)| pending.allows(action));
     list
@@ -538,7 +554,7 @@ pub(super) struct Menu {
 
 impl Menu {
     /// The focused row to scroll to after a resize, new rows or a focus change.
-    /// Pages with a tab list keep their own scroll position.
+    /// Tab lists and Document details keep their own scroll position.
     fn reveal(
         &self,
         focused: Option<usize>,
@@ -547,7 +563,7 @@ impl Menu {
         pressing: bool,
     ) -> Option<usize> {
         let focused = focused
-            .filter(|_| !self.page.lists_tabs())
+            .filter(|_| self.page.scrolls_rows())
             .map(|item| ActionReveal {
                 item,
                 viewport: client,
@@ -829,6 +845,8 @@ impl Host {
             }
             // A way back, and a focus target when there are no headings.
             row(text::ALL_ACTIONS.into(), Action::Page(Page::Actions));
+        } else if page == Page::Document {
+            row(text::DETAILS.into(), Action::Details);
         }
         self.tab_navigation = window.last_input_was_keyboard();
         let previous = self.tabs.menu.take();
@@ -909,6 +927,11 @@ impl Host {
             cx.stop_propagation();
             return;
         }
+        if self.document_details_key(event, cx) {
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         let key = &event.keystroke;
         if menu.page.lists_tabs() && key.key != "escape" {
             let around = Around {
@@ -944,7 +967,9 @@ impl Host {
         {
             self.tab_navigation = true;
             window.focus(&menu.rows[i].2, cx);
-            menu.scroll.scroll_to_item(i);
+            if menu.page.scrolls_rows() {
+                menu.scroll.scroll_to_item(i);
+            }
             cx.notify();
         }
         window.prevent_default();
@@ -981,7 +1006,8 @@ impl Host {
         if let Some(item) = menu.reveal(focused, client, epoch, pressing) {
             menu.scroll.scroll_to_item(item);
         }
-        let role = if menu.page.lists_tabs() {
+        let document = menu.page == Page::Document;
+        let role = if menu.page.lists_tabs() || document {
             Role::Dialog
         } else {
             Role::Menu
@@ -992,14 +1018,10 @@ impl Host {
             Page::More => text::MORE,
             Page::Actions => text::ALL_ACTIONS,
             Page::Outline => text::OUTLINE,
+            Page::Document => text::DOCUMENT_DETAILS,
         };
         let card = modal::menu_card(("desktop-menu", epoch), p)
             .absolute()
-            .left(left)
-            .top(top)
-            .w(width)
-            .max_h(client.height - top - px(14.))
-            .track_scroll(&menu.scroll)
             .role(role)
             .aria_label(label)
             .a11y_synthetic_children(|b| b.parent_node().set_modal());
@@ -1020,7 +1042,11 @@ impl Host {
                     text::FILES,
                     ButtonKind::Quiet,
                 )
-                .role(Role::MenuItem)
+                .role(if document {
+                    Role::Button
+                } else {
+                    Role::MenuItem
+                })
                 .aria_label(label.clone())
                 .justify_start()
                 .flex_none()
@@ -1066,17 +1092,25 @@ impl Host {
             .flatten();
         // Only the link to every action is left without headings.
         let empty = menu.page == Page::Outline && menu.rows.len() == 1;
-        let card = card
-            .when(empty, |el| {
-                el.child(
-                    div()
-                        .p_2()
-                        .text_color(gpui::rgb(p.disabled))
-                        .child(text::NO_HEADINGS),
-                )
-            })
-            .children(rows)
-            .children(list.into_iter().flatten());
+        let card = if document {
+            self.document_details(card, menu, rows, p, window)
+        } else {
+            card.left(left)
+                .top(top)
+                .w(width)
+                .max_h(client.height - top - px(14.))
+                .track_scroll(&menu.scroll)
+                .when(empty, |el| {
+                    el.child(
+                        div()
+                            .p_2()
+                            .text_color(gpui::rgb(p.disabled))
+                            .child(text::NO_HEADINGS),
+                    )
+                })
+                .children(rows)
+                .children(list.into_iter().flatten())
+        };
         root.capture_key_down(cx.listener(Host::desktop_menu_key))
             .capture_key_up(cx.listener(|host, event, window, cx| {
                 host.tab_list_key_up(Surface::Menu, event, window, cx);

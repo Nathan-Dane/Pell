@@ -183,6 +183,19 @@ Document counts sit at the lower right. Selecting text adds the selection's
 own counts above them and leaves the document counts in place. Counts can give
 way to other messages in a narrow window.
 
+Choose that status, or **Document details** in All actions, to see what is
+behind it. The card shows current messages in full, the document and selection
+counts, an estimated reading time, and the format, encoding, size and edit
+limit. Choose **File details** in it for the path and save state. Scroll with
+Page Up, Page Down, Home and End. Escape or a press outside closes the card.
+Focus returns to the status if you opened it there from the keyboard, to
+**More** if you came from All actions, and otherwise to the note. Your text,
+selection and place stay as they were.
+
+Reading time divides the word count by 210 words per minute and rounds up to
+whole minutes. A note without words has no estimate. It is a rough guide, and
+a poor one for tables, code and languages written without spaces.
+
 **No recovery** means unsaved text is lost if Pell stops unexpectedly. A
 temporary copy also reminds you to use Save As. The status stays quiet about
 size until 8,192 bytes or fewer remain, then shows **Near 131,072 byte limit**.

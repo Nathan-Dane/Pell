@@ -2,6 +2,7 @@
 mod clipboard;
 mod close;
 pub mod desktop;
+mod document_facts;
 mod editor;
 pub mod field;
 mod file_facts;
@@ -18,6 +19,7 @@ pub use super::source::{Affinity, Anchor, CommandError, Direction, Selection, Vi
 use super::{EditIntent, SAMPLE, en, task_marker};
 pub use clipboard::{ClipboardCommand, ClipboardReply, ClipboardRequest};
 pub use close::{CloseAnswer, CloseRequest};
+pub use document_facts::FactGroup;
 use editor::Editor;
 pub use file_facts::{FileFact, FileFacts};
 pub use gallery::Gallery;

@@ -100,7 +100,12 @@ fn file_card(id: impl Into<gpui::ElementId>, p: Palette, fit: &placement::Fit) -
         .text_color(rgb(p.ink))
 }
 
-fn reading_offset(key: &str, offset: Pixels, page: Pixels, limit: Pixels) -> Option<Pixels> {
+pub(super) fn reading_offset(
+    key: &str,
+    offset: Pixels,
+    page: Pixels,
+    limit: Pixels,
+) -> Option<Pixels> {
     let next = match key {
         "pageup" => offset + page,
         "pagedown" => offset - page,
@@ -115,7 +120,11 @@ const DETAILS_LINE_HEIGHT: f32 = 21.;
 const DETAILS_PADDING: f32 = 4.;
 const DETAILS_LABEL_WIDTH: f32 = 68.;
 
-fn details_scroll_budget(card_height: Pixels, card_inset: f32, row_height: Pixels) -> Pixels {
+pub(super) fn details_scroll_budget(
+    card_height: Pixels,
+    card_inset: f32,
+    row_height: Pixels,
+) -> Pixels {
     let chrome = row_height + px(MENU_GROUP_GAP + 2. * (card_inset + DETAILS_PADDING));
     let available = (card_height - chrome).max(px(0.));
     let line = px(DETAILS_LINE_HEIGHT);
@@ -160,14 +169,19 @@ fn destination_body(
                         id = "file-destination",
                         details.destination_label()
                     ))
-                    .children(facts.into_iter().flatten().map(|fact| fact_row(p, fact))),
+                    .children(
+                        facts
+                            .into_iter()
+                            .flatten()
+                            .map(|fact| fact_row(p, fact, DETAILS_LABEL_WIDTH)),
+                    ),
             )
             .child(scroll_cue(p, scroll)),
     )
 }
 
 /// Label and value are separate text nodes, read in order.
-fn fact_row(p: Palette, fact: FileFact) -> Div {
+pub(super) fn fact_row(p: Palette, fact: FileFact, label_width: f32) -> Div {
     div()
         .flex()
         .flex_none()
@@ -175,7 +189,7 @@ fn fact_row(p: Palette, fact: FileFact) -> Div {
         .child(
             div()
                 .flex_none()
-                .w(px(DETAILS_LABEL_WIDTH))
+                .w(px(label_width))
                 .text_color(rgb(p.quiet))
                 .child(gpui::text!(id = (fact.id, 0usize), fact.label)),
         )
@@ -188,7 +202,7 @@ fn fact_row(p: Palette, fact: FileFact) -> Div {
         )
 }
 
-fn scroll_cue(p: Palette, scroll: &ScrollHandle) -> impl IntoElement {
+pub(super) fn scroll_cue(p: Palette, scroll: &ScrollHandle) -> impl IntoElement {
     let scroll = scroll.clone();
     gpui::canvas(
         |_, _, _| (),
@@ -1228,8 +1242,11 @@ impl Host {
         }
     }
 
+    /// Other menus replace this feedback. Document details explains the status,
+    /// so both keep showing it.
     pub(super) fn background_file_feedback(&self) -> Option<&'static str> {
-        if self.panel.is_some() || self.dialog.is_some() {
+        let covered = self.panel.is_some() && !self.showing_document_details();
+        if covered || self.dialog.is_some() {
             return None;
         }
         self.displayed_phase()

@@ -321,3 +321,138 @@ fn changing_representation_preserves_document_counts_and_hides_inactive_selectio
         pell_views::SAMPLE
     );
 }
+
+type Values = Vec<(&'static str, String)>;
+
+/// Each group as its heading and its labelled values.
+fn details(presenter: &Presenter) -> Vec<(&'static str, Values)> {
+    presenter
+        .document_facts()
+        .expect("editable document")
+        .into_iter()
+        .map(|group| {
+            let facts = group.facts.into_iter();
+            (
+                group.label,
+                facts.map(|fact| (fact.label, fact.value)).collect(),
+            )
+        })
+        .collect()
+}
+
+fn note(text: &str) -> Presenter {
+    let mut presenter = Presenter::untitled();
+    presenter
+        .replace_source(&presenter.source_capture().expect("Source"), text)
+        .expect("fixture");
+    presenter
+}
+
+#[test]
+fn reading_time_rounds_up_and_needs_a_word() {
+    let reading = |presenter: &Presenter| {
+        details(presenter)[0]
+            .1
+            .iter()
+            .find(|(label, _)| *label == "Reading time")
+            .map(|(_, value)| value.clone())
+    };
+    assert_eq!(reading(&Presenter::untitled()), None);
+    assert_eq!(reading(&note(" \r\n\t")), None);
+    for (words, minutes) in [(1, 1), (210, 1), (211, 2), (420, 2), (421, 3)] {
+        assert_eq!(
+            reading(&note(&"word ".repeat(words))),
+            Some(format!("About {minutes} min at 210 words per minute")),
+            "{words}"
+        );
+    }
+}
+
+#[test]
+fn document_details_follow_the_selection_without_changing_the_document() {
+    let mut presenter = note("one two three");
+    let capture = |p: &Presenter| p.source_capture().expect("Source");
+    let headings = |p: &Presenter| -> Vec<&'static str> {
+        details(p).into_iter().map(|(label, _)| label).collect()
+    };
+    assert_eq!(headings(&presenter), ["Document", "File"]);
+
+    let selected = selection(7, 4);
+    presenter
+        .select_source(&capture(&presenter), selected)
+        .expect("backward selection");
+    let before = presenter.source_input().expect("Source");
+    let shown = details(&presenter);
+    assert_eq!(
+        shown[1],
+        (
+            "Selection",
+            vec![("Words", "1".into()), ("Characters", "3".into())]
+        )
+    );
+    assert_eq!(
+        shown[2],
+        (
+            "File",
+            vec![
+                ("Format", "Plain text".into()),
+                ("Encoding", "UTF-8".into()),
+                ("Size", "13 bytes with unsaved edits".into()),
+                ("Edit limit", "131,072 bytes including any BOM".into()),
+            ]
+        )
+    );
+    // Reading the details is a view change.
+    let after = presenter.source_input().expect("Source");
+    assert_eq!(after.text, before.text);
+    assert_eq!(after.selection, selected);
+    assert!(presenter.present().undo.activation.is_some());
+
+    presenter
+        .select_source(&capture(&presenter), selection(4, 4))
+        .expect("clear selection");
+    assert_eq!(headings(&presenter), ["Document", "File"]);
+}
+
+#[test]
+fn document_details_count_committed_text_and_group_large_numbers() {
+    let mut presenter = note(&"a".repeat(1234));
+    let committed = details(&presenter);
+    assert_eq!(committed[0].1[1], ("Characters", "1,234".into()));
+    presenter
+        .mark_source(
+            &presenter.source_capture().expect("Source"),
+            None,
+            " 日本",
+            None,
+        )
+        .expect("preedit");
+    assert_eq!(details(&presenter), committed);
+    let metrics = presenter.status_metrics().expect("metrics");
+    assert_eq!(
+        metrics.details_accessible_label(),
+        "Document details: 1 word, 1234 characters"
+    );
+    // The sample is not a file, so it has nothing to show here.
+    assert!(Presenter::source_fixture().document_facts().is_none());
+}
+
+#[test]
+fn document_details_stay_available_near_the_limit_and_after_a_refusal() {
+    use pell_actions::EDITABLE_LIMIT;
+
+    let mut presenter = note(&"a".repeat(EDITABLE_LIMIT));
+    assert!(presenter.present().near_limit);
+    let shown = details(&presenter);
+    let input = presenter.source_capture().expect("Source");
+    assert!(presenter.replace_source(&input, "b").is_err());
+    // Asking for details must not clear the reason the edit was refused.
+    assert_eq!(details(&presenter), shown);
+    let view = presenter.present();
+    assert!(view.status_is_refusal);
+    assert_eq!(view.notice, Some("No recovery"));
+    assert_eq!(
+        shown[1].1[2],
+        ("Size", "131,072 bytes with unsaved edits".into())
+    );
+}

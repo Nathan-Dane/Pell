@@ -1,0 +1,698 @@
+//! The folder one window browses. This owner keeps location, expansion, focus,
+//! selection and filter, and decides which background replies still apply.
+//!
+//! After any call, take jobs from [`Browser::next_work`] until it has none, run
+//! each on a worker and pass its reply to [`Browser::deliver`]. Nothing here
+//! reads a disk, sorts or filters on the calling thread.
+mod listing;
+mod tree;
+mod work;
+
+use crate::presentation::{
+    CloseRequest,
+    sidebar::{
+        BrowseError, EntryKind, FolderState, ListedFile, Location, Move, Row, RowKey, Spot, Target,
+    },
+};
+use listing::Item;
+use pell_actions::{OpenId, browse::BrowseFiles};
+use std::{
+    collections::{HashMap, VecDeque},
+    ops::Range,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+use tree::{Delivered, Tree};
+use work::{Choose, Done, Filter, Garbage, Job, Load, Projection};
+pub use work::{Reply, Work};
+
+/// Storage jobs in one window, and those that one root can hold. A blocked
+/// share must leave room for another location.
+const STORAGE_JOBS: usize = 4;
+const ROOT_JOBS: usize = 2;
+/// Earlier locations keep their listings, so their number is bounded.
+const HISTORY: usize = 8;
+
+/// One use of the folder picker. A newer one retires it.
+#[must_use]
+pub struct FolderPicker(u32);
+
+pub struct Browser {
+    files: BrowseFiles,
+    tree: Option<Tree>,
+    history: Vec<Tree>,
+    picker: Option<u32>,
+    opening: Option<u32>,
+    choice_error: Option<BrowseError>,
+    filter: NameFilter,
+    opened: HashMap<RowKey, OpenId>,
+    queue: VecDeque<Queued>,
+    running: Vec<Running>,
+    garbage: Garbage,
+    serial: u32,
+}
+
+#[derive(Default)]
+struct NameFilter {
+    text: String,
+    /// Trimmed lowercase text. Empty when nothing is filtered.
+    query: String,
+    shown: Option<Projection>,
+    running: Option<Arc<AtomicBool>>,
+    /// The displayed rows do not cover the latest query or entries yet.
+    outdated: bool,
+}
+
+struct Queued {
+    lane: u32,
+    job: StorageJob,
+}
+
+enum StorageJob {
+    Choose(Choose),
+    Load(Load),
+}
+
+struct Running {
+    id: u32,
+    /// The root a storage job can block on. Absent for work in memory.
+    lane: Option<u32>,
+}
+
+/// A displayed row from either the tree or the filter.
+struct Shown<'a> {
+    spot: Spot,
+    item: &'a Item,
+    depth: u16,
+    expanded: Option<bool>,
+    place: usize,
+    siblings: usize,
+}
+
+impl Default for Browser {
+    fn default() -> Self {
+        Self::new(BrowseFiles::Native)
+    }
+}
+
+impl Browser {
+    pub fn new(files: BrowseFiles) -> Self {
+        Self {
+            files,
+            tree: None,
+            history: Vec::new(),
+            picker: None,
+            opening: None,
+            choice_error: None,
+            filter: NameFilter::default(),
+            opened: HashMap::new(),
+            queue: VecDeque::new(),
+            running: Vec::new(),
+            garbage: Garbage::new(),
+            serial: 0,
+        }
+    }
+
+    // Location
+
+    /// Call when the native folder picker opens.
+    pub fn begin_choice(&mut self) -> FolderPicker {
+        let serial = self.mint();
+        self.picker = Some(serial);
+        FolderPicker(serial)
+    }
+
+    /// Accept the picker's answer. This is the only way to authorize a root.
+    /// The current location stays until the new one has opened.
+    pub fn finish_choice(&mut self, picker: FolderPicker, picked: Option<PathBuf>) -> bool {
+        if self.picker != Some(picker.0) {
+            return false;
+        }
+        self.picker = None;
+        let Some(picked) = picked else {
+            return false;
+        };
+        self.choice_error = None;
+        self.opening = Some(picker.0);
+        self.queue.push_back(Queued {
+            lane: picker.0,
+            job: StorageJob::Choose(Choose {
+                serial: picker.0,
+                files: self.files.clone(),
+                picked,
+            }),
+        });
+        true
+    }
+
+    pub fn is_opening(&self) -> bool {
+        self.opening.is_some()
+    }
+
+    /// Why the last picked folder could not be opened.
+    pub fn choice_error(&self) -> Option<BrowseError> {
+        self.choice_error
+    }
+
+    pub fn location(&self) -> Option<Location> {
+        let tree = self.tree.as_ref()?;
+        let mut path = tree.root().path().to_owned();
+        path.extend(tree.names());
+        Some(Location {
+            label: CloseRequest::native_label(path.file_name().unwrap_or(path.as_os_str())),
+            full_path: CloseRequest::native_label(path.as_os_str()),
+        })
+    }
+
+    /// The state of the browsed folder itself, which has no row.
+    pub fn state(&self) -> Option<FolderState> {
+        self.tree.as_ref().map(|tree| tree.state(tree.base))
+    }
+
+    /// Browse a listed folder as the new location. This clears the filter.
+    pub fn enter(&mut self, target: &Target) -> bool {
+        let Some(spot) = self.resolve(target) else {
+            return false;
+        };
+        let serial = self.mint();
+        let Some(tree) = self.tree.as_ref().and_then(|t| t.below(spot, serial)) else {
+            return false;
+        };
+        self.opening = None;
+        self.visit(tree);
+        true
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        !self.history.is_empty()
+    }
+
+    /// Return to the previous location with its expansion, focus and rows, and
+    /// refresh it. This clears the filter.
+    pub fn back(&mut self) -> bool {
+        let Some(tree) = self.history.pop() else {
+            return false;
+        };
+        self.opening = None;
+        self.clear_filter();
+        if let Some(mut left) = self.tree.replace(tree) {
+            left.stop();
+            self.garbage.push(Box::new(left));
+        }
+        self.refresh();
+        true
+    }
+
+    fn visit(&mut self, tree: Tree) {
+        self.clear_filter();
+        let base = tree.base;
+        if let Some(mut left) = self.tree.replace(tree) {
+            left.stop();
+            self.history.push(left);
+            if self.history.len() > HISTORY {
+                self.garbage.push(Box::new(self.history.remove(0)));
+            }
+        }
+        self.request(base);
+    }
+
+    // Listings
+
+    /// List the location and every displayed open folder again. Current rows
+    /// stay until each new listing is complete.
+    pub fn refresh(&mut self) {
+        let folders = self
+            .tree
+            .as_ref()
+            .map_or_else(Vec::new, |tree| tree.open_folders().to_vec());
+        for folder in folders {
+            self.request(folder);
+        }
+    }
+
+    /// List one open folder again, for example after a failure.
+    pub fn retry(&mut self, target: &Target) -> bool {
+        let Some(spot) = self.resolve(target) else {
+            return false;
+        };
+        if !self.tree.as_ref().is_some_and(|t| t.is_expanded(spot.key)) {
+            return false;
+        }
+        self.request(spot.key);
+        true
+    }
+
+    /// Cancel every listing here. Rows that were read stay. Use `refresh` to
+    /// start again.
+    pub fn stop(&mut self) {
+        self.opening = None;
+        if let Some(tree) = &mut self.tree {
+            tree.stop();
+        }
+    }
+
+    /// Open a closed folder or close an open one. A filter keeps the folders
+    /// around its matches open.
+    pub fn toggle(&mut self, target: &Target) -> bool {
+        let Some(spot) = self.resolve(target) else {
+            return false;
+        };
+        match self.shown_at(spot).and_then(|shown| shown.expanded) {
+            Some(false) => self.expand(spot),
+            Some(true) => self.collapse(spot),
+            None => false,
+        }
+    }
+
+    fn expand(&mut self, spot: Spot) -> bool {
+        let serial = self.mint();
+        let Some(tree) = &mut self.tree else {
+            return false;
+        };
+        let before = tree.open_folders().to_vec();
+        if !tree.expand(spot, serial) {
+            return false;
+        }
+        // Folders that were open inside it are displayed again as well.
+        let revealed: Vec<_> = tree
+            .open_folders()
+            .iter()
+            .copied()
+            .filter(|folder| *folder != spot.key && !before.contains(folder))
+            .collect();
+        self.request(spot.key);
+        for folder in revealed {
+            self.request(folder);
+        }
+        self.filter.invalidate();
+        true
+    }
+
+    fn collapse(&mut self, spot: Spot) -> bool {
+        if self.is_filtering() {
+            return false;
+        }
+        if let Some(tree) = &mut self.tree {
+            tree.collapse(spot.key);
+        }
+        true
+    }
+
+    fn request(&mut self, folder: RowKey) {
+        let serial = self.mint();
+        let Some(tree) = &mut self.tree else {
+            return;
+        };
+        if let Some(load) = tree.request(folder, serial) {
+            self.queue.push_back(Queued {
+                lane: tree.lane,
+                job: StorageJob::Load(load),
+            });
+        }
+    }
+
+    // Background work
+
+    /// The next job to run now, within the limits for storage work.
+    pub fn next_work(&mut self) -> Option<Work> {
+        self.drop_cancelled();
+        let (lane, job) = self.next_job()?;
+        let id = self.mint();
+        self.running.push(Running { id, lane });
+        Some(Work { id, job })
+    }
+
+    fn next_job(&mut self) -> Option<(Option<u32>, Job)> {
+        if !self.garbage.is_empty() {
+            return Some((None, Job::Release(std::mem::take(&mut self.garbage))));
+        }
+        if self.filter.outdated
+            && self.filter.running.is_none()
+            && let Some(tree) = &self.tree
+        {
+            let cancel = Arc::new(AtomicBool::new(false));
+            self.filter.running = Some(cancel.clone());
+            self.filter.outdated = false;
+            let filter = Filter {
+                base: tree.base,
+                query: self.filter.query.clone(),
+                listings: tree.listings(),
+                cancel,
+            };
+            return Some((None, Job::Filter(filter)));
+        }
+        let storage = self.running.iter().filter(|r| r.lane.is_some()).count();
+        if storage >= STORAGE_JOBS {
+            return None;
+        }
+        let index = self.queue.iter().position(|queued| {
+            let busy = self.running.iter().filter(|r| r.lane == Some(queued.lane));
+            busy.count() < ROOT_JOBS
+        })?;
+        let Queued { lane, job } = self.queue.remove(index)?;
+        let job = match job {
+            StorageJob::Choose(choose) => Job::Choose(choose),
+            StorageJob::Load(load) => Job::Load(load),
+        };
+        Some((Some(lane), job))
+    }
+
+    /// Release cancelled jobs on a worker, since that can close a folder.
+    fn drop_cancelled(&mut self) {
+        let mut index = 0;
+        while let Some(queued) = self.queue.get(index) {
+            let cancelled = match &queued.job {
+                StorageJob::Choose(choose) => self.opening != Some(choose.serial),
+                StorageJob::Load(load) => load.cancelled(),
+            };
+            if cancelled {
+                self.garbage.push(Box::new(self.queue.remove(index)));
+            } else {
+                index += 1;
+            }
+        }
+    }
+
+    /// Apply a reply if its request is still current. Return whether anything
+    /// displayed can differ. Take new work afterwards either way.
+    pub fn deliver(&mut self, reply: Reply) -> bool {
+        self.running.retain(|running| running.id != reply.id);
+        match reply.done {
+            Done::Released => false,
+            Done::Chosen(serial, result) => {
+                if self.opening != Some(serial) {
+                    return false;
+                }
+                self.opening = None;
+                match result {
+                    Ok(root) => {
+                        let base = self.mint();
+                        self.visit(Tree::new(root, serial, Vec::new(), base));
+                    }
+                    Err(error) => self.choice_error = Some(error),
+                }
+                true
+            }
+            Done::Loaded(reply) => {
+                let filtering = self.is_filtering();
+                let Some(tree) = &mut self.tree else {
+                    self.garbage.push(Box::new(reply));
+                    return false;
+                };
+                match tree.deliver(reply, filtering) {
+                    Delivered::Stale(reply) => {
+                        self.garbage.push(Box::new(reply));
+                        return false;
+                    }
+                    Delivered::More(load) => self.queue.push_back(Queued {
+                        lane: tree.lane,
+                        job: StorageJob::Load(load),
+                    }),
+                    Delivered::Settled(garbage) => self.garbage.extend(garbage),
+                }
+                self.filter.invalidate();
+                true
+            }
+            Done::Filtered(projection) => {
+                self.filter.running = None;
+                let Some(projection) = projection else {
+                    return false;
+                };
+                let current = projection.query == self.filter.query
+                    && self
+                        .tree
+                        .as_ref()
+                        .is_some_and(|tree| tree.base == projection.base);
+                let unused = if current {
+                    self.filter.shown.replace(projection)
+                } else {
+                    Some(projection)
+                };
+                if let Some(unused) = unused {
+                    self.garbage.push(Box::new(unused));
+                }
+                current
+            }
+        }
+    }
+
+    // Filter
+
+    pub fn filter(&self) -> &str {
+        &self.filter.text
+    }
+
+    /// Match the names loaded so far and keep the folders that lead to them.
+    /// The earlier rows stay until the matches are ready. Clearing the text
+    /// restores the expansion at once.
+    pub fn set_filter(&mut self, text: &str) {
+        let query = text.trim().to_lowercase();
+        self.filter.text = text.to_owned();
+        if query == self.filter.query {
+            return;
+        }
+        if query.is_empty() {
+            self.clear_filter();
+            self.filter.text = text.to_owned();
+            return;
+        }
+        self.filter.cancel();
+        self.filter.query = query;
+        self.filter.invalidate();
+    }
+
+    pub fn is_filtering(&self) -> bool {
+        !self.filter.query.is_empty()
+    }
+
+    /// Whether the displayed rows still wait for the latest matches.
+    pub fn is_filter_pending(&self) -> bool {
+        self.is_filtering() && (self.filter.outdated || self.filter.running.is_some())
+    }
+
+    fn clear_filter(&mut self) {
+        self.filter.cancel();
+        self.filter.text.clear();
+        self.filter.query.clear();
+        self.filter.outdated = false;
+        if let Some(shown) = self.filter.shown.take() {
+            self.garbage.push(Box::new(shown));
+        }
+        if let Some(tree) = &mut self.tree {
+            tree.reveal_focus();
+        }
+    }
+
+    // Rows
+
+    /// The number of rows to scroll through.
+    pub fn count(&self) -> usize {
+        match (&self.filter.shown, &self.tree) {
+            (Some(shown), _) => shown.hits.len(),
+            (None, Some(tree)) => tree.count(),
+            (None, None) => 0,
+        }
+    }
+
+    /// The rows in a range. The cost depends on the range, not on the folder.
+    pub fn rows(&self, range: Range<usize>) -> impl Iterator<Item = Row<'_>> {
+        (range.start..range.end.min(self.count())).filter_map(move |row| self.row(row))
+    }
+
+    pub fn row(&self, row: usize) -> Option<Row<'_>> {
+        let tree = self.tree.as_ref()?;
+        let shown = self.shown(row)?;
+        let key = shown.spot.key;
+        let is_folder = shown.item.kind == EntryKind::Folder;
+        let state = is_folder.then(|| tree.state(key));
+        Some(Row {
+            target: Target {
+                base: tree.base,
+                spot: shown.spot,
+            },
+            label: &shown.item.label,
+            kind: shown.item.kind,
+            depth: shown.depth,
+            expanded: shown.expanded,
+            state,
+            children: match state {
+                Some(FolderState::Ready) => tree.listing(key).map(|listing| listing.len()),
+                _ => None,
+            },
+            place: shown.place,
+            siblings: shown.siblings,
+            focused: tree.focus == Some(shown.spot),
+            selected: tree.selected == Some(shown.spot),
+            open: self.opened.get(&key).copied(),
+        })
+    }
+
+    fn shown(&self, row: usize) -> Option<Shown<'_>> {
+        if let Some(shown) = &self.filter.shown {
+            let hit = shown.hits.get(row)?;
+            return Some(Shown {
+                spot: Spot {
+                    folder: hit.folder,
+                    key: hit.key,
+                },
+                item: shown.listings.get(&hit.folder)?.item(hit.index),
+                depth: hit.depth,
+                expanded: hit.expanded,
+                place: hit.place,
+                siblings: hit.siblings,
+            });
+        }
+        let tree = self.tree.as_ref()?;
+        let placed = tree.at(row)?;
+        let listing = tree.listing(placed.spot.folder)?;
+        let item = listing.item(placed.index);
+        Some(Shown {
+            spot: placed.spot,
+            item,
+            depth: placed.depth,
+            expanded: (item.kind == EntryKind::Folder).then(|| tree.is_expanded(placed.spot.key)),
+            place: placed.position,
+            siblings: listing.len(),
+        })
+    }
+
+    fn shown_at(&self, spot: Spot) -> Option<Shown<'_>> {
+        self.shown(self.row_of(spot)?)
+    }
+
+    fn row_of(&self, spot: Spot) -> Option<usize> {
+        match &self.filter.shown {
+            Some(shown) => shown.rows.get(&spot.key).copied(),
+            None => self.tree.as_ref()?.row_of(spot),
+        }
+    }
+
+    /// Refuse a target whose location, entry or displayed row is gone.
+    fn resolve(&self, target: &Target) -> Option<Spot> {
+        let tree = self.tree.as_ref()?;
+        let current = tree.base == target.base && tree.item(target.spot).is_some();
+        (current && self.row_of(target.spot).is_some()).then_some(target.spot)
+    }
+
+    // Focus and selection
+
+    /// Focus a row without selecting or opening it.
+    pub fn focus(&mut self, target: &Target) -> bool {
+        let spot = self.resolve(target);
+        match &mut self.tree {
+            Some(tree) if spot.is_some() => {
+                tree.focus = spot;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The focused row, unless there is none or the filter hides it.
+    pub fn focused_row(&self) -> Option<usize> {
+        self.row_of(self.tree.as_ref()?.focus?)
+    }
+
+    /// Select a row. The selection follows the entry, even while it is hidden.
+    pub fn select(&mut self, target: &Target) -> bool {
+        let spot = self.resolve(target);
+        match &mut self.tree {
+            Some(tree) if spot.is_some() => {
+                tree.selected = spot;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn selected_row(&self) -> Option<usize> {
+        self.row_of(self.tree.as_ref()?.selected?)
+    }
+
+    /// Handle a tree key and return the focused row to scroll into view.
+    /// Without a focused row, focus starts at the nearest end.
+    pub fn move_focus(&mut self, step: Move) -> Option<usize> {
+        let last = self.count().checked_sub(1)?;
+        let row = match (step, self.focused_row()) {
+            (Move::First, _) => 0,
+            (Move::Last, _) => last,
+            (Move::Previous, Some(row)) => row.saturating_sub(1),
+            (Move::Previous, None) => last,
+            (Move::Next, Some(row)) => (row + 1).min(last),
+            (Move::Next | Move::Into | Move::Out, None) => 0,
+            (Move::Into, Some(row)) => self.step_into(row)?,
+            (Move::Out, Some(row)) => self.step_out(row)?,
+        };
+        let spot = self.shown(row)?.spot;
+        self.tree.as_mut()?.focus = Some(spot);
+        Some(row)
+    }
+
+    fn step_into(&mut self, row: usize) -> Option<usize> {
+        let Shown { spot, expanded, .. } = self.shown(row)?;
+        match expanded {
+            Some(false) => {
+                self.expand(spot);
+            }
+            Some(true) => {
+                let child = self.shown(row + 1);
+                if child.is_some_and(|child| child.spot.folder == spot.key) {
+                    return Some(row + 1);
+                }
+            }
+            None => {}
+        }
+        Some(row)
+    }
+
+    fn step_out(&mut self, row: usize) -> Option<usize> {
+        let Shown { spot, expanded, .. } = self.shown(row)?;
+        if expanded == Some(true) && self.collapse(spot) {
+            return Some(row);
+        }
+        let parent = self.tree.as_ref()?.row_for(spot.folder);
+        Some(parent.and_then(|parent| self.row_of(parent)).unwrap_or(row))
+    }
+
+    // Open handoff
+
+    /// Name the file behind a displayed row for a checked Open. Folders, links
+    /// and special files are refused. The result is not evidence of the file.
+    pub fn resolve_file(&self, target: &Target) -> Option<ListedFile> {
+        self.tree.as_ref()?.file(self.resolve(target)?)
+    }
+
+    /// Mark the document that a checked Open returned for a row.
+    pub fn mark_open(&mut self, key: RowKey, document: OpenId) {
+        self.opened.insert(key, document);
+    }
+
+    /// Forget a closed document.
+    pub fn forget_open(&mut self, document: OpenId) {
+        self.opened.retain(|_, open| *open != document);
+    }
+
+    fn mint(&mut self) -> u32 {
+        self.serial = self
+            .serial
+            .checked_add(1)
+            .expect("browser identifiers exhausted");
+        self.serial
+    }
+}
+
+impl NameFilter {
+    fn cancel(&self) {
+        if let Some(cancel) = &self.running {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Match again if a filter is in use.
+    fn invalidate(&mut self) {
+        self.outdated = !self.query.is_empty();
+    }
+}

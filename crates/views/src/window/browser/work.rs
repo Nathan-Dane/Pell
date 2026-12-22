@@ -1,0 +1,260 @@
+//! Jobs that must not run on the input thread: reading folders, sorting,
+//! filtering and releasing large listings.
+use super::listing::Listing;
+use crate::presentation::sidebar::{BrowseError, EntryKind, RowKey};
+use pell_actions::browse::{BrowseFiles, BrowseRoot, FolderBatch, FolderReader};
+use std::{
+    collections::HashMap,
+    ffi::OsString,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+/// Values whose release can be slow or can close a folder.
+pub(super) type Garbage = Vec<Box<dyn Send>>;
+
+/// One bounded job. Run every job on a worker and deliver its reply, even
+/// after the window has moved on. Its slot stays taken until then.
+#[must_use]
+pub struct Work {
+    pub(super) id: u32,
+    pub(super) job: Job,
+}
+
+pub struct Reply {
+    pub(super) id: u32,
+    pub(super) done: Done,
+}
+
+pub(super) enum Job {
+    Choose(Choose),
+    Load(Load),
+    Filter(Filter),
+    Release(Garbage),
+}
+
+pub(super) enum Done {
+    Chosen(u32, Result<BrowseRoot, BrowseError>),
+    Loaded(LoadReply),
+    /// None if the filter was cancelled.
+    Filtered(Option<Projection>),
+    Released,
+}
+
+impl Work {
+    pub fn run(self) -> Reply {
+        let done = match self.job {
+            Job::Choose(choose) => Done::Chosen(choose.serial, choose.files.open(choose.picked)),
+            Job::Load(load) => Done::Loaded(load.run()),
+            Job::Filter(filter) => Done::Filtered(filter.run()),
+            Job::Release(garbage) => {
+                drop(garbage);
+                Done::Released
+            }
+        };
+        Reply { id: self.id, done }
+    }
+}
+
+pub(super) struct Choose {
+    pub serial: u32,
+    pub files: BrowseFiles,
+    pub picked: PathBuf,
+}
+
+/// The one request allowed to change a folder.
+#[derive(Clone, Copy)]
+pub(super) struct Ticket {
+    pub base: RowKey,
+    pub folder: RowKey,
+    pub serial: u32,
+}
+
+/// One batch of a listing. The entries read so far travel with it, so the last
+/// step can sort them without returning to the window first.
+pub(super) struct Load {
+    pub ticket: Ticket,
+    pub cancel: Arc<AtomicBool>,
+    pub source: LoadSource,
+    pub listing: Listing,
+    /// The listing a refresh replaces once it is complete.
+    pub previous: Option<Listing>,
+}
+
+pub(super) enum LoadSource {
+    Open(BrowseRoot, Vec<OsString>),
+    Continue(FolderReader),
+}
+
+pub(super) struct LoadReply {
+    pub ticket: Ticket,
+    pub cancel: Arc<AtomicBool>,
+    pub listing: Listing,
+    pub previous: Option<Listing>,
+    pub step: Step,
+}
+
+pub(super) enum Step {
+    More(FolderReader),
+    Complete,
+    Failed(BrowseError),
+    Cancelled,
+}
+
+impl Load {
+    pub fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    fn run(self) -> LoadReply {
+        let Self {
+            ticket,
+            cancel,
+            source,
+            mut listing,
+            previous,
+        } = self;
+        let step = read(&cancel, source, &mut listing, previous.as_ref());
+        LoadReply {
+            ticket,
+            cancel,
+            listing,
+            previous,
+            step,
+        }
+    }
+}
+
+fn read(
+    cancel: &AtomicBool,
+    source: LoadSource,
+    listing: &mut Listing,
+    previous: Option<&Listing>,
+) -> Step {
+    let cancelled = || cancel.load(Ordering::Relaxed);
+    if cancelled() {
+        return Step::Cancelled;
+    }
+    let reader = match source {
+        LoadSource::Continue(reader) => reader,
+        LoadSource::Open(root, names) => match root.list(&names) {
+            Ok(reader) => reader,
+            Err(error) => return Step::Failed(error),
+        },
+    };
+    match reader.next_batch(cancelled) {
+        FolderBatch::Partial { entries, rest } => {
+            listing.append(entries);
+            Step::More(rest)
+        }
+        FolderBatch::Complete(entries) => {
+            listing.append(entries);
+            listing.arrange(previous);
+            Step::Complete
+        }
+        FolderBatch::Failed { entries, error } => {
+            // A failed refresh keeps the rows it meant to replace.
+            if previous.is_none() {
+                listing.append(entries);
+                listing.arrange(None);
+            }
+            Step::Failed(error)
+        }
+        FolderBatch::Cancelled => Step::Cancelled,
+    }
+}
+
+/// Match loaded names. The listings are shared, so rows stay readable even if
+/// the window's own listings change in the meantime.
+pub(super) struct Filter {
+    pub base: RowKey,
+    /// Lowercase and never blank.
+    pub query: String,
+    pub listings: HashMap<RowKey, Listing>,
+    pub cancel: Arc<AtomicBool>,
+}
+
+pub(super) struct Projection {
+    pub base: RowKey,
+    pub query: String,
+    pub listings: HashMap<RowKey, Listing>,
+    pub hits: Vec<Hit>,
+    pub rows: HashMap<RowKey, usize>,
+}
+
+/// A match, or a folder that leads to one.
+#[derive(Clone, Copy)]
+pub(super) struct Hit {
+    pub folder: RowKey,
+    pub key: RowKey,
+    pub index: usize,
+    pub depth: u16,
+    pub expanded: Option<bool>,
+    pub place: usize,
+    pub siblings: usize,
+}
+
+impl Filter {
+    fn run(self) -> Option<Projection> {
+        let mut hits = Vec::new();
+        if !self.visit(self.base, 0, &mut hits) {
+            return None;
+        }
+        Some(Projection {
+            base: self.base,
+            query: self.query,
+            rows: hits
+                .iter()
+                .enumerate()
+                .map(|(row, hit)| (hit.key, row))
+                .collect(),
+            hits,
+            listings: self.listings,
+        })
+    }
+
+    /// Return false once cancelled.
+    fn visit(&self, folder: RowKey, depth: u16, hits: &mut Vec<Hit>) -> bool {
+        const CHECK_EVERY: usize = 1024;
+        let Some(listing) = self.listings.get(&folder) else {
+            return true;
+        };
+        let mut siblings = Vec::new();
+        for position in 0..listing.len() {
+            if position % CHECK_EVERY == 0 && self.cancel.load(Ordering::Relaxed) {
+                return false;
+            }
+            let index = listing.index_at(position);
+            let item = listing.item(index);
+            let key = listing.key(index);
+            let is_folder = item.kind == EntryKind::Folder;
+            let row = hits.len();
+            hits.push(Hit {
+                folder,
+                key,
+                index,
+                depth,
+                expanded: is_folder.then_some(false),
+                place: siblings.len(),
+                siblings: 0,
+            });
+            if is_folder && !self.visit(key, depth.saturating_add(1), hits) {
+                return false;
+            }
+            if hits.len() > row + 1 {
+                hits[row].expanded = Some(true);
+            } else if !item.search.contains(&self.query) {
+                hits.pop();
+                continue;
+            }
+            siblings.push(row);
+        }
+        for &row in &siblings {
+            hits[row].siblings = siblings.len();
+        }
+        true
+    }
+}

@@ -1,0 +1,578 @@
+use pell_actions::browse::{BrowseFiles, FolderReader, ListedEntry};
+use pell_views::{
+    operations::OpenId,
+    presentation::sidebar::{BrowseError, EntryKind, FolderState, Move, Row, Target},
+    window::browser::{Browser, Reply, Work},
+};
+use std::{
+    collections::HashMap,
+    ffi::{OsStr, OsString},
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+
+const FILE: EntryKind = EntryKind::File;
+const FOLDER: EntryKind = EntryKind::Folder;
+
+/// A disk that a test can change between listings.
+#[derive(Clone, Default)]
+struct Disk(Arc<Mutex<HashMap<Vec<OsString>, Script>>>);
+
+#[derive(Clone)]
+enum Script {
+    Entries(Vec<ListedEntry>),
+    /// Entries, then an error before the end.
+    Partial(Vec<ListedEntry>, BrowseError),
+    Refused(BrowseError),
+}
+
+impl Disk {
+    fn set(&self, folder: &[&str], script: Script) {
+        let folder = folder.iter().map(OsString::from).collect();
+        self.0.lock().expect("disk").insert(folder, script);
+    }
+
+    fn put(&self, folder: &[&str], entries: &[(&str, EntryKind)]) {
+        self.set(folder, Script::Entries(listed(entries)));
+    }
+
+    /// A browser that has picked this disk and requested nothing else.
+    fn browse(&self) -> Browser {
+        let disk = self.clone();
+        let mut browser = Browser::new(BrowseFiles::fixture(move |names| {
+            let script = disk.0.lock().expect("disk").get(names).cloned();
+            match script {
+                Some(Script::Entries(entries)) => {
+                    Ok(FolderReader::fixture(entries.into_iter().map(Ok)))
+                }
+                Some(Script::Partial(entries, error)) => Ok(FolderReader::fixture(
+                    entries.into_iter().map(Ok).chain([Err(error)]),
+                )),
+                Some(Script::Refused(error)) => Err(error),
+                None => Err(BrowseError::Missing),
+            }
+        }));
+        pick(&mut browser, "/Engadin");
+        browser
+    }
+}
+
+fn listed(entries: &[(&str, EntryKind)]) -> Vec<ListedEntry> {
+    entries
+        .iter()
+        .map(|(name, kind)| ListedEntry {
+            name: name.into(),
+            kind: *kind,
+        })
+        .collect()
+}
+
+fn many(count: usize) -> Vec<ListedEntry> {
+    // Descending, so that arrival order and name order differ everywhere.
+    (0..count)
+        .rev()
+        .map(|index| ListedEntry {
+            name: format!("{index:06}.md").into(),
+            kind: FILE,
+        })
+        .collect()
+}
+
+fn pick(browser: &mut Browser, path: &str) {
+    let picker = browser.begin_choice();
+    assert!(browser.finish_choice(picker, Some(PathBuf::from(path))));
+}
+
+/// Run one job, as a worker would.
+fn step(browser: &mut Browser) -> bool {
+    let Some(work) = browser.next_work() else {
+        return false;
+    };
+    browser.deliver(work.run());
+    true
+}
+
+fn settle(browser: &mut Browser) {
+    while step(browser) {}
+}
+
+fn labels(browser: &Browser) -> Vec<&str> {
+    browser
+        .rows(0..browser.count())
+        .map(|row| row.label)
+        .collect()
+}
+
+fn row<'a>(browser: &'a Browser, label: &str) -> Row<'a> {
+    browser
+        .rows(0..browser.count())
+        .find(|row| row.label == label)
+        .expect("displayed row")
+}
+
+fn target(browser: &Browser, label: &str) -> Target {
+    row(browser, label).target
+}
+
+fn toggle(browser: &mut Browser, label: &str) {
+    let target = target(browser, label);
+    assert!(browser.toggle(&target));
+}
+
+fn focused(browser: &Browser) -> Option<&str> {
+    Some(browser.row(browser.focused_row()?)?.label)
+}
+
+/// Transport holds Route and Timetable.csv. Route holds Pass.md.
+fn engadin() -> (Disk, Browser) {
+    let disk = Disk::default();
+    disk.put(
+        &[],
+        &[("Transport", FOLDER), ("lake.md", FILE), ("Huts.csv", FILE)],
+    );
+    disk.put(
+        &["Transport"],
+        &[("Timetable.csv", FILE), ("Route", FOLDER)],
+    );
+    disk.put(&["Transport", "Route"], &[("Pass.md", FILE)]);
+    let mut browser = disk.browse();
+    settle(&mut browser);
+    (disk, browser)
+}
+
+#[test]
+fn work_and_replies_can_cross_to_a_worker() {
+    fn send<T: Send + 'static>() {}
+    send::<Work>();
+    send::<Reply>();
+}
+
+#[test]
+fn only_the_latest_picker_answer_authorizes_a_root() {
+    let disk = Disk::default();
+    disk.put(&[], &[]);
+    let mut browser = disk.browse();
+    settle(&mut browser);
+    assert_eq!(browser.location().expect("location").label, "Engadin");
+    assert_eq!(browser.state(), Some(FolderState::Ready));
+    assert_eq!(browser.count(), 0);
+
+    let old = browser.begin_choice();
+    let new = browser.begin_choice();
+    assert!(!browser.finish_choice(old, Some("/Old".into())));
+    assert!(!browser.finish_choice(new, None));
+    assert!(browser.next_work().is_none());
+    assert_eq!(browser.location().expect("location").label, "Engadin");
+
+    // A folder that cannot be opened leaves the current one in place.
+    let mut native = Browser::default();
+    let missing = std::env::temp_dir().join("pell-no-such-folder/below");
+    let picker = native.begin_choice();
+    assert!(native.finish_choice(picker, Some(missing)));
+    settle(&mut native);
+    assert_eq!(native.choice_error(), Some(BrowseError::Missing));
+    assert!(native.location().is_none());
+}
+
+#[test]
+fn folders_expand_one_level_and_keep_their_rows_when_collapsed() {
+    let (_, mut browser) = engadin();
+    assert_eq!(labels(&browser), ["Huts.csv", "lake.md", "Transport"]);
+    assert_eq!(
+        row(&browser, "Transport").state,
+        Some(FolderState::Unlisted)
+    );
+
+    toggle(&mut browser, "Transport");
+    assert_eq!(row(&browser, "Transport").state, Some(FolderState::Loading));
+    settle(&mut browser);
+    let expanded = ["Huts.csv", "lake.md", "Transport", "Route", "Timetable.csv"];
+    assert_eq!(labels(&browser), expanded);
+    let route = row(&browser, "Route");
+    assert_eq!((route.depth, route.place, route.siblings), (1, 0, 2));
+    assert_eq!(route.expanded, Some(false));
+    assert_eq!(row(&browser, "Transport").children, Some(2));
+
+    toggle(&mut browser, "Route");
+    settle(&mut browser);
+    assert_eq!(row(&browser, "Pass.md").depth, 2);
+    let pass = target(&browser, "Pass.md");
+
+    // A hidden row refuses its target. The same entry accepts it again.
+    toggle(&mut browser, "Transport");
+    assert_eq!(browser.count(), 3);
+    assert!(browser.resolve_file(&pass).is_none());
+    toggle(&mut browser, "Transport");
+    assert_eq!(browser.count(), 6);
+    assert!(browser.resolve_file(&pass).is_some());
+}
+
+#[test]
+fn a_large_folder_loads_in_batches_and_sorts_once_complete() {
+    const TOTAL: usize = 100_000;
+    let disk = Disk::default();
+    disk.set(&[], Script::Entries(many(TOTAL)));
+    let mut browser = disk.browse();
+    assert!(step(&mut browser), "open the root");
+    assert!(step(&mut browser), "read the first batch");
+    assert_eq!(browser.count(), 256);
+    assert_eq!(browser.state(), Some(FolderState::Loading));
+    // Rows keep their arrival order until the folder is complete.
+    let first = browser.row(0).expect("first arrival");
+    assert_eq!(first.label, "099999.md");
+    let first = first.target;
+    assert!(browser.focus(&first) && browser.select(&first));
+
+    settle(&mut browser);
+    assert_eq!(browser.count(), TOTAL);
+    assert_eq!(browser.state(), Some(FolderState::Ready));
+    let window: Vec<_> = browser.rows(50_000..50_003).map(|r| r.label).collect();
+    assert_eq!(window, ["050000.md", "050001.md", "050002.md"]);
+    assert_eq!(browser.rows(TOTAL - 1..TOTAL + 40).count(), 1);
+    // Sorting moved the row. Its focus, selection and target moved along.
+    assert_eq!(browser.focused_row(), Some(TOTAL - 1));
+    assert_eq!(browser.selected_row(), Some(TOTAL - 1));
+    let file = browser.resolve_file(&first).expect("same file");
+    assert_eq!(file.components(), [OsStr::new("099999.md")]);
+
+    // A refresh keeps every row in place until it is complete.
+    browser.refresh();
+    assert!(step(&mut browser));
+    assert_eq!(browser.count(), TOTAL);
+    assert_eq!(browser.state(), Some(FolderState::Ready));
+    settle(&mut browser);
+    assert_eq!(browser.focused_row(), Some(TOTAL - 1));
+
+    browser.set_filter("09999");
+    settle(&mut browser);
+    // Ten names start with these digits and 009999.md ends with them.
+    assert_eq!(browser.count(), 11);
+}
+
+#[test]
+fn late_and_replaced_replies_change_nothing() {
+    let (disk, mut browser) = engadin();
+    toggle(&mut browser, "Transport");
+    let late = browser.next_work().expect("listing").run();
+    toggle(&mut browser, "Transport");
+    assert_eq!(row(&browser, "Transport").state, Some(FolderState::Stopped));
+    assert!(!browser.deliver(late));
+    assert_eq!(browser.count(), 3);
+
+    // Replies in the opposite order keep the newer observation.
+    toggle(&mut browser, "Transport");
+    let old = browser.next_work().expect("release the late reply");
+    browser.deliver(old.run());
+    let old = browser.next_work().expect("old listing").run();
+    disk.put(&["Transport"], &[("New.md", FILE)]);
+    let transport = target(&browser, "Transport");
+    assert!(browser.retry(&transport));
+    let new = browser.next_work().expect("new listing").run();
+    assert!(browser.deliver(new));
+    assert!(!browser.deliver(old));
+    assert_eq!(
+        labels(&browser),
+        ["Huts.csv", "lake.md", "Transport", "New.md"]
+    );
+
+    // A location that was left cannot deliver into the next one.
+    settle(&mut browser);
+    browser.refresh();
+    let left = browser.next_work().expect("listing").run();
+    assert!(browser.enter(&transport));
+    assert!(!browser.deliver(left));
+    settle(&mut browser);
+    assert_eq!(labels(&browser), ["New.md"]);
+    assert!(!browser.focus(&transport));
+}
+
+#[test]
+fn cancelling_keeps_partial_rows_and_a_refresh_completes_them() {
+    let disk = Disk::default();
+    disk.set(&[], Script::Entries(many(600)));
+    let mut browser = disk.browse();
+    assert!(step(&mut browser) && step(&mut browser));
+    browser.stop();
+    settle(&mut browser);
+    assert_eq!(browser.state(), Some(FolderState::Stopped));
+    assert_eq!(browser.count(), 256);
+    let kept = browser.row(3).expect("partial row").target;
+
+    browser.refresh();
+    assert_eq!(browser.state(), Some(FolderState::Loading));
+    settle(&mut browser);
+    assert_eq!(browser.state(), Some(FolderState::Ready));
+    assert_eq!(browser.count(), 600);
+    assert!(browser.resolve_file(&kept).is_some());
+}
+
+#[test]
+fn failures_stay_beside_their_folder_and_keep_known_rows() {
+    let (disk, mut browser) = engadin();
+    disk.set(&["Transport"], Script::Refused(BrowseError::Denied));
+    toggle(&mut browser, "Transport");
+    settle(&mut browser);
+    let denied = Some(FolderState::Failed(BrowseError::Denied));
+    assert_eq!(row(&browser, "Transport").state, denied);
+    assert_eq!(browser.count(), 3);
+
+    // A listing that breaks off shows what it read and never looks complete.
+    let partial = listed(&[("b.md", FILE), ("a.md", FILE)]);
+    disk.set(
+        &["Transport"],
+        Script::Partial(partial, BrowseError::Offline),
+    );
+    let transport = target(&browser, "Transport");
+    assert!(browser.retry(&transport));
+    settle(&mut browser);
+    let offline = Some(FolderState::Failed(BrowseError::Offline));
+    assert_eq!(row(&browser, "Transport").state, offline);
+    assert_eq!(row(&browser, "Transport").children, None);
+    let rows = ["Huts.csv", "lake.md", "Transport", "a.md", "b.md"];
+    assert_eq!(labels(&browser), rows);
+
+    // A failed refresh does not remove them.
+    disk.set(&["Transport"], Script::Refused(BrowseError::Offline));
+    assert!(browser.retry(&transport));
+    settle(&mut browser);
+    assert_eq!(labels(&browser), rows);
+    disk.put(&["Transport"], &[]);
+    assert!(browser.retry(&transport));
+    settle(&mut browser);
+    assert_eq!(row(&browser, "Transport").children, Some(0));
+    assert_eq!(browser.count(), 3);
+}
+
+#[test]
+fn a_refresh_keeps_only_entries_with_the_same_name_and_kind() {
+    let (disk, mut browser) = engadin();
+    toggle(&mut browser, "Transport");
+    settle(&mut browser);
+    let transport = target(&browser, "Transport");
+    let (lake, huts) = (target(&browser, "lake.md"), target(&browser, "Huts.csv"));
+    let timetable = target(&browser, "Timetable.csv");
+    assert!(browser.select(&huts) && browser.focus(&timetable));
+
+    // An earlier name moves every row. Huts.csv is now a folder.
+    disk.put(
+        &[],
+        &[
+            ("Huts.csv", FOLDER),
+            ("Transport", FOLDER),
+            ("lake.md", FILE),
+            ("A.md", FILE),
+        ],
+    );
+    browser.refresh();
+    settle(&mut browser);
+    assert_eq!(target(&browser, "lake.md"), lake);
+    assert!(browser.resolve_file(&lake).is_some());
+    assert!(browser.resolve_file(&huts).is_none());
+    assert_eq!(browser.selected_row(), None);
+    assert_eq!(target(&browser, "Transport"), transport);
+    assert_eq!(focused(&browser), Some("Timetable.csv"));
+
+    // Removing the folder removes its rows. Focus stays near their place.
+    disk.put(&[], &[("lake.md", FILE)]);
+    browser.refresh();
+    settle(&mut browser);
+    assert_eq!(labels(&browser), ["lake.md"]);
+    assert_eq!(focused(&browser), Some("lake.md"));
+    assert!(browser.resolve_file(&timetable).is_none());
+}
+
+#[test]
+fn links_and_special_files_are_leaves_without_a_file() {
+    let disk = Disk::default();
+    disk.put(
+        &[],
+        &[
+            ("loop", EntryKind::Link),
+            ("socket", EntryKind::Unavailable),
+        ],
+    );
+    let mut browser = disk.browse();
+    settle(&mut browser);
+    for label in ["loop", "socket"] {
+        let target = target(&browser, label);
+        assert_eq!(row(&browser, label).expanded, None);
+        assert!(!browser.toggle(&target));
+        assert!(!browser.enter(&target));
+        assert!(browser.resolve_file(&target).is_none());
+        assert!(browser.focus(&target));
+        browser.move_focus(Move::Into);
+    }
+    assert!(browser.next_work().is_none(), "nothing was followed");
+}
+
+#[test]
+fn a_file_carries_native_names_from_the_picked_root() {
+    let disk = Disk::default();
+    disk.put(&[], &[("line\nbreak", FOLDER)]);
+    disk.put(&["line\nbreak"], &[("a.md", FILE)]);
+    let mut browser = disk.browse();
+    settle(&mut browser);
+    assert_eq!(labels(&browser), [r"\!line\u{A}break"]);
+    let folder = browser.row(0).expect("folder").target;
+    assert!(browser.resolve_file(&folder).is_none());
+
+    // The names stay the same below a location inside the root.
+    assert!(browser.enter(&folder));
+    settle(&mut browser);
+    let file = browser.resolve_file(&target(&browser, "a.md"));
+    assert_eq!(
+        file.expect("file").components(),
+        [OsStr::new("line\nbreak"), OsStr::new("a.md")]
+    );
+}
+
+#[test]
+fn the_filter_keeps_ancestors_and_restores_the_expansion() {
+    let (_, mut browser) = engadin();
+    toggle(&mut browser, "Transport");
+    settle(&mut browser);
+    toggle(&mut browser, "Route");
+    settle(&mut browser);
+    toggle(&mut browser, "Transport");
+    let huts = target(&browser, "Huts.csv");
+    assert!(browser.focus(&huts));
+
+    // The earlier rows stay until a worker has matched the names.
+    browser.set_filter("PASS");
+    assert!(browser.is_filter_pending());
+    assert_eq!(browser.count(), 3);
+    settle(&mut browser);
+    assert_eq!(labels(&browser), ["Transport", "Route", "Pass.md"]);
+    assert_eq!(row(&browser, "Transport").expanded, Some(true));
+    assert_eq!(row(&browser, "Pass.md").siblings, 1);
+    assert_eq!(browser.focused_row(), None);
+    assert!(!browser.focus(&huts), "a filtered row is not displayed");
+    let transport = target(&browser, "Transport");
+    assert!(!browser.toggle(&transport));
+
+    browser.set_filter("");
+    assert_eq!(labels(&browser), ["Huts.csv", "lake.md", "Transport"]);
+    assert_eq!(focused(&browser), Some("Huts.csv"));
+
+    browser.set_filter("nothing");
+    settle(&mut browser);
+    assert_eq!(browser.count(), 0);
+    assert_eq!(browser.move_focus(Move::Next), None);
+}
+
+#[test]
+fn a_superseded_filter_never_replaces_a_newer_one() {
+    let (_, mut browser) = engadin();
+    browser.set_filter("lake");
+    let old = browser.next_work().expect("filter").run();
+    browser.set_filter("huts");
+    assert!(!browser.deliver(old));
+    assert_eq!(browser.count(), 3);
+    settle(&mut browser);
+    assert_eq!(labels(&browser), ["Huts.csv"]);
+}
+
+#[test]
+fn keys_walk_the_displayed_rows() {
+    let (_, mut browser) = engadin();
+    assert_eq!(browser.move_focus(Move::Next), Some(0));
+    assert_eq!(browser.move_focus(Move::Previous), Some(0));
+    assert_eq!(browser.move_focus(Move::Last), Some(2));
+    assert_eq!(browser.move_focus(Move::Next), Some(2));
+
+    // Into opens the folder first and then moves to its first child.
+    assert_eq!(browser.move_focus(Move::Into), Some(2));
+    assert_eq!(browser.move_focus(Move::Into), Some(2), "still loading");
+    settle(&mut browser);
+    assert_eq!(browser.move_focus(Move::Into), Some(3));
+    assert_eq!(focused(&browser), Some("Route"));
+    assert_eq!(browser.move_focus(Move::Last), Some(4));
+    assert_eq!(
+        browser.move_focus(Move::Into),
+        Some(4),
+        "a file has no child"
+    );
+
+    // Out returns to the parent first and then closes it.
+    assert_eq!(browser.move_focus(Move::Out), Some(2));
+    assert_eq!(browser.count(), 5);
+    assert_eq!(browser.move_focus(Move::Out), Some(2));
+    assert_eq!(browser.count(), 3);
+    assert_eq!(browser.move_focus(Move::Out), Some(2));
+    assert_eq!(browser.move_focus(Move::First), Some(0));
+
+    // Closing a folder around the focused row moves focus to the folder.
+    toggle(&mut browser, "Transport");
+    settle(&mut browser);
+    browser.move_focus(Move::Last);
+    toggle(&mut browser, "Transport");
+    assert_eq!(focused(&browser), Some("Transport"));
+}
+
+#[test]
+fn focus_selection_and_the_open_document_are_independent() {
+    let (disk, mut browser) = engadin();
+    let (lake, huts) = (target(&browser, "lake.md"), target(&browser, "Huts.csv"));
+    let document = OpenId::new();
+    assert!(browser.select(&lake) && browser.focus(&huts));
+    browser.mark_open(lake.key(), document);
+    browser.move_focus(Move::Last);
+    let row = row(&browser, "lake.md");
+    assert!(row.selected && !row.focused);
+    assert_eq!(row.open, Some(document));
+
+    disk.put(&[], &[("lake.md", FILE)]);
+    browser.refresh();
+    settle(&mut browser);
+    assert_eq!(browser.row(0).expect("lake").open, Some(document));
+    browser.forget_open(document);
+    assert_eq!(browser.row(0).expect("lake").open, None);
+}
+
+#[test]
+fn back_restores_the_earlier_location() {
+    let (_, mut browser) = engadin();
+    toggle(&mut browser, "Transport");
+    settle(&mut browser);
+    let route = target(&browser, "Route");
+    assert!(browser.focus(&route));
+    let before: Vec<_> = labels(&browser).into_iter().map(String::from).collect();
+
+    assert!(browser.enter(&route));
+    settle(&mut browser);
+    assert_eq!(browser.location().expect("location").label, "Route");
+    assert_eq!(labels(&browser), ["Pass.md"]);
+    pick(&mut browser, "/Reading");
+    settle(&mut browser);
+    assert_eq!(browser.location().expect("location").label, "Reading");
+
+    assert!(browser.back() && browser.back());
+    assert_eq!(labels(&browser), before);
+    assert_eq!(focused(&browser), Some("Route"));
+    settle(&mut browser);
+    assert_eq!(labels(&browser), before);
+    assert!(!browser.can_go_back() && !browser.back());
+}
+
+#[test]
+fn a_blocked_root_leaves_room_for_another_location() {
+    let disk = Disk::default();
+    let names: Vec<_> = (0..4).map(|index| format!("{index}")).collect();
+    let folders: Vec<_> = names.iter().map(|name| (name.as_str(), FOLDER)).collect();
+    disk.put(&[], &folders);
+    let mut browser = disk.browse();
+    settle(&mut browser);
+    for name in &names {
+        toggle(&mut browser, name);
+    }
+    // These two never answer, as on a share that stopped responding.
+    let _first = browser.next_work().expect("first listing");
+    let _second = browser.next_work().expect("second listing");
+    assert!(browser.next_work().is_none());
+
+    pick(&mut browser, "/Elsewhere");
+    assert!(step(&mut browser), "open the new root");
+    settle(&mut browser);
+    assert_eq!(browser.location().expect("location").label, "Elsewhere");
+    assert_eq!(browser.state(), Some(FolderState::Ready));
+}

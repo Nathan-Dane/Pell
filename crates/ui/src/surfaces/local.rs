@@ -262,20 +262,55 @@ struct Images {
     used: usize,
 }
 
+// Metal samples across the edge of a stretched atlas tile. Surround the
+// interior with a copy of its boundary, including the four corner texels.
+fn guarded_pixels(width: u32, height: u32, bgra: &[u8]) -> Option<image::RgbaImage> {
+    let stride = width as usize * 4;
+    let mut pixels = Vec::with_capacity((stride + 8) * (height as usize + 2));
+    let rows = bgra.chunks_exact(stride);
+    for row in std::iter::once(&bgra[..stride])
+        .chain(rows)
+        .chain(std::iter::once(&bgra[bgra.len() - stride..]))
+    {
+        pixels.extend_from_slice(&row[..4]);
+        pixels.extend_from_slice(row);
+        pixels.extend_from_slice(&row[stride - 4..]);
+    }
+    image::RgbaImage::from_raw(width + 2, height + 2, pixels)
+}
+
+// GPUI crops by rounding the visible fraction of the full tile to texels,
+// before device snapping. Keep the face and its rounded clip unchanged.
+fn image_bounds(face: Bounds<Pixels>, width: u32, height: u32) -> Bounds<Pixels> {
+    let sample = gpui::point(
+        face.size.width / width as f32,
+        face.size.height / height as f32,
+    );
+    Bounds::from_corners(face.origin - sample, face.bottom_right() + sample)
+}
+
 impl Images {
     // At most eight accepted tiles per paint. GPUI reaps atlas entries when
     // the last Arc drops and neither its current nor previous frame uses them.
     fn image(&mut self, width: u32, height: u32, bgra: Vec<u8>) -> Option<Arc<RenderImage>> {
-        if !(1..=512).contains(&width)
-            || !(1..=512).contains(&height)
+        if !(1..=510).contains(&width)
+            || !(1..=510).contains(&height)
             || bgra.len() != width as usize * height as usize * 4
         {
             return None;
         }
         let matches = |image: &Arc<RenderImage>| {
-            image.size(0).width.0 == width as i32
-                && image.size(0).height.0 == height as i32
-                && image.as_bytes(0) == Some(bgra.as_slice())
+            let stride = width as usize * 4;
+            image.size(0).width.0 == width as i32 + 2
+                && image.size(0).height.0 == height as i32 + 2
+                && image.as_bytes(0).is_some_and(|bytes| {
+                    bytes
+                        .chunks_exact(stride + 8)
+                        .skip(1)
+                        .take(height as usize)
+                        .map(|row| &row[4..4 + stride])
+                        .eq(bgra.chunks_exact(stride))
+                })
         };
         if let Some(image) = self.tiles[..self.used].iter().find(|image| matches(image)) {
             return Some(image.clone());
@@ -288,7 +323,7 @@ impl Images {
         if let Some(index) = self.tiles[slot..].iter().position(matches) {
             self.tiles.swap(slot, slot + index);
         } else {
-            let pixels = image::RgbaImage::from_raw(width, height, bgra)?;
+            let pixels = guarded_pixels(width, height, &bgra)?;
             let image = Arc::new(RenderImage::new([image::Frame::new(pixels)]));
             if slot == self.tiles.len() {
                 self.tiles.push(image);
@@ -315,7 +350,10 @@ impl Cache {
                 p.theme.local_island(),
                 self.images.image(width, height, bgra),
             ) {
-                (Some(local), Some(image)) => (local.recipe, Some(image)),
+                (Some(local), Some(image)) => (
+                    local.recipe,
+                    Some((image, image_bounds(bounds, width, height))),
+                ),
                 _ => (opaque, None),
             },
         };
@@ -336,9 +374,9 @@ impl Cache {
         } else {
             face.fill
         };
-        let painted = image.is_some_and(|image| {
+        let painted = image.is_some_and(|(image, full)| {
             window
-                .paint_image(bounds, bounds, corners, image, 0, false)
+                .paint_image(bounds, full, corners, image, 0, false)
                 .is_ok()
         });
         if !painted {
@@ -410,11 +448,57 @@ mod tests {
     }
 
     #[test]
+    fn guarded_tile_repeats_every_edge_and_stays_within_atlas_limit() {
+        let mut images = Images::default();
+        let pixels = [1, 2, 3, 4].map(|v| [v, v + 1, v + 2, 255]);
+        let tile = images.image(2, 2, pixels.concat()).expect("guarded");
+        let expected = [0, 0, 1, 1, 0, 0, 1, 1, 2, 2, 3, 3, 2, 2, 3, 3]
+            .map(|i| pixels[i])
+            .concat();
+        assert_eq!(tile.as_bytes(0), Some(expected.as_slice()));
+        let edge = images
+            .image(510, 1, vec![0; 510 * 4])
+            .expect("maximum interior");
+        assert_eq!(edge.size(0).width.0, 512);
+        assert!(images.image(511, 1, vec![0; 511 * 4]).is_none());
+        assert!(images.image(1, 511, vec![0; 511 * 4]).is_none());
+    }
+
+    #[test]
+    fn fractional_faces_crop_exactly_one_texel_on_each_side() {
+        let face = Bounds::new(point(px(93.5), px(12.25)), size(px(227.75), px(39.5)));
+        for (width, height) in [(1, 1), (41, 8), (510, 37)] {
+            let full = image_bounds(face, width, height);
+            let visible = face.intersect(&full);
+            // Mirror Window::paint_image before the visible quad snaps at 2x.
+            for (offset, span, extent, count) in [
+                (
+                    visible.left() - full.left(),
+                    visible.size.width,
+                    full.size.width,
+                    width,
+                ),
+                (
+                    visible.top() - full.top(),
+                    visible.size.height,
+                    full.size.height,
+                    height,
+                ),
+            ] {
+                let texels = (count + 2) as f32;
+                assert_eq!((offset / extent * texels).round(), 1.);
+                assert_eq!((span / extent * texels).round(), count as f32);
+            }
+        }
+    }
+
+    #[test]
     fn uploads_reuse_exact_bgra_and_dimensions_only() {
         let mut images = Images::default();
         let data = vec![0, 12, 34, 255, 1, 2, 3, 255];
         let first = images.image(2, 1, data.clone()).expect("first");
-        assert_eq!(first.as_bytes(0), Some(data.as_slice()));
+        let row = [&data[..4], &data[..], &data[4..]].concat();
+        assert_eq!(first.as_bytes(0), Some(row.repeat(3).as_slice()));
         images.used = 0;
         let same = images.image(2, 1, data.clone()).expect("same");
         assert!(Arc::ptr_eq(&first, &same));

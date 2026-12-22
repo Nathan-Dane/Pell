@@ -15,8 +15,7 @@ use support::{job, receipt};
 
 const FILES: Files = Files {
     inspect: |_| panic!("Save As should not inspect"),
-    save_new: |_, _| Ok(()),
-    checked: None,
+    checked: pell_actions::files::CheckedFiles::CreateOnly(|_, _| Ok(())),
 };
 
 fn save(p: &mut Presenter) {

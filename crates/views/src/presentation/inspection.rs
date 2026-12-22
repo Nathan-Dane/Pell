@@ -2,43 +2,7 @@ use super::{Action, Control, Intent, Presenter, State, en, files::FileDetails};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum SourceSpan {
-    Text(String),
-    Raw(Vec<u8>),
-}
-
-pub struct SourcePage {
-    /// Detached prefix and body admitted by the reader for this exact page.
-    pub editable: Option<(&'static [u8], String)>,
-    pub offset: u64,
-    pub spans: Vec<SourceSpan>,
-    pub more: bool,
-}
-
-impl SourcePage {
-    fn copy_body(&self, prefix: &[u8]) -> Option<&str> {
-        if self.more || self.offset != 0 {
-            return None;
-        }
-        let text: &str = match self.spans.as_slice() {
-            [] => "",
-            [SourceSpan::Text(text)] => text,
-            _ => return None,
-        };
-        match text.strip_prefix('\u{feff}') {
-            Some(rest) => (prefix == "\u{feff}".as_bytes()).then_some(rest),
-            None => prefix.is_empty().then_some(text),
-        }
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum ReadError {
-    Unsupported,
-    Changed,
-    Failed,
-}
+pub use pell_actions::files::{ReadError, SourcePage, SourceSpan};
 
 type ResultPage = Result<SourcePage, ReadError>;
 type Read = Box<dyn FnMut(u64) -> ResultPage + Send>;
@@ -100,6 +64,12 @@ fn ticket() -> u64 {
 }
 
 impl Inspection {
+    pub fn from_path(path: PathBuf) -> Self {
+        let source_path = std::path::absolute(&path).unwrap_or_else(|_| path.clone());
+        let mut reader = pell_actions::files::PageReader::new(path);
+        Self::new(move |index| reader.page(index)).with_path(source_path)
+    }
+
     /// Scope retained control state to the page that received the press.
     pub fn page_id(&self) -> u64 {
         self.ticket

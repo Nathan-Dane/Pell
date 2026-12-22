@@ -1,37 +1,9 @@
-use pell_storage::inspection::{Failure, Reader, Span};
-use pell_storage::save;
-use pell_views::presentation::files::{CheckedFiles, DiskVersion, Files};
-use pell_views::presentation::{Inspection, ReadError, SourcePage, SourceSpan};
+use pell_views::presentation::Inspection;
+use pell_views::presentation::files::Files;
 use std::path::PathBuf;
 
-fn version(snapshot: save::Version) -> DiskVersion {
-    DiskVersion::from_shared_text(snapshot.shared_text(), snapshot)
-}
-
 pub fn files() -> Files {
-    Files {
-        inspect,
-        save_new: save::save_new,
-        checked: Some(CheckedFiles {
-            same_destination: save::same_destination,
-            same_object: |version, path| {
-                version
-                    .token::<save::Version>()
-                    .ok_or(std::io::ErrorKind::InvalidData)?
-                    .same_object(path)
-            },
-            probe: |path| save::probe(path).map(version),
-            create: |path, (prefix, content)| {
-                save::create_snapshot(path, prefix, content).map(version)
-            },
-            replace: |path, expected, (prefix, content)| {
-                let snapshot = expected
-                    .token::<save::Version>()
-                    .ok_or(std::io::ErrorKind::InvalidInput)?;
-                save::replace_snapshot(path, snapshot, prefix, content).map(version)
-            },
-        }),
-    }
+    Files::native(inspect)
 }
 
 pub fn inspect(path: PathBuf) -> Inspection {
@@ -42,52 +14,14 @@ pub fn inspect(path: PathBuf) -> Inspection {
             pell_format_tsv::DEFAULT.format,
         ],
     );
-    let source_path = std::path::absolute(&path).unwrap_or_else(|_| path.clone());
-    let mut reader = None;
-    Inspection::new(move |index| {
-        if reader.is_none() {
-            reader = Some(Reader::open(&path).map_err(classify)?);
-        }
-        let page = reader
-            .as_mut()
-            .expect("opened")
-            .page(index)
-            .map_err(classify)?;
-        let mut spans = Vec::new();
-        let mut offset = 0;
-        for (start, span) in page.spans() {
-            if spans.is_empty() {
-                offset = start;
-            }
-            match (span, spans.last_mut()) {
-                (Span::Text(text), _) => spans.push(SourceSpan::Text(text.into())),
-                (Span::Raw(bytes), Some(SourceSpan::Raw(run))) => run.extend_from_slice(bytes),
-                (Span::Raw(bytes), _) => spans.push(SourceSpan::Raw(bytes.into())),
-            }
-        }
-        Ok(SourcePage {
-            editable: page.editable_copy(),
-            offset,
-            spans,
-            more: page.next_offset().is_some(),
-        })
-    })
-    .with_path(source_path)
-    .with_extension_hint(hint.map(|format| format.id))
-}
-
-fn classify(error: Failure) -> ReadError {
-    match error {
-        Failure::Unsupported => ReadError::Unsupported,
-        Failure::Changed => ReadError::Changed,
-        Failure::Io(_) => ReadError::Failed,
-    }
+    Inspection::from_path(path).with_extension_hint(hint.map(|format| format.id))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pell_storage::inspection::EDITABLE_LIMIT;
+    use pell_actions::{EDITABLE_LIMIT, Session, files::CheckedFiles};
+    use pell_views::presentation::SourceSpan;
     use std::{
         fs,
         io::{self, Write},
@@ -105,14 +39,23 @@ mod tests {
         assert_eq!(ordinary.len(), 100 * 1024 + "\u{feff}".len());
         let limit = "🌱".repeat(EDITABLE_LIMIT / "🌱".len());
         for text in ["", "\u{feff}日本\r\næ\rc\nz", &ordinary, &limit] {
-            (files.save_new)(&path, text)?;
+            let content = Session::new(text.to_owned());
+            CheckedFiles::Native
+                .publish(&path, None, ("", content.document().content()))
+                .execute()?;
             let Some(Opened::Editable(mut editor)) = files.open(path.clone()) else {
                 panic!("expected editable file")
             };
             assert_eq!(editor.destination(), Some(path.as_path()));
             assert!(editor.request_close().is_none());
             assert_eq!(editor.draft().expect("reopened").text(), text);
-            assert!((files.save_new)(&path, "other").is_err());
+            let other = Session::new("other".to_owned());
+            assert!(
+                CheckedFiles::Native
+                    .publish(&path, None, ("", other.document().content()))
+                    .execute()
+                    .is_err()
+            );
             assert_eq!(fs::read(&path)?, text.as_bytes());
             fs::remove_file(&path)?;
         }
@@ -141,12 +84,6 @@ mod tests {
             .join(format!("pell-update-{}", std::process::id()));
         let original = "\u{feff}港\r\n🌱\re\u{301}\n";
         fs::File::create_new(&path)?.write_all(original.as_bytes())?;
-        {
-            let disk = (files.checked.expect("checked adapter").probe)(&path)?;
-            let stored = disk.token::<save::Version>().expect("storage token");
-            assert_eq!(disk.text(), original);
-            assert!(std::ptr::eq(disk.text(), stored.text()));
-        }
         let Some(Opened::Editable(mut editor)) = files.open(path.clone()) else {
             panic!("expected editable file")
         };

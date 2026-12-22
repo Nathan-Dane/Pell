@@ -49,22 +49,21 @@ const FILES: Files = Files {
             })
         })
     },
-    save_new: |path, text| {
+    checked: pell_actions::files::CheckedFiles::CreateOnly(|path, text| {
         assert_eq!(text, "original");
         if path == Path::new("taken") {
             return Err(ErrorKind::AlreadyExists.into());
         }
         assert_eq!(path, Path::new("fresh"));
         Ok(())
-    },
-    checked: None,
+    }),
 };
 
 const OPEN_FILES: Files = Files {
-    checked: Some(CheckedFiles {
+    checked: CheckedFiles::Fixture(pell_actions::files::Fixture {
         same_object: |_, _| Ok(false),
         same_destination: |bound, path| Ok(bound == path),
-        probe: |_| Ok(DiskVersion::new("replacement".into(), ())),
+        probe: |_| Ok(DiskVersion::fixture("replacement", 0)),
         create: |_, _| unreachable!(),
         replace: |_, _, _| unreachable!(),
     }),
@@ -189,7 +188,7 @@ fn file_details_expose_saved_destination_and_modified_state() {
 
     let path = "folder/a name longer than the header.txt";
     let files = Files {
-        save_new: |_, _| Ok(()),
+        checked: pell_actions::files::CheckedFiles::CreateOnly(|_, _| Ok(())),
         ..FILES
     };
     let delivery = job(1, Document(&p), true, path).execute(files);
@@ -570,18 +569,17 @@ fn revision_twelve_written_before_edit_thirteen_sets_only_the_body_baseline() {
                 })
             })
         },
-        save_new: |_, _| unreachable!(),
-        checked: Some(CheckedFiles {
+        checked: CheckedFiles::Fixture(pell_actions::files::Fixture {
             same_object: |_, _| Ok(false),
             same_destination: |bound, path| Ok(bound == path),
-            probe: |_| Ok(DiskVersion::new("\u{feff}start".into(), ())),
+            probe: |_| Ok(DiskVersion::fixture("\u{feff}start", 0)),
             create: |path, (prefix, content)| {
                 assert_eq!(path, Path::new("fresh"));
                 assert_eq!(prefix, "\u{feff}");
                 let mut text = prefix.to_owned();
                 text.extend(content.chunks(0..content.len_bytes()).expect("full draft"));
                 assert_eq!(text, "\u{feff}\u{feff}123456789ab");
-                Ok(DiskVersion::new(text, ()))
+                Ok(DiskVersion::fixture(text, 0))
             },
             replace: |_, _, _| unreachable!(),
         }),
@@ -657,7 +655,7 @@ fn shared_baseline_excludes_other_jobs_through_delivery_and_retires_them_on_reco
     ));
 
     let files = Files {
-        save_new: |_, _| Ok(()),
+        checked: pell_actions::files::CheckedFiles::CreateOnly(|_, _| Ok(())),
         ..FILES
     };
     let pending = job(1, Document(&p), true, "pending").execute(files);
@@ -825,8 +823,9 @@ mod lifecycle {
     fn opposite_kind_delivery_cannot_consume_the_same_generation_and_path() {
         let failures = Files {
             inspect: |_| (FILES.inspect)("missing".into()),
-            save_new: |_, _| Err(ErrorKind::AlreadyExists.into()),
-            checked: None,
+            checked: pell_actions::files::CheckedFiles::CreateOnly(|_, _| {
+                Err(ErrorKind::AlreadyExists.into())
+            }),
         };
         for kind in [FileKind::Open, FileKind::SaveAs] {
             let mut p = note("original");

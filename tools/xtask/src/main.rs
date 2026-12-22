@@ -44,12 +44,12 @@ fn allowed(name: &str) -> Option<&'static str> {
         "platform" => "windows-caption clipboard",
         "navigation" => "document",
         "storage" => "document file-metadata",
-        "actions" => "document",
+        "actions" => "document storage",
         "layout" => "actions settings",
         "ui" => "design platform views",
         "views" => "navigation actions",
         "mcp" => "actions",
-        "desktop" => "actions ui views storage format-core format-csv format-tsv",
+        "desktop" => "actions ui views format-core format-csv format-tsv",
         "gallery" => "actions ui views",
         "format-tabular" => "format-core",
         "format-csv" | "format-tsv" => "format-core format-tabular",
@@ -80,6 +80,9 @@ fn check_dependencies(owner: &str, package: &Value, version: &str) -> Result<()>
     {
         let target = dep["name"].as_str().ok_or("missing dependency name")?;
         check_edge(owner, target)?;
+        if target == "pell-storage" && !dep["rename"].is_null() {
+            return Err("keep the storage dependency explicit".into());
+        }
         if matches!(target, "gpui" | "gpui_platform")
             && (dep["req"] != version
                 || dep["source"] != "registry+https://github.com/rust-lang/crates.io-index")
@@ -141,6 +144,8 @@ fn bridge_lints(root: &toml::Table) -> Result<toml::Table> {
     Ok(lints)
 }
 
+mod boundary;
+
 fn architecture() -> Result<()> {
     let output = cargo()
         .args(["metadata", "--locked", "--no-deps", "--format-version", "1"])
@@ -149,6 +154,8 @@ fn architecture() -> Result<()> {
         return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
     }
     let metadata: Value = serde_json::from_slice(&output.stdout)?;
+    boundary::portable(&fs::read_to_string("Cargo.lock")?)?;
+    boundary::exports(Path::new("crates/actions/src"))?;
     let root = fs::read_to_string("Cargo.toml")?.parse::<toml::Table>()?;
     let bridge_lints = bridge_lints(&root)?;
     let pins = &root["workspace"]["dependencies"];
@@ -233,7 +240,7 @@ fn session_and_composition_boundaries() {
     assert!(check_edge("layout", "pell-settings").is_ok());
     assert!(check_edge("mcp", "pell-actions").is_ok());
     assert!(check_edge("desktop", "pell-actions").is_ok());
-    assert!(check_edge("desktop", "pell-storage").is_ok());
+    assert!(check_edge("actions", "pell-storage").is_ok());
 }
 
 #[test]

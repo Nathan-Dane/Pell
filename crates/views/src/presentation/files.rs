@@ -3,8 +3,6 @@ use super::{CloseRequest, Inspection, Model, NoteIdentity, Presenter, ReadError,
 pub use crate::en::file as labels;
 use pell_actions::{Rejection, SavedText, TextSnapshot};
 use std::{
-    any::Any,
-    io,
     path::{Path, PathBuf},
     sync::{
         Arc, OnceLock,
@@ -15,81 +13,28 @@ use std::{
 #[derive(Clone, Copy)]
 pub struct Files {
     pub inspect: fn(PathBuf) -> Inspection,
-    pub save_new: fn(&Path, &str) -> io::Result<()>,
-    pub checked: Option<CheckedFiles>,
+    pub checked: CheckedFiles,
 }
 
-/// The host owns disk identity and must enforce the expected version on replace.
-#[derive(Clone, Copy)]
-pub struct CheckedFiles {
-    /// Determine whether another spelling identifies the bound destination.
-    pub same_destination: fn(&Path, &Path) -> io::Result<bool>,
-    /// Compare a selected path with the object held at the last verified read or save.
-    pub same_object: fn(&DiskVersion, &Path) -> io::Result<bool>,
-    pub probe: fn(&Path) -> io::Result<DiskVersion>,
-    /// Write the immutable prefix followed by the captured document chunks.
-    pub create: fn(&Path, (&str, &TextSnapshot)) -> io::Result<DiskVersion>,
-    pub replace: fn(&Path, &DiskVersion, (&str, &TextSnapshot)) -> io::Result<DiskVersion>,
-}
-
-/// Exact UTF-8 bytes (including any BOM) and a host-owned identity token.
-#[derive(Clone)]
-pub struct DiskVersion(Arc<DiskContents>);
-
-struct DiskContents {
-    text: Arc<str>,
-    token: Box<dyn Any + Send + Sync>,
-}
-
-impl DiskVersion {
-    pub fn new(text: String, token: impl Any + Send + Sync) -> Self {
-        Self::from_shared_text(text.into(), token)
-    }
-
-    /// Each capture has its own identity even when the host reuses the same bytes.
-    pub fn from_shared_text(text: Arc<str>, token: impl Any + Send + Sync) -> Self {
-        Self(Arc::new(DiskContents {
-            text,
-            token: Box::new(token),
-        }))
-    }
-
-    pub fn text(&self) -> &str {
-        &self.0.text
-    }
-
-    pub(crate) fn same_capture(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-
-    pub fn token<T: Any>(&self) -> Option<&T> {
-        self.0.token.downcast_ref()
+impl Files {
+    pub fn native(inspect: fn(PathBuf) -> Inspection) -> Self {
+        Self {
+            inspect,
+            checked: CheckedFiles::Native,
+        }
     }
 }
+
+pub use pell_actions::files::{CheckedFiles, DiskVersion, OpenTarget};
 
 #[test]
 fn shared_text_does_not_identify_a_capture() {
     let text: Arc<str> = "\u{feff}note\r\n".into();
-    let first = DiskVersion::from_shared_text(Arc::clone(&text), ());
-    let second = DiskVersion::from_shared_text(text, ());
+    let first = DiskVersion::fixture(Arc::clone(&text), 0);
+    let second = DiskVersion::fixture(text, 0);
     assert!(std::ptr::eq(first.text(), second.text()));
     assert!(first.same_capture(&first.clone()));
     assert!(!first.same_capture(&second));
-}
-
-/// Worker input. Inspections and unversioned documents have only a path.
-pub struct OpenTarget {
-    pub(crate) path: PathBuf,
-    pub(crate) version: Option<DiskVersion>,
-}
-
-impl From<PathBuf> for OpenTarget {
-    fn from(path: PathBuf) -> Self {
-        Self {
-            path,
-            version: None,
-        }
-    }
 }
 
 pub struct FileDetails<'a> {
@@ -102,10 +47,10 @@ pub struct FileDetails<'a> {
 
 impl FileDetails<'_> {
     pub fn open_target(&self) -> Option<OpenTarget> {
-        Some(OpenTarget {
-            path: self.destination?.to_owned(),
-            version: self.version.cloned(),
-        })
+        Some(OpenTarget::new(
+            self.destination?.to_owned(),
+            self.version.cloned(),
+        ))
     }
 
     /// The containing directory's final component for compact file identity.
@@ -573,7 +518,8 @@ impl Files {
         };
         let Some(version) = self
             .checked
-            .and_then(|checked| (checked.probe)(&path).ok())
+            .probe(&path)
+            .ok()
             .filter(|version| i.editable_matches(version.text()))
         else {
             return Ok(Opened::ReadOnly(i.with_path(path)));

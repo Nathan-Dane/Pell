@@ -10,3 +10,7 @@ workspace = true
 
 [dependencies]
 pell-document = { path = "../../crates/document" }
+pell-storage = { path = "../storage" }
+
+[features]
+test-support = []

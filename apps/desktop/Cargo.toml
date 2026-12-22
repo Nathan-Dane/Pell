@@ -13,6 +13,5 @@ pell-actions = { path = "../../crates/actions" }
 pell-format-core = { path = "../../formats/core" }
 pell-format-csv = { path = "../../formats/adapters/csv" }
 pell-format-tsv = { path = "../../formats/adapters/tsv" }
-pell-storage = { path = "../../crates/storage" }
 pell-ui = { path = "../../crates/ui" }
 pell-views = { path = "../../crates/views" }

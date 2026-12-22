@@ -1,5 +1,5 @@
+use pell_actions::files::PageReader;
 use pell_actions::{Edit, Session};
-use pell_storage::inspection::Reader;
 use pell_views::source::Pane;
 use std::fs::{self, File};
 use std::io::{self, Write};
@@ -16,9 +16,9 @@ fn checked_edit_and_undo_preserve_prefix_and_disk_bytes() -> io::Result<()> {
     let path = std::env::temp_dir().join(format!("pell-detached-{}", std::process::id()));
     let original = "\u{feff}Orø\r\n🌱\re\u{301}\n日本".as_bytes();
     File::create_new(&path)?.write_all(original)?;
-    let mut reader = Reader::open(&path).expect("regular file");
+    let mut reader = PageReader::new(path.clone());
     let page = reader.page(0).expect("inspection");
-    let (prefix, text) = page.editable_copy().expect("complete UTF-8");
+    let (prefix, text) = page.editable.expect("complete UTF-8");
     assert_eq!(prefix, b"\xef\xbb\xbf");
     let mut session = Session::new(text);
     let mut pane = Pane::new(&session);

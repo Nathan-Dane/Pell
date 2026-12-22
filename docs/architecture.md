@@ -469,8 +469,14 @@ The kit consumes portable state and typed intents from the views presentation
 API. Never expose native builders, styles or arbitrary child content to
 features. The layout crate is reserved for configurable island layout.
 Platform owns window lifetime, caption constraints, geometry and native
-capabilities. Query window and local backdrop support independently. Both
-currently use the kit's opaque fallback.
+capabilities. The desktop host owns one `WindowMaterials`. On macOS it reads
+Reduce Transparency and Increase Contrast at creation and once a second,
+even while inactive. Only a change in effective support updates the GPUI
+background and requests a redraw. Dropping the host cancels the timer.
+The kit paints Design's window tint once on the outer root, below the live
+or passive document. Native blur acts behind the window. It cannot blur
+document content under controls, so islands, menus, dialog cards and caption
+masks keep their opaque fills. The gallery and other platforms keep an opaque window.
 
 Run `cargo run --locked -p pell-gallery -- --source` and switch to Note.
 At minimum window size, toggle one task and use the keyboard to undo it.

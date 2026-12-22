@@ -8,17 +8,21 @@ use pell_design::appearance::{
     BorderPlacement, Color, ControlRecipe, DockSide, Material, Shadow, Stroke, SurfaceRecipe,
     SurfaceRole,
 };
-use pell_platform::{Backdrop, Surface};
+use pell_platform::MaterialCapabilities;
 
+pub(super) fn window_recipe(p: Palette, capabilities: MaterialCapabilities) -> SurfaceRecipe {
+    if capabilities.window_blur {
+        p.theme.blurred_surface(SurfaceRole::Window)
+    } else {
+        recipe(p, SurfaceRole::Window)
+    }
+}
+
+// Caption masks and floating controls must hide the document underneath.
+// Native window blur cannot sample pixels inside the client.
 pub(crate) fn recipe(p: Palette, role: SurfaceRole) -> SurfaceRecipe {
-    let surface = match role {
-        SurfaceRole::Window => Surface::Window,
-        _ => Surface::Local,
-    };
     let mut theme = p.theme;
-    theme.material = match pell_platform::backdrop(surface) {
-        Backdrop::Opaque => Material::Opaque,
-    };
+    theme.material = Material::Opaque;
     rasterize_exterior(theme.surface(role), p.scale_factor)
 }
 
@@ -587,6 +591,43 @@ mod tests {
         assert_eq!(shadow.blur_radius, px(0.));
         let hole = (bounds + shadow.offset).dilate(-shadow.spread_radius);
         bounds.contains(&point) && !hole.contains(&point)
+    }
+
+    #[test]
+    fn only_the_window_root_paints_the_native_tint() {
+        use SurfaceRole::{Dialog, Island, Menu, Window};
+        for scheme in [ColorScheme::Light, ColorScheme::Dark] {
+            let p = Palette::for_scheme(scheme);
+            let native = MaterialCapabilities {
+                window_blur: true,
+                local_blur: false,
+            };
+            let tint = window_recipe(p, native);
+            assert_eq!(tint, p.theme.blurred_surface(Window));
+            assert!(tint.fill.alpha < 1.);
+            assert_eq!(
+                window_recipe(p, MaterialCapabilities::default()),
+                recipe(p, Window)
+            );
+            // The caption mask uses the ordinary Window recipe.
+            for role in [Window, Dialog, Menu, Island] {
+                let face = recipe(p, role);
+                assert_eq!(face.fill.alpha, 1.);
+                assert!(face.backdrop.is_none());
+            }
+            assert!(
+                crate::application("document", p)
+                    .style()
+                    .background
+                    .is_none()
+            );
+            assert!(
+                crate::content_layer("document-backdrop", p)
+                    .style()
+                    .background
+                    .is_none()
+            );
+        }
     }
 
     #[test]

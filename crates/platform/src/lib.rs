@@ -65,23 +65,6 @@ pub fn close(window: &mut Window) {
     window.remove_window();
 }
 
-/// Window composition and effects on individual surfaces are independent.
-pub enum Surface {
-    Window,
-    Local,
-}
-
-pub enum Backdrop {
-    Opaque,
-}
-
-pub fn backdrop(surface: Surface) -> Backdrop {
-    match surface {
-        Surface::Window => Backdrop::Opaque,
-        Surface::Local => Backdrop::Opaque,
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PrimaryPointer {
     Unknown,

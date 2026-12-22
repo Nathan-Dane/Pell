@@ -3,7 +3,6 @@ use super::patterns::{self, Key};
 use crate::{ButtonKind, Host, Palette, Screen, button, controls::keyboard_cue, modal};
 use gpui::{Context, Div, ElementId, Role, ScrollHandle, Stateful, div, prelude::*, px, rgb};
 use pell_design::appearance::{BorderPolicy, ColorScheme, ElevationPolicy, ShapeProfile, Theme};
-use pell_platform::{Backdrop, Surface};
 use pell_views::presentation::gallery_appearance::{
     Appearance, Borders, Elevation, Group, OPAQUE_FALLBACK, Profile, Shape,
 };
@@ -150,10 +149,7 @@ fn appearance_label(p: Palette) -> Div {
 }
 
 fn material_status() -> gpui::Text {
-    let label = match pell_platform::backdrop(Surface::Local) {
-        Backdrop::Opaque => OPAQUE_FALLBACK,
-    };
-    gpui::text!(id = "appearance-material-status", label)
+    gpui::text!(id = "appearance-material-status", OPAQUE_FALLBACK)
 }
 
 #[test]

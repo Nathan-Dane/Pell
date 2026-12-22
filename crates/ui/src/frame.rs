@@ -5,15 +5,13 @@ pub(super) mod status;
 
 pub(super) use super::viewport::{CLEAR, Insets};
 use super::viewport::{in_pane, mount, pane_bounds};
-use super::{Host, Icon, Palette, Screen, application, island, surfaces};
+use super::{Host, Icon, Palette, Screen, application, content_layer, island};
 use gpui::{
-    AnyElement, Bounds, Context, Div, Pixels, Stateful, Window, div, point, prelude::*, px, rgb,
-    size,
+    AnyElement, Bounds, Context, Div, Pixels, Stateful, Window, point, prelude::*, px, size,
 };
 pub(super) use interaction::{AccessibleFocus, Press, document_button};
 pub(super) use note::NoteFocus;
 pub(super) use notice::FileNotice;
-use pell_design::appearance::SurfaceRole;
 use pell_design::placement;
 pub(super) use pell_design::placement::{GROUP, TOP};
 use pell_design::{CONTROL_HEIGHT, ISLAND_INSET};
@@ -208,13 +206,7 @@ impl Host {
             };
             // Share the live frame's placement and clipping without mounting
             // focus handles, status nodes or commands beneath the decision.
-            let root = surfaces::paint(
-                div().id("document-backdrop"),
-                surfaces::recipe(p, SurfaceRole::Window),
-            )
-            .size_full()
-            .text_color(rgb(p.ink))
-            .text_size(px(pell_design::BODY_SIZE));
+            let root = content_layer("document-backdrop", p);
             return (mount(root, in_pane(pane, body)), None, None);
         }
         let body = if let Some(lines) = lines {

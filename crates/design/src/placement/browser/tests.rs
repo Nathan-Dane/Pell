@@ -38,13 +38,18 @@ fn the_panel_keeps_one_inset_at_every_size() {
 }
 
 #[test]
-fn the_browser_docks_only_beside_a_usable_editor() {
+fn a_saved_width_is_capped_by_the_room_beside_a_dock_or_sheet() {
     for (client, docked, saved, reserved) in [
-        (734., false, DEFAULT_WIDTH, 274.),
+        (430., false, DEFAULT_WIDTH, 274.),
+        (430., false, MAX_WIDTH, 365.),
+        (484., false, MAX_WIDTH, 419.),
+        (485., false, MAX_WIDTH, 420.),
+        (734., false, MAX_WIDTH, 420.),
+        (734.75, false, DEFAULT_WIDTH, 274.),
         (735., true, DEFAULT_WIDTH, 274.),
-        (735., true, MAX_WIDTH, 305.),
-        (849.5, true, MAX_WIDTH, 419.5),
-        (850., true, MAX_WIDTH, 420.),
+        (735., true, MAX_WIDTH, 330.),
+        (824., true, MAX_WIDTH, 419.),
+        (825., true, MAX_WIDTH, 420.),
         (5120., true, MAX_WIDTH, 420.),
         (1080., true, 0., 210.),
         (1080., true, f32::NAN, 274.),
@@ -53,43 +58,42 @@ fn the_browser_docks_only_beside_a_usable_editor() {
         assert_eq!(place.docked, docked, "{client}");
         assert_eq!(place.panel.right(), reserved, "{client}");
         assert_eq!(place.panel.width, reserved - 14.);
-        if docked {
-            assert_eq!(place.pane.start, reserved);
-            assert!(place.pane.width() >= MIN_EDITOR_WIDTH);
-            assert_eq!(place.notices, None);
-        }
+        let start = if docked { reserved } else { 0. };
+        assert_eq!((place.pane.start, place.pane.end), (start, client));
     }
 }
 
 #[test]
-fn a_sheet_of_any_saved_width_leaves_room_for_warnings() {
-    for (client, reserved) in [(430., 274.), (560., 404.), (576., 420.), (734., 420.)] {
-        let place = place((client, 390.), 0., MAX_WIDTH);
-        assert!(!place.docked);
-        assert_eq!(place.panel.right(), reserved, "{client}");
-        let notices = place.notices.expect("sheet has a warning lane");
-        assert_eq!((notices.start, notices.end), (reserved, client));
-        assert!(notices.width() >= NOTICE_LANE);
+fn panel_widths_are_whole_pixels() {
+    for (client, saved, reserved) in [
+        (1080., 300.4, 300.),
+        (1080., 300.5, 301.),
+        (735.25, MAX_WIDTH, 330.),
+        (735.5, MAX_WIDTH, 331.),
+        (430.5, MAX_WIDTH, 366.),
+    ] {
+        assert_eq!(limits(client, saved).width, reserved, "{client}");
     }
+    let limits = limits(1080., DEFAULT_WIDTH);
+    assert_eq!(limits.request(300.5), Some(301.));
+    assert_eq!(limits.request(274.4), None);
 }
 
 #[test]
 fn resizing_a_dock_or_sheet_saves_only_a_visible_change() {
-    for (client, max) in [(430., 274.), (734., 420.), (735., 305.), (1080., 420.)] {
+    for (client, max) in [(430., 365.), (734., 420.), (735., 330.), (1080., 420.)] {
         let limits = limits(client, DEFAULT_WIDTH);
         assert_eq!((limits.width, limits.max), (DEFAULT_WIDTH, max));
         assert_eq!(limits.request(0.), Some(MIN_WIDTH));
         assert_eq!(limits.request(DEFAULT_WIDTH), None);
-        assert_eq!(
-            limits.request(f32::MAX),
-            (max != DEFAULT_WIDTH).then_some(max)
-        );
+        // The choice survives in full even where the window shows less.
+        assert_eq!(limits.request(f32::MAX), Some(MAX_WIDTH));
     }
-    // The window already narrows this panel, so its saved width survives.
+    // Pushing against the window's limit keeps the wider saved width.
     let narrowed = limits(735., MAX_WIDTH);
-    assert_eq!(narrowed.width, 305.);
+    assert_eq!(narrowed.width, 330.);
     assert_eq!(narrowed.request(narrowed.width + RESIZE_STEP), None);
-    assert_eq!(narrowed.request(narrowed.width - RESIZE_STEP), Some(293.));
+    assert_eq!(narrowed.request(narrowed.width - RESIZE_STEP), Some(318.));
 }
 
 #[test]

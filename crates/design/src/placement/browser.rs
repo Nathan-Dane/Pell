@@ -3,8 +3,7 @@
 //! edge, so it includes the inset before the visible panel.
 use super::{
     EDGE, GROUP, TOP,
-    panels::{self, Bounds, MAX_WIDTH, MIN_EDITOR_WIDTH, MIN_WIDTH, Side},
-    sidebar::Limits,
+    panels::{Bounds, MAX_WIDTH, MIN_WIDTH},
 };
 
 /// The width to save on reset. The visible panel is [`EDGE`] narrower.
@@ -40,9 +39,12 @@ const MAX_DEPTH: usize = 4;
 const MAX_INDENT: f32 = 0.23;
 const SPLITTER_WIDTH: f32 = 8.;
 const SPLITTER_INSET: f32 = 12.;
-/// Room beside a sheet for file warnings. The default width leaves this much
-/// in the smallest window, so a wider saved panel may not take it.
-const NOTICE_LANE: f32 = 156.;
+/// The browser docks from this client width and is a sheet below it.
+const DOCK_MIN_CLIENT: f32 = 735.;
+/// Room kept beside a dock and beside a sheet, measured from the saved width's
+/// edge. [`MIN_WIDTH`] takes priority.
+const DOCK_REVEAL: f32 = 405.;
+const SHEET_REVEAL: f32 = 65.;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Area {
@@ -92,8 +94,6 @@ pub struct Placement {
     pub docked: bool,
     /// The resizable edge, centered on the panel's right side.
     pub splitter: Area,
-    /// Where file warnings stay readable beside a sheet.
-    pub notices: Option<Bounds>,
 }
 
 /// Fit the open browser. `caption_depth` is the native caption's measured
@@ -101,12 +101,18 @@ pub struct Placement {
 /// leaves the saved width unchanged.
 pub fn place(client: (f32, f32), caption_depth: f32, saved: f32) -> Placement {
     let (width, height) = client;
-    let (reserved, pane, docked) = reserve(width, saved);
+    let width = width.max(0.);
+    let docked = docks(width);
+    let reserved = fit(width, saved);
     let top = (TOP + GROUP + EDGE).max(caption_depth);
-    let panel = Area::new(EDGE, top, reserved - EDGE, height - EDGE - top);
+    let visible = (reserved - EDGE).min(width - 2. * EDGE);
+    let panel = Area::new(EDGE, top, visible, height - EDGE - top);
     Placement {
         panel,
-        pane,
+        pane: Bounds {
+            start: if docked { reserved } else { 0. },
+            end: width,
+        },
         docked,
         splitter: Area::new(
             panel.right() - SPLITTER_WIDTH / 2.,
@@ -114,37 +120,53 @@ pub fn place(client: (f32, f32), caption_depth: f32, saved: f32) -> Placement {
             SPLITTER_WIDTH,
             panel.height - 2. * SPLITTER_INSET,
         ),
-        notices: (!docked).then_some(Bounds {
-            start: panel.right(),
-            end: pane.end.max(panel.right()),
-        }),
     }
 }
 
-/// How far a dock or sheet can be resized. Both limits are saved widths, so add
-/// a pointer's movement to `width` before making a request.
+/// The width a dock or sheet shows and the widest it can show, both measured
+/// from the window edge like the saved width.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Limits {
+    pub width: f32,
+    pub max: f32,
+}
+
 pub fn limits(client_width: f32, saved: f32) -> Limits {
     Limits {
-        width: reserve(client_width, saved).0,
-        max: reserve(client_width, MAX_WIDTH).0,
+        width: fit(client_width, saved),
+        max: fit(client_width, MAX_WIDTH),
     }
 }
 
-/// The width in use from the window edge, the document pane and whether the
-/// browser docks beside it.
-fn reserve(client: f32, saved: f32) -> (f32, Bounds, bool) {
-    let saved = if saved.is_finite() {
-        saved
-    } else {
-        DEFAULT_WIDTH
-    };
-    let fit = panels::fit(client, MIN_EDITOR_WIDTH, Some(saved), None, Side::Leading);
-    if let Some(dock) = fit.leading {
-        return (dock.end, fit.editor, true);
+impl Limits {
+    /// The width to save, or none if the visible edge would not move. It can
+    /// exceed `max`, which returns the rest of the width in a wider window.
+    pub fn request(self, width: f32) -> Option<f32> {
+        let saved = whole_width(width);
+        (saved.min(self.max) != self.width).then_some(saved)
     }
-    let room = (fit.editor.end - NOTICE_LANE).max(MIN_WIDTH);
-    let sheet = fit.sheet.map_or(0., |sheet| sheet.bounds.end.min(room));
-    (sheet, fit.editor, false)
+}
+
+fn docks(client: f32) -> bool {
+    client >= DOCK_MIN_CLIENT
+}
+
+fn fit(client: f32, saved: f32) -> f32 {
+    let reveal = if docks(client) {
+        DOCK_REVEAL
+    } else {
+        SHEET_REVEAL
+    };
+    let room = (client - reveal).max(MIN_WIDTH);
+    whole_width(saved).min(room.round())
+}
+
+fn whole_width(width: f32) -> f32 {
+    if width.is_nan() {
+        DEFAULT_WIDTH
+    } else {
+        width.round().clamp(MIN_WIDTH, MAX_WIDTH)
+    }
 }
 
 /// The row above search. It appears away from the opened folder, or while there

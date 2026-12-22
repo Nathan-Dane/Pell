@@ -60,7 +60,6 @@ impl Blur {
         source: impl IntoIterator<Item = Primitive<'a>>,
     ) -> Output {
         if !self.budget.take_island()
-            || !cfg!(target_os = "macos")
             || !(0.5..=4.).contains(&scale)
             || (0..3).any(|i| limits.low[i] > limits.high[i])
             || !limits.gain.is_finite()

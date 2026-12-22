@@ -246,7 +246,7 @@ mod tests {
         let grid = grid();
         let mut masks = Masks::default();
         let mut budget = Budget::new();
-        let first = draws(0..100);
+        let first = draws(0..200);
         masks
             .prepare(
                 &grid,
@@ -261,8 +261,8 @@ mod tests {
                 .prepare(
                     &grid,
                     &mut budget,
-                    &draws(100..129),
-                    |_| panic!("only 28 misses left"),
+                    &draws(200..257),
+                    |_| panic!("only 56 misses left"),
                     |_, _| panic!("over budget")
                 )
                 .is_none()
@@ -276,7 +276,7 @@ mod tests {
                 |_, _| panic!("warm"),
             )
             .expect("repeat");
-        assert_eq!(budget.misses, 28);
+        assert_eq!(budget.misses, 56);
         assert_eq!(budget.pinned_bytes, masks.bytes);
 
         // Isolate residency from the tighter production per-frame cold limits.
@@ -286,13 +286,30 @@ mod tests {
                 .prepare(
                     &grid,
                     &mut budget,
-                    &draws(100..110),
+                    &draws(200..210),
                     |_| Some(bounds(255)),
                     |_, _| panic!("too large to coexist")
                 )
                 .is_none()
         );
-        assert_eq!(masks.entries.len(), 100);
+        assert_eq!(masks.entries.len(), 200);
+    }
+
+    #[test]
+    fn varied_prose_under_a_wide_island_is_admitted_in_one_cold_frame() {
+        let grid = grid();
+        let mut masks = Masks::default();
+        let mut budget = Budget::new();
+        masks
+            .prepare(
+                &grid,
+                &mut budget,
+                &draws(0..160),
+                |_| Some(bounds(32)),
+                |_, b| Some((b.size, vec![255; 1024])),
+            )
+            .expect("cold prose");
+        assert_eq!(masks.entries.len(), 160);
     }
 
     #[test]

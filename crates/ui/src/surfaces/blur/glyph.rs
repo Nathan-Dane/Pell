@@ -35,8 +35,11 @@ impl Budget {
             pinned_bytes: 0,
             runs: 512,
             visits: 16_384,
-            misses: 128,
-            pixels: 192_000,
+            // Admission is all or nothing, so text with more distinct glyphs
+            // than this never warms the cache and its island stays opaque.
+            // Varied prose under a wide tab strip needs about 130.
+            misses: 256,
+            pixels: 384_000,
         }
     }
 

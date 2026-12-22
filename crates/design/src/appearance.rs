@@ -287,11 +287,13 @@ impl Theme {
         if self.borders == BorderPolicy::HighContrast {
             return None;
         }
-        // Keep pressed details legible after byte rounding. The lighter tint
-        // needs a higher floor. Dark paper still fits below the green limit.
+        // Keep pressed details legible after byte rounding. The light tint
+        // needs a higher floor. The dark tint admits enough paper to match the
+        // unfiltered face at rest, which leaves room for ink to show below the
+        // brightest face that those details allow.
         let (alpha, min_rgb, max_rgb) = match self.scheme {
             ColorScheme::Light => (0.665, [195; 3], [255; 3]),
-            ColorScheme::Dark => (0.87, [0; 3], [39, 36, 39]),
+            ColorScheme::Dark => (0.80, [0; 3], [43, 43, 49]),
         };
         let mut recipe = self.surface_recipe(SurfaceRole::Island, true);
         recipe.fill.alpha = alpha;

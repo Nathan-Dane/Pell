@@ -137,7 +137,11 @@ pub(super) fn mount(root: Stateful<Div>, renderer: impl IntoElement) -> Stateful
 #[test]
 fn list_cues_fit_inside_every_surface_that_holds_a_list() {
     use pell_design::appearance::{SurfaceRole, Theme};
-    for role in [SurfaceRole::Space, SurfaceRole::Menu] {
+    for role in [
+        SurfaceRole::Space,
+        SurfaceRole::SpaceSheet,
+        SurfaceRole::Menu,
+    ] {
         let inset = px(Theme::default().surface(role).geometry.inset);
         // The thumb starts at the rows' edge and keeps its usual margin.
         assert_eq!(inset, SCROLL_THUMB_WIDTH + SCROLL_THUMB_INSET, "{role:?}");

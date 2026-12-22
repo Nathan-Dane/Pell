@@ -242,6 +242,7 @@ mod tests {
                 (SurfaceRole::Window, 0.),
                 (SurfaceRole::Island, 12.),
                 (SurfaceRole::Space, 12.),
+                (SurfaceRole::SpaceSheet, 12.),
                 (SurfaceRole::Popup, 12.),
                 (SurfaceRole::Menu, 12.),
                 (SurfaceRole::Dialog, 20.),

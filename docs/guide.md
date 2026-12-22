@@ -136,9 +136,12 @@ open folders again.
 - **Sort and browse**, beside the search, has **Browse folders…** for picking
   another folder. The current one stays until the new one is ready. Name is the
   only order.
+- **Full sidebar**, in the same menu, widens Files across the window, over the
+  note. **Restore sidebar** takes its place there and brings back the usual width.
 - **Folder options**, the dots that appear when you point at a folder, has
   **Browse folder**, which shows only that folder.
-- **Previous location** appears after either and goes back, up to eight times.
+- **Previous location** appears once you have browsed another folder and goes
+  back, up to eight times.
   The folder's name beside it opens the picker.
 
 **Search files** matches names in the folders you have opened in this location,
@@ -187,6 +190,15 @@ a sheet. Otherwise it folds away and comes back when there is room. Messages
 about a changed file or failed save stay visible beside the sheet, or inside it
 when it leaves too little room.
 A file that finishes opening while you work in Files opens in the background.
+
+The full sidebar covers the note but not the row of buttons above it. Your folders,
+search, place and chosen width stay the same, and messages about files appear
+inside it. The rest of the window waits until you leave it, as it does behind a
+sheet. It stays full when you resize the window. **Restore sidebar** then goes back
+to a sidebar or a sheet, whichever fits. Escape, after clearing the search, or a
+press outside closes Files completely, and it opens at its usual width next time.
+Switching tabs, saving or a question about a file only takes the full sidebar away.
+Its edge cannot be dragged.
 
 Drag the right edge of the sidebar or sheet to choose where it ends, between 210
 and 420 pixels from the left of the window. Double-click the edge to restore the

@@ -228,10 +228,11 @@ without waiting for a frame. `viewport::list_cue` paints the scroll position in
 the surface's inset, outside the rows and without input. The sidebar's splitter
 starts past it, so pressing the bar never resizes.
 
-The UI's `sidebar` module owns whether Files is hidden, docked or a sheet.
+The UI's `sidebar` module owns whether Files is hidden, docked, a sheet or full.
 Design's `placement::browser` decides which form fits and places the panel, its
 edge and the document pane together, then everything inside the panel. Design's
-`Space` surface role supplies the color, edge and shadow. An empty window draws
+`Space` surface role supplies the color, edge and shadow, and `SpaceSheet` the
+color over the document. An empty window draws
 no sidebar and leaves its form, width, search and place for the next document.
 Every change of form starts a new epoch, which retires pointer presses, held
 keys and the open menu from the previous one. A docked sidebar behind a menu or
@@ -240,6 +241,13 @@ inert like a menu does. Save conflicts, decisions and native file pickers
 replace it. A finished Open cannot take focus from either form. A sheet returns
 lost focus to its search. A dock does so only for its own controls, so it never
 takes focus from the text. Dismissing a sheet returns to the Files button.
+
+The full sidebar replaces a dock or a sheet and follows a sheet's rules for input
+and messages. `Placement::full` widens the panel and removes its edge, and leaves
+the document pane where it was. Neither that nor a resize changes the saved width.
+Crossing the docking width changes only what it restores to. A document, decision
+or locked file takes it away and keeps the dock. Dismissing it closes the dock as
+well, unless the dock is waiting for a wider window. Hiding Files always ends it.
 
 `sidebar::tree` draws the window's [Browser](#one-browser-per-window) and passes
 on keys, presses and accessibility actions. It keeps only the search field, one

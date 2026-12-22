@@ -22,7 +22,7 @@ use pell_views::{
 };
 
 /// The most items any of these menus has.
-pub(super) const MAX_ITEMS: usize = 2;
+pub(super) const MAX_ITEMS: usize = 3;
 const ICON: f32 = 16.;
 /// A caption's line and the space above and below it.
 const CAPTION: f32 = 17.;
@@ -30,7 +30,10 @@ const CAPTION_ABOVE: f32 = 4.;
 const CAPTION_BELOW: f32 = 5.;
 
 pub(super) enum Kind {
-    Sort,
+    /// Sort and browse. Leaving or entering the full sidebar closes it.
+    Sort {
+        full: bool,
+    },
     Folder(Entry, String),
 }
 
@@ -44,6 +47,8 @@ pub(super) struct Popup {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Item {
     Browse,
+    Full,
+    Restore,
     Name,
     Enter,
 }
@@ -52,6 +57,8 @@ impl Item {
     fn label(self) -> &'static str {
         match self {
             Self::Browse => text::BROWSE_FOLDERS,
+            Self::Full => text::FULL_SIDEBAR,
+            Self::Restore => text::RESTORE_SIDEBAR,
             Self::Name => text::SORT_NAME,
             Self::Enter => text::BROWSE_FOLDER,
         }
@@ -60,6 +67,8 @@ impl Item {
     fn glyph(self) -> Glyph {
         match self {
             Self::Browse | Self::Enter => Glyph::Folder,
+            Self::Full => Glyph::Widen,
+            Self::Restore => Glyph::Shrink,
             Self::Name => Glyph::Check,
         }
     }
@@ -75,8 +84,16 @@ enum Part {
 impl Kind {
     fn parts(&self) -> &'static [Part] {
         match self {
-            Self::Sort => &[
+            Self::Sort { full: false } => &[
                 Part::Item(Item::Browse),
+                Part::Item(Item::Full),
+                Part::Rule,
+                Part::Caption,
+                Part::Item(Item::Name),
+            ],
+            Self::Sort { full: true } => &[
+                Part::Item(Item::Browse),
+                Part::Item(Item::Restore),
                 Part::Rule,
                 Part::Caption,
                 Part::Item(Item::Name),
@@ -94,14 +111,14 @@ impl Kind {
 
     fn caption(&self) -> &str {
         match self {
-            Self::Sort => text::SORT_BY,
+            Self::Sort { .. } => text::SORT_BY,
             Self::Folder(_, name) => name,
         }
     }
 
     fn label(&self) -> &'static str {
         match self {
-            Self::Sort => text::SORT,
+            Self::Sort { .. } => text::SORT,
             Self::Folder(..) => text::FOLDER_OPTIONS,
         }
     }
@@ -164,7 +181,7 @@ impl Sidebar {
         matches!(
             &self.popup,
             Some(Popup {
-                kind: Kind::Sort,
+                kind: Kind::Sort { .. },
                 ..
             })
         )
@@ -175,7 +192,7 @@ impl Sidebar {
 impl Popup {
     pub(super) fn at_origin() -> Self {
         Self {
-            kind: Kind::Sort,
+            kind: Kind::Sort { full: false },
             anchor: Area {
                 left: 0.,
                 top: 0.,
@@ -223,7 +240,7 @@ impl Host {
         let popup = self.sidebar.popup.take()?;
         self.modal_press = None;
         let focus = match popup.kind {
-            Kind::Sort => Some(self.button_focus(control_id(SORT), cx).clone()),
+            Kind::Sort { .. } => Some(self.button_focus(control_id(SORT), cx).clone()),
             Kind::Folder(..) => self.tree_focus(),
         };
         if let Some(focus) = focus {
@@ -318,9 +335,13 @@ impl Host {
         let kind = self.close_popup(window, cx);
         match (item, kind) {
             (Item::Browse, Some(_)) => self.browse_folders(window, cx),
+            (Item::Full | Item::Restore, Some(_)) => {
+                self.sidebar.toggle_full();
+                cx.notify();
+            }
             (Item::Enter, Some(Kind::Folder(entry, _))) => self.enter_folder(&entry, window, cx),
             // Rows are always in this order, so choosing it only confirms it.
-            (Item::Name, _) | (_, None) | (Item::Enter, Some(Kind::Sort)) => {}
+            (Item::Name, _) | (_, None) | (Item::Enter, Some(Kind::Sort { .. })) => {}
         }
     }
 
@@ -408,7 +429,7 @@ impl Host {
             .justify_start()
             .map(|row| match item {
                 Item::Name => row.role(Role::MenuItemRadio).aria_toggled(Toggled::True),
-                Item::Browse | Item::Enter => row.role(Role::MenuItem),
+                Item::Browse | Item::Full | Item::Restore | Item::Enter => row.role(Role::MenuItem),
             })
             .child(item.glyph().element(ICON, p.ink))
             .child(gpui::Text::new_inaccessible(item.label().into()));
@@ -424,12 +445,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sorting_offers_only_the_real_picker_and_order() {
-        let items: Vec<_> = Kind::Sort.items().collect();
-        assert_eq!(items, [Item::Browse, Item::Name]);
-        assert_eq!(items.len(), MAX_ITEMS);
-        // Three rows' worth of parts, a rule and the card's own inset.
-        assert_eq!(height(Kind::Sort.parts(), 28.), 28. + 7. + 26. + 28. + 10.);
+    fn sorting_offers_the_picker_the_other_size_and_the_order() {
+        for (full, size, label, glyph) in [
+            (false, Item::Full, "Full sidebar", Glyph::Widen),
+            (true, Item::Restore, "Restore sidebar", Glyph::Shrink),
+        ] {
+            let menu = Kind::Sort { full };
+            // The rule and caption come between the actions and the order.
+            assert_eq!(
+                menu.parts(),
+                [
+                    Part::Item(Item::Browse),
+                    Part::Item(size),
+                    Part::Rule,
+                    Part::Caption,
+                    Part::Item(Item::Name),
+                ]
+            );
+            assert_eq!(menu.items().count(), MAX_ITEMS);
+            assert_eq!((size.label(), size.glyph()), (label, glyph));
+            let rows = 3. * 28.;
+            assert_eq!(height(menu.parts(), 28.), rows + 7. + 26. + 10.);
+        }
     }
 
     #[test]

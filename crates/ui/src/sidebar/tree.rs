@@ -1258,7 +1258,7 @@ mod tests {
         assert!(!menu.is_gone(&browser), "nothing has arrived yet");
         finish(&mut browser);
         assert!(menu.is_gone(&browser));
-        assert!(!Kind::Sort.is_gone(&browser));
+        assert!(!Kind::Sort { full: false }.is_gone(&browser));
     }
 
     #[test]

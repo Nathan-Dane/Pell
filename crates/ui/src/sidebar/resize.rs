@@ -86,9 +86,10 @@ impl Change {
 }
 
 impl Sidebar {
-    /// The visible width and the widest this window can show.
+    /// The visible width and the widest this window can show. The full sidebar
+    /// has no edge to move, so it never changes the saved width.
     pub(super) fn limits(&self, client: f32) -> Option<Limits> {
-        (self.mode() != Mode::Hidden).then(|| browser::limits(client, self.width))
+        matches!(self.mode(), Mode::Dock | Mode::Sheet).then(|| browser::limits(client, self.width))
     }
 
     pub(super) fn resizing(&self) -> bool {
@@ -215,7 +216,9 @@ impl Host {
     }
 
     fn on_sidebar_edge(&self, at: Point<Pixels>, window: &Window) -> bool {
-        let edge = self.sidebar_place(window).splitter;
+        let Some(edge) = self.sidebar_place(window).splitter else {
+            return false;
+        };
         let (x, y) = (f32::from(at.x), f32::from(at.y));
         (edge.left..edge.right()).contains(&x) && (edge.top..edge.bottom()).contains(&y)
     }
@@ -302,7 +305,7 @@ impl Host {
         let focus = self.button_focus(control_id(SPLITTER), cx).clone();
         let destination = focus.clone();
         let host = cx.weak_entity();
-        let area = place.splitter;
+        let area = place.splitter?;
         let strip = div()
             .id("files-splitter")
             .group(GROUP)
@@ -536,7 +539,7 @@ mod tests {
             for saved in [MIN_WIDTH, DEFAULT_WIDTH, MAX_WIDTH] {
                 let sidebar = open(client, saved);
                 let place = sidebar.place(window(client), px(0.));
-                let (panel, edge) = (place.panel, place.splitter);
+                let (panel, edge) = (place.panel, place.splitter.expect("edge"));
                 let list = Bounds::from_corners(
                     point(px(panel.left + PANEL_PADDING), px(100.)),
                     point(px(panel.right() - PANEL_PADDING), px(400.)),
@@ -583,6 +586,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_full_sidebar_has_no_edge_and_keeps_the_saved_width() {
+        for client in [430., 735., 1080.] {
+            for saved in [MIN_WIDTH, 300., MAX_WIDTH] {
+                // Going full ends a drag that is still held.
+                let mut sidebar = drag(client, saved);
+                sidebar.toggle_full();
+                assert_eq!(sidebar.mode(), Mode::Full);
+                assert!(!sidebar.resizing());
+                assert_eq!(sidebar.place(window(client), px(0.)).splitter, None);
+                assert!(sidebar.limits(client).is_none());
+                assert!(!sidebar.drag_to(at(250.)));
+                assert!(!sidebar.press_edge(at(300.), 1, window(client), 1.));
+                for change in [Change::By(RESIZE_STEP), Change::To(0.), Change::Reset] {
+                    assert!(!sidebar.resize(change, client));
+                }
+                sidebar.toggle_full();
+                assert_eq!(sidebar.width, saved);
+                let usual = open(client, saved);
+                assert_eq!(visible(&sidebar, client), visible(&usual, client));
+            }
+        }
+    }
+
     /// Press and release the edge in one place, as the system counts it.
     fn click(sidebar: &mut Sidebar, client: f32, count: usize) {
         let edge = at(300.);
@@ -615,7 +642,8 @@ mod tests {
     /// block input, so the front one under the pointer takes it.
     fn reached(sidebar: &Sidebar, client: f32, at: Point<Pixels>) -> Option<&'static str> {
         use gpui::Bounds;
-        let edge = sidebar.place(window(client), px(0.)).splitter;
+        let place = sidebar.place(window(client), px(0.));
+        let edge = place.splitter.expect("edge");
         let edge = Bounds::new(
             point(px(edge.left), px(edge.top)),
             size(px(edge.width), px(edge.height)),

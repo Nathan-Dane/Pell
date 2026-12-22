@@ -30,11 +30,44 @@ fn the_panel_keeps_one_inset_at_every_size() {
     ] {
         let place = open(client);
         assert_eq!(place.panel, area(14., 65., 260., height));
-        assert_eq!(place.splitter, area(270., 77., 8., height - 24.));
+        assert_eq!(place.splitter, Some(area(270., 77., 8., height - 24.)));
         assert_eq!(place.docked, docked);
         let start = if docked { DEFAULT_WIDTH } else { 0. };
         assert_eq!((place.pane.start, place.pane.end), (start, client.0));
     }
+}
+
+#[test]
+fn a_full_panel_covers_the_document_without_moving_it() {
+    for client in [SMALLEST, (734., 510.), (735., 510.), DEFAULT, WIDE] {
+        for (caption, top) in [(0., 65.), (48., 65.), (80., 80.)] {
+            for saved in [MIN_WIDTH, DEFAULT_WIDTH, MAX_WIDTH] {
+                let usual = place(client, caption, saved);
+                let full = usual.full();
+                let expected = area(14., top, client.0 - 28., client.1 - 14. - top);
+                assert_eq!(full.panel, expected);
+                assert_eq!(full.splitter, None);
+                assert_eq!((full.pane, full.docked), (usual.pane, usual.docked));
+
+                // The same rows stay in view, and the tools move to the far end.
+                for location in [LocationRow::Hidden, LocationRow::CurrentWithBack] {
+                    let (before, after) = (
+                        usual.contents(location, true),
+                        full.contents(location, true),
+                    );
+                    assert_eq!(after.visible_rows, before.visible_rows);
+                    assert_eq!(after.tree.top, before.tree.top);
+                    assert_eq!(after.tree.right(), expected.right() - PANEL_PADDING);
+                    assert_eq!(after.add.target.right(), after.tree.right());
+                    assert_eq!(after.search.field.left, before.search.field.left);
+                }
+            }
+        }
+    }
+    // Sort is now in the far half of the window, so its menu ends with it.
+    let sort = open(WIDE).full().contents(LocationRow::Hidden, false).sort;
+    let menu = popup(WIDE, sort.target, 120.);
+    assert_eq!(menu.left + menu.width, sort.target.right());
 }
 
 #[test]

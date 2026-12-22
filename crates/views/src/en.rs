@@ -269,6 +269,8 @@ pub mod file {
     pub fn sort_in(location: &str) -> String {
         format!("{SORT} · {location}")
     }
+    pub const FULL_SIDEBAR: &str = "Full sidebar";
+    pub const RESTORE_SIDEBAR: &str = "Restore sidebar";
     pub const SORT_BY: &str = "Sort by";
     pub const SORT_NAME: &str = "Name";
     pub const BROWSE_FOLDERS: &str = "Browse folders…";

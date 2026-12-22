@@ -99,8 +99,9 @@ pub struct Placement {
     /// The document's bounds. A sheet covers it without moving it.
     pub pane: Bounds,
     pub docked: bool,
-    /// The resizable edge, centered on the panel's right side.
-    pub splitter: Area,
+    /// The resizable edge, centered on the panel's right side. A full panel has
+    /// none.
+    pub splitter: Option<Area>,
 }
 
 /// Fit the open browser. `caption_depth` is the native caption's measured
@@ -121,12 +122,12 @@ pub fn place(client: (f32, f32), caption_depth: f32, saved: f32) -> Placement {
             end: width,
         },
         docked,
-        splitter: Area::new(
+        splitter: Some(Area::new(
             panel.right() - SPLITTER_WIDTH / 2.,
             panel.top + SPLITTER_INSET,
             SPLITTER_WIDTH,
             panel.height - 2. * SPLITTER_INSET,
-        ),
+        )),
     }
 }
 
@@ -217,6 +218,19 @@ pub struct Contents {
 }
 
 impl Placement {
+    /// Widen the panel to the window's insets, over a document that stays where
+    /// it is. The height is the same, so the tree keeps its rows.
+    pub fn full(self) -> Self {
+        Self {
+            panel: Area {
+                width: (self.pane.end - 2. * EDGE).max(0.),
+                ..self.panel
+            },
+            splitter: None,
+            ..self
+        }
+    }
+
     pub fn contents(&self, location: LocationRow, has_filter: bool) -> Contents {
         let left = self.panel.left + PANEL_PADDING;
         let width = (self.panel.width - 2. * PANEL_PADDING).max(0.);

@@ -81,6 +81,8 @@ history and viewport without accepting input meant for the previous tab.
    `cargo test -p pell-design placement::browser` for breakpoints and limits,
    and `cargo test -p pell-ui --lib sidebar` for transitions and stale presses.
    What it lists follows [another trail](#browse-a-folder-tree).
+   If the full sidebar restores to the wrong form or survives closing Files, start
+   at `toggle_full` and `settle` there. `Placement::full` sets its bounds.
    If a drag sticks, a double-click misses or the chosen width is lost, start at
    [resize](../crates/ui/src/sidebar/resize.rs) and add `::resize` to that filter.
    If a row's tooltip or keyboard hint is wrong, start at `row_hint` and `KeyHint`

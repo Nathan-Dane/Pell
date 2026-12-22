@@ -168,6 +168,27 @@ to the button, or to the folder in the tree. A press outside should only close
 the menu, and resizing the window should close it as well. Close it and check
 that Ctrl+Tab switches tabs again.
 
+Dock Files at 420 px, open a few folders, search, scroll and focus a row. Choose
+**Full sidebar** from **Sort and browse**. It should come second, between **Browse
+folders…** and the line above **Sort by**, with corners that point outwards. The
+panel should reach 14 px from each side and the bottom, stay below the header, and
+keep its rows, search and place. Focus should be on **Sort and browse**. The note
+behind it should not move, and typing should not reach it. Tab and Shift+Tab should
+go round inside without stopping at an edge, and no resize cursor should appear.
+Its menu should now offer **Restore sidebar**, with corners that point inwards.
+Drag the window across 735 px and back while it is full. It should stay full and
+keep its place. Restore it on each side. The dock should return at 420 px where
+that fits, and otherwise the sheet. Clear the search. Then go full and press Escape, press the
+header, and press the margin beside the panel. Each should close Files and focus
+its button, and Files should open at its usual width again. Go full from a dock,
+narrow the window, press Escape and widen the window. The dock should return.
+Press Ctrl+Tab while it is full. The other note should show beside the usual dock,
+or alone in a narrow window. Go full while a slow save is running, once letting it
+fail and once with the file changed on disk. Messages should be readable inside,
+below the tree, and a decision should take the full sidebar away. Repeat at 430 ×
+390 px, in light, dark and high contrast, at 125% scale, in full screen and with a
+screen reader.
+
 Remove a folder, take away its permissions and disconnect its drive, then open
 it or reopen Files. The row or tree should give a reason and never look empty.
 Point at the failed row to read it. Restore access, then close and open the

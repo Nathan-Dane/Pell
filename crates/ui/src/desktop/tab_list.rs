@@ -168,18 +168,19 @@ struct TabList {
     _blur: Subscription,
 }
 
-/// The visible height of the rows in the last frame. Rows never wrap, so a new
-/// width alone leaves the list where it was.
+/// The visible height of the rows and the window's scale in the last frame.
+/// GPUI rounds each row to whole device pixels, so a new scale moves every row
+/// even at the same height. Rows never wrap, so a new width alone leaves the
+/// list where it was.
 #[derive(Default)]
-struct Extent(Option<Pixels>);
+struct Extent(Option<(Pixels, f32)>);
 
 impl Extent {
-    /// Whether the space changed. Scrolling and other redraws repeat the size,
-    /// so they leave the list where the reader put it.
-    fn changed(&mut self, size: Size<Pixels>) -> bool {
-        self.0
-            .replace(size.height)
-            .is_some_and(|before| before != size.height)
+    /// Whether rows may have moved out of view. Scrolling and other redraws
+    /// repeat both values, so they leave the list where the reader put it.
+    fn changed(&mut self, size: Size<Pixels>, scale: f32) -> bool {
+        let now = (size.height, scale);
+        self.0.replace(now).is_some_and(|before| before != now)
     }
 }
 
@@ -540,11 +541,11 @@ impl Host {
         true
     }
 
-    /// Keep a focused row in full view when the space for the rows changes.
+    /// Keep a focused row in full view when the rows' space or scale changes.
     /// This runs before the rows are placed, so it takes effect in that frame.
     fn resize_tab_list(&mut self, surface: Surface, size: Size<Pixels>, window: &Window) {
         if let Some(list) = self.tabs.lists.slot(surface)
-            && list.extent.changed(size)
+            && list.extent.changed(size, window.scale_factor())
             && let Some(row) = list.focused_row(window)
         {
             list.scroll().scroll_to_item(row, ScrollStrategy::Nearest);
@@ -1319,23 +1320,31 @@ mod tests {
     }
 
     #[test]
-    fn only_a_new_height_reveals_the_focused_row() {
+    fn only_a_new_height_or_scale_reveals_the_focused_row() {
         let size = |width, height| gpui::size(px(width), px(height));
         let mut extent = Extent::default();
         // Mounting keeps the place that opening the list chose.
-        assert!(!extent.changed(size(242., 300.)));
+        assert!(!extent.changed(size(242., 300.), 1.));
         // Wheel scrolling and hover redraw at the same size.
         for _ in 0..3 {
-            assert!(!extent.changed(size(242., 300.)));
+            assert!(!extent.changed(size(242., 300.), 1.));
         }
         // Each resize reveals once, in either direction.
         for next in [size(242., 120.), size(242., 300.)] {
-            assert!(extent.changed(next));
-            assert!(!extent.changed(next));
+            assert!(extent.changed(next, 1.));
+            assert!(!extent.changed(next, 1.));
         }
         // Dragging the sidebar's edge does not pull the list back to it.
         for width in [200., 201., 410.] {
-            assert!(!extent.changed(size(width, 300.)));
+            assert!(!extent.changed(size(width, 300.), 1.));
+        }
+        // Moving to a 125% display and back reveals once each way, though the
+        // height stays. Row 200 alone moves by 80 px.
+        for scale in [1.25, 1.] {
+            assert!(extent.changed(size(410., 300.), scale));
+            for width in [410., 242., 410.] {
+                assert!(!extent.changed(size(width, 300.), scale));
+            }
         }
     }
 

@@ -91,6 +91,8 @@ folders with 200-character names, on the first, middle and last visible rows. Th
 hint should stay in the window and off the focused row. Page Down and Page Up
 should reach the whole path without moving focus or the list. Try this at 125%
 scale too, near the end of a list of 200 tabs in the sheet and the overflow menu.
+Switch between 100% and 125% with that row focused at the top and the bottom. It
+should stay in view, and scrolling away from it afterwards should hold.
 Point at the same rows and at the tab. The tooltip should fit and show both ends of the path. With
 either hint open, switch to another app. It should disappear. With a screen
 reader, check that each row reads its full path once, after its name.

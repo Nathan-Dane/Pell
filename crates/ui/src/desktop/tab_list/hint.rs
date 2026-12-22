@@ -207,12 +207,23 @@ impl Space {
         }
     }
 
+    /// Where a hint under the row starts. The row can reach into a margin or
+    /// under the caption, which the hint must still avoid.
+    fn under(self) -> i32 {
+        (self.bottom + self.gap).max(self.start)
+    }
+
+    /// Where a hint over the row ends, within the same limits.
+    fn over(self) -> i32 {
+        (self.top - self.gap).min(self.end)
+    }
+
     fn above(self) -> i32 {
-        self.top - self.gap - self.start
+        self.over() - self.start
     }
 
     fn below(self) -> i32 {
-        self.end - self.bottom - self.gap
+        self.end - self.under()
     }
 
     /// How many text lines each page holds and how many pages there are. A
@@ -230,9 +241,9 @@ impl Space {
     /// only fits there. Never over the row.
     fn place(self, height: i32) -> Option<i32> {
         if height <= self.below() {
-            Some(self.bottom + self.gap)
+            Some(self.under())
         } else if height <= self.above() {
-            Some(self.top - self.gap - height)
+            Some(self.over() - height)
         } else {
             None
         }
@@ -457,8 +468,8 @@ mod tests {
             for depth in [0., 32.] {
                 let row = device_length(28., scale);
                 let client = (390. * scale) as i32;
-                // Every device pixel where the row can sit inside the window.
-                for top in 0..=client - row {
+                // Every device pixel, including rows cut off by either edge.
+                for top in -row..=client {
                     let edges = [top, top + row].map(|edge| edge as f32 / scale);
                     assert_clear(Space::new(edges, depth, 390., scale), scale);
                 }
@@ -495,6 +506,29 @@ mod tests {
         // Counting 30 px rows instead would miss row 200 by 80 px at 125%.
         let drift = 200. * (30. - device_length(30., 1.25) as f32 / 1.25);
         assert!((drift - 80.).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_row_in_a_margin_keeps_its_hint_inside_the_window() {
+        // At 110% a 32 px caption covers 36 device pixels.
+        let first = Space {
+            top: 0,
+            bottom: 31,
+            start: 36,
+            end: 420,
+            gap: 4,
+        };
+        assert_eq!((first.above(), first.below()), (-40, 384));
+        assert_eq!(first.place(384), Some(36));
+        assert_eq!(first.place(385), None);
+        let last = Space {
+            top: 428,
+            bottom: 459,
+            ..first
+        };
+        assert_eq!((last.above(), last.below()), (384, -43));
+        assert_eq!(last.place(384), Some(36));
+        assert_eq!(last.place(385), None);
     }
 
     #[test]

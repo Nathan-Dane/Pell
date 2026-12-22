@@ -70,7 +70,8 @@ history and viewport without accepting input meant for the previous tab.
    `follow_commands` updates an open menu. Resize it both ways and let a slow
    save finish behind it, then check that focus stays on a listed action.
    Press End in All actions and shorten the window. The focused row should stay
-   visible, and scrolling away from it afterwards should hold.
+   visible, and scrolling away from it afterwards should hold. Repeat after
+   pressing a row and releasing outside it, with and without a key in between.
 7. Tab moves start in [reorder](../crates/ui/src/desktop/reorder.rs), which
    names the source and target by `OpenId`. [Window sessions](../crates/views/src/window.rs)
    pass them to `Workspace::relocate`, the only place that changes the order. Run

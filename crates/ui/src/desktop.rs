@@ -2,7 +2,7 @@
 //! Only the mounted document receives native input. Saves follow their owner.
 use super::{
     ButtonKind, ControlId, HeaderControls, Host, Palette, Screen, button, editor,
-    files::{ActionReveal, reveal_action},
+    files::{ActionReveal, retire_press, reveal_action},
     frame,
     icon::{Icon, hint_face},
     island, modal, surfaces,
@@ -451,6 +451,28 @@ fn more_actions(
     list
 }
 
+/// Forget a press once its release has been handled. A row gets no click when
+/// the pointer is released elsewhere, so its press would otherwise stay.
+pub(super) fn press_release(cx: &Context<Host>) -> impl IntoElement {
+    let host = cx.weak_entity();
+    gpui::canvas(
+        |_, _, _| (),
+        move |_, (), window, _| {
+            window.on_mouse_event(move |_: &gpui::MouseUpEvent, phase, window, cx| {
+                if phase.capture() {
+                    let host = host.clone();
+                    // Let a click on the same row use the press first.
+                    window.defer(cx, move |_, cx| {
+                        let _ = host.update(cx, |host, _| host.modal_press = None);
+                    });
+                }
+            });
+        },
+    )
+    .absolute()
+    .size_0()
+}
+
 /// Whether a menu's rows still match the commands it should offer.
 fn same_commands<F>(rows: &[(String, Action, F)], next: &[(&'static str, Action)]) -> bool {
     rows.iter()
@@ -872,6 +894,8 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Rows see this key later and can start their own press.
+        retire_press(&mut self.modal_press, event);
         if self.tab_filter_composing(event, window, cx) {
             // The window must not move focus either. Other keys still reach the
             // platform, which may turn them into text.
@@ -1083,6 +1107,7 @@ impl Host {
                 }),
             ))
             .child(card.occlude())
+            .child(press_release(cx))
     }
 
     /// The header button a file menu opens from, or a leading fallback before
@@ -1748,6 +1773,43 @@ mod tests {
         assert_eq!(menu.reveal(Some(3), client(500.), 2, true), None);
         assert_eq!(menu.reveal(Some(3), client(500.), 2, false), None);
         assert_eq!(menu.reveal(None, client(390.), 2, false), None);
+    }
+
+    #[test]
+    fn a_key_after_an_unfinished_press_lets_a_shorter_window_reveal_its_row() {
+        let menu = Menu {
+            page: Page::Actions,
+            trigger: Trigger::More,
+            rows: Vec::new(),
+            search: None,
+            scroll: ScrollHandle::new(),
+            revealed: Cell::new(None),
+        };
+        let key = |key, is_held| KeyDownEvent {
+            keystroke: gpui::Keystroke::parse(key).expect("menu key"),
+            is_held,
+            prefer_character_input: false,
+        };
+        let client = |height| gpui::size(px(430.), px(height));
+        let last = Some(11);
+        // Press a row, then release outside it. No click arrives to end the press.
+        let mut press = Some(());
+        assert_eq!(menu.reveal(Some(2), client(720.), 1, press.is_some()), None);
+        // A repeat of the activating key belongs to its press.
+        for held in ["enter", "space"] {
+            retire_press(&mut press, &key(held, true));
+            assert_eq!(press, Some(()));
+        }
+        retire_press(&mut press, &key("end", false));
+        assert_eq!(press, None);
+        assert_eq!(menu.reveal(last, client(720.), 1, press.is_some()), last);
+        assert_eq!(menu.reveal(last, client(390.), 1, press.is_some()), last);
+        // Held navigation and a fresh activation retire an older press too.
+        for event in [key("down", true), key("tab", false), key("enter", false)] {
+            let mut press = Some(());
+            retire_press(&mut press, &event);
+            assert_eq!(press, None);
+        }
     }
 
     #[test]

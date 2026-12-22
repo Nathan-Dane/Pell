@@ -65,6 +65,13 @@ pub(super) fn reveal_action(
         .map(|action| action.item)
 }
 
+/// A new key ends an unfinished press. Repeats of Enter or Space belong to it.
+pub(super) fn retire_press<T>(pending: &mut Option<T>, event: &gpui::KeyDownEvent) {
+    if !super::repeated_activation(event) {
+        *pending = None;
+    }
+}
+
 fn reveal_focused_row(
     scroll: &ScrollHandle,
     previous: &Cell<Option<ActionReveal>>,
@@ -1106,9 +1113,7 @@ impl Host {
             return;
         }
         let key = &event.keystroke;
-        if !super::repeated_activation(event) {
-            self.modal_press = None;
-        }
+        retire_press(&mut self.modal_press, event);
         let target = self
             .sessions
             .active()
@@ -1394,6 +1399,7 @@ impl Host {
                     })),
             )
             .child(fit.place(card))
+            .child(super::desktop::press_release(cx))
     }
 
     fn detail_row(

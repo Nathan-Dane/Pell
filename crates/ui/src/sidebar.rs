@@ -1,46 +1,111 @@
 //! The Files sidebar beside the document. It docks where the editor keeps its
 //! minimum width and otherwise opens as a sheet over the document. This owns
-//! its visibility, focus and controls. The live lists stay with the tabs, and
-//! New and Open run through the same file commands as the menus.
+//! its visibility, focus and controls. The window's browser owns the folder it
+//! shows, and nothing here opens a file or changes a document.
 use super::{
-    ButtonKind, ControlId, Host, Palette, button, controls,
-    desktop::{
-        self,
-        tab_list::{Around, Section, Surface},
-    },
-    files, modal, surfaces,
+    ButtonKind, ControlId, Host, Palette, button,
+    controls::{self, BUTTON_BORDER},
+    desktop,
+    field::TextField,
+    files::{self, glyph::Glyph},
+    icon::Hint,
+    modal, surfaces,
 };
 use gpui::{
-    AnyElement, Context, Div, FocusHandle, KeyDownEvent, KeyUpEvent, Pixels, Role, Size, Stateful,
-    Toggled, Window, div, prelude::*, px, rgb,
+    AnyElement, Context, Div, FocusHandle, KeyDownEvent, Pixels, Role, SharedString, Size,
+    Stateful, Window, div, prelude::*, px, rgb,
 };
 use pell_design::{
-    appearance::SurfaceRole,
+    appearance::{BorderPolicy, BorderRole, SurfaceRole},
     placement::{
-        browser::{self, DEFAULT_WIDTH, PANEL_PADDING, PANEL_RADIUS, Placement},
+        browser::{
+            self, Area, Button, Contents, DEFAULT_WIDTH, LocationRow, PANEL_PADDING, PANEL_RADIUS,
+            Placement, ROW_RADIUS, SEARCH_FOCUS_OUTSIDE, TOOL_RADIUS,
+        },
         panels::Bounds,
     },
 };
-use pell_views::{operations::FileCommand, presentation::files::labels as text};
+use pell_views::presentation::files::labels as text;
 
+mod popup;
 mod resize;
+mod tree;
 
 /// The Files control in the header.
 pub(super) const FILES_BUTTON: ControlId = ("desktop", 0);
-const COMMANDS: [FileCommand; 2] = [FileCommand::New, FileCommand::Open];
-/// Sidebar controls count up from zero. Rows count down from the largest slot.
-const FIRST_COMMAND: usize = Section::ALL.len();
+const BACK: usize = 0;
+const BROWSE: usize = 1;
+const CLEAR: usize = 2;
+const SORT: usize = 3;
+/// Stands where the tree goes until a folder is chosen.
+const CHOOSE: usize = 4;
 /// The resizable edge comes last in the focus order.
-const SPLITTER: usize = FIRST_COMMAND + COMMANDS.len();
-const CONTROLS: usize = SPLITTER + 1;
-/// New and Open keep their labels at the narrowest width.
-const COMMAND_PADDING: f32 = 6.;
+const SPLITTER: usize = 5;
+/// The items of the open menu.
+const FIRST_ITEM: usize = 6;
+const CONTROLS: usize = FIRST_ITEM + popup::MAX_ITEMS;
 /// The narrowest place for file messages beside a sheet. The default width
 /// leaves this much in the smallest window. A wider sheet lists them inside.
 const NOTICE_LANE: f32 = 156.;
+const SEARCH_TEXT: f32 = 12.;
 
 fn control_id(slot: usize) -> ControlId {
     ("sidebar", slot)
+}
+
+/// Place a child where the design puts it, inside a parent that starts here.
+fn within<E: Styled>(child: E, area: Area, (left, top): (f32, f32)) -> E {
+    child
+        .absolute()
+        .left(px(area.left - left))
+        .top(px(area.top - top))
+        .w(px(area.width))
+        .h(px(area.height))
+}
+
+/// A place for focus, in the order Tab visits them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stop {
+    Control(usize),
+    Search,
+    /// One stop, whatever it lists. Its own keys move between the rows.
+    Tree,
+}
+
+fn stops(location: LocationRow, has_filter: bool, has_tree: bool) -> impl Iterator<Item = Stop> {
+    let shown = |control: usize, shown: bool| shown.then_some(Stop::Control(control));
+    [
+        shown(BACK, location == LocationRow::CurrentWithBack),
+        shown(BROWSE, location != LocationRow::Hidden),
+        Some(Stop::Search),
+        shown(CLEAR, has_filter),
+        shown(SORT, true),
+        if has_tree {
+            Some(Stop::Tree)
+        } else {
+            shown(CHOOSE, true)
+        },
+        shown(SPLITTER, true),
+    ]
+    .into_iter()
+    .flatten()
+}
+
+/// Whether lost focus belongs to the search. A sheet keeps focus inside. A dock
+/// only recovers focus that one of its own controls had, while its search can
+/// still take over.
+fn takes_lost_focus(sheet: bool, owned: bool, search_rendered: bool) -> bool {
+    sheet || (owned && search_rendered)
+}
+
+/// One of the measured buttons above the tree.
+struct Tool {
+    slot: usize,
+    label: SharedString,
+    place: Button,
+    radius: f32,
+    glyph: Glyph,
+    activate: fn(&mut Host, &mut Window, &mut Context<Host>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,26 +115,24 @@ enum Mode {
     Sheet,
 }
 
-/// Where focus goes when someone dismisses the sheet.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Return {
-    Files,
-    Document,
-}
-
 /// Whether Files is showing. The dock is a lasting choice. A sheet is one
 /// visit, so leaving it brings back a dock once the window is wide enough.
 pub(super) struct Sidebar {
     open: bool,
     sheet: bool,
     fits: bool,
-    /// The Files button opened it, rather than a menu.
-    from_button: bool,
     /// The chosen width from the window's edge. A narrow window can show less.
     width: f32,
     drag: Option<resize::Drag>,
     /// A completed click on the edge, which a second one can follow.
     clicked: Option<resize::Click>,
+    /// The search and tree, once Files has been opened.
+    view: Option<tree::View>,
+    popup: Option<popup::Popup>,
+    /// The system's folder picker is open.
+    picking: bool,
+    /// Why a folder could not be browsed. The next attempt clears it.
+    notice: Option<&'static str>,
     /// Changes with the mode, so a press cannot outlive the surface it began on.
     epoch: u64,
 }
@@ -80,10 +143,13 @@ impl Default for Sidebar {
             open: false,
             sheet: false,
             fits: false,
-            from_button: false,
             width: DEFAULT_WIDTH,
             drag: None,
             clicked: None,
+            view: None,
+            popup: None,
+            picking: false,
+            notice: None,
             epoch: 0,
         }
     }
@@ -98,12 +164,21 @@ impl Sidebar {
         }
     }
 
+    fn visible(&self) -> bool {
+        self.mode() != Mode::Hidden
+    }
+
+    fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
     fn change(&mut self, change: impl FnOnce(&mut Self)) -> bool {
         let before = self.mode();
         change(self);
         let changed = self.mode() != before;
         if changed {
             self.epoch += 1;
+            self.popup = None;
             self.end_drag();
         }
         changed
@@ -126,8 +201,7 @@ impl Sidebar {
         })
     }
 
-    fn show(&mut self, from_button: bool) {
-        self.from_button = from_button;
+    fn show(&mut self) {
         self.change(|sidebar| {
             if sidebar.fits {
                 sidebar.open = true;
@@ -149,20 +223,6 @@ impl Sidebar {
         self.change(|sidebar| sidebar.sheet = false)
     }
 
-    /// Close the sheet on request and say where focus belongs. Opening a file
-    /// or running a command goes to the document instead.
-    fn dismiss(&mut self) -> Option<Return> {
-        self.dismiss_sheet().then_some(if self.from_button {
-            Return::Files
-        } else {
-            Return::Document
-        })
-    }
-
-    pub(super) fn epoch(&self) -> u64 {
-        self.epoch
-    }
-
     /// Where Files goes in this window, whether or not it is showing. The panel,
     /// the document pane and the resizable edge all come from here.
     fn place(&self, client: Size<Pixels>, depth: Pixels) -> Placement {
@@ -180,6 +240,16 @@ impl Sidebar {
             },
         }
     }
+}
+
+/// Strip a text field down to its text, which the search's own face surrounds.
+fn bare_field<E: Styled>(field: E, area: Area, origin: (f32, f32)) -> E {
+    within(field, area, origin)
+        .border_0()
+        .px_0()
+        .rounded(px(0.))
+        .bg(gpui::transparent_black())
+        .shadow(Vec::new())
 }
 
 /// Whether file messages fit between a sheet and the window's edge.
@@ -219,16 +289,17 @@ impl Host {
         self.sidebar.epoch == epoch && self.sidebar_ready()
     }
 
-    pub(super) fn sidebar_control_focused(&self, window: &Window) -> bool {
-        (0..CONTROLS).any(|slot| {
-            self.buttons
-                .get(&control_id(slot))
-                .is_some_and(|focus| focus.is_focused(window))
-        })
+    fn sidebar_control_focused(&self, slot: usize, window: &Window) -> bool {
+        self.buttons
+            .get(&control_id(slot))
+            .is_some_and(|focus| focus.is_focused(window))
     }
 
     pub(super) fn sidebar_owns(&self, focus: &FocusHandle, cx: &gpui::App) -> bool {
-        self.sidebar_list_owns(focus, cx)
+        self.sidebar
+            .view
+            .as_ref()
+            .is_some_and(|view| view.tree == *focus || view.search.read(cx).focus() == focus)
             || (0..CONTROLS).any(|slot| self.buttons.get(&control_id(slot)) == Some(focus))
     }
 
@@ -238,12 +309,26 @@ impl Host {
             .is_some_and(|focus| self.sidebar_owns(&focus, cx))
     }
 
-    /// Match the sidebar to the window and its lists to the open documents
-    /// before anything is placed.
+    /// The search, or the open menu, when it should take over focus that left
+    /// the window's controls.
+    pub(super) fn sidebar_fallback(&self, window: &Window, cx: &gpui::App) -> Option<FocusHandle> {
+        if !self.sidebar.visible() || !self.sidebar_ready() {
+            return None;
+        }
+        if self.sidebar.popup.is_some() {
+            return self.buttons.get(&control_id(FIRST_ITEM)).cloned();
+        }
+        let search = self.sidebar.view.as_ref()?.search.read(cx).focus().clone();
+        let owned = self.sidebar_focused(window, cx);
+        takes_lost_focus(self.sheet_open(), owned, search.is_rendered(window)).then_some(search)
+    }
+
+    /// Match the sidebar to the window before anything is placed.
     pub(super) fn settle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Without a document Files stays hidden. Its form, width, filter and
+        // Without a document Files stays hidden. Its form, width, search and
         // place wait here until the next one arrives.
         if self.files.is_none() || self.window_empty() {
+            self.sidebar.popup = None;
             return;
         }
         // A menu, decision or native picker replaces the sheet.
@@ -258,49 +343,54 @@ impl Host {
         changed |= self.sidebar.settle(fits, focused);
         if changed
             && self.modal_press.as_ref().is_some_and(|press| {
-                use modal::Target::{Files, Sidebar};
-                matches!(press.target(), Sidebar(..) | Files(_))
+                use modal::Target::{Files, Folder, FolderOptions, Sidebar};
+                matches!(
+                    press.target(),
+                    Sidebar(..) | Files(_) | Folder(..) | FolderOptions(..)
+                )
             })
         {
             self.modal_press = None;
         }
-        if self.sidebar.mode() != Mode::Hidden {
-            self.mount_tab_list(Surface::Sidebar, window, cx);
-            self.follow_tab_list(Surface::Sidebar, window, cx);
+        self.settle_popup(window, cx);
+        if self.sidebar.visible() {
+            let fits = self.sidebar_contents(window, cx).visible_rows;
+            self.fit_tree(fits, window);
         }
     }
 
-    /// Show one of the lists from a menu.
-    pub(super) fn open_section(
-        &mut self,
-        section: Section,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.open_sidebar(Some(section), true, window, cx);
+    /// Where everything goes inside the open panel.
+    fn sidebar_contents(&self, window: &Window, cx: &gpui::App) -> Contents {
+        let (location, has_filter) = self.sidebar_parts(cx);
+        self.sidebar_place(window).contents(location, has_filter)
     }
 
-    /// Show Files, on one of its lists when a menu names it. The filter, its
-    /// text and every scroll position survive from the last visit.
-    fn open_sidebar(
-        &mut self,
-        section: Option<Section>,
-        focus: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let filter = self.mount_tab_list(Surface::Sidebar, window, cx);
-        if let Some(section) = section {
-            self.set_sidebar_section(section);
-        }
-        self.sidebar.show(section.is_none());
+    /// Whether the location row and Clear show. A location away from the picked
+    /// folder always has an earlier one to return to.
+    fn sidebar_parts(&self, cx: &gpui::App) -> (LocationRow, bool) {
+        let location = if self.sessions.browser().can_go_back() {
+            LocationRow::CurrentWithBack
+        } else {
+            LocationRow::Hidden
+        };
+        let view = self.sidebar.view.as_ref();
+        let has_filter = view.is_some_and(|view| !view.search.read(cx).blank());
+        (location, has_filter)
+    }
+
+    /// Show Files. The search, its text and the scroll position survive from the
+    /// last visit, and folders that changed since then are listed again.
+    fn open_sidebar(&mut self, focus: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let search = self.mount_browser(window, cx);
+        self.sidebar.show();
+        self.sessions.browser_mut().refresh();
         if focus || self.sheet_open() {
             self.press = None;
             self.end_input(window, cx);
             self.tab_navigation = window.last_input_was_keyboard();
-            self.focus_control(&filter, window, cx);
+            self.focus_control(&search, window, cx);
         }
-        cx.notify();
+        self.browsed(window, cx);
     }
 
     fn toggle_sidebar(&mut self, keyboard: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -308,10 +398,10 @@ impl Host {
             return;
         }
         self.modal_press = None;
-        if self.sidebar.mode() == Mode::Hidden {
+        if !self.sidebar.visible() {
             // A pointer press opens the dock without taking focus. A sheet
             // always takes it, which cancels a mark that survived the press.
-            self.open_sidebar(None, keyboard, window, cx);
+            self.open_sidebar(keyboard, window, cx);
             return;
         }
         let inside = self.sheet_open() || self.sidebar_focused(window, cx);
@@ -327,14 +417,14 @@ impl Host {
         window.focus(&files, cx);
     }
 
-    /// Escape or a press outside gives focus back to the button that opened
-    /// the sheet. A sheet opened from a menu returns to the document.
+    /// Escape or a press outside gives focus back to the button that opened the
+    /// sheet. Leaving for a document goes to its text instead.
     fn dismiss_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(to) = self.sidebar.dismiss() else {
+        if !self.sidebar.dismiss_sheet() {
             return;
-        };
+        }
         self.modal_press = None;
-        if to == Return::Files && self.sidebar_ready() {
+        if self.sidebar_ready() {
             self.focus_files(window, cx);
         } else {
             self.focus_screen(window, cx);
@@ -351,74 +441,97 @@ impl Host {
         }
     }
 
-    fn sidebar_around(&mut self, cx: &Context<Self>) -> Around {
-        // New and Open are disabled while a save is running.
-        let count = if self.file_in_flight() {
-            FIRST_COMMAND
-        } else {
-            SPLITTER
-        };
-        Around {
-            controls: (0..count)
-                .chain([SPLITTER])
-                .map(|slot| self.button_focus(control_id(slot), cx).clone())
-                .collect(),
-            before: FIRST_COMMAND,
-            modal: self.sheet_open(),
-        }
-    }
-
     fn sidebar_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.escape_sidebar_drag(event, window, cx) {
             return;
         }
-        // Rows see this key later and can start their own press.
+        // Controls see this key later and can start their own press.
         files::retire_press(&mut self.modal_press, event);
-        if self.key_hint_key(Surface::Sidebar, event, window, cx) {
-            return;
-        }
-        let key = event.keystroke.key.as_str();
-        if self.tab_filter_composing(Surface::Sidebar, event, window, cx) {
+        if self.search_composing(window, cx) {
             // The window must not move focus either. Other keys still reach
             // the platform, which may turn them into text.
-            if matches!(key, "tab" | "escape") {
+            if matches!(event.keystroke.key.as_str(), "tab" | "escape") {
                 cx.stop_propagation();
             }
             return;
         }
-        if self.splitter_key(event, window, cx) {
+        let used = self.popup_key(event, window, cx)
+            || self.splitter_key(event, window, cx)
+            || self.escape_sidebar(event, window, cx)
+            || self.wrap_sheet(event, window, cx)
+            || self.tree_key(event, window, cx);
+        if used {
             window.prevent_default();
             cx.stop_propagation();
-            return;
         }
-        if key == "escape" {
-            if !event.is_held && !self.clear_sidebar_filter(window, cx) {
-                if self.sheet_open() {
-                    self.dismiss_sheet(window, cx);
-                } else {
-                    self.focus_screen(window, cx);
-                }
-            }
-        } else if self.sheet_open()
-            && !self.sidebar_focused(window, cx)
-            && controls::is_traversal(&event.keystroke)
-        {
-            // Assistive technology can move focus outside the sheet.
-            let filter = self.mount_tab_list(Surface::Sidebar, window, cx);
-            self.tab_navigation = true;
-            window.focus(&filter, cx);
-            cx.notify();
-        } else {
-            let around = self.sidebar_around(cx);
-            self.tab_list_key(Surface::Sidebar, &around, event, window, cx);
-            return;
-        }
-        window.prevent_default();
-        cx.stop_propagation();
     }
 
-    fn sidebar_key_up(&mut self, event: &KeyUpEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.tab_list_key_up(Surface::Sidebar, event, window, cx);
+    /// Escape empties the search, then leaves Files. A dock stays open.
+    fn escape_sidebar(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(escape) = modal::Escape::from_event(event) else {
+            return false;
+        };
+        if escape == modal::Escape::Fresh && !self.clear_search(window, cx) {
+            if self.sheet_open() {
+                self.dismiss_sheet(window, cx);
+            } else {
+                self.focus_screen(window, cx);
+            }
+        }
+        true
+    }
+
+    /// Keep Tab inside a sheet at either end. Between them, and in a dock, the
+    /// window moves focus in the order everything is placed.
+    fn wrap_sheet(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.sheet_open() || !controls::is_traversal(&event.keystroke) {
+            return false;
+        }
+        let (location, has_filter) = self.sidebar_parts(cx);
+        let order: Vec<Stop> = stops(location, has_filter, self.has_tree()).collect();
+        let at = order
+            .iter()
+            .position(|stop| self.at_stop(*stop, window, cx));
+        let last = order.len() - 1;
+        let next = match (at, event.keystroke.modifiers.shift) {
+            // Assistive technology can move focus outside the sheet.
+            (None, _) => Stop::Search,
+            (Some(0), true) => order[last],
+            (Some(at), false) if at == last => order[0],
+            _ => return false,
+        };
+        let focus = match next {
+            Stop::Control(slot) => Some(self.button_focus(control_id(slot), cx).clone()),
+            Stop::Search => Some(self.mount_browser(window, cx)),
+            Stop::Tree => self.tree_focus(),
+        };
+        self.tab_navigation = true;
+        if let Some(focus) = focus {
+            window.focus(&focus, cx);
+        }
+        cx.notify();
+        true
+    }
+
+    fn at_stop(&self, stop: Stop, window: &Window, cx: &gpui::App) -> bool {
+        let view = self.sidebar.view.as_ref();
+        match stop {
+            Stop::Control(slot) => self.sidebar_control_focused(slot, window),
+            Stop::Search => {
+                view.is_some_and(|view| view.search.read(cx).focus().is_focused(window))
+            }
+            Stop::Tree => view.is_some_and(|view| view.tree.is_focused(window)),
+        }
     }
 
     /// Give the Files button its toggle. A pointer press does not take focus,
@@ -431,7 +544,7 @@ impl Host {
         passive: bool,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let open = self.sidebar.mode() != Mode::Hidden;
+        let open = self.sidebar.visible();
         let kind = match (available || passive, open) {
             (false, _) => ButtonKind::Disabled,
             (true, true) => ButtonKind::Selected,
@@ -478,91 +591,207 @@ impl Host {
         self.guarded_action(face, target, &focus, cx, activate)
     }
 
-    fn sidebar_sections(
+    fn tool(
         &mut self,
-        p: Palette,
+        tool: Tool,
+        origin: (f32, f32),
         live: bool,
+        p: Palette,
         cx: &Context<Self>,
-    ) -> Vec<Stateful<Div>> {
-        let current = self.sidebar_section();
-        let mut controls = Vec::new();
-        for (slot, section) in Section::ALL.into_iter().enumerate() {
-            let selected = section == current;
-            let kind = if selected {
-                ButtonKind::Selected
-            } else {
-                ButtonKind::Quiet
-            };
-            let id = ("sidebar-section", slot);
-            let face = button(self.tab_navigation, cx, p, id, section.label(), kind).px(px(3.));
-            let toggled = if selected {
-                Toggled::True
-            } else {
-                Toggled::False
-            };
-            controls.push(
-                self.sidebar_control(face, slot, live, cx, move |host, _, cx| {
-                    host.set_sidebar_section(section);
-                    cx.notify();
-                })
-                .when(live, |el| el.aria_toggled(toggled))
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .child(gpui::Text::new_inaccessible(section.caption().into())),
-                ),
-            );
-        }
-        controls
+    ) -> Stateful<Div> {
+        let Button { target, icon } = tool.place;
+        let id = ("files-tool", tool.slot);
+        let kind = ButtonKind::Quiet;
+        let face = button(self.tab_navigation, cx, p, id, text::FILES, kind)
+            .aria_label(tool.label.clone())
+            .p_0()
+            .min_w_0()
+            .min_h_0()
+            .rounded(px(tool.radius));
+        let face = within(face, target, origin);
+        // Children start inside the border that a button reserves for focus.
+        let inset = (target.left + BUTTON_BORDER, target.top + BUTTON_BORDER);
+        let label = tool.label;
+        self.sidebar_control(face, tool.slot, live, cx, tool.activate)
+            .when(live, |el| {
+                el.tooltip(move |_, cx| cx.new(|_| Hint(p, label.clone())).into())
+            })
+            .child(within(div(), icon, inset).child(tool.glyph.element(icon.width, p.ink)))
     }
 
-    fn sidebar_commands(
+    /// The row above the search, away from the picked folder.
+    fn location_row(
         &mut self,
-        p: Palette,
+        place: browser::Location,
+        origin: (f32, f32),
         live: bool,
+        p: Palette,
         cx: &Context<Self>,
     ) -> Vec<Stateful<Div>> {
-        let saving = self.file_in_flight();
-        let (kind, ink) = if saving {
-            (ButtonKind::Disabled, p.disabled)
-        } else {
-            (ButtonKind::Quiet, p.ink)
-        };
-        let mut controls = Vec::new();
-        for (index, command) in COMMANDS.into_iter().enumerate() {
-            let id = ("sidebar-command", index);
-            let face = button(self.tab_navigation, cx, p, id, command.label(), kind)
-                .flex_1()
-                .px(px(COMMAND_PADDING));
-            let face = if live && saving {
-                face
-            } else {
-                self.sidebar_control(
-                    face,
-                    FIRST_COMMAND + index,
-                    live,
-                    cx,
-                    move |host, window, cx| {
-                        host.leave_sheet(window, cx);
-                        host.start_command(command, window, cx);
-                    },
-                )
-                .when(live, |el| {
-                    el.aria_keyshortcuts(command.accessible_shortcuts())
-                })
+        let mut row = Vec::new();
+        if let Some(back) = place.back {
+            let tool = Tool {
+                slot: BACK,
+                label: text::PREVIOUS_LOCATION.into(),
+                place: back,
+                radius: ROW_RADIUS,
+                glyph: Glyph::Back,
+                activate: Self::previous_location,
             };
-            controls.push(
-                face.child(div().flex_none().child(files::command_icon(command, ink)))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .child(gpui::Text::new_inaccessible(command.label().into())),
-                    ),
-            );
+            row.push(self.tool(tool, origin, live, p, cx));
         }
-        controls
+        let location = self.sessions.browser().location();
+        let (name, path) = location.map_or_else(Default::default, |location| {
+            (location.label, location.full_path)
+        });
+        let tool = Tool {
+            slot: BROWSE,
+            label: format!("{} · {name}", text::BROWSE_LOCATIONS).into(),
+            place: place.browse,
+            radius: ROW_RADIUS,
+            glyph: Glyph::Folder,
+            activate: Self::browse_folders,
+        };
+        let target = place.browse.target;
+        let inset = (target.left + BUTTON_BORDER, target.top + BUTTON_BORDER);
+        let label = within(div(), place.label, inset)
+            .flex()
+            .items_center()
+            .text_size(px(SEARCH_TEXT))
+            .child(
+                div()
+                    .truncate()
+                    .child(gpui::Text::new_inaccessible(name.into())),
+            );
+        row.push(
+            self.tool(tool, origin, live, p, cx)
+                .when(live, |el| el.aria_description(path))
+                .child(label),
+        );
+        row
+    }
+
+    /// The search field. Its magnifier and padding belong to it, as a press
+    /// there starts typing.
+    fn search_face(
+        &self,
+        place: &browser::Search,
+        origin: (f32, f32),
+        live: bool,
+        p: Palette,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let field = &self.sidebar.view.as_ref()?.search;
+        let inner = (place.field.left, place.field.top);
+        let input = if live {
+            let label = text::SEARCH_FILES;
+            let input = TextField::element(field, "files-search", label, p, false, cx);
+            bare_field(input, place.input, inner).into_any_element()
+        } else {
+            let input = TextField::paint_only(field, p, cx);
+            bare_field(input, place.input, inner).into_any_element()
+        };
+        let hint = field.read(cx).blank().then(|| {
+            within(div(), place.input, inner)
+                .flex()
+                .items_center()
+                .text_size(px(SEARCH_TEXT))
+                .text_color(rgb(p.quiet))
+                .child(
+                    div()
+                        .truncate()
+                        .child(gpui::Text::new_inaccessible(text::SEARCH_FILES.into())),
+                )
+        });
+        let ring = p.theme.focus_ring().stroke;
+        let edge = if live && field.read(cx).focus().is_focused(window) {
+            Some(ring.color)
+        } else {
+            // High contrast keeps an edge at rest. Otherwise the wash marks it.
+            (p.theme.borders == BorderPolicy::HighContrast)
+                .then(|| p.theme.border(BorderRole::Field))
+                .flatten()
+                .map(|stroke| stroke.color)
+        };
+        let shadow = edge.map(|color| {
+            gpui::BoxShadow::new(px(0.), px(0.), surfaces::color(color))
+                .spread_radius(px(SEARCH_FOCUS_OUTSIDE))
+        });
+        let wash = p.theme.control(ButtonKind::Quiet).hover;
+        Some(
+            within(div().id("files-search-field"), place.field, origin)
+                .rounded(px(TOOL_RADIUS))
+                .bg(surfaces::color(wash))
+                .shadow(shadow.into_iter().collect())
+                .when(live, |el| {
+                    el.cursor_text().on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|host, _, window, cx| {
+                            window.prevent_default();
+                            host.focus_search(window, cx);
+                        }),
+                    )
+                })
+                .child(
+                    within(div(), place.icon, inner)
+                        .child(Glyph::Find.element(place.icon.width, p.quiet)),
+                )
+                .children(hint)
+                .child(input),
+        )
+    }
+
+    /// The controls above the tree, in the order Tab visits them. The space for
+    /// Create or add stays empty until it can create something.
+    fn sidebar_tools(
+        &mut self,
+        contents: &Contents,
+        origin: (f32, f32),
+        live: bool,
+        p: Palette,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Vec<Stateful<Div>> {
+        let mut tools = contents.location.map_or_else(Vec::new, |place| {
+            self.location_row(place, origin, live, p, cx)
+        });
+        tools.extend(self.search_face(&contents.search, origin, live, p, window, cx));
+        if let Some(clear) = contents.search.clear {
+            let tool = Tool {
+                slot: CLEAR,
+                label: text::CLEAR_SEARCH.into(),
+                place: clear,
+                radius: TOOL_RADIUS,
+                glyph: Glyph::Clear,
+                activate: |host, window, cx| {
+                    host.clear_search(window, cx);
+                    host.focus_search(window, cx);
+                },
+            };
+            tools.push(self.tool(tool, origin, live, p, cx));
+        }
+        let location = self.sessions.browser().location();
+        let tool = Tool {
+            slot: SORT,
+            label: location
+                .map_or_else(
+                    || text::SORT.to_owned(),
+                    |location| text::sort_in(&location.label),
+                )
+                .into(),
+            place: contents.sort,
+            radius: TOOL_RADIUS,
+            glyph: Glyph::Sort,
+            activate: |host, window, cx| {
+                let anchor = host.sidebar_contents(window, cx).sort.target;
+                host.open_popup(popup::Kind::Sort, anchor, window, cx);
+            },
+        };
+        let open = self.sidebar.sorting();
+        let sort = self.tool(tool, origin, live, p, cx);
+        tools.push(sort.when(live, |el| el.aria_expanded(open)));
+        tools
     }
 
     /// Place the sidebar above the document and header. Behind a menu or
@@ -575,79 +804,56 @@ impl Host {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let mode = self.sidebar.mode();
-        if mode == Mode::Hidden {
+        if mode == Mode::Hidden || self.sidebar.view.is_none() {
             return root;
         }
         let live = self.sidebar_ready();
         let place = self.sidebar_place(window);
         let beside = notices_beside(&place);
-        let sections = self.sidebar_sections(p, live, cx);
-        let commands = self.sidebar_commands(p, live, cx);
-        let Some([filter, rows, status]) = self.tab_list_body(Surface::Sidebar, live, p, cx) else {
-            return root;
-        };
+        let contents = self.sidebar_contents(window, cx);
+        let origin = (place.panel.left, place.panel.top);
+        let tools = self.sidebar_tools(&contents, origin, live, p, window, cx);
+        let body = self.tree_body(&contents, live, p, window, cx);
         let recipe = surfaces::recipe(p, SurfaceRole::Space);
         // A dock's messages are in the document pane.
         let warnings = (mode == Mode::Sheet && !beside)
-            .then(|| self.sheet_warnings(place.panel.width - 2. * PANEL_PADDING, p, window))
+            .then(|| self.sheet_warnings(contents.tree.width, p, window))
             .flatten();
-        let panel = surfaces::paint(div().id("files-sidebar"), recipe)
-            .absolute()
-            .left(px(place.panel.left))
-            .top(px(place.panel.top))
-            .w(px(place.panel.width))
-            .h(px(place.panel.height))
-            .rounded(px(PANEL_RADIUS))
-            .overflow_hidden()
-            .flex()
-            .flex_col()
-            .gap(px(recipe.geometry.inset))
-            .p(px(PANEL_PADDING))
-            .text_color(rgb(p.ink))
-            .text_size(px(pell_design::LABEL_SIZE))
-            .child(filter)
-            .child(
-                div()
-                    .id("sidebar-sections")
-                    .when(live, |el| el.role(Role::Group).aria_label(text::FILE_LISTS))
-                    .flex_none()
-                    .flex()
-                    // One row at every width, so resizing never moves the list.
-                    .flex_nowrap()
-                    .gap(px(controls::BUTTON_GAP))
-                    .children(sections),
-            )
-            .child(
-                // The rows fill a definite box, whatever the window's height.
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .child(div().absolute().inset_0().child(rows)),
-            )
-            .child(status)
-            .children(warnings)
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .gap(px(controls::BUTTON_GAP))
-                    .children(commands),
-            );
+        // The tree's whole rows can leave part of this space unused.
+        let slot = Area {
+            height: place.panel.bottom() - PANEL_PADDING - contents.tree.top,
+            ..contents.tree
+        };
+        let panel = within(
+            surfaces::paint(div().id("files-sidebar"), recipe),
+            place.panel,
+            (0., 0.),
+        )
+        .rounded(px(PANEL_RADIUS))
+        .overflow_hidden()
+        .text_color(rgb(p.ink))
+        .text_size(px(pell_design::LABEL_SIZE))
+        .children(tools)
+        .child(
+            within(div(), slot, origin)
+                .flex()
+                .flex_col()
+                .child(body)
+                .children(warnings),
+        );
         if !live {
             return root.child(panel);
         }
         let panel = panel.occlude().child(desktop::press_release(cx));
         let splitter = self.sidebar_splitter(&place, p, window, cx);
+        let popup = self.popup_layer(p, window, cx);
         if mode == Mode::Dock {
-            let keys = |el: Stateful<Div>| {
-                el.capture_key_down(cx.listener(Self::sidebar_key))
-                    .capture_key_up(cx.listener(Self::sidebar_key_up))
-            };
+            let keys = |el: Stateful<Div>| el.capture_key_down(cx.listener(Self::sidebar_key));
             let panel = panel.role(Role::Navigation).aria_label(text::FILES);
             let root = root
                 .child(keys(panel))
-                .children(self.sidebar_edge(splitter.map(keys)));
+                .children(self.sidebar_edge(splitter.map(keys)))
+                .children(popup.map(keys));
             return self.track_sidebar_drag(root, cx);
         }
         let backdrop = div()
@@ -671,18 +877,18 @@ impl Host {
             .a11y_synthetic_children(|b| b.parent_node().set_modal())
             .child(panel)
             .children(beside.then(|| self.sheet_notices(place.panel.right(), p, window)))
-            .children(self.sidebar_edge(splitter));
+            .children(self.sidebar_edge(splitter))
+            .children(popup);
         // The root hears every key here, including those on the edge.
         let root = root
             .capture_key_down(cx.listener(Self::sidebar_key))
-            .capture_key_up(cx.listener(Self::sidebar_key_up))
             .child(backdrop)
             .child(sheet);
         self.track_sidebar_drag(root, cx)
     }
 
     /// File warnings inside a sheet too wide to leave room beside it. They take
-    /// height from the list, never from the controls, and scroll if they must.
+    /// height from the tree, never from the controls, and scroll if they must.
     fn sheet_warnings(&self, width: f32, p: Palette, window: &Window) -> Option<AnyElement> {
         let progress = self.background_file_feedback();
         // Scrolling clips here, so leave a pixel for each message's outline.
@@ -690,9 +896,10 @@ impl Host {
         (!notices.is_empty()).then(|| {
             div()
                 .id("sheet-warnings")
+                // The tree gives way first, down to its last rows. Then these
+                // scroll.
                 .min_h_0()
-                // Many messages scroll before the filter above them gives way.
-                .flex_shrink(1000.)
+                .mt(px(pell_design::ISLAND_INSET))
                 .overflow_y_scroll()
                 .flex()
                 .flex_col()
@@ -742,7 +949,7 @@ mod tests {
             assert_eq!(sidebar.mode(), Mode::Hidden);
             for _ in 0..20 {
                 let epoch = sidebar.epoch();
-                sidebar.show(true);
+                sidebar.show();
                 assert_eq!(sidebar.mode(), mode);
                 // Each opening retires presses from the one before it.
                 assert!(sidebar.epoch() > epoch);
@@ -755,14 +962,14 @@ mod tests {
     #[test]
     fn a_narrower_window_keeps_files_only_while_it_is_in_use() {
         let mut idle = wide();
-        idle.show(true);
+        idle.show();
         assert!(idle.settle(false, false));
         assert_eq!(idle.mode(), Mode::Hidden);
         assert!(idle.settle(true, false));
         assert_eq!(idle.mode(), Mode::Dock);
 
         let mut used = wide();
-        used.show(true);
+        used.show();
         let epoch = used.epoch();
         assert!(used.settle(false, true));
         assert_eq!(used.mode(), Mode::Sheet);
@@ -782,7 +989,7 @@ mod tests {
     #[test]
     fn a_dock_returns_with_its_width_after_an_empty_window() {
         let mut sidebar = wide();
-        sidebar.show(true);
+        sidebar.show();
         sidebar.width = 300.;
         // Closing the last tab dismisses only a sheet. Nothing settles until
         // the next document, by which time the window may be narrower.
@@ -796,7 +1003,7 @@ mod tests {
     #[test]
     fn a_sheet_becomes_a_dock_once_and_redraws_retire_nothing() {
         let mut sidebar = Sidebar::default();
-        sidebar.show(true);
+        sidebar.show();
         assert_eq!(sidebar.mode(), Mode::Sheet);
         let epoch = sidebar.epoch();
         for focused in [true, false] {
@@ -812,27 +1019,63 @@ mod tests {
     }
 
     #[test]
-    fn dismissing_a_sheet_returns_to_whatever_opened_it() {
-        for (from_button, to) in [(true, Return::Files), (false, Return::Document)] {
-            let mut sidebar = Sidebar::default();
-            sidebar.show(from_button);
-            assert_eq!(sidebar.dismiss(), Some(to));
-            // A second Escape or press has nothing left to dismiss.
-            assert_eq!(sidebar.dismiss(), None);
+    fn a_menu_ends_with_the_surface_it_opened_from() {
+        let mut sidebar = wide();
+        sidebar.show();
+        sidebar.popup = Some(popup::Popup::at_origin());
+        // Redraws in the same form keep it.
+        assert!(!sidebar.settle(true, true));
+        assert!(sidebar.sorting());
+        assert!(sidebar.settle(false, true));
+        assert!(!sidebar.sorting());
+    }
 
-            // A dock in use keeps its invoker when it becomes a sheet.
-            let mut sidebar = wide();
-            sidebar.show(from_button);
-            assert_eq!(sidebar.dismiss(), None);
-            sidebar.settle(false, true);
-            assert_eq!(sidebar.dismiss(), Some(to));
+    #[test]
+    fn tab_visits_what_is_shown_and_ends_at_the_edge() {
+        use LocationRow::{CurrentWithBack, Hidden};
+        let order = |location, has_filter, has_tree| {
+            stops(location, has_filter, has_tree).collect::<Vec<_>>()
+        };
+        let control = Stop::Control;
+        // Before a folder is chosen, its button stands in for the tree.
+        assert_eq!(
+            order(Hidden, false, false),
+            [
+                Stop::Search,
+                control(SORT),
+                control(CHOOSE),
+                control(SPLITTER)
+            ]
+        );
+        assert_eq!(
+            order(Hidden, false, true),
+            [Stop::Search, control(SORT), Stop::Tree, control(SPLITTER)]
+        );
+        assert_eq!(
+            order(CurrentWithBack, true, true),
+            [
+                control(BACK),
+                control(BROWSE),
+                Stop::Search,
+                control(CLEAR),
+                control(SORT),
+                Stop::Tree,
+                control(SPLITTER),
+            ]
+        );
+    }
+
+    #[test]
+    fn only_a_sheet_or_a_lost_control_sends_focus_to_the_search() {
+        // A dock without focus leaves the editor alone.
+        assert!(!takes_lost_focus(false, false, true));
+        // Its own focused button went away, so the search takes over.
+        assert!(takes_lost_focus(false, true, true));
+        // The whole surface left the window. Its search cannot hold focus.
+        assert!(!takes_lost_focus(false, true, false));
+        for owned in [false, true] {
+            assert!(takes_lost_focus(true, owned, true));
         }
-        // The latest route decides.
-        let mut sidebar = Sidebar::default();
-        sidebar.show(true);
-        sidebar.dismiss();
-        sidebar.show(false);
-        assert_eq!(sidebar.dismiss(), Some(Return::Document));
     }
 
     #[test]
@@ -849,7 +1092,7 @@ mod tests {
             sidebar.close();
             sidebar.settle(fits, false);
             assert_eq!(sidebar.pane(&place), full(client));
-            sidebar.show(true);
+            sidebar.show();
             let expected = Bounds {
                 start: start.unwrap_or_default(),
                 end: client,
@@ -890,7 +1133,7 @@ mod tests {
     }
 
     #[test]
-    fn listing_a_document_through_toggles_and_resizes_leaves_it_unchanged() {
+    fn browsing_through_toggles_and_resizes_leaves_it_unchanged() {
         let mut presenter = Presenter::untitled();
         let input = presenter.source_input().expect("input");
         presenter.replace_source(&input, "one\ntwo").expect("edit");
@@ -900,7 +1143,7 @@ mod tests {
             affinity: Affinity::After,
         });
         presenter.select_source(&input, caret).expect("caret");
-        let sessions = WindowSessions::new(Screen::Example(presenter));
+        let mut sessions = WindowSessions::new(Screen::Example(presenter));
         let state = |sessions: &WindowSessions| {
             let Some(Screen::Example(presenter)) = sessions.active() else {
                 panic!("editor")
@@ -914,14 +1157,13 @@ mod tests {
             )
         };
         let before = state(&sessions);
-        let mut list = pell_views::presentation::shell::OpenTabs::default();
         let mut sidebar = Sidebar::default();
         for step in 0..20 {
             sidebar.settle(step % 3 != 0, step % 2 == 0);
-            sidebar.show(true);
-            let items = sessions.items().map(|(id, screen)| (id, screen.details()));
-            list.replace(items, sessions.active_id().expect("active tab"));
-            list.set_query(if step % 2 == 0 { "one" } else { "" });
+            sidebar.show();
+            let browser = sessions.browser_mut();
+            browser.set_filter(if step % 2 == 0 { "one" } else { "" });
+            browser.refresh();
             sidebar.close();
             assert_eq!(state(&sessions), before);
         }

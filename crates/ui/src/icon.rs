@@ -1,7 +1,7 @@
 use super::Palette;
 use gpui::{
     App, Context, Div, IndentAdjustment, LineCap, LineFragment, LineJoin, PathBuilder, PathStyle,
-    Render, Stateful, StrokeOptions, Window, canvas, div, point, prelude::*, px, rgb,
+    Render, SharedString, Stateful, StrokeOptions, Window, canvas, div, point, prelude::*, px, rgb,
 };
 use pell_design::CONTROL_HEIGHT;
 use std::ops::Range;
@@ -15,11 +15,12 @@ pub(super) enum Icon {
     Redo,
 }
 
-struct Hint(Palette, &'static str);
+/// A control's tooltip.
+pub(super) struct Hint(pub Palette, pub SharedString);
 
 impl Render for Hint {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        pointer_hint(self.0, Some(self.1.to_owned()), window, cx)
+        pointer_hint(self.0, Some(self.1.to_string()), window, cx)
     }
 }
 
@@ -154,7 +155,7 @@ impl Icon {
         enabled: bool,
     ) -> Stateful<Div> {
         self.face(button, p, enabled)
-            .tooltip(move |_, cx| cx.new(|_| Hint(p, label)).into())
+            .tooltip(move |_, cx| cx.new(|_| Hint(p, label.into())).into())
     }
 
     /// Size the button and draw its glyph without adding any interaction.

@@ -1,0 +1,385 @@
+//! The menus that open from the sidebar's own controls: sorting and browsing,
+//! and a folder's options. They list only what works now.
+use super::{CONTROLS, FIRST_ITEM, Mode, SORT, Sidebar, control_id};
+use crate::{Host, Palette, controls, files::glyph::Glyph, modal};
+use gpui::{
+    Context, Div, FontWeight, KeyDownEvent, Pixels, Role, Size, Stateful, Toggled, Window, div,
+    prelude::*, px, rgb,
+};
+use pell_design::{
+    appearance::{MENU_GROUP_GAP, MENU_INSET},
+    placement::browser::{self, Area},
+};
+use pell_views::presentation::{files::labels as text, sidebar::Target as Entry};
+
+/// The most items any of these menus has.
+pub(super) const MAX_ITEMS: usize = 2;
+const ICON: f32 = 16.;
+/// A caption's line and the space above and below it.
+const CAPTION: f32 = 17.;
+const CAPTION_ABOVE: f32 = 4.;
+const CAPTION_BELOW: f32 = 5.;
+
+pub(super) enum Kind {
+    Sort,
+    Folder(Entry, String),
+}
+
+pub(super) struct Popup {
+    pub kind: Kind,
+    /// The control it opened from, in the window it was measured in.
+    anchor: Area,
+    client: Size<Pixels>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Item {
+    Browse,
+    Name,
+    Enter,
+}
+
+impl Item {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Browse => text::BROWSE_FOLDERS,
+            Self::Name => text::SORT_NAME,
+            Self::Enter => text::BROWSE_FOLDER,
+        }
+    }
+
+    fn glyph(self) -> Glyph {
+        match self {
+            Self::Browse | Self::Enter => Glyph::Folder,
+            Self::Name => Glyph::Check,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Part {
+    Caption,
+    Rule,
+    Item(Item),
+}
+
+impl Kind {
+    fn parts(&self) -> &'static [Part] {
+        match self {
+            Self::Sort => &[
+                Part::Item(Item::Browse),
+                Part::Rule,
+                Part::Caption,
+                Part::Item(Item::Name),
+            ],
+            Self::Folder(..) => &[Part::Caption, Part::Item(Item::Enter)],
+        }
+    }
+
+    fn items(&self) -> impl Iterator<Item = Item> + use<> {
+        self.parts().iter().filter_map(|part| match part {
+            Part::Item(item) => Some(*item),
+            Part::Caption | Part::Rule => None,
+        })
+    }
+
+    fn caption(&self) -> &str {
+        match self {
+            Self::Sort => text::SORT_BY,
+            Self::Folder(_, name) => name,
+        }
+    }
+
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Sort => text::SORT,
+            Self::Folder(..) => text::FOLDER_OPTIONS,
+        }
+    }
+}
+
+fn height(parts: &[Part], row: f32) -> f32 {
+    let inner: f32 = parts
+        .iter()
+        .map(|part| match part {
+            Part::Caption => CAPTION_ABOVE + CAPTION + CAPTION_BELOW,
+            Part::Rule => MENU_GROUP_GAP,
+            Part::Item(_) => row,
+        })
+        .sum();
+    inner + 2. * MENU_INSET
+}
+
+/// The item a key moves to. It stays in the menu and wraps at each end.
+fn step(at: usize, count: usize, key: &str, shift: bool) -> Option<usize> {
+    Some(match key {
+        "home" => 0,
+        "end" => count - 1,
+        "up" => (at + count - 1) % count,
+        "tab" if shift => (at + count - 1) % count,
+        "down" | "tab" => (at + 1) % count,
+        _ => return None,
+    })
+}
+
+impl Sidebar {
+    /// Whether this folder's options are open, which keeps their button shown.
+    pub(super) fn shows_options(&self, entry: &Entry) -> bool {
+        matches!(&self.popup, Some(Popup { kind: Kind::Folder(shown, _), .. })
+            if shown.key() == entry.key())
+    }
+
+    pub(super) fn sorting(&self) -> bool {
+        matches!(
+            &self.popup,
+            Some(Popup {
+                kind: Kind::Sort,
+                ..
+            })
+        )
+    }
+}
+
+#[cfg(test)]
+impl Popup {
+    pub(super) fn at_origin() -> Self {
+        Self {
+            kind: Kind::Sort,
+            anchor: Area {
+                left: 0.,
+                top: 0.,
+                width: 28.,
+                height: 30.,
+            },
+            client: Size::default(),
+        }
+    }
+}
+
+impl Host {
+    pub(super) fn open_popup(
+        &mut self,
+        kind: Kind,
+        anchor: Area,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.sidebar_ready() || self.sidebar.mode() == Mode::Hidden {
+            return;
+        }
+        // The menu covers the edge, so nothing may still be dragging it.
+        self.end_sidebar_drag(cx);
+        self.modal_press = None;
+        self.sidebar.popup = Some(Popup {
+            kind,
+            anchor,
+            client: window.viewport_size(),
+        });
+        self.tab_navigation = window.last_input_was_keyboard();
+        let first = self.button_focus(control_id(FIRST_ITEM), cx).clone();
+        self.focus_control(&first, window, cx);
+        cx.notify();
+    }
+
+    /// Close the menu and return to the control it opened from.
+    pub(super) fn close_popup(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Kind> {
+        let popup = self.sidebar.popup.take()?;
+        self.modal_press = None;
+        let focus = match popup.kind {
+            Kind::Sort => Some(self.button_focus(control_id(SORT), cx).clone()),
+            Kind::Folder(..) => self.tree_focus(),
+        };
+        if let Some(focus) = focus {
+            window.focus(&focus, cx);
+        }
+        cx.notify();
+        Some(popup.kind)
+    }
+
+    /// A menu ends with the space it was placed in, or when another surface
+    /// takes over. Run this before anything is placed.
+    pub(super) fn settle_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(popup) = &self.sidebar.popup else {
+            return;
+        };
+        if !self.sidebar_ready() {
+            self.sidebar.popup = None;
+        } else if popup.client != window.viewport_size() {
+            self.close_popup(window, cx);
+        }
+    }
+
+    pub(super) fn popup_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(popup) = &self.sidebar.popup else {
+            return false;
+        };
+        let key = &event.keystroke;
+        let m = key.modifiers;
+        if m.control || m.alt || m.platform {
+            return false;
+        }
+        if key.key == "escape" {
+            if !event.is_held {
+                self.close_popup(window, cx);
+            }
+            return true;
+        }
+        let count = popup.kind.items().count();
+        let at = (FIRST_ITEM..CONTROLS)
+            .position(|slot| self.sidebar_control_focused(slot, window))
+            .unwrap_or_default();
+        let Some(next) = step(at, count, &key.key, m.shift) else {
+            return false;
+        };
+        let focus = self.button_focus(control_id(FIRST_ITEM + next), cx).clone();
+        self.tab_navigation = true;
+        window.focus(&focus, cx);
+        cx.notify();
+        true
+    }
+
+    fn choose_item(&mut self, item: Item, window: &mut Window, cx: &mut Context<Self>) {
+        let kind = self.close_popup(window, cx);
+        match (item, kind) {
+            (Item::Browse, Some(_)) => self.browse_folders(window, cx),
+            (Item::Enter, Some(Kind::Folder(entry, _))) => self.enter_folder(&entry, window, cx),
+            // Rows are always in this order, so choosing it only confirms it.
+            (Item::Name, _) | (_, None) | (Item::Enter, Some(Kind::Sort)) => {}
+        }
+    }
+
+    /// The open menu over a layer that closes it, in front of the sidebar.
+    pub(super) fn popup_layer(
+        &mut self,
+        p: Palette,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let popup = self.sidebar.popup.as_ref()?;
+        let menu = controls::MenuStyle::new(p, pell_platform::primary_pointer(window));
+        let client = window.viewport_size();
+        let parts = popup.kind.parts();
+        let place = browser::popup(
+            (client.width.into(), client.height.into()),
+            popup.anchor,
+            height(parts, menu.row_height.into()),
+        );
+        let caption = popup.kind.caption().to_owned();
+        let label = popup.kind.label();
+        let mut slot = FIRST_ITEM;
+        let mut content = Vec::new();
+        for part in parts {
+            content.push(match part {
+                Part::Rule => modal::menu_rule(p).mx(px(6.)).into_any_element(),
+                Part::Caption => div()
+                    .flex_none()
+                    .mt(px(CAPTION_ABOVE))
+                    .mb(px(CAPTION_BELOW))
+                    .mx(px(9.))
+                    .truncate()
+                    .text_size(px(12.))
+                    .line_height(px(CAPTION))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(p.quiet))
+                    .child(caption.clone())
+                    .into_any_element(),
+                Part::Item(item) => {
+                    let row = self.popup_item(*item, slot, menu, cx);
+                    slot += 1;
+                    row.into_any_element()
+                }
+            });
+        }
+        let card = modal::menu_card("files-popup", p)
+            .absolute()
+            .left(px(place.left))
+            .top(px(place.top))
+            .w(px(place.width))
+            .max_h(px(place.max_height))
+            .occlude()
+            .role(Role::Menu)
+            .aria_label(label)
+            .a11y_synthetic_children(|b| b.parent_node().set_modal())
+            .children(content);
+        Some(
+            div()
+                .id("files-popup-layer")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .on_any_mouse_down(cx.listener(|host, event, window, cx| {
+                    window.prevent_default();
+                    controls::clear_focus_cues(host, event, window, cx);
+                    host.close_popup(window, cx);
+                    cx.stop_propagation();
+                }))
+                .child(card.on_any_mouse_down(|_, _, cx| cx.stop_propagation())),
+        )
+    }
+
+    fn popup_item(
+        &mut self,
+        item: Item,
+        slot: usize,
+        menu: controls::MenuStyle,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let p = menu.palette;
+        let focus = self.button_focus(control_id(slot), cx).clone();
+        let kind = controls::ButtonKind::Quiet;
+        let id = item.label();
+        let row = controls::styled_menu_row(self.tab_navigation, cx, menu, id, id, kind, &focus)
+            .justify_start()
+            .map(|row| match item {
+                Item::Name => row.role(Role::MenuItemRadio).aria_toggled(Toggled::True),
+                Item::Browse | Item::Enter => row.role(Role::MenuItem),
+            })
+            .child(item.glyph().element(ICON, p.ink))
+            .child(gpui::Text::new_inaccessible(item.label().into()));
+        let target = modal::Target::Sidebar(self.sidebar.epoch, slot);
+        self.guarded_action(row, target, &focus, cx, move |host, window, cx| {
+            host.choose_item(item, window, cx);
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sorting_offers_only_the_real_picker_and_order() {
+        let items: Vec<_> = Kind::Sort.items().collect();
+        assert_eq!(items, [Item::Browse, Item::Name]);
+        assert_eq!(items.len(), MAX_ITEMS);
+        // Three rows' worth of parts, a rule and the card's own inset.
+        assert_eq!(height(Kind::Sort.parts(), 28.), 28. + 7. + 26. + 28. + 10.);
+    }
+
+    #[test]
+    fn keys_stay_in_the_menu_and_leave_activation_to_the_item() {
+        for (key, shift, from, to) in [
+            ("down", false, 1, 0),
+            ("up", false, 0, 1),
+            ("tab", false, 1, 0),
+            ("tab", true, 0, 1),
+            ("home", false, 1, 0),
+            ("end", false, 0, 1),
+        ] {
+            assert_eq!(step(from, 2, key, shift), Some(to), "{key}");
+            assert_eq!(step(0, 1, key, shift), Some(0), "{key}");
+        }
+        for key in ["enter", "space", "a", "left"] {
+            assert_eq!(step(0, 2, key, false), None);
+        }
+    }
+}

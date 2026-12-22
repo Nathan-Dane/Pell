@@ -1,7 +1,7 @@
 //! The full name and path of a list row. The pointer and the keyboard each
 //! have a hint, and the last input decides which one can show. Both keep only
 //! the row's identity and read the live documents each time they draw.
-use super::{Choice, Surface};
+use super::Choice;
 use crate::{
     Host, Palette,
     desktop::current_hint,
@@ -81,7 +81,7 @@ impl KeyHint {
         self.request.take().is_some_and(|request| request.ready)
     }
 
-    /// Whether the hint belongs to this row on the surface where it began.
+    /// Whether the hint belongs to this row in the menu where it began.
     pub(super) fn names(&self, epoch: u64, choice: &Choice) -> bool {
         self.request
             .as_ref()
@@ -123,14 +123,13 @@ impl Host {
     /// Start the delay for a row that just took focus from the keyboard.
     pub(super) fn arm_key_hint(
         &mut self,
-        surface: Surface,
         choice: Choice,
         focus: &FocusHandle,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let epoch = self.list_epoch(surface);
-        let Some(list) = self.tabs.lists.slot(surface) else {
+        let epoch = self.tabs.epoch;
+        let Some(list) = &mut self.tabs.list else {
             return;
         };
         let serial = list.hint.arm(epoch, choice);
@@ -139,7 +138,7 @@ impl Host {
         let delay = cx.spawn(async move |host, cx| {
             timer.await;
             let _ = host.update(cx, |host, cx| {
-                let list = host.tabs.lists.slot(surface).as_mut();
+                let list = host.tabs.list.as_mut();
                 if list.is_some_and(|list| list.hint.settle(serial)) {
                     cx.notify();
                 }
@@ -154,14 +153,13 @@ impl Host {
     /// these keys, and focus stays where it is.
     pub(crate) fn key_hint_key(
         &mut self,
-        surface: Surface,
         event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         let key = &event.keystroke;
         let turned = !key.modifiers.modified()
-            && self.tabs.lists.get(surface).is_some_and(|list| {
+            && self.tabs.list.as_ref().is_some_and(|list| {
                 list.focused(window).is_some() && list.hint.pages.turn(&key.key)
             });
         if turned {
@@ -172,12 +170,12 @@ impl Host {
         turned
     }
 
-    /// End every hint and its delay, whether or not the window draws again.
+    /// End the hint and its delay, whether or not the window draws again.
     pub(crate) fn cancel_key_hints(&mut self, cx: &mut Context<Self>) {
-        for list in self.tabs.lists.iter_mut() {
-            if list.hint.cancel() {
-                cx.notify();
-            }
+        if let Some(list) = &mut self.tabs.list
+            && list.hint.cancel()
+        {
+            cx.notify();
         }
     }
 }
@@ -436,13 +434,13 @@ mod tests {
     }
 
     #[test]
-    fn a_hint_stays_on_the_surface_where_it_began() {
+    fn a_hint_stays_in_the_menu_where_it_began() {
         let row = file(&notes("first"));
         let mut hint = KeyHint::default();
         let serial = hint.arm(4, row.clone());
         assert!(hint.settle(serial));
         assert!(hint.names(4, &row));
-        // The dock became a sheet, or the menu closed and opened again.
+        // The menu closed and opened again.
         assert!(!hint.names(5, &row));
     }
 
@@ -479,12 +477,8 @@ mod tests {
 
     #[test]
     fn a_hint_clears_rows_deep_in_a_list_at_fractional_scales() {
-        use super::super::{ROW, ROW_GAP};
-        use pell_design::appearance::{COARSE_MENU_ROW_HEIGHT, MENU_ROW_HEIGHT};
-        // The overflow menu's rows touch. The sidebar leaves a gap, and its
-        // rows are taller for a coarse pointer.
-        let sidebar = [MENU_ROW_HEIGHT, COARSE_MENU_ROW_HEIGHT].map(|row| (row + ROW_GAP, row));
-        for (pitch, row) in sidebar.into_iter().chain([(ROW, ROW)]) {
+        // Rows touch. A 30 px pitch also covers lists that leave a gap.
+        for (pitch, row) in [(super::super::ROW, super::super::ROW), (30., 28.)] {
             for scale in SCALES {
                 // GPUI measures a snapped row, then adds up that height.
                 let snapped = f64::from(device_length(pitch, scale)) / f64::from(scale);

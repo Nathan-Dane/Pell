@@ -33,7 +33,7 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
 };
-use tab_list::{Around, Section, Surface};
+use tab_list::Section;
 
 mod details;
 mod reorder;
@@ -67,8 +67,8 @@ pub(super) struct Tabs {
     recent: Vec<PathBuf>,
     epoch: u64,
     pub menu: Option<Menu>,
-    /// The overflow menu and the sidebar each have their own live list.
-    lists: tab_list::Lists,
+    /// The list in the menu that is showing one.
+    list: Option<tab_list::TabList>,
     slots: tab_list::Slots,
     /// The header's labels, prepared again only when a document changes.
     seen: shell::OpenState,
@@ -403,8 +403,8 @@ impl CloseRoute {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Page {
     Start,
-    /// The live list of open tabs, under the overflow control.
-    Overflow,
+    /// A live list of tabs or files. The overflow control opens the first.
+    List(Section),
     Outline,
     /// Folded header commands and the way to every other action.
     More,
@@ -415,14 +415,17 @@ pub(super) enum Page {
 }
 
 impl Page {
-    /// Whether the menu mounts the live tab list on this page.
-    fn lists_tabs(self) -> bool {
-        self == Self::Overflow
+    /// What the live list on this page shows.
+    fn section(self) -> Option<Section> {
+        match self {
+            Self::List(section) => Some(section),
+            _ => None,
+        }
     }
 
     /// Whether the menu's scroll position belongs to its rows.
     fn scrolls_rows(self) -> bool {
-        !matches!(self, Self::Overflow | Self::Document)
+        !matches!(self, Self::List(_) | Self::Document)
     }
 }
 
@@ -435,12 +438,13 @@ enum Trigger {
 }
 
 impl Trigger {
-    /// Pages reached from More stay under it. Document details needs the same
-    /// File menu beneath but takes its place from the status.
-    fn new(page: Page) -> Self {
+    /// Pages reached from More stay under it, and a list stays under the menu
+    /// that led to it. Document details needs the same File menu beneath but
+    /// takes its place from the status.
+    fn new(page: Page, open: Option<Self>) -> Self {
         match page {
             Page::Start => Self::Plus,
-            Page::Overflow => Self::Overflow,
+            Page::List(_) => open.unwrap_or(Self::Overflow),
             Page::Outline | Page::More | Page::Actions | Page::Document => Self::More,
         }
     }
@@ -484,7 +488,11 @@ fn actions(screen: &Screen, pending: Pending) -> Vec<(Home, &'static str, Action
     let mut list = vec![
         command(Home::Plus, FileCommand::New),
         command(Home::Plus, FileCommand::Open),
-        (Home::Plus, text::RECENT, Action::Sidebar(Section::Recent)),
+        (
+            Home::Plus,
+            text::RECENT,
+            Action::Page(Page::List(Section::Recent)),
+        ),
     ];
     if let Screen::Example(presenter) = screen {
         if presenter.can_save() {
@@ -519,12 +527,12 @@ fn actions(screen: &Screen, pending: Pending) -> Vec<(Home, &'static str, Action
     list.push((
         Home::Window,
         text::OPEN_TABS,
-        Action::Sidebar(Section::Tabs),
+        Action::Page(Page::List(Section::Tabs)),
     ));
     list.push((
         Home::Window,
         text::RECOVER_DRAFTS,
-        Action::Sidebar(Section::Unsaved),
+        Action::Page(Page::List(Section::Unsaved)),
     ));
     if matches!(screen, Screen::Example(_)) {
         list.push((Home::More, text::OUTLINE, Action::Page(Page::Outline)));
@@ -608,8 +616,6 @@ enum Action {
     /// A control projected by the document, bound to the state it was shown for.
     Control(ControlId, Intent),
     Page(Page),
-    /// Show one of the sidebar's lists.
-    Sidebar(Section),
     Command(FileCommand),
     Switch(OpenId),
     Details,
@@ -658,7 +664,7 @@ impl Host {
     }
     pub(super) fn hide_desktop_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(menu) = self.tabs.menu.take() {
-            if menu.page.lists_tabs() {
+            if menu.page.section().is_some() {
                 self.retire_menu_list(window, cx);
             }
             self.tabs.epoch += 1;
@@ -726,7 +732,6 @@ impl Host {
         self.file_lifecycle.dismiss();
         match action {
             Action::Switch(id) => self.switch_tab(id, window, cx),
-            Action::Sidebar(section) => self.open_section(section, window, cx),
             Action::Control(id, intent) => {
                 self.activate(id, intent, window, cx);
                 if intent.is_document() {
@@ -851,7 +856,7 @@ impl Host {
         self.press = None;
         self.modal_press = None;
         self.tabs.epoch += 1;
-        let trigger = Trigger::new(page);
+        let trigger = Trigger::new(page, self.tabs.menu.as_ref().map(|menu| menu.trigger));
         if self.panel.is_none() {
             let menu = if trigger == Trigger::More {
                 // File details and its Back button need the File menu beneath.
@@ -889,7 +894,7 @@ impl Host {
             }
             row(
                 text::RECOVER_DRAFTS.into(),
-                Action::Sidebar(Section::Unsaved),
+                Action::Page(Page::List(Section::Unsaved)),
             );
             for path in self.tabs.recent.iter().take(RECENT_ROWS) {
                 let name = CloseRequest::native_label(path.file_name().unwrap_or_default());
@@ -901,7 +906,10 @@ impl Host {
                 row(format!("{name} · {parent}"), Action::Open(path.clone()));
             }
             if self.tabs.recent.len() > RECENT_ROWS {
-                row(text::RECENT.into(), Action::Sidebar(Section::Recent));
+                row(
+                    text::RECENT.into(),
+                    Action::Page(Page::List(Section::Recent)),
+                );
             }
         } else if page == Page::Outline {
             if let Some(Screen::Example(p)) = self.sessions.active()
@@ -918,11 +926,11 @@ impl Host {
         }
         self.tab_navigation = window.last_input_was_keyboard();
         let previous = self.tabs.menu.take();
-        if previous.is_some_and(|menu| menu.page.lists_tabs()) {
+        if previous.is_some_and(|menu| menu.page.section().is_some()) {
             self.retire_menu_list(window, cx);
         }
-        let focus = if page.lists_tabs() {
-            self.mount_tab_list(Surface::Menu, window, cx)
+        let focus = if let Some(section) = page.section() {
+            self.mount_tab_list(section, window, cx)
         } else {
             rows[0].2.clone()
         };
@@ -976,10 +984,10 @@ impl Host {
     ) {
         // Rows see this key later and can start their own press.
         retire_press(&mut self.modal_press, event);
-        if self.key_hint_key(Surface::Menu, event, window, cx) {
+        if self.key_hint_key(event, window, cx) {
             return;
         }
-        if self.tab_filter_composing(Surface::Menu, event, window, cx) {
+        if self.tab_filter_composing(event, window, cx) {
             // The window must not move focus either. Other keys still reach the
             // platform, which may turn them into text.
             if matches!(event.keystroke.key.as_str(), "tab" | "escape") {
@@ -1005,13 +1013,8 @@ impl Host {
             return;
         }
         let key = &event.keystroke;
-        if menu.page.lists_tabs() && key.key != "escape" {
-            let around = Around {
-                controls: Vec::new(),
-                before: 0,
-                modal: true,
-            };
-            self.tab_list_key(Surface::Menu, &around, event, window, cx);
+        if menu.page.section().is_some() && key.key != "escape" {
+            self.tab_list_key(event, window, cx);
             return;
         }
         let n = menu.rows.len();
@@ -1079,14 +1082,15 @@ impl Host {
             menu.scroll.scroll_to_item(item);
         }
         let document = menu.page == Page::Document;
-        let role = if menu.page.lists_tabs() || document {
+        let list = menu.page.section();
+        let role = if list.is_some() || document {
             Role::Dialog
         } else {
             Role::Menu
         };
         let label = match menu.page {
             Page::Start => text::START,
-            Page::Overflow => text::OPEN_TABS,
+            Page::List(section) => section.label(),
             Page::More => text::MORE,
             Page::Actions => text::ALL_ACTIONS,
             Page::Outline => text::OUTLINE,
@@ -1157,11 +1161,7 @@ impl Host {
             .collect();
         let inset = surfaces::recipe(p, SurfaceRole::Menu).geometry.inset;
         let room = client.height - top - px(14. + 2. * inset);
-        let list = menu
-            .page
-            .lists_tabs()
-            .then(|| self.overflow_list(room.into(), p, cx))
-            .flatten();
+        let list = list.and_then(|_| self.menu_list(room.into(), p, cx));
         // Only the link to every action is left without headings.
         let empty = menu.page == Page::Outline && menu.rows.len() == 1;
         let card = if document {
@@ -1185,7 +1185,7 @@ impl Host {
         };
         root.capture_key_down(cx.listener(Host::desktop_menu_key))
             .capture_key_up(cx.listener(|host, event, window, cx| {
-                host.tab_list_key_up(Surface::Menu, event, window, cx);
+                host.tab_list_key_up(event, window, cx);
             }))
             .child(div().absolute().inset_0().occlude().on_mouse_down(
                 gpui::MouseButton::Left,
@@ -1480,7 +1480,7 @@ impl Host {
             };
             let label = text::more_tabs(overflow.hidden);
             strip = strip.child(
-                control(OVERFLOW, label, Action::Page(Page::Overflow))
+                control(OVERFLOW, label, Action::Page(Page::List(Section::Tabs)))
                     .min_w(px(overflow.width))
                     .w(px(overflow.width))
                     .px_0()
@@ -1947,14 +1947,20 @@ mod tests {
     #[test]
     fn pages_opened_from_more_stay_under_it() {
         for page in [Page::More, Page::Actions, Page::Outline] {
-            assert!(Trigger::new(page) == Trigger::More);
+            assert!(Trigger::new(page, None) == Trigger::More);
         }
-        assert!(Trigger::new(Page::Start) == Trigger::Plus);
-        assert!(Trigger::new(Page::Overflow) == Trigger::Overflow);
+        assert!(Trigger::new(Page::Start, None) == Trigger::Plus);
+        for section in Section::ALL {
+            let list = Page::List(section);
+            assert!(Trigger::new(list, None) == Trigger::Overflow);
+            for open in [Trigger::Plus, Trigger::More] {
+                assert!(Trigger::new(list, Some(open)) == open);
+            }
+        }
     }
 
     #[test]
-    fn every_sidebar_list_keeps_a_route_from_the_menus() {
+    fn every_list_keeps_a_route_from_the_menus() {
         let screen = untitled();
         for pending in [Pending::Nothing, Pending::Opens, Pending::Save] {
             let all = actions(&screen, pending);
@@ -1962,7 +1968,7 @@ mod tests {
                 assert!(
                     all.iter()
                         .any(|(_, label, action)| *label == section.label()
-                            && matches!(action, Action::Sidebar(to) if *to == section)),
+                            && matches!(action, Action::Page(Page::List(to)) if *to == section)),
                     "{section:?}"
                 );
             }

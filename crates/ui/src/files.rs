@@ -1,14 +1,10 @@
 //! Writes run one at a time. Reads continue in the background.
-mod glyph;
+pub(super) mod glyph;
 pub(super) fn folder_icon(ink: u32) -> impl gpui::IntoElement {
     glyph::Glyph::Folder.element(18., ink)
 }
 pub(super) fn note_icon(ink: u32) -> impl gpui::IntoElement {
     glyph::Glyph::Note.element(ICON_SIZES[0], ink)
-}
-/// The magnifier in front of a name filter.
-pub(super) fn filter_icon(ink: u32) -> impl gpui::IntoElement {
-    glyph::Glyph::Filter.element(14., ink)
 }
 mod placement;
 mod review;

@@ -283,3 +283,29 @@ fn deep_rows_keep_room_for_a_name_at_the_narrowest_width() {
         }
     }
 }
+
+#[test]
+fn a_popup_starts_with_its_trigger_and_stays_in_the_window() {
+    // Sort and browse in the default panel.
+    let sort = open(DEFAULT)
+        .contents(LocationRow::Hidden, false)
+        .sort
+        .target;
+    let placed = popup(DEFAULT, sort, 120.);
+    assert_eq!((placed.left, placed.top), (204., 111.));
+    assert_eq!((placed.width, placed.max_height), (294., 430.));
+
+    // The same control in the smallest window meets the right margin.
+    let narrow = popup(SMALLEST, sort, 120.);
+    assert_eq!(narrow.left + narrow.width, SMALLEST.0 - 8.);
+    // Past the middle, it ends with the trigger.
+    let far = popup(DEFAULT, area(600., 75., 28., 30.), 120.);
+    assert_eq!(far.left + far.width, 628.);
+
+    // The last row leaves no room below.
+    let low = popup(DEFAULT, area(238., 420., 26., 30.), 120.);
+    assert_eq!(low.top + 120., DEFAULT.1 - 8.);
+    // A long one scrolls instead of leaving the window.
+    let long = popup(SMALLEST, sort, 900.);
+    assert_eq!((long.top, long.max_height), (72., 310.));
+}

@@ -82,6 +82,7 @@ impl Host {
                 self.file_notice.as_ref().map(FileNotice::full),
             ),
             ("file-hold", self.hold_feedback().map(Into::into)),
+            ("folder-failure", self.folder_notice().map(Into::into)),
             ("file-progress", progress.map(Into::into)),
         ]
         .into_iter()

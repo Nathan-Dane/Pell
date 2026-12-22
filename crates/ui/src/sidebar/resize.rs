@@ -455,7 +455,8 @@ impl Host {
 
     /// The edge as the front of the sidebar. During a drag a shield behind it
     /// keeps the resize cursor and stops other controls from reacting when the
-    /// pointer runs ahead. Paint nothing that takes input after these.
+    /// pointer runs ahead. Only an open menu, which ends any drag, takes input
+    /// in front of these.
     pub(super) fn sidebar_edge(
         &self,
         splitter: Option<Stateful<Div>>,

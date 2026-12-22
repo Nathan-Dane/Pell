@@ -38,6 +38,12 @@ const INDENT: f32 = 17.;
 const MAX_DEPTH: usize = 4;
 /// Deep rows keep most of a narrow tree for their names.
 const MAX_INDENT: f32 = 0.23;
+const POPUP_WIDTH: f32 = 294.;
+const POPUP_GAP: f32 = 6.;
+/// Kept between a popup and every edge of the window.
+const POPUP_MARGIN: f32 = 8.;
+/// The least of the window's height a long popup leaves free.
+const POPUP_REVEAL: f32 = 80.;
 const SPLITTER_WIDTH: f32 = 8.;
 const SPLITTER_INSET: f32 = 12.;
 /// The browser docks from this client width and is a sheet below it.
@@ -291,6 +297,39 @@ fn place_search(field: Area, has_filter: bool) -> Search {
         icon: field.icon(8., ICON),
         input: Area::new(start, field.top, end - start, field.height),
         clear,
+    }
+}
+
+/// Below the control that opened it and level with one of its edges.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Popup {
+    pub left: f32,
+    pub top: f32,
+    pub width: f32,
+    /// Its content scrolls beyond this.
+    pub max_height: f32,
+}
+
+/// Place a menu of this height inside the client. One opened from the far half
+/// of the window ends with its trigger instead of starting with it. A menu
+/// without room below moves up and can cover the trigger.
+pub fn popup(client: (f32, f32), trigger: Area, height: f32) -> Popup {
+    let (client_width, client_height) = client;
+    let width = POPUP_WIDTH.min(client_width - 2. * POPUP_MARGIN).max(0.);
+    let wanted = if trigger.left > client_width / 2. {
+        trigger.right() - width
+    } else {
+        trigger.left
+    };
+    let max_height = (client_height - POPUP_REVEAL).max(0.);
+    let height = height.min(max_height);
+    let last = |room: f32| room.max(POPUP_MARGIN);
+    Popup {
+        left: wanted.clamp(POPUP_MARGIN, last(client_width - POPUP_MARGIN - width)),
+        top: (trigger.bottom() + POPUP_GAP)
+            .clamp(POPUP_MARGIN, last(client_height - POPUP_MARGIN - height)),
+        width,
+        max_height,
     }
 }
 

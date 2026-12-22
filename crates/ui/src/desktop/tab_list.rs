@@ -1,24 +1,19 @@
-//! The searchable list of open tabs. The overflow menu and the Files sidebar
-//! each own one, so a visit to either leaves the other's filter, scroll
-//! position and rows alone. In the sidebar it also lists recent files.
-//! Focus stays in the filter or on a real row, so input methods and screen
-//! readers follow the same target as Enter.
-use super::{Action, passive_face, tab_ink};
+//! The searchable list in a header menu: open tabs, recent files or unsaved
+//! tabs. Each visit starts one with an empty filter. Focus stays in the filter
+//! or on a real row, so input methods and screen readers follow the same target
+//! as Enter.
+use super::{Action, tab_ink};
 use crate::{
     ButtonKind, Host, Palette, button,
-    controls::MenuStyle,
     field::{Event, TextField},
     files, modal, surfaces, viewport,
 };
 use gpui::{
-    AnyElement, Context, Div, Entity, FocusHandle, KeyDownEvent, KeyUpEvent, MouseDownEvent,
-    Pixels, Role, ScrollEvent, ScrollStrategy, Size, Subscription, UniformListScrollHandle, Window,
-    canvas, div, prelude::*, px, uniform_list,
+    AnyElement, Context, Entity, FocusHandle, KeyDownEvent, KeyUpEvent, MouseDownEvent, Pixels,
+    Role, ScrollEvent, ScrollStrategy, Size, Subscription, UniformListScrollHandle, Window, canvas,
+    div, prelude::*, px, uniform_list,
 };
-use pell_design::{
-    CONTROL_HEIGHT,
-    appearance::{BorderPolicy, BorderRole, SurfaceRole},
-};
+use pell_design::CONTROL_HEIGHT;
 use pell_views::{
     operations::OpenId,
     presentation::{
@@ -41,32 +36,20 @@ const FILTER_BYTES: usize = 256;
 const ROW: f32 = CONTROL_HEIGHT;
 /// The least a short window shows. The whole menu scrolls beyond this.
 const MIN_ROWS: f32 = 2.;
-/// Space between rows in the sidebar.
-const ROW_GAP: f32 = 2.;
-const FILTER_HEIGHT: f32 = 30.;
-const FILTER_RADIUS: f32 = 7.;
-const FILTER_TEXT: f32 = 26.;
 /// The most of a row its folder can take, so the name always has more room.
 const LOCATION_SHARE: f32 = 0.35;
 
-/// Where a list is showing.
+/// What a menu lists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Surface {
-    Menu,
-    Sidebar,
-}
-
-/// What the sidebar lists. A menu lists only the open tabs.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Section {
-    #[default]
     Tabs,
     Recent,
     Unsaved,
 }
 
 impl Section {
-    pub(crate) const ALL: [Self; 3] = [Self::Tabs, Self::Recent, Self::Unsaved];
+    #[cfg(test)]
+    pub(super) const ALL: [Self; 3] = [Self::Tabs, Self::Recent, Self::Unsaved];
 
     pub(crate) fn label(self) -> &'static str {
         match self {
@@ -76,11 +59,10 @@ impl Section {
         }
     }
 
-    /// The shorter text on the sidebar's buttons. The full label names them.
-    pub(crate) fn caption(self) -> &'static str {
+    fn filter(self) -> &'static str {
         match self {
-            Self::Unsaved => text::UNSAVED,
-            Self::Tabs | Self::Recent => self.label(),
+            Self::Recent => text::FILTER_FILES,
+            Self::Tabs | Self::Unsaved => text::FILTER_TABS,
         }
     }
 
@@ -102,8 +84,8 @@ enum Choice {
 }
 
 /// Row slots are never reused in a window, so a press cannot land on a later
-/// row or in another list. They count down to stay clear of a menu's own rows
-/// and the sidebar's controls, which count up.
+/// row or in another list. They count down to stay clear of a menu's own rows,
+/// which count up.
 pub(super) struct Slots(usize);
 
 impl Default for Slots {
@@ -120,39 +102,7 @@ impl Slots {
     }
 }
 
-#[derive(Default)]
-pub(super) struct Lists {
-    menu: Option<TabList>,
-    sidebar: Option<TabList>,
-}
-
-impl Lists {
-    fn slot(&mut self, surface: Surface) -> &mut Option<TabList> {
-        match surface {
-            Surface::Menu => &mut self.menu,
-            Surface::Sidebar => &mut self.sidebar,
-        }
-    }
-
-    fn get(&self, surface: Surface) -> Option<&TabList> {
-        match surface {
-            Surface::Menu => self.menu.as_ref(),
-            Surface::Sidebar => self.sidebar.as_ref(),
-        }
-    }
-
-    #[cfg(windows)]
-    fn iter(&self) -> impl Iterator<Item = &TabList> {
-        self.menu.iter().chain(&self.sidebar)
-    }
-
-    fn iter_mut(&mut self) -> impl Iterator<Item = &mut TabList> {
-        self.menu.iter_mut().chain(&mut self.sidebar)
-    }
-}
-
-struct TabList {
-    surface: Surface,
+pub(super) struct TabList {
     section: Section,
     tabs: OpenTabs,
     recent: RecentFiles,
@@ -160,8 +110,7 @@ struct TabList {
     seen: OpenState,
     field: Entity<TextField>,
     targets: HashMap<Choice, Target>,
-    /// Each section keeps its own place.
-    scroll: [UniformListScrollHandle; Section::ALL.len()],
+    scroll: UniformListScrollHandle,
     extent: Extent,
     enter: EnterPress,
     hint: hint::KeyHint,
@@ -186,7 +135,7 @@ impl Extent {
 
 /// Enter in the filter acts on release, so its repeats cannot reach the note.
 /// Losing focus or pressing the pointer cancels it, even if focus returns. So
-/// does a new epoch, such as a dock becoming a sheet while the key is held.
+/// does a new epoch, such as another menu page opening while the key is held.
 #[derive(Default)]
 struct EnterPress(Option<(u64, Choice)>);
 
@@ -199,8 +148,8 @@ impl EnterPress {
         self.0 = target.map(|choice| (epoch, choice));
     }
 
-    /// Take the press. It counts only if Enter still means the same row on the
-    /// surface where it began.
+    /// Take the press. It counts only if Enter still means the same row in the
+    /// menu where it began.
     fn release(&mut self, epoch: u64, target: Option<Choice>) -> Option<Choice> {
         let (began, choice) = self.0.take()?;
         (began == epoch && target.as_ref() == Some(&choice)).then_some(choice)
@@ -215,12 +164,7 @@ struct Target {
 /// Whether a press belongs to one of these rows. Presses elsewhere, such as
 /// on a decision above the list, must survive a change to its rows.
 fn names_row(target: modal::Target, mut slots: impl Iterator<Item = usize>) -> bool {
-    match target {
-        modal::Target::Desktop(_, slot) | modal::Target::Sidebar(_, slot) => {
-            slots.any(|row| row == slot)
-        }
-        _ => false,
-    }
+    matches!(target, modal::Target::Desktop(_, slot) if slots.any(|row| row == slot))
 }
 
 impl TabList {
@@ -240,7 +184,7 @@ impl TabList {
                 self.tabs.replace(items, active)
             }
         });
-        let files = self.surface == Surface::Sidebar && self.recent.replace(recent);
+        let files = self.recent.replace(recent);
         if !tabs && !files {
             return false;
         }
@@ -262,10 +206,6 @@ impl TabList {
             self.reveal(&choice);
         }
         true
-    }
-
-    fn scroll(&self) -> &UniformListScrollHandle {
-        &self.scroll[self.section as usize]
     }
 
     fn count(&self) -> usize {
@@ -304,13 +244,13 @@ impl TabList {
 
     fn reveal(&self, choice: &Choice) {
         if let Some(row) = self.position(choice) {
-            self.scroll().scroll_to_item(row, ScrollStrategy::Nearest);
+            self.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
         }
     }
 
     fn reveal_lead(&self, strategy: ScrollStrategy) {
         if let Some(lead) = self.lead() {
-            self.scroll().scroll_to_item(lead, strategy);
+            self.scroll.scroll_to_item(lead, strategy);
         }
     }
 
@@ -319,12 +259,6 @@ impl TabList {
         self.tabs.set_query(query);
         self.recent.set_query(query);
         self.reveal_lead(ScrollStrategy::Nearest);
-    }
-
-    fn set_section(&mut self, section: Section) {
-        self.disarm();
-        self.section = section;
-        self.tabs.set_unsaved_only(section == Section::Unsaved);
     }
 
     /// The row holding focus, even when it is out of view or filtered away.
@@ -348,111 +282,28 @@ impl TabList {
     }
 }
 
-/// Focus order around a list. The filter comes first, then any controls above
-/// the rows, the rows, and the controls below them.
-#[derive(Clone, Copy)]
-struct Order {
-    before: usize,
-    rows: usize,
-    after: usize,
-    lead: usize,
-    /// A menu or sheet keeps Tab inside. A dock lets it continue to the text.
-    modal: bool,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stop {
     Filter,
-    Control(usize),
     Row(usize),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Step {
-    To(Stop),
-    /// Let the window move focus past the list.
-    Leave,
-    /// The key belongs to the focused control or the caret.
-    Ignore,
-}
-
-impl Order {
-    fn count(self) -> usize {
-        1 + self.before + self.rows + self.after
-    }
-
-    fn index(self, stop: Stop) -> usize {
-        match stop {
-            Stop::Filter => 0,
-            Stop::Control(i) if i < self.before => 1 + i,
-            Stop::Control(i) => 1 + i + self.rows,
-            Stop::Row(i) => 1 + self.before + i,
-        }
-    }
-
-    fn stop(self, index: usize) -> Stop {
-        if index == 0 {
-            Stop::Filter
-        } else if index <= self.before {
-            Stop::Control(index - 1)
-        } else if index <= self.before + self.rows {
-            Stop::Row(index - 1 - self.before)
-        } else {
-            Stop::Control(index - 1 - self.rows)
-        }
-    }
-
-    /// Arrows visit every stop and stay in the list. Tab treats the rows as one
-    /// stop. Home and End belong to the caret while the filter has focus.
-    fn step(self, at: Stop, key: &str, shift: bool) -> Step {
-        let count = self.count();
-        let index = self.index(at);
-        let forward = |index: usize| self.stop((index + 1) % count);
-        let back = |index: usize| self.stop((index + count - 1) % count);
-        let lead = Stop::Row(self.lead);
-        let last_row = self.before + self.rows;
-        Step::To(match (key, at) {
-            ("down", Stop::Filter) if self.rows > 0 => lead,
-            ("down", _) => forward(index),
-            ("up", _) => back(index),
-            ("tab", _) => {
-                // Cross the rows from either side in one step.
-                let edge = match at {
-                    Stop::Row(_) if shift => 1 + self.before,
-                    Stop::Row(_) => last_row,
-                    _ => index,
-                };
-                let leaving = if shift { edge == 0 } else { edge + 1 == count };
-                if leaving && !self.modal {
-                    return Step::Leave;
-                }
-                match if shift { back(edge) } else { forward(edge) } {
-                    Stop::Row(_) => lead,
-                    stop => stop,
-                }
-            }
-            ("home" | "end", Stop::Filter) => return Step::Ignore,
-            ("home", Stop::Row(_)) => Stop::Row(0),
-            ("end", Stop::Row(_)) => Stop::Row(self.rows - 1),
-            ("home", _) => self.stop(0),
-            ("end", _) => self.stop(count - 1),
-            _ => return Step::Ignore,
-        })
-    }
-}
-
-/// Controls beside a list in focus order, with how many precede the rows.
-pub(crate) struct Around {
-    pub controls: Vec<FocusHandle>,
-    pub before: usize,
-    pub modal: bool,
-}
-
-/// Whether lost focus belongs to the list's filter. A menu or sheet showing the
-/// list keeps focus inside. A dock only recovers a row that had focus and
-/// scrolled away, while its filter can still take over.
-fn takes_lost_focus(modal: bool, lost_row: bool, filter_rendered: bool) -> bool {
-    modal || (lost_row && filter_rendered)
+/// Where a key moves focus. The menu keeps it in the filter and the rows, and
+/// Tab treats the rows as one stop. Nothing for a key that belongs to the
+/// caret or the focused row.
+fn step(at: Stop, key: &str, rows: usize, lead: usize) -> Option<Stop> {
+    let last = rows.checked_sub(1);
+    Some(match (key, at) {
+        ("down" | "tab", Stop::Filter) => last.map_or(Stop::Filter, |_| Stop::Row(lead)),
+        ("up", Stop::Filter) => last.map_or(Stop::Filter, Stop::Row),
+        ("tab", Stop::Row(_)) => Stop::Filter,
+        ("down", Stop::Row(row)) if Some(row) == last => Stop::Filter,
+        ("down", Stop::Row(row)) => Stop::Row(row + 1),
+        ("up", Stop::Row(row)) => row.checked_sub(1).map_or(Stop::Filter, Stop::Row),
+        ("home", Stop::Row(_)) => Stop::Row(0),
+        ("end", Stop::Row(_)) => last.map_or(Stop::Filter, Stop::Row),
+        _ => return None,
+    })
 }
 
 /// Fit whole rows when possible, then scroll within the room that is left.
@@ -461,17 +312,13 @@ fn list_height(rows: usize, room: f32) -> f32 {
 }
 
 impl Host {
-    /// Start a list with an empty filter and return the filter's focus. A list
-    /// that is already mounted keeps its field, query and place.
-    pub(crate) fn mount_tab_list(
+    /// Start a list with an empty filter and return the filter's focus.
+    pub(super) fn mount_tab_list(
         &mut self,
-        surface: Surface,
+        section: Section,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> FocusHandle {
-        if let Some(list) = self.tabs.lists.get(surface) {
-            return list.focus(cx);
-        }
         let model = Field::new("", FILTER_BYTES).expect("empty tab filter");
         let field = cx.new(|cx| TextField::new(model, window, cx));
         cx.subscribe_in(&field, window, Self::tab_filter_event)
@@ -479,51 +326,46 @@ impl Host {
         let focus = field.read(cx).focus().clone();
         let blur = cx.on_blur(&focus, window, |host, _, _| host.disarm_tab_filter());
         let mut list = TabList {
-            surface,
-            section: Section::default(),
+            section,
             tabs: OpenTabs::default(),
             recent: RecentFiles::default(),
             active: None,
             seen: OpenState::default(),
             field,
             targets: HashMap::new(),
-            scroll: std::array::from_fn(|_| UniformListScrollHandle::new()),
+            scroll: UniformListScrollHandle::new(),
             extent: Extent::default(),
             enter: EnterPress::default(),
             hint: hint::KeyHint::default(),
             _blur: blur,
         };
+        list.tabs.set_unsaved_only(section == Section::Unsaved);
         let tabs = &mut self.tabs;
         list.sync(&self.sessions, &tabs.recent, &mut tabs.slots, cx);
         list.reveal_lead(ScrollStrategy::Center);
-        *tabs.lists.slot(surface) = Some(list);
+        tabs.list = Some(list);
         focus
     }
 
     /// Drop the menu's list and end any input its filter still holds.
     pub(super) fn retire_menu_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(list) = self.tabs.lists.slot(Surface::Menu).take() {
+        if let Some(list) = self.tabs.list.take() {
             list.field.update(cx, |field, cx| field.retire(window, cx));
         }
     }
 
-    /// Follow a finished Open or save while an overflow menu is showing.
+    /// Follow a finished Open or save while a menu shows a list.
     pub(crate) fn refresh_tab_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.follow_tab_list(Surface::Menu, window, cx) {
+        if self.follow_tab_list(window, cx) {
             cx.notify();
         }
     }
 
-    /// Bring a list up to date. A focused row that leaves the list hands its
+    /// Bring the list up to date. A focused row that leaves the list hands its
     /// focus to the filter before the next frame.
-    pub(crate) fn follow_tab_list(
-        &mut self,
-        surface: Surface,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
+    fn follow_tab_list(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let tabs = &mut self.tabs;
-        let Some(list) = tabs.lists.slot(surface).as_mut() else {
+        let Some(list) = &mut tabs.list else {
             return false;
         };
         let focused = list.focused(window).cloned();
@@ -549,96 +391,37 @@ impl Host {
 
     /// Keep a focused row in full view when the rows' space or scale changes.
     /// This runs before the rows are placed, so it takes effect in that frame.
-    fn resize_tab_list(&mut self, surface: Surface, size: Size<Pixels>, window: &Window) {
-        if let Some(list) = self.tabs.lists.slot(surface)
+    fn resize_tab_list(&mut self, size: Size<Pixels>, window: &Window) {
+        if let Some(list) = &mut self.tabs.list
             && list.extent.changed(size, window.scale_factor())
             && let Some(row) = list.focused_row(window)
         {
-            list.scroll().scroll_to_item(row, ScrollStrategy::Nearest);
+            list.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
         }
     }
 
-    /// The filter, when it should take over focus that left the tree.
-    pub(crate) fn tab_list_fallback(&self, window: &Window, cx: &gpui::App) -> Option<FocusHandle> {
-        [Surface::Menu, Surface::Sidebar]
-            .into_iter()
-            .find_map(|surface| {
-                let list = self.tabs.lists.get(surface)?;
-                let modal = match surface {
-                    Surface::Menu => true,
-                    Surface::Sidebar => self.sheet_open(),
-                };
-                let sidebar = surface == Surface::Sidebar;
-                // A save disables New and Open while one may have focus.
-                let lost = list.focused(window).is_some()
-                    || (sidebar && self.sidebar_control_focused(window));
-                let filter = list.focus(cx);
-                takes_lost_focus(modal, lost, filter.is_rendered(window)).then_some(filter)
-            })
+    /// The filter takes over focus that left the menu, such as from a row that
+    /// scrolled away.
+    pub(crate) fn tab_list_fallback(&self, cx: &gpui::App) -> Option<FocusHandle> {
+        self.tabs.list.as_ref().map(|list| list.focus(cx))
     }
 
     #[cfg(windows)]
     pub(crate) fn tab_filter_focused(&self, window: &Window, cx: &gpui::App) -> bool {
-        self.tabs
-            .lists
-            .iter()
-            .any(|list| list.focus(cx).is_focused(window))
+        let list = self.tabs.list.as_ref();
+        list.is_some_and(|list| list.focus(cx).is_focused(window))
     }
 
     #[cfg(windows)]
     pub(crate) fn tab_row_focused(&self, window: &Window) -> bool {
-        self.tabs
-            .lists
-            .iter()
-            .any(|list| list.focused(window).is_some())
-    }
-
-    /// Whether the sidebar's filter or one of its rows is this target.
-    pub(crate) fn sidebar_list_owns(&self, focus: &FocusHandle, cx: &gpui::App) -> bool {
-        self.tabs.lists.sidebar.as_ref().is_some_and(|list| {
-            list.field.read(cx).focus() == focus
-                || list.targets.values().any(|row| row.focus == *focus)
-        })
-    }
-
-    pub(crate) fn sidebar_section(&self) -> Section {
-        let list = self.tabs.lists.sidebar.as_ref();
-        list.map_or_else(Section::default, |list| list.section)
-    }
-
-    pub(crate) fn set_sidebar_section(&mut self, section: Section) {
-        if let Some(list) = &mut self.tabs.lists.sidebar {
-            list.set_section(section);
-        }
-    }
-
-    /// Empty the sidebar's filter. Return false when there was nothing to clear.
-    pub(crate) fn clear_sidebar_filter(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let Some(list) = &self.tabs.lists.sidebar else {
-            return false;
-        };
-        let filled = !list.field.read(cx).blank();
-        if filled {
-            list.field.update(cx, |field, cx| field.clear(window, cx));
-        }
-        filled
+        let list = self.tabs.list.as_ref();
+        list.is_some_and(|list| list.focused(window).is_some())
     }
 
     /// Forget a held Enter when focus, the pointer or the window interrupts it.
     pub(crate) fn disarm_tab_filter(&mut self) {
-        for list in self.tabs.lists.iter_mut() {
+        if let Some(list) = &mut self.tabs.list {
             list.disarm();
-        }
-    }
-
-    fn list_epoch(&self, surface: Surface) -> u64 {
-        match surface {
-            Surface::Menu => self.tabs.epoch,
-            Surface::Sidebar => self.sidebar.epoch(),
         }
     }
 
@@ -649,13 +432,8 @@ impl Host {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let epochs = [Surface::Menu, Surface::Sidebar].map(|surface| self.list_epoch(surface));
-        let Some(list) = self
-            .tabs
-            .lists
-            .iter_mut()
-            .find(|list| list.field == *emitter)
-        else {
+        let tabs = &mut self.tabs;
+        let Some(list) = tabs.list.as_mut().filter(|list| list.field == *emitter) else {
             return;
         };
         match event {
@@ -667,16 +445,15 @@ impl Host {
             }
             Event::Submit(_) => {
                 let target = list.enter_target(cx);
-                list.enter.press(epochs[list.surface as usize], target);
+                list.enter.press(tabs.epoch, target);
             }
-            // The surface handles Escape before the field sees it.
+            // The menu handles Escape before the field sees it.
             Event::Escape => {}
         }
     }
 
-    pub(crate) fn tab_list_key_up(
+    pub(super) fn tab_list_key_up(
         &mut self,
-        surface: Surface,
         event: &KeyUpEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -684,51 +461,41 @@ impl Host {
         if event.keystroke.key != "enter" {
             return;
         }
-        let epoch = self.list_epoch(surface);
-        let Some(list) = self.tabs.lists.slot(surface).as_mut() else {
+        let epoch = self.tabs.epoch;
+        let Some(list) = &mut self.tabs.list else {
             return;
         };
         let ready = window.is_window_active() && list.focus(cx).is_focused(window);
         let target = list.enter_target(cx).filter(|_| ready);
         if let Some(choice) = list.enter.release(epoch, target) {
             cx.stop_propagation();
-            self.choose_row(surface, choice, window, cx);
+            self.choose_row(choice, window, cx);
         }
     }
 
-    fn choose_row(
-        &mut self,
-        surface: Surface,
-        choice: Choice,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn choose_row(&mut self, choice: Choice, window: &mut Window, cx: &mut Context<Self>) {
         let action = match choice {
             Choice::Tab(id) if self.sessions.position(id).is_some() => Action::Switch(id),
             Choice::Tab(_) => {
-                self.follow_tab_list(surface, window, cx);
+                self.follow_tab_list(window, cx);
                 cx.notify();
                 return;
             }
             Choice::File(path) => Action::Open(path.to_path_buf()),
         };
-        if surface == Surface::Sidebar {
-            self.leave_sheet(window, cx);
-        }
         self.activate_desktop(action, window, cx);
     }
 
     /// Leave every key to the input method while it composes in the filter.
     /// Every key pressed in a list comes here first, so this also ends a hint.
-    pub(crate) fn tab_filter_composing(
+    pub(super) fn tab_filter_composing(
         &mut self,
-        surface: Surface,
         event: &KeyDownEvent,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> bool {
         self.cancel_key_hints(cx);
-        let Some(list) = self.tabs.lists.slot(surface).as_mut() else {
+        let Some(list) = &mut self.tabs.list else {
             return false;
         };
         if !event.is_held {
@@ -738,11 +505,9 @@ impl Host {
         field.focus().is_focused(window) && field.composing()
     }
 
-    /// Move between the filter, rows and surrounding controls.
-    pub(crate) fn tab_list_key(
+    /// Move between the filter and the rows.
+    pub(super) fn tab_list_key(
         &mut self,
-        surface: Surface,
-        around: &Around,
         event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -752,90 +517,66 @@ impl Host {
         if m.control || m.alt || m.platform {
             return;
         }
-        let Some(list) = self.tabs.lists.get(surface) else {
+        let Some(list) = &self.tabs.list else {
             return;
         };
-        let order = Order {
-            before: around.before,
-            rows: list.count(),
-            after: around.controls.len() - around.before,
-            lead: list.lead().unwrap_or_default(),
-            modal: around.modal,
-        };
-        let at = if let Some(row) = list.focused_row(window) {
-            Stop::Row(row)
-        } else {
-            around
-                .controls
-                .iter()
-                .position(|focus| focus.is_focused(window))
-                .map_or(Stop::Filter, Stop::Control)
-        };
-        let Step::To(next) = order.step(at, &key.key, m.shift) else {
+        let at = list.focused_row(window).map_or(Stop::Filter, Stop::Row);
+        let lead = list.lead().unwrap_or_default();
+        let Some(next) = step(at, &key.key, list.count(), lead) else {
             return;
         };
         let (focus, row) = match next {
-            Stop::Control(i) => (around.controls[i].clone(), None),
             Stop::Filter => (list.focus(cx), None),
             Stop::Row(i) => {
                 let Some(choice) = list.choice(i) else {
                     return;
                 };
                 // The row must be in the next frame to keep its focus.
-                list.scroll().scroll_to_item(i, ScrollStrategy::Nearest);
+                list.scroll.scroll_to_item(i, ScrollStrategy::Nearest);
                 (list.targets[&choice].focus.clone(), Some(choice))
             }
         };
         self.tab_navigation = true;
         window.focus(&focus, cx);
         if let Some(choice) = row {
-            self.arm_key_hint(surface, choice, &focus, window, cx);
+            self.arm_key_hint(choice, &focus, window, cx);
         }
         cx.notify();
         window.prevent_default();
         cx.stop_propagation();
     }
 
-    /// The overflow menu's filter, rows and count within its spare height.
-    pub(super) fn overflow_list(
+    /// The menu's filter, its rows within the spare height, and a spoken result
+    /// count.
+    pub(super) fn menu_list(
         &self,
         room: f32,
         p: Palette,
         cx: &Context<Self>,
     ) -> Option<[AnyElement; 3]> {
-        let list = self.tabs.lists.get(Surface::Menu)?;
-        let height = list_height(list.count(), room - CONTROL_HEIGHT);
-        let [filter, rows, status] = self.tab_list_body(Surface::Menu, true, p, cx)?;
-        let rows = div().flex_none().w_full().h(px(height)).child(rows);
-        Some([filter, rows.into_any_element(), status])
-    }
-
-    /// The filter, rows that fill their parent, and a spoken result count.
-    /// Without live input they only paint, for use behind a menu or decision.
-    pub(crate) fn tab_list_body(
-        &self,
-        surface: Surface,
-        live: bool,
-        p: Palette,
-        cx: &Context<Self>,
-    ) -> Option<[AnyElement; 3]> {
-        let list = self.tabs.lists.get(surface)?;
-        let sidebar = surface == Surface::Sidebar;
+        let list = self.tabs.list.as_ref()?;
         let blank = list.field.read(cx).blank();
         let count = list.count();
-        let label = if sidebar {
-            text::FILTER_FILES
-        } else {
-            text::FILTER_TABS
-        };
-        let filter = if live {
-            let id = "open-tabs-filter";
-            let field = TextField::element(&list.field, id, label, p, self.tab_navigation, cx);
-            filter_face(field, sidebar, blank, label, p).into_any_element()
-        } else {
-            let field = TextField::paint_only(&list.field, p, cx);
-            filter_face(field, sidebar, blank, label, p).into_any_element()
-        };
+        let height = list_height(count, room - CONTROL_HEIGHT);
+        let label = list.section.filter();
+        let id = "open-tabs-filter";
+        let filter = TextField::element(&list.field, id, label, p, self.tab_navigation, cx)
+            .children(blank.then(|| {
+                div()
+                    .absolute()
+                    .left(px(10.))
+                    .right(px(8.))
+                    .top_0()
+                    .bottom_0()
+                    .flex()
+                    .items_center()
+                    .text_color(gpui::rgb(p.quiet))
+                    .child(
+                        div()
+                            .truncate()
+                            .child(gpui::Text::new_inaccessible(label.into())),
+                    )
+            }));
         // Listen on the window because controls hide presses from the surface.
         let host = cx.weak_entity();
         let presses = canvas(
@@ -860,7 +601,7 @@ impl Host {
         let extent = canvas(
             move |bounds, window, cx| {
                 let _ = host.update(cx, |host, _| {
-                    host.resize_tab_list(surface, bounds.size, window);
+                    host.resize_tab_list(bounds.size, window);
                 });
             },
             |_, (), _, _| (),
@@ -871,27 +612,24 @@ impl Host {
             "open-tab-rows",
             count,
             cx.processor(move |host, range: Range<usize>, window, cx| {
-                host.tab_list_rows(surface, live, range, p, window, cx)
+                host.tab_list_rows(range, p, window, cx)
             }),
         )
-        .track_scroll(list.scroll())
+        .track_scroll(&list.scroll)
         .size_full();
-        let rule = sidebar
-            .then(|| p.theme.border(BorderRole::Divider))
-            .flatten();
-        let cue = viewport::list_cue(p, list.scroll(), rule);
+        let cue = viewport::list_cue(p, &list.scroll);
         let rows = div()
             .id("open-tab-list")
             .relative()
-            .size_full()
-            .when(live, |el| {
-                el.role(Role::ListBox)
-                    .aria_label(list.section.label())
-                    .aria_size_of_set(count)
-                    .child(presses)
-                    // Measure before the rows below take their scroll position.
-                    .child(extent)
-            })
+            .flex_none()
+            .w_full()
+            .h(px(height))
+            .role(Role::ListBox)
+            .aria_label(list.section.label())
+            .aria_size_of_set(count)
+            .child(presses)
+            // Measure before the rows below take their scroll position.
+            .child(extent)
             .child(rows)
             .child(cue);
         let empty = (count == 0).then(|| list.section.empty(!blank));
@@ -902,47 +640,37 @@ impl Host {
         };
         let status = div()
             .id("open-tab-count")
-            .when(live, |el| {
-                el.role(Role::Status)
-                    .aria_label(announcement)
-                    .a11y_synthetic_children(|b| {
-                        b.parent_node().set_live(gpui::accesskit::Live::Polite)
-                    })
-            })
+            .role(Role::Status)
+            .aria_label(announcement)
+            .a11y_synthetic_children(|b| b.parent_node().set_live(gpui::accesskit::Live::Polite))
             .flex_none()
             .when_some(empty, |el, empty| {
                 el.p_2()
                     .text_color(gpui::rgb(p.quiet))
                     .child(gpui::Text::new_inaccessible(empty.into()))
             });
-        Some([filter, rows.into_any_element(), status.into_any_element()])
+        Some([
+            filter.into_any_element(),
+            rows.into_any_element(),
+            status.into_any_element(),
+        ])
     }
 
     /// Build only the rows the list asks for.
     fn tab_list_rows(
         &self,
-        surface: Surface,
-        live: bool,
         range: Range<usize>,
         p: Palette,
         window: &Window,
         cx: &Context<Self>,
     ) -> Vec<AnyElement> {
-        let Some(list) = self.tabs.lists.get(surface) else {
+        let Some(list) = &self.tabs.list else {
             return Vec::new();
         };
-        let sidebar = surface == Surface::Sidebar;
-        let height = if sidebar {
-            let style = MenuStyle::new(p, pell_platform::primary_pointer(window));
-            f32::from(style.row_height)
-        } else {
-            ROW
-        };
-        let filtering = live && list.focus(cx).is_focused(window);
-        let epoch = self.list_epoch(surface);
+        let filtering = list.focus(cx).is_focused(window);
+        let epoch = self.tabs.epoch;
         // After any pointer input, only the pointer's own hint can show.
-        let keyboard = live && window.is_window_active() && window.last_input_was_keyboard();
-        let pitch = height + if sidebar { ROW_GAP } else { 0. };
+        let keyboard = window.is_window_active() && window.last_input_was_keyboard();
         let depth = self.chrome(window).depth;
         list.hint.clear_pages();
         range
@@ -973,7 +701,7 @@ impl Host {
                         }
                     }
                 };
-                let kind = if row.active && !sidebar {
+                let kind = if row.active {
                     ButtonKind::Selected
                 } else {
                     ButtonKind::Quiet
@@ -983,56 +711,41 @@ impl Host {
                     && target.focus.is_focused(window))
                 .then(|| hint::row_hint(&self.sessions, &self.tabs.recent, &choice))
                 .flatten()
-                .map(|text| hint::key_hint(p, &list.hint, height, depth, text));
+                .map(|text| hint::key_hint(p, &list.hint, ROW, depth, text));
                 let lead = filtering && !row.active && list.lead() == Some(index);
                 let id = ("open-tab", target.slot);
                 let face = button(self.tab_navigation, cx, p, id, text::OPEN_TABS, kind)
                     .justify_start()
                     .w_full()
-                    .min_h(px(height))
-                    .h(px(height))
+                    .h(px(ROW))
                     .whitespace_nowrap()
                     // Show which row Enter will choose from the filter.
                     .when(lead, |el| {
                         el.bg(surfaces::color(p.theme.control(kind).hover))
                     })
-                    // The sidebar shows the active tab as the header does.
-                    .when(sidebar && row.active, |el| {
-                        surfaces::paint(el, surfaces::recipe(p, SurfaceRole::SelectedTab))
-                            .text_color(gpui::rgb(tab_ink(p, true)))
-                    });
-                let row = if live {
-                    let face = face
-                        .role(Role::ListBoxOption)
-                        .aria_label(row.label.clone())
-                        .when_some(row.path.clone(), |el, path| el.aria_description(path))
-                        .aria_selected(row.active)
-                        .aria_position_in_set(index);
-                    let target_id = match surface {
-                        Surface::Menu => modal::Target::Desktop(epoch, target.slot),
-                        Surface::Sidebar => modal::Target::Sidebar(epoch, target.slot),
-                    };
-                    let (host, hinted) = (cx.weak_entity(), choice.clone());
-                    let face = face.tooltip(move |_, cx| {
-                        let (host, choice) = (host.clone(), hinted.clone());
-                        cx.new(|_| hint::RowHint { host, choice }).into()
-                    });
-                    self.guarded_action(
-                        row.fill(face, p),
-                        target_id,
-                        &target.focus,
-                        cx,
-                        move |host, window, cx| {
-                            host.choose_row(surface, choice.clone(), window, cx);
-                        },
-                    )
-                } else {
-                    row.fill(passive_face(face), p)
-                };
+                    .role(Role::ListBoxOption)
+                    .aria_label(row.label.clone())
+                    .when_some(row.path.clone(), |el, path| el.aria_description(path))
+                    .aria_selected(row.active)
+                    .aria_position_in_set(index);
+                let (host, hinted) = (cx.weak_entity(), choice.clone());
+                let face = face.tooltip(move |_, cx| {
+                    let (host, choice) = (host.clone(), hinted.clone());
+                    cx.new(|_| hint::RowHint { host, choice }).into()
+                });
+                let row = self.guarded_action(
+                    row.fill(face, p),
+                    modal::Target::Desktop(epoch, target.slot),
+                    &target.focus,
+                    cx,
+                    move |host, window, cx| {
+                        host.choose_row(choice.clone(), window, cx);
+                    },
+                );
                 let row = div()
                     .relative()
                     .w_full()
-                    .h(px(pitch))
+                    .h(px(ROW))
                     .child(row)
                     .children(hint);
                 Some(row.into_any_element())
@@ -1082,175 +795,44 @@ impl RowFace {
     }
 }
 
-/// Add the hint, and in the sidebar the quieter borderless face.
-fn filter_face<E: Styled + ParentElement>(
-    field: E,
-    sidebar: bool,
-    blank: bool,
-    label: &'static str,
-    p: Palette,
-) -> E {
-    let start = if sidebar { FILTER_TEXT } else { 8. };
-    let overlay = |left: f32| -> Div {
-        div()
-            .absolute()
-            .left(px(left))
-            .top_0()
-            .bottom_0()
-            .flex()
-            .items_center()
-            .text_color(gpui::rgb(p.quiet))
-    };
-    let field = if sidebar {
-        // High contrast keeps the field's edge. Otherwise a wash marks it.
-        let field = if p.theme.borders == BorderPolicy::HighContrast {
-            field
-        } else {
-            field
-                .shadow(Vec::new())
-                .bg(surfaces::color(p.theme.control(ButtonKind::Quiet).hover))
-        };
-        field
-            .h(px(FILTER_HEIGHT))
-            .rounded(px(FILTER_RADIUS))
-            .pl(px(FILTER_TEXT))
-            .child(overlay(7.).child(files::filter_icon(p.quiet)))
-    } else {
-        field
-    };
-    field.children(blank.then(|| {
-        overlay(start + 2.).right(px(8.)).child(
-            div()
-                .truncate()
-                .child(gpui::Text::new_inaccessible(label.into())),
-        )
-    }))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    use Step::{Ignore, Leave, To};
-    use Stop::{Control, Filter, Row};
-
-    const DOCK: Order = Order {
-        before: 3,
-        rows: 3,
-        after: 2,
-        lead: 1,
-        modal: false,
-    };
-    const SHEET: Order = Order {
-        modal: true,
-        ..DOCK
-    };
+    use Stop::{Filter, Row};
 
     #[test]
-    fn arrows_visit_every_stop_and_stay_in_the_list() {
-        for order in [DOCK, SHEET] {
-            assert_eq!(order.step(Filter, "down", false), To(Row(1)));
-            let mut at = Filter;
-            let mut seen = Vec::new();
-            for _ in 0..order.count() {
-                let To(next) = order.step(at, "up", false) else {
-                    panic!("previous stop")
-                };
-                assert_eq!(order.stop(order.index(next)), next);
-                at = next;
-                seen.push(at);
-            }
-            assert_eq!(
-                seen,
-                [
-                    Control(4),
-                    Control(3),
-                    Row(2),
-                    Row(1),
-                    Row(0),
-                    Control(2),
-                    Control(1),
-                    Control(0),
-                    Filter,
-                ]
-            );
-            assert_eq!(order.step(Control(4), "down", false), To(Filter));
+    fn arrows_visit_every_stop_and_stay_in_the_menu() {
+        let step = |at, key| step(at, key, 3, 1);
+        assert_eq!(step(Filter, "down"), Some(Row(1)));
+        let mut at = Filter;
+        for expected in [Row(2), Row(1), Row(0), Filter] {
+            at = step(at, "up").expect("previous stop");
+            assert_eq!(at, expected);
         }
+        assert_eq!(step(Row(1), "down"), Some(Row(2)));
+        assert_eq!(step(Row(2), "down"), Some(Filter));
     }
 
     #[test]
     fn tab_crosses_the_rows_in_one_step_and_home_leaves_the_caret_alone() {
-        let step = |at, key, shift| DOCK.step(at, key, shift);
-        assert_eq!(step(Filter, "tab", false), To(Control(0)));
-        assert_eq!(step(Control(2), "tab", false), To(Row(1)));
+        let step = |at, key| step(at, key, 3, 1);
+        assert_eq!(step(Filter, "tab"), Some(Row(1)));
         for row in 0..3 {
-            assert_eq!(step(Row(row), "tab", false), To(Control(3)));
-            assert_eq!(step(Row(row), "tab", true), To(Control(2)));
+            assert_eq!(step(Row(row), "tab"), Some(Filter));
+            assert_eq!(step(Row(row), "home"), Some(Row(0)));
+            assert_eq!(step(Row(row), "end"), Some(Row(2)));
+            assert_eq!(step(Row(row), "enter"), None);
         }
-        assert_eq!(step(Control(3), "tab", true), To(Row(1)));
         for key in ["home", "end", "left", "a", "enter"] {
-            assert_eq!(step(Filter, key, false), Ignore);
-        }
-        assert_eq!(step(Row(1), "home", false), To(Row(0)));
-        assert_eq!(step(Row(1), "end", false), To(Row(2)));
-        assert_eq!(step(Control(2), "end", false), To(Control(4)));
-    }
-
-    #[test]
-    fn tab_leaves_a_dock_for_the_document_and_stays_in_a_sheet() {
-        assert_eq!(DOCK.step(Filter, "tab", true), Leave);
-        assert_eq!(DOCK.step(Control(4), "tab", false), Leave);
-        assert_eq!(SHEET.step(Filter, "tab", true), To(Control(4)));
-        assert_eq!(SHEET.step(Control(4), "tab", false), To(Filter));
-        // The splitter follows New and Open, or the rows while a save runs.
-        let resizable = Order { after: 3, ..DOCK };
-        assert_eq!(resizable.step(Control(4), "tab", false), To(Control(5)));
-        assert_eq!(resizable.step(Control(5), "tab", true), To(Control(4)));
-        assert_eq!(resizable.step(Control(5), "tab", false), Leave);
-        let saving = Order { after: 1, ..DOCK };
-        assert_eq!(saving.step(Row(1), "tab", false), To(Control(3)));
-        assert_eq!(saving.step(Control(3), "tab", true), To(Row(1)));
-        assert_eq!(saving.step(Control(3), "tab", false), Leave);
-        // Without either, the last row still leads out.
-        let saving = Order { after: 0, ..DOCK };
-        for row in 0..3 {
-            assert_eq!(saving.step(Row(row), "tab", false), Leave);
+            assert_eq!(step(Filter, key), None);
         }
     }
 
     #[test]
-    fn an_empty_overflow_list_keeps_focus_in_the_filter() {
-        let empty = Order {
-            before: 0,
-            rows: 0,
-            after: 0,
-            lead: 0,
-            modal: true,
-        };
+    fn an_empty_list_keeps_focus_in_the_filter() {
         for key in ["down", "up", "tab"] {
-            assert_eq!(empty.step(Filter, key, false), To(Filter));
-        }
-        assert_eq!(empty.step(Filter, "tab", true), To(Filter));
-    }
-
-    #[test]
-    fn the_sidebar_filter_keeps_its_edge_only_in_high_contrast() {
-        use pell_design::appearance::{ColorScheme, Theme};
-        for scheme in [ColorScheme::Light, ColorScheme::Dark] {
-            for (borders, edged) in [
-                (BorderPolicy::Subtle, false),
-                (BorderPolicy::HighContrast, true),
-            ] {
-                let p = Palette::new(Theme {
-                    scheme,
-                    borders,
-                    ..Theme::default()
-                });
-                let field = surfaces::paint(div(), surfaces::recipe(p, SurfaceRole::Field));
-                let mut face = filter_face(field, true, false, "", p);
-                let shadows = face.style().box_shadow.as_deref().expect("paint list");
-                assert_eq!(!shadows.is_empty(), edged);
-            }
+            assert_eq!(step(Filter, key, 0, 0), Some(Filter));
         }
     }
 
@@ -1261,11 +843,11 @@ mod tests {
         let elsewhere = slots.take();
         let owns = |target| names_row(target, rows.into_iter());
         for slot in rows {
-            assert!(owns(modal::Target::Sidebar(4, slot)));
             assert!(owns(modal::Target::Desktop(9, slot)));
+            assert!(!owns(modal::Target::Sidebar(9, slot)));
         }
         // Another list, a header control and a save decision keep theirs.
-        assert!(!owns(modal::Target::Sidebar(4, elsewhere)));
+        assert!(!owns(modal::Target::Desktop(9, elsewhere)));
         assert!(!owns(modal::Target::Desktop(9, 0)));
         let scope = pell_views::operations::FileScope::Background;
         assert!(!owns(modal::Target::File(scope, "save")));
@@ -1299,30 +881,16 @@ mod tests {
     }
 
     #[test]
-    fn enter_held_on_a_recent_match_dies_when_files_changes_form() {
+    fn enter_held_on_a_recent_match_dies_with_its_menu() {
         let recent = || Choice::File(Path::new("notes.md").into());
         let mut enter = EnterPress::default();
         enter.press(4, Some(recent()));
-        // The filter keeps focus and its match while the dock becomes a sheet.
+        // Another menu page opens on the same match before the release.
         assert_eq!(enter.release(5, Some(recent())), None);
         assert_eq!(enter.release(4, Some(recent())), None);
-        // A new press in the sheet works.
+        // A new press there works.
         enter.press(5, Some(recent()));
         assert_eq!(enter.release(5, Some(recent())), Some(recent()));
-    }
-
-    #[test]
-    fn only_a_modal_list_or_a_lost_row_sends_focus_to_the_filter() {
-        // A dock without focus leaves the editor alone.
-        assert!(!takes_lost_focus(false, false, true));
-        // Its own focused row scrolled away, so the filter takes over.
-        assert!(takes_lost_focus(false, true, true));
-        // The whole surface left the window. Its filter cannot hold focus.
-        assert!(!takes_lost_focus(false, true, false));
-        // A menu or sheet keeps focus inside whatever had it before.
-        for lost_row in [false, true] {
-            assert!(takes_lost_focus(true, lost_row, true));
-        }
     }
 
     #[test]
@@ -1340,7 +908,7 @@ mod tests {
             assert!(extent.changed(next, 1.));
             assert!(!extent.changed(next, 1.));
         }
-        // Dragging the sidebar's edge does not pull the list back to it.
+        // A new width alone does not pull the list back to it.
         for width in [200., 201., 410.] {
             assert!(!extent.changed(size(width, 300.), 1.));
         }

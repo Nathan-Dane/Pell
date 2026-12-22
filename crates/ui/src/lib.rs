@@ -295,7 +295,10 @@ impl Host {
                 let focus = focus.clone();
                 self.modal_press = None;
                 window.focus(&focus, cx);
-            } else if let Some(focus) = self.tab_list_fallback(window, cx) {
+            } else if let Some(focus) = self
+                .tab_list_fallback(cx)
+                .or_else(|| self.sidebar_fallback(window, cx))
+            {
                 window.focus(&focus, cx);
             } else if let Some(panel) = &self.panel {
                 window.focus(

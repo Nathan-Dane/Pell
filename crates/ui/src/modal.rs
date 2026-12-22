@@ -6,7 +6,10 @@ use gpui::{
     Window, div, prelude::*, px,
 };
 use pell_design::appearance::{BorderRole, MENU_GROUP_GAP, SurfaceRecipe, SurfaceRole};
-use pell_views::operations::{FileMenu, FileScope};
+use pell_views::{
+    operations::{FileMenu, FileScope},
+    presentation::sidebar::RowKey,
+};
 use std::rc::Rc;
 
 pub(super) mod decision;
@@ -65,6 +68,9 @@ pub(super) enum Target {
     Sidebar(u64, usize),
     /// The Files button, bound to the form of the sidebar it would change.
     Files(u64),
+    /// A folder's row in the Files tree, by identity.
+    Folder(u64, RowKey),
+    FolderOptions(u64, RowKey),
     Gallery(u64, Key),
 }
 
@@ -85,7 +91,10 @@ impl Target {
         match self {
             Self::File(scope, _) | Self::FileMenu(scope, _, _) => host.file_scope() == scope,
             Self::Desktop(epoch, _) => host.desktop_current(epoch),
-            Self::Sidebar(epoch, _) | Self::Files(epoch) => host.sidebar_current(epoch),
+            Self::Sidebar(epoch, _)
+            | Self::Files(epoch)
+            | Self::Folder(epoch, _)
+            | Self::FolderOptions(epoch, _) => host.sidebar_current(epoch),
             Self::Gallery(serial, _) => host.patterns.as_ref().is_some_and(|g| g.serial == serial),
         }
     }
@@ -227,6 +236,28 @@ impl Host {
             }))
     }
 
+    /// Guard part of a tree row that a pointer can press. The tree around it
+    /// takes the focus and handles the keys.
+    pub(super) fn guarded_row(
+        &self,
+        part: Stateful<Div>,
+        target: Target,
+        cx: &Context<Self>,
+        activate: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        part.capture_any_mouse_down(
+            cx.listener(move |host, event: &gpui::MouseDownEvent, _, _| {
+                host.modal_press = (event.button == MouseButton::Left && target.current(host))
+                    .then_some(target.pointer());
+            }),
+        )
+        .on_click(cx.listener(move |host, event: &ClickEvent, window, cx| {
+            if target.current(host) && target.accepts(&mut host.modal_press, event, true) {
+                activate(host, window, cx);
+            }
+        }))
+    }
+
     pub(super) fn guarded_action_when(
         &self,
         button: Stateful<Div>,
@@ -342,6 +373,49 @@ fn a_sidebar_press_ends_with_the_surface_it_began_on() {
     assert!(!Target::Desktop(1, 0).accepts(&mut Some(dock.pointer()), &click, true));
     assert!(dock.accepts(&mut Some(dock.pointer()), &click, true));
     assert!(dock.pointer().target() == dock);
+}
+
+#[test]
+fn a_folder_press_belongs_to_its_entry_and_its_part_of_the_row() {
+    use pell_views::{
+        presentation::sidebar::{Move, RowKey},
+        window::browser::Browser,
+    };
+    use std::fs;
+
+    let temporary = std::env::temp_dir()
+        .canonicalize()
+        .expect("temporary folder");
+    let root = temporary.join(format!("pell-row-press-{}", std::process::id()));
+    for folder in ["first", "second"] {
+        fs::create_dir_all(root.join(folder)).expect("folder");
+    }
+    let mut browser = Browser::default();
+    let picker = browser.begin_choice();
+    assert!(browser.finish_choice(picker, Some(root.clone())));
+    while let Some(work) = browser.next_work() {
+        browser.deliver(work.run());
+    }
+    fs::remove_dir_all(&root).expect("clean up");
+    let keys: Vec<RowKey> = browser.rows(0..2).map(|row| row.target.key()).collect();
+    let [first, second] = keys[..] else {
+        panic!("two folders")
+    };
+
+    let click = ClickEvent::Mouse(Default::default());
+    let pressed = Target::Folder(1, first).pointer();
+    // The rows moved, or the sidebar changed form, before the release.
+    for other in [
+        Target::Folder(1, second),
+        Target::Folder(2, first),
+        Target::FolderOptions(1, first),
+    ] {
+        assert!(!other.accepts(&mut Some(pressed), &click, true));
+    }
+    // The same folder keeps its press while focus and rows change around it.
+    browser.move_focus(Move::Last);
+    let key = browser.row(0).expect("first folder").target.key();
+    assert!(Target::Folder(1, key).accepts(&mut Some(pressed), &click, true));
 }
 
 #[test]

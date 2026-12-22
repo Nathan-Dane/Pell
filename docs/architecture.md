@@ -21,7 +21,7 @@ Only the second path can change a file on disk.
 | --- | --- |
 | document | Revisioned content and one undo and redo history |
 | actions, mcp | Session-bound edits, file jobs and admission in Actions, an in-process edit grant in MCP |
-| storage | Bounded inspection, disk versions and checked file publication |
+| storage | Bounded inspection, folder listing, disk versions and checked file publication |
 | file-metadata | Platform-specific file metadata checks for storage |
 | navigation | Source anchors and grapheme movement |
 | settings, layout | Reserved boundaries for preferences and configurable island layout |
@@ -264,6 +264,17 @@ details again only when a document, its order or its modified state changes.
 The shell projects tab labels and tree rows from supplied data. Listing
 and filter changes invalidate previous row targets. The tree is exercised
 with fixtures and grants no filesystem access.
+
+Storage's `listing` module reads one physical folder level on request. No
+view uses it yet. Each step returns at most 256 entries in native order with
+their original names and paths. A child link is reported as a link and its
+target is never read. The caller authorizes the location, keeps it with its
+own request generation, runs the blocking calls off the input thread and
+discards late replies. Only a partial batch can continue. Completion, failure
+and cancellation close the folder, and a failure keeps the entries read so far
+without claiming the folder is complete. Expand a child with a new request, and
+only if it was reported as a folder. A listing is an observation, so check
+the path again before acting on it.
 
 A window serializes writes against other file operations. A normal save
 follows its originating OpenId across tab changes. Its receipt updates that

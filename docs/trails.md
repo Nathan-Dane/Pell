@@ -9,6 +9,7 @@ Read [AGENTS.md](../AGENTS.md) for workflow rules and
 | --- | --- |
 | Wrong tab, heading, or startup file | [Window and tabs](#window-and-tabs) |
 | Unexpected read-only mode, raw bytes or format label | [Open and inspect](#open-and-inspect) |
+| Missing folder entries, followed links or a listing that looks complete too early | [List a folder](#list-a-folder) |
 | Wrong caret, composition, selection or pasted text | [Input and clipboard](#input-and-clipboard) |
 | Undo, stale commands, corrupted chunks or retained memory | [Edits and history](#edits-and-history) |
 | Wrong counts, file size, encoding or Modified indicator | [Status and saved state](#status-and-saved-state) |
@@ -132,6 +133,21 @@ Check [reader](../crates/storage/tests/reader.rs),
 [temporary copy](../crates/views/tests/temporary_copy.rs) or
 `cargo test --locked -p pell-desktop --test utf8_admission`. Include a BOM,
 a scalar crossing a read boundary and a file one byte over the limit.
+
+## List a folder
+
+Reading one level of a real folder is separate from the tree that will show
+it. The desktop does not call this code yet.
+
+1. [Listing](../crates/storage/src/listing.rs) opens one folder and reads a
+   bounded batch per call. Check `kind` if a link or special file is
+   reported as something else.
+2. `next_batch` decides whether a listing can continue. A read error must end
+   as `Failed`, because a native iterator can stop quietly after one.
+
+Run `cargo test --locked -p pell-storage --lib listing` for batch limits,
+cancellation and failure. Run `cargo test --locked -p pell-storage --test listing`
+for real folders, link loops and denied access.
 
 ## Input and clipboard
 

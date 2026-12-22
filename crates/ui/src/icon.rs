@@ -130,6 +130,7 @@ pub(super) fn pointer_hint(p: Palette, text: Option<String>, window: &Window, cx
 pub(super) fn hint_face(p: Palette, lines: impl IntoIterator<Item = String>) -> Div {
     div()
         .bg(rgb(p.ink))
+        .shadow(super::surfaces::floating_shadows(p))
         .text_color(rgb(p.paper))
         .text_size(px(pell_design::LABEL_SIZE))
         .line_height(px(HINT_LINE))

@@ -52,6 +52,18 @@ fn paint_glass(face: SurfaceRecipe, bounds: Bounds<Pixels>, window: &mut Window)
     window.paint_inset_shadows(bounds, corners, &shadows);
 }
 
+/// The drop shadows that every floating surface casts, for an opaque face with
+/// its own colors.
+pub(super) fn floating_shadows(p: Palette) -> Vec<BoxShadow> {
+    let recipe = recipe(p, SurfaceRole::Menu);
+    recipe
+        .shadow
+        .into_iter()
+        .chain(recipe.shadow_details.iter().copied())
+        .map(paint_shadow)
+        .collect()
+}
+
 /// The drop shadows, inset light and edge of a face, back to front.
 fn layers(face: SurfaceRecipe, opaque: bool) -> Vec<BoxShadow> {
     face.shadow
@@ -610,6 +622,18 @@ mod tests {
             assert_eq!(edge.corner_radii, gpui::Corners::from(px(7.) + width));
             assert_eq!(edge.background, gpui::Background::from(transparent_black()));
             assert_eq!(edge.border_color, color(stroke.color));
+        }
+    }
+
+    #[test]
+    fn pointer_hints_cast_the_shadow_of_a_menu_without_its_edge() {
+        for scheme in [ColorScheme::Light, ColorScheme::Dark] {
+            let p = Palette::for_scheme(scheme);
+            let hint = floating_shadows(p);
+            let island = layers(recipe(p, SurfaceRole::Island), true);
+            assert_eq!(hint.len(), 2);
+            assert_eq!(hint, island[..2]);
+            assert!(hint.iter().all(|layer| !layer.inset));
         }
     }
 

@@ -169,7 +169,8 @@ Other readable inputs stay in inspection. Launch paths use the same eligibility 
 The Actions workspace owns the ordered open items, the active identity and
 the close sequence. Each desktop item contains an editor with its own session
 or a read-only inspection. Switching changes which item receives native input.
-Closing the last item leaves none active, and the kit then closes the window.
+Closing the last item leaves none active. The kit's `empty` module then offers
+New and Open, and a further close request closes the window.
 Callers handle the missing item instead of assuming one, and never keep a blank
 document in its place. File commands then name an explicit empty source, which
 allows only New and Open. Saves refuse without an active item.
@@ -193,6 +194,9 @@ Actions tracks up to eight accepted Opens per workspace. Each has a separate gen
 the latest request can take focus, and only while its source is still current.
 With no active item, the first result to arrive takes focus and later ones stay
 in the background. A picker opened then stays valid if a document arrives first.
+The kit mounts that document at once and keeps the picker's request. Its later
+answer cannot move focus or end a composition in the document. The empty window
+has no menu, so failures appear as status messages beside its buttons.
 Before a picker reply changes anything, the host asks `FileLifecycle::awaits`
 whether its generation and kind are still current.
 If the set of file bindings changes before delivery, the worker checks the
@@ -228,7 +232,8 @@ splitter's target and focus line start past it, so pressing the bar never resize
 
 The UI's `sidebar` module owns whether Files is hidden, docked or a sheet.
 Design's `placement::sidebar` decides which form fits and its `Space` surface
-role supplies the color, edge and shadow. Every change of form
+role supplies the color, edge and shadow. An empty window draws no sidebar and
+leaves its form, width and list for the next document. Every change of form
 starts a new epoch, which retires pointer presses and held keys from the
 previous one. New, Open and row choices run the same host actions as the
 menus. A docked sidebar behind a menu or decision only paints, so the document

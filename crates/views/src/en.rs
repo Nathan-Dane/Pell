@@ -220,6 +220,8 @@ pub mod file {
     pub const DOCUMENT_DETAILS: &str = "Document details";
     pub const STATUS: &str = "Status";
     pub const BACK: &str = "Back";
+    /// The title of a window without a document.
+    pub const EMPTY_WINDOW: &str = super::TITLE;
     pub const NEW: &str = NEW_NOTE;
     pub const OPEN: &str = "Open…";
     pub const OPEN_TABS: &str = "Open tabs";

@@ -142,7 +142,11 @@ impl Host {
         self.note_focus = None;
         // The document that just opened must not stay behind a sheet.
         self.sidebar.dismiss_sheet();
-        self.file_lifecycle.dismiss();
+        // The first document can arrive behind a file picker opened in the
+        // empty window. That picker still waits for its answer.
+        if !self.file_in_flight() {
+            self.file_lifecycle.dismiss();
+        }
         self.file_notice = None;
         self.remember_current();
         self.focus_screen(window, cx);
@@ -218,6 +222,7 @@ impl Host {
     }
 
     /// Add a finished read without moving focus, selection or the viewport.
+    /// The caller mounts the first document instead, as nothing else is active.
     pub(super) fn add_background_document(&mut self, opened: Opened) {
         let screen = Screen::from(opened);
         if let Some(path) = screen.path() {
@@ -226,12 +231,7 @@ impl Host {
         let id = self.sessions.add_background(screen);
         let mut native = NativeState::default();
         native.viewport.follow = true;
-        if self.sessions.active_id() == Some(id) {
-            // The first tab is mounted at once. Only inactive tabs park state.
-            drop(self.exchange(native));
-        } else {
-            self.tabs.parked.insert(id, native);
-        }
+        self.tabs.parked.insert(id, native);
     }
 
     pub(super) fn settle_parked_save(&mut self, owner: OpenId, result: FileCompletion) {
@@ -283,8 +283,7 @@ impl Host {
             }
             CloseStep::Removed(_) => {
                 let Some(id) = self.sessions.active_id() else {
-                    // The last tab takes its window with it.
-                    pell_platform::close(window);
+                    self.show_empty_window(window, cx);
                     return;
                 };
                 // The successor is active. The displaced state was the closed tab's.
@@ -303,6 +302,23 @@ impl Host {
         }
     }
 
+    /// Release what the window still held for its last document, then offer
+    /// New. The sidebar keeps its preferences for the next document.
+    fn show_empty_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        drop(self.exchange(NativeState::default()));
+        self.editor.reset_viewport();
+        self.tabs.header = None;
+        self.tabs.status = None;
+        self.tabs.seen = Default::default();
+        self.tabs.shown = Rc::default();
+        self.tabs.focus.clear();
+        self.disarm_tab_filter();
+        self.cancel_key_hints(cx);
+        self.end_sidebar_drag(cx);
+        self.tab_navigation = window.last_input_was_keyboard();
+        self.mounted(window, cx);
+    }
+
     pub(super) fn cancel_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self.sessions.cancel_close() {
             self.switch_tab(id, window, cx);
@@ -312,9 +328,11 @@ impl Host {
     }
 
     /// Focus the text or listing itself, so its reading keys work at once.
+    /// Without a document, focus New.
     pub(super) fn focus_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(screen) = self.sessions.active() else {
-            window.focus(&self.focus, cx);
+            let focus = self.empty_focus(FileCommand::New, cx);
+            window.focus(&focus, cx);
             return;
         };
         match reading_focus(screen) {
@@ -339,6 +357,11 @@ impl Host {
     fn close_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sessions.yield_focus();
         if self.hold_file_work(cx) {
+            return;
+        }
+        if self.window_empty() {
+            // With no tab left, a fresh press closes the window itself.
+            self.request_close(window, cx);
             return;
         }
         self.leave_sheet(window, cx);

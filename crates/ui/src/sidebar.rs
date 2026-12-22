@@ -219,7 +219,9 @@ impl Host {
     /// Match the sidebar to the window and its lists to the open documents
     /// before anything is placed.
     pub(super) fn settle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.files.is_none() {
+        // Without a document Files stays hidden. Its form, width, filter and
+        // place wait here until the next one arrives.
+        if self.files.is_none() || self.window_empty() {
             return;
         }
         // A menu, decision or native picker replaces the sheet.
@@ -726,6 +728,20 @@ mod tests {
         used.settle(false, false);
         used.settle(true, false);
         assert_eq!(used.mode(), Mode::Hidden);
+    }
+
+    #[test]
+    fn a_dock_returns_with_its_width_after_an_empty_window() {
+        let mut sidebar = wide();
+        sidebar.show(true);
+        sidebar.width = 300.;
+        // Closing the last tab dismisses only a sheet. Nothing settles until
+        // the next document, by which time the window may be narrower.
+        sidebar.dismiss_sheet();
+        assert!(sidebar.settle(false, false));
+        assert_eq!(sidebar.mode(), Mode::Hidden);
+        sidebar.settle(true, false);
+        assert_eq!((sidebar.mode(), sidebar.width), (Mode::Dock, 300.));
     }
 
     #[test]

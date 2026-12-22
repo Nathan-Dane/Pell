@@ -47,6 +47,21 @@ Open a second note, switch back with Ctrl+Tab, and check that Undo still works.
 Reopen the first file to check it activates its existing tab. Check the
 outline of a Markdown note in More. Close with Ctrl+W or ⌘W.
 
+Close the last tab with its button, from a menu and with the shortcut. The
+window should stay, show only **New note** and **Open…**, and focus New. Typed
+letters should go nowhere. Hold Ctrl+W or ⌘W on the last tab and check that the
+window survives until a fresh press. Repeat with unsaved edits and try Cancel,
+Discard and Save. Hold Enter on Discard too. It should not create a note. In the
+empty window, cancel Open and check that focus returns to it. Open an unreadable
+file, read the message and clear it with Escape. Start a slow Open,
+choose Open… again and let the first file arrive behind the picker. Compose
+text in it if the picker leaves the window usable, then choose, cancel or fail
+the second. The text, composition and focus should stay put. Close during a
+composition, then choose New and compose again. Check Tab and Shift+Tab, a
+screen reader, dragging the window by its top edge, 430 × 390 px, full screen,
+and light, dark and high contrast. Dock Files at a custom width with a filter
+before closing the last tab. Both should return with the next note.
+
 For the Files sidebar, compose text with an input method and press Files with
 the pointer while the window is wide enough to dock. Focus stays in the note and
 the text is entered once. On some systems the press finishes the composition.

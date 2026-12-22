@@ -132,7 +132,7 @@ impl Host {
             .track_scroll(&scroll)
             .size_full()
             .overflow_hidden()
-            .child(note_page(insets).children(rows))
+            .child(crate::viewport::clip_note(note_page(insets).children(rows)))
     }
 
     pub(super) fn note(
@@ -197,7 +197,7 @@ impl Host {
             .track_scroll(&self.note_scroll)
             .size_full()
             .overflow_y_scroll()
-            .child(page)
+            .child(crate::viewport::clip_note(page))
     }
 }
 

@@ -2,7 +2,8 @@
 //! Siblings added after mounting are stationary, never children of the scroller.
 use super::{Palette, surfaces};
 use gpui::{
-    Bounds, Div, Pixels, Stateful, UniformListScrollHandle, Window, canvas, div, fill, point,
+    App, Bounds, ContentMask, Div, Element, ElementId, GlobalElementId, InspectorElementId,
+    LayoutId, Pixels, Stateful, UniformListScrollHandle, Window, canvas, div, fill, point,
     prelude::*, px, rgb, size,
 };
 pub(super) use pell_design::placement::CLEAR;
@@ -10,6 +11,156 @@ use pell_design::{
     appearance::{SCROLL_THUMB_OPACITY, Stroke},
     placement::{self, panels},
 };
+
+/// Pixel-aligned, disjoint masks. GPUI rounds mask edges outward, so a
+/// fractional join could paint one scanline twice.
+#[derive(Clone, Copy)]
+pub(crate) struct PaintArea {
+    pub bounds: Bounds<Pixels>,
+    pub regions: [Bounds<Pixels>; 2],
+}
+
+impl PaintArea {
+    pub fn current(window: &Window) -> Self {
+        let bounds = window.content_mask().bounds;
+        if !cfg!(target_os = "macos")
+            || pell_platform::caption(window) != pell_platform::Caption::TrafficLights
+        {
+            return Self::unclipped(bounds);
+        }
+        let caption = pell_platform::Caption::TrafficLights;
+        let chrome = super::chrome::Chrome::layout(caption, window.viewport_size().width);
+        Self::new(bounds, chrome.leading, chrome.depth, window.scale_factor())
+    }
+
+    fn unclipped(bounds: Bounds<Pixels>) -> Self {
+        Self {
+            bounds,
+            regions: [bounds, Bounds::default()],
+        }
+    }
+
+    pub fn new(bounds: Bounds<Pixels>, right: Pixels, bottom: Pixels, scale: f32) -> Self {
+        if bounds.is_empty() || right <= bounds.left() || bottom <= bounds.top() {
+            return Self::unclipped(bounds);
+        }
+        let snap = |v: Pixels| px((f32::from(v) * scale).ceil() / scale);
+        let x = snap(right).clamp(bounds.left(), bounds.right());
+        let y = snap(bottom).clamp(bounds.top(), bounds.bottom());
+        let below = Bounds::from_corners(point(bounds.left(), y), bounds.bottom_right());
+        let beside = Bounds::from_corners(point(x, bounds.top()), point(bounds.right(), y));
+        Self {
+            bounds,
+            regions: [below, beside],
+        }
+    }
+
+    fn note_mask(&self) -> Option<ContentMask<Pixels>> {
+        (self.regions[0] != self.bounds).then_some(ContentMask {
+            bounds: self.regions[0],
+        })
+    }
+
+    pub fn paint(&self, window: &mut Window, mut draw: impl FnMut(&mut Window)) {
+        if self.regions[0] == self.bounds {
+            return draw(window);
+        }
+        for bounds in self.regions {
+            if !bounds.is_empty() {
+                window.with_content_mask(Some(ContentMask { bounds }), &mut draw);
+            }
+        }
+    }
+}
+
+// Only text can repeat its paint pass. Note rows register input handlers
+// and must paint once, so their page uses the lower mask alone.
+pub(super) struct CaptionContent<E> {
+    content: E,
+    repeat_text: bool,
+}
+
+pub(super) fn listing_text(text: gpui::Text) -> CaptionContent<gpui::Text> {
+    CaptionContent {
+        content: text,
+        repeat_text: true,
+    }
+}
+
+pub(super) fn clip_note(page: Div) -> CaptionContent<Div> {
+    CaptionContent {
+        content: page,
+        repeat_text: false,
+    }
+}
+
+impl<E: Element> Element for CaptionContent<E> {
+    type RequestLayoutState = E::RequestLayoutState;
+    type PrepaintState = E::PrepaintState;
+    fn id(&self) -> Option<ElementId> {
+        self.content.id()
+    }
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        self.content.source_location()
+    }
+    fn a11y_role(&self) -> Option<gpui::accesskit::Role> {
+        self.content.a11y_role()
+    }
+    fn write_a11y_info(&self, node: &mut gpui::accesskit::Node) {
+        self.content.write_a11y_info(node)
+    }
+    fn request_layout(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        self.content.request_layout(id, inspector, window, cx)
+    }
+    fn prepaint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        // The scroll parent keeps its full hit area. Clip only Note's page
+        // children so an invisible task cannot receive a click.
+        let mask = if self.repeat_text {
+            None
+        } else {
+            PaintArea::current(window).note_mask()
+        };
+        window.with_content_mask(mask, |window| {
+            self.content
+                .prepaint(id, inspector, bounds, layout, window, cx)
+        })
+    }
+    fn paint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let area = PaintArea::current(window);
+        let draw = |window: &mut Window| {
+            self.content
+                .paint(id, inspector, bounds, layout, prepaint, window, cx)
+        };
+        if self.repeat_text {
+            area.paint(window, draw)
+        } else {
+            window.with_content_mask(area.note_mask(), draw)
+        }
+    }
+}
 
 #[derive(Clone, Copy, Default, PartialEq)]
 pub(super) struct Insets {
@@ -180,6 +331,43 @@ fn list_cues_fit_inside_every_surface_that_holds_a_list() {
         // The thumb starts at the rows' edge and keeps its usual margin.
         assert_eq!(inset, SCROLL_THUMB_WIDTH + SCROLL_THUMB_INSET, "{role:?}");
         assert!(LIST_RULE_GAP + px(1.) < inset);
+    }
+}
+
+#[test]
+fn traffic_lights_exclude_ink_once_without_hiding_the_adjacent_header() {
+    let pane = Bounds::new(point(px(0.), px(0.)), size(px(740.), px(510.)));
+    for scale in [1., 1.25, 2.] {
+        let area = PaintArea::new(pane, px(88.25), px(47.75), scale);
+        let [below, beside] = area.regions;
+        assert_eq!(
+            area.note_mask().expect("task hit and paint clip").bounds,
+            below
+        );
+        assert_eq!(below.top(), beside.bottom());
+        assert_eq!((f32::from(below.top()) * scale).fract(), 0.);
+        assert!(!below.intersects(&beside));
+        assert_eq!(below.bottom_right(), pane.bottom_right());
+        assert_eq!(beside.right(), pane.right());
+        let visible = |x, y| {
+            area.regions
+                .iter()
+                .any(|clip| clip.contains(&point(px(x), px(y))))
+        };
+        assert!(!visible(33., 24.));
+        assert!(visible(120., 24.));
+        assert!(visible(33., 49.));
+    }
+}
+
+#[test]
+fn fullscreen_and_offset_panes_keep_the_whole_paint_area() {
+    for (x, right, depth) in [(0., 0., 0.), (0., 0., 32.), (252., 88., 48.)] {
+        let pane = Bounds::new(point(px(x), px(0.)), size(px(430.), px(390.)));
+        let area = PaintArea::new(pane, px(right), px(depth), 2.);
+        assert_eq!(area.regions[0], pane);
+        assert!(area.regions[1].is_empty());
+        assert!(area.note_mask().is_none());
     }
 }
 

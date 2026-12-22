@@ -1,0 +1,520 @@
+//! One window owns the raster cache. Every live editor paint gets a distinct
+//! layer shared only with that render's shells. No source survives its closing canvas.
+use super::{
+    Palette,
+    blur::{Blur, Output, Primitive},
+    color, contour, paint_shadow, recipe,
+};
+use crate::viewport::PaintArea;
+use gpui::{
+    App, BorderStyle, Bounds, Corners, Div, LineLayout, ParentElement, Pixels, Point, RenderImage,
+    Styled, Window, canvas, div, px, quad, transparent_black,
+};
+use pell_design::appearance::{Color, SurfaceRecipe, SurfaceRole};
+use std::{cell::RefCell, rc::Rc, sync::Arc};
+
+#[derive(Default)]
+pub(crate) struct Local {
+    cache: Option<Rc<RefCell<Cache>>>,
+    pub(crate) layer: Layer,
+}
+
+struct Cache {
+    blur: Blur,
+    images: Images,
+}
+
+impl Local {
+    pub(crate) fn reset(&mut self) {
+        self.layer.close();
+        self.layer = Layer::default();
+    }
+
+    pub(crate) fn finish(&self, root: Div) -> Div {
+        if self.layer.0.is_none() {
+            if let Some(cache) = &self.cache {
+                cache.borrow_mut().images = Images::default();
+            }
+            return root;
+        }
+        let layer = self.layer.clone();
+        root.child(
+            canvas(|_, _, _| (), move |_, (), _, _| layer.close())
+                .absolute()
+                .inset_0(),
+        )
+    }
+
+    pub(crate) fn enable(&mut self, materials: &pell_platform::WindowMaterials, cx: &App) {
+        if !materials.capabilities().local_blur {
+            self.cache = None;
+            return;
+        }
+        if self.cache.is_none() {
+            let Some(text) = materials.text_system(cx) else {
+                return;
+            };
+            self.cache = Some(Rc::new(RefCell::new(Cache {
+                blur: Blur::new(text),
+                images: Images::default(),
+            })));
+        }
+        self.layer = Layer(self.cache.as_ref().map(|cache| {
+            Rc::new(Frame {
+                cache: cache.clone(),
+                source: RefCell::new(Coverage::Pending),
+            })
+        }));
+    }
+}
+
+#[derive(Default, Clone)]
+pub(crate) struct Layer(Option<Rc<Frame>>);
+
+struct Frame {
+    cache: Rc<RefCell<Cache>>,
+    source: RefCell<Coverage>,
+}
+
+enum Coverage {
+    Pending,
+    Complete(Source),
+    Closed,
+}
+
+impl Coverage {
+    fn publish(&mut self, source: Source) {
+        *self = if matches!(self, Self::Pending) && source.complete {
+            Self::Complete(source)
+        } else {
+            Self::Closed
+        };
+    }
+
+    fn output(&self, blur: &mut Blur, bounds: Bounds<Pixels>, p: Palette, scale: f32) -> Output {
+        let Self::Complete(source) = self else {
+            return Output::Opaque;
+        };
+        let Some(local) = p.theme.local_island() else {
+            return Output::Opaque;
+        };
+        let Some(effect) = local.recipe.backdrop else {
+            return Output::Opaque;
+        };
+        if scale != source.scale || scale != p.scale_factor {
+            return Output::Opaque;
+        }
+        blur.render(
+            bounds,
+            source.clip,
+            scale,
+            p.paper,
+            local.recipe.fill,
+            effect,
+            local.min_rgb,
+            local.max_rgb,
+            source.ink.iter().map(Ink::primitive),
+        )
+    }
+}
+
+pub(crate) struct Source {
+    clip: PaintArea,
+    scale: f32,
+    complete: bool,
+    ink: Vec<Ink>,
+}
+
+enum Ink {
+    Rect(Bounds<Pixels>, Color),
+    Line(Point<Pixels>, Pixels, Arc<LineLayout>, Color),
+}
+
+impl Ink {
+    fn primitive(&self) -> Primitive<'_> {
+        match self {
+            Self::Rect(bounds, color) => Primitive::Rect(*bounds, *color),
+            Self::Line(origin, height, layout, ink) => Primitive::Line {
+                origin: *origin,
+                height: *height,
+                layout,
+                ink: *ink,
+            },
+        }
+    }
+}
+
+impl Source {
+    fn new(clip: PaintArea, scale: f32) -> Self {
+        Self {
+            clip,
+            scale,
+            complete: !clip.bounds.is_empty(),
+            ink: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, ink: impl FnOnce() -> Ink) {
+        if self.ink.len() >= 512 {
+            self.complete = false;
+        }
+        if self.complete {
+            self.ink.push(ink());
+        }
+    }
+
+    pub(crate) fn rect(&mut self, bounds: Bounds<Pixels>, rgb: u32, alpha: f32) {
+        self.push(|| Ink::Rect(bounds, Color { rgb, alpha }));
+    }
+
+    pub(crate) fn line(
+        &mut self,
+        origin: Point<Pixels>,
+        height: Pixels,
+        layout: &Arc<LineLayout>,
+        rgb: u32,
+    ) {
+        self.push(|| Ink::Line(origin, height, layout.clone(), Color { rgb, alpha: 1. }));
+    }
+}
+
+impl Layer {
+    pub(crate) fn record(&self, clip: PaintArea, scale: f32) -> Option<Source> {
+        self.0.as_ref().map(|_| Source::new(clip, scale))
+    }
+
+    pub(crate) fn publish(&self, source: Source) {
+        if let Some(frame) = &self.0 {
+            let mut coverage = frame.source.borrow_mut();
+            coverage.publish(source);
+            if matches!(*coverage, Coverage::Complete(_)) {
+                let mut cache = frame.cache.borrow_mut();
+                cache.blur.begin_frame();
+                cache.images.used = 0;
+            }
+        }
+    }
+
+    fn close(&self) {
+        if let Some(frame) = &self.0 {
+            let mut coverage = frame.source.borrow_mut();
+            if !matches!(*coverage, Coverage::Closed) {
+                *coverage = Coverage::Closed;
+                let mut cache = frame.cache.borrow_mut();
+                let used = cache.images.used;
+                cache.images.tiles.truncate(used);
+            }
+        }
+    }
+
+    pub(crate) fn detail(&self, p: Palette) -> u32 {
+        if self.0.is_some() {
+            p.theme.blurred_island_detail().rgb
+        } else {
+            p.quiet
+        }
+    }
+
+    pub(crate) fn selected(&self, p: Palette) -> SurfaceRecipe {
+        if self.0.is_some() {
+            p.theme.blurred_surface(SurfaceRole::SelectedTab)
+        } else {
+            recipe(p, SurfaceRole::SelectedTab)
+        }
+    }
+
+    pub(crate) fn island(&self, p: Palette) -> Div {
+        let inset = recipe(p, SurfaceRole::Island).geometry.inset;
+        self.shell(p)
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(crate::BUTTON_GAP))
+            .p(px(inset))
+    }
+
+    pub(crate) fn shell(&self, p: Palette) -> Div {
+        let Some(frame) = self.0.clone() else {
+            return super::paint(div(), recipe(p, SurfaceRole::Island));
+        };
+        div().rounded(px(p.theme.shape.surface_radius)).child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, (), window, _| {
+                    let mut cache = frame.cache.borrow_mut();
+                    let output = frame.source.borrow().output(
+                        &mut cache.blur,
+                        bounds,
+                        p,
+                        window.scale_factor(),
+                    );
+                    cache.face(p, bounds, output, window);
+                },
+            )
+            .absolute()
+            .inset_0(),
+        )
+    }
+}
+
+#[derive(Default)]
+struct Images {
+    tiles: Vec<Arc<RenderImage>>,
+    used: usize,
+}
+
+// Metal samples across the edge of a stretched atlas tile. Surround the
+// interior with a copy of its boundary, including the four corner texels.
+fn guarded_pixels(width: u32, height: u32, bgra: &[u8]) -> Option<image::RgbaImage> {
+    let stride = width as usize * 4;
+    let mut pixels = Vec::with_capacity((stride + 8) * (height as usize + 2));
+    let rows = bgra.chunks_exact(stride);
+    for row in std::iter::once(&bgra[..stride])
+        .chain(rows)
+        .chain(std::iter::once(&bgra[bgra.len() - stride..]))
+    {
+        pixels.extend_from_slice(&row[..4]);
+        pixels.extend_from_slice(row);
+        pixels.extend_from_slice(&row[stride - 4..]);
+    }
+    image::RgbaImage::from_raw(width + 2, height + 2, pixels)
+}
+
+// GPUI crops by rounding the visible fraction of the full tile to texels,
+// before device snapping. Keep the face and its rounded clip unchanged.
+fn image_bounds(face: Bounds<Pixels>, width: u32, height: u32) -> Bounds<Pixels> {
+    let sample = gpui::point(
+        face.size.width / width as f32,
+        face.size.height / height as f32,
+    );
+    Bounds::from_corners(face.origin - sample, face.bottom_right() + sample)
+}
+
+impl Images {
+    // At most eight accepted tiles per paint. GPUI reaps atlas entries when
+    // the last Arc drops and neither its current nor previous frame uses them.
+    fn image(&mut self, width: u32, height: u32, bgra: Vec<u8>) -> Option<Arc<RenderImage>> {
+        if !(1..=510).contains(&width)
+            || !(1..=510).contains(&height)
+            || bgra.len() != width as usize * height as usize * 4
+        {
+            return None;
+        }
+        let matches = |image: &Arc<RenderImage>| {
+            let stride = width as usize * 4;
+            image.size(0).width.0 == width as i32 + 2
+                && image.size(0).height.0 == height as i32 + 2
+                && image.as_bytes(0).is_some_and(|bytes| {
+                    bytes
+                        .chunks_exact(stride + 8)
+                        .skip(1)
+                        .take(height as usize)
+                        .map(|row| &row[4..4 + stride])
+                        .eq(bgra.chunks_exact(stride))
+                })
+        };
+        if let Some(image) = self.tiles[..self.used].iter().find(|image| matches(image)) {
+            return Some(image.clone());
+        }
+        if self.used >= 8 {
+            return None;
+        }
+        let slot = self.used;
+
+        if let Some(index) = self.tiles[slot..].iter().position(matches) {
+            self.tiles.swap(slot, slot + index);
+        } else {
+            let pixels = guarded_pixels(width, height, &bgra)?;
+            let image = Arc::new(RenderImage::new([image::Frame::new(pixels)]));
+            if slot == self.tiles.len() {
+                self.tiles.push(image);
+            } else {
+                self.tiles[slot] = image;
+            }
+        }
+        self.used += 1;
+        Some(self.tiles[slot].clone())
+    }
+}
+
+impl Cache {
+    fn face(&mut self, p: Palette, bounds: Bounds<Pixels>, output: Output, window: &mut Window) {
+        let opaque = recipe(p, SurfaceRole::Island);
+        let (face, image) = match output {
+            Output::Opaque => (opaque, None),
+            Output::Clear => (p.theme.blurred_surface(SurfaceRole::Island), None),
+            Output::Image {
+                width,
+                height,
+                bgra,
+            } => match (
+                p.theme.local_island(),
+                self.images.image(width, height, bgra),
+            ) {
+                (Some(local), Some(image)) => (
+                    local.recipe,
+                    Some((image, image_bounds(bounds, width, height))),
+                ),
+                _ => (opaque, None),
+            },
+        };
+        let corners = Corners::from(px(face.geometry.radius));
+        let shadows: Vec<_> = face
+            .shadow
+            .into_iter()
+            .chain(face.shadow_details.iter().copied())
+            .map(paint_shadow)
+            .chain(
+                face.border
+                    .map(|stroke| contour(stroke, face.border_placement, face.fill.alpha == 1.)),
+            )
+            .collect();
+        window.paint_drop_shadows(bounds, corners, &shadows);
+        let fallback = if image.is_some() {
+            opaque.fill
+        } else {
+            face.fill
+        };
+        let painted = image.is_some_and(|(image, full)| {
+            window
+                .paint_image(bounds, full, corners, image, 0, false)
+                .is_ok()
+        });
+        if !painted {
+            window.paint_quad(quad(
+                bounds,
+                corners,
+                color(fallback),
+                px(0.),
+                transparent_black(),
+                BorderStyle::default(),
+            ));
+        }
+        window.paint_inset_shadows(bounds, corners, &shadows);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{point, size};
+
+    fn source() -> Source {
+        Source::new(
+            PaintArea::new(
+                Bounds::new(point(px(10.), px(12.)), size(px(100.), px(80.))),
+                px(0.),
+                px(0.),
+                2.,
+            ),
+            2.,
+        )
+    }
+
+    #[test]
+    fn only_a_single_complete_publication_can_mean_blank_paper() {
+        let mut coverage = Coverage::Pending;
+        coverage.publish(source());
+        assert!(matches!(&coverage, Coverage::Complete(source) if source.ink.is_empty()));
+        coverage.publish(source());
+        assert!(matches!(coverage, Coverage::Closed));
+        coverage.publish(source());
+        assert!(matches!(coverage, Coverage::Closed));
+
+        let mut partial = source();
+        for _ in 0..513 {
+            partial.rect(partial.clip.bounds, 0, 1.);
+        }
+        assert_eq!(partial.ink.len(), 512);
+        let mut coverage = Coverage::Pending;
+        coverage.publish(partial);
+        assert!(matches!(coverage, Coverage::Closed));
+    }
+
+    #[test]
+    fn source_keeps_paint_order_and_shares_an_existing_row() {
+        let mut source = source();
+        let row = Arc::new(LineLayout::default());
+        let origin = source.clip.bounds.origin;
+        source.rect(source.clip.bounds, 0xff0000, 1.);
+        source.line(origin, px(24.), &row, 0);
+        source.rect(source.clip.bounds, 0x112233, 0.7);
+        let [
+            Ink::Rect(_, selection),
+            Ink::Line(start, height, line, _),
+            Ink::Rect(_, thumb),
+        ] = source.ink.as_slice()
+        else {
+            panic!("paint order")
+        };
+        assert_eq!(selection.rgb, 0xff0000);
+        assert_eq!((*start, *height), (origin, px(24.)));
+        assert!(Arc::ptr_eq(&row, line));
+        assert_eq!(thumb.alpha, 0.7);
+    }
+
+    #[test]
+    fn guarded_tile_repeats_every_edge_and_stays_within_atlas_limit() {
+        let mut images = Images::default();
+        let pixels = [1, 2, 3, 4].map(|v| [v, v + 1, v + 2, 255]);
+        let tile = images.image(2, 2, pixels.concat()).expect("guarded");
+        let expected = [0, 0, 1, 1, 0, 0, 1, 1, 2, 2, 3, 3, 2, 2, 3, 3]
+            .map(|i| pixels[i])
+            .concat();
+        assert_eq!(tile.as_bytes(0), Some(expected.as_slice()));
+        let edge = images
+            .image(510, 1, vec![0; 510 * 4])
+            .expect("maximum interior");
+        assert_eq!(edge.size(0).width.0, 512);
+        assert!(images.image(511, 1, vec![0; 511 * 4]).is_none());
+        assert!(images.image(1, 511, vec![0; 511 * 4]).is_none());
+    }
+
+    #[test]
+    fn fractional_faces_crop_exactly_one_texel_on_each_side() {
+        let face = Bounds::new(point(px(93.5), px(12.25)), size(px(227.75), px(39.5)));
+        for (width, height) in [(1, 1), (41, 8), (510, 37)] {
+            let full = image_bounds(face, width, height);
+            let visible = face.intersect(&full);
+            // Mirror Window::paint_image before the visible quad snaps at 2x.
+            for (offset, span, extent, count) in [
+                (
+                    visible.left() - full.left(),
+                    visible.size.width,
+                    full.size.width,
+                    width,
+                ),
+                (
+                    visible.top() - full.top(),
+                    visible.size.height,
+                    full.size.height,
+                    height,
+                ),
+            ] {
+                let texels = (count + 2) as f32;
+                assert_eq!((offset / extent * texels).round(), 1.);
+                assert_eq!((span / extent * texels).round(), count as f32);
+            }
+        }
+    }
+
+    #[test]
+    fn uploads_reuse_exact_bgra_and_dimensions_only() {
+        let mut images = Images::default();
+        let data = vec![0, 12, 34, 255, 1, 2, 3, 255];
+        let first = images.image(2, 1, data.clone()).expect("first");
+        let row = [&data[..4], &data[..], &data[4..]].concat();
+        assert_eq!(first.as_bytes(0), Some(row.repeat(3).as_slice()));
+        images.used = 0;
+        let same = images.image(2, 1, data.clone()).expect("same");
+        assert!(Arc::ptr_eq(&first, &same));
+        let rotated = images.image(1, 2, data).expect("other dimensions");
+        assert!(!Arc::ptr_eq(&first, &rotated));
+        assert!(images.image(513, 1, vec![0; 513 * 4]).is_none());
+        assert!(images.image(1, 1, vec![]).is_none());
+        for v in 0..6 {
+            assert!(images.image(1, 1, vec![v, 0, 0, 255]).is_some());
+        }
+        assert!(images.image(1, 1, vec![8, 0, 0, 255]).is_none());
+    }
+}

@@ -474,9 +474,20 @@ Reduce Transparency and Increase Contrast at creation and once a second,
 even while inactive. Only a change in effective support updates the GPUI
 background and requests a redraw. Dropping the host cancels the timer.
 The kit paints Design's window tint once on the outer root, below the live
-or passive document. Native blur acts behind the window. It cannot blur
-document content under controls, so islands, menus, dialog cards and caption
-masks keep their opaque fills. The gallery and other platforms keep an opaque window.
+or passive document. Native blur acts behind the window. Local blur has a
+separate capability under the same accessibility settings. Platform supplies
+the text system from the application’s own platform instance. The UI host owns
+one bounded glyph and image cache per window. Each live editor render gives
+its shells a fresh shared layer. Only the canvas that adopts the current source
+frame can publish its clipped paint list. The last canvas closes that layer.
+No document bytes or revision state enter the filter.
+
+The kit filters glyph coverage and solid fills over the theme’s paper color.
+This approximates the unseen window background under ink without sampling
+the screen. Blank areas use Design’s protected translucent island tint.
+Missing, partial, replayed or over-budget input uses opaque faces. Only the
+full-opacity desktop text path participates. Menus, dialog cards and Windows
+caption masks stay opaque. The gallery and other platforms keep an opaque window.
 
 Run `cargo run --locked -p pell-gallery -- --source` and switch to Note.
 At minimum window size, toggle one task and use the keyboard to undo it.
@@ -525,9 +536,14 @@ bytes, history and command validation in the existing session layers.
 
 ### Native caption overlays
 
-The kit mounts every renderer across its pane. Only stationary controls and
-caret clearance use native exclusions. macOS keeps its traffic lights. On
-Windows the platform asks AppWindow to extend the client and draws no buttons.
+The kit mounts every renderer across its pane. On macOS a transparent hit
+shield leaves the root tint continuous behind the traffic lights. Editor
+paint, local filtering and inspection text use disjoint regions below and
+beside the buttons. The gallery Note page clips both task hits and paint
+below the caption when the page overlaps it. The opaque workspace gallery
+uses its own scroller and retains a filled shield behind the buttons.
+Scroll geometry stays unchanged.
+On Windows the platform asks AppWindow to extend the client and draws no buttons.
 The system manages their size, tracking and actions. The native window title
 remains available to assistive technology even with the title strip hidden.
 

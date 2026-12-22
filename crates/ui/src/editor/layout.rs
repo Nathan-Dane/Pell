@@ -3,6 +3,7 @@ use super::{
 };
 use crate::Palette;
 use crate::frame::{CLEAR, passive_clearance};
+use crate::surfaces::{Layer, Source};
 use crate::viewport;
 use gpui::{
     App, Bounds, ContentMask, DecorationRun, LineLayout, Pixels, Point, TextAlign, TextRun, Window,
@@ -740,43 +741,83 @@ impl Layout {
             .map(move |rect| rect.intersect(&clip))
     }
 
-    pub fn paint(&self, input: &SourceCapture, active: bool, window: &mut Window, cx: &mut App) {
+    pub fn paint(
+        &self,
+        input: &SourceCapture,
+        active: bool,
+        layer: &Layer,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Source> {
         window.with_content_mask(
             Some(ContentMask {
                 bounds: self.bounds,
             }),
             |window| {
-                self.paint_live(input, active, window, cx);
+                let area = viewport::PaintArea::current(window);
+                // Record one ordered stream. The local filter uses the same
+                // two regions, even if a glyph straddles the caption edge.
+                let mut source = layer.record(area, window.scale_factor());
+                let mut record = Some(&mut source);
+                area.paint(window, |window| {
+                    if let Some(target) = record.take() {
+                        self.paint_live(input, active, target, window, cx);
+                    } else {
+                        self.paint_live(input, active, &mut None, window, cx);
+                    }
+                });
+                source
             },
-        );
+        )
     }
 
-    fn paint_live(&self, input: &SourceCapture, active: bool, window: &mut Window, cx: &mut App) {
-        let accent = rgb(self.palette.accent);
-        if !input.selected().is_empty() {
-            for rect in self.rects(input.selected()) {
-                window.paint_quad(fill(rect, rgb(self.palette.selection)));
+    fn paint_live(
+        &self,
+        input: &SourceCapture,
+        active: bool,
+        source: &mut Option<Source>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        fn solid(
+            bounds: Bounds<Pixels>,
+            ink: u32,
+            source: &mut Option<Source>,
+            window: &mut Window,
+        ) {
+            window.paint_quad(fill(bounds, rgb(ink)));
+            if let Some(source) = source {
+                source.rect(bounds, ink, 1.);
             }
         }
-        self.paint_text(px(0.), window, cx);
+        if !input.selected().is_empty() {
+            for rect in self.rects(input.selected()) {
+                solid(rect, self.palette.selection, source, window);
+            }
+        }
+        self.paint_text(px(0.), source.as_mut(), window, cx);
         if let Some(mark) = input.marked() {
             for rect in self.rects(mark) {
-                window.paint_quad(fill(
+                solid(
                     Bounds::new(
                         point(rect.left(), rect.bottom() - px(2.)),
                         size(rect.size.width, px(2.)),
                     ),
-                    accent,
-                ));
+                    self.palette.accent,
+                    source,
+                    window,
+                );
             }
         }
         if active {
-            window.paint_quad(fill(
+            solid(
                 self.caret(input.selection().head.byte),
-                rgb(self.palette.ink),
-            ));
+                self.palette.ink,
+                source,
+                window,
+            );
         }
-        self.paint_scroll_thumb(window);
+        self.paint_scroll_thumb(source.as_mut(), window);
     }
 
     fn scroll_thumb(&self) -> Option<Bounds<Pixels>> {
@@ -796,9 +837,16 @@ impl Layout {
         )
     }
 
-    fn paint_scroll_thumb(&self, window: &mut Window) {
+    fn paint_scroll_thumb(&self, source: Option<&mut Source>, window: &mut Window) {
         if let Some(thumb) = self.scroll_thumb() {
             viewport::paint_scroll_thumb(thumb, self.palette.quiet, window);
+            if let Some(source) = source {
+                source.rect(
+                    thumb,
+                    self.palette.quiet,
+                    pell_design::appearance::SCROLL_THUMB_OPACITY,
+                );
+            }
         }
     }
 
@@ -809,30 +857,44 @@ impl Layout {
         visible_rows(self.bounds, first_top, self.height, self.rows.len())
     }
 
-    fn paint_text(&self, clearance: Pixels, window: &mut Window, cx: &mut App) {
+    fn paint_text(
+        &self,
+        clearance: Pixels,
+        mut source: Option<&mut Source>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
         let shift = point(px(0.), clearance);
-        if let Some((font_size, run)) = &self.hint {
+        let bottom = window.content_mask().bounds.bottom();
+        if let Some((font_size, run)) = &self.hint
+            && self.origin(0).y + clearance < bottom
+        {
             let line = window.text_system().shape_line(
                 START_WRITING.into(),
                 *font_size,
                 std::slice::from_ref(run),
                 None,
             );
-            line.paint(
-                self.origin(0) + shift,
-                self.height,
-                TextAlign::Left,
-                None,
-                window,
-                cx,
-            )
-            .expect("paint blank editor hint");
+            let origin = self.origin(0) + shift;
+            if let Some(source) = source.as_deref_mut() {
+                source.line(origin, self.height, &line, self.palette.quiet);
+            }
+            line.paint(origin, self.height, TextAlign::Left, None, window, cx)
+                .expect("paint blank editor hint");
         }
         for i in self.paint_rows(clearance) {
+            let origin = self.origin(i) + shift;
+            // The second mask only needs the few rows beside the buttons.
+            if origin.y >= bottom {
+                break;
+            }
             let row = self.rows.at(i);
+            if let Some(source) = source.as_deref_mut() {
+                source.line(origin, self.height, row.line, self.palette.ink);
+            }
             row.line
                 .paint(
-                    self.origin(i) + shift,
+                    origin,
                     self.height,
                     TextAlign::Left,
                     None,
@@ -851,8 +913,10 @@ impl Layout {
         );
         let bounds = self.bounds.intersect(&shifted);
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            self.paint_text(self.paint_clearance, window, cx);
-            self.paint_scroll_thumb(window);
+            viewport::PaintArea::current(window).paint(window, |window| {
+                self.paint_text(self.paint_clearance, None, window, cx);
+                self.paint_scroll_thumb(None, window);
+            });
         });
     }
 }

@@ -266,6 +266,7 @@ pub(super) fn window(
     caption: Caption,
     islands: Islands,
     p: Palette,
+    workspace_gallery: bool,
 ) -> Div {
     let mut root = div()
         .relative()
@@ -322,7 +323,7 @@ pub(super) fn window(
         );
     }
     root.child(
-        surfaces::paint(div(), surfaces::recipe(p, SurfaceRole::Window))
+        traffic_light_shield(p, workspace_gallery)
             .absolute()
             .top_0()
             .left_0()
@@ -332,6 +333,29 @@ pub(super) fn window(
             .h(layout.depth)
             .rounded_br(px(10.)),
     )
+}
+
+// The workspace gallery scrolls its own listing through the caption.
+// Desktop tabs also use WorkspaceIslands, but their renderer clips the ink.
+fn traffic_light_shield(p: Palette, workspace_gallery: bool) -> Div {
+    div().when(workspace_gallery, |shield| {
+        surfaces::paint(shield, surfaces::recipe(p, SurfaceRole::Window))
+    })
+}
+
+#[test]
+fn traffic_light_shield_only_paints_the_workspace_gallery() {
+    use pell_design::appearance::ColorScheme;
+    for scheme in [ColorScheme::Light, ColorScheme::Dark] {
+        let p = Palette::for_scheme(scheme);
+        let fill = surfaces::recipe(p, SurfaceRole::Window).fill;
+        assert_eq!(fill.alpha, 1.);
+        assert_eq!(
+            traffic_light_shield(p, true).style().background,
+            div().bg(surfaces::color(fill)).style().background
+        );
+        assert!(traffic_light_shield(p, false).style().background.is_none());
+    }
 }
 
 #[test]

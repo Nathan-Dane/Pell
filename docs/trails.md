@@ -363,7 +363,13 @@ For window translucency follow [native materials](../crates/platform/src/materia
 through the [host](../crates/ui/src/lib.rs) to [surface recipes](../crates/ui/src/surfaces.rs).
 Check `cargo test --locked -p pell-platform --lib materials` for preference
 changes and `cargo test --locked -p pell-ui --lib only_the_window_root` for
-the tint and opaque masks. See [manual checks](../CONTRIBUTING.md#check-window-translucency).
+the tint and opaque masks. For macOS traffic lights compare the transparent
+[hit shield](../crates/ui/src/chrome.rs) with the [paint regions](../crates/ui/src/viewport.rs).
+Run `cargo test --locked -p pell-ui --lib traffic_light`. For the editor islands follow [live paint](../crates/ui/src/editor/layout.rs)
+through [local surfaces](../crates/ui/src/surfaces/local.rs) to the
+[filter](../crates/ui/src/surfaces/blur.rs) and [glyph admission](../crates/ui/src/surfaces/blur/glyph/cache.rs).
+Run `cargo test --locked -p pell-ui --lib surfaces::` for paint order, coverage,
+tile reuse and work limits. See [manual checks](../CONTRIBUTING.md#check-window-translucency).
 
 Run `cargo test --locked -p pell-ui --lib editor::layout` or filter on
 `native_endpoints_match_projected_ranges`. Check focus, screen reader names,

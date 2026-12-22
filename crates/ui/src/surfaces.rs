@@ -1,4 +1,8 @@
 //! Paint portable surface recipes onto existing GPUI elements.
+mod blur;
+mod local;
+pub(crate) use local::{Layer, Local, Source};
+
 use super::Palette;
 use gpui::{
     BorderStyle, Bounds, BoxShadow, Canvas, FocusHandle, Hsla, PaintQuad, Pixels, Styled, canvas,
@@ -18,7 +22,7 @@ pub(super) fn window_recipe(p: Palette, capabilities: MaterialCapabilities) -> S
     }
 }
 
-// Caption masks and floating controls must hide the document underneath.
+// Keep the default opaque. Only a live editor layer can supply local ink.
 // Native window blur cannot sample pixels inside the client.
 pub(crate) fn recipe(p: Palette, role: SurfaceRole) -> SurfaceRecipe {
     let mut theme = p.theme;

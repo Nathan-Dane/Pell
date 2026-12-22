@@ -57,7 +57,7 @@ impl WorkspaceIslands {
         Self {
             files: (px(header.files.start), px(header.strip.end)),
             gap: Some((px(header.files.end), px(header.strip.start))),
-            tabs: header.file.map(|file| (px(file.start), px(file.end))),
+            tabs: Some((px(header.trailing.start), px(header.trailing.end))),
             native_edge: client - native_right,
             results_cover_caption: false,
         }
@@ -372,9 +372,13 @@ fn document_header_drags_beside_every_island_and_clears_native_buttons() {
                 _ => px(0.),
             };
             let frame = Chrome::layout(caption, client);
-            for tabs in [&[120.][..], &[212., 185., 185.]] {
-                let header = frame.document_header(client, true, tabs, 0, 40.);
-                let file = header.file.expect("File");
+            for (tabs, overflow) in [
+                (&[120.][..], 0.),
+                (&[212., 185., 185.][..], 40.),
+                (&[212.; 120][..], 43.),
+            ] {
+                let header = frame.document_header(client, true, tabs, 0, overflow);
+                let trailing = header.trailing;
                 let islands = Islands {
                     workspace: Some(WorkspaceIslands::document(&header, caption, client)),
                     ..Islands::default()
@@ -387,14 +391,14 @@ fn document_header_drags_beside_every_island_and_clears_native_buttons() {
                     )
                 };
                 assert!(px(header.files.start) >= frame.leading);
-                assert!(px(file.end) <= client - native_right);
-                for island in [header.files, header.strip, file] {
+                assert!(px(trailing.end) <= client - native_right);
+                for island in [header.files, header.strip, trailing] {
                     assert!(!draggable(island.start + 0.5));
                     assert!(!draggable(0.5 * (island.start + island.end)));
                     assert!(!draggable(island.end - 0.5));
                 }
                 assert!(draggable(0.5 * (header.files.end + header.strip.start)));
-                assert!(draggable(0.5 * (header.strip.end + file.start)));
+                assert!(draggable(0.5 * (header.strip.end + trailing.start)));
             }
         }
     }

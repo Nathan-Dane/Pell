@@ -208,6 +208,13 @@ fn launch(
 
 type ControlId = (&'static str, usize);
 
+/// Header buttons built with their document. The host places them.
+#[derive(Default)]
+struct HeaderControls {
+    plus: Option<gpui::AnyElement>,
+    file: Option<gpui::AnyElement>,
+}
+
 struct Host {
     islands: chrome::Islands,
     caption: pell_platform::Caption,
@@ -292,7 +299,10 @@ impl Host {
                 );
             } else if let Some(dialog) = &self.dialog {
                 window.focus(&dialog.cancel, cx);
-            } else if let Some(focus) = self.hidden_tab_focus(window) {
+            } else if let Some(focus) = self.hidden_tab_focus(window).or_else(|| {
+                let focused = window.focused(cx)?;
+                self.folded_focus(&focused)
+            }) {
                 window.focus(&focus, cx);
             } else if let Screen::Example(presenter) = self.sessions.active()
                 && presenter.is_editable()
@@ -504,23 +514,23 @@ impl Host {
         if self.review.is_some() {
             return (self.gallery_review(p, window, cx), p);
         }
-        let (body, p, plus) = self.screen_content(p, window, cx);
+        let (body, p, controls) = self.screen_content(p, window, cx);
         // Decisions keep the header, and with it the title.
         let body = if self.files.is_some() {
-            self.desktop_header(body, p, plus, window, cx)
+            self.desktop_header(body, p, controls, window, cx)
         } else {
-            let left = self.chrome(window).new_left();
-            body.when_some(plus, |body, plus| {
-                body.child(
-                    island(p)
-                        .absolute()
-                        .top(px(frame::TOP))
-                        .left(left)
-                        .child(plus),
+            let chrome = self.chrome(window);
+            let place =
+                |control: gpui::AnyElement| island(p).absolute().top(px(frame::TOP)).child(control);
+            body.children(controls.file.map(|file| place(file).right(chrome.trailing)))
+                .children(
+                    controls
+                        .plus
+                        .map(|plus| place(plus).left(chrome.new_left())),
                 )
-            })
         };
         if self.tabs.menu.is_some() {
+            self.follow_commands(window, cx);
             return (self.desktop_menu(body, p, window, cx), p);
         }
         if let Some(panel) = &self.panel
@@ -543,7 +553,7 @@ impl Host {
         p: Palette,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> (Stateful<Div>, Palette, Option<gpui::AnyElement>) {
+    ) -> (Stateful<Div>, Palette, HeaderControls) {
         let presenter = match self.sessions.active() {
             Screen::Example(presenter) => presenter,
             Screen::Inspection(session) => {
@@ -583,16 +593,18 @@ impl Host {
                     .id(inspection::action_id("inspection-new", page, generation))
                     .flex_none()
                     .child(self.new_button(p, new, window, cx));
-                return (
-                    root.when_some(identity.filter(|_| chrome.show_identity), |root, file| {
-                        root.child(
-                            self.file_button(p, file, menu, chrome, cx)
-                                .id(inspection::action_id("inspection-file", page, generation)),
-                        )
-                    }),
-                    p,
-                    Some(plus.into_any_element()),
-                );
+                let file = identity.filter(|_| chrome.show_identity).map(|file| {
+                    div()
+                        .id(inspection::action_id("inspection-file", page, generation))
+                        .flex_none()
+                        .child(self.file_button(p, file, menu, chrome, cx))
+                        .into_any_element()
+                });
+                let controls = HeaderControls {
+                    plus: Some(plus.into_any_element()),
+                    file,
+                };
+                return (root, p, controls);
             }
         };
         let title = presenter
@@ -605,11 +617,12 @@ impl Host {
         let view = presenter.present();
         let p = effective_palette(p, &view);
         if matches!(view.content, Content::Gallery { .. }) {
-            return (self.gallery_controls(p, view, window, cx), p, None);
+            let body = self.gallery_controls(p, view, window, cx);
+            return (body, p, HeaderControls::default());
         }
-        let (body, new) = self.document_frame(p, view, window, cx);
+        let (body, new, file) = self.document_frame(p, view, window, cx);
         let plus = new.map(|new| self.new_button(p, new, window, cx).into_any_element());
-        (body, p, plus)
+        (body, p, HeaderControls { plus, file })
     }
 }
 

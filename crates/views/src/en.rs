@@ -218,6 +218,8 @@ pub mod file {
     pub const NEW_NOTE: &str = "New note";
     pub const RECOVER_DRAFTS: &str = "Unsaved tabs";
     pub const OUTLINE: &str = "Outline";
+    pub const MORE: &str = "More";
+    pub const ALL_ACTIONS: &str = "All actions";
     pub const NO_HEADINGS: &str = "No headings";
     pub const NO_RECENT: &str = "No recent files";
     pub const NO_DRAFTS: &str = "No unsaved tabs";

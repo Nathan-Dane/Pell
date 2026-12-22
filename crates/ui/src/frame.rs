@@ -5,7 +5,10 @@ pub(super) mod status;
 use super::viewport::mount;
 pub(super) use super::viewport::{CLEAR, Insets};
 use super::{Host, Icon, Palette, Screen, application, island, surfaces};
-use gpui::{Bounds, Context, Div, Pixels, Stateful, Window, div, point, prelude::*, px, rgb, size};
+use gpui::{
+    AnyElement, Bounds, Context, Div, Pixels, Stateful, Window, div, point, prelude::*, px, rgb,
+    size,
+};
 pub(super) use interaction::{AccessibleFocus, Press, document_button};
 pub(super) use note::NoteFocus;
 use pell_design::appearance::SurfaceRole;
@@ -86,15 +89,17 @@ impl Host {
         .collect()
     }
 
-    /// Build the document surface. The caller places the returned New control.
+    /// Build the document surface. The caller places the returned New control
+    /// and File button.
     pub(super) fn document_frame(
         &mut self,
         p: Palette,
         view: Presentation,
         window: &Window,
         cx: &mut Context<Self>,
-    ) -> (Stateful<Div>, Option<Control>) {
-        let destination = view.view_destination();
+    ) -> (Stateful<Div>, Option<Control>, Option<AnyElement>) {
+        // The desktop offers this view in More.
+        let destination = view.view_destination().filter(|_| self.files.is_none());
         let chrome = self.chrome(window);
         self.islands = super::chrome::Islands {
             new_note: view.new_note.is_some(),
@@ -177,7 +182,7 @@ impl Host {
             .size_full()
             .text_color(rgb(p.ink))
             .text_size(px(pell_design::BODY_SIZE));
-            return (mount(root, body), None);
+            return (mount(root, body), None, None);
         }
         let body = if let Some(lines) = lines {
             self.note(p, lines, insets, window, cx)
@@ -210,11 +215,11 @@ impl Host {
                         .next()
                         .is_some()
             });
+        let file = view.identity.filter(|_| chrome.show_identity).map(|file| {
+            self.file_button(p, file, menu, chrome, cx)
+                .into_any_element()
+        });
         let root = mount(root, body)
-            .when_some(
-                view.identity.filter(|_| chrome.show_identity),
-                |root, file| root.child(self.file_button(p, file, menu, chrome, cx)),
-            )
             .when_some(destination, |root, item| {
                 root.child(
                     island(p)
@@ -245,7 +250,7 @@ impl Host {
             })
             .children(status_island)
             .children(file_notices);
-        (root, view.new_note)
+        (root, view.new_note, file)
     }
 }
 

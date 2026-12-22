@@ -1,17 +1,19 @@
 //! Desktop tabs own independent presenters, undo histories and viewports.
 //! Only the mounted document receives native input. Saves follow their owner.
 use super::{
-    ButtonKind, Host, Palette, Screen, button, editor, frame,
+    ButtonKind, ControlId, HeaderControls, Host, Palette, Screen, button, editor,
+    files::{ActionReveal, retire_press, reveal_action},
+    frame,
     icon::{Icon, hint_face},
     island, modal, surfaces,
 };
 use gpui::{
-    AnyElement, Context, Div, FocusHandle, FontWeight, KeyDownEvent, Pixels, Render, Role,
-    ScrollHandle, Stateful, WeakEntity, Window, div, prelude::*, px,
+    Context, Div, FocusHandle, FontWeight, KeyDownEvent, Pixels, Render, Role, ScrollHandle, Size,
+    Stateful, WeakEntity, Window, div, prelude::*, px,
 };
 use pell_design::{
     appearance::{ICON_SIZES, SurfaceRole},
-    placement::{COMPACT_WIDTH, shell as header_layout, tabs::Fit},
+    placement::{COMPACT_WIDTH, panels::Bounds, shell as header_layout, tabs::Fit},
 };
 use pell_views::{
     CloseStep,
@@ -19,13 +21,14 @@ use pell_views::{
         Continuation, FileCommand, FileCompletion, FileKind, FileMenu, OpenId, PickerCompletion,
     },
     presentation::{
-        Affinity, Anchor, CloseRequest, Selection,
+        Affinity, Anchor, CloseRequest, Content, Intent, Selection,
         files::{FileDetails, Opened, labels as text},
         shell::{self, Tab},
     },
     window::WindowSessions,
 };
 use std::{
+    cell::Cell,
     collections::HashMap,
     path::{Path, PathBuf},
 };
@@ -315,9 +318,187 @@ pub(super) enum Page {
     Recent,
     Drafts,
     Outline,
+    /// Folded header commands and the way to every other action.
+    More,
+    /// Every action the active document supports.
+    Actions,
 }
+
+/// The header control a menu hangs from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Trigger {
+    Files,
+    Overflow,
+    Plus,
+    More,
+}
+
+impl Trigger {
+    /// Pages reached from More stay under it.
+    fn new(page: Page, previous: Option<Self>) -> Self {
+        match page {
+            Page::Start => Self::Plus,
+            Page::Overflow => Self::Overflow,
+            Page::More | Page::Actions => Self::More,
+            Page::Tabs | Page::Recent | Page::Drafts | Page::Outline => previous
+                .filter(|&from| from == Self::More)
+                .unwrap_or(Self::Files),
+        }
+    }
+}
+
+/// Where an action is offered when the header has room for every control.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Home {
+    Plus,
+    File,
+    More,
+    /// Elsewhere in the window, whatever its width.
+    Window,
+}
+
+/// Background file work that makes some commands wait.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pending {
+    Nothing,
+    Opens,
+    Save,
+}
+
+impl Pending {
+    /// Whether an action could run now. Running it checks again.
+    fn allows(self, action: &Action) -> bool {
+        match action {
+            Action::Command(FileCommand::New | FileCommand::Open) => self != Self::Save,
+            Action::Command(FileCommand::Save | FileCommand::SaveAs) | Action::Close => {
+                self == Self::Nothing
+            }
+            _ => true,
+        }
+    }
+}
+
+/// The one list behind More and All actions. It holds only what the document
+/// supports now, so neither menu offers a command that cannot run.
+fn actions(screen: &Screen, pending: Pending) -> Vec<(Home, &'static str, Action)> {
+    let command = |home, command: FileCommand| (home, command.label(), Action::Command(command));
+    let mut list = vec![
+        command(Home::Plus, FileCommand::New),
+        command(Home::Plus, FileCommand::Open),
+        (Home::Plus, text::RECENT, Action::Page(Page::Recent)),
+    ];
+    if let Screen::Example(presenter) = screen {
+        if presenter.can_save() {
+            list.push(command(Home::File, FileCommand::Save));
+        }
+        list.push(command(Home::File, FileCommand::SaveAs));
+    }
+    if screen.details().is_some() {
+        list.push((Home::File, text::DETAILS, Action::Details));
+    }
+    list.push((Home::File, text::CLOSE_TAB, Action::Close));
+    let mut controls = Vec::new();
+    match screen {
+        Screen::Example(presenter) => {
+            let view = presenter.present();
+            controls.extend(view.view_destination().map(|item| (Home::More, item)));
+            controls.push((Home::Window, view.undo));
+            if let Content::Note { redo, .. } | Content::Source { redo, .. } = view.content {
+                controls.push((Home::Window, redo));
+            }
+        }
+        Screen::Inspection(reader) => {
+            let view = reader.present();
+            controls.extend(view.edit_copy.map(|(item, _)| (Home::Window, item)));
+            controls.extend(view.navigation.map(|item| (Home::Window, item)));
+        }
+    }
+    list.extend(controls.into_iter().filter_map(|(home, item)| {
+        let intent = item.activation?;
+        Some((home, item.label, Action::Control(item.id, intent)))
+    }));
+    list.push((Home::Window, text::OPEN_TABS, Action::Page(Page::Tabs)));
+    list.push((
+        Home::Window,
+        text::RECOVER_DRAFTS,
+        Action::Page(Page::Drafts),
+    ));
+    if matches!(screen, Screen::Example(_)) {
+        list.push((Home::More, text::OUTLINE, Action::Page(Page::Outline)));
+    }
+    list.retain(|(.., action)| pending.allows(action));
+    list
+}
+
+/// Actions whose control folded away, then those that live in More.
+fn more_actions(
+    screen: &Screen,
+    pending: Pending,
+    plus: bool,
+    file: bool,
+) -> Vec<(&'static str, Action)> {
+    let mut list: Vec<_> = actions(screen, pending)
+        .into_iter()
+        .filter(|(home, ..)| match home {
+            Home::Plus => !plus,
+            Home::File => !file,
+            Home::More => true,
+            Home::Window => false,
+        })
+        .map(|(_, label, action)| (label, action))
+        .collect();
+    list.push((text::ALL_ACTIONS, Action::Page(Page::Actions)));
+    list
+}
+
+/// Forget a press once its release has been handled. A row gets no click when
+/// the pointer is released elsewhere, so its press would otherwise stay.
+pub(super) fn press_release(cx: &Context<Host>) -> impl IntoElement {
+    let host = cx.weak_entity();
+    gpui::canvas(
+        |_, _, _| (),
+        move |_, (), window, _| {
+            window.on_mouse_event(move |_: &gpui::MouseUpEvent, phase, window, cx| {
+                if phase.capture() {
+                    let host = host.clone();
+                    // Let a click on the same row use the press first.
+                    window.defer(cx, move |_, cx| {
+                        let _ = host.update(cx, |host, _| host.modal_press = None);
+                    });
+                }
+            });
+        },
+    )
+    .absolute()
+    .size_0()
+}
+
+/// Whether a menu's rows still match the commands it should offer.
+fn same_commands<F>(rows: &[(String, Action, F)], next: &[(&'static str, Action)]) -> bool {
+    rows.iter()
+        .map(|(label, ..)| label.as_str())
+        .eq(next.iter().map(|(label, _)| *label))
+}
+
+/// Replace a menu's commands. A command that stays keeps its focus target.
+fn carry_rows<F>(
+    mut previous: Vec<(String, Action, F)>,
+    next: Vec<(&'static str, Action)>,
+    mut fresh: impl FnMut() -> F,
+) -> Vec<(String, Action, F)> {
+    next.into_iter()
+        .map(|(label, action)| {
+            let kept = previous.iter().position(|(name, ..)| name == label);
+            let focus = kept.map_or_else(&mut fresh, |index| previous.swap_remove(index).2);
+            (label.to_owned(), action, focus)
+        })
+        .collect()
+}
+
 #[derive(Clone)]
 enum Action {
+    /// A control projected by the document, bound to the state it was shown for.
+    Control(ControlId, Intent),
     Page(Page),
     Command(FileCommand),
     Switch(OpenId),
@@ -328,13 +509,35 @@ enum Action {
 }
 pub(super) struct Menu {
     page: Page,
+    trigger: Trigger,
     rows: Vec<(String, Action, FocusHandle)>,
     /// Present on the pages that list every open tab.
     search: Option<tab_list::TabList>,
     scroll: ScrollHandle,
+    revealed: Cell<Option<ActionReveal>>,
 }
 
 impl Menu {
+    /// The focused row to scroll to after a resize, new rows or a focus change.
+    /// Pages with a tab list keep their own scroll position.
+    fn reveal(
+        &self,
+        focused: Option<usize>,
+        client: Size<Pixels>,
+        epoch: u64,
+        pressing: bool,
+    ) -> Option<usize> {
+        let focused = focused
+            .filter(|_| self.search.is_none())
+            .map(|item| ActionReveal {
+                item,
+                viewport: client,
+                generation: epoch,
+                row_height: px(pell_design::CONTROL_HEIGHT),
+            });
+        reveal_action(&self.revealed, focused, pressing)
+    }
+
     /// Page links come before the tab list. Other rows follow it.
     fn leading_controls(&self) -> usize {
         self.rows
@@ -430,6 +633,13 @@ impl Host {
         self.file_lifecycle.dismiss();
         match action {
             Action::Switch(id) => self.switch_tab(id, window, cx),
+            Action::Control(id, intent) => {
+                self.activate(id, intent, window, cx);
+                if intent.is_document() {
+                    // Return to the text, not to the control's own button.
+                    self.focus_screen(window, cx);
+                }
+            }
             Action::Close => self.close_tab(window, cx),
             Action::Heading(byte) => {
                 self.sessions.yield_focus();
@@ -454,6 +664,85 @@ impl Host {
 }
 
 impl Host {
+    /// The commands More or All actions should offer now.
+    fn command_rows(&self, page: Page) -> Option<Vec<(&'static str, Action)>> {
+        let screen = self.sessions.active();
+        let pending = if self.file_in_flight() {
+            Pending::Save
+        } else if self.sessions.opening() {
+            Pending::Opens
+        } else {
+            Pending::Nothing
+        };
+        match page {
+            Page::More => {
+                let header = self.tabs.header.as_ref();
+                let plus = header.is_some_and(|header| header.plus.is_some());
+                let file = header.is_some_and(|header| header.file.is_some());
+                Some(more_actions(screen, pending, plus, file))
+            }
+            Page::Actions => Some(
+                actions(screen, pending)
+                    .into_iter()
+                    .map(|(_, label, action)| (label, action))
+                    .collect(),
+            ),
+            _ => None,
+        }
+    }
+
+    /// Resizing and finished file work change what an open menu may offer.
+    /// Update it after this render, before the next input arrives.
+    pub(super) fn follow_commands(&self, window: &Window, cx: &mut Context<Self>) {
+        let stale = self.tabs.menu.as_ref().is_some_and(|menu| {
+            self.command_rows(menu.page)
+                .is_some_and(|next| !same_commands(&menu.rows, &next))
+        });
+        if stale {
+            let host = cx.weak_entity();
+            window.defer(cx, move |window, cx| {
+                let _ = host.update(cx, |host, cx| host.refresh_commands(window, cx));
+            });
+        }
+    }
+
+    fn refresh_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(page) = self.tabs.menu.as_ref().map(|menu| menu.page) else {
+            return;
+        };
+        let Some(next) = self.command_rows(page) else {
+            return;
+        };
+        let Some(menu) = self
+            .tabs
+            .menu
+            .as_mut()
+            .filter(|menu| !same_commands(&menu.rows, &next))
+        else {
+            return;
+        };
+        let focused = menu
+            .rows
+            .iter()
+            .find(|row| row.2.is_focused(window))
+            .map(|row| row.2.clone());
+        let previous = std::mem::take(&mut menu.rows);
+        menu.rows = carry_rows(previous, next, || cx.focus_handle().tab_stop(true));
+        if let Some(focused) = focused {
+            // Both menus end in a page link. Land there when the focused
+            // command is gone, so a repeated Enter cannot run another one.
+            let last = menu.rows.len() - 1;
+            let kept = menu.rows.iter().position(|row| row.2 == focused);
+            let index = kept.unwrap_or(last);
+            window.focus(&menu.rows[index].2, cx);
+            menu.scroll.scroll_to_item(index);
+        }
+        // A press on the old rows must not run anything in the new ones.
+        self.tabs.epoch += 1;
+        self.modal_press = None;
+        cx.notify();
+    }
+
     pub(super) fn show_desktop_menu(
         &mut self,
         page: Page,
@@ -467,16 +756,23 @@ impl Host {
         self.press = None;
         self.modal_press = None;
         self.tabs.epoch += 1;
+        let trigger = Trigger::new(page, self.tabs.menu.as_ref().map(|menu| menu.trigger));
         if self.panel.is_none() {
-            self.begin_panel(
-                FileMenu::leading(self.chrome(window).show_identity),
-                window,
-                cx,
-            );
+            let menu = if trigger == Trigger::More {
+                // File details and its Back button need the File menu beneath.
+                FileMenu::File
+            } else {
+                FileMenu::leading(self.chrome(window).show_identity)
+            };
+            self.begin_panel(menu, window, cx);
         }
         let mut rows = Vec::new();
         let mut row = |name: String, a| rows.push((name, a, cx.focus_handle().tab_stop(true)));
-        if page == Page::Start {
+        if let Some(commands) = self.command_rows(page) {
+            for (label, action) in commands {
+                row(label.into(), action);
+            }
+        } else if page == Page::Start {
             for cmd in [FileCommand::New, FileCommand::Open] {
                 row(cmd.label().into(), Action::Command(cmd));
             }
@@ -522,7 +818,7 @@ impl Host {
                 }
             }
             Page::Tabs => row(text::CLOSE_TAB.into(), Action::Close),
-            Page::Overflow => {}
+            Page::Overflow | Page::More | Page::Actions => {}
             Page::Drafts => {
                 for tab in self.shell_tabs() {
                     if tab.modified {
@@ -553,9 +849,11 @@ impl Host {
         window.focus(&focus, cx);
         self.tabs.menu = Some(Menu {
             page,
+            trigger,
             rows,
             search,
             scroll: ScrollHandle::new(),
+            revealed: Cell::new(None),
         });
         cx.notify();
     }
@@ -596,6 +894,8 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Rows see this key later and can start their own press.
+        retire_press(&mut self.modal_press, event);
         if self.tab_filter_composing(event, window, cx) {
             // The window must not move focus either. Other keys still reach the
             // platform, which may turn them into text.
@@ -605,10 +905,13 @@ impl Host {
             return;
         }
         let Some(menu) = &self.tabs.menu else { return };
-        let offered = menu
-            .rows
-            .iter()
-            .any(|(_, action, _)| matches!(action, Action::Close));
+        // These menus omit Close tab while file work is pending. Its shortcut
+        // still reaches the refusal that explains why.
+        let offered = matches!(menu.page, Page::More | Page::Actions)
+            || menu
+                .rows
+                .iter()
+                .any(|(_, action, _)| matches!(action, Action::Close));
         if let Some(close) = close_request(event, offered) {
             if close {
                 self.close_from_menu(window, cx);
@@ -667,17 +970,24 @@ impl Host {
         let chrome = self.chrome(window);
         let client = window.viewport_size();
         let top = px(frame::TOP + frame::GROUP + 6.).max(chrome.depth);
-        let width = px(if start { 252. } else { 304. }).min(client.width - px(20.));
-        let trigger = match menu.page {
-            Page::Start => self.plus_left(chrome),
-            Page::Overflow => self.overflow_left(chrome),
-            _ => chrome.new_left(),
+        let commands = start || matches!(menu.page, Page::More | Page::Actions);
+        let width = px(if commands { 252. } else { 304. }).min(client.width - px(20.));
+        let trigger = match menu.trigger {
+            Trigger::Files => chrome.new_left(),
+            Trigger::Overflow => self.overflow_left(chrome),
+            Trigger::Plus => self.plus_left(chrome),
+            Trigger::More => self.more_left(chrome),
         };
         let left = px(header_layout::menu_left(
             trigger.into(),
             width.into(),
             client.width.into(),
         ));
+        let focused = menu.rows.iter().position(|row| row.2.is_focused(window));
+        let pressing = self.modal_press.is_some();
+        if let Some(item) = menu.reveal(focused, client, epoch, pressing) {
+            menu.scroll.scroll_to_item(item);
+        }
         let searching = menu.search.is_some();
         let (role, item_role) = if searching {
             (Role::Dialog, Role::Button)
@@ -687,6 +997,8 @@ impl Host {
         let label = match menu.page {
             Page::Start => text::START,
             Page::Overflow => text::OPEN_TABS,
+            Page::More => text::MORE,
+            Page::Actions => text::ALL_ACTIONS,
             _ => text::FILES,
         };
         let card = modal::menu_card(("desktop-menu", epoch), p)
@@ -795,16 +1107,45 @@ impl Host {
                 }),
             ))
             .child(card.occlude())
+            .child(press_release(cx))
     }
 
-    /// The plus island's edge, or its fallback before the header is measured.
-    pub(super) fn plus_left(&self, chrome: super::chrome::Chrome) -> Pixels {
+    /// The header button a file menu opens from, or a leading fallback before
+    /// the header is measured.
+    pub(super) fn menu_face(&self, trailing: bool, chrome: super::chrome::Chrome) -> Bounds {
+        self.tabs.header.as_ref().map_or_else(
+            || {
+                let start = f32::from(chrome.new_left()) + pell_design::ISLAND_INSET;
+                Bounds {
+                    start,
+                    end: start + f32::from(chrome.button),
+                }
+            },
+            |header| header.menu_face(trailing),
+        )
+    }
+
+    /// The edge of plus, or of More once plus has folded.
+    fn plus_left(&self, chrome: super::chrome::Chrome) -> Pixels {
+        px(self.menu_face(false, chrome).start - pell_design::ISLAND_INSET)
+    }
+
+    fn more_left(&self, chrome: super::chrome::Chrome) -> Pixels {
         self.tabs
             .header
             .as_ref()
             .map_or(chrome.new_left(), |header| {
-                px(header.plus.start - pell_design::ISLAND_INSET)
+                px(header.more.start - pell_design::ISLAND_INSET)
             })
+    }
+
+    /// More takes over focus from a header button that folded into it.
+    pub(super) fn folded_focus(&self, focus: &FocusHandle) -> Option<FocusHandle> {
+        let header = self.tabs.header.as_ref()?;
+        let held = |id: ControlId| self.buttons.get(&id) == Some(focus);
+        let file = header.file.is_none() && held(super::files::FILE_BUTTON);
+        let plus = header.plus.is_none() && PLUS_BUTTONS.into_iter().any(held);
+        (file || plus).then(|| self.buttons.get(&("desktop", MORE)).cloned())?
     }
 
     /// The overflow control's edge. A wider window can remove the control while
@@ -817,14 +1158,14 @@ impl Host {
             .map_or_else(|| self.plus_left(chrome), px)
     }
 
-    /// Place Files, the centered tabs and plus. The document surface paints
-    /// File at the trailing edge using the same bounds. Behind a leave
-    /// decision this paints every face, including File, without interaction.
+    /// Place Files, the centered tabs with plus, then File and More. A folded
+    /// button is left out, and More lists its commands. Behind a leave decision
+    /// this paints the same faces without interaction.
     pub(super) fn desktop_header(
         &mut self,
         root: Stateful<Div>,
         p: Palette,
-        plus: Option<AnyElement>,
+        controls: HeaderControls,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
@@ -886,10 +1227,11 @@ impl Host {
                         p.ink,
                         chrome,
                     )
+                    .into_any_element()
                 });
             (Some(plus), file)
         } else {
-            (plus, None)
+            (controls.plus, controls.file)
         };
         let host = cx.weak_entity();
         let mut control = |id: usize, label: String, action: Action| {
@@ -931,6 +1273,11 @@ impl Host {
             .w(chrome.button)
             .px_0()
             .child(super::files::folder_icon(p.ink));
+        let more = control(MORE, text::MORE.into(), Action::Page(Page::More))
+            .min_w(chrome.button)
+            .w(chrome.button)
+            .px_0()
+            .child(more_icon(p.ink));
         let mut strip = island(p)
             .flex_nowrap()
             .gap(px(header_layout::GAP))
@@ -966,7 +1313,7 @@ impl Host {
                     let label = text::tab_name(title, tab.modified);
                     let ink = tab_ink(p, tab.active);
                     let (host, id) = (host.clone(), tab.id);
-                    let select = control(3 + index, label, Action::Switch(tab.id))
+                    let select = control(FIRST_TAB + index, label, Action::Switch(tab.id))
                         .when(!passive, |el| {
                             el.role(Role::Tab)
                                 .aria_selected(tab.active)
@@ -1054,6 +1401,16 @@ impl Host {
             );
         }
         let files_left = px(header.files.start);
+        let trailing = island(p)
+            .flex_nowrap()
+            .gap(px(header_layout::GAP))
+            .absolute()
+            .top(px(frame::TOP))
+            .left(px(header.trailing.start))
+            .w(px(header.trailing.width()))
+            .children(file.filter(|_| header.file.is_some()))
+            .child(more);
+        let strip = strip.children(plus.filter(|_| header.plus.is_some()));
         self.tabs.header = Some(header);
         let root = if movable {
             reorder::drag_surface(root, cx)
@@ -1067,8 +1424,8 @@ impl Host {
                 .left(files_left)
                 .child(files),
         )
-        .child(strip.children(plus))
-        .children(file)
+        .child(strip)
+        .child(trailing)
         .when(!passive, |root| root.child(self.move_status()))
     }
 }
@@ -1109,8 +1466,12 @@ fn passive_face(mut button: Stateful<Div>) -> Stateful<Div> {
     face
 }
 
-/// The overflow button's place among the header's controls.
+/// Header controls after Files and Close tab. Tabs follow them.
 const OVERFLOW: usize = 2;
+const MORE: usize = 3;
+const FIRST_TAB: usize = 4;
+/// The IDs plus has in an editable note and in a read-only file.
+const PLUS_BUTTONS: [ControlId; 2] = [("new-note", 0), ("new-inspection", 0)];
 const TAB_PADDING: f32 = 4.;
 // Each side also reserves the button's focus border.
 const TAB_SIDE: f32 = TAB_PADDING + 2.;
@@ -1123,6 +1484,15 @@ const TAB_CLOSE_FACE: f32 = 24.;
 const TAB_CLOSE: f32 = TAB_CLOSE_FACE + 3.;
 const MIN_TAB: f32 = 52.;
 const MAX_TAB: f32 = 185.;
+
+fn more_icon(ink: u32) -> Div {
+    let dot = || div().size(px(3.)).rounded_full().bg(gpui::rgb(ink));
+    div()
+        .flex()
+        .flex_none()
+        .gap(px(3.))
+        .children([dot(), dot(), dot()])
+}
 
 fn title_width(window: &Window, title: &str) -> f32 {
     let mut run = window.text_style().to_run(title.len());
@@ -1243,6 +1613,250 @@ mod tests {
         for saving in [false, true] {
             assert_eq!(HeaderState::new(true, saving), HeaderState::Passive);
         }
+    }
+
+    fn labels(list: Vec<(&'static str, Action)>) -> Vec<&'static str> {
+        list.into_iter().map(|(label, _)| label).collect()
+    }
+
+    #[test]
+    fn more_takes_over_folded_controls_and_always_leads_to_every_action() {
+        let mut screen = untitled();
+        let more = |screen: &Screen, plus, file| {
+            labels(more_actions(screen, Pending::Nothing, plus, file))
+        };
+        assert_eq!(
+            more(&screen, true, true),
+            [text::OUTLINE, text::ALL_ACTIONS]
+        );
+        assert_eq!(
+            more(&screen, true, false),
+            [
+                text::SAVE,
+                text::DETAILS,
+                text::CLOSE_TAB,
+                text::OUTLINE,
+                text::ALL_ACTIONS,
+            ]
+        );
+        assert_eq!(
+            more(&screen, false, false)[..3],
+            [text::NEW, text::OPEN, text::RECENT]
+        );
+        let all = |screen: &Screen| all_labels(screen, Pending::Nothing);
+        // Everything More can show, apart from its own link, is in the full list.
+        let listed = all(&screen);
+        for label in more(&screen, false, false) {
+            assert!(
+                label == text::ALL_ACTIONS || listed.contains(&label),
+                "{label}"
+            );
+        }
+
+        // Undo appears only while it can run.
+        assert!(!listed.contains(&"Undo"));
+        let Screen::Example(presenter) = &mut screen else {
+            panic!("editor")
+        };
+        let input = presenter.source_input().expect("input");
+        presenter.replace_source(&input, "text").expect("edit");
+        let listed = all(&screen);
+        assert!(listed.contains(&"Undo") && !listed.contains(&"Redo"));
+    }
+
+    fn all_labels(screen: &Screen, pending: Pending) -> Vec<&'static str> {
+        actions(screen, pending)
+            .into_iter()
+            .map(|(_, label, _)| label)
+            .collect()
+    }
+
+    #[test]
+    fn pending_file_work_hides_only_the_commands_it_would_refuse() {
+        let screen = untitled();
+        for (pending, hidden) in [
+            (Pending::Nothing, &[][..]),
+            (Pending::Opens, &[text::SAVE, text::CLOSE_TAB][..]),
+            (
+                Pending::Save,
+                &[text::NEW, text::OPEN, text::SAVE, text::CLOSE_TAB][..],
+            ),
+        ] {
+            let without = |mut list: Vec<&'static str>| {
+                list.retain(|label| !hidden.contains(label));
+                list
+            };
+            assert_eq!(
+                all_labels(&screen, pending),
+                without(all_labels(&screen, Pending::Nothing))
+            );
+            assert_eq!(
+                labels(more_actions(&screen, pending, false, false)),
+                without(labels(more_actions(
+                    &screen,
+                    Pending::Nothing,
+                    false,
+                    false
+                )))
+            );
+            assert!(!pending.allows(&Action::Command(FileCommand::Save)) || hidden.is_empty());
+        }
+    }
+
+    #[test]
+    fn an_open_menu_follows_changes_in_both_directions_and_keeps_focus_targets() {
+        let screen = untitled();
+        let wide = || more_actions(&screen, Pending::Nothing, true, true);
+        let narrow = || more_actions(&screen, Pending::Nothing, false, false);
+        let saving = || more_actions(&screen, Pending::Save, false, false);
+        let steps = [narrow(), saving(), narrow(), wide()];
+
+        let mut slot = 0;
+        let mut fresh = || {
+            slot += 1;
+            slot
+        };
+        let mut rows = carry_rows(Vec::new(), wide(), &mut fresh);
+        assert!(same_commands(&rows, &wide()));
+        let slot_of = |rows: &[(String, Action, i32)], label: &str| {
+            rows.iter().find(|row| row.0 == label).map(|row| row.2)
+        };
+        let link = slot_of(&rows, text::ALL_ACTIONS);
+        let mut retired = Vec::new();
+        for next in steps {
+            assert!(!same_commands(&rows, &next));
+            let before: Vec<i32> = rows.iter().map(|row| row.2).collect();
+            let expected = labels(next.clone());
+            rows = carry_rows(rows, next, &mut fresh);
+            let shown: Vec<&str> = rows.iter().map(|row| row.0.as_str()).collect();
+            assert_eq!(shown, expected);
+            // The link survives every step and stays last.
+            assert_eq!(slot_of(&rows, text::ALL_ACTIONS), link);
+            assert_eq!(rows.last().map(|row| row.2), link);
+            // A command that comes back gets a new target.
+            assert!(rows.iter().all(|row| !retired.contains(&row.2)));
+            retired.extend(
+                before
+                    .into_iter()
+                    .filter(|slot| rows.iter().all(|row| row.2 != *slot)),
+            );
+        }
+        assert!(!retired.is_empty());
+    }
+
+    #[test]
+    fn a_shorter_window_reveals_the_focused_row_without_undoing_a_manual_scroll() {
+        let menu = Menu {
+            page: Page::Actions,
+            trigger: Trigger::More,
+            rows: Vec::new(),
+            search: None,
+            scroll: ScrollHandle::new(),
+            revealed: Cell::new(None),
+        };
+        let client = |height| gpui::size(px(430.), px(height));
+        let last = Some(11);
+        // End focuses the last row while the whole menu fits.
+        assert_eq!(menu.reveal(last, client(720.), 1, false), last);
+        // The rows stay the same, but the shorter window hides the focused one.
+        assert_eq!(menu.reveal(last, client(390.), 1, false), last);
+        // A wheel scroll redraws at the same size and keeps its position.
+        for _ in 0..2 {
+            assert_eq!(menu.reveal(last, client(390.), 1, false), None);
+        }
+        // Growing the window, moving focus and new rows each reveal it once.
+        assert_eq!(menu.reveal(last, client(500.), 1, false), last);
+        assert_eq!(menu.reveal(Some(0), client(500.), 1, false), Some(0));
+        assert_eq!(menu.reveal(Some(0), client(500.), 2, false), Some(0));
+        assert_eq!(menu.reveal(Some(0), client(500.), 2, false), None);
+        // A pointer press must not move the row beneath it, even afterwards.
+        assert_eq!(menu.reveal(Some(3), client(500.), 2, true), None);
+        assert_eq!(menu.reveal(Some(3), client(500.), 2, false), None);
+        assert_eq!(menu.reveal(None, client(390.), 2, false), None);
+    }
+
+    #[test]
+    fn a_key_after_an_unfinished_press_lets_a_shorter_window_reveal_its_row() {
+        let menu = Menu {
+            page: Page::Actions,
+            trigger: Trigger::More,
+            rows: Vec::new(),
+            search: None,
+            scroll: ScrollHandle::new(),
+            revealed: Cell::new(None),
+        };
+        let key = |key, is_held| KeyDownEvent {
+            keystroke: gpui::Keystroke::parse(key).expect("menu key"),
+            is_held,
+            prefer_character_input: false,
+        };
+        let client = |height| gpui::size(px(430.), px(height));
+        let last = Some(11);
+        // Press a row, then release outside it. No click arrives to end the press.
+        let mut press = Some(());
+        assert_eq!(menu.reveal(Some(2), client(720.), 1, press.is_some()), None);
+        // A repeat of the activating key belongs to its press.
+        for held in ["enter", "space"] {
+            retire_press(&mut press, &key(held, true));
+            assert_eq!(press, Some(()));
+        }
+        retire_press(&mut press, &key("end", false));
+        assert_eq!(press, None);
+        assert_eq!(menu.reveal(last, client(720.), 1, press.is_some()), last);
+        assert_eq!(menu.reveal(last, client(390.), 1, press.is_some()), last);
+        // Held navigation and a fresh activation retire an older press too.
+        for event in [key("down", true), key("tab", false), key("enter", false)] {
+            let mut press = Some(());
+            retire_press(&mut press, &event);
+            assert_eq!(press, None);
+        }
+    }
+
+    #[test]
+    fn a_read_only_tab_offers_no_editing_actions() {
+        use pell_views::presentation::{Inspection, SourcePage, SourceSpan};
+        let mut reader = Inspection::new(|_| {
+            Ok(SourcePage {
+                offset: 0,
+                editable: None,
+                spans: vec![SourceSpan::Raw(vec![255])],
+                more: true,
+            })
+        })
+        .with_path("data.bin".into());
+        let reply = reader.take_read().expect("page").execute();
+        assert!(reader.deliver(reply));
+        let screen = Screen::Inspection(reader);
+        let list = more_actions(&screen, Pending::Nothing, false, false);
+        assert_eq!(
+            labels(list),
+            [
+                text::NEW,
+                text::OPEN,
+                text::RECENT,
+                text::DETAILS,
+                text::CLOSE_TAB,
+                text::ALL_ACTIONS,
+            ]
+        );
+        // The next page exists, the previous one does not.
+        let pages = actions(&screen, Pending::Nothing)
+            .into_iter()
+            .filter(|(.., action)| matches!(action, Action::Control(..)));
+        assert_eq!(pages.count(), 1);
+    }
+
+    #[test]
+    fn pages_opened_from_more_stay_under_it() {
+        let from = Trigger::new;
+        for page in [Page::Tabs, Page::Recent, Page::Drafts, Page::Outline] {
+            assert!(from(page, Some(Trigger::More)) == Trigger::More);
+            assert!(from(page, Some(Trigger::Files)) == Trigger::Files);
+            assert!(from(page, Some(Trigger::Plus)) == Trigger::Files);
+            assert!(from(page, None) == Trigger::Files);
+        }
+        assert!(from(Page::Actions, Some(Trigger::More)) == Trigger::More);
+        assert!(from(Page::Start, Some(Trigger::More)) == Trigger::Plus);
     }
 
     #[test]

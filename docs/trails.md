@@ -58,10 +58,20 @@ history and viewport without accepting input meant for the previous tab.
    `cargo test -p pell-ui --lib tab_list` for keyboard order and list height.
 
 6. [Header placement](../crates/design/src/placement/shell.rs) centers the tabs
-   and plus between Files and File. [Chrome](../crates/ui/src/chrome.rs) turns the
+   and plus between Files and the island with File and More. It also decides when
+   File and plus fold into More. [Chrome](../crates/ui/src/chrome.rs) turns the
    same bounds into drag regions and the desktop host anchors its menus to them.
    Run `cargo test -p pell-design placement::shell` for fitting and
    `cargo test -p pell-ui --lib chrome` for native button clearance.
+   `actions` in the [desktop host](../crates/ui/src/desktop.rs) is the one list
+   behind More and All actions. Run `cargo test -p pell-ui --lib desktop::tests`
+   for folded and pending commands and `popup_tracks_its_invoker` for menu anchors. By hand,
+   fold a focused File or plus by resizing and check that focus moves to More.
+   `follow_commands` updates an open menu. Resize it both ways and let a slow
+   save finish behind it, then check that focus stays on a listed action.
+   Press End in All actions and shorten the window. The focused row should stay
+   visible, and scrolling away from it afterwards should hold. Repeat after
+   pressing a row and releasing outside it, with and without a key in between.
 7. Tab moves start in [reorder](../crates/ui/src/desktop/reorder.rs), which
    names the source and target by `OpenId`. [Window sessions](../crates/views/src/window.rs)
    pass them to `Workspace::relocate`, the only place that changes the order. Run

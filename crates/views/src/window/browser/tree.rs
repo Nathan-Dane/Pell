@@ -2,14 +2,13 @@
 //! here: rows are described by runs of entries, never one by one.
 use super::{
     listing::{Item, Listing},
-    path::FolderPath,
     work::{Garbage, Load, LoadReply, LoadSource, Step, Ticket},
 };
-use crate::presentation::sidebar::{EntryKind, FolderState, RowKey, Spot};
-use pell_actions::browse::{BrowseRoot, ListedFile};
+use crate::presentation::sidebar::{FolderState, RowKey, Spot};
+use pell_actions::browse::{BrowseRoot, ListedFolder};
 use std::{
     collections::{HashMap, HashSet},
-    ffi::OsString,
+    ffi::OsStr,
     mem,
     path::Path,
     sync::{
@@ -32,7 +31,8 @@ pub(super) struct Tree {
 /// A folder that was expanded at least once. Collapsing keeps its entries.
 struct Folder {
     parent: Option<RowKey>,
-    path: FolderPath,
+    /// Shares the names above it with every other folder here.
+    path: ListedFolder,
     /// Folders known below this one, in display order.
     children: Vec<RowKey>,
     expanded: bool,
@@ -47,7 +47,7 @@ struct Request {
 }
 
 impl Folder {
-    fn new(parent: Option<RowKey>, path: FolderPath, serial: u32) -> Self {
+    fn new(parent: Option<RowKey>, path: ListedFolder, serial: u32) -> Self {
         Self {
             parent,
             path,
@@ -167,7 +167,7 @@ pub(super) enum Delivered {
 }
 
 impl Tree {
-    pub fn new(root: BrowseRoot, path: FolderPath, serial: u32) -> Self {
+    pub fn new(root: BrowseRoot, path: ListedFolder, serial: u32) -> Self {
         // No entry can carry this key, as no listing uses the same serial.
         let base = RowKey {
             listing: serial,
@@ -188,11 +188,7 @@ impl Tree {
 
     /// The same root, browsed from one of its listed folders.
     pub fn below(&self, folder: Spot, serial: u32) -> Option<Self> {
-        let item = self.item(folder)?;
-        if item.kind != EntryKind::Folder {
-            return None;
-        }
-        let path = self.path_to(folder)?;
+        let path = self.item(folder)?.folder()?;
         Some(Self::new(self.root.clone(), path, serial))
     }
 
@@ -201,7 +197,7 @@ impl Tree {
     }
 
     /// Names from the root down to the browsed folder.
-    pub fn names(&self) -> Vec<OsString> {
+    pub fn names(&self) -> Vec<&OsStr> {
         self.folders
             .get(&self.base)
             .map_or_else(Vec::new, |base| base.path.components())
@@ -293,28 +289,11 @@ impl Tree {
         })
     }
 
-    /// Name a listed file for a checked Open.
-    pub fn file(&self, spot: Spot) -> Option<ListedFile> {
-        if self.item(spot)?.kind != EntryKind::File {
-            return None;
-        }
-        self.root.file(self.path_to(spot)?.components())
-    }
-
-    fn path_to(&self, spot: Spot) -> Option<FolderPath> {
-        let name = self.item(spot)?.name.clone();
-        Some(self.folders.get(&spot.folder)?.path.child(name))
-    }
-
     /// Show a folder's children. The caller requests a listing.
     pub fn expand(&mut self, spot: Spot, serial: u32) -> bool {
-        let Some(item) = self.item(spot) else {
+        let Some(path) = self.item(spot).and_then(Item::folder) else {
             return false;
         };
-        if item.kind != EntryKind::Folder {
-            return false;
-        }
-        let name = item.name.clone();
         if let Some(folder) = self.folders.get_mut(&spot.key) {
             folder.expanded = true;
         } else {
@@ -326,7 +305,6 @@ impl Tree {
                 .children
                 .partition_point(|child| parent.listing.position_of(*child) < position);
             parent.children.insert(at, spot.key);
-            let path = parent.path.child(name);
             let folder = Folder::new(Some(spot.folder), path, serial);
             self.folders.insert(spot.key, folder);
         }
@@ -380,7 +358,7 @@ impl Tree {
                 serial,
             },
             cancel,
-            source: LoadSource::Open(self.root.clone(), folder.path.clone()),
+            source: LoadSource::Open(folder.path.clone()),
             listing,
             previous,
         })

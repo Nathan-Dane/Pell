@@ -34,17 +34,15 @@ impl WindowMaterials {
         // foreground executor even when the window is inactive and not drawing.
         let state = current.clone();
         let monitor = window.spawn(cx, async move |cx| {
-            loop {
+            observe_preferences(async || {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
-                let result = cx.update(|window, _| {
+                cx.update(|window, _| {
                     if apply(window, &state) {
                         window.refresh();
                     }
-                });
-                if result.is_err() {
-                    break;
-                }
-            }
+                })
+            })
+            .await
         });
         Self {
             current,
@@ -66,6 +64,15 @@ impl WindowMaterials {
         {
             MaterialCapabilities::default()
         }
+    }
+}
+
+// A busy GPUI app borrow can fail a window update. Only the owning task's
+// cancellation ends observation; every attempt waits for its own timer.
+#[cfg(any(target_os = "macos", test))]
+async fn observe_preferences<E>(mut tick: impl AsyncFnMut() -> Result<(), E>) {
+    loop {
+        let _ = tick().await;
     }
 }
 
@@ -108,6 +115,40 @@ impl MaterialCapabilities {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn busy_window_still_receives_the_next_preference_change() {
+        use std::{
+            cell::Cell,
+            future::poll_fn,
+            task::{Context, Poll, Waker},
+        };
+        let current = Cell::new(MaterialCapabilities::macos(false, false));
+        let mode = Cell::new(None);
+        let mut busy = true;
+        let mut observer = std::pin::pin!(observe_preferences(async || {
+            let mut waiting = true;
+            poll_fn(|_| {
+                if std::mem::take(&mut waiting) {
+                    Poll::Pending
+                } else {
+                    Poll::Ready(())
+                }
+            })
+            .await;
+            if std::mem::take(&mut busy) {
+                return Err(());
+            }
+            MaterialCapabilities::macos(true, false).apply_to(&current, |m| mode.set(Some(m)));
+            Ok(())
+        }));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(observer.as_mut().poll(&mut cx).is_pending());
+        assert!(observer.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(mode.get(), None);
+        assert!(observer.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(mode.get(), Some(WindowBackgroundAppearance::Opaque));
+    }
 
     #[test]
     fn either_accessibility_setting_requires_opaque_surfaces() {

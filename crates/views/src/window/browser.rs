@@ -22,7 +22,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
 };
 use tree::{Delivered, Tree};
@@ -36,7 +36,8 @@ const ROOT_JOBS: usize = 2;
 /// Earlier locations keep their listings, so their number is bounded.
 const HISTORY: usize = 8;
 
-/// One use of the folder picker. A newer one retires it.
+/// One use of the folder picker. A newer one retires it, and no other browser
+/// accepts it.
 #[must_use]
 pub struct FolderPicker(u32);
 
@@ -52,7 +53,6 @@ pub struct Browser {
     queue: VecDeque<Queued>,
     running: Vec<Running>,
     garbage: Garbage,
-    serial: u32,
 }
 
 #[derive(Default)]
@@ -77,7 +77,7 @@ enum StorageJob {
 }
 
 struct Running {
-    id: u32,
+    id: u64,
     /// The root a storage job can block on. Absent for work in memory.
     lane: Option<u32>,
 }
@@ -112,7 +112,6 @@ impl Browser {
             queue: VecDeque::new(),
             running: Vec::new(),
             garbage: Garbage::new(),
-            serial: 0,
         }
     }
 
@@ -120,7 +119,7 @@ impl Browser {
 
     /// Call when the native folder picker opens.
     pub fn begin_choice(&mut self) -> FolderPicker {
-        let serial = self.mint();
+        let serial = mint();
         self.picker = Some(serial);
         FolderPicker(serial)
     }
@@ -177,7 +176,7 @@ impl Browser {
         let Some(spot) = self.resolve(target) else {
             return false;
         };
-        let serial = self.mint();
+        let serial = mint();
         let Some(tree) = self.tree.as_ref().and_then(|t| t.below(spot, serial)) else {
             return false;
         };
@@ -268,7 +267,7 @@ impl Browser {
     }
 
     fn expand(&mut self, spot: Spot) -> bool {
-        let serial = self.mint();
+        let serial = mint();
         let Some(tree) = &mut self.tree else {
             return false;
         };
@@ -302,7 +301,7 @@ impl Browser {
     }
 
     fn request(&mut self, folder: RowKey) {
-        let serial = self.mint();
+        let serial = mint();
         let Some(tree) = &mut self.tree else {
             return;
         };
@@ -320,7 +319,7 @@ impl Browser {
     pub fn next_work(&mut self) -> Option<Work> {
         self.drop_cancelled();
         let (lane, job) = self.next_job()?;
-        let id = self.mint();
+        let id = next_job_id();
         self.running.push(Running { id, lane });
         Some(Work { id, job })
     }
@@ -379,7 +378,13 @@ impl Browser {
     /// Apply a reply if its request is still current. Return whether anything
     /// displayed can differ. Take new work afterwards either way.
     pub fn deliver(&mut self, reply: Reply) -> bool {
-        self.running.retain(|running| running.id != reply.id);
+        let Some(job) = self.running.iter().position(|job| job.id == reply.id) else {
+            // Another browser started this job. It can still be large or hold
+            // a folder open, so release it on a worker.
+            self.garbage.push(Box::new(reply));
+            return false;
+        };
+        self.running.swap_remove(job);
         match reply.done {
             Done::Released => false,
             Done::Chosen(serial, result) => {
@@ -389,7 +394,7 @@ impl Browser {
                 self.opening = None;
                 match result {
                     Ok(root) => {
-                        let base = self.mint();
+                        let base = mint();
                         self.visit(Tree::new(root, serial, Vec::new(), base));
                     }
                     Err(error) => self.choice_error = Some(error),
@@ -665,23 +670,40 @@ impl Browser {
         self.tree.as_ref()?.file(self.resolve(target)?)
     }
 
-    /// Mark the document that a checked Open returned for a row.
-    pub fn mark_open(&mut self, key: RowKey, document: OpenId) {
-        self.opened.insert(key, document);
+    /// Mark the document that a checked Open returned for a row. The row can be
+    /// hidden or belong to an earlier location by then. A row that is gone or
+    /// comes from another browser is refused.
+    pub fn mark_open(&mut self, target: &Target, document: OpenId) -> bool {
+        let known = self
+            .tree
+            .iter()
+            .chain(&self.history)
+            .any(|tree| tree.base == target.base && tree.item(target.spot).is_some());
+        if known {
+            self.opened.insert(target.key(), document);
+        }
+        known
     }
 
     /// Forget a closed document.
     pub fn forget_open(&mut self, document: OpenId) {
         self.opened.retain(|_, open| *open != document);
     }
+}
 
-    fn mint(&mut self) -> u32 {
-        self.serial = self
-            .serial
-            .checked_add(1)
-            .expect("browser identifiers exhausted");
-        self.serial
-    }
+/// Identify a picker, location or listing. Values are unique in this process,
+/// so nothing from another browser, open or closed, can match one here.
+fn mint() -> u32 {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .expect("browser identifiers exhausted")
+}
+
+/// Jobs are far more frequent than listings, so they count separately.
+fn next_job_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .expect("browser job identifiers exhausted")
 }
 
 impl NameFilter {

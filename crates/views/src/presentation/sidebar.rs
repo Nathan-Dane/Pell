@@ -4,7 +4,8 @@ use pell_actions::OpenId;
 pub use pell_actions::browse::{BrowseError, EntryKind, ListedFile};
 
 /// One entry in this window's tree. It survives sorting, collapsing and a
-/// refresh that still finds the same native name and kind. Never reused.
+/// refresh that still finds the same native name and kind. Never reused, not even
+/// by another window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RowKey {
     pub(crate) listing: u32,

@@ -515,7 +515,7 @@ fn focus_selection_and_the_open_document_are_independent() {
     let (lake, huts) = (target(&browser, "lake.md"), target(&browser, "Huts.csv"));
     let document = OpenId::new();
     assert!(browser.select(&lake) && browser.focus(&huts));
-    browser.mark_open(lake.key(), document);
+    assert!(browser.mark_open(&lake, document));
     browser.move_focus(Move::Last);
     let row = row(&browser, "lake.md");
     assert!(row.selected && !row.focused);
@@ -552,6 +552,69 @@ fn back_restores_the_earlier_location() {
     settle(&mut browser);
     assert_eq!(labels(&browser), before);
     assert!(!browser.can_go_back() && !browser.back());
+}
+
+#[test]
+fn nothing_from_another_browser_is_accepted() {
+    // Equal disks and equal steps, as after closing and reopening a window.
+    let (_, mut first) = engadin();
+    let (_, mut second) = engadin();
+
+    let foreign = first.begin_choice();
+    let own = second.begin_choice();
+    assert!(!second.finish_choice(foreign, Some("/Foreign".into())));
+    assert!(second.finish_choice(own, Some("/Own".into())));
+    pick(&mut first, "/Foreign");
+    let chosen = first.next_work().expect("open the root").run();
+    let own = second.next_work().expect("open the root").run();
+    assert!(!second.deliver(chosen));
+    assert!(second.is_opening());
+    assert!(second.deliver(own));
+    settle(&mut second);
+    assert_eq!(second.location().expect("location").label, "Own");
+
+    // Equal rows have different keys, so one window cannot act on the other's.
+    let (_, mut first) = engadin();
+    assert_eq!(labels(&first), labels(&second));
+    let lake = target(&first, "lake.md");
+    let transport = target(&first, "Transport");
+    assert_ne!(lake.key().id(), target(&second, "lake.md").key().id());
+    assert!(second.resolve_file(&lake).is_none());
+    assert!(!second.focus(&lake) && !second.select(&lake));
+    assert!(!second.toggle(&transport) && !second.enter(&transport));
+    assert!(!second.mark_open(&lake, OpenId::new()));
+
+    // A foreign filter reply leaves the running filter in place.
+    first.set_filter("lake");
+    second.set_filter("lake");
+    let foreign = first.next_work().expect("filter").run();
+    let own = second.next_work().expect("filter").run();
+    assert!(!second.deliver(foreign));
+    assert!(second.is_filter_pending());
+    assert_eq!(second.count(), 3);
+    assert!(second.deliver(own));
+    assert_eq!(labels(&second), ["lake.md"]);
+}
+
+#[test]
+fn a_foreign_reply_frees_no_storage_slot() {
+    let (_, mut other) = engadin();
+    let disk = Disk::default();
+    disk.put(&[], &[("a", FOLDER), ("b", FOLDER), ("c", FOLDER)]);
+    disk.put(&["c"], &[]);
+    let mut browser = disk.browse();
+    settle(&mut browser);
+    for name in ["a", "b", "c"] {
+        toggle(&mut browser, name);
+    }
+    let _first = browser.next_work().expect("first listing");
+    let _second = browser.next_work().expect("second listing");
+    other.refresh();
+    let foreign = other.next_work().expect("listing").run();
+    assert!(!browser.deliver(foreign));
+    // Only the release of the foreign reply can run.
+    settle(&mut browser);
+    assert_eq!(row(&browser, "c").state, Some(FolderState::Loading));
 }
 
 #[test]

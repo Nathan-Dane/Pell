@@ -20,12 +20,12 @@ pub(super) type Garbage = Vec<Box<dyn Send>>;
 /// after the window has moved on. Its slot stays taken until then.
 #[must_use]
 pub struct Work {
-    pub(super) id: u32,
+    pub(super) id: u64,
     pub(super) job: Job,
 }
 
 pub struct Reply {
-    pub(super) id: u32,
+    pub(super) id: u64,
     pub(super) done: Done,
 }
 

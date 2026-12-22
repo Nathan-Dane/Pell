@@ -29,6 +29,7 @@ mod icon;
 mod inspection;
 mod modal;
 mod new_note;
+mod sidebar;
 mod surfaces;
 mod viewport;
 #[cfg(windows)]
@@ -162,6 +163,7 @@ fn launch(
             last_title: title.into(),
             files,
             tabs: Default::default(),
+            sidebar: Default::default(),
             panel: None,
             file_lifecycle: Default::default(),
             file_failure: None,
@@ -223,6 +225,7 @@ struct Host {
     last_title: String,
     files: Option<Files>,
     tabs: desktop::Tabs,
+    sidebar: sidebar::Sidebar,
     panel: Option<files::Panel>,
     file_failure: Option<&'static str>,
     /// A named background failure survives automatic tab activation.
@@ -380,6 +383,7 @@ fn heading(title: &'static str) -> Stateful<Div> {
 impl Render for Host {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.islands = Default::default();
+        self.settle_sidebar(window, cx);
         #[cfg(not(windows))]
         {
             self.caption = pell_platform::caption(window);
@@ -448,7 +452,8 @@ impl Render for Host {
                             .buttons
                             .values()
                             .any(|button| button.is_focused(window))
-                        || host.tab_focused(window))
+                        || host.tab_focused(window)
+                        || host.tab_row_focused(window))
                 {
                     cx.stop_propagation();
                     return;
@@ -526,6 +531,7 @@ impl Host {
                         .map(|plus| place(plus).left(chrome.new_left())),
                 )
         };
+        let body = self.sidebar_layer(body, p, window, cx);
         if self.tabs.menu.is_some() {
             self.follow_commands(window, cx);
             return (self.desktop_menu(body, p, window, cx), p);
@@ -584,7 +590,7 @@ impl Host {
                 let new = session.new_note();
                 let generation = self.file_lifecycle.generation();
                 let menu = new.activation.filter(|_| {
-                    self.files.is_some() && self.panel.is_none() && !self.file_in_flight()
+                    self.files.is_some() && !self.modal_open() && !self.file_in_flight()
                 });
                 let plus = div()
                     .id(inspection::action_id("inspection-new", page, generation))
@@ -631,7 +637,7 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.dialog.is_some() || self.panel.is_some() || self.showing_pattern() {
+        if self.dialog.is_some() || self.modal_open() || self.showing_pattern() {
             return;
         }
         if intent.is_new() {
@@ -694,7 +700,7 @@ impl Host {
         icon: Option<Icon>,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        if self.panel.is_some() {
+        if self.modal_open() {
             let enabled = item.activation.take().is_some();
             if let Some(icon) = icon {
                 let face = button(false, cx, p, item.id, item.label, ButtonKind::Disabled);

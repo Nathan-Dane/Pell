@@ -102,7 +102,7 @@ impl Host {
         window: &gpui::Window,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        if self.panel.is_some() {
+        if self.modal_open() {
             if let Some((edit, _)) = &mut view.edit_copy {
                 edit.activation = None;
             }
@@ -136,7 +136,7 @@ impl Host {
                 .map(|item| (item, None))
                 .collect()
         };
-        let pane = viewport::document_pane(window);
+        let pane = self.document_pane(window);
         let (lower, notice) = frame::status::inspection_notice(
             window,
             p,
@@ -168,12 +168,15 @@ impl Host {
         let file_notices = self.file_notices(p, pane.width(), depth, progress, window, |bottom| {
             insets.clear_top(bottom.into());
         });
+        // A sheet shows the file messages beside itself and covers the rest.
+        let sheet = self.sheet_open();
+        let file_notices = if sheet { Vec::new() } else { file_notices };
         let mount = |listing: Stateful<Div>| {
             viewport::mount(
                 root,
                 viewport::in_pane(pane, listing)
-                    .child(notice)
-                    .children(tools)
+                    .children((!sheet).then_some(notice))
+                    .children(tools.filter(|_| !sheet))
                     .children(file_notices),
             )
         };
@@ -181,7 +184,7 @@ impl Host {
         let listing = div()
             .id("inspection")
             .role(Role::Group)
-            .when(self.panel.is_none(), |el| el.track_focus(focus))
+            .when(!self.modal_open(), |el| el.track_focus(focus))
             .absolute()
             .inset_0()
             .overflow_hidden();
@@ -205,7 +208,7 @@ impl Host {
         if view.spans.is_empty() {
             // Keep the listing focus mounted across a slow read. Completion must
             // not steal focus if the user moved elsewhere while waiting.
-            if self.panel.is_some() || !self.buttons[&LISTING].is_focused(window) {
+            if self.modal_open() || !self.buttons[&LISTING].is_focused(window) {
                 return mount(div().id("inspection-empty").size_full());
             }
             return mount(
@@ -234,7 +237,7 @@ impl Host {
         };
         let listing = listing.aria_label(label).on_key_down(cx.listener(
             move |host, event: &gpui::KeyDownEvent, _, cx| {
-                if host.panel.is_some() {
+                if host.modal_open() {
                     return;
                 }
                 let key = &event.keystroke;
@@ -298,7 +301,7 @@ impl Host {
         mount(
             listing
                 .child(scroll)
-                .when(self.tab_navigation && self.panel.is_none(), |el| {
+                .when(self.tab_navigation && !self.modal_open(), |el| {
                     el.child(focus_cue())
                 }),
         )

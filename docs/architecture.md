@@ -189,11 +189,28 @@ choosing its recipient. Actions matches the generation and original owner,
 then Views checks the receipt against that session. Inspection pages use
 their own tickets. The native kit owns focus, scroll and notice placement.
 
-The host keeps the live tab list apart from the menu that shows it. The list
-holds its filter, scroll position and one focus target per open identity. The
-surface that mounts it also retires it. A menu returns lost focus to the
-filter. Any other surface does so only for a list row that had focus and
-scrolled away, so a list that is merely visible never takes focus from the text.
+The overflow menu and the Files sidebar each keep their own live list. A list
+holds its filter, sections, scroll positions and one focus target per open
+identity or recent path. The menu retires its list when it closes. The
+sidebar's list lasts as long as the window, so hiding it or visiting another
+menu keeps its filter and place. Mounting never replaces a list that is already
+there. Row slots are never reused in a window, and only a press on a list's own
+rows is cancelled when that list changes. A menu or sheet returns lost focus to
+the filter. A dock does so only for its own row or control, so a visible list
+never takes focus from the text.
+
+The UI's `sidebar` module owns whether Files is hidden, docked or a sheet.
+Design's `placement::sidebar` decides which form fits. Every change of form
+starts a new epoch, which retires pointer presses and held keys from the
+previous one. New, Open and row choices run the same host actions as the
+menus. A docked sidebar behind a menu or decision only paints, so the document
+does not move. A sheet makes the document inert like a menu does. Save
+conflicts, decisions and native pickers replace it. A finished Open cannot
+take focus from either form. Dismissing a sheet returns to the button that
+opened it, or to the document after a menu route.
+
+The header and lists compare Views' `OpenState` on each frame. They project file
+details again only when a document, its order or its modified state changes.
 
 The shell projects tab labels and tree rows from supplied data. Listing
 and filter changes invalidate previous row targets. The tree is exercised
@@ -285,8 +302,8 @@ as later siblings, outside the scroll transform. The outer window places
 native caption targets above every screen, including confirmation dialogs.
 
 A log, table or code view can supply a different renderer in that same slot.
-`viewport::document_pane` gives the document's horizontal bounds in the window.
-It fills the client until a panel docks. `viewport::in_pane` clips the renderer,
+`Host::document_pane` gives the document's horizontal bounds in the window.
+It fills the client until the Files sidebar docks. A sheet does not change it. `viewport::in_pane` clips the renderer,
 history, status and notices to those bounds and is the only place that adds the
 offset. Size its children from the pane width and place them from its left edge.
 The editor reads its canvas bounds, which already include the offset, for paint,

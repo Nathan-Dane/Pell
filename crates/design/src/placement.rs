@@ -5,6 +5,7 @@ use crate::{CONTROL_HEIGHT, ISLAND_INSET};
 pub mod menu;
 pub mod panels;
 pub mod shell;
+pub mod sidebar;
 pub mod workspace;
 
 pub const EDGE: f32 = 14.;

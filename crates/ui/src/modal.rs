@@ -62,6 +62,9 @@ pub(super) enum Target {
     File(FileScope, &'static str),
     FileMenu(FileScope, FileMenu, &'static str),
     Desktop(u64, usize),
+    Sidebar(u64, usize),
+    /// The Files button, bound to the form of the sidebar it would change.
+    Files(u64),
     Gallery(u64, Key),
 }
 
@@ -71,11 +74,18 @@ pub(super) struct Press {
     button: Option<KeyboardButton>,
 }
 
+impl Press {
+    pub(super) fn target(self) -> Target {
+        self.target
+    }
+}
+
 impl Target {
     fn current(self, host: &Host) -> bool {
         match self {
             Self::File(scope, _) | Self::FileMenu(scope, _, _) => host.file_scope() == scope,
             Self::Desktop(epoch, _) => host.desktop_current(epoch),
+            Self::Sidebar(epoch, _) | Self::Files(epoch) => host.sidebar_current(epoch),
             Self::Gallery(serial, _) => host.patterns.as_ref().is_some_and(|g| g.serial == serial),
         }
     }
@@ -181,6 +191,42 @@ impl Host {
         self.guarded_action_when(button, target, focus, cx, |_| true, activate)
     }
 
+    /// Guard a button that a pointer can press without taking focus from the
+    /// text. The keyboard still needs focus on it. Report which one was used.
+    pub(super) fn guarded_toggle(
+        &self,
+        button: Stateful<Div>,
+        target: Target,
+        focus: &FocusHandle,
+        cx: &Context<Self>,
+        activate: impl Fn(&mut Self, bool, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        let keyboard = focus.clone();
+        let focus = focus.clone();
+        button
+            .track_focus(&focus)
+            .capture_any_mouse_down(cx.listener(
+                move |host, event: &gpui::MouseDownEvent, window, _| {
+                    window.prevent_default();
+                    host.modal_press = (event.button == MouseButton::Left && target.current(host))
+                        .then_some(target.pointer());
+                },
+            ))
+            .capture_key_down(cx.listener(move |host, event: &KeyDownEvent, window, _| {
+                let active = window.is_window_active()
+                    && keyboard.is_focused(window)
+                    && target.current(host);
+                target.key_down(&mut host.modal_press, event, active);
+            }))
+            .on_click(cx.listener(move |host, event: &ClickEvent, window, cx| {
+                let keyboard = event.is_keyboard();
+                let ready = !keyboard || (window.is_window_active() && focus.is_focused(window));
+                if target.current(host) && target.accepts(&mut host.modal_press, event, ready) {
+                    activate(host, keyboard, window, cx);
+                }
+            }))
+    }
+
     pub(super) fn guarded_action_when(
         &self,
         button: Stateful<Div>,
@@ -283,6 +329,46 @@ fn modal_release_requires_the_original_focused_action() {
     held = Some(save.pointer());
     assert!(save.accepts(&mut held, &click, true));
     assert!(!save.accepts(&mut held, &click, true));
+}
+
+#[test]
+fn a_sidebar_press_ends_with_the_surface_it_began_on() {
+    let click = ClickEvent::Mouse(Default::default());
+    let dock = Target::Sidebar(1, 0);
+    // The same control in the sheet that replaced the dock.
+    let sheet = Target::Sidebar(2, 0);
+    assert!(!sheet.accepts(&mut Some(dock.pointer()), &click, true));
+    // A header control in the same position is another target.
+    assert!(!Target::Desktop(1, 0).accepts(&mut Some(dock.pointer()), &click, true));
+    assert!(dock.accepts(&mut Some(dock.pointer()), &click, true));
+    assert!(dock.pointer().target() == dock);
+}
+
+#[test]
+fn files_ignores_a_press_held_while_the_sidebar_changes_form() {
+    let click = ClickEvent::Mouse(Default::default());
+    let (before, after) = (Target::Files(1), Target::Files(2));
+    assert!(!after.accepts(&mut Some(before.pointer()), &click, true));
+    assert!(after.accepts(&mut Some(after.pointer()), &click, true));
+
+    let press = KeyDownEvent {
+        keystroke: gpui::Keystroke::parse("enter").expect("enter"),
+        is_held: false,
+        prefer_character_input: false,
+    };
+    let release = ClickEvent::Keyboard(gpui::KeyboardClickEvent {
+        button: KeyboardButton::Enter,
+        ..Default::default()
+    });
+    let mut pending = None;
+    before.key_down(&mut pending, &press, true);
+    // Repeats after the change belong to the old press.
+    let repeat = KeyDownEvent {
+        is_held: true,
+        ..press
+    };
+    after.key_down(&mut pending, &repeat, true);
+    assert!(!after.accepts(&mut pending, &release, true));
 }
 
 #[test]

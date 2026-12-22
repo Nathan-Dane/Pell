@@ -122,6 +122,7 @@ impl Host {
             self.switch_tab(id, window, cx);
             return;
         }
+        self.leave_sheet(window, cx);
         self.sessions.begin_window_close();
         self.file_lifecycle.dismiss();
         self.modal_press = None;

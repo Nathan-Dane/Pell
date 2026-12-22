@@ -233,6 +233,14 @@ pub mod file {
     }
     pub const FILTER_TABS: &str = "Filter tabs by name or folder";
     pub const NO_MATCHING_TABS: &str = "No matching tabs";
+    /// This filters names in the list. It does not search file contents.
+    pub const FILTER_FILES: &str = "Filter by name or folder";
+    pub const NO_MATCHING_FILES: &str = "No matching files";
+    pub const FILE_LISTS: &str = "File lists";
+    pub fn listed_files(count: usize) -> String {
+        let unit = if count == 1 { "file" } else { "files" };
+        format!("{count} {unit} listed")
+    }
     pub fn listed_tabs(count: usize) -> String {
         let unit = if count == 1 { "tab" } else { "tabs" };
         format!("{count} {unit} listed")

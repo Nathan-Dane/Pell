@@ -110,7 +110,7 @@ impl AccessibleFocus {
             move |_, window, cx| {
                 let _ = host.update(cx, |host, cx| {
                     if host.dialog.is_none()
-                        && host.panel.is_none()
+                        && !host.modal_open()
                         && let Screen::Example(presenter) = host.sessions.active()
                         && self.begin(presenter, focus.is_focused(window), &mut host.press)
                     {
@@ -174,7 +174,7 @@ pub(crate) fn document_button(
         .capture_key_down(cx.listener(move |host, event: &KeyDownEvent, window, _| {
             let available = window.is_window_active()
                 && host.dialog.is_none()
-                && host.panel.is_none()
+                && !host.modal_open()
                 && host
                     .buttons
                     .get(&id)
@@ -226,7 +226,7 @@ impl Host {
     ) {
         self.press = None;
         if self.dialog.is_none()
-            && self.panel.is_none()
+            && !self.modal_open()
             && let Screen::Example(presenter) = self.sessions.active()
             && presenter.accepts_document_intent(intent)
         {

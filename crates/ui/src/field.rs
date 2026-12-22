@@ -82,8 +82,18 @@ impl TextField {
         )
     }
 
+    /// Whether an input method may still own Enter, Escape and arrow keys.
+    pub(crate) fn composing(&self) -> bool {
+        self.composing || self.model.submittable().is_none()
+    }
+
+    /// Whether a placeholder can show without covering committed or marked text.
+    pub(crate) fn blank(&self) -> bool {
+        self.model.projection().text.is_empty()
+    }
+
     fn accepts_edits(&self) -> bool {
-        !self.retired && !self.composing && self.model.submittable().is_some()
+        !self.retired && !self.composing()
     }
 
     pub(crate) fn retire(&mut self, window: &mut Window, cx: &mut Context<Self>) {

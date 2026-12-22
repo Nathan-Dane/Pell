@@ -254,6 +254,7 @@ impl Host {
         if !window.is_window_active() {
             self.press = None;
             self.modal_press = None;
+            self.disarm_tab_filter();
             if let Some(review) = &mut self.review {
                 review.clear_press();
             }
@@ -276,6 +277,8 @@ impl Host {
             } else if let Some(focus) = self.file_review_focus() {
                 let focus = focus.clone();
                 self.modal_press = None;
+                window.focus(&focus, cx);
+            } else if let Some(focus) = self.tab_filter_focus(cx) {
                 window.focus(&focus, cx);
             } else if let Some(panel) = &self.panel {
                 window.focus(
@@ -420,7 +423,10 @@ impl Render for Host {
                 // release that restores the editor.
                 #[cfg(windows)]
                 if is_button_space(key)
-                    && (host.panel.is_some()
+                    && ((host.panel.is_some()
+                        && host
+                            .tab_filter_focus(cx)
+                            .is_none_or(|field| !field.is_focused(window)))
                         || (host.showing_workspace()
                             && host
                                 .workspace

@@ -51,6 +51,11 @@ history and viewport without accepting input meant for the previous tab.
 5. [Shell projections](../crates/views/src/presentation/shell.rs) qualify duplicate
    tab names and filter supplied listings. Run
    `cargo test -p pell-views --lib presentation::shell` for names and stale row targets.
+   `OpenTabs` there owns the filter and locations in the open tab list. The
+   [tab list](../crates/ui/src/desktop/tab_list.rs) keeps one focus target for each
+   `OpenId` and updates after a finished Open or save. Run
+   `cargo test -p pell-views --test open_tabs` for matching and identity, then
+   `cargo test -p pell-ui --lib tab_list` for keyboard order and list height.
 
 6. [Header placement](../crates/design/src/placement/shell.rs) centers the tabs
    and plus between Files and File. [Chrome](../crates/ui/src/chrome.rs) turns the

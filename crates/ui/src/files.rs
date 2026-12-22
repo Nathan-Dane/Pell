@@ -668,7 +668,7 @@ impl Host {
     }
 
     pub(super) fn cancel_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.hide_desktop_menu();
+        self.hide_desktop_menu(window, cx);
         if self.file_locked() {
             return;
         }
@@ -909,6 +909,7 @@ impl Host {
             let reply = reply.await;
             let _ = host.update_in(cx, |host, window, cx| {
                 host.open_result(reply, files, window, cx);
+                host.refresh_tab_list(window, cx);
             });
         })
         .detach();
@@ -1001,7 +1002,8 @@ impl Host {
         cx.spawn_in(window, async move |host, cx| {
             let delivery = delivery.await;
             let _ = host.update_in(cx, |host, window, cx| {
-                host.file_result(delivery, window, cx)
+                host.file_result(delivery, window, cx);
+                host.refresh_tab_list(window, cx);
             });
         })
         .detach();
@@ -1028,7 +1030,7 @@ impl Host {
                         self.file_lifecycle.open_menu();
                         return;
                     }
-                    self.hide_desktop_menu();
+                    self.hide_desktop_menu(window, cx);
                     self.panel = None;
                 }
                 self.show_file_failure(window, cx);

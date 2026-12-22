@@ -1,8 +1,15 @@
 //! Portable projections of the window shell. They describe open documents and
 //! listings without owning a session, a path or any disk authority.
-use super::files::{FileDetails, labels};
+use super::{
+    CloseRequest,
+    files::{FileDetails, labels},
+};
 use pell_actions::OpenId;
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    path::{Component, MAIN_SEPARATOR_STR, Path},
+    sync::Arc,
+};
 
 /// One open document, addressed by its identity and never by its position.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,6 +74,186 @@ impl Tab {
         }
         label
     }
+}
+
+/// One row of the open tab list. Rows with the same name have different locations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenTab {
+    pub id: OpenId,
+    pub active: bool,
+    pub modified: bool,
+    pub name: String,
+    pub location: Option<String>,
+    /// Lowercase name and location, prepared once per change.
+    search: String,
+}
+
+impl OpenTab {
+    pub fn label(&self) -> String {
+        match &self.location {
+            Some(location) => format!("{} · {location}", self.name),
+            None => self.name.clone(),
+        }
+    }
+}
+
+/// Every open document, filtered by the words in a query. Supply documents
+/// when they change, not once per frame. Painting reads rows by position.
+#[derive(Default)]
+pub struct OpenTabs {
+    tabs: Vec<OpenTab>,
+    query: String,
+    matches: Vec<usize>,
+}
+
+impl OpenTabs {
+    /// Install the current documents and keep the query. Return whether any
+    /// row changed.
+    pub fn replace<'a>(
+        &mut self,
+        items: impl Iterator<Item = (OpenId, Option<FileDetails<'a>>)>,
+        active: OpenId,
+    ) -> bool {
+        let tabs = open_tabs(items, active);
+        if self.tabs == tabs {
+            return false;
+        }
+        self.tabs = tabs;
+        self.refresh();
+        true
+    }
+
+    pub fn set_query(&mut self, query: &str) {
+        if self.query != query {
+            self.query = query.to_owned();
+            self.refresh();
+        }
+    }
+
+    pub fn query(&self) -> &str {
+        &self.query
+    }
+
+    /// Every document in tab order, including those the query hides.
+    pub fn ids(&self) -> impl Iterator<Item = OpenId> {
+        self.tabs.iter().map(|tab| tab.id)
+    }
+
+    /// The number of rows that match.
+    pub fn count(&self) -> usize {
+        self.matches.len()
+    }
+
+    pub fn row(&self, position: usize) -> Option<&OpenTab> {
+        Some(&self.tabs[*self.matches.get(position)?])
+    }
+
+    pub fn rows(&self) -> impl Iterator<Item = &OpenTab> {
+        self.matches.iter().map(|&index| &self.tabs[index])
+    }
+
+    /// The row Enter chooses from the query. Without one it is the active tab.
+    pub fn lead(&self) -> Option<usize> {
+        if self.query.trim().is_empty() {
+            self.rows().position(|tab| tab.active)
+        } else {
+            (!self.matches.is_empty()).then_some(0)
+        }
+    }
+
+    fn refresh(&mut self) {
+        let query = self.query.to_lowercase();
+        let matches = |tab: &OpenTab| {
+            query
+                .split_whitespace()
+                .all(|word| tab.search.contains(word))
+        };
+        self.matches = (0..self.tabs.len())
+            .filter(|&index| matches(&self.tabs[index]))
+            .collect();
+    }
+}
+
+fn open_tabs<'a>(
+    items: impl Iterator<Item = (OpenId, Option<FileDetails<'a>>)>,
+    active: OpenId,
+) -> Vec<OpenTab> {
+    let mut tabs = Vec::new();
+    let mut folders = Vec::new();
+    for (id, details) in items {
+        folders.push(
+            details
+                .as_ref()
+                .and_then(FileDetails::path)
+                .map(parent_folders)
+                .unwrap_or_default(),
+        );
+        tabs.push(OpenTab {
+            id,
+            active: id == active,
+            modified: details.as_ref().is_some_and(|d| d.identity.modified),
+            name: details.map_or_else(|| labels::TITLE.into(), |d| d.identity.name),
+            location: None,
+            search: String::new(),
+        });
+    }
+    let mut groups = HashMap::<_, Vec<usize>>::new();
+    for (index, tab) in tabs.iter().enumerate() {
+        groups.entry(tab.name.clone()).or_default().push(index);
+    }
+    for group in groups.into_values() {
+        locate(&mut tabs, &folders, group);
+    }
+    for tab in &mut tabs {
+        tab.search = tab.label().to_lowercase();
+    }
+    tabs
+}
+
+/// Containing folders from the nearest outwards.
+fn parent_folders(path: &Path) -> Vec<String> {
+    path.parent()
+        .into_iter()
+        .flat_map(|parent| parent.components().rev())
+        .filter(|part| matches!(part, Component::Normal(_) | Component::Prefix(_)))
+        .map(|part| CloseRequest::native_label(part.as_os_str()))
+        .collect()
+}
+
+/// Add folders to tabs that share a name until their locations differ. Drafts
+/// and repeated paths have nothing more to add, so they show their position.
+fn locate(tabs: &mut [OpenTab], folders: &[Vec<String>], mut group: Vec<usize>) {
+    let shared = group.len() > 1;
+    let mut depth = 1;
+    while !group.is_empty() {
+        let mut uses = HashMap::<&[String], usize>::new();
+        for &index in &group {
+            *uses.entry(nearest(&folders[index], depth)).or_default() += 1;
+        }
+        let exhausted = group.iter().all(|&index| folders[index].len() <= depth);
+        group.retain(|&index| {
+            let near = nearest(&folders[index], depth);
+            let repeated = uses[near] > 1;
+            if repeated && !exhausted {
+                return true;
+            }
+            let mut parts = Vec::new();
+            if !near.is_empty() {
+                let outermost_first: Vec<_> = near.iter().rev().map(String::as_str).collect();
+                parts.push(outermost_first.join(MAIN_SEPARATOR_STR));
+            }
+            if shared && (repeated || near.is_empty()) {
+                parts.push(labels::tab_position(index + 1));
+            }
+            tabs[index].location = (!parts.is_empty()).then(|| parts.join(" · "));
+            false
+        });
+        depth += 1;
+    }
+}
+
+fn nearest(folders: &[String], depth: usize) -> &[String] {
+    &folders[..depth.min(folders.len())]
 }
 
 /// One appearance in the tree, assigned by the listing's owner. A document

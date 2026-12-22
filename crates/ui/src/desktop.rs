@@ -30,6 +30,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod tab_list;
+
 /// Window state that belongs to one tab. The mounted tab's copy lives in `Host`.
 #[derive(Default)]
 struct NativeState {
@@ -298,7 +300,10 @@ impl Host {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Page {
     Start,
+    /// Open tabs among the other Files pages.
     Tabs,
+    /// The same open tabs alone, under the overflow control.
+    Overflow,
     Recent,
     Drafts,
     Outline,
@@ -316,7 +321,19 @@ enum Action {
 pub(super) struct Menu {
     page: Page,
     rows: Vec<(String, Action, FocusHandle)>,
+    /// Present on the pages that list every open tab.
+    search: Option<tab_list::TabList>,
     scroll: ScrollHandle,
+}
+
+impl Menu {
+    /// Page links come before the tab list. Other rows follow it.
+    fn leading_controls(&self) -> usize {
+        self.rows
+            .iter()
+            .take_while(|(_, action, _)| matches!(action, Action::Page(_)))
+            .count()
+    }
 }
 
 impl Host {
@@ -327,8 +344,11 @@ impl Host {
             && self.file_lifecycle.review().is_none()
             && (self.tabs.menu.is_some() || self.panel.is_none())
     }
-    pub(super) fn hide_desktop_menu(&mut self) {
-        if self.tabs.menu.take().is_some() {
+    pub(super) fn hide_desktop_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(menu) = self.tabs.menu.take() {
+            if let Some(search) = &menu.search {
+                search.retire(window, cx);
+            }
             self.tabs.epoch += 1;
             self.modal_press = None;
         }
@@ -375,7 +395,7 @@ impl Host {
             self.show_desktop_menu(page, window, cx);
             return;
         }
-        self.hide_desktop_menu();
+        self.hide_desktop_menu(window, cx);
         match action {
             Action::Command(cmd) => {
                 let target = self
@@ -467,7 +487,7 @@ impl Host {
                 row(text::DETAILS.into(), Action::Details);
             }
             row(text::RECOVER_DRAFTS.into(), Action::Page(Page::Drafts));
-        } else {
+        } else if page != Page::Overflow {
             for (to, label) in [
                 (Page::Tabs, text::OPEN_TABS),
                 (Page::Recent, text::RECENT),
@@ -493,14 +513,13 @@ impl Host {
                     row(text::RECENT.into(), Action::Page(Page::Recent));
                 }
             }
-            Page::Tabs | Page::Drafts => {
+            Page::Tabs => row(text::CLOSE_TAB.into(), Action::Close),
+            Page::Overflow => {}
+            Page::Drafts => {
                 for tab in self.shell_tabs() {
-                    if page == Page::Tabs || tab.modified {
+                    if tab.modified {
                         row(tab.located_label(), Action::Switch(tab.id));
                     }
-                }
-                if page == Page::Tabs {
-                    row(text::CLOSE_TAB.into(), Action::Close);
                 }
             }
             Page::Outline => {
@@ -514,10 +533,20 @@ impl Host {
             }
         }
         self.tab_navigation = window.last_input_was_keyboard();
-        window.focus(&rows[0].2, cx);
+        if let Some(search) = self.tabs.menu.take().and_then(|menu| menu.search) {
+            search.retire(window, cx);
+        }
+        let search = matches!(page, Page::Tabs | Page::Overflow)
+            .then(|| self.tab_list(rows.len(), window, cx));
+        let focus = match &search {
+            Some(search) => search.focus(cx),
+            None => rows[0].2.clone(),
+        };
+        window.focus(&focus, cx);
         self.tabs.menu = Some(Menu {
             page,
             rows,
+            search,
             scroll: ScrollHandle::new(),
         });
         cx.notify();
@@ -559,6 +588,14 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.tab_filter_composing(event, window, cx) {
+            // The window must not move focus either. Other keys still reach the
+            // platform, which may turn them into text.
+            if matches!(event.keystroke.key.as_str(), "tab" | "escape") {
+                cx.stop_propagation();
+            }
+            return;
+        }
         let Some(menu) = &self.tabs.menu else { return };
         let offered = menu
             .rows
@@ -573,6 +610,10 @@ impl Host {
             return;
         }
         let key = &event.keystroke;
+        if menu.search.is_some() && key.key != "escape" {
+            self.tab_list_key(event, window, cx);
+            return;
+        }
         let n = menu.rows.len();
         let current = menu
             .rows
@@ -619,39 +660,110 @@ impl Host {
         let client = window.viewport_size();
         let top = px(frame::TOP + frame::GROUP + 6.).max(chrome.depth);
         let width = px(if start { 252. } else { 304. }).min(client.width - px(20.));
-        let trigger = if start {
-            self.plus_left(chrome)
-        } else {
-            chrome.new_left()
+        let trigger = match menu.page {
+            Page::Start => self.plus_left(chrome),
+            Page::Overflow => self.overflow_left(chrome),
+            _ => chrome.new_left(),
         };
         let left = px(header_layout::menu_left(
             trigger.into(),
             width.into(),
             client.width.into(),
         ));
-        let card=modal::menu_card(("desktop-menu",epoch),p)
-            .absolute().left(left).top(top)
+        let searching = menu.search.is_some();
+        let (role, item_role) = if searching {
+            (Role::Dialog, Role::Button)
+        } else {
+            (Role::Menu, Role::MenuItem)
+        };
+        let label = match menu.page {
+            Page::Start => text::START,
+            Page::Overflow => text::OPEN_TABS,
+            _ => text::FILES,
+        };
+        let card = modal::menu_card(("desktop-menu", epoch), p)
+            .absolute()
+            .left(left)
+            .top(top)
             .w(width)
-            .max_h(client.height-top-px(14.))
+            .max_h(client.height - top - px(14.))
             .track_scroll(&menu.scroll)
-            .role(Role::Menu).aria_label(if start{text::START}else{text::FILES})
-            .a11y_synthetic_children(|b|b.parent_node().set_modal())
-            .children(menu.rows.iter().enumerate().map(|(i,(label,action,focus))|{
-                let selected=matches!(action,Action::Switch(id) if *id==self.sessions.active_id())||matches!(action,Action::Page(page) if *page==menu.page);
-                let kind=if selected{ButtonKind::Selected}else{ButtonKind::Quiet};
-                let command = match action { Action::Command(cmd)=>Some(*cmd), _=>None };
-                let row=button(self.tab_navigation,cx,p,("nav-row",i),text::FILES,kind)
-                    .role(Role::MenuItem).aria_label(label.clone()).justify_start().flex_none().w_full()
-                    .when_some(command, |el,cmd| {
-                        el.aria_keyshortcuts(cmd.accessible_shortcuts()).child(super::files::command_icon(cmd,p.ink))
-                    })
-                    .child(div().truncate().flex_1().min_w_0().child(gpui::Text::new_inaccessible(label.clone().into())))
-                    .when_some(command, |el,cmd| {
-                        el.child(div().flex_none().text_size(px(12.)).text_color(gpui::rgb(p.quiet)).child(gpui::Text::new_inaccessible(cmd.shortcut_labels()[0].into())))
-                    });
-                let action=action.clone();
-                self.guarded_action(row,modal::Target::Desktop(epoch,i),focus,cx,move |h,w,cx|h.activate_desktop(action.clone(),w,cx))
-            }));
+            .role(role)
+            .aria_label(label)
+            .a11y_synthetic_children(|b| b.parent_node().set_modal());
+        let mut rows: Vec<_> = menu
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(i, (label, action, focus))| {
+                let selected = matches!(action,Action::Switch(id) if *id==self.sessions.active_id())
+                    || matches!(action,Action::Page(page) if *page==menu.page);
+                let kind = if selected {
+                    ButtonKind::Selected
+                } else {
+                    ButtonKind::Quiet
+                };
+                let command = match action {
+                    Action::Command(cmd) => Some(*cmd),
+                    _ => None,
+                };
+                let row = button(
+                    self.tab_navigation,
+                    cx,
+                    p,
+                    ("nav-row", i),
+                    text::FILES,
+                    kind,
+                )
+                .role(item_role)
+                .aria_label(label.clone())
+                .justify_start()
+                .flex_none()
+                .w_full()
+                .when_some(command, |el, cmd| {
+                    el.aria_keyshortcuts(cmd.accessible_shortcuts())
+                        .child(super::files::command_icon(cmd, p.ink))
+                })
+                .child(
+                    div()
+                        .truncate()
+                        .flex_1()
+                        .min_w_0()
+                        .child(gpui::Text::new_inaccessible(label.clone().into())),
+                )
+                .when_some(command, |el, cmd| {
+                    el.child(
+                        div()
+                            .flex_none()
+                            .text_size(px(12.))
+                            .text_color(gpui::rgb(p.quiet))
+                            .child(gpui::Text::new_inaccessible(
+                                cmd.shortcut_labels()[0].into(),
+                            )),
+                    )
+                });
+                let action = action.clone();
+                self.guarded_action(
+                    row,
+                    modal::Target::Desktop(epoch, i),
+                    focus,
+                    cx,
+                    move |h, w, cx| h.activate_desktop(action.clone(), w, cx),
+                )
+            })
+            .collect();
+        let trailing = rows.split_off(menu.leading_controls().min(rows.len()));
+        let card = card.children(rows);
+        let card = match &menu.search {
+            Some(search) => {
+                let inset = surfaces::recipe(p, SurfaceRole::Menu).geometry.inset;
+                let controls = pell_design::CONTROL_HEIGHT * menu.rows.len() as f32;
+                let room = client.height - top - px(14. + 2. * inset + controls);
+                card.children(self.tab_list_body(search, room, p, cx))
+            }
+            None => card,
+        }
+        .children(trailing);
         let empty = if !start && menu.rows.len() == 4 {
             match menu.page {
                 Page::Drafts => Some(text::NO_DRAFTS),
@@ -666,6 +778,7 @@ impl Host {
             el.child(div().p_2().text_color(gpui::rgb(p.disabled)).child(s))
         });
         root.capture_key_down(cx.listener(Host::desktop_menu_key))
+            .capture_key_up(cx.listener(Host::tab_list_key_up))
             .child(div().absolute().inset_0().occlude().on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|h, _, w, cx| {
@@ -684,6 +797,16 @@ impl Host {
             .map_or(chrome.new_left(), |header| {
                 px(header.plus.start - pell_design::ISLAND_INSET)
             })
+    }
+
+    /// The overflow control's edge. A wider window can remove the control while
+    /// its list is open, which leaves plus as the nearest anchor.
+    fn overflow_left(&self, chrome: super::chrome::Chrome) -> Pixels {
+        self.tabs
+            .header
+            .as_ref()
+            .and_then(header_layout::DocumentHeader::overflow_start)
+            .map_or_else(|| self.plus_left(chrome), px)
     }
 
     /// Place Files, the centered tabs and plus. The document surface paints
@@ -895,7 +1018,7 @@ impl Host {
             };
             let label = text::more_tabs(overflow.hidden);
             strip = strip.child(
-                control(2, label, Action::Page(Page::Tabs))
+                control(2, label, Action::Page(Page::Overflow))
                     .min_w(px(overflow.width))
                     .w(px(overflow.width))
                     .px_0()

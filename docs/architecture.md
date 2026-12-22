@@ -250,6 +250,18 @@ scale it was measured in. Any change to those or to the form ends it, as do
 Escape, another button, lost activation or a menu. The splitter follows the
 list's controls in focus order. When a dock folds, it hands focus to the filter.
 
+Document overview is a page of the desktop menu. Opening it is the only thing
+that starts a heading scan. The kit's `outline` module captures the committed
+text once and scans it off the input thread, one scan per window. Closing the
+page cancels the scan. A cancelled scan keeps its slot until it returns, and
+only the latest request waits behind it. A result counts only for the same
+request, menu, `OpenId`, pane binding and revision. `Located` keeps that identity
+with the headings and checks it again before moving the caret. A future heading
+ruler should use the same result instead of scanning again. If the text changed,
+the page scans again and nothing moves. Rows are built only while visible. The
+status line holds focus until the scan ends, so a press that began before the
+headings arrived cannot open one. A link keeps its press target when headings appear above it.
+
 Document details is a page of the desktop menu. Views' `document_facts` supplies
 the counts, estimate and file facts, and the host adds its current file
 messages. They are built only while the card is open. The status keeps

@@ -44,8 +44,24 @@ Use temporary examples for these checks.
 
 Pass a path or use + → Open… to edit an eligible UTF-8 note up to 128 KiB.
 Open a second note, switch back with Ctrl+Tab, and check that Undo still works.
-Reopen the first file to check it activates its existing tab. Check the
-outline of a Markdown note in More. Close with Ctrl+W or ⌘W.
+Reopen the first file to check it activates its existing tab. Close with
+Ctrl+W or ⌘W.
+
+Open a Markdown note with headings at several levels and choose More →
+**Document overview**. Repeat from All actions. Scroll the note and select some
+text first, then close the list with Escape and by pressing outside. The scroll
+position, selection and focus should stay as they were. Choose a heading with
+Enter, Space and the pointer. The heading should come into view, typing should
+start there, and one Undo should reverse only your last edit. Hold Enter on
+**Document overview** in More, and then on a heading. Each press should act once
+and type nothing. Repeat with a changed file or a refused edit and check that
+its message remains. Compose text with an input method, then open the list.
+Composed text should appear once if the press finished it, and never in the
+list. Try an empty note, one without headings and one with 1,001 headings. In
+the long list, use Up, Down, Home, End, Tab and Shift+Tab, then scroll the
+focused row away and press Down. Resize the window to 430 × 390 px with a row
+focused. The row and **All actions** should stay visible. With a screen reader,
+check that the status, each heading's level and its position are read.
 
 Close the last tab with its button, from a menu and with the shortcut. The
 window should stay, show only **New note** and **Open…**, and focus New. Typed

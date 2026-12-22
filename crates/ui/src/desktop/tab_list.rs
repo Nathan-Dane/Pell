@@ -173,12 +173,12 @@ struct TabList {
 /// even at the same height. Rows never wrap, so a new width alone leaves the
 /// list where it was.
 #[derive(Default)]
-struct Extent(Option<(Pixels, f32)>);
+pub(super) struct Extent(Option<(Pixels, f32)>);
 
 impl Extent {
     /// Whether rows may have moved out of view. Scrolling and other redraws
     /// repeat both values, so they leave the list where the reader put it.
-    fn changed(&mut self, size: Size<Pixels>, scale: f32) -> bool {
+    pub(super) fn changed(&mut self, size: Size<Pixels>, scale: f32) -> bool {
         let now = (size.height, scale);
         self.0.replace(now).is_some_and(|before| before != now)
     }
@@ -456,7 +456,7 @@ fn takes_lost_focus(modal: bool, lost_row: bool, filter_rendered: bool) -> bool 
 }
 
 /// Fit whole rows when possible, then scroll within the room that is left.
-fn list_height(rows: usize, room: f32) -> f32 {
+pub(super) fn list_height(rows: usize, room: f32) -> f32 {
     (rows as f32 * ROW).min(room.max(MIN_ROWS * ROW))
 }
 

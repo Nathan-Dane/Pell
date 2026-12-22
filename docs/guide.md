@@ -57,7 +57,7 @@ there. Back from the details opens the rest of the File menu.
 
 **More**, the three dots at the far right, is always there. Choose **All
 actions** to see everything the current note or file supports, including Undo,
-**Outline** and links to each list in Files. Actions that cannot run now are left out.
+**Document overview** and links to each list in Files. Actions that cannot run now are left out.
 For example, Save As and Close tab return once files finish opening. An open
 menu updates as the window or its files change.
 When the window gets too narrow for the active title, inactive tabs hide first.
@@ -85,10 +85,24 @@ original tab.
 | Move the focused tab | Alt+Left / Alt+Right | ⌥← / ⌥→ |
 | Close tab, or the empty window | Ctrl+W | ⌘W |
 
-**Outline**, in More, finds lines that start with one to six `#`
-signs, a space and a heading. For example, type `## Packing list` at the start
-of a line, then choose that heading to jump back. This works on plain text
-too.
+### Jump to a heading
+
+Choose **More**, then **Document overview**. It is also in All actions. It
+lists lines that start with one to six `#` signs, a space and a heading. For
+example, type `## Packing list` at the start of a line, then choose that heading
+to jump back. This works on plain text too. Deeper headings are indented, and
+screen readers hear their level.
+
+Use the arrow keys, Home and End to move through the list and Enter to jump.
+Tab goes from the headings to **All actions**. Jumping moves only the cursor.
+It adds no Undo step and leaves file messages alone. Escape or a press outside
+closes the list and puts you back where you were.
+
+The list is made when you open it. The line at the top says when Pell is still
+looking, or that there are no headings. It shows up to 1,000 headings and says
+**First 1,000 headings** when there are more. Very long headings end in **…**.
+If Pell is too busy to read the note, choose **Try again**. If the note changes
+while the list is open, choosing a heading updates the list instead of jumping.
 
 ### Find a tab or recent file
 

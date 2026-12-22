@@ -279,14 +279,22 @@ as later siblings, outside the scroll transform. The outer window places
 native caption targets above every screen, including confirmation dialogs.
 
 A log, table or code view can supply a different renderer in that same slot.
-Use pane-local bounds for paint, hit testing, accessible positions and input
-coordinates. Include overlay clearance in the scroll extent so the first and
+`viewport::document_pane` gives the document's horizontal bounds in the window.
+It fills the client until a panel docks. `viewport::in_pane` clips the renderer,
+history, status and notices to those bounds and is the only place that adds the
+offset. Size its children from the pane width and place them from its left edge.
+The editor reads its canvas bounds, which already include the offset, for paint,
+hit testing, accessible positions and input coordinates. The header, menus,
+decisions and native caption exclusions use window coordinates. Only the tab
+strip follows the pane, by centering on it.
+
+Include overlay clearance in the scroll extent so the first and
 last items can be revealed without shrinking the viewport. Keep document
 bytes, history and command validation in the existing session layers.
 
 ### Native caption overlays
 
-The kit mounts every renderer across the client. Only stationary controls and
+The kit mounts every renderer across its pane. Only stationary controls and
 caret clearance use native exclusions. macOS keeps its traffic lights. On
 Windows the platform asks AppWindow to extend the client and draws no buttons.
 The system manages their size, tracking and actions. The native window title

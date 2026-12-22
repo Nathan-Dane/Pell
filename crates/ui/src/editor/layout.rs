@@ -964,6 +964,74 @@ mod tests {
     }
 
     #[test]
+    fn caret_input_rectangles_and_hits_shift_once_with_the_pane() {
+        let mut p = Presenter::untitled();
+        let empty = p.source_capture().expect("active");
+        p.insert_source(&empty, None, "\n\n\n").expect("seed");
+        let input = p.source_capture().expect("typed");
+        p.mark_source(&input, None, "\n", None).expect("compose");
+        let input = p.source_input().expect("marked");
+        let mark = input.marked().expect("composition");
+        let insets = Insets {
+            side: px(116.),
+            start: px(92.),
+            end: px(132.),
+            above: px(67.),
+            below: px(74.),
+        };
+        let place = |left| {
+            let bounds = Bounds::new(point(px(left), px(0.)), size(px(828.), px(200.)));
+            let rows = newline_layout(&input.text, bounds).rows;
+            let palette = Palette::for_scheme(crate::ColorScheme::Light);
+            let mut layout = Layout::place(
+                &input,
+                bounds,
+                insets,
+                Point::default(),
+                None,
+                palette,
+                rows,
+            );
+            let caret = tracked_caret(true, &input).map(|byte| layout.position(byte));
+            layout.offset = scroll_position(
+                layout.offset,
+                layout.maximum,
+                bounds,
+                insets,
+                caret,
+                layout.height,
+            );
+            layout
+        };
+        let (closed, docked) = (place(0.), place(252.));
+        let shift = point(px(252.), px(0.));
+        // Revealing the composition scrolls both panes by the same amount.
+        assert!(closed.offset.y > px(0.));
+        assert_eq!(docked.offset, closed.offset);
+        assert_eq!(docked.maximum, closed.maximum);
+        for byte in 0..=input.text.len() {
+            assert_eq!(docked.caret(byte), closed.caret(byte) + shift);
+        }
+        // Native candidate placement reads these rectangles in window coordinates.
+        let rects = |layout: &Layout| layout.visible_rects(mark.clone()).collect::<Vec<_>>();
+        let expected = rects(&closed);
+        assert!(!expected.is_empty());
+        assert_eq!(
+            rects(&docked),
+            expected
+                .into_iter()
+                .map(|rect| rect + shift)
+                .collect::<Vec<_>>()
+        );
+        for y in [10., 90., 190.] {
+            let at = point(px(130.), px(y));
+            assert!(closed.hit(at).is_some());
+            assert_eq!(docked.hit(at + shift), closed.hit(at));
+            assert_eq!(docked.hit(at), None);
+        }
+    }
+
+    #[test]
     fn scroll_thumb_stays_between_the_islands_and_reaches_both_ends() {
         let bounds = Bounds::new(point(px(10.), px(20.)), size(px(430.), px(400.)));
         let mut layout = newline_layout("", bounds);

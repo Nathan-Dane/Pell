@@ -40,16 +40,16 @@ fn listing_insets(caption_depth: Pixels, lower_clearance: f32) -> Insets {
     insets
 }
 
-fn hex_columns(client_width: Pixels, wide_row: Pixels) -> usize {
-    let available = client_width - px(2. * LISTING_SIDE);
-    if client_width > px(COMPACT_WIDTH) && available >= wide_row {
+fn hex_columns(pane_width: Pixels, wide_row: Pixels) -> usize {
+    let available = pane_width - px(2. * LISTING_SIDE);
+    if pane_width > px(COMPACT_WIDTH) && available >= wide_row {
         16
     } else {
         8
     }
 }
 
-fn measured_hex_columns(window: &Window) -> usize {
+fn measured_hex_columns(window: &Window, pane_width: Pixels) -> usize {
     // Measure a full row with the same fixed-width font and size as the listing.
     let mut run = window.text_style().to_run(HEX_SAMPLE.len());
     run.font = font(HEX_FONT);
@@ -57,7 +57,7 @@ fn measured_hex_columns(window: &Window) -> usize {
         .text_system()
         .shape_line(HEX_SAMPLE.into(), px(pell_design::BODY_SIZE), &[run], None)
         .width;
-    hex_columns(window.viewport_size().width, wide_row)
+    hex_columns(pane_width, wide_row)
 }
 
 pub(super) fn navigate(session: &mut Inspection, intent: Intent) -> bool {
@@ -136,9 +136,11 @@ impl Host {
                 .map(|item| (item, None))
                 .collect()
         };
+        let pane = viewport::document_pane(window);
         let (lower, notice) = frame::status::inspection_notice(
             window,
             p,
+            pane.width(),
             view.reason.map_or_else(
                 || view.title.to_owned(),
                 |reason| format!("{} · {reason}", view.title),
@@ -163,14 +165,17 @@ impl Host {
         let depth = self.chrome(window).depth;
         let mut insets = listing_insets(depth, lower.clearance);
         let progress = self.background_file_feedback();
-        let file_notices = self.file_notices(p, depth, progress, window, |bottom| {
+        let file_notices = self.file_notices(p, pane.width(), depth, progress, window, |bottom| {
             insets.clear_top(bottom.into());
         });
         let mount = |listing: Stateful<Div>| {
-            viewport::mount(root, listing)
-                .child(notice)
-                .children(tools)
-                .children(file_notices)
+            viewport::mount(
+                root,
+                viewport::in_pane(pane, listing)
+                    .child(notice)
+                    .children(tools)
+                    .children(file_notices),
+            )
         };
         let focus = &self.buttons[&LISTING];
         let listing = div()
@@ -220,7 +225,7 @@ impl Host {
                 };
                 let body = byte_listing(
                     spans,
-                    measured_hex_columns(window),
+                    measured_hex_columns(window, px(pane.width())),
                     view.text_label,
                     view.raw_label,
                 );
@@ -265,7 +270,7 @@ impl Host {
             .min_w(px(0.))
             .overflow_scroll()
             .track_scroll(&self.scroll)
-            // Clearance travels with the listing while the clip stays at the client edges.
+            // Clearance travels with the listing while the clip stays at the pane edges.
             .px(px(insets.side))
             .pt(px(insets.start))
             .pb(px(insets.end))
@@ -381,6 +386,8 @@ fn compact_hex_rows_include_the_tail_and_share_the_block_heading() {
     assert_eq!(hex_columns(px(654.75), px(611.)), 8);
     assert_eq!(hex_columns(px(655.), px(611.)), 16);
     assert_eq!(hex_columns(px(740.), px(423.)), 16);
+    // A docked panel leaves 488 px of a 740 px window.
+    assert_eq!(hex_columns(px(488.), px(423.)), 8);
     assert_eq!(
         byte_listing(&spans, 8, "Text", "Raw"),
         "Raw\n80 81 82 83 84 85 86 87\n88 89 8A 8B 8C 8D 8E 8F"

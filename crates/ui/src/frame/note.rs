@@ -140,6 +140,7 @@ impl Host {
         p: Palette,
         lines: Vec<Line>,
         insets: Insets,
+        pane: Size<Pixels>,
         window: &Window,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
@@ -156,7 +157,7 @@ impl Host {
                             index,
                             NoteFocus {
                                 id: item.id,
-                                size: window.viewport_size(),
+                                size: pane,
                                 insets,
                             },
                         ));

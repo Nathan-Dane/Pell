@@ -22,6 +22,15 @@ const SEPARATOR: &str = "·";
 static TABULAR: LazyLock<FontFeatures> =
     LazyLock::new(|| FontFeatures(Arc::new(vec![("tnum".into(), 1)])));
 
+/// The pane and mode that decide how much room the lower controls have.
+pub(super) struct StatusPane {
+    pub width: f32,
+    pub source: bool,
+    pub sheet_open: bool,
+}
+
+/// Fit the lower controls to the pane. The pane's parent supplies its offset,
+/// so there are no side insets to add here.
 pub(super) fn lower(
     width: f32,
     document_width: f32,
@@ -173,6 +182,7 @@ fn label_height_at(
 pub(crate) fn inspection_notice(
     window: &Window,
     p: Palette,
+    pane_width: f32,
     heading: String,
     message: String,
     failed: bool,
@@ -199,7 +209,7 @@ pub(crate) fn inspection_notice(
     let labels: [SharedString; 2] = [heading.into(), message.into()];
     let width = labels.iter().map(width_of).fold(0., f32::max);
     let layout = inspection_notice_layout(
-        window.viewport_size().width.into(),
+        pane_width,
         tools_width,
         width,
         window.scale_factor(),
@@ -328,10 +338,12 @@ pub(super) fn layout(
     (feedback, notice): (Option<&'static str>, &'static str),
     attention: bool,
     metrics: StatusMetrics,
-    source: bool,
-    sheet_open: bool,
+    StatusPane {
+        width,
+        source,
+        sheet_open,
+    }: StatusPane,
 ) -> (LowerLayout, Option<Div>) {
-    let width: f32 = window.viewport_size().width.into();
     let scale = window.scale_factor();
     let mut style = window.text_style();
     style.font_features = TABULAR.clone();
@@ -578,9 +590,10 @@ pub(super) fn file_notice(
     id: &'static str,
     message: SharedString,
     top: Pixels,
+    pane_width: f32,
 ) -> (Pixels, Stateful<Div>) {
     let run = window.text_style().to_run(message.len());
-    let available = (window.viewport_size().width.as_f32() - 2. * CLEAR).max(1.);
+    let available = (pane_width - 2. * CLEAR).max(1.);
     let width =
         (label_width(window, message.clone(), run.clone()) + 2. * ROW_PAD + 3.).min(available);
     let height = label_height(window, message.clone(), run, (width - 2. * ROW_PAD).max(1.));

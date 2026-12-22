@@ -111,8 +111,8 @@ pub fn document(
     let above = CLEAR + if has_view { TOP + GROUP } else { 0. };
     let below = (history_bottom + GROUP).max(EDGE + message_height) + CLEAR;
     let start = (width * 0.085).clamp(89., 116.);
-    // No panels or gutter. Measure from both window edges, never from
-    // the space left between caption controls.
+    // Measure from both edges of the document pane, never from the space
+    // left between caption controls.
     let measure = (width * if width <= MEDIUM_WIDTH { 0.84 } else { 0.82 }).min(NOTE_MEASURE);
     Document {
         insets: Insets {

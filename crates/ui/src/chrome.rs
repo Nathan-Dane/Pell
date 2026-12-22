@@ -92,6 +92,7 @@ impl Chrome {
     pub(super) fn document_header(
         self,
         client: Pixels,
+        pane: placement::panels::Bounds,
         file: bool,
         tabs: &[f32],
         active: usize,
@@ -99,6 +100,7 @@ impl Chrome {
     ) -> shell::DocumentHeader {
         shell::document_header(shell::HeaderInput {
             client: client.into(),
+            pane,
             leading: self.new_left().into(),
             trailing: self.trailing.into(),
             file,
@@ -372,12 +374,23 @@ fn document_header_drags_beside_every_island_and_clears_native_buttons() {
                 _ => px(0.),
             };
             let frame = Chrome::layout(caption, client);
-            for (tabs, overflow) in [
-                (&[120.][..], 0.),
-                (&[212., 185., 185.][..], 40.),
-                (&[212.; 120][..], 43.),
+            for (tabs, overflow, docked) in [
+                (&[120.][..], 0., None),
+                (&[212., 185., 185.][..], 40., None),
+                (&[212.; 120][..], 43., None),
+                (&[120.][..], 0., Some(252.)),
+                (&[212., 185., 185.][..], 40., Some(252.)),
+                (&[212.; 120][..], 43., Some(252.)),
             ] {
-                let header = frame.document_header(client, true, tabs, 0, overflow);
+                let pane = placement::panels::fit(
+                    width,
+                    0.,
+                    docked,
+                    None,
+                    placement::panels::Side::Leading,
+                )
+                .editor;
+                let header = frame.document_header(client, pane, true, tabs, 0, overflow);
                 let trailing = header.trailing;
                 let islands = Islands {
                     workspace: Some(WorkspaceIslands::document(&header, caption, client)),

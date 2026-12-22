@@ -2,8 +2,8 @@ mod interaction;
 mod note;
 pub(super) mod status;
 
-use super::viewport::mount;
 pub(super) use super::viewport::{CLEAR, Insets};
+use super::viewport::{document_pane, in_pane, mount, pane_bounds};
 use super::{Host, Icon, Palette, Screen, application, island, surfaces};
 use gpui::{
     AnyElement, Bounds, Context, Div, Pixels, Stateful, Window, div, point, prelude::*, px, rgb,
@@ -66,6 +66,7 @@ impl Host {
     pub(super) fn file_notices(
         &self,
         p: Palette,
+        pane_width: f32,
         depth: Pixels,
         progress: Option<&'static str>,
         window: &Window,
@@ -81,7 +82,7 @@ impl Host {
         ]
         .into_iter()
         .filter_map(|(id, message): (_, Option<gpui::SharedString>)| {
-            let (bottom, notice) = status::file_notice(window, p, id, message?, top);
+            let (bottom, notice) = status::file_notice(window, p, id, message?, top, pane_width);
             clear_top(bottom);
             top = bottom + px(CLEAR);
             Some(notice)
@@ -129,7 +130,9 @@ impl Host {
         let metrics = presenter
             .status_metrics()
             .expect("editable document metrics");
-        let sheet_open = self.panel.is_some();
+        let pane = document_pane(window);
+        let client = window.viewport_size();
+        let viewport = pane_bounds(pane, client.height);
         let file_feedback = self
             .background_file_feedback()
             .filter(|_| !view.status_is_refusal);
@@ -139,20 +142,24 @@ impl Host {
             (file_feedback.or(status), notice),
             file_feedback.is_some() || view.status_is_refusal || view.near_limit,
             metrics,
-            lines.is_none(),
-            sheet_open,
+            status::StatusPane {
+                width: pane.width(),
+                source: lines.is_none(),
+                sheet_open: self.panel.is_some(),
+            },
         );
         let mut insets = document_insets(
-            window.viewport_size().width.into(),
+            pane.width(),
             view.new_note.is_some() || destination.is_some(),
             lower,
         );
         insets.clear_top(chrome.depth);
-        let file_notices = self.file_notices(p, chrome.depth, None, window, |bottom| {
-            insets.clear_top(bottom);
-        });
+        let file_notices =
+            self.file_notices(p, pane.width(), chrome.depth, None, window, |bottom| {
+                insets.clear_top(bottom);
+            });
         if let Some(dialog) = &self.dialog {
-            let client = window.viewport_size();
+            // The mask stays in window coordinates, like the pane it is compared with.
             let caption = caption_mask(self.caption, chrome, client.width);
             let body = if let Some(lines) = lines {
                 self.note_paint_only(
@@ -160,7 +167,7 @@ impl Host {
                     lines,
                     insets,
                     caption,
-                    Bounds::new(point(px(0.), px(0.)), client),
+                    viewport,
                     dialog.note_backdrop_offset.clone(),
                 )
                 .into_any_element()
@@ -182,10 +189,10 @@ impl Host {
             .size_full()
             .text_color(rgb(p.ink))
             .text_size(px(pell_design::BODY_SIZE));
-            return (mount(root, body), None, None);
+            return (mount(root, in_pane(pane, body)), None, None);
         }
         let body = if let Some(lines) = lines {
-            self.note(p, lines, insets, window, cx)
+            self.note(p, lines, insets, viewport.size, window, cx)
         } else {
             self.note_focus = None;
             self.editor
@@ -219,9 +226,10 @@ impl Host {
             self.file_button(p, file, menu, chrome, cx)
                 .into_any_element()
         });
-        let root = mount(root, body)
-            .when_some(destination, |root, item| {
-                root.child(
+        let surface = in_pane(pane, body)
+            // Only the examples show this, where the pane fills the client.
+            .when_some(destination, |surface, item| {
+                surface.child(
                     island(p)
                         .absolute()
                         .top(px(TOP))
@@ -233,8 +241,8 @@ impl Host {
                         ),
                 )
             })
-            .when_some(lower.tools, |root, bounds| {
-                root.child(
+            .when_some(lower.tools, |surface, bounds| {
+                surface.child(
                     island(p)
                         .absolute()
                         .left(px(bounds.left))
@@ -250,7 +258,7 @@ impl Host {
             })
             .children(status_island)
             .children(file_notices);
-        (root, view.new_note, file)
+        (mount(root, surface), view.new_note, file)
     }
 }
 
@@ -304,6 +312,61 @@ mod tests {
                 assert_eq!(insets.start, base.start.max(insets.above));
             }
         }
+    }
+
+    #[test]
+    fn a_docked_panel_moves_every_document_surface_once() {
+        use crate::chrome::Chrome;
+        use placement::panels;
+
+        let client = px(1080.);
+        let caption = pell_platform::Caption::TrafficLights;
+        let chrome = Chrome::layout(caption, client);
+        for (leading, axis, prose) in [(None, 540., 242.), (Some(252.), 666., 368.)] {
+            let pane = panels::fit(client.into(), 0., leading, None, panels::Side::Leading).editor;
+            let viewport = pane_bounds(pane, px(720.));
+            let header = chrome.document_header(client, pane, true, &[120.], 0, 0.);
+            assert_eq!(0.5 * (header.strip.start + header.strip.end), axis);
+
+            // Everything below is local to the pane until its parent adds the offset.
+            let lower = status::lower(pane.width(), 148., None, true, false);
+            let tools = lower.tools.expect("history fits");
+            assert_eq!(
+                viewport.left() + px(tools.left + 0.5 * tools.width),
+                px(axis)
+            );
+            let shell = lower.status.expect("status fits").shell;
+            assert_eq!(
+                viewport.left() + px(shell.left + shell.width),
+                client - px(14.)
+            );
+            let insets = document_insets(pane.width(), true, lower);
+            assert_eq!(viewport.left() + insets.side, px(prose));
+            assert_eq!(viewport.right() - insets.side, px(2. * axis - prose));
+        }
+    }
+
+    #[test]
+    fn a_docked_backdrop_only_clears_captions_over_the_pane() {
+        use crate::chrome::Chrome;
+        use pell_platform::Caption;
+        use placement::panels;
+
+        let client = px(1080.);
+        let clearance = |caption, leading| {
+            let pane = panels::fit(client.into(), 0., leading, None, panels::Side::Leading).editor;
+            let mask = caption_mask(caption, Chrome::layout(caption, client), client);
+            passive_clearance(mask, pane_bounds(pane, px(720.)), px(16.), px(20.))
+        };
+        // Traffic lights end at 90 px, before a docked pane starts.
+        assert_eq!(clearance(Caption::TrafficLights, None), px(32.));
+        assert_eq!(clearance(Caption::TrafficLights, Some(252.)), px(0.));
+        let buttons = Caption::Overlay {
+            right: px(138.),
+            height: px(32.),
+        };
+        assert_eq!(clearance(buttons, None), px(16.));
+        assert_eq!(clearance(buttons, Some(252.)), px(16.));
     }
 
     #[test]

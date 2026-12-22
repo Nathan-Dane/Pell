@@ -639,3 +639,165 @@ fn elevated_surfaces_keep_exact_keylines_light_and_drop_layers() {
         }
     }
 }
+
+#[test]
+fn live_blur_keeps_geometry_and_respects_high_contrast_without_a_bound() {
+    for scheme in [ColorScheme::Light, ColorScheme::Dark] {
+        let theme = Theme {
+            scheme,
+            material: Material::Translucent(Underlay::Unknown),
+            ..Theme::default()
+        };
+        for role in ROLES {
+            let solid = theme.surface(role);
+            let glass = theme.blurred_surface(role);
+            if matches!(role, SurfaceRole::Island | SurfaceRole::Window) {
+                assert!(glass.backdrop.is_some());
+                assert!(glass.fill.alpha < 1.);
+                assert_eq!(
+                    SurfaceRecipe {
+                        fill: solid.fill,
+                        backdrop: None,
+                        ..glass
+                    },
+                    solid
+                );
+            } else if role != SurfaceRole::SelectedTab {
+                assert_eq!(glass, solid);
+            }
+            let high = Theme {
+                borders: BorderPolicy::HighContrast,
+                ..theme
+            };
+            assert_eq!(high.blurred_surface(role), high.surface(role));
+        }
+    }
+}
+
+#[test]
+fn dark_islands_stay_lighter_than_the_window_on_the_same_backdrop() {
+    let theme = Theme {
+        scheme: ColorScheme::Dark,
+        ..Theme::default()
+    };
+    let island = theme.blurred_surface(SurfaceRole::Island).fill;
+    let window = theme.blurred_surface(SurfaceRole::Window).fill;
+    // Channels composite independently, so this also covers chromatic bases.
+    for level in 0..=255 {
+        let base = level * 0x010101;
+        let raised = composite(island, base);
+        let flat = composite(window, base);
+        for shift in [0_u32, 8, 16] {
+            assert!(((raised >> shift) & 255) >= ((flat >> shift) & 255) + 4);
+        }
+    }
+}
+
+#[test]
+fn live_blur_protects_text_focus_and_scroll_tracks_at_both_srgb_extremes() {
+    use SurfaceRole::*;
+
+    for scheme in [ColorScheme::Light, ColorScheme::Dark] {
+        let theme = Theme {
+            scheme,
+            ..Theme::default()
+        };
+        let p = theme.palette();
+        for backdrop in [0, 0xffffff] {
+            for role in [Window, Island] {
+                for parent in composite_variants(theme.blurred_surface(role).fill, backdrop) {
+                    if role == Window {
+                        assert_foregrounds(theme, parent);
+                        let thumb = Color::new(p.quiet, SCROLL_THUMB_OPACITY);
+                        contrast(composite(thumb, parent), parent, 3.);
+                    } else {
+                        assert_island_controls(theme, parent);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn composite_variants(fill: Color, backdrop: u32) -> [u32; 2] {
+    let rounded = Color::new(fill.rgb, (fill.alpha * 255.).round() / 255.);
+    [composite(fill, backdrop), composite(rounded, backdrop)]
+}
+
+#[test]
+fn local_island_preserves_paper_and_limits_extreme_pixels_before_tinting() {
+    for (scheme, min, max, tint) in [
+        (
+            ColorScheme::Light,
+            [192; 3],
+            [255; 3],
+            Color::new(0xffffff, 0.68),
+        ),
+        (
+            ColorScheme::Dark,
+            [0; 3],
+            [39, 36, 39],
+            Color::new(0x333a46, 0.885),
+        ),
+    ] {
+        let theme = Theme {
+            scheme,
+            ..Theme::default()
+        };
+        let local = theme.local_island().expect("standard contrast");
+        assert_eq!((local.min_rgb, local.max_rgb), (min, max));
+        assert_eq!(local.recipe.fill, tint);
+        assert!(local.recipe.backdrop.is_some());
+        assert!(
+            Theme {
+                borders: BorderPolicy::HighContrast,
+                ..theme
+            }
+            .local_island()
+            .is_none()
+        );
+
+        let clamp = |mut rgb: [u8; 3]| {
+            for (i, channel) in rgb.iter_mut().enumerate() {
+                *channel = (*channel).clamp(local.min_rgb[i], local.max_rgb[i]);
+            }
+            rgb
+        };
+        let [_, r, g, b] = theme.palette().paper.to_be_bytes();
+        assert_eq!(clamp([r, g, b]), [r, g, b]);
+        let (limit, inside, outside) = match scheme {
+            ColorScheme::Light => (min, min.map(|v| v + 1), min.map(|v| v - 1)),
+            ColorScheme::Dark => (max, max.map(|v| v - 1), max.map(|v| v + 1)),
+        };
+        assert_eq!(clamp(inside), inside);
+        assert_eq!(clamp(limit), limit);
+        assert_eq!(clamp(outside), limit);
+        for pixel in [[0; 3], [255; 3], [r, g, b], inside, limit, outside] {
+            let [r, g, b] = clamp(pixel);
+            for parent in composite_variants(tint, u32::from_be_bytes([0, r, g, b])) {
+                assert_island_controls(theme, parent);
+            }
+        }
+    }
+}
+
+fn assert_island_controls(theme: Theme, parent: u32) {
+    assert_foregrounds(theme, parent);
+    let p = theme.palette();
+    let tab = composite(theme.blurred_surface(SurfaceRole::SelectedTab).fill, parent);
+    let button = theme.control(ControlRole::Quiet);
+    for state in [button.fill, button.hover, button.pressed] {
+        let selected = composite(state, tab);
+        contrast(theme.selected_tab_foreground().rgb, selected, 4.5);
+        contrast(p.focus, selected, 3.);
+
+        let bg = composite(state, parent);
+        contrast(button.foreground.rgb, bg, 4.5);
+        contrast(button.focus.expect("enabled focus").color.rgb, bg, 3.);
+        contrast(theme.blurred_island_detail().rgb, bg, 4.5);
+        // History, file markers and the selection glyph.
+        for icon in [p.ink, p.quiet, p.accent, p.danger] {
+            contrast(icon, bg, 3.);
+        }
+    }
+}

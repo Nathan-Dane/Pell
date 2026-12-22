@@ -359,6 +359,12 @@ and handles input. Platform supplies native capabilities.
    `scroll_thumb` and `scroll_cue` filters. By hand, compose and cancel
    in a blank note and compare the hint with the first typed character.
 
+For window translucency follow [native materials](../crates/platform/src/materials.rs)
+through the [host](../crates/ui/src/lib.rs) to [surface recipes](../crates/ui/src/surfaces.rs).
+Check `cargo test --locked -p pell-platform --lib materials` for preference
+changes and `cargo test --locked -p pell-ui --lib only_the_window_root` for
+the tint and opaque masks. See [manual checks](../CONTRIBUTING.md#check-window-translucency).
+
 Run `cargo test --locked -p pell-ui --lib editor::layout` or filter on
 `native_endpoints_match_projected_ranges`. Check focus, screen reader names,
 IME placement and the last visible row on the affected platform.

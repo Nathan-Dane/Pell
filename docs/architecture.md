@@ -164,8 +164,9 @@ Actions issues a process-local OpenId for each open item, including inspections.
 The desktop carries it with the screen and resolves it to a tab position only
 when an activation arrives. Closing or replacing the item retires that ID.
 A checked file can also match its held object after a rename. That match
-allows activation only. Conflicting matches or failed comparisons stop the
-operation. File jobs in a window remain serialized.
+allows activation only. Conflicting matches stop the operation. An uncertain peer
+binding blocks Save As to a new destination. A checked save to the original
+path still reaches the version check, even if a peer is offline. File jobs in a window remain serialized.
 
 Storage owns the file identity and version. Desktop supplies the adapter
 that carries this opaque token alongside the exact bytes, including any BOM.

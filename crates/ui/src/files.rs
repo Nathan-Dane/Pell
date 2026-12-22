@@ -802,6 +802,9 @@ impl Host {
             FileCompletion::Activate(id) => {
                 // The tab may have closed or been replaced since the request.
                 let Some(slot) = self.tabs.position(id) else {
+                    if self.panel.is_some() {
+                        self.file_lifecycle.open_menu();
+                    }
                     return;
                 };
                 self.panel = None;

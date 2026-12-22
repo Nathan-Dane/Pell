@@ -44,9 +44,12 @@ pub fn same_destination(bound: &Path, selected: &Path) -> io::Result<bool> {
     #[cfg(any(windows, target_os = "macos"))]
     if let (Some(left), Some(right)) = (bound.file_name(), selected.file_name())
         && left.to_string_lossy().to_uppercase() == right.to_string_lossy().to_uppercase()
-        && directory(parents.0)? == directory(parents.1)?
     {
-        return Ok(true);
+        let parent = match directory(parents.0) {
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+            other => other?,
+        };
+        return Ok(parent == directory(parents.1)?);
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     let _ = parents;
@@ -973,6 +976,10 @@ mod tests {
     fn existing_case_variants_use_object_identity() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path().canonicalize()?;
+        assert!(!same_destination(
+            &root.join("missing/note"),
+            &root.join("note")
+        )?);
         let lower = root.join("note");
         let upper = root.join("NOTE");
         fs::write(&lower, "first")?;

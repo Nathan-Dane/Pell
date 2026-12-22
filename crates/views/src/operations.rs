@@ -672,34 +672,58 @@ fn review_text_and_a_different_capture_cannot_prove_a_checked_write() {
     assert!(p.destination().is_none());
 }
 
-/// A held object can identify an open document after a rename, but cannot
-/// bind its new path for writing. Reject competing matches in either order.
+/// A held object can route an Open after a rename. It never grants a write.
 fn resolve_open(
     checked: Option<CheckedFiles>,
     selected: &Path,
     tabs: &[(OpenId, OpenTarget)],
-) -> Result<Option<(OpenId, bool)>, ()> {
+    operation: &JobOperation,
+) -> Result<Option<OpenId>, FileError> {
+    let writing = matches!(operation, JobOperation::Write(_));
+    let direct = matches!(operation, JobOperation::Write(job)
+        if job.draft.version().is_some() && job.draft.destination() == Some(selected));
     let mut found = None;
     for (id, target) in tabs {
         let bound = if target.path == selected {
             true
         } else if let Some(host) = checked {
-            (host.same_destination)(&target.path, selected).map_err(|_| ())?
+            match (host.same_destination)(&target.path, selected) {
+                Ok(same) => same,
+                // Only a new write destination needs proof against every
+                // other writable binding. Inspections have no write claim.
+                Err(_) if writing && !direct && target.version.is_some() => {
+                    return Err(FileError::Write);
+                }
+                Err(_) => false,
+            }
         } else {
             false
         };
         if !bound {
+            // A replacement over our own path must reach the checked
+            // writer so that it can present the changed bytes for review.
+            if direct {
+                continue;
+            }
             let (Some(host), Some(version)) = (checked, &target.version) else {
                 continue;
             };
-            if !(host.same_object)(version, selected).map_err(|_| ())? {
-                continue;
+            match (host.same_object)(version, selected) {
+                Ok(false) => continue,
+                Ok(true) if writing => return Err(FileError::Exists),
+                Ok(true) => (),
+                Err(_) if writing => return Err(FileError::Write),
+                Err(_) => continue,
             }
         }
         if found.is_some() {
-            return Err(());
+            return Err(if writing {
+                FileError::Exists
+            } else {
+                FileError::Read
+            });
         }
-        found = Some((*id, bound));
+        found = Some(*id);
     }
     Ok(found)
 }
@@ -732,11 +756,11 @@ impl FileJob {
         active: OpenId,
         tabs: &[(OpenId, OpenTarget)],
     ) -> FileDelivery {
-        let existing = resolve_open(files.checked, &self.path, tabs);
+        let existing = resolve_open(files.checked, &self.path, tabs, &self.operation);
         let result = match self.operation {
             JobOperation::Read(source) => match existing {
-                Ok(Some((id, _))) => Completed::Activate(source, id),
-                Err(()) => Completed::Read(source, Err(FileError::Read)),
+                Ok(Some(id)) => Completed::Activate(source, id),
+                Err(error) => Completed::Read(source, Err(error)),
                 Ok(None) => Completed::Read(
                     source,
                     files
@@ -751,10 +775,8 @@ impl FileJob {
             JobOperation::Write(mut job) => {
                 let lease = job.draft.try_write();
                 let result = match existing {
-                    Err(()) => WriteResult::Failed(FileError::Write),
-                    Ok(Some((id, bound))) if id != active || !bound => {
-                        WriteResult::Failed(FileError::Exists)
-                    }
+                    Err(error) => WriteResult::Failed(error),
+                    Ok(Some(id)) if id != active => WriteResult::Failed(FileError::Exists),
                     _ if lease.is_some() => job.execute(files, &self.path),
                     _ => WriteResult::Failed(FileError::Stale),
                 };

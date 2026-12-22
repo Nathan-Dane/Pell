@@ -859,18 +859,90 @@ fn open_identity_uses_held_object_and_rejects_competing_paths() {
 fn open_identity_error_cannot_authorize_an_unbound_save_as() {
     let mut p = Presenter::untitled();
     insert(&mut p, "private");
-    DISK.set(Disk {
-        deny_identity: true,
-        ..Disk::default()
-    });
     let mut flow = FileLifecycle::default();
     flow.open_menu();
-    let tabs = [(OpenId::new(), PathBuf::from("other").into())];
+    let peer = opened();
+    DISK.with_borrow_mut(|d| d.deny_identity = true);
+    let tabs = [(
+        OpenId::new(),
+        peer.file_details()
+            .expect("details")
+            .open_target()
+            .expect("bound"),
+    )];
     let delivery = select(&mut flow, &p, "new").execute_with_tabs(FILES, OpenId::new(), &tabs);
     assert!(matches!(
         flow.deliver_document(delivery, &mut p),
         Some(FileCompletion::Failed)
     ));
     assert!(p.destination().is_none());
-    DISK.with_borrow(|d| assert!(d.files.is_empty()));
+    DISK.with_borrow(|d| assert_eq!(d.writes, 0));
+}
+
+#[test]
+fn open_identity_offline_inspection_does_not_block_unrelated_operations() {
+    let mut p = opened();
+    insert(&mut p, "edit");
+    DISK.with_borrow_mut(|d| d.deny_identity = true);
+    let tabs = [(OpenId::new(), PathBuf::from("offline").into())];
+    let mut flow = FileLifecycle::default();
+    let active = OpenId::new();
+    let delivery = save(&mut flow, &p).execute_with_tabs(FILES, active, &tabs);
+    assert!(matches!(
+        flow.deliver_document(delivery, &mut p),
+        Some(FileCompletion::Saved)
+    ));
+    flow.open_menu();
+    let picker = flow
+        .start_picker(FileKind::Open, Document(&p))
+        .expect("picker");
+    let Some(PickerCompletion::Job(job)) =
+        flow.picked(picker, Document(&p), Ok::<_, ()>(Some("inspect".into())))
+    else {
+        panic!("open")
+    };
+    let delivery = job.execute_with_tabs(FILES, active, &tabs);
+    assert!(matches!(
+        flow.deliver_document(delivery, &mut p),
+        Some(FileCompletion::Opened(_))
+    ));
+}
+
+#[test]
+fn open_identity_move_over_bound_path_preserves_conflict_review() {
+    let mut p = opened();
+    insert(&mut p, "edit");
+    install("backup", INITIAL);
+    let Some(Opened::Editable(peer)) = FILES.open("backup".into()) else {
+        panic!("backup")
+    };
+    DISK.with_borrow_mut(|d| {
+        let moved = d.files.remove(Path::new("backup")).expect("backup");
+        d.files.insert("bound".into(), moved);
+    });
+    let active = OpenId::new();
+    let tabs = [
+        (
+            active,
+            p.file_details()
+                .expect("details")
+                .open_target()
+                .expect("bound"),
+        ),
+        (
+            OpenId::new(),
+            peer.file_details()
+                .expect("details")
+                .open_target()
+                .expect("backup"),
+        ),
+    ];
+    let mut flow = FileLifecycle::default();
+    let delivery = save(&mut flow, &p).execute_with_tabs(FILES, active, &tabs);
+    assert!(matches!(
+        flow.deliver_document(delivery, &mut p),
+        Some(FileCompletion::Failed)
+    ));
+    assert!(flow.review().is_some());
+    DISK.with_borrow(|d| assert_eq!(d.writes, 0));
 }

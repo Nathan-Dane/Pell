@@ -139,7 +139,8 @@ open folders again.
 - **Full sidebar**, in the same menu, widens Files across the window, over the
   note. **Restore sidebar** takes its place there and brings back the usual width.
 - **Folder options**, the dots that appear when you point at a folder, has
-  **Browse folder**, which shows only that folder.
+  **Browse folder**, which shows only that folder. A long folder name wraps
+  above it, and scrolls when the window is too short for all of it.
 - **Previous location** appears once you have browsed another folder and goes
   back, up to eight times.
   The folder's name beside it opens the picker.

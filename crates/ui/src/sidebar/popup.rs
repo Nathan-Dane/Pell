@@ -6,8 +6,8 @@ use crate::{
     new_note::file_shortcut,
 };
 use gpui::{
-    Context, Div, FontWeight, KeyDownEvent, Pixels, Role, Size, Stateful, Toggled, Window, div,
-    prelude::*, px, rgb,
+    Context, Div, FontWeight, KeyDownEvent, Pixels, Role, SharedString, Size, Stateful, TextRun,
+    Toggled, Window, WindowTextSystem, div, prelude::*, px, rgb,
 };
 use pell_design::{
     CONTROL_HEIGHT,
@@ -158,8 +158,42 @@ fn row_height(shared: f32) -> f32 {
     shared.max(CONTROL_HEIGHT)
 }
 
+fn caption_width(menu: f32) -> f32 {
+    (menu - 2. * (MENU_INSET + CAPTION_INDENT)).max(0.)
+}
+
+/// The lines a caption wraps to. This shapes the text as painting does, with the
+/// same fonts, so a word too long for a line breaks at the same letter.
+fn caption_lines(
+    text: &WindowTextSystem,
+    caption: SharedString,
+    run: TextRun,
+    width: f32,
+) -> usize {
+    text.shape_text(caption, px(CAPTION_SIZE), &[run], Some(px(width)), None)
+        .map_or(1, |lines| {
+            lines
+                .iter()
+                .map(|line| line.wrap_boundaries().len() + 1)
+                .sum()
+        })
+}
+
+/// The height of a caption with this many lines. Further lines have the height
+/// they are painted with, which is a whole number of device pixels.
+fn caption_height(lines: usize, painted: f32) -> f32 {
+    CAPTION_LINE + lines.saturating_sub(1) as f32 * painted
+}
+
+/// Shorten a caption that would push the menu past this height. It scrolls on
+/// its own, so the items below stay in view.
+fn fit_caption(parts: &[Part], row: f32, caption: f32, max_height: f32) -> f32 {
+    let room = max_height - height(parts, row, 0.);
+    caption.min(room.max(CAPTION_LINE))
+}
+
 /// Each part of a menu this wide, from the menu's own corner.
-fn layout(parts: &[Part], row: f32, width: f32) -> Vec<Area> {
+fn layout(parts: &[Part], row: f32, caption: f32, width: f32) -> Vec<Area> {
     let inner = (width - 2. * MENU_INSET).max(0.);
     let mut bottom = MENU_INSET;
     let mut below = 0_f32;
@@ -168,10 +202,7 @@ fn layout(parts: &[Part], row: f32, width: f32) -> Vec<Area> {
         .map(|part| {
             let (above, after) = part.space();
             let (indent, width, height) = match part {
-                Part::Caption => {
-                    let width = (inner - 2. * CAPTION_INDENT).max(0.);
-                    (CAPTION_INDENT, width, CAPTION_LINE)
-                }
+                Part::Caption => (CAPTION_INDENT, caption_width(width), caption),
                 Part::Rule => (RULE_INDENT, inner * RULE_WIDTH, 1.),
                 Part::Item(_) => (0., inner, row),
             };
@@ -190,8 +221,8 @@ fn layout(parts: &[Part], row: f32, width: f32) -> Vec<Area> {
 
 /// A menu's full height. Every menu ends with an item, and its width does not
 /// change the height.
-fn height(parts: &[Part], row: f32) -> f32 {
-    let last = layout(parts, row, 0.).pop();
+fn height(parts: &[Part], row: f32, caption: f32) -> f32 {
+    let last = layout(parts, row, caption, 0.).pop();
     last.map_or(0., |area| area.top + area.height) + MENU_INSET
 }
 
@@ -406,18 +437,24 @@ impl Host {
         let row = row_height(menu.row_height.into());
         menu.row_height = px(row);
         let client = window.viewport_size();
+        let client = (client.width.into(), client.height.into());
         let parts = popup.kind.parts();
-        let place = browser::popup(
-            (client.width.into(), client.height.into()),
-            popup.anchor,
-            height(parts, row),
-        );
-        let caption = popup.kind.caption().to_owned();
+        let caption = SharedString::from(popup.kind.caption().to_owned());
+        // Neither the width nor the limit depends on the height.
+        let space = browser::popup(client, popup.anchor, 0.);
+        let mut run = window.text_style().to_run(caption.len());
+        run.font.weight = FontWeight::SEMIBOLD;
+        // Layout rounds the caption's width and line height to device pixels.
+        let wrap = window.pixel_snap(px(caption_width(space.width)));
+        let lines = caption_lines(window.text_system(), caption.clone(), run, wrap.into());
+        let tall = caption_height(lines, window.pixel_snap(px(CAPTION_LINE)).into());
+        let tall = fit_caption(parts, row, tall, space.max_height);
+        let place = browser::popup(client, popup.anchor, height(parts, row, tall));
         let label = popup.kind.label();
         let mut slot = FIRST_ITEM;
         let mut content = Vec::new();
         let mut bottom = MENU_INSET;
-        for (part, area) in parts.iter().zip(layout(parts, row, place.width)) {
+        for (part, area) in parts.iter().zip(layout(parts, row, tall, place.width)) {
             let gap = px(area.top - bottom);
             bottom = area.top + area.height;
             let indent = px(area.left - MENU_INSET);
@@ -430,17 +467,19 @@ impl Host {
                     .w(px(area.width))
                     .into_any_element(),
                 Part::Caption => div()
+                    .id("files-popup-caption")
                     .flex_none()
                     .mt(gap)
                     .ml(indent)
                     .w(px(area.width))
                     .h(px(area.height))
-                    .truncate()
+                    .overflow_y_scroll()
+                    .whitespace_normal()
                     .text_size(px(CAPTION_SIZE))
                     .line_height(px(CAPTION_LINE))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(p.theme.files_secondary().rgb))
-                    .child(caption.clone())
+                    .child(gpui::text!(id = "files-popup-name", caption.clone()))
                     .into_any_element(),
                 Part::Item(item) => {
                     let row = self.popup_item(*item, slot, menu, cx).mt(gap);
@@ -505,7 +544,9 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::{NoopTextSystem, TextSystem};
     use pell_design::appearance::{COARSE_MENU_ROW_HEIGHT, MENU_ROW_HEIGHT};
+    use std::sync::Arc;
 
     #[test]
     fn sorting_offers_the_picker_the_other_size_and_the_order() {
@@ -535,7 +576,7 @@ mod tests {
     }
 
     fn check(parts: &[Part], row: f32, width: f32, expected: &[[f32; 4]], total: f32) {
-        let areas = layout(parts, row, width);
+        let areas = layout(parts, row, CAPTION_LINE, width);
         assert_eq!(areas.len(), expected.len());
         for (area, [left, top, width, height]) in areas.into_iter().zip(expected) {
             near(area.left, *left);
@@ -543,7 +584,7 @@ mod tests {
             near(area.width, *width);
             near(area.height, *height);
         }
-        near(height(parts, row), total);
+        near(height(parts, row, CAPTION_LINE), total);
     }
 
     #[test]
@@ -590,6 +631,80 @@ mod tests {
     }
 
     #[test]
+    fn a_long_folder_name_wraps_between_words_and_inside_one() {
+        let fonts = Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new())));
+        let text = WindowTextSystem::new(fonts);
+        // Every letter here is 7.2 px wide, and an emoji twice that.
+        let lines = |name: &str, width| {
+            let run = gpui::TextStyle::default().to_run(name.len());
+            caption_lines(&text, name.to_owned().into(), run, width)
+        };
+        let width = caption_width(294.);
+        assert_eq!(width, 266.);
+        for (name, expected) in [
+            (text::SORT_BY.to_owned(), 1),
+            ("a".repeat(36), 1),
+            ("a".repeat(37), 2),
+            ("a".repeat(100), 3),
+            (format!("{} {}", "a".repeat(30), "b".repeat(30)), 2),
+            ("\u{1f4c1}".repeat(40), 3),
+        ] {
+            assert_eq!(lines(&name, width), expected, "{name}");
+        }
+        assert_eq!(lines(&"a".repeat(36), caption_width(200.)), 2);
+    }
+
+    #[test]
+    fn a_wrapped_caption_moves_only_what_is_below_it() {
+        // At 100%, 125%, 150% and 200%.
+        for scale in [1_f32, 1.25, 1.5, 2.] {
+            let painted = (CAPTION_LINE * scale).round() / scale;
+            assert_eq!(caption_height(1, painted), CAPTION_LINE);
+            for lines in 1..=6 {
+                let caption = caption_height(lines, painted);
+                // The box and its text round to the same device pixels.
+                let text = lines as f32 * painted * scale;
+                near((caption * scale).round(), text);
+                let [name, item] = layout(FOLDER, 32., caption, 294.)[..] else {
+                    panic!("a caption and one item");
+                };
+                near(name.top, 9.);
+                near(name.height, caption);
+                near(item.top, 9. + caption + 5.);
+                near(height(FOLDER, 32., caption), 68.04 + caption - CAPTION_LINE);
+            }
+        }
+    }
+
+    #[test]
+    fn an_oversized_caption_leaves_its_items_in_view() {
+        let anchor = Area {
+            left: 238.,
+            top: 300.,
+            width: 26.,
+            height: 30.,
+        };
+        for row in [32., 36.] {
+            let space = browser::popup((430., 390.), anchor, 0.);
+            let fit = |caption| fit_caption(FOLDER, row, caption, space.max_height);
+            assert_eq!(fit(caption_height(3, 17.)), caption_height(3, 17.));
+            let caption = fit(caption_height(60, 17.));
+            let tall = height(FOLDER, row, caption);
+            near(tall, space.max_height);
+            let place = browser::popup((430., 390.), anchor, tall);
+            assert_eq!(
+                (place.width, place.max_height),
+                (space.width, space.max_height)
+            );
+            near(place.top + tall, 382.);
+            let item = layout(FOLDER, row, caption, place.width)[1];
+            near(item.top + item.height + MENU_INSET, tall);
+        }
+        // Without any room it keeps one line, and the whole menu scrolls.
+        assert_eq!(fit_caption(FOLDER, 32., 500., 20.), CAPTION_LINE);
+    }
+
+    #[test]
     fn menus_align_with_their_trigger_and_stay_in_the_window() {
         let sort = |left| Area {
             left,
@@ -606,7 +721,7 @@ mod tests {
             ((430., 390.), false, 204., 128.),
             ((430., 390.), true, 346., 80.),
         ] {
-            let tall = height(Kind::Sort { full }.parts(), 32.);
+            let tall = height(Kind::Sort { full }.parts(), 32., CAPTION_LINE);
             let place = browser::popup(client, sort(trigger), tall);
             assert_eq!((place.left, place.top, place.width), (left, 111., 294.));
             assert!(tall <= place.max_height);
@@ -620,7 +735,7 @@ mod tests {
         };
         for parts in [FOLDER, Kind::Sort { full: false }.parts()] {
             for row in [32., 36.] {
-                let tall = height(parts, row);
+                let tall = height(parts, row, CAPTION_LINE);
                 let place = browser::popup((740., 510.), low, tall);
                 near(place.top + tall, 502.);
             }

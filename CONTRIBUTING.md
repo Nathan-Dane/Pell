@@ -172,6 +172,16 @@ to the button, or to the folder in the tree. A press outside should only close
 the menu, and resizing the window should close it as well. Close it and check
 that Ctrl+Tab switches tabs again.
 
+Name one folder with several long words, one with 200 letters and no space, and one
+with Japanese and emoji. Open the options of each at 100%, 125%, 150% and 200%
+scale. The whole name should wrap above **Browse folder** without a cut or an extra
+line, and the space below it should match that of a short name. Do this on the last
+visible row too, where the menu should move up and stay in the window. At
+430 × 390 px, use a name too long for the window, such as one with many invisible
+direction marks. **Browse folder** should stay in view with its focus ring, the name
+should scroll with the pointer, and Enter should still browse the folder. A screen
+reader should be able to read the full name.
+
 Dock Files at 420 px, open a few folders, search, scroll and focus a row. Choose
 **Full sidebar** from **Sort and browse**. It should come second, between
 **Browse folders…** and the line above **Sort by**, with corners that point

@@ -32,7 +32,8 @@ history and viewport without accepting input meant for the previous tab.
    connects the window to the supplied file operations.
 2. [Workspace](../crates/actions/src/workspace.rs) owns open items and sequences
    tab and window close. Run `cargo test -p pell-actions workspace::tests`
-   for switch, close and cancellation. The [desktop host](../crates/ui/src/desktop.rs)
+   for switch, close and cancellation, then `cargo test -p pell-actions --test workspace`
+   for Undo after a cancelled quit. The [desktop host](../crates/ui/src/desktop.rs)
    restores parked viewports and builds the Files menu. Check active input retirement in [editor](../crates/ui/src/editor.rs).
 3. [Heading extraction](../crates/views/src/presentation/desktop.rs) returns
    UTF-8 byte offsets. Check `outline_keeps_native_newlines_and_utf8_offsets`
@@ -151,6 +152,8 @@ Check [history](../crates/document/tests/history.rs),
 [flat-text parity](../crates/document/src/pieces/tests/parity.rs),
 [splice oracle](../crates/document/tests/splice_oracle.rs) or
 `cargo test --locked -p pell-actions --lib resources::tests`.
+That check fills every document slot in its process. Put other tests that open
+a `Session` in `crates/actions/tests`, or give them their own lane.
 Retain an old reader, undo, branch and verify the reader still sees its bytes.
 
 ## Status and saved state

@@ -21,15 +21,48 @@ const GROUP: &str = "files-splitter";
 /// The line under a pointer. Keyboard focus paints it at full strength.
 const HOVER_OPACITY: f32 = 0.65;
 
+/// A click can wander this far. Anything further is a drag.
+const CLICK_SLOP: f32 = 2.;
+
 /// A pointer held on the edge, with the window it was measured in.
 pub(super) struct Drag {
     /// Where the press began, and the width visible then.
-    x: Pixels,
+    from: Point<Pixels>,
     width: f32,
     /// The last position seen. Some platforms repeat it without any movement.
     at: Point<Pixels>,
+    /// It went too far to end as a click, even if it came back.
+    dragged: bool,
+    /// The press follows a completed click on this edge.
+    second: bool,
+    click: Click,
+}
+
+impl Drag {
+    fn follow(&mut self, at: Point<Pixels>) {
+        let far = |moved: Pixels| f32::from(moved).abs() > CLICK_SLOP;
+        self.dragged |= far(at.x - self.from.x) || far(at.y - self.from.y);
+        self.at = at;
+    }
+}
+
+/// A press on the edge. The system counts clicks by time and distance, so its
+/// count alone can include one on the control beside the edge.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct Click {
+    count: usize,
     viewport: Size<Pixels>,
     scale: f32,
+}
+
+impl Click {
+    fn follows(self, first: Self) -> bool {
+        self.count == first.count + 1 && self.same_window(first.viewport, first.scale)
+    }
+
+    fn same_window(self, viewport: Size<Pixels>, scale: f32) -> bool {
+        self.viewport == viewport && self.scale == scale
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -62,27 +95,53 @@ impl Sidebar {
         self.drag.is_some()
     }
 
-    /// Begin a drag, or restore the default width on the second press of a
-    /// double click. Return whether anything changed.
+    /// Begin a drag. It can still end as a click, or as the second of two.
     fn press_edge(
         &mut self,
         at: Point<Pixels>,
-        clicks: usize,
+        count: usize,
         viewport: Size<Pixels>,
         scale: f32,
     ) -> bool {
-        let client = viewport.width.into();
-        if clicks == 2 {
-            return self.resize(Change::Reset, client);
-        }
-        self.drag = self.limits(client).map(|limits| Drag {
-            x: at.x,
-            width: limits.width,
-            at,
+        let click = Click {
+            count,
             viewport,
             scale,
+        };
+        let first = self.clicked.take();
+        self.drag = self.limits(viewport.width.into()).map(|limits| Drag {
+            from: at,
+            width: limits.width,
+            at,
+            dragged: false,
+            second: first.is_some_and(|first| click.follows(first)),
+            click,
         });
         self.resizing()
+    }
+
+    /// Finish a drag. The second of two uninterrupted clicks on the edge
+    /// restores the default width. Return whether a drag was in progress.
+    fn release_edge(
+        &mut self,
+        at: Point<Pixels>,
+        on_edge: bool,
+        viewport: Size<Pixels>,
+        scale: f32,
+    ) -> bool {
+        self.clicked = None;
+        let Some(mut drag) = self.drag.take() else {
+            return false;
+        };
+        drag.follow(at);
+        if !drag.dragged && on_edge && drag.click.same_window(viewport, scale) {
+            if drag.second {
+                self.save_width(DEFAULT_WIDTH);
+            } else {
+                self.clicked = Some(drag.click);
+            }
+        }
+        true
     }
 
     /// Follow the pointer. Return whether the saved width changed. Any real
@@ -94,8 +153,8 @@ impl Sidebar {
         if drag.at == at {
             return false;
         }
-        drag.at = at;
-        let requested = drag.width + f32::from(at.x - drag.x);
+        drag.follow(at);
+        let requested = drag.width + f32::from(at.x - drag.from.x);
         self.save_width(requested)
     }
 
@@ -107,17 +166,17 @@ impl Sidebar {
         true
     }
 
-    /// Stop following the pointer and keep the last width.
+    /// Stop following the pointer and keep the last width. This also forgets a
+    /// first click, so the next press starts over.
     pub(super) fn end_drag(&mut self) -> bool {
+        self.clicked = None;
         self.drag.take().is_some()
     }
 
-    /// End a drag measured in a window that has since changed.
+    /// End a drag, or forget a click, measured in a window that has since changed.
     pub(super) fn check_drag(&mut self, viewport: Size<Pixels>, scale: f32) -> bool {
-        let stale = self
-            .drag
-            .as_ref()
-            .is_some_and(|drag| drag.viewport != viewport || drag.scale != scale);
+        let press = self.drag.as_ref().map(|drag| drag.click).or(self.clicked);
+        let stale = press.is_some_and(|press| !press.same_window(viewport, scale));
         stale && self.end_drag()
     }
 
@@ -147,6 +206,33 @@ impl Host {
             cx.notify();
         }
         ended
+    }
+
+    fn on_sidebar_edge(&self, at: Point<Pixels>, window: &Window) -> bool {
+        let edge = self.sidebar_place(window).splitter;
+        let (x, y) = (f32::from(at.x), f32::from(at.y));
+        (edge.left..edge.right()).contains(&x) && (edge.top..edge.bottom()).contains(&y)
+    }
+
+    fn release_sidebar_edge(
+        &mut self,
+        event: &MouseUpEvent,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let left = event.button == MouseButton::Left;
+        if !left || !window.is_window_active() || !self.sidebar_ready() {
+            self.end_sidebar_drag(cx);
+            return;
+        }
+        let on_edge = self.on_sidebar_edge(event.position, window);
+        let (viewport, scale) = (window.viewport_size(), window.scale_factor());
+        if self
+            .sidebar
+            .release_edge(event.position, on_edge, viewport, scale)
+        {
+            cx.notify();
+        }
     }
 
     /// Escape ends a drag before it can clear the filter or close a sheet.
@@ -241,8 +327,8 @@ impl Host {
                         host.modal_press = None;
                         let viewport = window.viewport_size();
                         let scale = window.scale_factor();
-                        let (at, clicks) = (event.position, event.click_count);
-                        if host.sidebar.press_edge(at, clicks, viewport, scale) {
+                        let (at, count) = (event.position, event.click_count);
+                        if host.sidebar.press_edge(at, count, viewport, scale) {
                             cx.notify();
                         }
                     }
@@ -331,14 +417,24 @@ impl Host {
                     }
                 });
                 let pressed = host.clone();
-                window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
-                    if phase.capture() && event.button != MouseButton::Left {
-                        let _ = pressed.update(cx, |host, cx| host.end_sidebar_drag(cx));
+                window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                    if phase.capture() {
+                        let _ = pressed.update(cx, |host, cx| {
+                            if event.button != MouseButton::Left {
+                                host.end_sidebar_drag(cx);
+                            } else if !host.on_sidebar_edge(event.position, window) {
+                                // Leave a drag alone, in case the edge's own
+                                // listener has already seen this press.
+                                host.sidebar.clicked = None;
+                            }
+                        });
                     }
                 });
-                window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
                     if phase.capture() {
-                        let _ = host.update(cx, |host, cx| host.end_sidebar_drag(cx));
+                        let _ = host.update(cx, |host, cx| {
+                            host.release_sidebar_edge(event, window, cx);
+                        });
                     }
                 });
             },
@@ -473,29 +569,143 @@ mod tests {
         }
     }
 
+    /// Press and release the edge in one place, as the system counts it.
+    fn click(sidebar: &mut Sidebar, client: f32, count: usize) {
+        let edge = at(300.);
+        assert!(sidebar.press_edge(edge, count, window(client), 1.));
+        assert!(sidebar.release_edge(edge, true, window(client), 1.));
+    }
+
     #[test]
-    fn a_double_click_restores_the_default_without_starting_a_drag() {
+    fn a_double_click_restores_the_default_on_its_second_release() {
         for client in [430., 735., 1080.] {
             let mut sidebar = open(client, MAX_WIDTH);
-            let mut press = |clicks| sidebar.press_edge(at(300.), clicks, window(client), 1.);
-            assert!(press(1));
-            assert!(press(2));
-            assert!(!press(2), "nothing left to restore");
+            click(&mut sidebar, client, 1);
+            assert_eq!(sidebar.width, MAX_WIDTH);
+            assert!(sidebar.press_edge(at(300.), 2, window(client), 1.));
+            assert_eq!(sidebar.width, MAX_WIDTH, "the press alone does nothing");
+            assert!(sidebar.release_edge(at(300.), true, window(client), 1.));
             assert_eq!(sidebar.width, DEFAULT_WIDTH);
             assert!(!sidebar.resizing());
-            assert!(!sidebar.drag_to(at(340.)));
-            // A third press is an ordinary one.
-            assert!(sidebar.press_edge(at(300.), 3, window(client), 1.));
-            assert!(sidebar.resizing());
+            // The third click starts over.
+            sidebar.width = MAX_WIDTH;
+            click(&mut sidebar, client, 3);
+            assert_eq!(sidebar.width, MAX_WIDTH);
         }
-        let mut hidden = Sidebar {
-            width: MAX_WIDTH,
-            ..Sidebar::default()
-        };
-        for clicks in [1, 2] {
-            assert!(!hidden.press_edge(at(300.), clicks, window(1080.), 1.));
+        let mut hidden = Sidebar::default();
+        assert!(!hidden.press_edge(at(300.), 1, window(1080.), 1.));
+        assert!(!hidden.release_edge(at(300.), true, window(1080.), 1.));
+    }
+
+    #[test]
+    fn a_click_beside_the_edge_is_not_the_first_of_two() {
+        for (client, shown) in [(735., 330.), (430., 365.)] {
+            // The system already counted a click on the padding.
+            let mut sidebar = open(client, MAX_WIDTH);
+            assert!(sidebar.press_edge(at(shown - 3.), 2, window(client), 1.));
+            assert_eq!(sidebar.width, MAX_WIDTH);
+            assert!(sidebar.drag_to(at(shown - 33.)));
+            assert_eq!(sidebar.width, shown - 30.);
+            assert!(sidebar.release_edge(at(shown - 33.), true, window(client), 1.));
+            assert_eq!(sidebar.width, shown - 30.);
+
+            // Without a drag it is a first click, and the next one completes it.
+            let mut sidebar = open(client, MAX_WIDTH);
+            click(&mut sidebar, client, 2);
+            assert_eq!(sidebar.width, MAX_WIDTH);
+            click(&mut sidebar, client, 3);
+            assert_eq!(sidebar.width, DEFAULT_WIDTH);
         }
-        assert_eq!(hidden.width, MAX_WIDTH);
+    }
+
+    #[test]
+    fn a_small_wobble_is_still_a_click_but_a_drag_is_not() {
+        for client in [430., 1080.] {
+            let double = |x: f32| {
+                let mut sidebar = open(client, 300.);
+                click(&mut sidebar, client, 1);
+                assert!(sidebar.press_edge(at(300.), 2, window(client), 1.));
+                assert!(sidebar.drag_to(at(x)));
+                // Coming back does not turn a drag into a click.
+                assert!(sidebar.drag_to(at(301.)));
+                assert!(sidebar.release_edge(at(301.), true, window(client), 1.));
+                sidebar.width
+            };
+            assert_eq!(double(302.), DEFAULT_WIDTH);
+            assert_eq!(double(303.), 301.);
+
+            // A drag is not a first click either.
+            let mut sidebar = drag(client, 300.);
+            assert!(sidebar.drag_to(at(310.)));
+            assert!(sidebar.release_edge(at(310.), true, window(client), 1.));
+            click(&mut sidebar, client, 2);
+            assert_eq!(sidebar.width, 310.);
+        }
+    }
+
+    #[test]
+    fn an_interrupted_click_never_completes_a_double_click() {
+        // Escape, another button or target, a lost button and lost activation
+        // all end the press or forget the click.
+        let interruptions: [fn(&mut Sidebar, f32); 5] = [
+            |sidebar, _| {
+                sidebar.end_drag();
+            },
+            |sidebar, client| {
+                assert!(sidebar.check_drag(window(client + 1.), 1.) || !sidebar.resizing());
+            },
+            |sidebar, client| {
+                assert!(sidebar.check_drag(window(client), 1.5) || !sidebar.resizing());
+            },
+            |sidebar, client| {
+                sidebar.resize(Change::To(MAX_WIDTH), client);
+            },
+            |sidebar, _| {
+                sidebar.close();
+                sidebar.show(true);
+            },
+        ];
+        for client in [430., 1080.] {
+            for interrupt in interruptions {
+                // Between the clicks.
+                let mut sidebar = open(client, MAX_WIDTH);
+                click(&mut sidebar, client, 1);
+                interrupt(&mut sidebar, client);
+                click(&mut sidebar, client, 2);
+                assert_eq!(sidebar.width, MAX_WIDTH);
+
+                // During the second one.
+                let mut sidebar = open(client, MAX_WIDTH);
+                click(&mut sidebar, client, 1);
+                assert!(sidebar.press_edge(at(300.), 2, window(client), 1.));
+                interrupt(&mut sidebar, client);
+                assert!(!sidebar.release_edge(at(300.), true, window(client), 1.));
+                assert_eq!(sidebar.width, MAX_WIDTH);
+            }
+        }
+    }
+
+    #[test]
+    fn a_second_click_needs_the_same_edge_window_and_sequence() {
+        let client = 1080.;
+        for (count, on_edge, viewport, scale) in [
+            (1, true, window(client), 1.),
+            (3, true, window(client), 1.),
+            (2, false, window(client), 1.),
+            (2, true, window(1079.), 1.),
+            (2, true, window(client), 1.5),
+        ] {
+            let mut sidebar = open(client, MAX_WIDTH);
+            click(&mut sidebar, client, 1);
+            assert!(sidebar.press_edge(at(300.), count, viewport, scale));
+            assert!(sidebar.release_edge(at(300.), on_edge, viewport, scale));
+            assert_eq!(sidebar.width, MAX_WIDTH);
+        }
+        // Nor does a first click released somewhere else count.
+        let mut sidebar = drag(client, MAX_WIDTH);
+        assert!(sidebar.release_edge(at(300.), false, window(client), 1.));
+        click(&mut sidebar, client, 2);
+        assert_eq!(sidebar.width, MAX_WIDTH);
     }
 
     #[test]

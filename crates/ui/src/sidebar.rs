@@ -68,6 +68,8 @@ pub(super) struct Sidebar {
     /// The chosen width from the window's edge. A narrow window can show less.
     width: f32,
     drag: Option<resize::Drag>,
+    /// A completed click on the edge, which a second one can follow.
+    clicked: Option<resize::Click>,
     /// Changes with the mode, so a press cannot outlive the surface it began on.
     epoch: u64,
 }
@@ -81,6 +83,7 @@ impl Default for Sidebar {
             from_button: false,
             width: DEFAULT_WIDTH,
             drag: None,
+            clicked: None,
             epoch: 0,
         }
     }
@@ -101,7 +104,7 @@ impl Sidebar {
         let changed = self.mode() != before;
         if changed {
             self.epoch += 1;
-            self.drag = None;
+            self.end_drag();
         }
         changed
     }

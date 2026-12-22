@@ -319,7 +319,8 @@ fn source_only_projection_preserves_status_and_history_during_preedit() {
     else {
         panic!("expected source");
     };
-    assert_eq!(status, "131,072 byte limit");
+    assert_eq!(status, None);
+    assert_eq!(before.notice, Some("No recovery"));
     assert!(before.modes.is_empty());
     assert!(before.undo.activation.is_some());
     assert!(control.activation.is_none());
@@ -329,10 +330,7 @@ fn source_only_projection_preserves_status_and_history_during_preedit() {
     let during = p.present();
     assert!(matches!(
         during.content,
-        Content::Source {
-            status: "131,072 byte limit",
-            ..
-        }
+        Content::Source { status: None, .. }
     ));
     assert!(!during.status_is_refusal);
     assert!(during.undo.activation.is_none());
@@ -350,6 +348,42 @@ fn source_only_projection_preserves_status_and_history_during_preedit() {
     assert!(input(&p).text.is_empty());
     redo(&mut p);
     assert_eq!(input(&p).text, committed);
+}
+
+#[test]
+fn size_warning_appears_near_the_limit_and_yields_to_a_refusal() {
+    use pell_actions::EDITABLE_LIMIT;
+
+    let status = |p: &Presenter| {
+        let Content::Source { status, .. } = p.present().content else {
+            panic!("expected source");
+        };
+        status
+    };
+    let mut p = Presenter::untitled();
+    p.replace_source(&input(&p), &"a".repeat(EDITABLE_LIMIT - 8193))
+        .expect("below the warning");
+    assert_eq!(status(&p), None);
+    assert!(!p.present().near_limit);
+
+    p.replace_source(&input(&p), "a")
+        .expect("reach the warning");
+    assert_eq!(status(&p), Some("Near 131,072 byte limit"));
+    assert!(p.present().near_limit);
+    assert!(!p.present().status_is_refusal);
+
+    p.replace_source(&input(&p), &"b".repeat(8192))
+        .expect("exact limit");
+    assert_eq!(p.replace_source(&input(&p), "c"), Err(Rejection::TooLarge));
+    assert_eq!(
+        status(&p),
+        Some("This edit would exceed 131,072 UTF-8 bytes.")
+    );
+    assert!(p.present().status_is_refusal);
+    undo(&mut p);
+    undo(&mut p);
+    assert_eq!(status(&p), None);
+    assert!(!p.present().near_limit);
 }
 
 #[test]
@@ -399,7 +433,7 @@ fn size_refusal_preserves_selection_and_redo() {
     let Content::Source { status, .. } = p.present().content else {
         panic!("expected source");
     };
-    assert!(status.contains("size limit"));
+    assert!(status.expect("refusal").contains("size limit"));
     assert!(p.present().status_is_refusal);
     assert_eq!(p.present().notice, notice);
     redo(&mut p);
@@ -469,7 +503,7 @@ fn note_and_source_share_toggle_history_and_recheck_compatibility() {
     let Content::Source { status, .. } = view.content else {
         panic!("expected source");
     };
-    assert!(status.contains("Note"));
+    assert!(status.expect("Note disclosure").contains("Note"));
     undo(&mut p);
     assert_eq!(input(&p).text, checked);
     mode(&mut p, 0);

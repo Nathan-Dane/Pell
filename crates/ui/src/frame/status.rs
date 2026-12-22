@@ -316,11 +316,17 @@ fn metric_widths(window: &Window, style: &TextStyle, labels: &[SharedString; 2])
         .map(|label| label_width(window, label.clone(), style.to_run(label.len())))
 }
 
+/// Feedback joins the persistent notice only while there is something to report.
+fn required_width(feedback: Option<f32>, notice: f32, separator: f32) -> f32 {
+    let feedback = feedback.map_or(0., |width| width + separator + 2. * LABEL_GAP);
+    2. * ROW_PAD + feedback + notice
+}
+
 pub(super) fn layout(
     window: &Window,
     p: Palette,
-    [feedback, notice]: [&'static str; 2],
-    refusal: bool,
+    (feedback, notice): (Option<&'static str>, &'static str),
+    attention: bool,
     metrics: StatusMetrics,
     source: bool,
     sheet_open: bool,
@@ -329,15 +335,20 @@ pub(super) fn layout(
     let scale = window.scale_factor();
     let mut style = window.text_style();
     style.font_features = TABULAR.clone();
-    let mut feedback_run = style.to_run(feedback.len());
-    if refusal {
-        feedback_run.font.weight = FontWeight::MEDIUM;
-    }
+    let feedback = feedback.map(|text| {
+        let mut run = style.to_run(text.len());
+        if attention {
+            run.font.weight = FontWeight::MEDIUM;
+        }
+        (text, run)
+    });
     let notice_run = style.to_run(notice.len());
     let separator = label_width(window, SEPARATOR.into(), style.to_run(SEPARATOR.len()));
-    let feedback_width = label_width(window, feedback.into(), feedback_run.clone());
+    let feedback_width = feedback
+        .as_ref()
+        .map(|(text, run)| label_width(window, (*text).into(), run.clone()));
     let notice_width = label_width(window, notice.into(), notice_run.clone());
-    let required = 2. * ROW_PAD + feedback_width + notice_width + separator + 2. * LABEL_GAP;
+    let required = required_width(feedback_width, notice_width, separator);
 
     // Probe the document lane before introducing selection content.
     let lane = lower(width, width, None, source, sheet_open);
@@ -359,12 +370,14 @@ pub(super) fn layout(
     } else {
         wrapped_document(
             lane,
-            feedback_width.max(notice_width),
+            feedback_width.map_or(notice_width, |width| width.max(notice_width)),
             scale,
             |height| window.pixel_snap(height),
             |wrap_width, line_height| {
-                [(feedback, feedback_run), (notice, notice_run)]
+                feedback
+                    .clone()
                     .into_iter()
+                    .chain([(notice, notice_run)])
                     .map(|(text, run)| {
                         label_height_at(window, text.into(), run, wrap_width, line_height)
                     })
@@ -425,19 +438,21 @@ pub(super) fn layout(
     let Some(bounds) = layout.status else {
         return (layout, None);
     };
-    let feedback = div()
-        .id("editor-feedback")
-        .when(refusal && !sheet_open, |el| {
-            el.role(Role::Status).a11y_synthetic_children(|builder| {
-                builder
-                    .parent_node()
-                    .set_live(gpui::accesskit::Live::Polite);
+    let feedback = feedback.map(|(text, _)| {
+        div()
+            .id("editor-feedback")
+            .when(attention && !sheet_open, |el| {
+                el.role(Role::Status).a11y_synthetic_children(|builder| {
+                    builder
+                        .parent_node()
+                        .set_live(gpui::accesskit::Live::Polite);
+                })
             })
-        })
-        .max_w_full()
-        .when(refusal, |el| el.font_weight(FontWeight::MEDIUM))
-        .text_color(rgb(if refusal { p.ink } else { p.quiet }))
-        .child(gpui::text!(id = "status", feedback));
+            .max_w_full()
+            .when(attention, |el| el.font_weight(FontWeight::MEDIUM))
+            .text_color(rgb(if attention { p.ink } else { p.quiet }))
+            .child(gpui::text!(id = "status", text))
+    });
     let sep = || div().text_color(rgb(p.quiet)).child(SEPARATOR);
     let document = row(bounds.document, bounds.shell)
         .id("document-status")
@@ -456,8 +471,9 @@ pub(super) fn layout(
                 .take(metric_count)
                 .flat_map(|label| [div().text_color(rgb(p.quiet)).child(label), sep()]),
         )
-        .child(feedback)
-        .when(inline, |el| el.child(sep()))
+        .when_some(feedback, |el, feedback| {
+            el.child(feedback).when(inline, |el| el.child(sep()))
+        })
         .child(div().max_w_full().child(gpui::text!(id = "notice", notice)));
     let shell = status_shell(p)
         .absolute()
@@ -663,6 +679,28 @@ mod tests {
         stacked.apply_clearance(&mut insets);
         assert_eq!(insets.end, shell.bottom + shell.height + CLEAR);
         assert_eq!(insets.below, insets.end);
+    }
+
+    #[test]
+    fn a_quiet_note_fits_both_counts_beside_centered_history() {
+        // Generous 12 px widths for "No recovery", the counts and a warning.
+        let (notice, counts, separator) = (76., [54., 84.], 4.);
+        let additions = counts.map(|label| label + separator + 2. * LABEL_GAP);
+        let place = |row| lower(740., row, None, true, false);
+        let lane = place(740.).status.expect("document lane");
+        let fits = |row| row <= lane.centered_width_limit;
+
+        let quiet = required_width(None, notice, separator);
+        assert_eq!(fit_metrics(quiet, additions, fits), 2);
+        let mut idle = place(quiet + additions.iter().sum::<f32>());
+        grow_document(&mut idle, LINE_HEIGHT);
+        assert_eq!(idle.status.expect("idle status").shell.height, 32.);
+
+        // A size warning may drop counts, but history stays where it was.
+        let warned = required_width(Some(150.), notice, separator);
+        assert_eq!(warned, quiet + 150. + separator + 2. * LABEL_GAP);
+        assert!(fits(warned));
+        assert_eq!(place(warned).tools, idle.tools);
     }
 
     #[test]

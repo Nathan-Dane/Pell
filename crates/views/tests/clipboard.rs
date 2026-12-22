@@ -24,7 +24,7 @@ fn status(p: &Presenter) -> &'static str {
     let Content::Source { status, .. } = p.present().content else {
         panic!("expected Source");
     };
-    status
+    status.unwrap_or_default()
 }
 
 enum ClipboardEffect<'a> {

@@ -323,7 +323,7 @@ impl Host {
             ButtonKind::Disabled
         };
         let keyboard = self.tab_navigation;
-        let description = match &self.screen {
+        let description = match self.sessions.active() {
             Screen::Example(p) => {
                 let mut description = self.file_state(p).to_owned();
                 if let Some(warning) = additional_warning(&description, p.disk_warning()) {
@@ -424,7 +424,11 @@ impl Host {
     }
 
     fn allows_file(&self, target: FileTarget, command: FileCommand) -> bool {
-        target.allows(command, self.screen.file_source(), self.file_scope())
+        target.allows(
+            command,
+            self.sessions.active().file_source(),
+            self.file_scope(),
+        )
     }
 
     pub(super) fn open_menu(
@@ -452,7 +456,7 @@ impl Host {
             if !file_visible {
                 return;
             }
-            if matches!(self.screen, Screen::Inspection(_)) {
+            if matches!(self.sessions.active(), Screen::Inspection(_)) {
                 if self.menu_details(menu).is_some()
                     && self.retire_for_file(target, FileCommand::New, window, cx)
                 {
@@ -462,7 +466,11 @@ impl Host {
             }
         }
         let Some(command) = menu
-            .commands(target, self.screen.file_source(), self.file_scope())
+            .commands(
+                target,
+                self.sessions.active().file_source(),
+                self.file_scope(),
+            )
             .next()
         else {
             return;
@@ -526,7 +534,7 @@ impl Host {
 
     fn panel_return_focus<'a>(&'a self, panel: &'a Panel, window: &Window) -> &'a FocusHandle {
         if panel.previous_was_file && !self.chrome(window).show_identity {
-            let id = match &self.screen {
+            let id = match self.sessions.active() {
                 Screen::Example(_) => ("new-note", 0),
                 Screen::Inspection(i) => i.new_note().id,
             };
@@ -557,7 +565,7 @@ impl Host {
                 }
                 if focus.is_rendered(window) {
                     host.focus_control(&focus, window, cx);
-                } else if let Screen::Example(presenter) = &host.screen {
+                } else if let Screen::Example(presenter) = host.sessions.active() {
                     let view = presenter.present();
                     host.focus_document(&view, None, window, cx);
                 } else {
@@ -585,7 +593,11 @@ impl Host {
     }
 
     pub(super) fn pick_file(&mut self, save: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let target = self.screen.file_source().target(self.file_scope());
+        let target = self
+            .sessions
+            .active()
+            .file_source()
+            .target(self.file_scope());
         let command = if save {
             FileCommand::SaveAs
         } else {
@@ -606,7 +618,7 @@ impl Host {
         }
         let command = save_command(
             command,
-            matches!(&self.screen, Screen::Example(p) if p.can_save()),
+            matches!(self.sessions.active(), Screen::Example(p) if p.can_save()),
         );
         if !self.allows_file(target, command)
             || (self.file_lifecycle.review().is_some() && command != FileCommand::SaveAs)
@@ -635,7 +647,10 @@ impl Host {
                 if matches!(self.file_lifecycle.phase(), FilePhase::Failed { .. }) {
                     self.file_lifecycle.open_menu();
                 }
-                match self.file_lifecycle.start_save(self.screen.file_source()) {
+                match self
+                    .file_lifecycle
+                    .start_save(self.sessions.active().file_source())
+                {
                     Ok(job) => {
                         self.restore_file_invoker(window, cx);
                         self.spawn_file(job, files, window, cx);
@@ -671,7 +686,7 @@ impl Host {
         };
         let Some(request) = self
             .file_lifecycle
-            .start_picker(kind, self.screen.file_source())
+            .start_picker(kind, self.sessions.active().file_source())
         else {
             self.cancel_panel(window, cx);
             if self.dialog.is_some() {
@@ -697,10 +712,11 @@ impl Host {
             let _ = host.update_in(cx, |host, window, cx| {
                 let was_picking = matches!(host.file_lifecycle.phase(), FilePhase::Picking(_));
                 let canceled = matches!(&selected, Ok(None));
-                let Some(picked) =
-                    host.file_lifecycle
-                        .picked(request, host.screen.file_source(), selected)
-                else {
+                let Some(picked) = host.file_lifecycle.picked(
+                    request,
+                    host.sessions.active().file_source(),
+                    selected,
+                ) else {
                     // A current cancellation unlocks the underlying decision.
                     // A superseded callback leaves the phase and focus alone.
                     if was_picking && !host.file_in_flight() {
@@ -775,7 +791,7 @@ impl Host {
         self.file_failure = None;
         cx.notify();
         let paths = self.tab_paths();
-        let active = self.tabs.active_id();
+        let active = self.sessions.active_id();
         let job = cx.background_spawn(async move { job.execute_with_tabs(files, active, &paths) });
         cx.spawn_in(window, async move |host, cx| {
             let result = job.await;
@@ -785,7 +801,7 @@ impl Host {
     }
 
     fn file_result(&mut self, delivery: FileDelivery, window: &mut Window, cx: &mut Context<Self>) {
-        let result = match &mut self.screen {
+        let result = match self.sessions.active_mut() {
             Screen::Example(p) => self.file_lifecycle.deliver_document(delivery, p),
             Screen::Inspection(i) => self.file_lifecycle.deliver_inspection(delivery, i),
         };
@@ -801,14 +817,14 @@ impl Host {
             }
             FileCompletion::Activate(id) => {
                 // The tab may have closed or been replaced since the request.
-                let Some(slot) = self.tabs.position(id) else {
+                if self.sessions.position(id).is_none() {
                     if self.panel.is_some() {
                         self.file_lifecycle.open_menu();
                     }
                     return;
-                };
+                }
                 self.panel = None;
-                self.switch_tab(slot, window, cx);
+                self.switch_tab(id, window, cx);
             }
             FileCompletion::Saved => {
                 self.remember_current();
@@ -831,7 +847,6 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.tabs.renew_id();
         self.file_failure = None;
         self.note_focus = None;
         self.press = None;
@@ -839,7 +854,7 @@ impl Host {
         self.tab_navigation = false;
         match next {
             Opened::Editable(p) => {
-                self.screen = Screen::Example(p);
+                self.sessions.replace_active(Screen::Example(p));
                 self.focus_editor(window, cx);
             }
             Opened::ReadOnly(i) => {
@@ -847,7 +862,7 @@ impl Host {
                     new_note: true,
                     ..Default::default()
                 };
-                self.screen = Screen::Inspection(i);
+                self.sessions.replace_active(Screen::Inspection(i));
                 self.scroll.set_offset(Default::default());
                 window.focus(&self.focus, cx);
             }
@@ -882,10 +897,14 @@ impl Host {
         if !super::repeated_activation(event) {
             self.modal_press = None;
         }
-        let target = self.screen.file_source().target(self.file_scope());
+        let target = self
+            .sessions
+            .active()
+            .file_source()
+            .target(self.file_scope());
         let menu = panel.menu(window, self);
         if let Some(command) = super::new_note::file_shortcut(event) {
-            let authorized = matches!(&self.screen, Screen::Example(p) if p.can_save());
+            let authorized = matches!(self.sessions.active(), Screen::Example(p) if p.can_save());
             let command = save_command(command, authorized);
             if !panel.showing_destination
                 && !event.is_held
@@ -945,28 +964,32 @@ impl Host {
         menu: FileMenu,
         target: FileTarget,
     ) -> impl Iterator<Item = FileCommand> {
-        menu.commands(target, self.screen.file_source(), self.file_scope())
+        menu.commands(
+            target,
+            self.sessions.active().file_source(),
+            self.file_scope(),
+        )
     }
 
     fn menu_details(&self, menu: FileMenu) -> Option<FileDetails<'_>> {
         if menu == FileMenu::Leading || self.dialog.is_some() {
             return None;
         }
-        match &self.screen {
+        match self.sessions.active() {
             Screen::Example(p) => p.file_details(),
             Screen::Inspection(i) => i.file_details(),
         }
     }
 
     fn details_state(&self, details: &FileDetails<'_>) -> &'static str {
-        match &self.screen {
+        match self.sessions.active() {
             Screen::Example(p) => self.file_state(p),
             Screen::Inspection(_) => details.state(),
         }
     }
 
     pub(super) fn disk_warning(&self) -> Option<&'static str> {
-        match &self.screen {
+        match self.sessions.active() {
             Screen::Example(p) => p.disk_warning(),
             Screen::Inspection(_) => None,
         }
@@ -1004,7 +1027,11 @@ impl Host {
         let style = controls::MenuStyle::new(p, pell_platform::primary_pointer(window));
         let id = self.file_lifecycle.generation();
         let phase = self.file_lifecycle.phase();
-        let target = self.screen.file_source().target(self.file_scope());
+        let target = self
+            .sessions
+            .active()
+            .file_source()
+            .target(self.file_scope());
         let menu = panel.menu(window, self);
         let trailing = menu == FileMenu::File;
         let details = self.menu_details(menu);

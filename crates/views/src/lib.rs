@@ -1,5 +1,6 @@
 //! Portable source panes and presentations of controlled samples. No general Markdown parsing.
 mod en;
+pub use pell_actions::{CloseStep, Workspace};
 pub mod gallery_review {
     //! Synthetic permission review for the native gallery.
     pub use crate::presentation::gallery::review::{

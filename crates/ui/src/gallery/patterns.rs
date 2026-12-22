@@ -137,7 +137,7 @@ impl Host {
             .patterns
             .as_ref()
             .is_some_and(|gallery| gallery.workspace_launcher.is_some())
-            && let crate::Screen::Example(presenter) = &self.screen
+            && let crate::Screen::Example(presenter) = self.sessions.active()
         {
             return crate::effective_palette(native, &presenter.present());
         }

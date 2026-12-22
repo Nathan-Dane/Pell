@@ -115,7 +115,7 @@ impl Host {
             self.request_leave(Continuation::Close, None, window, cx);
             return;
         }
-        self.begin_window_close();
+        self.sessions.begin_window_close(Screen::dirty);
         self.file_lifecycle.dismiss();
         self.modal_press = None;
         self.press = None;
@@ -133,7 +133,7 @@ impl Host {
         if self.leave_actions_locked() {
             return;
         }
-        let transition = match &mut self.screen {
+        let transition = match self.sessions.active_mut() {
             Screen::Example(p) => Decision::start(p, next),
             Screen::Inspection(_) => Transition::Proceed(next),
         };
@@ -174,7 +174,7 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Screen::Example(presenter) = &self.screen else {
+        let Screen::Example(presenter) = self.sessions.active() else {
             unreachable!("leave confirmation needs an editor");
         };
         let (name, state, path) = presenter
@@ -208,7 +208,7 @@ impl Host {
         if self.panel.is_some() || self.leave_actions_locked() {
             return;
         }
-        let Screen::Example(presenter) = &mut self.screen else {
+        let Screen::Example(presenter) = self.sessions.active_mut() else {
             return;
         };
         let Some(dialog) = self.dialog.take() else {
@@ -263,7 +263,7 @@ impl Host {
 
     fn leave_save_command(&self, request: CloseRequest) -> Option<FileCommand> {
         self.files?;
-        let source = self.screen.file_source();
+        let source = self.sessions.active().file_source();
         let confirmation = FileScope::Confirmation(request);
         let target = source.target(confirmation);
         [FileCommand::Save, FileCommand::SaveAs]
@@ -284,7 +284,11 @@ impl Host {
         if self.file_lifecycle.decision().map(Decision::request) != Some(request) {
             return;
         }
-        let target = self.screen.file_source().target(self.file_scope());
+        let target = self
+            .sessions
+            .active()
+            .file_source()
+            .target(self.file_scope());
         self.run_file(target, command, window, cx);
     }
 
@@ -306,8 +310,8 @@ impl Host {
             && dialog.details.max_offset().y > px(0.);
         let save_command = self.leave_save_command(request);
         let can_save = save_command.is_some();
-        let note_discard =
-            !can_save && matches!(&self.screen, Screen::Example(p) if p.source_input().is_none());
+        let note_discard = !can_save
+            && matches!(self.sessions.active(), Screen::Example(p) if p.source_input().is_none());
         let busy = self.leave_actions_locked();
         let feedback = leave_save_feedback(self.file_lifecycle.phase());
         let attempt = self.file_lifecycle.generation();

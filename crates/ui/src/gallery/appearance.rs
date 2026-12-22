@@ -75,7 +75,7 @@ impl Host {
                 host.dialog.is_none()
                     && host.panel.is_none()
                     && !host.showing_pattern()
-                    && matches!(&host.screen, Screen::Example(p) if p.accepts_appearance_reset(intent))
+                    && matches!(host.sessions.active(), Screen::Example(p) if p.accepts_appearance_reset(intent))
             };
             let reset = reset.capture_any_mouse_down(cx.listener(move |host, _, window, _| {
                 if !current(host) {

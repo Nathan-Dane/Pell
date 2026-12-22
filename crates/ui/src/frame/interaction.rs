@@ -111,7 +111,7 @@ impl AccessibleFocus {
                 let _ = host.update(cx, |host, cx| {
                     if host.dialog.is_none()
                         && host.panel.is_none()
-                        && let Screen::Example(presenter) = &host.screen
+                        && let Screen::Example(presenter) = host.sessions.active()
                         && self.begin(presenter, focus.is_focused(window), &mut host.press)
                     {
                         // Even a return to Source can precede the previous blur.
@@ -179,13 +179,13 @@ pub(crate) fn document_button(
                     .buttons
                     .get(&id)
                     .is_some_and(|focus| focus.is_focused(window))
-                && matches!(&host.screen, Screen::Example(p) if p.accepts_document_intent(intent));
+                && matches!(host.sessions.active(), Screen::Example(p) if p.accepts_document_intent(intent));
             if Press::key_down(&mut host.press, event, id, intent, available) {
                 window.prevent_default();
             }
         }))
         .on_click(cx.listener(move |host, event: &ClickEvent, window, cx| {
-            let Screen::Example(presenter) = &host.screen else {
+            let Screen::Example(presenter) = host.sessions.active() else {
                 return;
             };
             let focused = (!event.is_keyboard() || window.is_window_active())
@@ -227,7 +227,7 @@ impl Host {
         self.press = None;
         if self.dialog.is_none()
             && self.panel.is_none()
-            && let Screen::Example(presenter) = &self.screen
+            && let Screen::Example(presenter) = self.sessions.active()
             && presenter.accepts_document_intent(intent)
         {
             // Overlay presses are inside the full-client editor. Retire its

@@ -1,6 +1,9 @@
 //! The shared mutation path. Callers must authorize access before dispatch.
 mod disposal;
 mod resources;
+mod workspace;
+
+pub use workspace::{CloseStep, Workspace};
 
 pub use pell_document::{Delta, EDITABLE_LIMIT, Rejection, TextSnapshot, is_raw_control};
 use pell_document::{Document, Revision};
@@ -11,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Process-local identity of one open item, including read-only inspections.
 /// Survives a save or a tab move. Carries no permission to edit or write.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct OpenId(u64);
 
 impl OpenId {

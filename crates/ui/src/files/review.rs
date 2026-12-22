@@ -230,7 +230,7 @@ impl Host {
                 let Some(files) = self.files else { return };
                 if let Some(job) = self
                     .file_lifecycle
-                    .confirm_replace(self.screen.file_source())
+                    .confirm_replace(self.sessions.active().file_source())
                 {
                     if self.dialog.is_some() {
                         self.panel = None;

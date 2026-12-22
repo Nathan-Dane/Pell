@@ -170,7 +170,7 @@ impl Host {
             host.dialog.is_none()
                 && host.panel.is_none()
                 && !host.showing_pattern()
-                && matches!((&host.patterns, &host.screen),
+                && matches!((&host.patterns, host.sessions.active()),
                     (Some(gallery), Screen::Example(p)) if discard.is_current(gallery.serial, p))
         };
         let activate = move |host: &mut Host, window: &mut Window, cx: &mut Context<Host>| {

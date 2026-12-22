@@ -157,8 +157,13 @@ preserves a still-valid comparison for retry. Cancellation has its own path.
 Desktop Open stages an editable session only when inspection admits the
 complete text and storage can bind the same bytes to a writable file version.
 Other readable inputs stay in inspection. Launch paths use the same eligibility checks as Open.
-The active tab owns native input. Parked tabs retain their sessions, histories
-and viewport state. Recent paths are kept only in the current window. Editing a separate copy grants no authority over the source.
+The Actions workspace owns the ordered open items, the active identity and
+the close sequence. Each desktop item contains an editor with its own session
+or a read-only inspection. Switching changes which item receives native input.
+The kit keeps the parked viewport and scroll handle keyed by open identity.
+During window close, the workspace reviews the active item first and keeps
+every item alive until the window closes. Cancel returns to the original
+item. Views still validates each individual save or discard. Recent paths are kept only in the current window. Editing a separate copy grants no authority over the source.
 
 Actions issues a process-local OpenId for each open item, including inspections.
 The desktop carries it with the screen and resolves it to a tab position only

@@ -109,7 +109,7 @@ impl Host {
             head: at(layout.drag_hit(pos)),
         };
         // Apply against the last accepted target, never a freshly retargeted selection.
-        let Screen::Example(presenter) = &mut self.screen else {
+        let Screen::Example(presenter) = self.sessions.active_mut() else {
             return;
         };
         if presenter.select_source(&drag.input, selection).is_err() {

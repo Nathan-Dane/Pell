@@ -12,7 +12,6 @@ mod owners;
 pub use owners::{HeldFile, HeldOwner};
 mod pages;
 pub use pages::{PageReader, ReadError, SourcePage, SourceSpan};
-pub use pell_storage::save::Standing;
 mod resolve;
 pub use resolve::{Intent, OpenTarget, Resolution, ResolveError};
 #[cfg(feature = "test-support")]
@@ -71,6 +70,29 @@ impl DiskVersion {
     }
 }
 
+/// What a read showed about a held version. It never grants a write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Standing {
+    /// The same file has the same bytes, access and supported metadata.
+    Same,
+    /// Another item is in its place, or the bytes differ.
+    Changed,
+    Missing,
+    /// The read proved none of these.
+    Unknown,
+}
+
+impl Standing {
+    fn native(found: save::Standing) -> Self {
+        match found {
+            save::Standing::Same => Self::Same,
+            save::Standing::Changed => Self::Changed,
+            save::Standing::Missing => Self::Missing,
+            save::Standing::Unknown => Self::Unknown,
+        }
+    }
+}
+
 /// Production has a single backend. Only test builds can inject a fake disk.
 #[derive(Clone, Copy)]
 pub enum CheckedFiles {
@@ -106,9 +128,9 @@ impl CheckedFiles {
     /// waiting for a save. Run on a worker. The answer never authorizes a write.
     pub fn recheck(self, path: &Path, held: &DiskVersion) -> Standing {
         match self {
-            Self::Native => held
-                .version()
-                .map_or(Standing::Unknown, |held| save::recheck(path, held)),
+            Self::Native => held.version().map_or(Standing::Unknown, |held| {
+                Standing::native(save::recheck(path, held))
+            }),
             #[cfg(feature = "test-support")]
             Self::Fixture(f) => f.recheck(path, held),
             #[cfg(feature = "test-support")]

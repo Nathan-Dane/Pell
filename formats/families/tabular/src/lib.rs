@@ -1,5 +1,16 @@
 //! Shared delimited table semantics.
 
+mod scanner;
+
+pub use scanner::{End, Limit, MAX_FIELDS, MAX_STEP_BYTES, Record, Scanner, Step};
+
+/// ASCII field separator and optional quote, distinct from each other and CR/LF.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Dialect {
+    pub delimiter: u8,
+    pub quote: Option<u8>,
+}
+
 /// Initial interpretation before inspecting the file or applying preferences.
 pub struct Delimited {
     pub format: pell_format_core::Format,

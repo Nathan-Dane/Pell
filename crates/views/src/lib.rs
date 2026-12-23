@@ -20,6 +20,7 @@ pub mod patterns {
 }
 pub mod presentation;
 pub mod source;
+pub mod surface;
 pub mod tool;
 pub mod window;
 use pell_actions::{Edit, EditOutcome, HistoryCommand, Rejection, Session, Snapshot};

@@ -1,3 +1,6 @@
+#[cfg(feature = "test-support")]
+use super::source::Script;
+use super::source::{HeldWindows, Opening};
 use pell_storage::inspection::{Failure, Reader as StorageReader, Span};
 use pell_storage::listing::ListedFile as StorageListedFile;
 use std::path::PathBuf;
@@ -44,11 +47,13 @@ pub enum ReadError {
 /// keep the handle across pages so a changed source can be detected.
 pub struct PageReader {
     source: Source,
-    reader: Option<StorageReader>,
+    reader: Option<HeldWindows>,
 }
 
 enum Source {
     Path(PathBuf),
+    #[cfg(feature = "test-support")]
+    Script(Script),
     /// An open file. Its path is never used to reach it again.
     Pinned(StorageListedFile),
 }
@@ -58,6 +63,8 @@ impl Source {
         match self {
             Self::Path(path) => StorageReader::open(path),
             Self::Pinned(file) => file.reader(),
+            #[cfg(feature = "test-support")]
+            Self::Script(script) => script.open(),
         }
     }
 }
@@ -78,12 +85,26 @@ impl PageReader {
         }
     }
 
+    #[cfg(feature = "test-support")]
+    pub fn scripted(script: Script) -> Self {
+        Self::from_source(Source::Script(script))
+    }
+
+    pub fn held(&mut self) -> Result<HeldWindows, ReadError> {
+        if let Some(reader) = &self.reader {
+            return Ok(reader.clone());
+        }
+        let reader = HeldWindows::new(self.source.open().map_err(classify)?);
+        self.reader = Some(reader.clone());
+        Ok(reader)
+    }
+
+    pub fn opening(&mut self) -> Result<Opening, ReadError> {
+        self.held()?.opening()
+    }
+
     pub fn page(&mut self, index: u64) -> Result<SourcePage, ReadError> {
-        let reader = match &mut self.reader {
-            Some(reader) => reader,
-            slot => slot.insert(self.source.open().map_err(classify)?),
-        };
-        let page = reader.page(index).map_err(classify)?;
+        let page = self.held()?.reader.page(index).map_err(classify)?;
         let mut spans = Vec::new();
         let mut offset = 0;
         for (start, span) in page.spans() {
@@ -105,7 +126,7 @@ impl PageReader {
     }
 }
 
-fn classify(error: Failure) -> ReadError {
+pub(super) fn classify(error: Failure) -> ReadError {
     match error {
         Failure::Unsupported => ReadError::Unsupported,
         Failure::Changed => ReadError::Changed,

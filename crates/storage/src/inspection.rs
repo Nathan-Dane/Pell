@@ -1,9 +1,11 @@
 //! Bounded, read-only inspection without decoding or editing a whole document.
 
 mod reader;
+mod safety;
 pub use pell_document::EDITABLE_LIMIT;
 pub(crate) use pell_document::is_raw_control;
-pub use reader::{Failure, Reader};
+pub use reader::{Failure, Opening, Reader, WINDOW, Window};
+pub use safety::{TextCheck, Unsafe, UnsafeKind};
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -73,9 +75,7 @@ impl Page {
     }
 
     fn safe_text(&self) -> Option<&str> {
-        std::str::from_utf8(&self.bytes)
-            .ok()
-            .filter(|text| !text.contains(is_raw_control))
+        safety::safe_text(&self.bytes)
     }
 
     /// Absolute start of the next page, or None at observed EOF.

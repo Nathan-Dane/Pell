@@ -10,6 +10,12 @@ use std::{
 
 mod owners;
 pub use owners::{HeldFile, HeldOwner};
+mod source;
+#[cfg(feature = "test-support")]
+pub use source::Script;
+pub use source::{
+    ByteSource, FileGeneration, HeldWindows, Opening, TextCheck, Unsafe, UnsafeKind, Window,
+};
 mod pages;
 pub use pages::{PageReader, ReadError, SourcePage, SourceSpan};
 mod resolve;

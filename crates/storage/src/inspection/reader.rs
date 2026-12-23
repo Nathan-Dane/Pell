@@ -1,10 +1,11 @@
-use super::{EDITABLE_LIMIT, MAX_READ_LIMIT, MIN_READ_LIMIT, Page, boundary, read_from};
+use super::{EDITABLE_LIMIT, MAX_READ_LIMIT, MIN_READ_LIMIT, Page, boundary};
 use std::fs::{self, File};
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, Read};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
-const WINDOW: usize = 8192;
+pub const WINDOW: usize = 8192;
 const OVERLAP: usize = 3;
 const _: () = assert!(WINDOW >= MIN_READ_LIMIT && WINDOW <= MAX_READ_LIMIT && WINDOW > OVERLAP);
 
@@ -21,12 +22,37 @@ impl From<std::io::Error> for Failure {
     }
 }
 
-/// An open file for a user-selected path or a listed file. Run open and page off
-/// the input thread. Replacement leaves us reading the original handle. Length and
-/// modification time detect common in-place changes, not a frozen snapshot.
-pub struct Reader {
-    file: File,
-    stamp: (u64, SystemTime),
+type Stamp = (u64, SystemTime);
+type ReadAt = dyn Fn(u64, &mut [u8]) -> Result<(), Failure> + Send + Sync;
+
+#[derive(Clone, Debug)]
+pub struct Window {
+    pub offset: u64,
+    pub bytes: Arc<[u8]>,
+    pub more: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Opening {
+    pub window: Window,
+    pub len: u64,
+}
+
+struct First {
+    opening: Opening,
+    page_end: usize,
+}
+
+/// Clones share a held file and a single pending first page. Replacement
+/// leaves us reading the original handle. Run all reads off the input thread.
+#[derive(Clone)]
+pub struct Reader(Arc<Held>);
+
+struct Held {
+    read: Box<ReadAt>,
+    current: Box<dyn Fn() -> Result<Stamp, Failure> + Send + Sync>,
+    stamp: Stamp,
+    first: Mutex<Option<First>>,
 }
 
 impl Reader {
@@ -54,53 +80,157 @@ impl Reader {
 
     /// The handle can share its cursor, which paging neither uses nor trusts.
     pub(crate) fn from_file(file: File) -> Result<Self, Failure> {
-        let stamp = stamp(&file)?;
-        Ok(Self { file, stamp })
+        let file = Arc::new(file);
+        let held = file.clone();
+        Self::from_source(
+            move || stamp(&held),
+            move |offset, bytes| {
+                At {
+                    file: &file,
+                    offset,
+                }
+                .read_exact(bytes)?;
+                Ok(())
+            },
+        )
     }
 
-    /// Zero-based pages. Adjacent windows overlap by three bytes, so each
-    /// can independently recover the same scalar boundary in either direction.
-    /// A complete first page can hold up to the edit limit for safe UTF-8.
+    /// Both operations must refer to the same held object. Reads must fill
+    /// the supplied slice at the given offset or report an error.
+    pub fn from_source(
+        current: impl Fn() -> Result<Stamp, Failure> + Send + Sync + 'static,
+        read: impl Fn(u64, &mut [u8]) -> Result<(), Failure> + Send + Sync + 'static,
+    ) -> Result<Self, Failure> {
+        let stamp = current()?;
+        Ok(Self(Arc::new(Held {
+            read: Box::new(read),
+            current: Box::new(current),
+            stamp,
+            first: Mutex::new(None),
+        })))
+    }
+
+    fn verify(&self) -> Result<(), Failure> {
+        if (self.0.current)()? != self.0.stamp {
+            return Err(Failure::Changed);
+        }
+        Ok(())
+    }
+
+    fn read(&self, offset: u64, limit: usize) -> Result<Vec<u8>, Failure> {
+        self.verify()?;
+        let remaining = self.0.stamp.0.saturating_sub(offset);
+        let mut bytes = vec![0; remaining.min(limit as u64) as usize];
+        if !bytes.is_empty() {
+            let result = (self.0.read)(offset, &mut bytes);
+            self.verify()?;
+            match result {
+                Err(Failure::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                    return Err(Failure::Changed);
+                }
+                other => other?,
+            }
+        }
+        Ok(bytes)
+    }
+
+    /// The entire file through the editing limit, otherwise one logical
+    /// window. Only paging uses the three extra bytes from the same read.
+    pub fn opening(&self) -> Result<Opening, Failure> {
+        let first = self.first()?;
+        let opening = first.opening.clone();
+        *self.0.first.lock().expect("first page") = Some(first);
+        Ok(opening)
+    }
+
+    fn first(&self) -> Result<First, Failure> {
+        let len = self.0.stamp.0;
+        let more = len > EDITABLE_LIMIT as u64;
+        let mut bytes = self.read(0, if more { WINDOW + OVERLAP } else { len as usize })?;
+        let page_end = if bytes.len() > WINDOW {
+            boundary(&bytes, WINDOW)
+        } else {
+            bytes.len()
+        };
+        if more {
+            bytes.truncate(WINDOW);
+        }
+        let window = Window {
+            offset: 0,
+            bytes: bytes.into(),
+            more,
+        };
+        Ok(First {
+            opening: Opening { window, len },
+            page_end,
+        })
+    }
+
+    /// Untrimmed bytes at an absolute offset. At or beyond EOF return an empty final window.
+    pub fn window(&self, offset: u64) -> Result<Window, Failure> {
+        let bytes = self.read(offset, WINDOW)?;
+        let more = offset + (bytes.len() as u64) < self.0.stamp.0;
+        Ok(Window {
+            offset,
+            bytes: bytes.into(),
+            more,
+        })
+    }
+
+    /// Adjacent pages overlap by three bytes before scalar boundary trimming.
     pub fn page(&mut self, index: u64) -> Result<Page, Failure> {
+        let len = self.0.stamp.0;
+        if index == 0 {
+            let cached = self.0.first.lock().expect("first page").take();
+            let first = match cached {
+                Some(first) => {
+                    self.verify()?;
+                    first
+                }
+                None => self.first()?,
+            };
+            let window = first.opening.window;
+            let mut page = Page {
+                offset: 0,
+                bytes: window.bytes.to_vec(),
+                more: window.more,
+                stamped_len: Some(len),
+            };
+            if page.more || (page.bytes.len() > WINDOW && page.safe_text().is_none()) {
+                page.bytes.truncate(first.page_end);
+                page.more = true;
+            }
+            return Ok(page);
+        }
         let start = index
             .checked_mul((WINDOW - OVERLAP) as u64)
-            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-        if stamp(&self.file)? != self.stamp {
+            .filter(|start| start.checked_add((WINDOW + OVERLAP) as u64).is_some())
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let mut bytes = self.read(start, WINDOW + OVERLAP)?;
+        if bytes.len() <= OVERLAP {
             return Err(Failure::Changed);
         }
-        let mut page = self.read(index, start)?;
-        if stamp(&self.file)? != self.stamp {
-            return Err(Failure::Changed);
+        let more = bytes.len() > WINDOW;
+        if more {
+            bytes.truncate(boundary(&bytes, WINDOW));
         }
-        if index != 0 {
-            if page.bytes.len() <= OVERLAP {
-                return Err(Failure::Changed);
-            }
-            let skip = boundary(&page.bytes, OVERLAP);
-            page.bytes.drain(..skip);
-            page.offset += skip as u64;
-        }
-        page.stamped_len = Some(self.stamp.0);
-        Ok(page)
+        let skip = boundary(&bytes, OVERLAP);
+        bytes.drain(..skip);
+        Ok(Page {
+            offset: start + skip as u64,
+            bytes,
+            more,
+            stamped_len: Some(len),
+        })
     }
+}
 
-    fn read(&mut self, index: u64, start: u64) -> Result<Page, Failure> {
-        let len = self.stamp.0;
-        let mut source = At {
-            file: &self.file,
-            offset: 0,
-        };
-        if index == 0 && len > WINDOW as u64 && len <= EDITABLE_LIMIT as u64 {
-            let complete = read_from(&mut source, 0, len as usize)?;
-            if !complete.more
-                && complete.bytes.len() as u64 == len
-                && complete.safe_text().is_some()
-            {
-                return Ok(complete);
-            }
-        }
-        Ok(read_from(&mut source, start, WINDOW)?)
+fn stamp(file: &File) -> Result<Stamp, Failure> {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(Failure::Unsupported);
     }
+    Ok((metadata.len(), metadata.modified()?))
 }
 
 /// Reads at its own offset instead of the cursor that cloned handles share.
@@ -118,24 +248,6 @@ impl Read for At<'_> {
         self.offset += count as u64;
         Ok(count)
     }
-}
-
-impl Seek for At<'_> {
-    fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
-        let SeekFrom::Start(offset) = from else {
-            return Err(io::ErrorKind::Unsupported.into());
-        };
-        self.offset = offset;
-        Ok(offset)
-    }
-}
-
-fn stamp(file: &File) -> Result<(u64, SystemTime), Failure> {
-    let metadata = file.metadata()?;
-    if !metadata.is_file() {
-        return Err(Failure::Unsupported);
-    }
-    Ok((metadata.len(), metadata.modified()?))
 }
 
 #[cfg(all(test, unix))]

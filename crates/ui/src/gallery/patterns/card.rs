@@ -1,10 +1,17 @@
 mod whole_lines;
 
 use super::{Gallery, Key, reveal_child, reveal_item, roomy_comparison};
-use crate::{ButtonKind, Host, Palette, application, button, modal, modal::decision, surfaces};
+use crate::{
+    ButtonKind, Host, Palette, application, button,
+    controls::LABEL_ICON,
+    icon::{Icon, IconSize, icon, text_lead},
+    modal,
+    modal::decision,
+    surfaces,
+};
 use gpui::{
-    Context, Div, FontWeight, HighlightStyle, PathBuilder, Pixels, Role, ScrollHandle, Stateful,
-    StyledText, Window, canvas, div, point, prelude::*, px, rgb,
+    Context, Div, FontWeight, HighlightStyle, Pixels, Role, ScrollHandle, Stateful, StyledText,
+    Window, div, prelude::*, px, rgb,
 };
 use pell_design::appearance::{
     COMPACT_DIALOG_INSET, COMPACT_DIALOG_MAX_WIDTH, HighlightRecipe, HighlightTone, SurfaceRole,
@@ -16,8 +23,6 @@ const WINDOW_GUTTER: f32 = 14.;
 const OBJECT_PAD: f32 = 12.;
 const CARD_TITLE_LINE: f32 = 20.;
 const DRAFT_SCROLL_MARGIN: f32 = 6.;
-const ACTION_ICON_WIDTH: f32 = 14.;
-const ACTION_ICON_GAP: f32 = 7.;
 
 struct Card<'a, 'b> {
     host: &'a Host,
@@ -216,25 +221,25 @@ fn gallery_shell_uses_the_study_widths() {
     );
 }
 
-fn attention_mark(state: State, has_error: bool, p: Palette) -> (&'static str, u32) {
+fn attention_mark(state: State, has_error: bool, p: Palette) -> (Icon, u32) {
     use State::*;
     match state {
-        Recovery | Empty if !has_error => ("\u{21b6}", p.accent),
-        Restored(_) => ("\u{21b6}", p.accent),
-        Comparison { .. } => ("\u{21c4}", p.accent),
-        CopyName { .. } | SavingCopy | KeptBoth | KeptDisk | KeptEdits => ("\u{25a4}", p.accent),
-        SavedCopy | LeaveCompleted(_) => ("\u{2713}", p.accent),
+        Recovery | Empty if !has_error => (Icon::Restore, p.accent),
+        Restored(_) => (Icon::Restore, p.accent),
+        Comparison { .. } => (Icon::Compare, p.accent),
+        CopyName { .. } | SavingCopy | KeptBoth | KeptDisk | KeptEdits => (Icon::Copy, p.accent),
+        SavedCopy | LeaveCompleted(_) => (Icon::Saved, p.accent),
+        Missing => (Icon::FileMissing, p.danger),
         ConfirmDiscard(_)
         | ConfirmUseDisk { .. }
         | ConfirmReplaceDisk { .. }
         | ConfirmCopyReplacement
         | SaveFailed
-        | Missing
         | StaleCopy
         | StaleComparison
         | ModifiedAfterSave
-        | ReviewNewerEdits(_) => ("!", p.danger),
-        _ => ("!", p.quiet),
+        | ReviewNewerEdits(_) => (Icon::Warning, p.danger),
+        _ => (Icon::Info, p.quiet),
     }
 }
 
@@ -245,23 +250,26 @@ fn gallery_file_states_use_semantic_marks_in_both_schemes() {
         let p = Palette::for_scheme(scheme);
         assert_eq!(
             attention_mark(State::SavedCopy, false, p),
-            ("\u{2713}", p.accent)
+            (Icon::Saved, p.accent)
+        );
+        assert_eq!(
+            attention_mark(State::Missing, false, p),
+            (Icon::FileMissing, p.danger)
         );
         for state in [
             State::SaveFailed,
-            State::Missing,
             State::StaleCopy,
             State::StaleComparison,
             State::ModifiedAfterSave,
         ] {
-            assert_eq!(attention_mark(state, false, p), ("!", p.danger));
+            assert_eq!(attention_mark(state, false, p), (Icon::Warning, p.danger));
         }
     }
 }
 
 impl Card<'_, '_> {
     fn title(&self) -> Div {
-        let (symbol, ink) = attention_mark(self.view.state, self.view.error.is_some(), self.p);
+        let (mark, ink) = attention_mark(self.view.state, self.view.error.is_some(), self.p);
         decision::attention_heading(
             self.p,
             self.view.title,
@@ -269,10 +277,7 @@ impl Card<'_, '_> {
             self.view
                 .file_name
                 .filter(|_| self.view.state.is_comparison()),
-            div()
-                .text_size(px(24.))
-                .text_color(rgb(ink))
-                .child(gpui::Text::new_inaccessible(symbol.into())),
+            icon(mark, IconSize::Large, ink),
         )
     }
 
@@ -759,7 +764,6 @@ impl Card<'_, '_> {
         .flex_none()
         .max_w(available)
         .px(px(padding))
-        .gap(px(ACTION_ICON_GAP))
         .when(kind == ButtonKind::Affirmative, |face| {
             face.min_w(px(88.)).font_weight(FontWeight::SEMIBOLD)
         })
@@ -773,14 +777,9 @@ impl Card<'_, '_> {
                 .map(|label| self.label_width(label))
                 .max()
                 .expect("save labels");
-            face.min_w(
-                (label + px(2. * (padding + 2.) + ACTION_ICON_WIDTH + ACTION_ICON_GAP))
-                    .max(px(88.)),
-            )
+            face.min_w((label + px(2. * (padding + 2.) + LABEL_ICON)).max(px(88.)))
         })
-        .when_some(ActionIcon::for_action(action), |face, icon| {
-            face.child(action_icon(icon))
-        })
+        .children(choice.tool.map(|tool| text_lead(tool.icon())))
         .aria_label(choice.accessible_name.clone())
         .when_some(
             self.keep_both_hint().filter(|_| action == Action::SaveAs),
@@ -817,82 +816,6 @@ fn draft_action(action: Action) -> Option<DraftId> {
         Action::RestoreCopy(id) | Action::RequestDiscard(id) => Some(id),
         _ => None,
     }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ActionIcon {
-    Restore,
-    Trash,
-    Copy,
-}
-
-impl ActionIcon {
-    fn for_action(action: Action) -> Option<Self> {
-        match action {
-            Action::RestoreCopy(_) => Some(Self::Restore),
-            Action::RequestDiscard(_)
-            | Action::ConfirmDiscard(_)
-            | Action::ConfirmUseDisk
-            | Action::ConfirmReplaceDisk
-            | Action::ConfirmCopyReplacement => Some(Self::Trash),
-            Action::SaveAs => Some(Self::Copy),
-            _ => None,
-        }
-    }
-}
-
-fn action_icon(icon: ActionIcon) -> impl IntoElement {
-    canvas(
-        |_, _, _| (),
-        move |bounds, (), window, _| {
-            let at = |x, y| bounds.origin + point(px(x), px(y));
-            let mut path = PathBuilder::stroke(px(1.25));
-            match icon {
-                ActionIcon::Restore => {
-                    path.move_to(at(5., 3.));
-                    path.line_to(at(2., 6.));
-                    path.line_to(at(5., 9.));
-                    path.move_to(at(2., 6.));
-                    path.line_to(at(8.5, 6.));
-                    path.curve_to(at(11.5, 11.5), at(12., 6.));
-                }
-                ActionIcon::Trash => {
-                    path.move_to(at(2., 4.));
-                    path.line_to(at(12., 4.));
-                    path.move_to(at(5., 4.));
-                    path.line_to(at(5., 2.25));
-                    path.line_to(at(9., 2.25));
-                    path.line_to(at(9., 4.));
-                    path.move_to(at(3.5, 4.));
-                    path.line_to(at(4., 12.));
-                    path.line_to(at(10., 12.));
-                    path.line_to(at(10.5, 4.));
-                }
-                ActionIcon::Copy => {
-                    path.move_to(at(6., 5.));
-                    path.line_to(at(6., 1.5));
-                    path.line_to(at(10., 1.5));
-                    path.line_to(at(12.5, 4.));
-                    path.line_to(at(12.5, 9.));
-                    path.line_to(at(10., 9.));
-                    path.move_to(at(2., 5.));
-                    path.line_to(at(6.5, 5.));
-                    path.line_to(at(9.5, 8.));
-                    path.line_to(at(9.5, 12.5));
-                    path.line_to(at(2., 12.5));
-                    path.close();
-                    path.move_to(at(6.5, 5.));
-                    path.line_to(at(6.5, 8.));
-                    path.line_to(at(9.5, 8.));
-                }
-            }
-            if let Ok(path) = path.build() {
-                window.paint_path(path, window.text_style().color);
-            }
-        },
-    )
-    .size(px(ACTION_ICON_WIDTH))
-    .flex_none()
 }
 
 fn scroll_edges(scroll: &ScrollHandle) -> (bool, bool) {
@@ -999,12 +922,7 @@ fn gallery_copy_actions_keep_their_intent_across_save_retry() {
     }
     for action in [Action::ConfirmUseDisk, Action::ConfirmReplaceDisk] {
         assert_eq!(choice_kind(action), ButtonKind::Discard);
-        assert_eq!(ActionIcon::for_action(action), Some(ActionIcon::Trash));
     }
-    assert_eq!(
-        ActionIcon::for_action(Action::SaveAs),
-        Some(ActionIcon::Copy)
-    );
 }
 
 fn failure_line(error: &'static str, announce: bool) -> Stateful<Div> {

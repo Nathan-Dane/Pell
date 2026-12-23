@@ -1,5 +1,5 @@
 use super::en::patterns as copy;
-use crate::{en, presentation::field};
+use crate::{en, presentation::field, tool::Tool};
 use std::{borrow::Cow, collections::BTreeSet, sync::Arc};
 
 mod conflict;
@@ -148,6 +148,40 @@ pub enum Action {
     FinishSave,
 }
 
+impl Action {
+    /// Plain answers such as Cancel, Continue and Keep both have no icon. They
+    /// would compete with the choice that loses work. Neither do sample controls.
+    fn tool(self) -> Option<Tool> {
+        match self {
+            Self::Compare => Some(Tool::Compare),
+            Self::SaveAs | Self::SaveCopy => Some(Tool::SaveCopy),
+            Self::Back => Some(Tool::Back),
+            Self::RestoreCopy(_) => Some(Tool::RestoreCopy),
+            Self::RequestDiscard(_)
+            | Self::ConfirmDiscard(_)
+            | Self::UseDisk
+            | Self::ConfirmUseDisk => Some(Tool::Discard),
+            Self::ReplaceDisk | Self::ConfirmReplaceDisk | Self::ConfirmCopyReplacement => {
+                Some(Tool::ReplaceFile)
+            }
+            Self::RetryRead | Self::RetryCheckpoint | Self::RefreshComparison => Some(Tool::Retry),
+            Self::Cancel
+            | Self::KeepOne
+            | Self::Close
+            | Self::Done
+            | Self::RequestLeave(_)
+            | Self::AlternateLocation
+            | Self::SimulateEdit
+            | Self::SimulateCheckpoint
+            | Self::SimulateDiskChange
+            | Self::ContinueLeave
+            | Self::ToggleStagedSaves
+            | Self::AdvanceEdit
+            | Self::FinishSave => None,
+        }
+    }
+}
+
 /// Capture this from the displayed choice, including for keyboard activation.
 #[derive(Clone, Debug)]
 pub struct Decision {
@@ -164,6 +198,7 @@ impl Decision {
 pub struct Choice {
     pub label: &'static str,
     pub accessible_name: String,
+    pub tool: Option<Tool>,
     pub decision: Decision,
 }
 
@@ -266,9 +301,22 @@ impl View {
         label: &'static str,
         accessible_name: impl Into<String>,
     ) {
+        self.add_tool(generation, action, action.tool(), label, accessible_name);
+    }
+
+    /// Add a choice whose words, in this state, name another tool than usual.
+    fn add_tool(
+        &mut self,
+        generation: &Arc<()>,
+        action: Action,
+        tool: Option<Tool>,
+        label: &'static str,
+        accessible_name: impl Into<String>,
+    ) {
         self.choices.push(Choice {
             label,
             accessible_name: accessible_name.into(),
+            tool,
             decision: Decision {
                 generation: generation.clone(),
                 action,
@@ -555,12 +603,12 @@ impl Example {
                     view.destination = Some(self.copy.location.path().to_owned());
                 }
                 view.add(generation, Back, copy::BACK, copy::BACK);
-                let save = if self.uses_save_as() {
-                    file_states::SAVE
+                let (tool, save) = if self.uses_save_as() {
+                    (Tool::Save, file_states::SAVE)
                 } else {
-                    conflict::SAVE
+                    (Tool::SaveCopy, conflict::SAVE)
                 };
-                view.add(generation, SaveCopy, save, save);
+                view.add_tool(generation, SaveCopy, Some(tool), save, save);
             }
             State::KeptBoth | State::KeptDisk | State::KeptEdits => {
                 let disk = if self.disk_changed_again {

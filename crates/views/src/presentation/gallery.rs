@@ -1,12 +1,14 @@
 pub mod appearance;
 pub mod documents;
-mod en;
+pub(crate) mod en;
 pub mod find;
 pub mod library;
+pub mod markdown;
 pub(crate) mod patterns;
 pub(crate) mod review;
 
 use super::{Action, Content, Control, Presentation, State, modes};
+use crate::tool::Tool;
 
 pub struct Gallery {
     pub(super) appearance: appearance::Lab,
@@ -62,7 +64,7 @@ impl Gallery {
             near_limit: false,
             notice: None,
             modes: modes(self.source, None),
-            undo: Control::new("undo", crate::en::UNDO, State::Normal, None),
+            undo: Control::tool("undo", Tool::Undo, None),
             content: Content::Gallery {
                 title: en::CONTROLS,
                 appearance: Box::new(self.appearance.present()),

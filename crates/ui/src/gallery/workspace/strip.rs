@@ -1,9 +1,10 @@
-use super::{
-    Action, Key, Press, Scene, Workspace,
-    glyph::{DOCUMENT_WIDTH, Glyph},
-};
+use super::{Action, Key, Press, Scene, Workspace};
 use crate::gallery::patterns::reveal_control;
-use crate::{ButtonKind, Palette, controls, island, surfaces};
+use crate::{
+    ButtonKind, Palette, controls,
+    icon::{Icon, IconSize, LEAD, text_icon, text_lead},
+    island, surfaces,
+};
 use gpui::{
     Context, Div, FontWeight, KeyDownEvent, Pixels, Render, Role, Size, Stateful, Window, div,
     prelude::*, px, rgb,
@@ -12,6 +13,7 @@ use pell_design::{CONTROL_HEIGHT, LABEL_SIZE, appearance::SurfaceRole, placement
 use pell_views::presentation::gallery_documents::{
     self as docs, Decision, DocumentId, Placement, Row, View,
 };
+use pell_views::{file_type::FileType, tool::Tool};
 use std::cell::Cell;
 
 const MIN_LABEL: f32 = 52.;
@@ -24,7 +26,26 @@ const TAB_CLOSE_BUDGET: f32 = TAB_CLOSE_WIDTH + TAB_CLOSE_INSET;
 // Room for the modified dot and its separation from the label.
 const MODIFIED_WIDTH: f32 = 14.;
 const OVERFLOW_HEADER_HEIGHT: f32 = 22.;
-const TAB_GLYPH_GAP: f32 = 4.;
+const TAB_ICON_GAP: f32 = 4.;
+
+/// The icon for a document's type, in the color of its name.
+pub(super) fn document_icon(row: Row) -> Div {
+    text_lead(FileType::of(row.title).icon())
+}
+
+#[test]
+fn documents_show_the_type_their_name_gives_them() {
+    use pell_views::presentation::gallery_documents::{Collection, Sample};
+    let documents = Collection::new(Sample::Many);
+    let view = documents.view();
+    let icon = |id| {
+        let row = view.rows().iter().find(|row| row.id == id);
+        FileType::of(row.expect("an open document").title).icon()
+    };
+    assert_eq!(icon(DocumentId::HarborNotes), Icon::File);
+    assert_eq!(icon(DocumentId::TideLog), Icon::Table);
+    assert_eq!(icon(DocumentId::Inventory), Icon::Table);
+}
 
 fn overflow_rows_height(card: Pixels, inset: f32) -> Pixels {
     (card - px(2. * inset + OVERFLOW_HEADER_HEIGHT)).max(px(0.))
@@ -42,11 +63,7 @@ pub(super) struct Strip {
 
 fn label_width(text: f32, padding: f32, max_width: f32, modified: bool, icon: bool) -> f32 {
     let modified = if modified { MODIFIED_WIDTH } else { 0. };
-    let icon = if icon {
-        DOCUMENT_WIDTH + TAB_GLYPH_GAP
-    } else {
-        0.
-    };
+    let icon = if icon { LEAD + TAB_ICON_GAP } else { 0. };
     (text + 2. * padding + modified + icon).clamp(MIN_LABEL, max_width)
 }
 
@@ -227,7 +244,7 @@ impl Strip {
                 .min_w(px(self.overflow_width))
                 .px_0()
                 .flex_none()
-                .child(Glyph::Chevron.element()),
+                .child(text_icon(Icon::ChevronDown, IconSize::Medium)),
             );
         }
         div().flex().justify_center().child(
@@ -347,7 +364,7 @@ impl Scene<'_, '_> {
             )
             .when(
                 window.viewport_size().width > px(pell_design::placement::COMPACT_WIDTH),
-                |label| label.child(Glyph::document(row.id).element().mr(px(TAB_GLYPH_GAP))),
+                |label| label.child(document_icon(row).mr(px(TAB_ICON_GAP))),
             )
             .child(
                 div()
@@ -363,8 +380,9 @@ impl Scene<'_, '_> {
                     div()
                         .flex_none()
                         .w(px(MODIFIED_WIDTH))
-                        .text_center()
-                        .child("•"),
+                        .flex()
+                        .justify_center()
+                        .child(text_icon(Icon::Dot, IconSize::Medium)),
                 )
             });
         let select = self.context_label(select, key, row.id);
@@ -612,6 +630,7 @@ impl Scene<'_, '_> {
                                 Action::Files(FilesCommand::Run(target, Command::Open)),
                             )
                             .text_color(rgb(self.p.accent))
+                            .child(text_lead(Tool::Retry.icon()))
                             .child(retry_label),
                         ),
                 }
@@ -692,7 +711,7 @@ impl Scene<'_, '_> {
             })
         })
         .tooltip(move |_, cx| cx.new(|_| TabHint(row, p)).into())
-        .child(Glyph::document(row.id).element())
+        .child(document_icon(row))
         .child(
             div()
                 .min_w_0()
@@ -720,7 +739,7 @@ impl Scene<'_, '_> {
                 }),
         )
         .when(row.modified, |select| {
-            select.child(div().flex_none().child("•"))
+            select.child(text_icon(Icon::Dot, IconSize::Medium))
         });
         let select = if files {
             self.context_label(select, key, row.id)
@@ -766,7 +785,7 @@ impl Scene<'_, '_> {
             let pin = self
                 .button(
                     pin_key,
-                    file.pin_label,
+                    file.pin.label(),
                     ButtonKind::Quiet,
                     Action::Files(FilesCommand::Run(file.target.clone(), Command::TogglePin)),
                 )
@@ -776,7 +795,7 @@ impl Scene<'_, '_> {
                 .min_w(px(23.))
                 .px_0()
                 .flex_none()
-                .child(Glyph::Ribbon.element());
+                .child(text_lead(file.pin.icon()));
             (
                 Action::Files(FilesCommand::Run(file.target, Command::Open)),
                 Some(pin),
@@ -831,7 +850,7 @@ impl Scene<'_, '_> {
                     .focusable()
                     .tab_stop(true)
                     .cursor_pointer()
-                    .child(Glyph::Close.element()),
+                    .child(text_icon(Icon::Close, IconSize::Medium)),
                 face,
             ),
             self.cx,

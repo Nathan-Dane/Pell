@@ -1,11 +1,14 @@
 //! The original Controls gallery and its sample reset behavior.
 pub(crate) mod appearance;
+mod markdown;
 pub(super) mod patterns;
 pub(super) mod review;
 pub(super) mod workspace;
 
 use super::{
-    ButtonKind, Host, Palette, Screen, application, button, chrome::Chrome, controls::keyboard_cue,
+    ButtonKind, Host, Palette, Screen, application, button,
+    chrome::Chrome,
+    controls::{Face, keyboard_cue},
     heading, island, modal,
 };
 use gpui::{
@@ -115,13 +118,14 @@ impl Host {
                     .flex_wrap()
                     .items_center()
                     .gap_2()
-                    .child(self.tracked_button(p, task, None, cx))
+                    .child(self.tracked_button(p, task, Face::Label, cx))
                     .child(island(p).child(reset))
                     .when_some(task_focus, |row, i| {
                         patterns::reveal_control(row, i, &scroll)
                     }),
             )
-            .child(self.pattern_launchers(p, reveal, cx));
+            .child(self.pattern_launchers(p, reveal, cx))
+            .child(markdown::icons(p));
         application("surface", p)
             .relative()
             .track_focus(&self.focus)
@@ -228,7 +232,7 @@ impl Host {
                 row = patterns::reveal_control(row, index, scroll);
             }
             row = row.child(
-                self.tracked_button(p, item, None, cx)
+                self.tracked_button(p, item, Face::Label, cx)
                     .max_w_full()
                     .whitespace_normal(),
             );

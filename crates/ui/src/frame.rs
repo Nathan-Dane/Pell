@@ -5,13 +5,14 @@ pub(super) mod status;
 
 pub(super) use super::viewport::{CLEAR, Insets};
 use super::viewport::{beneath_dock, in_pane, mount, pane_bounds};
-use super::{Host, Icon, Palette, Screen, application, content_layer, island};
+use super::{Host, Palette, Screen, application, content_layer, island};
+use super::{controls::Face, icon::Icon};
 use gpui::{
     AnyElement, Bounds, Context, Div, Pixels, Stateful, Window, point, prelude::*, px, size,
 };
 pub(super) use interaction::{AccessibleFocus, Press, document_button};
 pub(super) use note::NoteFocus;
-pub(super) use notice::FileNotice;
+pub(super) use notice::{FileNotice, Message};
 pub(super) use pell_design::placement::{GROUP, TOP};
 use pell_design::{CONTROL_HEIGHT, ISLAND_INSET};
 use pell_design::{appearance::SurfaceRole, placement};
@@ -65,22 +66,31 @@ impl Host {
     pub(super) fn file_messages(
         &self,
         progress: Option<&'static str>,
-    ) -> impl Iterator<Item = (&'static str, gpui::SharedString)> + use<> {
+    ) -> impl Iterator<Item = Message> + use<> {
         let [choice, listing] = self.folder_notices();
+        let plain = |text: Option<&'static str>| text.map(gpui::SharedString::from);
+        let other = self.file_notice.as_ref().map(FileNotice::full);
         [
-            ("disk-warning", self.disk_warning().map(Into::into)),
-            ("file-failure", self.file_failure.map(Into::into)),
             (
-                "other-file",
-                self.file_notice.as_ref().map(FileNotice::full),
+                "disk-warning",
+                Icon::FileChanged,
+                plain(self.disk_warning()),
             ),
-            ("file-hold", self.hold_feedback().map(Into::into)),
-            ("folder-choice", choice.map(Into::into)),
-            ("folder-listing", listing.map(Into::into)),
-            ("file-progress", progress.map(Into::into)),
+            ("file-failure", Icon::Warning, plain(self.file_failure)),
+            ("other-file", Icon::Warning, other),
+            ("file-hold", Icon::Info, plain(self.hold_feedback())),
+            ("folder-choice", Icon::FolderWarning, plain(choice)),
+            ("folder-listing", Icon::FolderWarning, plain(listing)),
+            ("file-progress", self.background_icon(), plain(progress)),
         ]
         .into_iter()
-        .filter_map(|(id, message): (_, Option<gpui::SharedString>)| Some((id, message?)))
+        .filter_map(|(id, icon, text)| {
+            Some(Message {
+                id,
+                icon,
+                text: text?,
+            })
+        })
     }
 
     /// Stack file messages below the header and clear the text beneath them.
@@ -96,10 +106,13 @@ impl Host {
     ) -> Vec<Stateful<Div>> {
         let mut top = notices_top(depth);
         self.file_messages(progress)
-            .map(|(id, message)| {
-                let named = self.file_notice.as_ref().filter(|_| id == "other-file");
+            .map(|message| {
+                let named = self
+                    .file_notice
+                    .as_ref()
+                    .filter(|_| message.id == "other-file");
                 let (bottom, notice) =
-                    status::file_notice(window, p, id, message, named, top, pane_width);
+                    status::file_notice(window, p, message, named, top, pane_width);
                 clear_top(bottom);
                 top = bottom + px(CLEAR);
                 notice
@@ -116,9 +129,12 @@ impl Host {
         window: &Window,
     ) -> Vec<Stateful<Div>> {
         self.file_messages(progress)
-            .map(|(id, message)| {
-                let named = self.file_notice.as_ref().filter(|_| id == "other-file");
-                status::listed_notice(window, p, id, message, named, width)
+            .map(|message| {
+                let named = self
+                    .file_notice
+                    .as_ref()
+                    .filter(|_| message.id == "other-file");
+                status::listed_notice(window, p, message, named, width)
             })
             .collect()
     }
@@ -152,11 +168,6 @@ impl Host {
             Content::Gallery { .. } => unreachable!("catalog has its own surface"),
         };
         let history = [view.undo, redo];
-        let current = if lines.is_some() {
-            Icon::Note
-        } else {
-            Icon::Source
-        };
         let details = self.status_button(p, cx);
         let Some(Screen::Example(presenter)) = self.sessions.active() else {
             unreachable!("inspection has its own surface");
@@ -192,10 +203,14 @@ impl Host {
             self.local.enable(materials, cx);
         }
         let layer = self.local.layer.clone();
+        let feedback = match file_feedback {
+            Some(text) => Some((text, self.background_icon())),
+            None => status.map(|text| (text, Icon::Info)),
+        };
         let (lower, status_island) = status::layout(
             window,
             p,
-            (file_feedback.or(status), notice),
+            (feedback, notice),
             file_feedback.is_some() || view.status_is_refusal || view.near_limit,
             metrics,
             status::StatusPane {
@@ -297,7 +312,7 @@ impl Host {
                         .top(px(TOP))
                         .right(chrome.trailing)
                         .child(
-                            self.tracked_button(p, item, Some(current), cx)
+                            self.tracked_button(p, item, Face::Icon, cx)
                                 .min_w(chrome.button)
                                 .w(chrome.button),
                         ),
@@ -314,8 +329,7 @@ impl Host {
                         .children(
                             history
                                 .into_iter()
-                                .zip([Icon::Undo, Icon::Redo])
-                                .map(|(item, icon)| self.tracked_button(p, item, Some(icon), cx)),
+                                .map(|item| self.tracked_button(p, item, Face::Icon, cx)),
                         ),
                 )
             })

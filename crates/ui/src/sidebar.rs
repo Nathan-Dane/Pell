@@ -8,8 +8,8 @@ use super::{
     controls::{self, BUTTON_BORDER},
     desktop,
     field::TextField,
-    files::{self, glyph::Glyph},
-    icon::Hint,
+    files,
+    icon::{Hint, Icon, lead},
     modal, surfaces,
 };
 use gpui::{
@@ -26,8 +26,13 @@ use pell_design::{
         panels::Bounds,
     },
 };
-use pell_views::presentation::{Intent, files::labels as text};
+use pell_views::{
+    presentation::{Intent, files::labels as text},
+    tool::Tool,
+    window::browser::Browser,
+};
 
+mod lines;
 mod popup;
 mod resize;
 mod tree;
@@ -111,12 +116,12 @@ pub(super) fn takes_lost_focus(
 }
 
 /// One of the measured buttons above the tree.
-struct Tool {
+struct ToolButton {
     slot: usize,
     label: SharedString,
     place: Button,
     radius: f32,
-    glyph: Glyph,
+    icon: Icon,
     activate: fn(&mut Host, &mut Window, &mut Context<Host>),
 }
 
@@ -321,6 +326,18 @@ fn search_edge(theme: Theme, focused: bool) -> Option<Stroke> {
     })
 }
 
+/// What stands above the search. Earlier locations are limited, so a folder
+/// inside the picked one can be left without a way back but keeps its name.
+fn location_parts(browser: &Browser) -> LocationRow {
+    if browser.can_go_back() {
+        LocationRow::CurrentWithBack
+    } else if browser.is_below_picked() {
+        LocationRow::Current
+    } else {
+        LocationRow::Hidden
+    }
+}
+
 /// Whether file messages fit between a sheet and the window's edge.
 fn notices_beside(place: &Placement) -> bool {
     place.pane.end - place.panel.right() >= NOTICE_LANE
@@ -482,14 +499,9 @@ impl Host {
         self.sidebar_place(window).contents(location, has_filter)
     }
 
-    /// Whether the location row and Clear show. A location away from the picked
-    /// folder always has an earlier one to return to.
+    /// Whether the location row and Clear show.
     fn sidebar_parts(&self, cx: &gpui::App) -> (LocationRow, bool) {
-        let location = if self.sessions.browser().can_go_back() {
-            LocationRow::CurrentWithBack
-        } else {
-            LocationRow::Hidden
-        };
+        let location = location_parts(self.sessions.browser());
         let view = self.sidebar.view.as_ref();
         let has_filter = view.is_some_and(|view| !view.search.read(cx).blank());
         (location, has_filter)
@@ -672,7 +684,7 @@ impl Host {
 
     fn tool(
         &mut self,
-        tool: Tool,
+        tool: ToolButton,
         origin: (f32, f32),
         live: bool,
         p: Palette,
@@ -695,10 +707,10 @@ impl Host {
             .when(live, |el| {
                 el.tooltip(move |_, cx| cx.new(|_| Hint(p, label.clone())).into())
             })
-            .child(within(div(), icon, inset).child(tool.glyph.element(icon.width, p.ink)))
+            .child(within(div(), icon, inset).child(lead(tool.icon, p.ink)))
     }
 
-    /// The row above the search, away from the picked folder.
+    /// The row above the search, with the way back and the current folder.
     fn location_row(
         &mut self,
         place: browser::Location,
@@ -709,12 +721,12 @@ impl Host {
     ) -> Vec<Stateful<Div>> {
         let mut row = Vec::new();
         if let Some(back) = place.back {
-            let tool = Tool {
+            let tool = ToolButton {
                 slot: BACK,
-                label: text::PREVIOUS_LOCATION.into(),
+                label: Tool::PreviousLocation.label().into(),
                 place: back,
                 radius: ROW_RADIUS,
-                glyph: Glyph::Back,
+                icon: Tool::PreviousLocation.icon(),
                 activate: Self::previous_location,
             };
             row.push(self.tool(tool, origin, live, p, cx));
@@ -723,13 +735,14 @@ impl Host {
         let (name, path) = location.map_or_else(Default::default, |location| {
             (location.label, location.full_path)
         });
-        let tool = Tool {
+        let tool = ToolButton {
             slot: BROWSE,
             label: format!("{} · {name}", text::BROWSE_LOCATIONS).into(),
             place: place.browse,
             radius: ROW_RADIUS,
-            glyph: Glyph::Folder,
-            activate: Self::browse_folders,
+            // The folder on show, not a command.
+            icon: Icon::FolderOpen,
+            activate: |host, window, cx| host.show_places(popup::Origin::Location, window, cx),
         };
         let target = place.browse.target;
         let inset = (target.left + BUTTON_BORDER, target.top + BUTTON_BORDER);
@@ -742,9 +755,10 @@ impl Host {
                     .truncate()
                     .child(gpui::Text::new_inaccessible(name.into())),
             );
+        let open = self.sidebar.opened_from(BROWSE);
         row.push(
             self.tool(tool, origin, live, p, cx)
-                .when(live, |el| el.aria_description(path))
+                .when(live, |el| el.aria_description(path).aria_expanded(open))
                 .child(label),
         );
         row
@@ -802,7 +816,7 @@ impl Host {
                 })
                 .child(
                     within(div(), place.icon, inner)
-                        .child(Glyph::Find.element(place.icon.width, secondary)),
+                        .child(lead(Tool::SearchFiles.icon(), secondary)),
                 )
                 .children(hint)
                 .child(input)
@@ -826,12 +840,12 @@ impl Host {
         });
         tools.extend(self.search_face(&contents.search, origin, live, p, window, cx));
         if let Some(clear) = contents.search.clear {
-            let tool = Tool {
+            let tool = ToolButton {
                 slot: CLEAR,
-                label: text::CLEAR_SEARCH.into(),
+                label: Tool::ClearSearch.label().into(),
                 place: clear,
                 radius: TOOL_RADIUS,
-                glyph: Glyph::Clear,
+                icon: Tool::ClearSearch.icon(),
                 activate: |host, window, cx| {
                     host.clear_search(window, cx);
                     host.focus_search(window, cx);
@@ -840,24 +854,24 @@ impl Host {
             tools.push(self.tool(tool, origin, live, p, cx));
         }
         let location = self.sessions.browser().location();
-        let tool = Tool {
+        let tool = ToolButton {
             slot: SORT,
             label: location
                 .map_or_else(
-                    || text::SORT.to_owned(),
+                    || Tool::Sort.label().to_owned(),
                     |location| text::sort_in(&location.label),
                 )
                 .into(),
             place: contents.sort,
             radius: TOOL_RADIUS,
-            glyph: Glyph::Sort,
+            icon: Tool::Sort.icon(),
             activate: |host, window, cx| {
                 let anchor = host.sidebar_contents(window, cx).sort.target;
                 let full = host.sidebar.full;
                 host.open_popup(popup::Kind::Sort { full }, anchor, window, cx);
             },
         };
-        let open = self.sidebar.sorting();
+        let open = self.sidebar.opened_from(SORT);
         let sort = self.tool(tool, origin, live, p, cx);
         tools.push(sort.when(live, |el| el.aria_expanded(open)));
         tools
@@ -1122,15 +1136,53 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_inside_the_picked_one_keeps_its_name_without_a_way_back() {
+        let temporary = std::env::temp_dir()
+            .canonicalize()
+            .expect("temporary folder");
+        let root = temporary.join(format!("pell-location-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("1/2/3/4/5/6/7/8/9")).expect("folders");
+        let finish = |browser: &mut Browser| {
+            while let Some(work) = browser.next_work() {
+                browser.deliver(work.run());
+            }
+        };
+        let mut browser = Browser::default();
+        assert_eq!(location_parts(&browser), LocationRow::Hidden);
+        let picker = browser.begin_choice();
+        assert!(browser.finish_choice(picker, Some(root.clone())));
+        finish(&mut browser);
+        assert_eq!(location_parts(&browser), LocationRow::Hidden);
+        for _ in 0..9 {
+            let inner = browser.row(0).expect("inner folder").target;
+            assert!(browser.enter(&inner));
+            finish(&mut browser);
+            assert_eq!(location_parts(&browser), LocationRow::CurrentWithBack);
+        }
+        for _ in 0..8 {
+            assert_eq!(location_parts(&browser), LocationRow::CurrentWithBack);
+            assert!(browser.back());
+            finish(&mut browser);
+        }
+        assert_eq!(location_parts(&browser), LocationRow::Current);
+        assert_eq!(browser.location().expect("location").label, "1");
+        // The picked folder is one visit away, and Back returns from it.
+        let picked = browser.places()[0].target;
+        assert!(browser.visit_place(&picked));
+        assert_eq!(location_parts(&browser), LocationRow::CurrentWithBack);
+        std::fs::remove_dir_all(&root).expect("clean up");
+    }
+
+    #[test]
     fn a_menu_ends_with_the_surface_it_opened_from() {
         let mut sidebar = wide();
         sidebar.show();
         sidebar.popup = Some(popup::Popup::at_origin());
         // Redraws in the same form keep it.
         assert!(!sidebar.settle(true, true));
-        assert!(sidebar.sorting());
+        assert!(sidebar.opened_from(SORT));
         assert!(sidebar.settle(false, true));
-        assert!(!sidebar.sorting());
+        assert!(!sidebar.opened_from(SORT));
     }
 
     #[test]
@@ -1256,7 +1308,7 @@ mod tests {
             assert_eq!(sidebar.mode(), Mode::Full);
             assert!(sidebar.covers());
             // Presses and the menu belong to the form they began on.
-            assert!(!sidebar.sorting() && sidebar.epoch() != epoch);
+            assert!(!sidebar.opened_from(SORT) && sidebar.epoch() != epoch);
             // Redraws change nothing.
             let epoch = sidebar.epoch();
             assert!(!sidebar.settle(fits, true) && !sidebar.settle(fits, false));

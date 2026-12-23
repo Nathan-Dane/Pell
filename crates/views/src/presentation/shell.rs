@@ -4,7 +4,7 @@ use super::{
     CloseRequest, Model,
     files::{FileDetails, labels},
 };
-use crate::window::Screen;
+use crate::{file_type::FileType, window::Screen};
 use pell_actions::OpenId;
 use std::{
     collections::HashMap,
@@ -116,6 +116,10 @@ pub fn tabs<'a>(
 }
 
 impl Tab {
+    pub fn file_type(&self) -> FileType {
+        FileType::of(&self.name)
+    }
+
     /// The compact title. Its parent appears only when another tab shares the name.
     pub fn label(&self) -> String {
         self.compose(self.duplicate)

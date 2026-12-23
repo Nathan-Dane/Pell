@@ -1,4 +1,8 @@
-use super::{Host, Palette, frame, icon::Icon, surfaces};
+use super::{
+    Host, Palette, frame,
+    icon::{self, Icon, IconSize},
+    surfaces,
+};
 use gpui::{
     Context, Div, FocusHandle, FontWeight, Role, Stateful, Toggled, Window, div, prelude::*, px,
     rgb,
@@ -14,6 +18,9 @@ pub(super) const BUTTON_BORDER: f32 = 2.;
 pub(super) const BUTTON_PADDING: f32 = 9.;
 pub(super) const BUTTON_HORIZONTAL_INSET: f32 = 2. * (BUTTON_BORDER + BUTTON_PADDING);
 pub(super) const BUTTON_GAP: f32 = 2.;
+pub(super) const LABEL_GAP: f32 = 7.;
+/// What an icon beside a button's label adds to its width.
+pub(super) const LABEL_ICON: f32 = icon::LEAD + LABEL_GAP;
 
 pub(super) const MENU_LINE_HEIGHT: f32 = 20.;
 
@@ -95,7 +102,7 @@ fn button_with_face(
         .flex()
         .items_center()
         .justify_center()
-        .gap(px(7.))
+        .gap(px(LABEL_GAP))
         .min_h(px(pell_design::CONTROL_HEIGHT))
         .min_w(px(pell_design::CONTROL_HEIGHT))
         // The layout already reserves this border for keyboard focus.
@@ -193,7 +200,17 @@ pub(super) fn keyboard_cue(
     })
 }
 
-pub(super) fn control_kind(item: &Control, icon: Option<Icon>) -> ButtonKind {
+/// What a control shows. This never follows from having an icon, so giving a
+/// labeled control one keeps its words and its style.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Face {
+    /// The label, after the tool's icon if it has one.
+    Label,
+    /// A square button with only the tool's icon.
+    Icon,
+}
+
+pub(super) fn control_kind(item: &Control, face: Face) -> ButtonKind {
     let Some(intent) = item.activation else {
         return ButtonKind::Disabled;
     };
@@ -203,12 +220,12 @@ pub(super) fn control_kind(item: &Control, icon: Option<Icon>) -> ButtonKind {
         State::Selected(false) => ButtonKind::Quiet,
         // The New icon is also the File menu trigger. Inspection's stable
         // control ID distinguishes Edit a Copy from paging intents.
-        _ if icon.is_none()
+        _ if face == Face::Label
             && (intent.is_new() || (intent.is_inspection() && item.id == ("edit-copy", 0))) =>
         {
             ButtonKind::Affirmative
         }
-        _ if icon.is_some() => ButtonKind::Quiet,
+        _ if face == Face::Icon => ButtonKind::Quiet,
         _ => ButtonKind::Normal,
     }
 }
@@ -226,18 +243,19 @@ fn copy_appearance_follows_the_projected_action_and_availability() {
         })
     });
     let mut new = inspection.new_note();
-    assert_eq!(control_kind(&new, None), ButtonKind::Affirmative);
-    assert_eq!(control_kind(&new, Some(Icon::New)), ButtonKind::Quiet);
+    assert_eq!(control_kind(&new, Face::Label), ButtonKind::Affirmative);
+    assert_eq!(control_kind(&new, Face::Icon), ButtonKind::Quiet);
     new.activation = None;
-    assert_eq!(control_kind(&new, None), ButtonKind::Disabled);
+    assert_eq!(control_kind(&new, Face::Label), ButtonKind::Disabled);
 
     let page = inspection.take_read().expect("initial read").execute();
     assert!(inspection.deliver(page));
     let (mut copy, _) = inspection.present().edit_copy.expect("admitted copy");
     copy.label = "Localized action";
-    assert_eq!(control_kind(&copy, None), ButtonKind::Affirmative);
+    assert!(copy.tool.is_some());
+    assert_eq!(control_kind(&copy, Face::Label), ButtonKind::Affirmative);
     copy.activation = None;
-    assert_eq!(control_kind(&copy, None), ButtonKind::Disabled);
+    assert_eq!(control_kind(&copy, Face::Label), ButtonKind::Disabled);
 }
 
 #[test]
@@ -254,7 +272,7 @@ fn selected_segments_keep_a_tint_and_unselected_segments_stay_quiet() {
         .iter()
         .zip([ButtonKind::Selected, ButtonKind::Quiet])
     {
-        assert_eq!(control_kind(item, None), expected);
+        assert_eq!(control_kind(item, Face::Label), expected);
     }
 }
 
@@ -264,20 +282,21 @@ pub(super) fn control(
     item: Control,
     cx: &Context<Host>,
 ) -> Stateful<Div> {
-    control_face(tab_navigation, p, item, None, cx)
+    control_face(tab_navigation, p, item, Face::Label, cx)
 }
 
 pub(super) fn control_face(
     tab_navigation: bool,
     p: Palette,
     item: Control,
-    icon: Option<Icon>,
+    face: Face,
     cx: &Context<Host>,
 ) -> Stateful<Div> {
-    let kind = control_kind(&item, icon);
+    let kind = control_kind(&item, face);
     let Control {
         id,
         label,
+        tool,
         state,
         activation,
     } = item;
@@ -291,8 +310,9 @@ pub(super) fn control_face(
                 )
             }
         });
-    if let Some(icon) = icon {
-        return icon.decorate(button, p, label, activation.is_some());
+    if face == Face::Icon {
+        let tool = tool.expect("an icon button has a tool");
+        return icon::decorate(tool.icon(), button, p, label, activation.is_some());
     }
     let toggled = |value| if value { Toggled::True } else { Toggled::False };
     match state {
@@ -311,17 +331,13 @@ pub(super) fn control_face(
                         .flex_none()
                         .size(px(16.))
                         .mt(px((pell_design::NOTE_LINE_HEIGHT - 16.) / 2.))
-                        .text_size(px(12.))
-                        .line_height(px(14.))
                         .flex()
                         .items_center()
                         .justify_center()
                         .rounded(checkbox_glyph_radius(p.theme.shape.control_radius))
                         .border_1()
                         .border_color(rgb(p.accent))
-                        .when(done, |el| {
-                            el.bg(rgb(p.accent)).text_color(rgb(p.on_accent)).child("✓")
-                        }),
+                        .when(done, |el| el.bg(rgb(p.accent)).child(check(p))),
                 )
                 .child(
                     div()
@@ -333,7 +349,13 @@ pub(super) fn control_face(
         State::Selected(active) => button.aria_toggled(toggled(active)),
         _ => button,
     }
+    .children(tool.map(|tool| icon::text_lead(tool.icon())))
     .child(label)
+}
+
+/// The tick inside a done task's box.
+pub(super) fn check(p: Palette) -> impl IntoElement {
+    icon::icon(Icon::Check, IconSize::Medium, p.on_accent)
 }
 
 #[cfg(any(windows, test))]

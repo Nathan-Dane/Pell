@@ -11,7 +11,12 @@ pub use highlight::{HighlightRecipe, HighlightTone};
 
 pub const SPACING: [f32; 7] = [2., 4., 6., 8., 12., 16., 20.];
 pub const CONTROL_HEIGHTS: [f32; 4] = [24., 28., crate::CONTROL_HEIGHT, 36.];
-pub const ICON_SIZES: [f32; 2] = [16., 18.];
+/// Each size has its own drawing. Never scale an icon to another size.
+pub const ICON_SIZES: [f32; 3] = [16., 18., 24.];
+/// Chevrons, close, checks and other small controls.
+pub const CONTROL_ICON_SIZES: [f32; 3] = [10., 12., 14.];
+/// The weight of every icon, on the scale fonts use. Any value from 500 to 700 works.
+pub const ICON_WEIGHT: f32 = 600.;
 pub const MENU_ROW_HEIGHT: f32 = CONTROL_HEIGHTS[1];
 pub const COARSE_MENU_ROW_HEIGHT: f32 = CONTROL_HEIGHTS[3];
 pub const MENU_GROUP_GAP: f32 = 7.;

@@ -1,6 +1,14 @@
 //! A message about a file that may not be the one on screen.
 use crate::modal::filename::fit_middle;
 use gpui::SharedString;
+use pell_views::icon::Icon;
+
+/// A line about the document or its file. The icon repeats what the text says.
+pub(crate) struct Message {
+    pub id: &'static str,
+    pub icon: Icon,
+    pub text: SharedString,
+}
 
 pub(crate) struct FileNotice {
     name: Option<String>,

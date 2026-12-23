@@ -1,8 +1,11 @@
-use pell_views::presentation::{
-    gallery_documents::{Collection, DocumentId, Sample, View},
-    gallery_library::{
-        Command, Effect, FileStatus, Library, MenuItem, OpenRequest, OpenResult, Section,
+use pell_views::{
+    presentation::{
+        gallery_documents::{Collection, DocumentId, Sample, View},
+        gallery_library::{
+            Command, Effect, FileStatus, Library, MenuItem, OpenRequest, OpenResult, Section,
+        },
     },
+    tool::Tool,
 };
 
 use DocumentId::{HarborNotes, IslandNotes, Survey};
@@ -31,19 +34,23 @@ fn menu_targets_duplicate_names_and_pins_without_changing_collection() {
         [
             MenuItem::Action {
                 label: "Switch to tab",
+                tool: Tool::OpenDocument,
                 command: Command::Open
             },
             MenuItem::Action {
                 label: "Pin",
+                tool: Tool::Pin,
                 command: Command::TogglePin
             },
             MenuItem::Action {
                 label: "File options…",
+                tool: Tool::FileOptions,
                 command: Command::FileOptions
             },
             MenuItem::Rule,
             MenuItem::Action {
                 label: "Close tab",
+                tool: Tool::CloseTab,
                 command: Command::Close
             },
         ]
@@ -69,7 +76,7 @@ fn menu_targets_duplicate_names_and_pins_without_changing_collection() {
     assert_eq!(pinned.files[0].row.id, IslandNotes);
     let tabs = library.listing(&view, Section::OpenTabs);
     assert!(!tabs.files[0].pinned);
-    assert_eq!(tabs.files[1].pin_label, "Unpin");
+    assert_eq!(tabs.files[1].pin.label(), "Unpin");
     assert!(matches!(
         library.apply(&view, &tabs.files[1].target, Command::TogglePin),
         Some(Effect::PinChanged {
@@ -312,6 +319,7 @@ fn close_uses_collection_guard_and_captured_open_actions_refuse_a_closed_tab() {
         closed.items[0],
         MenuItem::Action {
             label: "Open",
+            tool: Tool::OpenDocument,
             command: Command::Open
         }
     );

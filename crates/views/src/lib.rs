@@ -1,5 +1,6 @@
 //! Portable source panes and presentations of controlled samples. No general Markdown parsing.
 mod en;
+pub mod file_type;
 pub use pell_actions::{CloseStep, Workspace};
 pub mod gallery_review {
     //! Synthetic permission review for the native gallery.
@@ -8,6 +9,7 @@ pub mod gallery_review {
         Example, Operation, Preview, Report, ResultKind, Scope, TITLE, Target,
     };
 }
+pub mod icon;
 pub mod operations;
 pub mod patterns {
     //! Synthetic gallery decisions. Keep one example per launcher to retain dismissed drafts.
@@ -18,6 +20,7 @@ pub mod patterns {
 }
 pub mod presentation;
 pub mod source;
+pub mod tool;
 pub mod window;
 use pell_actions::{Edit, EditOutcome, HistoryCommand, Rejection, Session, Snapshot};
 

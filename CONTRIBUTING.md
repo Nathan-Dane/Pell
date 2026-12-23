@@ -44,8 +44,27 @@ Use temporary examples for these checks.
 
 Pass a path or use + → Open… to edit an eligible UTF-8 note up to 128 KiB.
 Open a second note, switch back with Ctrl+Tab, and check that Undo still works.
-Reopen the first file to check it activates its existing tab. Check the
-outline of a Markdown note in More. Close with Ctrl+W or ⌘W.
+Reopen the first file to check it activates its existing tab. Close with
+Ctrl+W or ⌘W.
+
+Open a Markdown note with headings at several levels and choose More →
+**Document overview**. Repeat from All actions. Scroll the note and select some
+text first, then close the list with Escape and by pressing outside. The scroll
+position, selection and focus should stay as they were. Choose a heading with
+Enter, Space and the pointer. The heading should come into view, typing should
+start there, and one Undo should reverse only your last edit. Hold Enter on
+**Document overview** in More, and then on a heading. Each press should act once
+and type nothing. Repeat with a changed file or a refused edit and check that
+its message remains. Compose text with an input method, then open the list.
+Composed text should appear once if the press finished it, and never in the
+list. Try an empty note, one without headings and one with 1,001 headings. In
+the long list, use Up, Down, Home, End, Tab and Shift+Tab, then scroll the
+focused row away and press Down. Resize the window to 430 × 390 px with a row
+focused. The row and **All actions** should stay visible. With a screen reader,
+check that the status, each heading's level and its position are read.
+Cover the note with Files, as a sheet in a narrow window and as the full sidebar
+in a wide one. Open the list and close it with Escape. Files should stay. Open it
+again and choose a heading. The note should show at that heading and take typing.
 
 Close the last tab with its button, from a menu and with the shortcut. The
 window should stay, show only **New note** and **Open…**, and focus New. Typed
@@ -133,15 +152,18 @@ whole row, also at 125% scale. Pressing the bar should not resize the sidebar or
 show the resize cursor. Point at the edge and Tab to it, and check that its line
 leaves the bar visible. Check the sidebar in light, dark and high contrast.
 
-Before a folder is chosen, press **Browse folders…** in Files. Cancel the
-picker, then choose a folder. Cancelling should change nothing. Open the picker
-again from **Sort and browse** and choose a second folder. The first should stay
-until the second is ready. **Previous location** and the folder's name should
-then appear above the search. Press the name and cancel the picker it opens.
-Repeat all of this from the keyboard. After choosing, focus should be in the
-tree. Compare the rows with the system's file manager, including hidden,
-duplicate-looking and very long names. Pressing a file, link or unavailable item
-should not open it or change a tab.
+Before a folder is chosen, press **Browse folders…** in Files. Cancel the picker,
+then choose a folder. Cancelling should change nothing. Choose **Browse folders…**
+from **Sort and browse**. It should list that folder, marked, above a line and
+**Open folder…**. Choose **Open folder…** and pick a second folder. The first should
+stay until the second is ready. **Previous location** and the folder's name should
+then appear above the search. Press the name. The same list should open below it.
+Escape should return to the name, or to **Sort and browse** when the list opened
+from there. Cancel the picker from both. Nothing should change, and focus should
+return to the same button. Repeat all of this from the keyboard. After choosing,
+focus should be in the tree. Compare the rows with the system's file manager,
+including hidden, duplicate-looking and very long names. Pressing a file, link or
+unavailable item should not open it or change a tab.
 
 From the search press Down to enter the tree. Up, Down, Home and End should move
 by row, Right and Left should open, enter, leave and close folders, and holding
@@ -156,6 +178,21 @@ in the search and check that Escape, Enter and the arrow keys stay with the
 input method. Search for a name in an open folder and in one that has never been
 opened. Only loaded names should match.
 
+Use **Browse folder** on a folder inside the picked one and search for a name. The
+list from **Browse folders…** should now have both folders, with only the inner one
+marked. Choosing that one should close the list and keep the search. Choosing the
+picked folder should clear the search and focus the tree, and **Previous location**
+should return to the inner folder. Browse nine folders, each inside the last, and
+go back eight times. **Previous location** should go, but the folder's name should
+stay, and its list should still lead to the picked folder. Rename the picked folder
+in the system's file manager and choose it from the list. Files should say that it
+was not found. With another folder in its place, Files should say that it changed.
+
+From a folder inside the picked one, pick a slow folder, such as one on a network
+drive, and open the list before it is ready. The list should close when the new
+folder appears, with focus on the button it opened from. Go back and repeat, but
+choose the picked folder from the list. The slow one should not appear later.
+
 In a folder with at least 40 files, search for the last one, press Down, then
 choose **Clear search**. That should focus the search and show the top. Press Down.
 Focus should return to that file, in view at the end of the tree. Scroll away with
@@ -164,13 +201,13 @@ another, close the outer one and search for a file in the inner one. Press Down
 until you reach the file and clear the search again. Down should now lead to the
 outer folder, in view and still closed.
 
-Open **Sort and browse**, then a folder's options. In each, try Ctrl+Tab,
-Ctrl+Shift+Tab, and the shortcuts for New, Open, Save and Close tab. Hold them
-too. The menu should stay open, with the same tab and text behind it. Tab,
-Shift+Tab, Up, Down, Home and End should stay in the menu. Escape should return
-to the button, or to the folder in the tree. A press outside should only close
-the menu, and resizing the window should close it as well. Close it and check
-that Ctrl+Tab switches tabs again.
+Open **Sort and browse**, the list from **Browse folders…**, then a folder's
+options. In each, try Ctrl+Tab, Ctrl+Shift+Tab, and the shortcuts for New, Open,
+Save and Close tab. Hold them too. The menu should stay open, with the same tab and
+text behind it. Tab, Shift+Tab, Up, Down, Home and End should stay in the menu.
+Escape should return to the button, or to the folder in the tree. A press outside
+should only close the menu, and resizing the window should close it as well. Close
+it and check that Ctrl+Tab switches tabs again.
 
 Name one folder with several long words, one with 200 letters and no space, and one
 with Japanese and emoji. Open the options of each at 100%, 125%, 150% and 200%
@@ -188,6 +225,42 @@ Up, Down, Tab, Home and End should still act on the item. Scroll down, press Esc
 and open the menu again. It should show the start of the name. Enter should still
 browse the folder, also after paging. In a menu whose caption fits, the page keys
 should do nothing. A screen reader should be able to read the full name.
+
+Pick a folder with a long name, browse one with a long name inside it and open
+**Browse folders…** from both buttons at the same scales. Names should wrap inside
+their own rows without a cut line. At 430 × 390 px the list should stay in the
+window. Up, Down, Home and End should bring the focused row into view, and End
+should reach **Open folder…**. Repeat with a right-to-left name and with two folders
+of the same name. Pointing at a row should show its full path. A screen reader
+should read the name, the path and which row is chosen, and report each button as
+expanded only while its list is open.
+
+Name a folder with several long Hebrew words, such as ראשון שני שלישי רביעי חמישי
+שישי שביעי שמיני תשיעי אחרון, and put another long Hebrew name inside it. Browse the
+inner one and open **Browse folders…** from both buttons in windows 430, 740 and
+1080 px wide. Open the options of each folder too. ראשון should be on the first line
+and אחרון on the last, with each line read from right to left. Repeat with one long
+Hebrew word, with vowel points and with Arabic. Then mix Hebrew, English, numbers
+and brackets, starting once with each language. The lines should follow the name's
+order, and a number should stay beside the same words as in a single line. A screen
+reader should read each name once and in one piece.
+
+Name a folder مرحبا بكم 2026-12-22 نهاية and compare it in its options, where it fits
+on one line, with a longer name in **Browse folders…** where the line breaks just
+before the date. The date should run the same way in both. Repeat with 50% and #7,
+then with Hebrew and English words instead of Arabic, which keep the date in order.
+Try brackets that open on one line and close on the next. The second line of
+Report notes and transcripts survey (مرحبا) 2026 final should read 2026 final. In
+שלום followed by five dates joined with hyphens, no line should start or end with a
+hyphen. No line should show a box
+or extra space where its direction changes.
+
+Give both folders names of 235 to 240 letters and make the window 400 px high. Open
+**Browse folders…** and press End. **Open folder…** should show whole, with the same
+5 px below it as in a menu that fits, from both buttons in windows 430, 740 and
+1080 px wide and in the full sidebar. Home should return to the title and the space
+above it. Up and Down should bring each row into view, and Escape should return the
+focus to the button. Enter on **Open folder…** should open the system's picker.
 
 Dock Files at 420 px, open a few folders, search, scroll and focus a row. Choose
 **Full sidebar** from **Sort and browse**. It should come second, between
@@ -341,6 +414,17 @@ Run `cargo run --locked -p pell-gallery` with an optional argument after
 | `--source` | Sample editor. Try composition, selection and Undo. |
 | `--review` | Review a proposed edit and try its decisions. |
 | `--workspace` | Explore synthetic documents, library and search states. |
+
+The Controls page ends with the Markdown icons at every size, at three weights and
+on four backgrounds. They are only there to look at.
+
+For an icon change, view each changed icon and weight over light, dark, accent
+and mixed backgrounds, including a selected row and text behind a translucent
+surface. The background should show through every gap, with no patch or halo.
+Check 100, 125, 150 and 200% scale where you can. Then run
+`cargo test --locked -p pell-ui --lib icon`. If an approved shape, tool or file
+type changed, run it once with `PELL_WRITE_ICONS=1` and commit
+[the shared file](tools/icons/icons.json) with the change.
 
 For a native change, record the OS, scale, input method, expected behavior
 and what you actually observed. Distinguish keyboard tests, accessibility

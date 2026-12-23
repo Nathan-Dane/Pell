@@ -4,12 +4,11 @@ use super::{Host, Menu, Page, Screen, text};
 use crate::{
     ButtonKind, ControlId, Palette, button, controls,
     files::{self, details_scroll_budget, fact_row, scroll_cue},
-    frame, modal, surfaces,
+    frame::{self, Message},
+    icon::{Icon, text_lead},
+    modal, surfaces,
 };
-use gpui::{
-    Context, Div, FontWeight, Role, ScrollHandle, SharedString, Stateful, Window, div, prelude::*,
-    px,
-};
+use gpui::{Context, Div, FontWeight, Role, ScrollHandle, Stateful, Window, div, prelude::*, px};
 use pell_design::{
     CONTROL_HEIGHT,
     appearance::{MENU_ROW_PADDING, SurfaceRole},
@@ -22,12 +21,11 @@ const STATUS_BUTTON: ControlId = ("document-details", 0);
 const STATUS_TARGET: usize = usize::MAX;
 const LINE_HEIGHT: f32 = 21.;
 const PADDING: f32 = 4.;
+const MESSAGE_GAP: f32 = 6.;
 /// Space above each headed group. More would make common cards scroll.
 const GROUP_GAP: f32 = 6.;
 /// Fits the longest label, Reading time.
 const LABEL_WIDTH: f32 = 84.;
-
-type Message = (&'static str, SharedString);
 
 /// File warnings lead, then the editor's own feedback. The persistent notice
 /// is always last.
@@ -36,8 +34,13 @@ fn messages(
     status: Option<&'static str>,
     notice: Option<&'static str>,
 ) -> Vec<Message> {
-    file.chain(status.map(|text| ("details-status", text.into())))
-        .chain(notice.map(|text| ("details-notice", text.into())))
+    let info = |id, text: &'static str| Message {
+        id,
+        icon: Icon::Info,
+        text: text.into(),
+    };
+    file.chain(status.map(|text| info("details-status", text)))
+        .chain(notice.map(|text| info("details-notice", text)))
         .collect()
 }
 
@@ -64,10 +67,17 @@ fn body(
     let inset = surfaces::recipe(p, SurfaceRole::Menu).geometry.inset;
     let height = details_scroll_budget(px(card_height), inset, px(CONTROL_HEIGHT));
     let status =
-        group("status-facts", text::STATUS).children(messages.into_iter().map(|(id, message)| {
+        group("status-facts", text::STATUS).children(messages.into_iter().map(|message| {
             div()
-                .whitespace_normal()
-                .child(gpui::text!(id = (id, 1usize), message))
+                .flex()
+                .gap(px(MESSAGE_GAP))
+                .child(text_lead(message.icon).h(px(LINE_HEIGHT)))
+                .child(
+                    div()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .child(gpui::text!(id = (message.id, 1usize), message.text)),
+                )
         }));
     let facts = facts.into_iter().map(|facts| {
         headed_group(facts.id, facts.label).children(
@@ -233,11 +243,14 @@ mod tests {
     use super::super::{Action, Pending, actions, more_actions};
     use super::*;
     use pell_design::placement::{self, EDGE, GROUP, LowerInput, SelectionKind, StatusInput};
-    use pell_views::presentation::{Inspection, Presenter};
+    use pell_views::{
+        presentation::{Inspection, Presenter},
+        tool::Tool,
+    };
 
     fn offered(screen: &Screen, pending: Pending) -> bool {
-        actions(screen, pending).iter().any(|(_, label, action)| {
-            *label == text::DOCUMENT_DETAILS && matches!(action, Action::Page(Page::Document))
+        actions(screen, pending).iter().any(|(_, tool, action)| {
+            *tool == Tool::DocumentDetails && matches!(action, Action::Page(Page::Document))
         })
     }
 
@@ -251,7 +264,7 @@ mod tests {
         assert!(
             more_actions(&note, Pending::Nothing, true, true)
                 .iter()
-                .all(|(label, _)| *label != text::DOCUMENT_DETAILS)
+                .all(|(tool, _)| *tool != Tool::DocumentDetails)
         );
         // A read-only file has its own status and no document counts.
         let reader = Inspection::new(|_| unreachable!("actions read nothing"));
@@ -260,9 +273,17 @@ mod tests {
 
     #[test]
     fn warnings_and_refusals_come_before_the_persistent_notice() {
-        let disk = || std::iter::once(("disk-warning", text::DISK_CHANGED.into()));
+        let disk = || {
+            std::iter::once(Message {
+                id: "disk-warning",
+                icon: Icon::FileChanged,
+                text: text::DISK_CHANGED.into(),
+            })
+        };
         let shown = |list: Vec<Message>| -> Vec<String> {
-            list.into_iter().map(|(_, text)| text.to_string()).collect()
+            list.into_iter()
+                .map(|message| message.text.to_string())
+                .collect()
         };
         assert_eq!(
             shown(messages(disk(), Some("Refused"), Some("No recovery"))),

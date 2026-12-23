@@ -26,8 +26,8 @@ Only the second path can change a file on disk.
 | file-metadata | Platform-specific file metadata checks and Windows folder handles for storage |
 | navigation | Source anchors and grapheme movement |
 | settings, layout | Reserved boundaries for preferences and configurable island layout |
-| views | Portable pane state, presentation, intent routing, file lifecycle and the folder each window browses |
-| design, ui | Portable tokens and placement rules in design, GPUI composition and controls in the kit |
+| views | Portable pane state, presentation, intent routing, file lifecycle, the folder each window browses and what tools, file types and icons mean |
+| design, ui | Portable tokens and placement rules in design, GPUI composition, controls and icon shapes in the kit |
 | platform | Activation, window geometry and native capabilities |
 | windows-caption, clipboard | Isolated native caption and plain-text clipboard bridges |
 | apps/desktop, apps/gallery | Product composition and isolated production control examples |
@@ -271,11 +271,18 @@ the same text, including when a new location empties the filter. A keyboard
 move, a row that moved or a new number of visible rows brings the focused row
 into view. Other redraws leave the scroll position alone.
 
-`sidebar::popup` owns the two menus inside Files, for sorting and browsing and
-for one folder. An open one takes input from everything behind it, including
-window and document shortcuts, and returns focus to the control or tree it
-opened from. It closes when the window changes size, when its folder leaves the
-tree or when another surface takes over.
+`sidebar::popup` owns the three menus inside Files, for sorting and browsing, for
+the folders to browse and for one folder. An open one takes input from everything
+behind it, including window and document shortcuts, and returns focus to the
+control or tree it opened from. It closes when the window changes size, when its
+folder leaves the tree, when the location changes under its list of folders or
+when another surface takes over.
+
+`sidebar::lines` divides a long folder name into lines in reading order, for both
+measuring and painting. Each line keeps the order it has in the whole name. Where
+shaping it alone would change that, such as for a date after Arabic, the painted
+text gets invisible direction marks. They never reach the accessible name.
+Assistive technology still gets the name in one piece.
 
 `sidebar::resize` changes the saved width of a dock or a sheet by drag, key or
 accessibility action. Each request starts from the visible edge and is saved
@@ -289,6 +296,19 @@ controls. The edge stays in front of it, so a quick second press still arrives
 before the next frame. The splitter follows the list's controls in focus order
 and keeps focus when a dock folds into an open sheet. A sheet that leaves too
 little room beside it holds the file messages itself.
+
+Document overview is a page of the desktop menu. Opening it is the only thing
+that starts a heading scan. The kit's `outline` module captures the committed
+text once and scans it off the input thread, one scan per window. Closing the
+page cancels the scan. A cancelled scan keeps its slot until it returns, and
+only the latest request waits behind it. A result counts only for the same
+request, menu, `OpenId`, pane binding and revision. `Located` keeps that identity
+with the headings and checks it again before moving the caret. A future heading
+ruler should use the same result instead of scanning again. If the text changed,
+the page scans again and nothing moves. A jump that succeeds also uncovers a
+note behind Files. Rows are built only while visible. The
+status line holds focus until the scan ends, so a press that began before the
+headings arrived cannot open one. A link keeps its press target when headings appear above it.
 
 Document details is a page of the desktop menu. Views' `document_facts` supplies
 the counts, estimate and file facts, and the host adds its current file
@@ -475,6 +495,12 @@ filter. Its only way to a new root is the answer to its own latest folder picker
 The current location stays until the new one has opened. Entering a listed folder
 keeps the same root.
 
+So does visiting a place. `places` names the picked folder and the current one
+inside it, never an earlier location or pick. `visit_place` accepts only a target
+issued for the current location and starts a new tree from the same root. Storage
+checks that root again when it lists, so a replaced folder reports itself. The
+current place changes nothing.
+
 The host takes jobs from `next_work`, runs each on a worker and passes every reply
 to `deliver`, even after the window has moved on. A job keeps its slot until then.
 Reading, sorting, filtering and releasing large listings all happen in jobs.
@@ -593,6 +619,36 @@ in-process grant calls actions directly. Consent stays human-controlled. When ad
 exercise keyboard focus, screen readers, long labels, high contrast, reduced
 motion, narrow layouts and opaque fallback. Externalize English strings from
 the first control. English labels live in Views.
+
+### Icons
+
+Icons sit on translucent, blurred, selected and themed surfaces, so nothing
+can assume the color behind them. Paint only the marks. Leave every gap, hole,
+cutout and overlap empty with open strokes, compound paths with holes, or
+outlines with the shape subtracted.
+
+Never paint part of an icon in a background, paper, surface or tint color to
+suggest a gap, even one read live from the theme. This includes rings around
+badges and dots. Cut the icon's path instead. The rule covers existing and
+new icons and image assets in every theme, high contrast, state, size and
+weight. Give each weight its own correct gaps. Redesign an icon that cannot
+be drawn this way.
+
+Views names the icons and decides what they mean. `Icon` lists them. `Tool`
+gives each command a label and an icon. `FileType` classifies a name by its
+last extension and only chooses an icon, never how a file opens. Rows,
+places and file details project their state as an icon too. A surface takes all
+of these from Views. It never picks an icon by matching a label or filename.
+
+The kit owns the shapes. `icon::geometry` draws each icon once, without GPUI,
+for three sizes and any weight from 500 to 700. Each size has its own drawing,
+so never scale one into another. Symbols are 16, 18 and 24 px. Small controls
+such as chevrons are 10, 12 and 14 px with heavier lines. `icon.rs` is the
+only place that paints icons. It moves an icon's corner to a whole device
+pixel and keeps line widths exact.
+
+`tools/icons/icons.json` holds the same shapes, tools and file types for
+anything not written in Rust. A test writes and checks it, so never edit it.
 
 ### Editor measurement
 

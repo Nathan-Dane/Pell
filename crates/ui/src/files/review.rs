@@ -1,11 +1,16 @@
 //! Native decision and comparison for a checked save.
 use super::{FileCommand, FileMenu, Host, Palette, Panel, controls, modal, reading_offset, text};
-use crate::{ButtonKind, button, modal::decision, surfaces};
+use crate::{
+    ButtonKind, button,
+    icon::{Icon, IconSize, icon, text_lead},
+    modal::decision,
+    surfaces,
+};
 use gpui::{
     Context, Div, FontWeight, KeyDownEvent, Role, Stateful, Window, div, point, prelude::*, px, rgb,
 };
 use pell_design::appearance::SurfaceRole;
-use pell_views::presentation::CloseRequest;
+use pell_views::{presentation::CloseRequest, tool::Tool};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Action {
@@ -29,6 +34,15 @@ impl Action {
         }
     }
 
+    /// Cancel is a plain answer without an icon.
+    fn tool(self) -> Option<Tool> {
+        match self {
+            Self::Cancel => None,
+            Self::SaveAs => Some(Tool::SaveAs),
+            Self::Replace => Some(Tool::ReplaceFile),
+        }
+    }
+
     fn face(self) -> (&'static str, &'static str, ButtonKind) {
         match self {
             Self::Cancel => ("cancel-review", CloseRequest::CANCEL, ButtonKind::Quiet),
@@ -39,7 +53,7 @@ impl Action {
             ),
             Self::Replace => (
                 "replace-reviewed-file",
-                text::REPLACE_FILE,
+                Tool::ReplaceFile.label(),
                 ButtonKind::Discard,
             ),
         }
@@ -114,6 +128,7 @@ impl Host {
             .child(version(
                 p,
                 "disk-version",
+                Icon::Disk,
                 text::DISK_VERSION,
                 review.disk().unwrap_or(text::DISK_UNAVAILABLE),
                 side_by_side,
@@ -121,6 +136,7 @@ impl Host {
             .child(version(
                 p,
                 "proposed-version",
+                Icon::Edit,
                 text::PROPOSED_VERSION,
                 review.proposed(),
                 side_by_side,
@@ -130,11 +146,21 @@ impl Host {
             .when(side_by_side, |card| card.max_w(px(710.)))
             .occlude()
             .child(
-                div().flex_none().child(
-                    crate::heading(title)
-                        .text_size(px(19.))
-                        .font_weight(FontWeight::SEMIBOLD),
-                ),
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(if can_replace {
+                        icon(Icon::Warning, IconSize::Large, p.theme.warning().rgb)
+                    } else {
+                        icon(Tool::Compare.icon(), IconSize::Large, p.accent)
+                    })
+                    .child(
+                        crate::heading(title)
+                            .text_size(px(19.))
+                            .font_weight(FontWeight::SEMIBOLD),
+                    ),
             )
             .child(
                 div()
@@ -211,6 +237,7 @@ impl Host {
         .when(action == Action::SaveAs, |control| {
             control.aria_keyshortcuts(FileCommand::SaveAs.accessible_shortcuts())
         })
+        .children(action.tool().map(|tool| text_lead(tool.icon())))
         .child(gpui::Text::new_inaccessible(label.into()));
         self.file_menu_action(
             control,
@@ -309,6 +336,7 @@ impl Host {
 fn version(
     p: Palette,
     id: &'static str,
+    mark: Icon,
     label: &'static str,
     value: &str,
     side_by_side: bool,
@@ -327,8 +355,12 @@ fn version(
         })
         .child(
             div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
                 .text_color(rgb(p.quiet))
                 .font_weight(FontWeight::SEMIBOLD)
+                .child(text_lead(mark))
                 .child(gpui::Text::new_inaccessible(label.into())),
         )
         .child(

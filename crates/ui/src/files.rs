@@ -1,25 +1,19 @@
 //! Writes run one at a time. Reads continue in the background.
-pub(super) mod glyph;
-pub(super) fn folder_icon(ink: u32) -> impl gpui::IntoElement {
-    glyph::Glyph::Folder.element(18., ink)
-}
-pub(super) fn note_icon(ink: u32) -> impl gpui::IntoElement {
-    glyph::Glyph::Note.element(ICON_SIZES[0], ink)
-}
 mod placement;
 mod review;
 
 use super::{
-    ButtonKind, Host, Palette, Screen, controls, empty::PickerReturn, frame, modal, viewport,
+    ButtonKind, Host, Palette, Screen, controls,
+    empty::PickerReturn,
+    frame,
+    icon::{Icon, IconSize, icon, lead, text_lead},
+    modal, viewport,
 };
-use glyph::Glyph;
 use gpui::{
     Bounds, Context, Div, FocusHandle, FontWeight, Pixels, Render, Role, ScrollHandle, Size,
     Stateful, Window, div, point, prelude::*, px, rgb, size,
 };
-use pell_design::appearance::{
-    ICON_SIZES, MENU_GROUP_GAP, MENU_ROW_PADDING, SurfaceRole, type_size,
-};
+use pell_design::appearance::{MENU_GROUP_GAP, MENU_ROW_PADDING, SurfaceRole, type_size};
 use pell_views::operations::{
     Continuation, FileCommand, FileCompletion, FileDelivery, FileError, FileJob, FileKind,
     FileLifecycle, FileMenu, FilePhase, FileScope, FileTarget, OpenReply, OpenResult, OpenWork,
@@ -29,6 +23,7 @@ use pell_views::presentation::{
     CloseRequest, FileFact, FileFacts, Intent, NoteIdentity,
     files::{FileDetails, Opened, labels as text},
 };
+use pell_views::tool::Tool;
 use std::cell::Cell;
 use std::path::Path;
 
@@ -302,6 +297,13 @@ pub(super) fn feedback(phase: &FilePhase) -> Option<&'static str> {
     }
 }
 
+fn feedback_icon(phase: &FilePhase) -> Icon {
+    match phase {
+        FilePhase::Failed { .. } => Icon::Warning,
+        _ => Icon::Loading,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MenuItem {
     Command(FileCommand),
@@ -402,21 +404,13 @@ pub(super) fn file_face(
         .w(chrome.file_face)
         .px(px(if chrome.compact_file { 0. } else { 6. }))
         .gap(px(5.))
-        .child(Glyph::Note.element(ICON_SIZES[1], ink))
+        .child(icon(
+            file.state_icon(warning),
+            IconSize::Medium,
+            if warning { p.danger } else { ink },
+        ))
         .when(!chrome.compact_file, |el| {
             el.child(filename_line(file.name))
-        })
-        .when(file.modified || warning, |el| {
-            el.child(
-                div()
-                    .flex_none()
-                    .size(px(5.))
-                    .rounded_full()
-                    .bg(rgb(if warning { p.danger } else { p.accent }))
-                    .when(chrome.compact_file, |dot| {
-                        dot.absolute().top(px(2.)).right(px(1.))
-                    }),
-            )
         })
 }
 
@@ -540,6 +534,11 @@ impl Host {
         } else {
             self.detached_save().then_some(text::SAVE_BUSY)
         }
+    }
+
+    /// The icon beside [`Self::background_file_feedback`].
+    pub(super) fn background_icon(&self) -> Icon {
+        self.displayed_phase().map_or(Icon::Loading, feedback_icon)
     }
 
     /// The phase describes the saving document, which may be in another tab.
@@ -1371,10 +1370,9 @@ impl Host {
                     details,
                     self.details_state(details),
                     details_failure(phase, self.file_failure).map(|message| {
-                        feedback_line(id, message, true, None, p)
+                        feedback_line(id, message, true, None, DETAILS_LINE_HEIGHT, p)
                             .px_0()
                             .py_0()
-                            .line_height(px(DETAILS_LINE_HEIGHT))
                     }),
                     self.file_facts(),
                     &panel.scroll,
@@ -1385,7 +1383,14 @@ impl Host {
                 .role(Role::Dialog)
                 .aria_label(label)
                 .when_some(status, |el, message| {
-                    el.child(feedback_line(id, message, false, Some(path), p))
+                    el.child(feedback_line(
+                        id,
+                        message,
+                        false,
+                        Some(path),
+                        FEEDBACK_LINE_HEIGHT,
+                        p,
+                    ))
                 })
         } else {
             let items = self.panel_items(menu, target);
@@ -1436,8 +1441,14 @@ impl Host {
                     }
                 }))
                 .when_some(status, |el, message| {
-                    el.child(modal::menu_rule(p))
-                        .child(feedback_line(id, message, true, None, p))
+                    el.child(modal::menu_rule(p)).child(feedback_line(
+                        id,
+                        message,
+                        true,
+                        None,
+                        FEEDBACK_LINE_HEIGHT,
+                        p,
+                    ))
                 })
         };
         div()
@@ -1473,23 +1484,17 @@ impl Host {
         back: bool,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let (key, label, glyph, focus, role) = if back {
-            (
-                "details-back",
-                text::BACK,
-                Glyph::Back,
-                &panel.back,
-                Role::Button,
-            )
+        let (key, tool, focus, role) = if back {
+            ("details-back", Tool::Back, &panel.back, Role::Button)
         } else {
             (
                 "file-details",
-                text::DETAILS,
-                Glyph::Note,
+                Tool::FileDetails,
                 &panel.details,
                 Role::MenuItem,
             )
         };
+        let label = tool.label();
         let kind = ButtonKind::Quiet;
         let ink = style.palette.theme.menu_row(kind).foreground.rgb;
         let row =
@@ -1497,7 +1502,7 @@ impl Host {
                 .role(role)
                 .line_height(style.file_line_height)
                 .font_weight(FontWeight::MEDIUM)
-                .child(glyph.element(ICON_SIZES[0], ink))
+                .child(lead(tool.icon(), ink))
                 .child(
                     div()
                         .min_w_0()
@@ -1556,13 +1561,15 @@ impl Host {
         .line_height(style.file_line_height)
         .font_weight(FontWeight::MEDIUM)
         .aria_keyshortcuts(shortcut)
-        .child(
-            div()
-                .flex_none()
-                .w(px(ICON_SIZES[0]))
-                .text_center()
-                .child(gpui::Text::new_inaccessible("×".into())),
-        )
+        .child(lead(
+            Tool::CloseTab.icon(),
+            style
+                .palette
+                .theme
+                .menu_row(ButtonKind::Quiet)
+                .foreground
+                .rgb,
+        ))
         .child(
             div()
                 .min_w_0()
@@ -1608,7 +1615,7 @@ impl Host {
                 .line_height(style.file_line_height)
                 .font_weight(FontWeight::MEDIUM)
                 .aria_keyshortcuts(command.accessible_shortcuts())
-                .child(command_icon(command, ink))
+                .child(lead(command.tool().icon(), ink))
                 .child(
                     div()
                         .min_w_0()
@@ -1674,7 +1681,11 @@ fn file_header(
         .px(px(MENU_ROW_PADDING))
         .py(px(5.))
         .gap(px(MENU_ROW_PADDING))
-        .child(Glyph::Note.element(21., p.quiet))
+        .child(icon(
+            details.identity.file_type().icon(),
+            IconSize::Large,
+            p.quiet,
+        ))
         .child(
             div()
                 .min_w_0()
@@ -1697,6 +1708,13 @@ fn file_header(
                                     )),
                             )
                         })
+                        // Saving and other passing states have no icon here.
+                        .children(
+                            details
+                                .state_icon()
+                                .filter(|_| state == details.state())
+                                .map(text_lead),
+                        )
                         .child(
                             div()
                                 .flex_none()
@@ -2049,11 +2067,14 @@ fn file_commands_keep_menu_faces_in_every_border_policy() {
     }
 }
 
+const FEEDBACK_LINE_HEIGHT: f32 = 16.;
+
 fn feedback_line(
     attempt: u64,
     message: &'static str,
     failed: bool,
     destination: Option<&Path>,
+    line_height: f32,
     p: Palette,
 ) -> gpui::Stateful<Div> {
     // The attempt ID stays stable on redraw and changes for an identical retry.
@@ -2064,7 +2085,7 @@ fn feedback_line(
         .py_1()
         .flex_none()
         .text_size(px(12.))
-        .line_height(px(16.))
+        .line_height(px(line_height))
         .text_color(rgb(if failed { p.danger } else { p.quiet }))
         .when(failed, |el| el.font_weight(FontWeight::MEDIUM))
         .role(Role::Status)
@@ -2076,6 +2097,7 @@ fn feedback_line(
         .flex()
         .min_w_0()
         .gap(px(4.))
+        .child(text_lead(if failed { Icon::Warning } else { Icon::Loading }).h(px(line_height)))
         .child(
             div()
                 .min_w_0()
@@ -2264,6 +2286,7 @@ fn file_feedback_identical_retry_creates_a_fresh_status() {
             feedback(&failed).expect("failure feedback"),
             matches!(failed, FilePhase::Failed { .. }),
             None,
+            FEEDBACK_LINE_HEIGHT,
             Palette::for_scheme(pell_design::appearance::ColorScheme::Light),
         )
     };
@@ -2293,6 +2316,7 @@ fn saving_status_exposes_the_full_chosen_destination() {
         feedback(&phase).expect("saving feedback"),
         false,
         phase.path(),
+        FEEDBACK_LINE_HEIGHT,
         Palette::for_scheme(pell_design::appearance::ColorScheme::Light),
     );
     assert_eq!(line.a11y_role(), Some(Role::Status));
@@ -2359,14 +2383,4 @@ fn popup_tracks_its_invoker_and_stays_inside_the_client() {
             assert!(fit.origin(px(180.)).x + fit.width() <= more.right());
         }
     }
-}
-
-pub(super) fn command_icon(command: FileCommand, ink: u32) -> impl gpui::IntoElement {
-    let glyph = match command {
-        FileCommand::New => Glyph::New,
-        FileCommand::Open => Glyph::Folder,
-        FileCommand::Save => Glyph::Note,
-        FileCommand::SaveAs => Glyph::Duplicate,
-    };
-    glyph.element(ICON_SIZES[0], ink)
 }

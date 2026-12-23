@@ -1,4 +1,5 @@
 use super::{Action, Example, GallerySample, Sample, State, View, conflict, copy, en};
+use crate::tool::Tool;
 
 pub const MISSING_SAMPLE: &str = "Missing disk file";
 pub const LEAVE_SAMPLE: &str = "Interrupted leave";
@@ -291,7 +292,8 @@ impl Example {
                 view.destination = Some(self.copy.target());
                 view.error = Some(copy::SAVE_FAILED);
                 view.add(generation, AlternateLocation, ALTERNATE, ALTERNATE);
-                view.add(generation, SaveAs, copy::RETRY, copy::RETRY_SAVE);
+                let retry = Some(Tool::Retry);
+                view.add_tool(generation, SaveAs, retry, copy::RETRY, copy::RETRY_SAVE);
             }
             State::Missing | State::LeavePending(_) | State::ReviewNewerEdits(_) => {
                 if state == State::Missing {
@@ -307,7 +309,7 @@ impl Example {
                     view.save_result = Some(copy::copy_saved_with_newer_edits(name));
                 }
                 view.add(generation, Cancel, en::CANCEL, copy::KEEP_EDITING);
-                view.add(generation, SaveAs, SAVE_AS, SAVE_AS);
+                view.add_tool(generation, SaveAs, Some(Tool::SaveAs), SAVE_AS, SAVE_AS);
             }
             State::LeaveStart => {
                 view.add(generation, Cancel, en::CANCEL, en::CANCEL);

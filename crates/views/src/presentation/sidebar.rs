@@ -1,5 +1,6 @@
 //! Drawable rows of the folder tree. They carry no path and no disk authority.
 //! [`Browser`](crate::window::browser::Browser) owns the state behind them.
+use crate::{file_type::FileType, icon::Icon};
 use pell_actions::OpenId;
 pub use pell_actions::browse::{BrowseError, EntryKind, ListedFile};
 
@@ -78,6 +79,22 @@ pub struct Row<'a> {
     /// The document last opened from this row. Compare it with the window's
     /// active document. Neither focus nor selection changes it.
     pub open: Option<OpenId>,
+}
+
+impl Row<'_> {
+    /// An open folder looks open. One that failed says so, open or not.
+    pub fn icon(&self) -> Icon {
+        match self.kind {
+            EntryKind::File => FileType::of(self.label).icon(),
+            EntryKind::Link => Icon::Link,
+            EntryKind::Unavailable => Icon::Unavailable,
+            EntryKind::Folder => match (self.state, self.expanded) {
+                (Some(FolderState::Failed(_)), _) => Icon::FolderWarning,
+                (_, Some(true)) => Icon::FolderOpen,
+                _ => Icon::Folder,
+            },
+        }
+    }
 }
 
 /// The browsed folder, for display only.

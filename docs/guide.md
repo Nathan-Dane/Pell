@@ -68,14 +68,14 @@ button is gone.
 The **File** icon at the right shows the current name, folder and save state,
 followed by Save, Save As, **File details** and Close tab. Details shows the full
 path and [what Pell knows about the file](#check-file-details). A dot on the
-icon marks unsaved edits, or a file that changed on disk in the
-warning color. On Windows, File is hidden in full screen and when the system
+icon marks unsaved edits. An exclamation mark in the warning color means the
+file changed on disk. On Windows, File is hidden in full screen and when the system
 draws the title bar. Use **More** or **+** for Save, Save As and File details
 there. Back from the details opens the rest of the File menu.
 
 **More**, the three dots at the far right, is always there. Choose **All
 actions** to see everything the current note or file supports, including Undo,
-**Outline** and the lists of [tabs and recent
+**Document overview** and the lists of [tabs and recent
 files](#find-a-tab-or-recent-file). Actions that cannot run now are left out.
 For example, Save As and Close tab return once files finish opening. An open
 menu updates as the window or its files change. When the window gets too narrow
@@ -103,10 +103,25 @@ original tab.
 | Move the focused tab | Alt+Left / Alt+Right | ⌥← / ⌥→ |
 | Close tab, or the empty window | Ctrl+W | ⌘W |
 
-**Outline**, in More, finds lines that start with one to six `#`
-signs, a space and a heading. For example, type `## Packing list` at the start
-of a line, then choose that heading to jump back. This works on plain text
-too.
+### Jump to a heading
+
+Choose **More**, then **Document overview**. It is also in All actions. It
+lists lines that start with one to six `#` signs, a space and a heading. For
+example, type `## Packing list` at the start of a line, then choose that heading
+to jump back. This works on plain text too. Deeper headings are indented, and
+screen readers hear their level.
+
+Use the arrow keys, Home and End to move through the list and Enter to jump.
+Tab goes from the headings to **All actions**. Jumping moves only the cursor.
+It adds no Undo step and leaves file messages alone. Escape or a press outside
+closes the list and puts you back where you were. If Files covers the note,
+jumping shows the note again and closing the list leaves Files as it was.
+
+The list is made when you open it. The line at the top says when Pell is still
+looking, or that there are no headings. It shows up to 1,000 headings and says
+**First 1,000 headings** when there are more. Very long headings end in **…**.
+If Pell is too busy to read the note, choose **Try again**. If the note changes
+while the list is open, choosing a heading updates the list instead of jumping.
 
 ### Find a tab or recent file
 
@@ -151,17 +166,22 @@ device, is marked as unavailable. Point at a row for its full name. The list
 does not follow changes on disk by itself. Close and reopen Files to read the
 open folders again.
 
-- **Sort and browse**, beside the search, has **Browse folders…** for picking
-  another folder. The current one stays until the new one is ready. Name is the
-  only order.
-- **Full sidebar**, in the same menu, widens Files across the window, over the
-  note. **Restore sidebar** takes its place there and brings back the usual width.
+- **Sort and browse**, beside the search, has **Browse folders…**. It lists the
+  folder you picked and, when you are inside it, the one you are browsing, which
+  is marked. Choose the picked folder to return to it, or **Open folder…** to pick
+  another. The current one stays until the new one is ready. Before you have
+  picked a folder, **Browse folders…** opens the picker directly. Name is the only
+  order.
+- **Full sidebar**, in **Sort and browse**, widens Files across the window, over
+  the note. **Restore sidebar** takes its place there and brings back the usual
+  width.
 - **Folder options**, the dots that appear when you point at a folder, has
   **Browse folder**, which shows only that folder. A long folder name wraps
   above it, and scrolls when the window is too short for all of it.
 - **Previous location** appears once you have browsed another folder and goes
-  back, up to eight times.
-  The folder's name beside it opens the picker.
+  back, up to eight times. The folder's name beside it opens the same list as
+  **Browse folders…**. The name stays while you are inside the picked folder, even
+  with nothing left to go back to.
 
 **Search files** matches names in the folders you have opened in this location,
 including ones you have closed again. It does not look inside files or in folders

@@ -35,7 +35,10 @@ pub(super) struct EditorSession {
     pub(super) saved: Option<Arc<super::files::Saved>>,
     modified_cache: Mutex<(Snapshot, bool)>,
     pub(super) write_gate: Arc<super::files::WriteGate>,
+    /// A refused save found this. It also limits what a comparison may offer.
     pub(super) disk_conflict: Option<super::files::DiskConflict>,
+    /// The last recheck found this. It is only a warning.
+    pub(super) disk_notice: Option<super::files::DiskConflict>,
 }
 
 pub(super) struct PaneState {
@@ -118,6 +121,7 @@ impl Presenter {
             saved: None,
             write_gate: Arc::default(),
             disk_conflict: None,
+            disk_notice: None,
         };
         let pane = PaneState::new(&session);
         Self(Model::Editor(Box::new(Editor {

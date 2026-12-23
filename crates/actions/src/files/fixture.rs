@@ -11,3 +11,17 @@ pub struct Fixture {
     pub create: fn(&Path, (&str, &TextSnapshot)) -> io::Result<DiskVersion>,
     pub replace: fn(&Path, &DiskVersion, (&str, &TextSnapshot)) -> io::Result<DiskVersion>,
 }
+
+impl Fixture {
+    /// The simulated file is the generation at its path.
+    pub(super) fn recheck(&self, path: &Path, held: &DiskVersion) -> Standing {
+        match (self.probe)(path) {
+            Ok(found) if found.generation() == held.generation() && found.text() == held.text() => {
+                Standing::Same
+            }
+            Ok(_) => Standing::Changed,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Standing::Missing,
+            Err(_) => Standing::Unknown,
+        }
+    }
+}

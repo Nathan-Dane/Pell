@@ -143,8 +143,14 @@ fn launch(
         cx.observe_window_appearance(window, |_, _, cx| cx.notify())
             .detach();
         cx.on_focus_lost(window, Host::restore_focus).detach();
-        cx.observe_window_activation(window, Host::restore_focus)
-            .detach();
+        cx.observe_window_activation(window, |host, window, cx| {
+            host.restore_focus(window, cx);
+            if window.is_window_active() {
+                host.sessions.window_returned();
+                host.recheck_file(cx);
+            }
+        })
+        .detach();
         let workspace = scene == Some(GalleryScene::Workspace);
         cx.observe_window_bounds(window, |host, window, cx| {
             if let Some(scene) = &mut host.workspace {

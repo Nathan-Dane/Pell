@@ -68,10 +68,12 @@ button is gone.
 The **File** icon at the right shows the current name, folder and save state,
 followed by Save, Save As, **File details** and Close tab. Details shows the full
 path and [what Pell knows about the file](#check-file-details). A dot on the
-icon marks unsaved edits. An exclamation mark in the warning color means the
-last save found the file changed or missing on disk. On Windows, File is hidden in full screen and when the system
-draws the title bar. Use **More** or **+** for Save, Save As and File details
-there. Back from the details opens the rest of the File menu.
+icon marks unsaved edits. An exclamation mark in the warning color means that
+Pell [found the file changed or missing on
+disk](#save-without-losing-either-version). On Windows, File is hidden in full
+screen and when the system draws the title bar. Use **More** or **+** for Save,
+Save As and File details there. Back from the details opens the rest of the File
+menu.
 
 **More**, the three dots at the far right, is always there. Choose **All
 actions** to see everything the current note or file supports, including Undo,
@@ -368,8 +370,17 @@ Use **Save As** to choose a different destination. Picking an existing file
 can require a separate replacement decision. If you edit the note while the file
 picker is open, Pell asks you to choose again and saves nothing.
 
-Pell checks the file when you save, not while you work. A change made by another
-program shows up at your next Save.
+Pell checks the file when you save. It also looks at the file behind the tab in
+front when you return to the window or switch to that tab. If another program
+changed, replaced or removed the file, a message says **Changed on disk** or
+**Missing on disk**. This check only reads. Your text, Undo and unsaved edits stay
+as they were, and nothing opens or asks for an answer.
+
+There is no check while you stay in the same tab and window, and none for tabs
+in the background. A check that cannot read the file, or finds only its
+permissions or other metadata changed, leaves the message as it was. The message
+goes away when a later check finds the same file with the same content again. If a
+save was refused, its message stays until a save succeeds.
 
 - **Modified after saving?** If you kept typing while a save ran, the file
   contains the earlier draft. Save again to include the newer edits.

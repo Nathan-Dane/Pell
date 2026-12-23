@@ -48,9 +48,25 @@ its bytes, then move it back and Save. Rename it again, let Save fail and close
 the window. Move the file back and press Save in the question. The window should
 close with your edits in the file. Closing only the last tab instead leaves an
 empty window. Make the file read-only and Save. Your edits
-should stay, and Save should work once access returns. While the closing question
-is open, choose Save As and pick the file's own new name. The whole reason should
-be readable at the smallest window size.
+should stay, and Save should work once access returns.
+
+Rename the open file first, then close its tab with unsaved edits. The question
+offers Save and has no Save As button. Press Ctrl+Shift+S or ⇧⌘S, or choose Save
+and then Save As in the comparison. Pick the file's own new name. The whole
+reason should be readable at the smallest window size.
+
+Open two notes and leave both unchanged. In another program, change the file of
+the tab in front, then return to the window. **Changed on disk** should appear
+without a question, and the text, selection, focus and Undo should stay as they
+were. Put the same bytes back in the same file and return again. The message
+should go. Repeat with a copy moved over the file, which should warn even with the
+same bytes, and with a renamed file, which should say **Missing on disk**. Change
+the file behind the other tab. Nothing should show until you switch to it. Change
+only a file's permissions and return. The message should not change. Compose text
+while you switch away and back. Then edit, change the file outside and Save. After
+you cancel the comparison, restoring the file should not clear the message until
+Save succeeds. Put a file on a drive that stops responding and return to the
+window. Typing, switching tabs and saving a file elsewhere should still work.
 
 Change only the permissions of an open, unedited file and Save. The comparison
 should say that both versions have the same text. Cancel, then check that one

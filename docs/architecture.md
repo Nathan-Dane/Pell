@@ -357,6 +357,23 @@ place of the file or its folder counts as a change. `FileError` keeps apart a
 destination that cannot be compared, a link or folder that is never replaced, one
 held by this or another tab and one whose owner could not be checked.
 
+When the window becomes active or another tab comes to the front, Views may ask
+Storage to compare the front tab's held version with its path. `Rechecks` in the
+lifecycle allows one comparison per window. Further requests merge into one,
+for whichever tab is in front once the slot is free and no save is running.
+Nothing polls. Admitting a save withdraws a running comparison's answer, but the
+slot stays taken until its worker returns, because a stalled read cannot be
+stopped. The read asks for no write access, takes no save lock and stops one byte
+past the held length, so it covers at most `EDITABLE_LIMIT` bytes plus one.
+
+An answer counts only for the request, `OpenId` and exact capture it began with.
+A different file, different bytes or a replaced folder is a change, even if the
+bytes match. An unreadable file or altered metadata proves nothing and leaves
+every warning alone. A recheck keeps its finding apart from that of a refused
+save, which is shown first and also limits what a comparison may offer. A match
+clears only the recheck's own finding. No answer reaches the text, history,
+baseline, write gate, picker or focus.
+
 Storage serializes writes within the process. It syncs a sibling temporary
 file and rechecks the staged bytes and destination before rename. The last
 check and rename are separate filesystem operations. An unrelated writer

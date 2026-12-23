@@ -490,6 +490,52 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_recheck_warns_about_a_real_file_and_leaves_it_alone() -> io::Result<()> {
+        let folder = Folder::new("recheck")?;
+        let path = folder.0.join("note");
+        let moved = folder.0.join("moved");
+        fs::write(&path, NOTE)?;
+        let Some(Opened::Editable(p)) = files().open(path.clone()) else {
+            panic!("expected editable file")
+        };
+        let mut w = WindowSessions::new(Screen::Example(p));
+        edit(editor(&mut w), SourceCommand::Newline);
+        let draft = editor(&mut w).draft().expect("draft").text().to_owned();
+        let recheck = |w: &mut WindowSessions| {
+            w.window_returned();
+            let work = w.start_recheck().expect("a free slot");
+            let _ = w.finish_recheck(work.execute(files()));
+            let p = editor(w);
+            assert_eq!(p.draft().expect("draft").text(), draft);
+            p.disk_warning()
+        };
+        assert_eq!(recheck(&mut w), None);
+        fs::rename(&path, &moved)?;
+        assert_eq!(recheck(&mut w), Some(labels::DISK_MISSING));
+        fs::write(&path, NOTE)?;
+        assert_eq!(recheck(&mut w), Some(labels::DISK_CHANGED));
+        fs::remove_file(&path)?;
+        fs::rename(&moved, &path)?;
+        assert_eq!(recheck(&mut w), None);
+        fs::write(&path, "outside")?;
+        assert_eq!(recheck(&mut w), Some(labels::DISK_CHANGED));
+        assert_eq!(fs::read(&path)?, b"outside");
+        assert_eq!(folder.0.read_dir()?.count(), 1);
+
+        // The warning grants and withholds nothing. Save still decides itself.
+        fs::write(&path, NOTE)?;
+        let mut flow = FileLifecycle::default();
+        assert!(matches!(
+            save(&mut flow, editor(&mut w)),
+            FileCompletion::Saved
+        ));
+        assert_eq!(editor(&mut w).disk_warning(), None);
+        assert_eq!(fs::read_to_string(&path)?, draft);
+        assert_eq!(recheck(&mut w), None);
+        Ok(())
+    }
+
     /// Find the open session for a listed file, or open the file at its path. The
     /// desktop does not open files from Files yet, so this covers ownership only.
     fn open_listed(w: &mut WindowSessions, folder: &Path, name: &str) -> OpenId {

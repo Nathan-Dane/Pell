@@ -12,6 +12,7 @@ mod owners;
 pub use owners::{HeldFile, HeldOwner};
 mod pages;
 pub use pages::{PageReader, ReadError, SourcePage, SourceSpan};
+pub use pell_storage::save::Standing;
 mod resolve;
 pub use resolve::{Intent, OpenTarget, Resolution, ResolveError};
 #[cfg(feature = "test-support")]
@@ -98,6 +99,20 @@ impl CheckedFiles {
             Self::Fixture(f) => (f.probe)(path),
             #[cfg(feature = "test-support")]
             Self::CreateOnly(_) => Err(io::ErrorKind::Unsupported.into()),
+        }
+    }
+
+    /// Compare a held version with its path, without asking for write access or
+    /// waiting for a save. Run on a worker. The answer never authorizes a write.
+    pub fn recheck(self, path: &Path, held: &DiskVersion) -> Standing {
+        match self {
+            Self::Native => held
+                .version()
+                .map_or(Standing::Unknown, |held| save::recheck(path, held)),
+            #[cfg(feature = "test-support")]
+            Self::Fixture(f) => f.recheck(path, held),
+            #[cfg(feature = "test-support")]
+            Self::CreateOnly(_) => Standing::Unknown,
         }
     }
 

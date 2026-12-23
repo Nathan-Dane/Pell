@@ -1079,7 +1079,30 @@ impl Host {
             let delivery = delivery.await;
             let _ = host.update_in(cx, |host, window, cx| {
                 host.file_result(delivery, window, cx);
+                // A tab or window that returned during the save waited for it.
+                host.recheck_file(cx);
                 host.refresh_tab_list(window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Compare the note in front with its file, if that is due. The read runs
+    /// off the input thread and can only change a warning.
+    pub(super) fn recheck_file(&mut self, cx: &mut Context<Self>) {
+        let Some(files) = self.files else { return };
+        let Some(work) = self.sessions.start_recheck() else {
+            return;
+        };
+        let reply = cx.background_spawn(async move { work.execute(files) });
+        cx.spawn(async move |host, cx| {
+            let reply = reply.await;
+            // Closing the window drops the host and its pending result.
+            let _ = host.update(cx, |host, cx| {
+                if host.sessions.finish_recheck(reply) {
+                    cx.notify();
+                }
+                host.recheck_file(cx);
             });
         })
         .detach();

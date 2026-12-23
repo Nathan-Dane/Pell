@@ -2,7 +2,7 @@
 //! Only this owner may route a completion to an open item.
 use crate::{
     CloseStep, Workspace,
-    operations::{FileError, FileKind, FileLifecycle, FilePhase, FileSource, OpenId},
+    operations::{FileError, FileKind, FileLifecycle, FilePhase, FileSource, OpenId, Rechecks},
     presentation::{
         Delivery, Inspection, Presenter,
         files::{FileDetails, Opened},
@@ -62,6 +62,7 @@ pub enum Shift {
 pub struct WindowSessions {
     pub(crate) workspace: Workspace<Screen>,
     pub(crate) parked: HashMap<OpenId, FileLifecycle>,
+    pub(crate) rechecks: Rechecks,
     browser: Browser,
 }
 
@@ -70,6 +71,7 @@ impl WindowSessions {
         Self {
             workspace: Workspace::new(screen),
             parked: HashMap::new(),
+            rechecks: Rechecks::default(),
             browser: Browser::default(),
         }
     }

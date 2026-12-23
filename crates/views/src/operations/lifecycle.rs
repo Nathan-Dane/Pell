@@ -1,5 +1,8 @@
 mod coordination;
+mod recheck;
 pub use coordination::{OpenReply, OpenResult, OpenWork, WriteWork};
+pub(crate) use recheck::Rechecks;
+pub use recheck::{RecheckReply, RecheckWork};
 
 use super::{
     Continuation, CreateReceipt, Decision, DeliveryOutcome, FileDelivery, FileError, FileJob,

@@ -11,6 +11,9 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
 
+mod standing;
+pub use standing::{Standing, recheck};
+
 // Serialize publishers in this process, including create-only Save As.
 static SAVES: Mutex<()> = Mutex::new(());
 

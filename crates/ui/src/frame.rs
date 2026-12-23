@@ -64,7 +64,8 @@ pub(super) fn notices_top(depth: Pixels) -> Pixels {
 /// What there is to say about files, whichever surface shows it.
 #[derive(Default)]
 pub(super) struct Messages {
-    /// Belongs to the tab on screen and stays until a save succeeds.
+    /// Belongs to the tab on screen. One from a refused save stays until a save
+    /// succeeds. A later check of the file can clear any other.
     pub disk_warning: Option<&'static str>,
     pub failure: Option<&'static str>,
     pub other: Option<gpui::SharedString>,

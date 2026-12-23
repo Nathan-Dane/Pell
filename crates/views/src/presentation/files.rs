@@ -29,7 +29,7 @@ impl Files {
     }
 }
 
-pub use pell_actions::files::{CheckedFiles, DiskVersion, OpenTarget};
+pub use pell_actions::files::{CheckedFiles, DiskVersion, OpenTarget, Standing};
 
 #[test]
 fn shared_text_does_not_identify_a_capture() {
@@ -160,8 +160,8 @@ impl Saved {
     }
 }
 
-/// Why the last save could not use the bound file. It stays until a checked save
-/// succeeds.
+/// How the bound file differs from the held version. A refused save keeps its
+/// finding until a checked save succeeds. A recheck can withdraw its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DiskConflict {
     Changed,
@@ -456,6 +456,7 @@ impl Presenter {
         e.session.write_gate.retire();
         e.session.write_gate = Arc::default();
         e.session.disk_conflict = None;
+        e.session.disk_notice = None;
         if exact {
             e.pane.message = None;
             if complete_decision {
@@ -480,11 +481,45 @@ impl Presenter {
         }
     }
 
+    /// The checked file that this editable note saves to.
+    pub(crate) fn held_file(&self) -> Option<(&Path, &DiskVersion)> {
+        let Model::Editor(e) = &self.0 else {
+            return None;
+        };
+        let saved = e.session.saved.as_deref()?;
+        Some((saved.path.as_path(), saved.version()?))
+    }
+
+    /// Adopt a background comparison with this exact capture. It leaves the
+    /// draft, history, held version and write gate alone. Return whether the
+    /// displayed warning changed.
+    pub(crate) fn note_recheck(&mut self, held: &DiskVersion, standing: Standing) -> bool {
+        let Some((_, current)) = self.held_file() else {
+            return false;
+        };
+        if !current.same_capture(held) {
+            return false;
+        }
+        let notice = match standing {
+            Standing::Same => None,
+            Standing::Changed => Some(DiskConflict::Changed),
+            Standing::Missing => Some(DiskConflict::Missing),
+            Standing::Unknown => return false,
+        };
+        let before = self.disk_warning();
+        if let Model::Editor(e) = &mut self.0 {
+            e.session.disk_notice = notice;
+        }
+        self.disk_warning() != before
+    }
+
+    /// What a refused save found counts before what a recheck found.
     pub fn disk_warning(&self) -> Option<&'static str> {
         let Model::Editor(e) = &self.0 else {
             return None;
         };
-        e.session.disk_conflict.map(DiskConflict::label)
+        let found = e.session.disk_conflict.or(e.session.disk_notice);
+        found.map(DiskConflict::label)
     }
 
     pub fn save_status(&self) -> &'static str {

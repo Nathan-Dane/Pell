@@ -7,8 +7,9 @@ const COMMA: Dialect = Dialect {
 const BOM: &[u8] = b"\xef\xbb\xbf";
 
 fn dialects() -> impl Iterator<Item = Dialect> {
-    [b',', b';', b'\t']
-        .into_iter()
+    b",;\t"
+        .iter()
+        .copied()
         .flat_map(|delimiter| [Some(b'"'), None].map(move |quote| Dialect { delimiter, quote }))
 }
 
@@ -261,7 +262,7 @@ fn field_limit_is_terminal_and_keeps_prior_records() {
 #[test]
 fn endless_field_yields_even_without_a_record() {
     assert_eq!(MAX_STEP_BYTES, 8192);
-    for first in [b'a', b'"'] {
+    for &first in b"a\"" {
         let mut scanner = Scanner::new(COMMA, 0);
         let mut out = Vec::new();
         assert_eq!(scanner.push(&[first], &mut out).consumed, 1);

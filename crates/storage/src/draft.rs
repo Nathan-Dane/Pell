@@ -1,8 +1,10 @@
 //! Replay a self-contained draft into independent text, without a file binding.
 //!
-//! The provisional PD01 frame contains a four-byte tag, kind (u8), payload
-//! length (u32), sequence (u64), previous CRC (u32), payload and CRC-32 (u32)
-//! over all preceding bytes of this frame. Integers are little-endian.
+//! The provisional PD02 frame contains a four-byte tag, draft identity
+//! (16 bytes), kind (u8), payload length (u32), sequence (u64), previous CRC
+//! (u32), payload and CRC-32 (u32) over all preceding bytes of this frame.
+//! Integers are little-endian. Every frame repeats the identity because equal
+//! checkpoints have equal checksums, so the CRC chain cannot tell drafts apart.
 //! The first frame (kind 0, sequence 1, previous CRC zero) holds complete
 //! UTF-8 bytes including any BOM. Each edit (kind 1) replaces a half-open
 //! byte range in its predecessor with the remaining payload after two u32
@@ -12,6 +14,11 @@ use pell_document::{EDITABLE_LIMIT, is_raw_control};
 
 #[cfg(test)]
 mod tests;
+
+/// Names one draft for its whole lifetime. The creator must supply a fresh
+/// unpredictable value for each draft, including one restored from another.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DraftId(pub [u8; 16]);
 
 /// Coverage describes only the supplied bytes. It proves neither durability
 /// nor that the draft includes the latest live edit.
@@ -28,6 +35,8 @@ pub enum Stop {
     Torn,
     Unsupported,
     Checksum,
+    /// An intact frame that belongs to a different draft.
+    OtherDraft,
     Disconnected,
     InvalidRange,
     InvalidText,
@@ -35,11 +44,13 @@ pub enum Stop {
     Budget,
 }
 
-/// Verify at most `max_records` frames, including the checkpoint. Each frame
-/// costs at most one editable note's worth of text validation and movement.
-/// A missing or rejected checkpoint yields no text. A rejected suffix leaves
-/// the last complete prefix intact. Never infer permission to trim the input.
-pub fn recover(mut input: &[u8], max_records: usize) -> Result<Prefix, Stop> {
+/// Verify at most `max_records` frames of `draft`, including the checkpoint.
+/// Take the identity from outside `input`, or a wholly exchanged draft would
+/// vouch for itself. Each frame costs at most one editable note's worth of
+/// text validation and movement. A missing or rejected checkpoint yields no
+/// text. A rejected suffix leaves the last complete prefix intact. Never infer
+/// permission to trim the input.
+pub fn recover(mut input: &[u8], draft: DraftId, max_records: usize) -> Result<Prefix, Stop> {
     let mut prefix = Prefix {
         text: String::new(),
         sequence: 0,
@@ -48,7 +59,13 @@ pub fn recover(mut input: &[u8], max_records: usize) -> Result<Prefix, Stop> {
     };
     let mut previous = 0;
     for _ in 0..max_records {
-        match replay(input, prefix.sequence + 1, previous, &mut prefix.text) {
+        match replay(
+            input,
+            draft,
+            prefix.sequence + 1,
+            previous,
+            &mut prefix.text,
+        ) {
             Ok((length, checksum)) => {
                 prefix.sequence += 1;
                 prefix.verified_bytes += length;
@@ -82,14 +99,16 @@ fn take<const N: usize>(input: &mut &[u8]) -> Result<[u8; N], Stop> {
 
 fn replay(
     input: &[u8],
+    draft: DraftId,
     expected: u64,
     previous: u32,
     text: &mut String,
 ) -> Result<(usize, u32), Stop> {
     let mut rest = input;
-    if take::<4>(&mut rest)? != *b"PD01" {
+    if take::<4>(&mut rest)? != *b"PD02" {
         return Err(Stop::Unsupported);
     }
+    let identity = DraftId(take(&mut rest)?);
     let [kind] = take(&mut rest)?;
     let length = u32::from_le_bytes(take(&mut rest)?) as usize;
     let sequence = u64::from_le_bytes(take(&mut rest)?);
@@ -102,6 +121,9 @@ fn replay(
     let consumed = input.len() - trailer.len();
     if crc32(&input[..consumed - 4]) != checksum {
         return Err(Stop::Checksum);
+    }
+    if identity != draft {
+        return Err(Stop::OtherDraft);
     }
     if sequence != expected || predecessor != previous {
         return Err(Stop::Disconnected);

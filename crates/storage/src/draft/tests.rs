@@ -1,5 +1,10 @@
 use super::*;
 
+const DRAFT: DraftId = DraftId([0xa1; 16]);
+const OTHER: DraftId = DraftId([0xb2; 16]);
+/// Bytes before the payload.
+const HEADER: usize = 37;
+
 #[test]
 fn torn_tail_keeps_only_the_last_verified_text() {
     let mut journal = checkpoint("\u{feff}a\r\n");
@@ -7,25 +12,29 @@ fn torn_tail_keeps_only_the_last_verified_text() {
     let boundary = journal.len();
     append(&mut journal, 1, 3, &splice(5, 5, "!"));
     // Independent CRC-32 values for the second and third frames.
-    assert_eq!(&journal[boundary - 4..boundary], &[214, 238, 75, 170]);
-    assert!(journal.ends_with(&[100, 216, 40, 208]));
+    assert_eq!(&journal[boundary - 4..boundary], &[9, 121, 128, 118]);
+    assert!(journal.ends_with(&[29, 157, 245, 113]));
 
     for cut in boundary..journal.len() {
-        let prefix = recover(&journal[..cut], 3).expect("two verified records");
+        let prefix = recover(&journal[..cut], DRAFT, 3).expect("two verified records");
         assert_eq!(prefix.text, "\u{feff}é\r\n");
         assert_eq!(prefix.sequence, 2);
         assert_eq!(prefix.verified_bytes, boundary);
         assert_eq!(prefix.stopped, (cut > boundary).then_some(Stop::Torn));
     }
-    let complete = recover(&journal, 3).expect("complete journal");
+    let complete = recover(&journal, DRAFT, 3).expect("complete journal");
     assert_eq!(complete.text, "\u{feff}é!\r\n");
     assert_eq!(complete.sequence, 3);
     assert_eq!(complete.stopped, None);
 }
 
 fn checkpoint(text: &str) -> Vec<u8> {
+    checkpoint_of(DRAFT, text)
+}
+
+fn checkpoint_of(draft: DraftId, text: &str) -> Vec<u8> {
     let mut journal = Vec::new();
-    append(&mut journal, 0, 1, text.as_bytes());
+    append_to(draft, &mut journal, 0, 1, text.as_bytes());
     journal
 }
 
@@ -39,9 +48,14 @@ fn splice(start: u32, end: u32, text: &str) -> Vec<u8> {
 }
 
 fn append(journal: &mut Vec<u8>, kind: u8, sequence: u64, payload: &[u8]) {
+    append_to(DRAFT, journal, kind, sequence, payload);
+}
+
+fn append_to(draft: DraftId, journal: &mut Vec<u8>, kind: u8, sequence: u64, payload: &[u8]) {
     let start = journal.len();
     let previous = journal.last_chunk::<4>().copied().unwrap_or_default();
-    journal.extend(b"PD01");
+    journal.extend(b"PD02");
+    journal.extend(draft.0);
     journal.push(kind);
     journal.extend((payload.len() as u32).to_le_bytes());
     journal.extend(sequence.to_le_bytes());
@@ -54,31 +68,39 @@ fn append(journal: &mut Vec<u8>, kind: u8, sequence: u64, payload: &[u8]) {
 fn broken_checkpoint_never_recovers_as_empty() {
     let mut journal = checkpoint("note");
     for cut in 0..journal.len() {
-        assert!(matches!(recover(&journal[..cut], 1), Err(Stop::Torn)));
+        assert!(matches!(
+            recover(&journal[..cut], DRAFT, 1),
+            Err(Stop::Torn)
+        ));
     }
-    journal[21] ^= 1;
-    assert!(matches!(recover(&journal, 1), Err(Stop::Checksum)));
-    assert_eq!(recover(&checkpoint(""), 1).expect("empty draft").text, "");
+    journal[HEADER] ^= 1;
+    assert!(matches!(recover(&journal, DRAFT, 1), Err(Stop::Checksum)));
+    assert_eq!(
+        recover(&checkpoint(""), DRAFT, 1)
+            .expect("empty draft")
+            .text,
+        ""
+    );
 }
 
 #[test]
-fn never_skip_a_bad_record_or_accept_a_foreign_suffix() {
+fn never_skip_a_bad_record_or_a_different_predecessor() {
     let mut journal = checkpoint("a");
     let boundary = journal.len();
     append(&mut journal, 1, 2, &splice(1, 1, "b"));
     append(&mut journal, 1, 3, &splice(2, 2, "c"));
-    let limited = recover(&journal, 1).expect("checkpoint");
+    let limited = recover(&journal, DRAFT, 1).expect("checkpoint");
     assert_eq!(limited.stopped, Some(Stop::Budget));
     assert_eq!(limited.text, "a");
 
-    let mut foreign = checkpoint("x");
-    foreign.extend(&journal[boundary..]);
-    let prefix = recover(&foreign, 3).expect("other checkpoint");
+    let mut altered = checkpoint("x");
+    altered.extend(&journal[boundary..]);
+    let prefix = recover(&altered, DRAFT, 3).expect("other checkpoint");
     assert_eq!(prefix.stopped, Some(Stop::Disconnected));
     assert_eq!(prefix.text, "x");
 
-    journal[boundary + 21 + 8] ^= 1;
-    let prefix = recover(&journal, 3).expect("original checkpoint");
+    journal[boundary + HEADER + 8] ^= 1;
+    let prefix = recover(&journal, DRAFT, 3).expect("original checkpoint");
     assert_eq!(prefix.stopped, Some(Stop::Checksum));
     assert_eq!(prefix.text, "a");
 }
@@ -103,8 +125,51 @@ fn even_intact_records_need_valid_predecessor_coordinates_and_text() {
     ] {
         let mut journal = checkpoint("é");
         append(&mut journal, kind, sequence, &payload);
-        let prefix = recover(&journal, 2).expect("valid checkpoint");
+        let prefix = recover(&journal, DRAFT, 2).expect("valid checkpoint");
         assert_eq!(prefix.stopped, Some(reason));
         assert_eq!(prefix.text, "é");
     }
+}
+
+#[test]
+fn identical_empty_checkpoints_do_not_make_records_exchangeable() {
+    let mut ours = checkpoint("");
+    let mut theirs = checkpoint_of(OTHER, "");
+    let boundary = ours.len();
+    append(&mut ours, 1, 2, &splice(0, 0, "ours"));
+
+    // Even a record that names our checkpoint's CRC belongs to its own draft.
+    let mut linked = ours[..boundary].to_vec();
+    append_to(OTHER, &mut linked, 1, 2, &splice(0, 0, "theirs"));
+    append_to(OTHER, &mut theirs, 1, 2, &splice(0, 0, "theirs"));
+    let exchanged = [&ours[..boundary], &theirs[boundary..]].concat();
+    for journal in [linked, exchanged] {
+        let prefix = recover(&journal, DRAFT, 2).expect("our checkpoint");
+        assert_eq!(prefix.stopped, Some(Stop::OtherDraft));
+        assert_eq!(prefix.text, "");
+        assert_eq!(prefix.sequence, 1);
+        assert_eq!(prefix.verified_bytes, boundary);
+    }
+    assert_eq!(recover(&ours, DRAFT, 2).expect("ours").text, "ours");
+    assert_eq!(recover(&theirs, OTHER, 2).expect("theirs").text, "theirs");
+}
+
+#[test]
+fn exchanged_checkpoint_or_whole_draft_recovers_nothing() {
+    let mut ours = checkpoint("");
+    let theirs = checkpoint_of(OTHER, "");
+    let boundary = ours.len();
+    append(&mut ours, 1, 2, &splice(0, 0, "ours"));
+
+    let exchanged = [&theirs[..], &ours[boundary..]].concat();
+    for journal in [&exchanged, &theirs] {
+        assert!(matches!(recover(journal, DRAFT, 2), Err(Stop::OtherDraft)));
+    }
+}
+
+#[test]
+fn damaged_identity_is_not_reported_as_another_draft() {
+    let mut journal = checkpoint("note");
+    journal[4] ^= 1;
+    assert!(matches!(recover(&journal, DRAFT, 1), Err(Stop::Checksum)));
 }

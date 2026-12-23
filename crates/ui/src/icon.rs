@@ -1,19 +1,19 @@
 use super::Palette;
+use geometry::{IconWeight, Step};
 use gpui::{
-    App, Context, Div, IndentAdjustment, LineCap, LineFragment, LineJoin, PathBuilder, PathStyle,
-    Render, SharedString, Stateful, StrokeOptions, Window, canvas, div, point, prelude::*, px, rgb,
+    App, Context, Div, Hsla, IndentAdjustment, LineCap, LineFragment, LineJoin, PathBuilder,
+    PathStyle, Pixels, Point, Render, SharedString, Stateful, StrokeOptions, Window, canvas, div,
+    point, prelude::*, px, rgb,
 };
-use pell_design::CONTROL_HEIGHT;
+use pell_design::{
+    CONTROL_HEIGHT,
+    appearance::{ICON_SIZES, ICON_WEIGHT},
+};
 use std::ops::Range;
 
-#[derive(Clone, Copy)]
-pub(super) enum Icon {
-    New,
-    Note,
-    Source,
-    Undo,
-    Redo,
-}
+mod geometry;
+pub(super) use geometry::{IconSize, side};
+pub(super) use pell_views::icon::Icon;
 
 /// A control's tooltip.
 pub(super) struct Hint(pub Palette, pub SharedString);
@@ -146,93 +146,148 @@ pub(super) fn hint_face(p: Palette, lines: impl IntoIterator<Item = String>) -> 
         }))
 }
 
-impl Icon {
-    // The existing button owns focus, input and the accessible action name.
-    pub(super) fn decorate(
-        self,
-        button: Stateful<Div>,
-        p: Palette,
-        label: &'static str,
-        enabled: bool,
-    ) -> Stateful<Div> {
-        self.face(button, p, enabled)
-            .tooltip(move |_, cx| cx.new(|_| Hint(p, label.into())).into())
-    }
+/// Draw an icon at one of its own sizes. Nothing else in the kit draws icons.
+pub(super) fn icon(icon: Icon, size: IconSize, ink: u32) -> impl IntoElement + Styled {
+    element(icon, size, Some(rgb(ink).into()))
+}
 
-    /// Size the button and draw its glyph without adding any interaction.
-    pub(super) fn face(self, button: Stateful<Div>, p: Palette, enabled: bool) -> Stateful<Div> {
-        let side = if matches!(self, Self::New) { 20. } else { 18. };
-        let scale = side / 24.;
-        let glyph = canvas(
-            |_, _, _| (),
-            move |bounds, (), window, _| {
-                let at = |x: f32, y: f32| {
-                    let x = if matches!(self, Self::Redo) {
-                        24. - x
-                    } else {
-                        x
-                    };
-                    bounds.origin + point(px(x * scale), px(y * scale))
-                };
-                let mut path = PathBuilder::stroke(px(1.6 * scale)).with_style(PathStyle::Stroke(
-                    StrokeOptions {
-                        line_width: 1.6 * scale,
-                        line_cap: LineCap::Round,
-                        line_join: LineJoin::Round,
-                        ..Default::default()
-                    },
-                ));
-                match self {
-                    Self::New => {
-                        path.move_to(at(4., 12.));
-                        path.line_to(at(20., 12.));
-                        path.move_to(at(12., 4.));
-                        path.line_to(at(12., 20.));
-                    }
-                    Self::Note => {
-                        path.move_to(at(3., 21.));
-                        path.line_to(at(4., 16.));
-                        path.line_to(at(17., 3.));
-                        path.curve_to(at(19., 3.), at(18., 2.));
-                        path.line_to(at(21., 5.));
-                        path.curve_to(at(21., 7.), at(22., 6.));
-                        path.line_to(at(8., 20.));
-                        path.line_to(at(3., 21.));
-                        path.move_to(at(15., 5.));
-                        path.line_to(at(19., 9.));
-                    }
-                    Self::Source => {
-                        for (y, end) in [(5., 21.), (12., 21.), (19., 15.)] {
-                            path.move_to(at(3., y));
-                            path.line_to(at(end, y));
-                        }
-                    }
-                    Self::Undo | Self::Redo => {
-                        path.move_to(at(9., 5.));
-                        path.line_to(at(3., 11.));
-                        path.line_to(at(9., 17.));
-                        path.move_to(at(4., 11.));
-                        path.line_to(at(14., 11.));
-                        path.curve_to(at(21., 19.), at(21., 11.));
-                    }
-                }
-                let color = if !enabled {
-                    p.disabled
-                } else if matches!(self, Self::New) {
-                    p.accent
-                } else {
-                    p.ink
-                };
-                window.paint_path(path.build().expect("fixed control icon"), rgb(color));
-            },
-        )
-        .size(px(side));
-        button
-            .px_0()
-            .size(px(CONTROL_HEIGHT))
-            .flex_none()
-            .child(glyph)
+/// The same icon in the color of the text around it, which can change on hover.
+pub(super) fn text_icon(icon: Icon, size: IconSize) -> impl IntoElement + Styled {
+    element(icon, size, None)
+}
+
+fn element(icon: Icon, size: IconSize, ink: Option<Hsla>) -> impl IntoElement + Styled {
+    canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let ink = ink.unwrap_or_else(|| window.text_style().color);
+            // Only the corner moves to a whole device pixel. Rounding a line's
+            // width too would undo the balance between sizes and weights.
+            let origin = window.pixel_snap_point(bounds.origin);
+            let drawing = geometry::drawing(icon, size, IconWeight::new(ICON_WEIGHT));
+            for stroke in &drawing.strokes {
+                // One path for all lines of a width, so crossings stay even in
+                // translucent ink.
+                let style = PathStyle::Stroke(StrokeOptions {
+                    line_width: stroke.width,
+                    line_cap: LineCap::Round,
+                    line_join: LineJoin::Round,
+                    ..Default::default()
+                });
+                paint(
+                    PathBuilder::default().with_style(style),
+                    &stroke.steps,
+                    origin,
+                    ink,
+                    window,
+                );
+            }
+            if !drawing.filled.is_empty() {
+                paint(PathBuilder::fill(), &drawing.filled, origin, ink, window);
+            }
+        },
+    )
+    .size(px(side(icon, size)))
+    .flex_none()
+}
+
+fn paint(
+    mut path: PathBuilder,
+    steps: &[Step],
+    origin: Point<Pixels>,
+    ink: Hsla,
+    window: &mut Window,
+) {
+    let at = |to: geometry::Point| origin + point(px(to.x), px(to.y));
+    for step in steps {
+        match *step {
+            Step::Move(to) => path.move_to(at(to)),
+            Step::Line(to) => path.line_to(at(to)),
+            Step::Arc {
+                radius,
+                large,
+                clockwise,
+                to,
+            } => path.arc_to(
+                point(px(radius), px(radius)),
+                px(0.),
+                large,
+                clockwise,
+                at(to),
+            ),
+            Step::Curve { control, to } => path.curve_to(at(to), at(control)),
+            Step::Close => path.close(),
+        }
     }
+    window.paint_path(path.build().expect("fixed icon outline"), ink);
+}
+
+/// The width kept for the icon that leads a row or a labeled button.
+pub(super) const LEAD: f32 = ICON_SIZES[0];
+
+/// An icon centered in the leading space. Small controls stay smaller than the
+/// other icons there, so labels line up below each other.
+pub(super) fn lead(icon: Icon, ink: u32) -> Div {
+    lead_slot().child(self::icon(icon, lead_size(icon), ink))
+}
+
+pub(super) fn text_lead(icon: Icon) -> Div {
+    text_slot(Some(icon))
+}
+
+/// The leading space, kept even without an icon in it.
+pub(super) fn text_slot(icon: Option<Icon>) -> Div {
+    lead_slot().children(icon.map(|icon| text_icon(icon, lead_size(icon))))
+}
+
+fn lead_slot() -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(LEAD))
+}
+
+fn lead_size(icon: Icon) -> IconSize {
+    match icon {
+        Icon::Close | Icon::Dot | Icon::Attention => IconSize::Medium,
+        _ if geometry::is_control(icon) => IconSize::Large,
+        _ => IconSize::Small,
+    }
+}
+
+/// Make a square button that shows only an icon, with its label as a tooltip.
+/// The button already owns focus, input and the accessible name.
+pub(super) fn decorate(
+    icon: Icon,
+    button: Stateful<Div>,
+    p: Palette,
+    label: &'static str,
+    enabled: bool,
+) -> Stateful<Div> {
+    face(icon, button, p, enabled).tooltip(move |_, cx| cx.new(|_| Hint(p, label.into())).into())
+}
+
+/// Size the button and draw its icon without adding any interaction.
+pub(super) fn face(icon: Icon, button: Stateful<Div>, p: Palette, enabled: bool) -> Stateful<Div> {
+    let ink = if !enabled {
+        p.disabled
+    } else if icon == Icon::Plus {
+        p.accent
+    } else {
+        p.ink
+    };
+    let size = if geometry::is_control(icon) {
+        IconSize::Large
+    } else {
+        IconSize::Medium
+    };
+    button
+        .px_0()
+        .size(px(CONTROL_HEIGHT))
+        .flex_none()
+        .child(self::icon(icon, size, ink))
 }
 
 #[test]

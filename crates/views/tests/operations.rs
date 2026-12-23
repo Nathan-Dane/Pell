@@ -1,6 +1,7 @@
 mod support;
 
 use pell_views::{
+    icon::Icon,
     operations::{
         Continuation, Decision,
         FileCommand::{New, Open, SaveAs},
@@ -237,6 +238,8 @@ fn file_details_expose_saved_destination_and_modified_state() {
     let blank = Presenter::untitled();
     let draft = blank.file_details().expect("blank draft identity");
     assert_eq!(draft.state(), labels::DRAFT);
+    assert_eq!(draft.state_icon(), None);
+    assert_eq!(draft.identity.state_icon(false), Icon::File);
     assert_eq!(draft.destination_label(), labels::NO_DESTINATION);
 
     let mut p = note("original");
@@ -258,12 +261,17 @@ fn file_details_expose_saved_destination_and_modified_state() {
     assert_eq!(saved.destination_label(), path);
     assert_eq!(saved.origin().as_deref(), Some("folder"));
     assert_eq!(saved.state(), labels::CLEAN);
+    assert_eq!(saved.state_icon(), Some(Icon::Saved));
 
     p.insert_source(&p.source_input().expect("input"), None, "!")
         .expect("edit");
     let modified = p.file_details().expect("modified identity");
     assert_eq!(modified.destination_label(), path);
     assert_eq!(modified.state(), labels::UNSAVED_EDITS);
+    assert_eq!(modified.state_icon(), Some(Icon::FileMarked));
+    assert_eq!(modified.identity.state_icon(false), Icon::FileMarked);
+    // A change on disk needs attention first.
+    assert_eq!(modified.identity.state_icon(true), Icon::FileChanged);
     assert!(modified.identity.title.contains(labels::MODIFIED));
 }
 
@@ -678,6 +686,7 @@ fn reverse_reads_keep_only_the_selected_destination_and_generation() {
     assert_eq!(details.identity.name, "new");
     assert_eq!(details.destination_label(), "new");
     assert_eq!(details.state(), "Read-only");
+    assert_eq!(details.state_icon(), Some(Icon::Lock));
     assert!(!details.identity.modified);
     assert!(old.execute(FILES).finish(2, path, source).is_none());
     assert!(matches!(

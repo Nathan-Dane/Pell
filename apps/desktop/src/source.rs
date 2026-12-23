@@ -252,6 +252,25 @@ mod tests {
         fs::remove_file(path)
     }
 
+    /// Listed, tabbed and opened files take their icon from the name alone, so
+    /// a new extension in one place would otherwise miss the other.
+    #[test]
+    fn delimited_formats_and_the_table_icon_know_the_same_extensions() {
+        use pell_views::file_type::FileType;
+        let formats = [
+            pell_format_csv::DEFAULT.format,
+            pell_format_tsv::DEFAULT.format,
+        ];
+        let mut formats: Vec<&str> = formats
+            .iter()
+            .flat_map(|format| format.extensions.iter().copied())
+            .collect();
+        let mut table = FileType::Table.extensions().to_vec();
+        formats.sort_unstable();
+        table.sort_unstable();
+        assert_eq!(formats, table);
+    }
+
     #[test]
     fn misleading_tsv_extension_preserves_source_and_bytes() -> io::Result<()> {
         let path = std::env::temp_dir().join(format!("pell hint {}.tsv", std::process::id()));

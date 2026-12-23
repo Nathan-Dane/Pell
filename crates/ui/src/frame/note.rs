@@ -1,5 +1,9 @@
 use super::{Insets, passive_clearance};
-use crate::{ControlId, Host, Palette, heading};
+use crate::{
+    ControlId, Host, Palette,
+    controls::{self, Face},
+    heading,
+};
 use gpui::{
     Bounds, Context, Div, FontWeight, Pixels, ScrollHandle, Size, Stateful, Window, div,
     prelude::*, px, rgb,
@@ -83,18 +87,12 @@ impl Host {
                             .justify_center()
                             .size(px(16.))
                             .mt(px((NOTE_LINE_HEIGHT - 16.) / 2.))
-                            .text_size(px(12.))
-                            .line_height(px(14.))
                             .rounded(px(
                                 p.theme.shape.control_radius * (5. / pell_design::CONTROL_RADIUS)
                             ))
                             .border_1()
                             .border_color(rgb(p.accent))
-                            .when(done, |el| {
-                                el.bg(rgb(p.accent))
-                                    .text_color(rgb(p.on_accent))
-                                    .child(gpui::Text::new_inaccessible("✓".into()))
-                            }),
+                            .when(done, |el| el.bg(rgb(p.accent)).child(controls::check(p))),
                     )
                     .child(
                         div()
@@ -164,7 +162,7 @@ impl Host {
                         ));
                     }
                     page.child(
-                        self.tracked_button(p, item, None, cx)
+                        self.tracked_button(p, item, Face::Label, cx)
                             // Keep the checkbox flush with prose in every focus state.
                             .pl(px(TASK_FOCUS_GAP))
                             .ml(px(-2. - TASK_FOCUS_GAP))

@@ -5,8 +5,7 @@ use crate::{
     Host, Palette,
     controls::{self, MENU_LINE_HEIGHT},
     desktop::close_request,
-    files::glyph::Glyph,
-    icon::Hint,
+    icon::{Hint, Icon, LEAD, lead},
     modal,
     new_note::file_shortcut,
 };
@@ -24,12 +23,12 @@ use pell_views::{
         files::labels as text,
         sidebar::{EntryKind, Target as Entry},
     },
+    tool::Tool,
     window::browser::{Browser, Place},
 };
 
 /// The most items any of these menus has.
 pub(super) const MAX_ITEMS: usize = 3;
-const ICON: f32 = 16.;
 const CAPTION_SIZE: f32 = 12.;
 const CAPTION_LINE: f32 = CAPTION_SIZE * 1.42;
 /// Left of a caption, and right of it.
@@ -100,21 +99,26 @@ impl Item {
         match self {
             Self::Picked => "picked-place",
             Self::Current => "current-place",
-            Self::Open => text::OPEN_FOLDER,
-            Self::Browse => text::BROWSE_FOLDERS,
-            Self::Full => text::FULL_SIDEBAR,
-            Self::Restore => text::RESTORE_SIDEBAR,
             Self::Name => text::SORT_NAME,
-            Self::Enter => text::BROWSE_FOLDER,
+            Self::Open => Tool::OpenFolder.label(),
+            Self::Browse => Tool::BrowseFolders.label(),
+            Self::Full => Tool::FullSidebar.label(),
+            Self::Restore => Tool::RestoreSidebar.label(),
+            Self::Enter => Tool::BrowseFolder.label(),
         }
     }
 
-    fn glyph(self) -> Glyph {
+    /// A place has the icon of its folder instead.
+    fn icon(self) -> Option<Icon> {
         match self {
-            Self::Browse | Self::Enter | Self::Picked | Self::Current | Self::Open => Glyph::Folder,
-            Self::Full => Glyph::Widen,
-            Self::Restore => Glyph::Shrink,
-            Self::Name => Glyph::Check,
+            // The chosen order, not a command.
+            Self::Name => Some(Icon::Check),
+            Self::Picked | Self::Current => None,
+            Self::Open => Some(Tool::OpenFolder.icon()),
+            Self::Browse => Some(Tool::BrowseFolders.icon()),
+            Self::Full => Some(Tool::FullSidebar.icon()),
+            Self::Restore => Some(Tool::RestoreSidebar.icon()),
+            Self::Enter => Some(Tool::BrowseFolder.icon()),
         }
     }
 }
@@ -244,7 +248,7 @@ fn row_height(shared: f32) -> f32 {
 
 /// The room for a name beside its icon.
 fn name_width(menu: f32) -> f32 {
-    (menu - 2. * MENU_INSET - 3. * MENU_ROW_PADDING - ICON).max(0.)
+    (menu - 2. * MENU_INSET - 3. * MENU_ROW_PADDING - LEAD).max(0.)
 }
 
 /// The height of a place's row, which grows with the lines of its name.
@@ -787,7 +791,7 @@ impl Host {
                 Item::Name => row.role(Role::MenuItemRadio).aria_toggled(Toggled::True),
                 _ => row.role(Role::MenuItem),
             })
-            .child(item.glyph().element(ICON, p.ink))
+            .children(item.icon().map(|icon| lead(icon, p.ink)))
             .child(gpui::Text::new_inaccessible(item.label().into()));
         self.popup_action(row, item, slot, &focus, cx)
     }
@@ -811,6 +815,7 @@ impl Host {
             (controls::ButtonKind::Quiet, Toggled::False)
         };
         let ink = p.theme.menu_row(kind).foreground.rgb;
+        let icon = place.icon();
         let id = item.label();
         let name = SharedString::from(place.location.label);
         let path = SharedString::from(place.location.full_path);
@@ -822,7 +827,7 @@ impl Host {
             .aria_label(name)
             .aria_description(path)
             .tooltip(move |_, cx| cx.new(|_| Hint(p, hint.clone())).into())
-            .child(item.glyph().element(ICON, ink))
+            .child(lead(icon, ink))
             .child(lines);
         self.popup_action(row, item, slot, &focus, cx)
     }
@@ -851,9 +856,9 @@ mod tests {
 
     #[test]
     fn sorting_offers_the_picker_the_other_size_and_the_order() {
-        for (full, size, label, glyph) in [
-            (false, Item::Full, "Full sidebar", Glyph::Widen),
-            (true, Item::Restore, "Restore sidebar", Glyph::Shrink),
+        for (full, size, label, icon) in [
+            (false, Item::Full, "Full sidebar", Icon::SidebarFull),
+            (true, Item::Restore, "Restore sidebar", Icon::SidebarRestore),
         ] {
             let menu = Kind::Sort { full };
             // The rule and caption come between the actions and the order.
@@ -868,7 +873,7 @@ mod tests {
                 ]
             );
             assert_eq!(menu.items().count(), MAX_ITEMS);
-            assert_eq!((size.label(), size.glyph()), (label, glyph));
+            assert_eq!((size.label(), size.icon()), (label, Some(icon)));
         }
     }
 
@@ -1024,6 +1029,10 @@ mod tests {
                 .is_some_and(|place| place.current)
         );
         assert!(picked.place(Item::Current).is_none());
+        // A place shows its folder's state, not what an item does.
+        assert_eq!([Item::Picked, Item::Current].map(Item::icon), [None; 2]);
+        assert_eq!(Item::Open.label(), "Open folder…");
+        assert_eq!(Item::Open.icon(), Some(Icon::FolderBrowse));
 
         let inner = browser.row(0).expect("inner folder").target;
         assert!(browser.enter(&inner));

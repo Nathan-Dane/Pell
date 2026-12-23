@@ -11,6 +11,10 @@ Keep private studies, transcripts, local documents and credentials out of Git.
 - Keep input responsive. Bound expensive work and discard stale results.
 - Keep portable behavior independent of GPUI. Preserve keyboard access, IME,
   accessible names and localized strings when changing controls.
+- Never use a punch-out color in an icon. Make every gap, hole and cutout
+  real transparent geometry in the icon's own paths. This is permanent and
+  covers every icon, theme, state, size and weight. See the
+  [icon rule](docs/architecture.md#icons).
 - Add a focused regression case for behavior changes. Explain manual steps
   and results when native behavior needs real hardware.
 - For authorized PR updates, review the diff, commit and push before optional

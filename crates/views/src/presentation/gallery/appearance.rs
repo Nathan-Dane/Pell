@@ -1,5 +1,8 @@
 //! Portable state and controls for the gallery's appearance lab.
-use crate::presentation::{Action, Control, State};
+use crate::{
+    presentation::{Action, Control, State},
+    tool::Tool,
+};
 
 mod labels {
     pub(super) use super::super::en::{DARK, LIGHT};
@@ -114,14 +117,17 @@ impl Lab {
         Appearance {
             profile,
             revision: self.revision,
-            schemes: choices(
-                labels::COLOR_SCHEME,
-                profile.dark,
-                Change::Dark,
-                [
-                    ("light", labels::LIGHT, false),
-                    ("dark", labels::DARK, true),
-                ],
+            schemes: with_tools(
+                [Tool::Light, Tool::Dark],
+                choices(
+                    labels::COLOR_SCHEME,
+                    profile.dark,
+                    Change::Dark,
+                    [
+                        ("light", labels::LIGHT, false),
+                        ("dark", labels::DARK, true),
+                    ],
+                ),
             ),
             borders: choices(
                 labels::BORDERS,
@@ -161,6 +167,13 @@ impl Lab {
             ),
         }
     }
+}
+
+fn with_tools<const N: usize>(tools: [Tool; N], mut group: Group<N>) -> Group<N> {
+    for (control, tool) in group.controls.iter_mut().zip(tools) {
+        control.tool = Some(tool);
+    }
+    group
 }
 
 fn choices<T: PartialEq, const N: usize>(

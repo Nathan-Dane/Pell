@@ -415,6 +415,14 @@ Run `cargo run --locked -p pell-gallery` with an optional argument after
 | `--review` | Review a proposed edit and try its decisions. |
 | `--workspace` | Explore synthetic documents, library and search states. |
 
+For an icon change, view each changed icon and weight over light, dark, accent
+and mixed backgrounds, including a selected row and text behind a translucent
+surface. The background should show through every gap, with no patch or halo.
+Check 100, 125, 150 and 200% scale where you can. Then run
+`cargo test --locked -p pell-ui --lib icon`. If an approved shape, tool or file
+type changed, run it once with `PELL_WRITE_ICONS=1` and commit
+[the shared file](tools/icons/icons.json) with the change.
+
 For a native change, record the OS, scale, input method, expected behavior
 and what you actually observed. Distinguish keyboard tests, accessibility
 tree inspection and screen reader speech.

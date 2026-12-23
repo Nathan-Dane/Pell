@@ -1,17 +1,22 @@
 //! Document overview, a menu page that lists the headings of the active note.
 //! The status keeps focus until the scan settles, then hands it to a row.
 use super::{
-    Action, Menu, Page,
+    Action, Entry, Menu, MenuRow, Page,
     outline::{self, Gap, Located},
     tab_list::{Extent, list_height},
     text,
 };
-use crate::{ButtonKind, Host, Palette, button, controls, modal};
+use crate::{
+    ButtonKind, Host, Palette, button, controls,
+    icon::{Icon, lead},
+    modal,
+};
 use gpui::{
     AnyElement, Context, Div, FocusHandle, KeyDownEvent, Pixels, Role, ScrollStrategy, Size,
     Stateful, UniformListScrollHandle, Window, canvas, div, prelude::*, px, uniform_list,
 };
 use pell_design::CONTROL_HEIGHT;
+use pell_views::tool::Tool;
 use std::ops::Range;
 
 /// Extra space before a heading for each level below the second.
@@ -26,6 +31,13 @@ enum State {
         focus: Vec<FocusHandle>,
     },
     Missing(Gap),
+}
+
+impl State {
+    /// The icon before the status. Only a running scan has one.
+    fn icon(&self) -> Option<Icon> {
+        matches!(self, Self::Scanning).then_some(Icon::Loading)
+    }
 }
 
 pub(super) struct Overview {
@@ -212,17 +224,20 @@ impl Host {
             },
             Err(gap) => {
                 if gap == Gap::Busy {
-                    let retry = Action::Page(Page::Overview);
-                    menu.rows
-                        .insert(0, (text::TRY_AGAIN.into(), retry, target()));
+                    let retry = MenuRow {
+                        entry: Entry::Tool(Tool::TryAgain),
+                        action: Action::Page(Page::Overview),
+                        focus: target(),
+                    };
+                    menu.rows.insert(0, retry);
                 }
                 State::Missing(gap)
             }
         };
         // Leave focus alone if someone already moved to a link.
         if overview.status.is_focused(window) {
-            let first = overview.rows().first().unwrap_or(&menu.rows[0].2).clone();
-            window.focus(&first, cx);
+            let first = overview.rows().first().unwrap_or(&menu.rows[0].focus);
+            window.focus(&first.clone(), cx);
         }
         cx.notify();
     }
@@ -274,7 +289,7 @@ impl Host {
             return;
         };
         let rows = overview.rows();
-        let links = menu.rows.iter().map(|row| &row.2);
+        let links = menu.rows.iter().map(|row| &row.focus);
         let at = rows
             .iter()
             .chain(links)
@@ -298,7 +313,7 @@ impl Host {
                 .scroll_to_item(next, ScrollStrategy::Nearest);
             focus
         } else {
-            &menu.rows[next - rows.len()].2
+            &menu.rows[next - rows.len()].focus
         };
         let focus = focus.clone();
         self.tab_navigation = true;
@@ -383,11 +398,13 @@ impl Host {
             .flex()
             .flex_none()
             .items_center()
+            .gap(px(controls::LABEL_GAP))
             .w_full()
             .min_h(px(CONTROL_HEIGHT))
             .px(px(crate::BUTTON_PADDING + 2.))
             .text_size(px(pell_design::LABEL_SIZE))
             .text_color(gpui::rgb(p.quiet))
+            .children(overview.state.icon().map(|icon| lead(icon, p.quiet)))
             .child(gpui::Text::new_inaccessible(message.into()));
         let kind = ButtonKind::Quiet;
         controls::keyboard_cue(status, self.tab_navigation, p, kind, &overview.status)
@@ -453,6 +470,14 @@ mod tests {
         assert_ne!(link_slot(0, 2), link_slot(1, 2));
         for slot in [link_slot(0, 1), link_slot(0, 2)] {
             assert!(slot >= outline::LIMITS.max_headings);
+        }
+    }
+
+    #[test]
+    fn only_a_running_scan_looks_busy() {
+        assert_eq!(State::Scanning.icon(), Some(Icon::Loading));
+        for gap in [Gap::NoSource, Gap::Busy] {
+            assert_eq!(State::Missing(gap).icon(), None);
         }
     }
 

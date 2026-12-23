@@ -36,11 +36,10 @@ mod viewport;
 #[cfg(windows)]
 use controls::is_button_space;
 use controls::{
-    BUTTON_GAP, BUTTON_PADDING, ButtonKind, button, clear_focus_cues, control, control_face,
+    BUTTON_GAP, BUTTON_PADDING, ButtonKind, Face, button, clear_focus_cues, control, control_face,
     is_traversal, pointer_focus, repeated_activation,
 };
 use gpui::{Context, Div, FocusHandle, Render, Role, Stateful, Window, div, prelude::*, px, rgb};
-use icon::Icon;
 use pell_design::appearance::{ColorScheme, Theme};
 use pell_views::{
     presentation::{Content, Control, Inspection, Intent, Presentation, Presenter},
@@ -740,7 +739,7 @@ impl Host {
         &mut self,
         p: Palette,
         mut item: Control,
-        icon: Option<Icon>,
+        shown: Face,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let blocked = match item.activation {
@@ -749,18 +748,18 @@ impl Host {
         };
         if blocked {
             let enabled = item.activation.take().is_some();
-            if let Some(icon) = icon {
+            if let Some(tool) = item.tool.filter(|_| shown == Face::Icon) {
                 let face = button(false, cx, p, item.id, item.label, ButtonKind::Disabled);
-                return icon.decorate(face, p, item.label, enabled);
+                return icon::decorate(tool.icon(), face, p, item.label, enabled);
             }
         }
         let id = item.id;
         let activation = item.activation;
-        let kind = controls::control_kind(&item, icon);
+        let kind = controls::control_kind(&item, shown);
         let tab_navigation = self.tab_navigation;
         // The contour-free checkbox row keeps its edge cue clear of the glyph.
         let edge_focus = kind == ButtonKind::Checkbox;
-        control_face(tab_navigation && edge_focus, p, item, icon, cx).when_some(
+        control_face(tab_navigation && edge_focus, p, item, shown, cx).when_some(
             activation,
             |button, intent| {
                 let focus = self.button_focus(id, cx);

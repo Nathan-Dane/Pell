@@ -1,15 +1,18 @@
 //! Files scopes and the temporary menus for synthetic workspace documents.
 
-use super::{
-    Action, Destination, DocumentId, Key, PanelMode, Scene, Workspace, glyph::Glyph, library,
+use super::{Action, Destination, DocumentId, Key, PanelMode, Scene, Workspace, library};
+use crate::{
+    ButtonKind, Host, controls,
+    field::TextField,
+    icon::{LEAD, text_lead},
+    modal, surfaces,
 };
-use crate::{ButtonKind, Host, controls, field::TextField, modal, surfaces};
 use gpui::{
     Context, Div, Entity, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point,
     Role, ScrollHandle, Stateful, Window, canvas, div, point, prelude::*, px,
 };
 use library::{Command, Effect, OpenRequest, OpenResult, Section, Target, en};
-use pell_views::presentation::field::Field;
+use pell_views::{presentation::field::Field, tool::Tool};
 use std::{cell::Cell, rc::Rc, sync::Arc, time::Duration};
 
 #[derive(Clone)]
@@ -565,15 +568,6 @@ impl Host {
     }
 }
 
-fn context_glyph(key: Key) -> Glyph {
-    match key {
-        Key::Context(Command::Open) => Glyph::Folder,
-        Key::Context(Command::TogglePin) => Glyph::Ribbon,
-        Key::Context(Command::FileOptions) => Glyph::Note,
-        _ => Glyph::Close,
-    }
-}
-
 fn menu_text_height(
     window: &Window,
     text: &str,
@@ -801,9 +795,9 @@ impl Scene<'_, '_> {
                 menu_text_height(window, line, label_width, px(16.), 12., FontWeight::NORMAL)
             })
             .sum::<Pixels>();
-        let action_height = |label, glyph| {
-            let width =
-                (label_width - glyph - px(pell_design::appearance::MENU_ROW_PADDING)).max(px(1.));
+        let action_height = |label| {
+            let width = (label_width - px(LEAD) - px(pell_design::appearance::MENU_ROW_PADDING))
+                .max(px(1.));
             style.row_height.max(
                 menu_text_height(
                     window,
@@ -817,14 +811,12 @@ impl Scene<'_, '_> {
         };
         let rule = px(pell_design::appearance::MENU_GROUP_GAP);
         let actions = if file {
-            rule + action_height(en::CLOSE, px(10.))
+            rule + action_height(en::CLOSE)
         } else {
             menu.items
                 .iter()
                 .map(|item| match item {
-                    library::MenuItem::Action { label, command } => {
-                        action_height(label, px(context_glyph(Key::Context(*command)).size()))
-                    }
+                    library::MenuItem::Action { label, .. } => action_height(label),
                     library::MenuItem::Rule => rule,
                 })
                 .sum()
@@ -851,7 +843,7 @@ impl Scene<'_, '_> {
             .max(edge)
             .min((viewport.width - edge - width).max(edge));
         let y = menu_top(anchor.y, invoker_top, top, bottom, clearance);
-        let row = |key, label: &'static str, command| {
+        let row = |key, tool: Tool, label: &'static str, command| {
             self.action(
                 controls::styled_menu_row(
                     self.keyboard,
@@ -863,7 +855,7 @@ impl Scene<'_, '_> {
                     &self.scene.focus[&key],
                 )
                 .role(Role::MenuItem)
-                .child(context_glyph(key).element())
+                .child(text_lead(tool.icon()))
                 .child(
                     div()
                         .min_w_0()
@@ -921,14 +913,20 @@ impl Scene<'_, '_> {
         let card = if file {
             card.child(modal::menu_rule(self.p)).child(row(
                 Key::FileClose,
+                Tool::CloseTab,
                 en::CLOSE,
                 FilesCommand::Close,
             ))
         } else {
             card.children(menu.items.iter().map(|item| {
                 match item {
-                    library::MenuItem::Action { label, command } => row(
+                    library::MenuItem::Action {
+                        label,
+                        tool,
+                        command,
+                    } => row(
                         Key::Context(*command),
+                        *tool,
                         label,
                         FilesCommand::Run(menu.target.clone(), *command),
                     )

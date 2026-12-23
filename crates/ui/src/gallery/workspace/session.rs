@@ -1,10 +1,15 @@
 use super::{
-    Action, FilesCommand, FindControl, Key, PanelMode, Scene, Workspace, docs, glyph::Glyph, large,
-    library::en, reading,
+    Action, FilesCommand, FindControl, Key, PanelMode, Scene, Workspace, docs, large, library::en,
+    reading, strip::document_icon,
 };
-use crate::{ButtonKind, controls, modal, surfaces};
+use crate::{
+    ButtonKind, controls,
+    icon::{Icon, IconSize, text_icon, text_lead, text_slot},
+    modal, surfaces,
+};
 use gpui::{Div, FontWeight, Pixels, Role, Stateful, Window, div, prelude::*, px};
 use pell_design::appearance::{MENU_GROUP_GAP, SurfaceRole};
+use pell_views::tool::Tool;
 
 const WARNING_HEIGHT: f32 = 44.;
 const WARNING_GAP: f32 = 6.;
@@ -122,7 +127,7 @@ impl Scene<'_, '_> {
         .w(px(26.))
         .min_w(px(26.))
         .px_0()
-        .child(Glyph::Chevron.element())
+        .child(text_icon(Icon::ChevronDown, IconSize::Medium))
     }
 
     pub(super) fn sample_footer(
@@ -261,7 +266,15 @@ impl Scene<'_, '_> {
             matches!(key, Key::ReadingCommand(reading::Control::Wrap)),
             |row| row.aria_selected(selected),
         );
-        self.action(row.child(label), key, action)
+        // Sample controls have no icon. They keep its space so labels line up.
+        let tool = match key {
+            Key::ReadingCommand(control) => control.tool(),
+            _ => None,
+        };
+        let row = row
+            .child(text_slot(tool.map(Tool::icon)))
+            .child(div().min_w_0().flex_1().child(label));
+        self.action(row, key, action)
     }
 
     fn checkpoint_warning(&self, warning: docs::CheckpointWarning) -> Stateful<Div> {
@@ -297,6 +310,7 @@ impl Scene<'_, '_> {
                     Action::Checkpoint(warning.retry),
                 )
                 .flex_none()
+                .child(text_lead(Tool::Retry.icon()))
                 .child(warning.retry_label),
             )
     }
@@ -330,7 +344,7 @@ impl Scene<'_, '_> {
                     .items_center()
                     .gap_2()
                     .p_3()
-                    .child(Glyph::document(row.id).element())
+                    .child(document_icon(row))
                     .child(
                         div()
                             .min_w_0()
@@ -355,7 +369,7 @@ impl Scene<'_, '_> {
             )
             .min_h(px(32.))
             .px_3()
-            .child(Glyph::Trash.element())
+            .child(text_lead(Tool::Discard.icon()))
             .child(confirmation.discard_label);
         let root = div()
             .id("workspace-decision-overlay")
@@ -392,7 +406,7 @@ impl Scene<'_, '_> {
                                 None,
                                 div()
                                     .text_color(surfaces::color(self.p.theme.warning()))
-                                    .child(Glyph::Leave.element()),
+                                    .child(text_icon(Icon::Leave, IconSize::Large)),
                             ))
                             .child(body)
                             .child(decision::footer(

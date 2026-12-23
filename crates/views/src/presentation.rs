@@ -18,6 +18,7 @@ mod viewport;
 pub use super::en::UNAVAILABLE;
 pub use super::source::{Affinity, Anchor, CommandError, Direction, Selection, Viewport, Zoom};
 use super::{EditIntent, SAMPLE, en, task_marker};
+use crate::{file_type::FileType, icon::Icon, tool::Tool};
 pub use clipboard::{ClipboardCommand, ClipboardReply, ClipboardRequest};
 pub use close::{CloseAnswer, CloseRequest};
 pub use document_facts::FactGroup;
@@ -88,6 +89,8 @@ pub enum State {
 pub struct Control {
     pub id: (&'static str, usize),
     pub label: &'static str,
+    /// What the control stands for, when Pell has an icon for it.
+    pub tool: Option<Tool>,
     pub state: State,
     pub activation: Option<Intent>,
 }
@@ -97,9 +100,16 @@ impl Control {
         Self {
             id: (id, 0),
             label,
+            tool: None,
             state,
             activation: action.map(Intent),
         }
+    }
+
+    fn tool(id: &'static str, tool: Tool, action: Option<Action>) -> Self {
+        let mut control = Self::new(id, tool.label(), State::Normal, action);
+        control.tool = Some(tool);
+        control
     }
 }
 
@@ -107,6 +117,24 @@ pub struct NoteIdentity {
     pub name: String,
     pub title: String,
     pub modified: bool,
+}
+
+impl NoteIdentity {
+    /// The File button's icon. It shows the file's state, which each shape
+    /// tells apart without color. Lists and headings show its type instead.
+    pub fn state_icon(&self, changed_on_disk: bool) -> Icon {
+        if changed_on_disk {
+            Icon::FileChanged
+        } else if self.modified {
+            Icon::FileMarked
+        } else {
+            Icon::File
+        }
+    }
+
+    pub fn file_type(&self) -> FileType {
+        FileType::of(&self.name)
+    }
 }
 
 pub struct Presentation {
@@ -148,9 +176,9 @@ pub enum Content {
 impl Presentation {
     /// The other representation, retaining its original identity and availability.
     pub fn view_destination(&self) -> Option<Control> {
-        let label = match self.content {
-            Content::Note { .. } => en::VIEW_SOURCE,
-            Content::Source { .. } => en::VIEW_NOTE,
+        let tool = match self.content {
+            Content::Note { .. } => Tool::ViewSource,
+            Content::Source { .. } => Tool::ViewNote,
             Content::Gallery { .. } => return None,
         };
         let mode = self
@@ -159,7 +187,8 @@ impl Presentation {
             .find(|mode| matches!(mode.state, State::Selected(false)))?;
         Some(Control {
             id: mode.id,
-            label,
+            label: tool.label(),
+            tool: Some(tool),
             activation: mode.activation,
             state: State::Normal,
         })
@@ -273,23 +302,21 @@ impl Presenter {
                     Vec::new()
                 };
                 let target = editor.edit_target();
-                let history = |id, label, command| {
+                let history = |id, tool, command| {
                     let action = Action::Edit(target, EditIntent::History(command));
-                    Control::new(
+                    Control::tool(
                         id,
-                        label,
-                        State::Normal,
+                        tool,
                         self.accepts_document_intent(Intent(action))
                             .then_some(action),
                     )
                 };
-                let redo = history("redo", en::REDO, HistoryCommand::Redo);
+                let redo = history("redo", Tool::Redo, HistoryCommand::Redo);
                 let status = editor.status(available);
                 Presentation {
-                    new_note: Some(Control::new(
+                    new_note: Some(Control::tool(
                         "new-note",
-                        en::NEW,
-                        State::Normal,
+                        Tool::Start,
                         Some(Action::New(editor.view_target())),
                     )),
                     identity: self.file_identity(),
@@ -305,7 +332,7 @@ impl Presenter {
                         },
                     ),
                     modes,
-                    undo: history("undo", en::UNDO, HistoryCommand::Undo),
+                    undo: history("undo", Tool::Undo, HistoryCommand::Undo),
                     content: if editor.pane.in_source() {
                         Content::Source { redo, status }
                     } else {
@@ -336,6 +363,7 @@ fn lines(text: &str, target: editor::EditTarget) -> Vec<Line> {
                 Some(Line::Task(Control {
                     id: ("task", i),
                     label,
+                    tool: None,
                     state: State::Checked(marker.is_some_and(|(_, checked)| checked)),
                     activation: marker
                         .map(|_| Intent(Action::Edit(target, EditIntent::Toggle(label)))),

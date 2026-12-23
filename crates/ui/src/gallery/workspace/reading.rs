@@ -6,6 +6,7 @@ use gpui::{
     point, prelude::*, px, rgb,
 };
 use pell_design::appearance::HighlightTone;
+use pell_views::tool::Tool;
 use std::{
     cell::{Cell, RefCell},
     ops::Range,
@@ -33,6 +34,18 @@ impl Control {
         Self::ZoomOut,
         Self::ResetZoom,
     ];
+
+    /// Changes that only exist to fill the sample have no icon.
+    pub(super) fn tool(self) -> Option<Tool> {
+        match self {
+            Self::Undo => Some(Tool::Undo),
+            Self::Wrap => Some(Tool::WrapLines),
+            Self::ZoomIn => Some(Tool::ZoomIn),
+            Self::ZoomOut => Some(Tool::ZoomOut),
+            Self::ResetZoom => Some(Tool::ResetZoom),
+            Self::Edit | Self::SelectPassage => None,
+        }
+    }
 
     pub(super) fn project(self, search: &super::Search) -> Option<(&'static str, bool, Command)> {
         let view = search.view();

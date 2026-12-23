@@ -1,5 +1,6 @@
 use pell_actions::browse::{BrowseFiles, FixtureEntry, FixtureFolder};
 use pell_views::{
+    icon::Icon,
     operations::OpenId,
     presentation::sidebar::{BrowseError, EntryKind, FolderState, Move, Row, Target},
     window::browser::{Browser, PlaceTarget, Reply, Work},
@@ -460,6 +461,7 @@ fn failures_stay_beside_their_folder_and_keep_known_rows() {
     settle(&mut browser);
     let denied = Some(FolderState::Failed(BrowseError::Denied));
     assert_eq!(row(&browser, "Transport").state, denied);
+    assert_eq!(row(&browser, "Transport").icon(), Icon::FolderWarning);
     assert_eq!(browser.count(), 3);
 
     // A listing that breaks off shows what it read and never looks complete.
@@ -539,8 +541,9 @@ fn links_and_special_files_are_leaves_without_a_file() {
     );
     let mut browser = disk.browse();
     settle(&mut browser);
-    for label in ["loop", "socket"] {
+    for (label, icon) in [("loop", Icon::Link), ("socket", Icon::Unavailable)] {
         let target = target(&browser, label);
+        assert_eq!(row(&browser, label).icon(), icon);
         assert_eq!(row(&browser, label).expanded, None);
         assert!(!browser.toggle(&target));
         assert!(!browser.enter(&target));
@@ -577,7 +580,13 @@ fn the_filter_keeps_ancestors_and_restores_the_expansion() {
     settle(&mut browser);
     toggle(&mut browser, "Route");
     settle(&mut browser);
+    for label in ["Transport", "Route"] {
+        assert_eq!(row(&browser, label).icon(), Icon::FolderOpen);
+    }
     toggle(&mut browser, "Transport");
+    assert_eq!(labels(&browser), ["Huts.csv", "lake.md", "Transport"]);
+    assert_eq!(row(&browser, "Transport").icon(), Icon::Folder);
+    assert_eq!(row(&browser, "Huts.csv").icon(), Icon::Table);
     let huts = target(&browser, "Huts.csv");
     assert!(browser.focus(&huts));
 
@@ -790,6 +799,11 @@ fn places_are_the_picked_folder_and_the_current_one_inside_it() {
 
     let (_, mut browser) = engadin();
     assert_eq!(places(&browser), "Engadin*");
+    let icons = |browser: &Browser| -> Vec<Icon> {
+        let places = browser.places();
+        places.iter().map(|place| place.icon()).collect()
+    };
+    assert_eq!(icons(&browser), [Icon::FolderOpen]);
     assert!(!browser.is_below_picked());
     enter(&mut browser, "Transport");
     assert_eq!(places(&browser), "Engadin, Transport*");
@@ -797,6 +811,7 @@ fn places_are_the_picked_folder_and_the_current_one_inside_it() {
     enter(&mut browser, "Route");
     let route = "Engadin, Route*";
     assert_eq!(places(&browser), route);
+    assert_eq!(icons(&browser), [Icon::Folder, Icon::FolderOpen]);
     assert!(browser.is_below_picked());
     let current = browser.places().remove(1).location;
     assert_eq!(Some(current), browser.location());

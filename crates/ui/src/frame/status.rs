@@ -1,8 +1,11 @@
-use super::{GROUP, HISTORY_WIDTH, Palette};
-use crate::surfaces;
+use super::{GROUP, HISTORY_WIDTH, Message, Palette};
+use crate::{
+    icon::{self, Icon, IconSize},
+    surfaces,
+};
 use gpui::{
-    Div, FontFeatures, FontWeight, PathBuilder, Pixels, Role, SharedString, Stateful, Styled,
-    TextRun, TextStyle, Window, canvas, div, point, prelude::*, px, rgb,
+    Div, FontFeatures, FontWeight, Pixels, Role, SharedString, Stateful, Styled, TextRun,
+    TextStyle, Window, div, prelude::*, px, rgb,
 };
 use pell_design::ISLAND_INSET;
 use pell_design::appearance::SurfaceRole;
@@ -16,7 +19,9 @@ const LABEL_SIZE: f32 = 12.;
 pub(super) const LINE_HEIGHT: f32 = 16.;
 const LABEL_GAP: f32 = 6.;
 const ROW_PAD: f32 = 6.;
-const SELECTION_GLYPH: f32 = 14.;
+const SELECTION_GLYPH: f32 = pell_design::appearance::CONTROL_ICON_SIZES[2];
+/// The room an icon takes beside the text it explains.
+const MARK: f32 = icon::LEAD + LABEL_GAP;
 const SEPARATOR: &str = "·";
 
 static TABULAR: LazyLock<FontFeatures> =
@@ -187,28 +192,40 @@ pub(crate) fn inspection_notice(
     heading: String,
     message: String,
     failed: bool,
-    tools: impl Iterator<Item = &'static str>,
+    // Each label, and whether it has an icon.
+    tools: impl Iterator<Item = (&'static str, bool)>,
 ) -> (LowerLayout, Div) {
     let style = window.text_style();
     let width_of =
         |text: &SharedString| label_width(window, text.clone(), style.to_run(text.len()));
     let tools_width = tools
         .enumerate()
-        .map(|(index, label)| {
+        .map(|(index, (label, icon))| {
             let label_width = text_width(
                 window,
                 label.into(),
                 style.to_run(label.len()),
                 pell_design::LABEL_SIZE,
             );
-            let button = (label_width + crate::controls::BUTTON_HORIZONTAL_INSET)
+            let icon = if icon {
+                crate::controls::LABEL_ICON
+            } else {
+                0.
+            };
+            let button = (label_width + icon + crate::controls::BUTTON_HORIZONTAL_INSET)
                 .max(pell_design::CONTROL_HEIGHT);
             button + if index == 0 { 0. } else { crate::BUTTON_GAP }
         })
         .sum::<f32>()
         + 2. * ISLAND_INSET;
     let labels: [SharedString; 2] = [heading.into(), message.into()];
-    let width = labels.iter().map(width_of).fold(0., f32::max);
+    let marks = [Some(Icon::Lock), failed.then_some(Icon::Warning)];
+    let room = marks.map(|mark| if mark.is_some() { MARK } else { 0. });
+    let width = labels
+        .iter()
+        .zip(room)
+        .map(|(text, mark)| width_of(text) + mark)
+        .fold(0., f32::max);
     let layout = inspection_notice_layout(
         pane_width,
         tools_width,
@@ -218,12 +235,13 @@ pub(crate) fn inspection_notice(
         |wrap_width, line_height| {
             labels
                 .iter()
-                .map(|text| {
+                .zip(room)
+                .map(|(text, mark)| {
                     label_height_at(
                         window,
                         text.clone(),
                         style.to_run(text.len()),
-                        wrap_width,
+                        (wrap_width - mark).max(1.),
                         line_height,
                     )
                 })
@@ -264,15 +282,24 @@ pub(crate) fn inspection_notice(
                         (message, if failed { p.danger } else { p.quiet }),
                     ]
                     .into_iter()
-                    .map(|(text, color)| {
+                    .zip(marks)
+                    .map(|((text, color), mark)| {
                         div()
                             .w_full()
                             .min_w_0()
                             .flex_none()
                             .flex()
-                            .flex_col()
+                            .justify_end()
+                            .gap(px(LABEL_GAP))
                             .text_color(rgb(color))
-                            .child(gpui::Text::new_inaccessible(text))
+                            .children(mark.map(icon::text_lead))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(gpui::Text::new_inaccessible(text)),
+                            )
                     }),
                 ),
         );
@@ -336,7 +363,7 @@ fn required_width(feedback: Option<f32>, notice: f32, separator: f32) -> f32 {
 pub(super) fn layout(
     window: &Window,
     p: Palette,
-    (feedback, notice): (Option<&'static str>, &'static str),
+    (feedback, notice): (Option<(&'static str, Icon)>, &'static str),
     attention: bool,
     metrics: StatusMetrics,
     StatusPane {
@@ -351,7 +378,9 @@ pub(super) fn layout(
     let scale = window.scale_factor();
     let mut style = window.text_style();
     style.font_features = TABULAR.clone();
-    let feedback = feedback.map(|text| {
+    // The icon belongs to what is new. A quiet note shows one for its notice.
+    let mark = feedback.map_or(Icon::Info, |(_, icon)| icon);
+    let feedback = feedback.map(|(text, _)| {
         let mut run = style.to_run(text.len());
         if attention {
             run.font.weight = FontWeight::MEDIUM;
@@ -377,10 +406,15 @@ pub(super) fn layout(
     let additions =
         metric_widths(window, &style, &document).map(|label| label + separator + 2. * LABEL_GAP);
     let metric_count = fit_metrics(required, additions, fits);
+    // Words come first. Without room for everything, the icon goes.
+    let marked =
+        metric_count == additions.len() && fits(required + additions.iter().sum::<f32>() + MARK);
 
     let (document_width, height) = if inline {
         (
-            required + additions[..metric_count].iter().sum::<f32>(),
+            required
+                + additions[..metric_count].iter().sum::<f32>()
+                + if marked { MARK } else { 0. },
             LINE_HEIGHT,
         )
     } else {
@@ -455,8 +489,14 @@ pub(super) fn layout(
     let Some(bounds) = layout.status else {
         return (layout, None);
     };
+    let marked = marked.then(|| icon::text_lead(mark));
+    let (feedback_mark, notice_mark) = if feedback.is_some() {
+        (marked, None)
+    } else {
+        (None, marked)
+    };
     let feedback = feedback.map(|(text, _)| {
-        div()
+        marked_text(feedback_mark, gpui::text!(id = "status", text))
             .id("editor-feedback")
             .when(attention && !sheet_open, |el| {
                 el.role(Role::Status).a11y_synthetic_children(|builder| {
@@ -465,10 +505,8 @@ pub(super) fn layout(
                         .set_live(gpui::accesskit::Live::Polite);
                 })
             })
-            .max_w_full()
             .when(attention, |el| el.font_weight(FontWeight::MEDIUM))
             .text_color(rgb(if attention { p.ink } else { quiet }))
-            .child(gpui::text!(id = "status", text))
     });
     let sep = || div().text_color(rgb(quiet)).child(SEPARATOR);
     let document = row(bounds.document, bounds.shell)
@@ -494,7 +532,7 @@ pub(super) fn layout(
         .when_some(feedback, |el, feedback| {
             el.child(feedback).when(inline, |el| el.child(sep()))
         })
-        .child(div().max_w_full().child(gpui::text!(id = "notice", notice)));
+        .child(marked_text(notice_mark, gpui::text!(id = "notice", notice)));
     let shell = layer
         .shell(p)
         .absolute()
@@ -523,7 +561,9 @@ pub(super) fn layout(
                         })
                         .when(fit.wrap, |row| row.flex_col().justify_center())
                         .pb(px(3.))
-                        .when(fit.glyph, |row| row.child(selection_glyph(p)))
+                        .when(fit.glyph, |row| {
+                            row.child(icon::icon(Icon::Selection, IconSize::Large, p.accent))
+                        })
                         .child(
                             div()
                                 .max_w_full()
@@ -571,6 +611,22 @@ fn place<E: Styled>(element: E, bounds: LowerBounds, shell: LowerBounds) -> E {
         .h(px(bounds.height))
 }
 
+/// Text in the status row, after its icon if there is room for one. Text in a
+/// flex row never gets narrower than its longest line, so it needs a block that
+/// can shrink. Otherwise a long message is cut off instead of wrapping.
+fn marked_text(mark: Option<Div>, text: impl IntoElement) -> Div {
+    let text = div().min_w_0().max_w_full().child(text);
+    match mark {
+        Some(mark) => div()
+            .max_w_full()
+            .flex()
+            .gap(px(LABEL_GAP))
+            .child(mark)
+            .child(text),
+        None => text,
+    }
+}
+
 fn row(bounds: LowerBounds, shell: LowerBounds) -> Div {
     // Clip to the inset row bounds to contain content inside the shell corners.
     place(div(), bounds, shell)
@@ -578,33 +634,9 @@ fn row(bounds: LowerBounds, shell: LowerBounds) -> Div {
         .px(px(ROW_PAD))
 }
 
-fn selection_glyph(p: Palette) -> Div {
-    div().size(px(SELECTION_GLYPH)).flex_none().child(
-        canvas(
-            |_, _, _| (),
-            move |bounds, (), window, _| {
-                let at = |x, y| bounds.origin + point(px(x), px(y));
-                let mut path = PathBuilder::stroke(px(1.));
-                for (x, y, dx, dy) in [
-                    (2.5, 2.5, 3., 3.),
-                    (11.5, 2.5, -3., 3.),
-                    (2.5, 11.5, 3., -3.),
-                    (11.5, 11.5, -3., -3.),
-                ] {
-                    path.move_to(at(x + dx, y));
-                    path.line_to(at(x, y));
-                    path.line_to(at(x, y + dy));
-                }
-                window.paint_path(path.build().expect("fixed selection glyph"), rgb(p.accent));
-            },
-        )
-        .size_full(),
-    )
-}
-
 /// The widest text in a file message, with a little room for rounding.
 pub(super) fn notice_room(pane_width: f32) -> f32 {
-    (pane_width - 2. * CLEAR - 2. * ROW_PAD - 3.).max(1.)
+    (pane_width - 2. * CLEAR - 2. * ROW_PAD - MARK - 3.).max(1.)
 }
 
 pub(super) fn notice_height(text: Pixels) -> Pixels {
@@ -630,57 +662,53 @@ fn notice_text(
 }
 
 /// Screen readers get the whole message, whatever fits on screen.
-fn notice_face(
-    p: Palette,
-    id: &'static str,
-    message: SharedString,
-    shown: SharedString,
-) -> Stateful<Div> {
+fn notice_face(p: Palette, message: Message, shown: SharedString) -> Stateful<Div> {
     status_shell(p)
-        .id(id)
+        .id(message.id)
         .px(px(ROW_PAD))
         .py(px(ROW_PAD))
         .text_size(px(LABEL_SIZE))
         .line_height(px(LINE_HEIGHT))
         .whitespace_normal()
         .role(Role::Status)
-        .aria_label(message)
+        .aria_label(message.text)
         .a11y_synthetic_children(|b| b.parent_node().set_live(gpui::accesskit::Live::Polite))
-        .child(gpui::Text::new_inaccessible(shown))
+        .flex()
+        .gap(px(LABEL_GAP))
+        .child(icon::text_lead(message.icon))
+        .child(div().min_w_0().child(gpui::Text::new_inaccessible(shown)))
 }
 
 /// A file message that fills the width of the surface listing it.
 pub(super) fn listed_notice(
     window: &Window,
     p: Palette,
-    id: &'static str,
-    message: SharedString,
+    message: Message,
     named: Option<&super::FileNotice>,
     width: f32,
 ) -> Stateful<Div> {
-    let room = (width - 2. * ROW_PAD - 3.).max(1.);
-    let shown = notice_text(window, &message, named, room);
-    notice_face(p, id, message, shown).flex_none().w_full()
+    let room = (width - 2. * ROW_PAD - MARK - 3.).max(1.);
+    let shown = notice_text(window, &message.text, named, room);
+    notice_face(p, message, shown).flex_none().w_full()
 }
 
 /// A file message over the document pane, and where it ends.
 pub(super) fn file_notice(
     window: &Window,
     p: Palette,
-    id: &'static str,
-    message: SharedString,
+    message: Message,
     named: Option<&super::FileNotice>,
     top: Pixels,
     pane_width: f32,
 ) -> (Pixels, Stateful<Div>) {
     let run = |text: &str| window.text_style().to_run(text.len());
-    let shown = notice_text(window, &message, named, notice_room(pane_width));
+    let shown = notice_text(window, &message.text, named, notice_room(pane_width));
     let available = (pane_width - 2. * CLEAR).max(1.);
     let width =
-        (label_width(window, shown.clone(), run(&shown)) + 2. * ROW_PAD + 3.).min(available);
-    let text_width = (width - 2. * ROW_PAD).max(1.);
+        (label_width(window, shown.clone(), run(&shown)) + MARK + 2. * ROW_PAD + 3.).min(available);
+    let text_width = (width - MARK - 2. * ROW_PAD).max(1.);
     let height = notice_height(label_height(window, shown.clone(), run(&shown), text_width));
-    let warning = notice_face(p, id, message, shown)
+    let warning = notice_face(p, message, shown)
         .absolute()
         .top(top)
         .right(px(CLEAR))
@@ -837,6 +865,43 @@ mod tests {
                 assert!(history.left + history.width + 10. <= status.shell.left);
             }
         }
+    }
+
+    #[test]
+    fn a_long_message_in_a_narrow_pane_can_use_more_than_one_line() {
+        use gpui::{Display, Length, NoopTextSystem, TextSystem, WindowTextSystem};
+        use std::sync::Arc;
+
+        let text = "Nothing inserted. The text contains an unsupported control character.";
+        let system =
+            WindowTextSystem::new(Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new()))));
+        let lines = |width: f32| {
+            let run = TextStyle::default().to_run(text.len());
+            let shaped = system
+                .shape_text(text.into(), px(LABEL_SIZE), &[run], Some(px(width)), None)
+                .expect("shaped message");
+            let line = px(LINE_HEIGHT);
+            shaped
+                .iter()
+                .map(|part| part.size(line).height)
+                .sum::<Pixels>()
+                / line
+        };
+        // Beside history in the narrowest pane, as next to docked Files.
+        let lane = lower(405., 405., None, true, false).status.expect("lane");
+        assert!(lines(lane.centered_width_limit - 2. * ROW_PAD) > 1.);
+        assert_eq!(lines(4000.), 1.);
+
+        // Such a message has no icon. Its block takes the width it is given.
+        let mut plain = marked_text(None, text);
+        assert_ne!(plain.style().display, Some(Display::Flex));
+        let zero = Some(Length::from(px(0.)));
+        assert_eq!(plain.style().min_size.width, zero);
+        let full = Some(Length::Definite(gpui::relative(1.)));
+        assert_eq!(plain.style().max_size.width, full);
+        let mut marked = marked_text(Some(icon::text_lead(Icon::Info)), text);
+        assert_eq!(marked.style().display, Some(Display::Flex));
+        assert_eq!(marked.style().max_size.width, full);
     }
 
     #[test]

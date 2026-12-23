@@ -1,5 +1,6 @@
 use super::{
     ButtonKind, Host, Palette, Screen, button,
+    icon::{Icon, IconSize, LEAD, icon, text_icon},
     modal::{
         decision::{self, DecisionLayout},
         filename::{self, Preview},
@@ -7,14 +8,15 @@ use super::{
     surfaces,
 };
 use gpui::{
-    Context, Div, FocusHandle, FontWeight, Hsla, PathBuilder, Pixels, Role, ScrollHandle, Stateful,
-    Window, canvas, div, point, prelude::*, px, rgb,
+    Context, Div, FocusHandle, FontWeight, Pixels, Role, ScrollHandle, Stateful, Window, div,
+    point, prelude::*, px, rgb,
 };
 use pell_design::appearance::SurfaceRole;
 use pell_views::operations::{
     Continuation, Decision, FileCommand, FileKind, FilePhase, FileScope, Transition,
 };
 use pell_views::presentation::{CloseAnswer, CloseRequest, files::labels};
+use pell_views::{file_type::FileType, tool::Tool};
 use std::{
     cell::{Cell, RefCell},
     path::PathBuf,
@@ -24,6 +26,7 @@ use std::{
 const DETAIL_LINE: f32 = 18.;
 const DETAIL_LINES: f32 = 3.;
 const FEEDBACK_SIZE: f32 = 13.;
+const FEEDBACK_GAP: f32 = 6.;
 
 fn leave_save_in_flight(phase: &FilePhase) -> bool {
     matches!(phase, FilePhase::Picking(_) | FilePhase::Working { .. })
@@ -78,28 +81,6 @@ pub(super) struct Dialog {
     wheel_remainder: Rc<Cell<f32>>,
     layout: DecisionLayout,
     preview: Rc<RefCell<Option<(Pixels, Preview)>>>,
-}
-
-fn glyph(size: f32, ink: Hsla, strokes: &'static [&'static [(f32, f32)]]) -> impl IntoElement {
-    canvas(
-        |_, _, _| (),
-        move |bounds, (), window, _| {
-            let scale = size / 24.;
-            let at = |(x, y)| bounds.origin + point(px(x * scale), px(y * scale));
-            let mut path = PathBuilder::stroke(px(1.6 * scale));
-            for stroke in strokes {
-                if let Some((&start, rest)) = stroke.split_first() {
-                    path.move_to(at(start));
-                    for &vertex in rest {
-                        path.line_to(at(vertex));
-                    }
-                }
-            }
-            window.paint_path(path.build().expect("fixed decision symbol"), ink);
-        },
-    )
-    .size(px(size))
-    .flex_none()
 }
 
 impl Host {
@@ -347,17 +328,7 @@ impl Host {
                 el.a11y_synthetic_children(|builder| builder.parent_node().set_disabled())
             })
             .when(kind == ButtonKind::Discard, |el| {
-                el.child(glyph(
-                    16.,
-                    surfaces::color(p.theme.control(kind).foreground),
-                    &[
-                        &[(3., 6.), (21., 6.)],
-                        &[(9., 6.), (9., 3.), (15., 3.), (15., 6.)],
-                        &[(5., 6.), (6., 20.), (18., 20.), (19., 6.)],
-                        &[(10., 10.), (10., 16.)],
-                        &[(14., 10.), (14., 16.)],
-                    ],
-                ))
+                el.child(text_icon(Tool::Discard.icon(), IconSize::Small))
             })
             .child(label);
             if busy {
@@ -480,15 +451,7 @@ impl Host {
                         title,
                         summary,
                         None,
-                        glyph(
-                            24.,
-                            surfaces::color(p.theme.warning()),
-                            &[
-                                &[(14., 4.), (5., 4.), (5., 20.), (14., 20.)],
-                                &[(11., 12.), (21., 12.)],
-                                &[(17., 8.), (21., 12.), (17., 16.)],
-                            ],
-                        ),
+                        icon(Icon::Leave, IconSize::Large, p.theme.warning().rgb),
                     ))
                     .child(
                         div()
@@ -502,7 +465,10 @@ impl Host {
                                     let visible = filename::fit_middle(
                                         &message,
                                         "",
-                                        dialog.layout.body_width(window, p) - 1.,
+                                        dialog.layout.body_width(window, p)
+                                            - LEAD
+                                            - FEEDBACK_GAP
+                                            - 1.,
                                         |text| {
                                             filename::measure_at(window, text, FEEDBACK_SIZE, false)
                                         },
@@ -520,6 +486,9 @@ impl Host {
                                                     gpui::accesskit::Live::Polite
                                                 });
                                             })
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(FEEDBACK_GAP))
                                             .overflow_hidden()
                                             .whitespace_nowrap()
                                             .text_size(px(FEEDBACK_SIZE))
@@ -529,6 +498,10 @@ impl Host {
                                             } else {
                                                 p.quiet
                                             }))
+                                            .child(text_icon(
+                                                if failed { Icon::Warning } else { Icon::Loading },
+                                                IconSize::Small,
+                                            ))
                                             .child(gpui::Text::new_inaccessible(visible.into())),
                                     )
                                 },
@@ -649,23 +622,7 @@ fn affected_item(p: Palette, dialog: &Dialog, details_overflow: bool) -> Statefu
         .items_center()
         .gap(px(10.))
         .p_3()
-        .child(glyph(
-            19.,
-            rgb(p.quiet).into(),
-            &[
-                &[
-                    (5., 21.),
-                    (5., 3.),
-                    (13., 3.),
-                    (19., 9.),
-                    (19., 21.),
-                    (5., 21.),
-                ],
-                &[(13., 3.), (13., 9.), (19., 9.)],
-                &[(8., 13.), (15., 13.)],
-                &[(8., 17.), (13., 17.)],
-            ],
-        ))
+        .child(icon(FileType::of(name).icon(), IconSize::Medium, p.quiet))
         .child(
             div()
                 .flex()

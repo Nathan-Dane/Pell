@@ -1,6 +1,7 @@
 //! File authority and saved baselines belong to the editing session.
 use super::{CloseRequest, Inspection, Model, NoteIdentity, Presenter, ReadError, Snapshot, en};
 pub use crate::en::file as labels;
+use crate::icon::Icon;
 use pell_actions::{Rejection, SavedText, TextSnapshot};
 use std::{
     path::{Path, PathBuf},
@@ -70,6 +71,19 @@ impl FileDetails<'_> {
             labels::DRAFT
         } else {
             labels::CLEAN
+        }
+    }
+
+    /// The icon beside [`Self::state`]. A draft has nothing to report yet.
+    pub fn state_icon(&self) -> Option<Icon> {
+        if self.read_only {
+            Some(Icon::Lock)
+        } else if self.disk_warning.is_some() {
+            Some(Icon::FileChanged)
+        } else if self.identity.modified {
+            Some(Icon::FileMarked)
+        } else {
+            self.destination.map(|_| Icon::Saved)
         }
     }
 

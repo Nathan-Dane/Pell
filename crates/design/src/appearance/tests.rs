@@ -178,7 +178,8 @@ fn default_geometry_matches_the_kit_scale() {
     );
     assert_eq!(SPACING, [2., 4., 6., 8., 12., 16., 20.]);
     assert_eq!(CONTROL_HEIGHTS, [24., 28., 32., 36.]);
-    assert_eq!(ICON_SIZES, [16., 18.]);
+    assert_eq!(ICON_SIZES, [16., 18., 24.]);
+    assert_eq!(CONTROL_ICON_SIZES, [10., 12., 14.]);
     assert_eq!(
         [
             type_size::DETAIL,

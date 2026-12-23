@@ -7,7 +7,9 @@ use crate::{
     Host, Palette, application,
     chrome::Chrome,
     field::{Event, TextField},
-    heading, modal, surfaces,
+    heading,
+    icon::{Icon, IconSize, text_icon},
+    modal, surfaces,
 };
 use actions::{Command, Control, Press};
 use gpui::{Context, Div, Entity, FontWeight, Role, Stateful, Window, div, prelude::*, px, rgb};
@@ -646,8 +648,7 @@ fn review_heading(page: Page, p: Palette) -> Div {
                 .justify_center()
                 .bg(surfaces::color(accent.background))
                 .text_color(surfaces::color(accent.foreground))
-                .text_size(px(19.))
-                .child(gpui::Text::new_inaccessible("✎".into())),
+                .child(text_icon(Icon::Edit, IconSize::Large)),
         )
         .child(
             stack()

@@ -1,4 +1,4 @@
-use super::{Host, Icon, Palette, Screen};
+use super::{Host, Palette, Screen, controls::Face};
 use gpui::{Context, Div, KeyDownEvent, Stateful, Window, prelude::*};
 use pell_views::operations::{FileCommand, FileMenu, FileScope, FileTarget};
 use pell_views::presentation::{Control, Intent, Presenter, files::labels};
@@ -42,7 +42,7 @@ impl Host {
         {
             item.label = labels::START_WITH_SAVE;
         }
-        self.tracked_button(p, item, Some(Icon::New), cx)
+        self.tracked_button(p, item, Face::Icon, cx)
             .min_w(chrome.button)
             .w(chrome.button)
     }

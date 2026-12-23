@@ -1,6 +1,6 @@
 //! The window after its last tab closes. It offers New and Open, the file
 //! messages and nothing else. No document stands behind it.
-use super::{ButtonKind, ControlId, Host, Palette, application, button, files, modal};
+use super::{ButtonKind, ControlId, Host, Palette, application, button, icon::lead, modal};
 use gpui::{Context, Div, FocusHandle, Stateful, Window, div, prelude::*, px};
 use pell_design::{CONTROL_HEIGHT, placement::CLEAR};
 use pell_views::{operations::FileCommand, presentation::files::labels::EMPTY_WINDOW};
@@ -107,7 +107,7 @@ impl Host {
             let face = button(self.tab_navigation, cx, p, id, command.label(), kind)
                 .aria_keyshortcuts(command.accessible_shortcuts())
                 .w(px(BUTTON_WIDTH))
-                .child(files::command_icon(command, p.ink))
+                .child(lead(command.tool().icon(), p.ink))
                 .child(gpui::Text::new_inaccessible(command.label().into()));
             // The epoch retires a press or held key from the closed document.
             self.guarded_action(

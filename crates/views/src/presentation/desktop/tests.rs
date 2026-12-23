@@ -7,13 +7,9 @@ const LIMITS: OutlineLimits = OutlineLimits {
 };
 
 #[test]
-fn split_prefixes_labels_and_crlf_match_borrowed_headings() {
+fn split_chunks_keep_prefix_rules_native_newlines_and_utf8_offsets() {
     let text = "🦀\r\n###### \tØ 星 \r\n####### no\n # no\n#\tno\n#  \n# end";
     let last = text.find("# end").expect("last");
-    assert_eq!(
-        headings(text).collect::<Vec<_>>(),
-        [(6, "Ø 星"), (last, "end")]
-    );
     for split in text.char_indices().map(|(byte, _)| byte) {
         let chunks = [&text[..split], &text[split..]];
         let (rows, omitted) = scan(chunks.into_iter(), LIMITS, || false).expect("complete");

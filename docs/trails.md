@@ -40,9 +40,16 @@ history and viewport without accepting input meant for the previous tab.
    for Undo after a cancelled quit. The active item is optional. Run
    `cargo test -p pell-actions empty` for a workspace without one. The [desktop host](../crates/ui/src/desktop.rs)
    restores parked viewports and builds the header menus. Check active input retirement in [editor](../crates/ui/src/editor.rs).
-3. [Heading extraction](../crates/views/src/presentation/desktop.rs) returns
-   UTF-8 byte offsets. Check `outline_keeps_native_newlines_and_utf8_offsets`
-   in `pell-views`. Check [file operations](../crates/views/tests/operations.rs)
+3. For a missing or wrong heading, start at `scan` in
+   [heading extraction](../crates/views/src/presentation/desktop.rs), which finds
+   UTF-8 byte offsets, and run `cargo test -p pell-views --lib presentation::desktop`.
+   If Document overview keeps looking, lists old text or refuses a jump, follow
+   `Scans` and `Located` in [outline](../crates/ui/src/desktop/outline.rs) and run
+   `cargo test -p pell-ui --lib desktop::outline`. The
+   [overview page](../crates/ui/src/desktop/overview.rs) owns rows, keys and
+   focus. Use the `desktop::overview` filter for those, then follow the
+   manual steps in [Contributing](../CONTRIBUTING.md).
+   Check [file operations](../crates/views/tests/operations.rs)
    for pending Open decisions and [save lifecycle](../crates/views/tests/save_lifecycle.rs)
    for aliases of another tab. Follow `resolve_open` in
    [operations](../crates/views/src/operations.rs) through `Workspace::position`.

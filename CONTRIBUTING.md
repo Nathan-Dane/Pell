@@ -415,6 +415,9 @@ Run `cargo run --locked -p pell-gallery` with an optional argument after
 | `--review` | Review a proposed edit and try its decisions. |
 | `--workspace` | Explore synthetic documents, library and search states. |
 
+The Controls page ends with the Markdown icons at every size, at three weights and
+on four backgrounds. They are only there to look at.
+
 For an icon change, view each changed icon and weight over light, dark, accent
 and mixed backgrounds, including a selected row and text behind a translucent
 surface. The background should show through every gap, with no patch or halo.

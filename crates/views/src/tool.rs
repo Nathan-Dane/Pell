@@ -10,6 +10,7 @@ use crate::{
         gallery::en::{self as gallery, patterns as decision},
         gallery_documents as documents, gallery_find as find,
         gallery_library::en as library,
+        gallery_markdown as markdown,
     },
 };
 
@@ -107,6 +108,35 @@ tools! {
     SaveCopy => decision::SAVE_COPY, Copy;
     RestoreCopy => decision::RESTORE, Restore;
     Retry => decision::RETRY, Retry;
+    // Writing Markdown, which Pell has no controls for yet.
+    Heading => markdown::HEADING, Heading;
+    Bold => markdown::BOLD, Bold;
+    Italic => markdown::ITALIC, Italic;
+    Strike => markdown::STRIKE, Strike;
+    Highlight => markdown::HIGHLIGHT, Highlight;
+    Quote => markdown::QUOTE, Quote;
+    List => markdown::LIST, List;
+    Task => markdown::TASK, Task;
+    Link => markdown::LINK, Link;
+    Table => markdown::TABLE, Table;
+    Columns => markdown::COLUMNS, Columns;
+}
+
+impl Tool {
+    /// The tools for writing Markdown, in the order a toolbar shows them.
+    pub const MARKDOWN: [Self; 11] = [
+        Self::Heading,
+        Self::Bold,
+        Self::Italic,
+        Self::Strike,
+        Self::Highlight,
+        Self::Quote,
+        Self::List,
+        Self::Task,
+        Self::Link,
+        Self::Table,
+        Self::Columns,
+    ];
 }
 
 #[cfg(test)]
@@ -128,6 +158,19 @@ mod tests {
         assert_eq!(Tool::Open.icon(), Icon::OpenFile);
         assert_eq!(Tool::OpenFolder.icon(), Icon::FolderBrowse);
         assert_eq!(Tool::Files.icon(), Icon::Sidebar);
+    }
+
+    #[test]
+    fn markdown_tools_can_be_told_apart() {
+        for (index, tool) in Tool::MARKDOWN.into_iter().enumerate() {
+            for other in &Tool::MARKDOWN[..index] {
+                assert_ne!(tool.label(), other.label());
+                assert_ne!(tool.icon(), other.icon());
+            }
+        }
+        // These show the same things as they do beside files.
+        assert_eq!(Tool::Link.icon(), Icon::Link);
+        assert_eq!(Tool::Table.icon(), Icon::Table);
     }
 
     #[test]

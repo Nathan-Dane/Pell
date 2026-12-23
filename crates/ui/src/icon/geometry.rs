@@ -7,6 +7,7 @@ mod controls;
 mod decisions;
 mod documents;
 mod files;
+mod markdown;
 mod path;
 #[cfg(test)]
 mod tests;
@@ -67,6 +68,15 @@ fn master(icon: Icon) -> (Family, fn(&Grid) -> Drawing) {
         Icon::ZoomOut => (Symbol, files::zoom_out),
         Icon::ZoomReset => (Symbol, files::zoom_reset),
         Icon::Results => (Symbol, documents::results),
+        Icon::Heading => (Symbol, markdown::heading),
+        Icon::Bold => (Symbol, markdown::bold),
+        Icon::Italic => (Symbol, markdown::italic),
+        Icon::Strike => (Symbol, markdown::strike),
+        Icon::Highlight => (Symbol, markdown::highlight),
+        Icon::Quote => (Symbol, markdown::quote),
+        Icon::List => (Symbol, markdown::list),
+        Icon::Task => (Symbol, markdown::task),
+        Icon::Columns => (Symbol, markdown::columns),
         Icon::Actions => (Symbol, decisions::actions),
         Icon::Tabs => (Symbol, decisions::tabs),
         Icon::Recent => (Symbol, decisions::recent),

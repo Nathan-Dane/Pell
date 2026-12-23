@@ -470,6 +470,9 @@ See [performance review](performance.md) for measurement boundaries.
 3. For a new icon, add its name to [the list](../crates/views/src/icon.rs) and
    its drawing to `master`. The build fails until both exist. Follow
    [the icon rule](architecture.md#icons).
+4. Pell has no Markdown formatting controls yet. `Tool::MARKDOWN` names the tools
+   for them, and [the gallery](../crates/ui/src/gallery/markdown.rs) shows their
+   icons. Move their names out of the gallery with the first real control.
 
 Run `cargo test --locked -p pell-ui --lib icon`. If it says the shared file no
 longer matches, see [Contributing](../CONTRIBUTING.md#try-controls-in-isolation).

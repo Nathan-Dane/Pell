@@ -1,6 +1,6 @@
 //! Moving the header's tabs by keyboard and pointer. `WindowSessions` owns the
 //! order. This names the tabs involved, then keeps focus and reports the result.
-use super::{MAX_TAB, TAB_PADDING, TAB_TITLE_SIZE, tab_title};
+use super::{MAX_TAB, TAB_PADDING, TAB_TITLE_SIZE};
 use crate::{ButtonKind, Host, Palette, island, surfaces};
 use gpui::{
     App, Context, Div, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent,
@@ -321,8 +321,8 @@ impl Host {
         let tabs = self.shell_tabs();
         self.tabs.moved = tabs
             .iter()
-            .position(|tab| tab.id == id)
-            .map(|at| text::moved_tab(&tab_title(&tabs[at]), at + 1, tabs.len()).into());
+            .position(|face| face.tab.id == id)
+            .map(|at| text::moved_tab(&tabs[at].title, at + 1, tabs.len()).into());
         cx.notify();
     }
 

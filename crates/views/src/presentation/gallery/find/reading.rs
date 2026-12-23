@@ -1,7 +1,7 @@
 //! Portable reading state for the synthetic gallery workspace.
 
 use super::super::documents::{DocumentId, RecoveredId, Row};
-use super::{Document, Effect, Finder, Target, View, ViewportTarget};
+use super::{Document, Effect, Finder, Surface, Target, View, ViewportTarget};
 use crate::source::{Selection, Zoom};
 use std::sync::Arc;
 
@@ -12,6 +12,8 @@ pub struct State {
     sample: Option<EditSample>,
     edited: bool,
     anchor: usize,
+    /// When present, the edit spans from this byte to the saved anchor.
+    edit_start: Option<usize>,
     selection: Option<Selection>,
     zoom: Zoom,
 }
@@ -104,6 +106,7 @@ impl Finder {
         });
         let mut effect = Effect::default();
         self.reveal(saved.map_or(0, State::anchor), &mut effect);
+        self.edit_span = saved.and_then(|state| state.edit_start.map(|start| start..state.anchor));
         effect
     }
 
@@ -130,9 +133,9 @@ impl Finder {
         {
             return false;
         }
-        self.anchor = anchor;
         reading.selection = selection;
         reading.zoom = zoom;
+        self.record_position(anchor);
         true
     }
 
@@ -151,7 +154,8 @@ impl Finder {
         if !Arc::ptr_eq(&reading.revision.as_ref()?.0, &target.0) {
             return None;
         }
-        let (text, boundary) = match reading.sample? {
+        let sample = reading.sample?;
+        let (text, boundary) = match sample {
             EditSample::Harbor if !undo => {
                 let text = if reading.edited {
                     reading.base
@@ -175,27 +179,41 @@ impl Finder {
         };
         reading.revision = Some(RevisionTarget(Arc::new(())));
         reading.edited = !reading.edited;
+        // A Find edit remains the reveal target when the panels reflow.
+        let (anchor, span) = match sample {
+            EditSample::Harbor if self.surface != Surface::Closed => {
+                let word = if reading.edited { "gauge" } else { "marker" };
+                let start = text.rfind(word).expect("changed Harbor word");
+                let end = start + word.len();
+                (end, Some(start..end))
+            }
+            EditSample::Recovered(_) if !undo && self.surface != Surface::Closed => {
+                // The appended paragraph starts after the blank line.
+                (boundary + "\n\n".len(), None)
+            }
+            _ => (self.anchor.min(boundary), None),
+        };
         self.document.text = text;
         reading.selection = reading.selection.filter(|selection| {
             selection.anchor.byte <= boundary && selection.head.byte <= boundary
         });
         self.back = self.back.filter(|offset| *offset <= boundary);
-        self.origin = self.origin.map(|(anchor, back)| {
-            (
-                anchor.min(boundary),
-                back.filter(|offset| *offset <= boundary),
-            )
-        });
         self.target = Target(Arc::new(()));
         self.requery();
 
         let mut effect = Effect::default();
-        self.reveal(self.anchor.min(boundary), &mut effect);
+        self.reveal(anchor, &mut effect);
+        self.edit_span = span;
         Some(effect)
     }
 }
 
 impl View<'_> {
+    /// The word to keep visible at the current edit anchor, without highlighting it.
+    pub fn edit_span(&self) -> Option<std::ops::Range<usize>> {
+        self.0.edit_span.clone()
+    }
+
     pub fn reading_state(&self) -> State {
         let reading = self.0.reading.as_ref();
         State {
@@ -203,6 +221,7 @@ impl View<'_> {
             sample: reading.and_then(|reading| reading.sample),
             edited: reading.is_some_and(|reading| reading.edited),
             anchor: self.anchor(),
+            edit_start: self.0.edit_span.as_ref().map(|span| span.start),
             selection: reading.and_then(|reading| reading.selection),
             zoom: reading.map_or_else(Zoom::default, |reading| reading.zoom),
         }

@@ -6,6 +6,8 @@ use super::{
 };
 use crate::{file_type::FileType, window::Screen};
 use pell_actions::OpenId;
+/// Where a short label can be cut without splitting a visible character.
+pub use pell_navigation::grapheme::indices as graphemes;
 use std::{
     collections::HashMap,
     path::{Component, MAIN_SEPARATOR_STR, Path, PathBuf},
@@ -19,6 +21,7 @@ pub struct Tab {
     pub active: bool,
     pub modified: bool,
     name: String,
+    /// The nearest folder. A duplicate adds the outer ones it needs.
     parent: Option<String>,
     duplicate: bool,
 }
@@ -85,32 +88,47 @@ impl OpenState {
     }
 }
 
-/// Project open documents in their supplied order.
+/// Project open documents in their supplied order. Only duplicates look past
+/// their nearest folder.
 pub fn tabs<'a>(
     items: impl Iterator<Item = (OpenId, Option<FileDetails<'a>>)>,
     active: OpenId,
 ) -> Vec<Tab> {
+    let items: Vec<_> = items.collect();
     let mut tabs: Vec<_> = items
+        .iter()
         .map(|(id, details)| Tab {
-            id,
-            active: id == active,
+            id: *id,
+            active: *id == active,
             modified: details.as_ref().is_some_and(|d| d.identity.modified),
             parent: details.as_ref().and_then(FileDetails::origin),
-            name: details.map_or_else(|| labels::TITLE.into(), |d| d.identity.name),
+            name: details
+                .as_ref()
+                .map_or_else(|| labels::TITLE.into(), |d| d.identity.name.clone()),
             duplicate: false,
         })
         .collect();
-    let mut names = HashMap::<_, usize>::new();
-    for tab in &tabs {
-        *names.entry(tab.name.as_str()).or_default() += 1;
+    let mut names = HashMap::<_, Vec<usize>>::new();
+    for (index, tab) in tabs.iter().enumerate() {
+        names.entry(tab.name.as_str()).or_default().push(index);
     }
-    let duplicates: Vec<_> = tabs
-        .iter()
-        .map(|tab| names[tab.name.as_str()] > 1)
+    let duplicates: Vec<_> = names
+        .into_values()
+        .filter(|group| group.len() > 1)
         .collect();
-    drop(names);
-    for (tab, duplicate) in tabs.iter_mut().zip(duplicates) {
-        tab.duplicate = duplicate;
+    let mut folders = vec![Vec::new(); tabs.len()];
+    for group in duplicates {
+        for &index in &group {
+            tabs[index].duplicate = true;
+            let path = items[index].1.as_ref().and_then(FileDetails::path);
+            folders[index] = path.map(parent_folders).unwrap_or_default();
+        }
+        // Drafts and repeated paths keep the same title. The tab list numbers them.
+        tell_apart(&folders, group, |index, near, _| {
+            if !near.is_empty() {
+                tabs[index].parent = Some(join_folders(near));
+            }
+        });
     }
     tabs
 }
@@ -120,7 +138,8 @@ impl Tab {
         FileType::of(&self.name)
     }
 
-    /// The compact title. Its parent appears only when another tab shares the name.
+    /// The compact title. Its folder appears only when another tab shares the
+    /// name, with the outer folders that tell them apart.
     pub fn label(&self) -> String {
         self.compose(self.duplicate)
     }
@@ -398,10 +417,29 @@ fn parent_folders(path: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Add folders to tabs that share a name until their locations differ. Drafts
-/// and repeated paths have nothing more to add, so they show their position.
-fn locate(tabs: &mut [OpenTab], folders: &[Vec<String>], mut group: Vec<usize>) {
+/// Locate the rows that share a name. Drafts and repeated paths have nothing
+/// more to add, so they show their position.
+fn locate(tabs: &mut [OpenTab], folders: &[Vec<String>], group: Vec<usize>) {
     let shared = group.len() > 1;
+    tell_apart(folders, group, |index, near, repeated| {
+        let mut parts = Vec::new();
+        if !near.is_empty() {
+            parts.push(join_folders(near));
+        }
+        if shared && (repeated || near.is_empty()) {
+            parts.push(labels::tab_position(index + 1));
+        }
+        tabs[index].location = (!parts.is_empty()).then(|| parts.join(" · "));
+    });
+}
+
+/// Add outer folders to a group that shares a name until each differs. Report
+/// the folders each needs, and whether another still has the same ones.
+fn tell_apart(
+    folders: &[Vec<String>],
+    mut group: Vec<usize>,
+    mut found: impl FnMut(usize, &[String], bool),
+) {
     let mut depth = 1;
     while !group.is_empty() {
         let mut uses = HashMap::<&[String], usize>::new();
@@ -415,19 +453,17 @@ fn locate(tabs: &mut [OpenTab], folders: &[Vec<String>], mut group: Vec<usize>) 
             if repeated && !exhausted {
                 return true;
             }
-            let mut parts = Vec::new();
-            if !near.is_empty() {
-                let outermost_first: Vec<_> = near.iter().rev().map(String::as_str).collect();
-                parts.push(outermost_first.join(MAIN_SEPARATOR_STR));
-            }
-            if shared && (repeated || near.is_empty()) {
-                parts.push(labels::tab_position(index + 1));
-            }
-            tabs[index].location = (!parts.is_empty()).then(|| parts.join(" · "));
+            found(index, near, repeated);
             false
         });
         depth += 1;
     }
+}
+
+/// Nearest folders in reading order, from the outermost inwards.
+fn join_folders(near: &[String]) -> String {
+    let outermost_first: Vec<_> = near.iter().rev().map(String::as_str).collect();
+    outermost_first.join(MAIN_SEPARATOR_STR)
 }
 
 fn nearest(folders: &[String], depth: usize) -> &[String] {

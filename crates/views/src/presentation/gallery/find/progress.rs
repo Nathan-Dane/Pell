@@ -201,10 +201,6 @@ impl Example {
         Some(effect)
     }
 
-    pub fn restore_reading_origin(&mut self, effect: &mut Effect) {
-        self.finder.restore_reading_origin(effect);
-    }
-
     pub fn restart(&mut self) -> bool {
         if self.phase != Phase::Cancelled {
             return false;

@@ -642,6 +642,15 @@ fn each_workspace_document_searches_its_rendered_body() {
         let hit = finder.view().hits().next().expect("body match");
         assert_eq!(&row.body()[hit.range], first);
 
+        let headings = finder.view().outline().count();
+        assert_eq!(
+            headings,
+            match row.id {
+                DocumentId::Survey => 7,
+                DocumentId::HarborNotes | DocumentId::IslandNotes => 1,
+                _ => 0,
+            }
+        );
         let outline = finder.view().outline().next().map(|entry| entry.landmark);
         match row.id {
             DocumentId::HarborNotes | DocumentId::IslandNotes | DocumentId::Survey => {

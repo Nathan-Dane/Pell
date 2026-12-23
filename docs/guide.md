@@ -8,7 +8,10 @@ On macOS, the desktop window shows a faint tint of what's behind it. The same
 tint continues behind the window buttons. Text scrolling behind them fades as it
 gets close, so the buttons stay easy to see. macOS controls the blur strength.
 Turn on **Reduce transparency** or **Increase contrast** in Accessibility →
-Display to make the window opaque. Allow about a second for a change to appear.
+Display to make the window opaque. **Increase contrast** also draws solid
+outlines around fields, filled buttons, menus and floating surfaces. Allow about a
+second for a change to appear. Pell does not follow the contrast settings of
+Windows or Linux yet.
 In the editable text view, text and selections scrolling behind the tabs,
 history buttons and status can show as soft, blurred shapes. The labels stay
 sharp. Files does the same when it covers the text as a sheet or fills the
@@ -50,6 +53,12 @@ window, even while a file is opening. That file is then not opened. Holding the
 keys down after closing the last tab does not close the window. The window's
 own close button still closes the whole window, after asking about unsaved edits.
 
+Tabs with the same file name also show the folder. If the folders have the same
+name too, the ones around them appear until the tabs differ. When there is too little room,
+the folder is cut after the first letters that differ. If that is not enough, the
+middle of the file name is left out, so its ending stays readable. Folders that
+start alike can lose their middle instead. Point at a tab for the full name and path.
+
 Drag a tab onto another to put it in that place. The tabs between them move
 along. Press Escape before letting go to leave the order alone. Switching to
 another app or tab also cancels the move. From the keyboard, press Tab until a
@@ -58,7 +67,7 @@ moves out of view, focus continues on the arrow that lists every tab. Moving a
 tab does not switch notes, and the order lasts until the window closes. Tabs
 stay put while a menu or close decision is open.
 
-Type in that list to filter it. Every word must appear in the name or the
+Type beside the magnifier to filter that list. Every word must appear in the name or the
 folder shown beside it. Files with the same name show enough of their path to
 tell them apart, and matching drafts show their tab position. Press Enter to
 choose the highlighted tab, or use the arrow keys to pick another. Escape
@@ -190,9 +199,10 @@ including ones you have closed again. It does not look inside files or in folder
 that have not been read. Folders around a match stay open while you search.
 Clearing the search brings back the folders as you left them.
 
-If a folder cannot be read, its row turns to the warning color. Point at it for
-the reason, such as **Folder access denied**. Close and open that folder to try
-again. A problem with the folder you are browsing appears in the list, or as a
+An open folder with nothing in it says **Empty folder** below its name. If a
+folder cannot be read, its row turns to the warning color and gives the reason
+there instead, such as **Folder access denied**. Point at a closed one for the
+reason. Close and open that folder to try again. A problem with the folder you are browsing appears in the list, or as a
 message by the note when earlier rows are still shown. If a newly picked folder
 cannot be opened, a message says why and the current one stays. **Folder changed ·
 Choose it again** means another folder now has that place, so pick it again.
@@ -390,7 +400,8 @@ save was refused, its message stays until a save succeeds.
   To load the disk version instead, close the tab without saving and open the
   file again. A change to the file's permissions alone counts too. If both
   versions have the same text, the comparison says so. Pell does not tell you
-  what else about the file changed.
+  what else about the file changed. See
+  [what differs](#see-what-differs) for how to read the comparison.
 - **Missing on disk?** The file was moved, renamed or deleted. Save As with the
   same name creates it again, and never replaces a file that has appeared there.
   Moving the original back lets Save work again, also from the question Pell asks
@@ -406,7 +417,12 @@ save was refused, its message stays until a save succeeds.
 - **Busy?** Wait briefly and retry. A refused edit was not applied. A refused
   save leaves the draft in memory.
 - **Closing with unsaved edits?** Save and confirm that it succeeded, or
-  cancel. Discard gives up the unsaved changes.
+  cancel. Discard gives up the unsaved changes. The question shows the file's
+  whole name once, with its folder below. If a very long name does not fit,
+  scroll it with Page Up and Page Down. Screen readers get the full path. While
+  saving, Pell names the destination only if it is a different file, and adds its
+  folder if that differs too. If another open file has the same name, or the two
+  folders do, the folders around them appear until they differ.
 
 Choosing Open for a file that is already open returns to its tab with your edits
 and Undo intact. This works after a rename and through a link to the file. It
@@ -415,6 +431,93 @@ does not cover files that opened read-only, which are matched by their path.
 Save checks the destination again before replacement. Avoid simultaneous
 writes from other programs. A change between the last check and the rename
 can still race the save.
+
+### See what differs
+
+The comparison shows the disk version and your draft side by side, or one above
+the other in a narrow window. Changed words have a colored background and heavier
+text in both versions. Text that exists in only one version is marked only there.
+
+The comparison opens at the first change, or at the top if that change already
+shows there. The file's path stays in view while you scroll. A path too long for
+one line is shortened in the middle, and appears in full above the two versions.
+
+A mark cannot show a changed line break or hidden character. If a change consists
+only of these, a sentence says so. Hidden characters are also reported when visible
+text changed, and a word that contains one is marked so you can find it. A line
+break added or removed right beside a changed word may not be mentioned, but the
+word is still marked.
+
+In very large or very different texts,
+one mark can cover a whole area, including words that did not change.
+
+Screen readers get the full path and both texts. Each version's description also
+reads its first five changes, shortened if they are long. A change made only of
+spaces or tabs is read as a count of each, because speech would skip it.
+
+## Try the workspace samples
+
+The separate gallery app's workspace scene uses built-in documents and simulated
+operations. Desktop opens real files and has its own Files sidebar and
+[Document overview](#jump-to-a-heading). Spaces, the Git panel, draft recovery,
+text Find and the heading ruler described here are gallery samples.
+
+Choose **Many documents** to explore the workspace. **Switch space** offers
+**No space**, **Coastal survey** and **Winter journal**, including through
+**More** when the header is narrow. Each space remembers its tabs and active
+document. A pinned tab appears at the end in every space. Edits to the same
+sample document follow it across spaces.
+
+**Files** shows folders, collections and sample files for the current space.
+Its filter finds names inside closed folders and keeps their parents visible.
+Choose a file to open a sample tab. The missing Storm log reference offers
+**Reconnect…** to point it at another sample. Files docks when there is room
+and opens as a sheet in a narrow window. **Full sidebar** in the gallery Files
+header covers the document. **Restore sidebar** brings back the usual panel.
+
+In the Coastal survey tree, **Git** shows a simulated branch, changed files
+and counts for incoming and outgoing commits. Open it to stage individual
+files or use **Stage all** and **Unstage all**. A commit needs staged files and
+a message. Unsaved document edits are excluded. The other spaces can show
+**Not a Git repository**. These controls operate entirely on sample state.
+
+**Recovery**, in **Sample commands**, offers simulated drafts. **Restore as copy**
+opens a new unsaved tab and keeps the original draft available. Copies can have
+independent edits.
+Discarding a draft asks for confirmation and leaves any restored copy available.
+
+### Find sample text and headings
+
+Use **Find** or Ctrl+F (⌘F on macOS) to search the current sample. Use Enter
+and Shift+Enter in the search field to step through matches. **All results**
+groups matches by file and includes sample files in the current tree and
+open tabs. Choosing a result can open its sample file and keeps the query.
+While **All results** is active, the ruler marks only matches included in
+those results. The cross-file search limits the results it collects, so
+some matches in the current document may have no mark. **Close Results**
+restores the current document's search and its local ruler marks.
+
+Results take the place of Files. They dock beside the document at 735 pixels
+and above at 100% scale, and open as a sheet below that width. Choosing a
+match or editing the sample hides results when they would cover the text.
+Use **All results** to show them again. Closing Find before navigating or
+editing restores the previous Files arrangement, including Full sidebar.
+After a jump or edit, closing Find leaves the destination or edit visible.
+Files can remain docked in a wide window.
+
+Open the winter seabird survey and choose **More** then **Document overview**
+to list its sample headings and jump to one. The ruler appears at the right
+edge when a scrollable sample has multiple headings and enough room. Point
+at a stroke to see nearby headings, or click to jump. With the ruler focused,
+use Up, Down, Home and End to browse, and Enter to jump and focus Reading.
+Return focus to the ruler before using its shortcuts again. Search for
+`north point` to see which sections have matches. Shift-click a marked
+stroke or press Shift+Enter on a marked heading to open its section matches.
+Choose the heading or a match to jump. Escape returns to the ruler.
+
+**Large** is a separate sample with a cancellable search. **Cancel search**
+stops scanning and leaves partial results available. **Restart search** runs
+it again.
 
 [How files are handled](architecture.md#file-operations) ·
 [Report a sensitive problem privately](../SECURITY.md)

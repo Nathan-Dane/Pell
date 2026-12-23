@@ -58,7 +58,7 @@ fn a_full_panel_covers_the_document_without_moving_it() {
                     assert_eq!(after.visible_rows, before.visible_rows);
                     assert_eq!(after.tree.top, before.tree.top);
                     assert_eq!(after.tree.right(), expected.right() - PANEL_PADDING);
-                    assert_eq!(after.add.target.right(), after.tree.right());
+                    assert_eq!(after.sort.target.right(), after.tree.right());
                     assert_eq!(after.search.field.left, before.search.field.left);
                 }
             }
@@ -187,27 +187,27 @@ fn the_toolbar_keeps_its_place_while_filtering() {
     let place = open(DEFAULT);
     let empty = place.contents(LocationRow::Hidden, false);
     assert_eq!(empty.location, None);
-    assert_eq!(empty.search.field, area(24., 75., 178., 30.));
+    assert_eq!(empty.search.field, area(24., 75., 210., 30.));
     assert_eq!(empty.search.icon, area(32., 82., 16., 16.));
-    assert_eq!(empty.search.input, area(54., 75., 140., 30.));
+    assert_eq!(empty.search.input, area(54., 75., 172., 30.));
     assert_eq!(empty.search.clear, None);
     assert_eq!(
         empty.sort,
-        button(area(204., 75., 28., 30.), area(210., 82., 16., 16.))
+        button(area(236., 75., 28., 30.), area(242., 82., 16., 16.))
     );
-    assert_eq!(
-        empty.add,
-        button(area(234., 75., 30., 30.), area(240., 81., 18., 18.))
-    );
+    // The row is full: only the usual gap separates search from Sort, and Sort
+    // ends level with the tree.
+    assert_eq!(empty.sort.target.left - empty.search.field.right(), 2.);
+    assert_eq!(empty.sort.target.right(), empty.tree.right());
 
     let filtered = place.contents(LocationRow::Hidden, true);
-    assert_eq!(filtered.search.input, area(54., 75., 106., 30.));
+    assert_eq!(filtered.search.input, area(54., 75., 138., 30.));
     assert_eq!(
         filtered.search.clear,
-        Some(button(area(166., 78., 28., 24.), area(172., 82., 16., 16.)))
+        Some(button(area(198., 78., 28., 24.), area(204., 82., 16., 16.)))
     );
     assert_eq!(filtered.search.field, empty.search.field);
-    assert_eq!((filtered.sort, filtered.add), (empty.sort, empty.add));
+    assert_eq!(filtered.sort, empty.sort);
     assert_eq!(filtered.tree, empty.tree);
 }
 
@@ -325,12 +325,16 @@ fn a_popup_starts_with_its_trigger_and_stays_in_the_window() {
         .sort
         .target;
     let placed = popup(DEFAULT, sort, 120.);
-    assert_eq!((placed.left, placed.top), (204., 111.));
+    assert_eq!((placed.left, placed.top), (236., 111.));
     assert_eq!((placed.width, placed.max_height), (294., 430.));
 
-    // The same control in the smallest window meets the right margin.
+    // In the smallest window the same control is past the middle. Its menu would
+    // end with it, but the left margin comes first.
     let narrow = popup(SMALLEST, sort, 120.);
-    assert_eq!(narrow.left + narrow.width, SMALLEST.0 - 8.);
+    assert_eq!(narrow.left, 8.);
+    // A control before the middle meets the right margin instead.
+    let near = popup(SMALLEST, area(204., 75., 28., 30.), 120.);
+    assert_eq!(near.left + near.width, SMALLEST.0 - 8.);
     // Past the middle, it ends with the trigger.
     let far = popup(DEFAULT, area(600., 75., 28., 30.), 120.);
     assert_eq!(far.left + far.width, 628.);

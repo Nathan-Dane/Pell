@@ -175,6 +175,9 @@ Open **Open tabs**, **Recent** and **Unsaved tabs** from **All actions**, and
 from the arrow beside **+** or from **+** where they are offered. Recent joins
 **+** after a fourth file. Each list should stay under the button whose menu led
 to it, start with an empty filter and show its own message when it has no rows.
+Its search should look like the one in Files, with a magnifier and a thin edge
+while it has focus. Press the magnifier with a row focused, then type. Compose in
+it and check that the arrow keys, Enter and Escape stay with the input method.
 Escape should close it in one press, even with text in the filter, and return
 focus to that button. Hold Enter on a Recent match, open another menu, then
 release. Nothing should open. Point at long and duplicate names in all three
@@ -194,6 +197,17 @@ afterwards should hold. Point at the same rows and at the tab. The tooltip
 should fit and show both ends of the path. With either hint open, switch to
 another app. It should disappear. With a screen reader, check that each row
 reads its full path once, after its name.
+
+Open two long files with the same name from different folders. At 430 × 390 px
+and wider, each tab should show where its folder differs and the end of its file
+name, without a gap between them. A screen
+reader should read the whole name and folder. Repeat at 125% scale, where a title
+that fits should not be shortened. Repeat with two folders that share a
+name inside different ones. The outer folder should tell the tabs apart.
+
+Open an empty folder and one you have no permission to read. Each should explain
+itself below its name without moving focus or the list, also in high contrast and
+in a narrow sheet. A screen reader should read the same words after the name.
 
 Browse a folder with more entries than fit and scroll from end to end. The bar
 should show while the pointer is over the tree and follow without moving rows or
@@ -442,7 +456,10 @@ dialog and text alignment, then cancel and keep typing.
 With the window idle and inactive, toggle Reduce transparency and Increase
 contrast in Accessibility → Display. Allow a second or two per change.
 Either setting should make the background opaque. Clear both to restore
-blur. Repeat across displays with different scales and in full screen.
+blur. With Reduce transparency already on, Increase contrast should still add
+solid outlines to the header, Files, menus and fields, and clearing it should
+remove them. Check both appearances, and that a focused control still stands out.
+Repeat in the `--workspace` and `--review` galleries. Repeat across displays with different scales and in full screen.
 Close the app during a change and check for errors. Check that the empty
 window and read-only inspection match the editor, and that the gallery,
 Windows and Linux stay opaque. Record the OS, scale and observed results.
@@ -479,6 +496,65 @@ type changed, run it once with `PELL_WRITE_ICONS=1` and commit
 For a native change, record the OS, scale, input method, expected behavior
 and what you actually observed. Distinguish keyboard tests, accessibility
 tree inspection and screen reader speech.
+
+### Check the gallery workspace
+
+Run `cargo run --locked -p pell-gallery -- --workspace` and choose
+**Many documents**. Use only its built-in files. Repeat placement checks at
+430 × 390 px and in a wide window. At 100% scale, cross 735 px in both
+directions to check the sheet and dock. Record native results separately
+from the focused checks in the [gallery trail](docs/trails.md#gallery-and-workspace).
+
+- Switch between **Coastal survey** and **Winter journal**, including from
+  **More** when the space button is hidden. Pin a tab, switch away and back,
+  and check that each space restores its own active tab and shares the pin.
+  In Files, filter for a name inside a closed folder and check that its
+  parents remain visible. In Winter journal, cancel **Reconnect…** on the
+  missing Storm log, then repeat and choose a sample. Check that the
+  reference opens that sample. The offline Field archive should stay listed.
+- In Coastal survey, open **Git**, stage one file and check that a blank
+  message keeps **Commit** unavailable. Try **Stage all** and **Unstage all**,
+  then stage a file and commit with a message. Check the outgoing count
+  and remaining changes. Switch to Winter journal and check the non-repository
+  state. The repository and all changes are simulated.
+- In **Sample commands**, choose **Recovery** and restore the same draft twice.
+  Check that both copies are unsaved and their names distinguish them.
+  Simulate an edit to one, switch away and back, and Undo. Confirm discard
+  of the original draft and check that the copies still open.
+- Filter Files, scroll its tree and choose **Full sidebar**. Open **Find**,
+  type `tide`, choose **All results**, then close Find without choosing a
+  match. Full sidebar, its filter and its scroll position should return.
+  Repeat with Files at its usual width. Now choose a result from another file.
+  Its tab should show the match and keep the query. Results should stay docked
+  in a wide window and hide in a narrow one until requested again. After
+  closing Find, the match should stay visible. Repeat without picking a
+  match but use **Simulate Harbor edit** with Harbor notes active and Find
+  open. Closing Find should leave the edit visible too.
+- At 430 px wide, open Find, type `tide` and choose **All results**. With
+  the results sheet open, cycle focus with Tab and Shift+Tab. Check that
+  the covered **Reading** area is skipped and unavailable in a screen
+  reader or accessibility inspector. **Many documents** and
+  **Sample commands** should remain visible below the sheet without
+  overlap. Verify that both can take focus and be activated. Reopen
+  **All results** between activations if needed.
+- In a short window, open the seabird survey and check **Document overview**
+  from **More**. At 100% scale, open it with Files docked at 735 px, then
+  shrink to 734 px while a heading has focus. Immediately press Enter on
+  that heading. Check that **Reading** takes focus and the chosen heading
+  is visible. Repeat the resize separately, then Tab and Shift+Tab through
+  Overview and try pressing covered controls in Files and the document.
+  They should receive neither focus nor activation. Dismiss the Overview
+  and check that Files stays open. Find `north point`
+  and check that marked ruler strokes name their matches. Tab to the ruler,
+  browse with Up, Down, Home and End, then jump with Enter. Focus should
+  move to Reading. Tab back to the ruler, move to a marked heading and
+  press Shift+Enter to open its section matches. Repeat with click and
+  Shift-click. Escape should
+  return from the match list to the ruler. Check focus and spoken labels,
+  then switch to a file without headings and check that the ruler goes away.
+- In **Large**, start Find and cancel while the progress count is still
+  moving. Check that available matches remain and that **Restart search**
+  restarts the scan.
 
 ## Check a format hint
 

@@ -26,21 +26,75 @@ pub struct MaterialCapabilities {
     pub local_blur: bool,
 }
 
+/// The setting belongs to the system, so every window shares its last sample.
+#[cfg(target_os = "macos")]
+static INCREASED_CONTRAST: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the system asks for more contrast, as of the last sample by
+/// [`WindowMaterials`]. Only macOS reports it. GPUI has no contrast signal, and
+/// Pell reads none from Windows or Linux yet, so those keep standard borders.
+pub fn increased_contrast() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        INCREASED_CONTRAST.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+/// What one window last applied.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Default)]
+struct Applied {
+    /// Whether this window may ever blur.
+    translucent: bool,
+    capabilities: std::cell::Cell<MaterialCapabilities>,
+    increased_contrast: std::cell::Cell<bool>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl Applied {
+    /// Whether the window needs another frame. Contrast alone can need one,
+    /// because Reduce Transparency may already have made the window opaque.
+    fn update(
+        &self,
+        reduce_transparency: bool,
+        increase_contrast: bool,
+        set_mode: impl FnOnce(WindowBackgroundAppearance),
+    ) -> bool {
+        let next = if self.translucent {
+            MaterialCapabilities::macos(reduce_transparency, increase_contrast)
+        } else {
+            MaterialCapabilities::default()
+        };
+        let surfaces = next.apply_to(&self.capabilities, set_mode);
+        let contrast = self.increased_contrast.replace(increase_contrast) != increase_contrast;
+        surfaces || contrast
+    }
+}
+
 /// Keep on the window root. Dropping the root cancels preference monitoring.
 pub struct WindowMaterials {
     #[cfg(target_os = "macos")]
-    current: std::rc::Rc<std::cell::Cell<MaterialCapabilities>>,
+    current: std::rc::Rc<Applied>,
     #[cfg(target_os = "macos")]
     _monitor: gpui::Task<()>,
 }
 
 impl WindowMaterials {
-    /// Attach once during construction, before the first frame.
+    /// Attach once during construction, before the first frame. A window that is
+    /// not `translucent` stays opaque and still follows the contrast setting.
     #[cfg(target_os = "macos")]
-    pub fn new(window: &Window, cx: &App) -> Self {
-        use std::{cell::Cell, rc::Rc, time::Duration};
+    pub fn new(translucent: bool, window: &Window, cx: &App) -> Self {
+        use std::{rc::Rc, time::Duration};
 
-        let current = Rc::new(Cell::new(MaterialCapabilities::default()));
+        let current = Rc::new(Applied {
+            translucent,
+            ..Applied::default()
+        });
         apply(window, &current);
 
         // AppKit observer registration requires unsafe code. Sample on the
@@ -64,7 +118,7 @@ impl WindowMaterials {
     }
 
     #[cfg(not(target_os = "macos"))]
-    pub fn new(_window: &Window, _cx: &App) -> Self {
+    pub fn new(_translucent: bool, _window: &Window, _cx: &App) -> Self {
         Self {}
     }
 
@@ -83,7 +137,7 @@ impl WindowMaterials {
     pub fn capabilities(&self) -> MaterialCapabilities {
         #[cfg(target_os = "macos")]
         {
-            self.current.get()
+            self.current.capabilities.get()
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -102,13 +156,15 @@ async fn observe_preferences<E>(mut tick: impl AsyncFnMut() -> Result<(), E>) {
 }
 
 #[cfg(target_os = "macos")]
-fn apply(window: &Window, current: &std::cell::Cell<MaterialCapabilities>) -> bool {
+fn apply(window: &Window, applied: &Applied) -> bool {
     let workspace = objc2_app_kit::NSWorkspace::sharedWorkspace();
-    let next = MaterialCapabilities::macos(
+    let contrast = workspace.accessibilityDisplayShouldIncreaseContrast();
+    INCREASED_CONTRAST.store(contrast, std::sync::atomic::Ordering::Relaxed);
+    applied.update(
         workspace.accessibilityDisplayShouldReduceTransparency(),
-        workspace.accessibilityDisplayShouldIncreaseContrast(),
-    );
-    next.apply_to(current, |mode| window.set_background_appearance(mode))
+        contrast,
+        |mode| window.set_background_appearance(mode),
+    )
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -147,6 +203,7 @@ mod tests {
     fn only_macos_offers_window_or_local_blur() {
         let materials = WindowMaterials {};
         assert_eq!(materials.capabilities(), MaterialCapabilities::default());
+        assert!(!increased_contrast());
     }
 
     #[test]
@@ -192,6 +249,35 @@ mod tests {
         }
         let allowed = MaterialCapabilities::macos(false, false);
         assert!(allowed.window_blur && allowed.local_blur);
+    }
+
+    #[test]
+    fn contrast_redraws_a_window_that_is_already_opaque() {
+        for translucent in [true, false] {
+            let applied = Applied {
+                translucent,
+                ..Applied::default()
+            };
+            let update = |reduce, contrast| {
+                applied.update(reduce, contrast, |mode| {
+                    assert!(
+                        translucent,
+                        "an opaque window keeps its background: {mode:?}"
+                    );
+                })
+            };
+            update(true, false);
+            assert!(!update(true, false));
+            assert!(update(true, true));
+            assert!(applied.increased_contrast.get());
+            assert!(!update(true, true));
+            assert_eq!(applied.capabilities.get(), MaterialCapabilities::default());
+            assert!(update(true, false));
+            assert!(!applied.increased_contrast.get());
+            // Clearing both offers blur only where the window asked for it.
+            assert_eq!(update(false, false), translucent);
+            assert_eq!(applied.capabilities.get().window_blur, translucent);
+        }
     }
 
     #[test]

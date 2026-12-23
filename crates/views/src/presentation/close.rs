@@ -1,7 +1,8 @@
-use super::{Model, Presenter, Snapshot, en};
+use super::{Model, Presenter, Snapshot, en, files::FileDetails, shell::OpenTabs};
+use pell_actions::OpenId;
 use std::ffi::OsStr;
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -11,7 +12,7 @@ enum Destination {
     Open,
 }
 
-fn escape_native_character(c: char) -> bool {
+pub(super) fn escape_native_character(c: char) -> bool {
     // Controls, Unicode format characters, line and paragraph separators,
     // and default-ignorable characters outside the format category.
     c.is_control()
@@ -143,6 +144,41 @@ impl CloseRequest {
         label
     }
 
+    /// The folder of each path, with parents added only until different folders
+    /// read differently, as in the open tab list.
+    pub fn locations(paths: &[&Path]) -> Vec<Option<String>> {
+        // One shared name makes the list compare folders, whatever the files.
+        let probe = |path: &Path| {
+            let parent = path.parent()?;
+            parent.file_name().map(|_| parent.join("file"))
+        };
+        let mut folders: Vec<(OpenId, PathBuf)> = Vec::new();
+        for path in paths.iter().filter_map(|path| probe(path)) {
+            if folders.iter().all(|(_, known)| *known != path) {
+                folders.push((OpenId::new(), path));
+            }
+        }
+        let mut list = OpenTabs::default();
+        if let Some(&(first, _)) = folders.first() {
+            let items = folders
+                .iter()
+                .map(|(id, path)| (*id, Some(FileDetails::inspection(path))));
+            list.replace(items, first);
+        }
+        paths
+            .iter()
+            .map(|path| {
+                let Some(folder) = probe(path) else {
+                    // A root has no name of its own.
+                    let root = path.parent().filter(|p| !p.as_os_str().is_empty())?;
+                    return Some(Self::native_label(root.as_os_str()));
+                };
+                let at = folders.iter().position(|(_, known)| *known == folder)?;
+                list.row(at)?.location.clone()
+            })
+            .collect()
+    }
+
     pub const CANCEL: &str = en::CANCEL;
     pub const DISCARD: &str = en::DISCARD;
     pub const FINAL_DISCARD_WARNING: &str = en::FINAL_DISCARD_WARNING;
@@ -254,4 +290,30 @@ impl Presenter {
         matches!(answer, CloseAnswer::Discard)
             && request.snapshot == editor.session.actions.snapshot()
     }
+}
+
+#[test]
+fn locations_add_parents_only_until_folders_differ() {
+    let path = |parts: &[&str]| parts.iter().collect::<PathBuf>();
+    let locations = |paths: &[&PathBuf]| {
+        let paths: Vec<&Path> = paths.iter().map(|path| path.as_path()).collect();
+        CloseRequest::locations(&paths)
+            .into_iter()
+            .map(|location| location.map(|text| text.replace(std::path::MAIN_SEPARATOR, "/")))
+            .collect::<Vec<_>>()
+    };
+    let some = |text: &str| Some(text.to_owned());
+    let a = path(&["home", "a", "src", "notes.md"]);
+    let b = path(&["home", "b", "src", "notes.md"]);
+    let copy = path(&["home", "b", "src", "copy.md"]);
+    assert_eq!(locations(&[&a]), [some("src")]);
+    assert_eq!(locations(&[&a, &b]), [some("a/src"), some("b/src")]);
+    // A new name does not hide that the folder differs.
+    assert_eq!(locations(&[&a, &copy]), [some("a/src"), some("b/src")]);
+    assert_eq!(locations(&[&b, &copy]), [some("src"), some("src")]);
+    assert_eq!(locations(&[&path(&["notes.md"])]), [None]);
+    assert_eq!(
+        locations(&[&path(&["/", "notes.md"]), &a]),
+        [some("/"), some("src")]
+    );
 }

@@ -21,11 +21,12 @@ use pell_views::operations::{
 };
 use pell_views::presentation::{
     CloseRequest, FileFact, FileFacts, Intent, NoteIdentity,
-    files::{FileDetails, Opened, labels as text},
+    files::{Comparison, FileDetails, Opened, labels as text},
 };
 use pell_views::tool::Tool;
 use std::cell::Cell;
 use std::path::Path;
+use std::rc::Rc;
 
 pub(super) struct Panel {
     pub focus: FocusHandle,
@@ -39,6 +40,9 @@ pub(super) struct Panel {
     showing_destination: bool,
     scroll: ScrollHandle,
     revealed: Cell<Option<ActionReveal>>,
+    comparison: Option<Comparison>,
+    /// The comparison has yet to scroll to its first change.
+    reveal_change: Rc<Cell<bool>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -679,6 +683,8 @@ impl Host {
             showing_destination: false,
             scroll: ScrollHandle::new(),
             revealed: Cell::new(None),
+            comparison: None,
+            reveal_change: Rc::default(),
         });
     }
 

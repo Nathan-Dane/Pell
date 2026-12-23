@@ -1,78 +1,124 @@
-use super::{
-    Action, FilesCommand, Key, Scene, docs,
-    library::{Section, en},
-};
+use super::{Action, Key, Scene, docs, sidebar::Frame};
 use crate::{
-    ButtonKind, Host, Palette, controls,
-    icon::{IconSize, icon, text_icon, text_lead},
-    island, surfaces,
+    ButtonKind, Host, controls,
+    icon::{IconSize, icon},
 };
 use gpui::{
     Context, Div, DragMoveEvent, KeyDownEvent, MouseButton, Pixels, Render, Role, ScrollHandle,
     Size, Stateful, Window, accesskit, div, prelude::*, px, rgb,
 };
-use pell_design::{
-    appearance::{DockSide, SurfaceRole},
-    placement::panels,
-};
-use pell_views::presentation::gallery_documents::View;
+use pell_design::placement::{browser, panels};
 use pell_views::tool::Tool;
 
 const SPLITTER_WIDTH: f32 = 8.;
 const WIDTH_STEP: f32 = 16.;
-const SIDE: panels::Side = panels::Side::Leading;
 
-pub(super) fn trigger_inset(p: Palette) -> Pixels {
-    px(surfaces::recipe(p, SurfaceRole::Island).geometry.inset)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PanelMode {
     Closed,
     Dock,
     Sheet,
 }
 
+/// The sidebar's saved width and scroll, and how this window shows it.
 pub(super) struct Panel {
     pub(super) mode: PanelMode,
     pub(super) preferred: f32,
     pub(super) scroll: ScrollHandle,
-    side: panels::Side,
 }
 
-impl Panel {
-    pub(super) fn for_side(side: panels::Side) -> Self {
+impl Default for Panel {
+    /// Files opens as wide as it does on the desktop.
+    fn default() -> Self {
         Self {
-            side,
             mode: PanelMode::Closed,
-            preferred: panels::PREFERRED_WIDTH,
+            preferred: browser::DEFAULT_WIDTH,
             scroll: ScrollHandle::new(),
         }
     }
+}
 
-    pub(super) fn update_mode(&mut self, layout: &panels::Layout) -> bool {
-        let next = if layout.sheet.is_some_and(|sheet| sheet.side == self.side) {
-            PanelMode::Sheet
-        } else if match self.side {
-            panels::Side::Leading => layout.leading.is_some(),
-            panels::Side::Trailing => layout.trailing.is_some(),
-        } {
-            PanelMode::Dock
-        } else {
-            PanelMode::Closed
-        };
-        std::mem::replace(&mut self.mode, next) != next
-    }
-
+impl Panel {
     fn save_width(&mut self, width: f32) -> bool {
         let next = panels::resize_width(width);
         std::mem::replace(&mut self.preferred, next) != next
     }
 }
 
+/// How this window shows Files, the results that can stand in its place, and
+/// the document. Find never changes what the reader asked of Files, so closing
+/// Find brings it back as it was.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Shown {
+    pub(super) files: PanelMode,
+    pub(super) results: PanelMode,
+    /// Files covers the document, which stays where it was.
+    pub(super) full: bool,
+    pub(super) editor: panels::Bounds,
+    /// The width a dock takes, whether Files or the results fill it.
+    pub(super) docked: Option<f32>,
+}
+
+/// What the reader asked for, whatever fits in the window.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Asked {
+    pub(super) files: bool,
+    pub(super) full: bool,
+    pub(super) find: bool,
+    pub(super) results: bool,
+}
+
+/// Whether a window has room for Files beside the document.
+pub(super) fn docks(client: f32) -> bool {
+    fit(client, browser::DEFAULT_WIDTH).leading.is_some()
+}
+
+fn fit(client: f32, saved: f32) -> panels::Layout {
+    let side = panels::Side::Leading;
+    panels::fit(client, panels::MIN_EDITOR_WIDTH, Some(saved), None, side)
+}
+
+impl Shown {
+    pub(super) fn new(client: f32, saved: f32, asked: Asked) -> Self {
+        let layout = fit(client, saved);
+        let wide = layout.leading.is_some();
+        let results = match (asked.find && asked.results, wide) {
+            (false, _) => PanelMode::Closed,
+            (true, true) => PanelMode::Dock,
+            (true, false) => PanelMode::Sheet,
+        };
+        let files = if !asked.files || results == PanelMode::Dock {
+            PanelMode::Closed
+        } else if wide {
+            PanelMode::Dock
+        } else if asked.find {
+            // The sheet would cover the matches.
+            PanelMode::Closed
+        } else {
+            PanelMode::Sheet
+        };
+        let docked = (files == PanelMode::Dock || results == PanelMode::Dock)
+            .then_some(layout.leading)
+            .flatten();
+        Self {
+            files,
+            results,
+            full: asked.full && files != PanelMode::Closed && !asked.find,
+            editor: if docked.is_some() {
+                layout.editor
+            } else {
+                panels::Bounds {
+                    start: 0.,
+                    end: client,
+                }
+            },
+            docked: docked.map(panels::Bounds::width),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Resize {
-    side: panels::Side,
     max_width: f32,
     x: Pixels,
     width: f32,
@@ -84,11 +130,7 @@ pub(super) struct Resize {
 
 impl Resize {
     fn width_at(self, x: Pixels) -> f32 {
-        let delta = match self.side {
-            panels::Side::Leading => f32::from(x - self.x),
-            panels::Side::Trailing => f32::from(self.x - x),
-        };
-        let width = dock_width(self.width + delta, self.max_width);
+        let width = dock_width(self.width + f32::from(x - self.x), self.max_width);
         if width == self.width {
             self.preferred
         } else {
@@ -101,13 +143,6 @@ fn dock_width(requested: f32, max_width: f32) -> f32 {
     panels::resize_width(requested).min(max_width)
 }
 
-fn splitter_key(side: panels::Side) -> Key {
-    match side {
-        panels::Side::Leading => Key::Splitter,
-        panels::Side::Trailing => Key::Find(super::finder::Control::Splitter),
-    }
-}
-
 struct ResizePreview;
 
 impl Render for ResizePreview {
@@ -116,14 +151,7 @@ impl Render for ResizePreview {
     }
 }
 
-pub(super) struct PanelFrame {
-    pub(super) side: panels::Side,
-    pub(super) bounds: panels::Bounds,
-    pub(super) client_start: Pixels,
-    pub(super) content_top: Pixels,
-}
-
-fn files_status(message: &'static str) -> Stateful<Div> {
+pub(super) fn files_status(message: &'static str) -> Stateful<Div> {
     div()
         .id("workspace-files-status")
         .role(Role::Status)
@@ -138,6 +166,7 @@ fn files_status(message: &'static str) -> Stateful<Div> {
 
 #[test]
 fn files_status_exposes_one_named_value_for_loading_and_failure() {
+    use super::library::en;
     use gpui::Element;
     for message in [en::FILES_LOADING, en::FILES_FAILED] {
         let line = files_status(message);
@@ -150,361 +179,54 @@ fn files_status_exposes_one_named_value_for_loading_and_failure() {
 }
 
 impl Scene<'_, '_> {
-    pub(super) fn files_trigger(&self, left: Pixels, top: Pixels, button: Pixels) -> Div {
+    pub(super) fn files_trigger(&self, button: Pixels) -> Stateful<Div> {
         let open = self.scene.files.mode != PanelMode::Closed;
         let ink = if open { self.p.accent } else { self.p.ink };
-        let backing = if open {
-            div().flex().p(trigger_inset(self.p))
-        } else {
-            island(self.p)
-        };
-        div().absolute().left(left).top(top).child(
-            backing.child(
-                self.button(
-                    Key::Files,
-                    docs::FILES,
-                    if open {
-                        ButtonKind::Selected
-                    } else {
-                        ButtonKind::Quiet
-                    },
-                    if open {
-                        Action::DismissFiles
-                    } else {
-                        Action::OpenFiles
-                    },
-                )
-                .w(button)
-                .min_w(button)
-                .px_0()
-                .when(open, |button| button.aria_description(docs::DISMISS_FILES))
-                .child(icon(Tool::Files.icon(), IconSize::Small, ink)),
-            ),
+        self.button(
+            Key::Files,
+            docs::FILES,
+            if open {
+                ButtonKind::Selected
+            } else {
+                ButtonKind::Quiet
+            },
+            if open {
+                Action::DismissFiles
+            } else {
+                Action::OpenFiles
+            },
+        )
+        .w(button)
+        .min_w(button)
+        .px_0()
+        .flex_none()
+        .when(open, |button| button.aria_description(docs::DISMISS_FILES))
+        .child(icon(Tool::Files.icon(), IconSize::Small, ink))
+    }
+
+    /// The sidebar's edge in the dock. A sheet keeps its width.
+    pub(super) fn files_splitter(&self, frame: &Frame, window: &Window) -> Option<Stateful<Div>> {
+        let area = frame.place.splitter?;
+        let width = frame.place.pane.start;
+        Some(
+            self.splitter(width, window)
+                .absolute()
+                .left(px(area.left))
+                .top(px(area.top))
+                .w(px(area.width))
+                .h(px(area.height)),
         )
     }
 
-    pub(super) fn files_panel(
-        &self,
-        view: &View<'_>,
-        bounds: panels::Bounds,
-        client_start: Pixels,
-        content_top: Pixels,
-        window: &Window,
-    ) -> Stateful<Div> {
-        let scroll = &super::display_scroll(&self.scene.files.scroll, self.passive);
-        let title = docs::FILES.to_owned();
-        let dismiss = self
-            .button(
-                Key::DismissFiles,
-                docs::DISMISS_FILES,
-                ButtonKind::Quiet,
-                Action::DismissFiles,
-            )
-            .w(px(28.))
-            .min_w(px(28.))
-            .min_h(px(28.))
-            .px_0()
-            .flex_none()
-            .child(text_icon(Tool::CloseFiles.icon(), IconSize::Medium));
-        let state = &self.scene.file_state;
-        let listing = state.library.listing(view, state.section);
-        let filter = state.field.as_ref().map(|field| {
-            crate::field::TextField::element(
-                field,
-                "workspace-files-filter",
-                en::FILTER,
-                self.p,
-                self.keyboard,
-                self.cx,
-            )
-            .min_w_0()
-            .when(
-                state.library.filter().is_empty() && self.focused != Some(Key::FilesFilter),
-                |input| {
-                    input.child(
-                        div()
-                            .absolute()
-                            .left(px(10.))
-                            .top(px(5.))
-                            .text_color(rgb(self.p.quiet))
-                            .child(gpui::Text::new_inaccessible(en::FILTER.into())),
-                    )
-                },
-            )
-        });
-        let scopes = div()
-            .flex()
-            .flex_wrap()
-            .flex_none()
-            .gap_1()
-            .children(Section::ALL.map(|section| {
-                let selected = section == state.section;
-                self.button(
-                    Key::FilesSection(section),
-                    section.label(),
-                    if selected {
-                        ButtonKind::Selected
-                    } else {
-                        ButtonKind::Quiet
-                    },
-                    Action::Files(FilesCommand::Section(section)),
-                )
-                .aria_selected(selected)
-                .min_w_0()
-                .px(px(4.))
-                .whitespace_nowrap()
-                .child(section.label())
-            }));
-        let status = state.status().map(|(message, failed)| {
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_1()
-                .child(files_status(message))
-                .when(failed, |status| {
-                    status.child(
-                        self.button(
-                            Key::FilesRetry,
-                            en::RETRY,
-                            ButtonKind::Quiet,
-                            Action::Files(FilesCommand::Retry),
-                        )
-                        .text_color(rgb(self.p.accent))
-                        .child(text_lead(Tool::Retry.icon()))
-                        .child(en::RETRY),
-                    )
-                })
-        });
-        let rows = div()
-            .flex()
-            .flex_col()
-            .gap(px(4.))
-            .px(px(2.))
-            .pt(px(2.))
-            .pb(px(20.))
-            .children(
-                listing
-                    .empty
-                    .map(|empty| div().px_1().text_size(px(13.)).child(empty)),
-            )
-            .children(
-                listing
-                    .files
-                    .into_iter()
-                    .map(|file| super::result_row::WholeRow(self.file_row(view, file, scroll))),
-            )
-            .when(view.rows().is_empty(), |rows| {
-                rows.child(
-                    self.button(
-                        Key::FilesReset,
-                        docs::RESET,
-                        ButtonKind::Normal,
-                        Action::Reset,
-                    )
-                    .child(docs::RESET),
-                )
-            });
-        let content = div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .gap_1()
-            .children(filter)
-            .child(scopes)
-            .children(status)
-            .child(
-                div()
-                    .id("workspace-files-rows")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(scroll)
-                    .child(rows),
-            );
-        self.panel(
-            PanelFrame {
-                side: SIDE,
-                bounds,
-                client_start,
-                content_top,
-            },
-            title,
-            dismiss,
-            content,
-            window,
-        )
-    }
-
-    pub(super) fn panel(
-        &self,
-        frame: PanelFrame,
-        title: String,
-        dismiss: Stateful<Div>,
-        content: impl gpui::IntoElement,
-        window: &Window,
-    ) -> Stateful<Div> {
-        let PanelFrame {
-            side,
-            bounds,
-            client_start,
-            content_top,
-        } = frame;
-        let empty_review_results = side == panels::Side::Trailing && !self.shows_document_find();
-        let sheet = self.scene.panel(side).mode == PanelMode::Sheet;
-        let id = match side {
-            panels::Side::Leading => "workspace-files",
-            panels::Side::Trailing => "workspace-results",
-        };
-        let recipe = surfaces::recipe(
-            self.p,
-            if sheet {
-                SurfaceRole::Sheet
-            } else {
-                SurfaceRole::Dock(match side {
-                    panels::Side::Leading => DockSide::Left,
-                    panels::Side::Trailing => DockSide::Right,
-                })
-            },
-        );
-        let gutter = px(recipe.geometry.inset);
-        surfaces::paint(div(), recipe)
-            .id(id)
-            .absolute()
-            .left(px(bounds.start))
-            .top_0()
-            .bottom(self.scene.warning_band())
-            .w(px(bounds.width()))
-            .role(if sheet {
-                Role::Dialog
-            } else {
-                Role::Complementary
-            })
-            .aria_label(title.clone())
-            .when(
-                sheet
-                    && !self.passive
-                    && self.scene.warning_band() == px(0.)
-                    && !self.scene.sample_commands
-                    && self.scene.file_state.popup.is_none(),
-                |panel| panel.a11y_synthetic_children(|builder| builder.parent_node().set_modal()),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .top(client_start)
-                    .bottom_0()
-                    .block_mouse_except_scroll(),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .top(content_top.max(px(60.)))
-                    .bottom_0()
-                    .block_mouse_except_scroll()
-                    .overflow_hidden()
-                    .flex()
-                    .flex_col()
-                    .px(gutter)
-                    .child(
-                        div()
-                            .h(px(28.))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(1.))
-                            .mt(px(4.))
-                            .mb(gutter)
-                            .child(
-                                div()
-                                    .id("panel-title")
-                                    .role(Role::Heading)
-                                    .aria_level(2)
-                                    .pl(px(6.))
-                                    .text_size(px(15.))
-                                    .line_height(px(19.8))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child(title),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap(px(2.))
-                                    .when(side == SIDE, |buttons| {
-                                        buttons.child(
-                                            self.button(
-                                                Key::Recovery,
-                                                en::RECOVERY,
-                                                ButtonKind::Quiet,
-                                                Action::OpenRecovery,
-                                            )
-                                            .child(en::RECOVERY),
-                                        )
-                                    })
-                                    .when(
-                                        sheet
-                                            && !empty_review_results
-                                            && (self
-                                                .scene
-                                                .accepts(self.scene.epoch, Key::SampleCommands)
-                                                || self.scene.sample_commands),
-                                        |buttons| buttons.child(self.sample_trigger()),
-                                    )
-                                    .when(!empty_review_results, |buttons| buttons.child(dismiss)),
-                            ),
-                    )
-                    .child(content)
-                    .when(empty_review_results, |panel| {
-                        panel.child(
-                            div()
-                                .id("workspace-review-results-empty")
-                                .px(px(6.))
-                                .text_size(px(13.))
-                                .text_color(rgb(self.p.quiet))
-                                .child(en::NO_REVIEW_RESULTS),
-                        )
-                    }),
-            )
-            .when(!sheet && !empty_review_results, |panel| {
-                panel.child(
-                    self.splitter(side, bounds.width(), window)
-                        .absolute()
-                        .when(side == SIDE, |splitter| {
-                            splitter.right(px(-SPLITTER_WIDTH / 2.))
-                        })
-                        .when(side != SIDE, |splitter| {
-                            splitter.left(px(-SPLITTER_WIDTH / 2.))
-                        })
-                        .top(content_top.max(px(62.)))
-                        .bottom_0(),
-                )
-            })
-    }
-
-    fn splitter(&self, side: panels::Side, width: f32, window: &Window) -> Stateful<Div> {
+    fn splitter(&self, width: f32, window: &Window) -> Stateful<Div> {
         let epoch = self.scene.epoch;
         let viewport = window.viewport_size();
         let scale = window.scale_factor();
-        let other = match side {
-            panels::Side::Leading => panels::Side::Trailing,
-            panels::Side::Trailing => panels::Side::Leading,
-        };
-        let reserve = if self.scene.panel(other).mode == PanelMode::Dock {
-            panels::MIN_WIDTH
-        } else {
-            0.
-        };
         let max_width = dock_width(
             panels::MAX_WIDTH,
-            f32::from(viewport.width) - self.scene.editor_min - reserve,
+            f32::from(viewport.width) - panels::MIN_EDITOR_WIDTH,
         );
-        let key = splitter_key(side);
+        let key = Key::Splitter;
         let focus = &self.scene.focus[&key];
         let label_focus = focus.clone();
         let host = self.cx.weak_entity();
@@ -525,11 +247,7 @@ impl Scene<'_, '_> {
             .track_focus(focus)
             .role(Role::Splitter)
             .aria_orientation(accesskit::Orientation::Vertical)
-            .aria_label(if side == SIDE {
-                docs::RESIZE_FILES
-            } else {
-                super::finder::copy::RESIZE_RESULTS
-            })
+            .aria_label(docs::RESIZE_FILES)
             .aria_keyshortcuts("ArrowLeft ArrowRight Home End Enter")
             .aria_numeric_value(f64::from(width))
             .aria_min_numeric_value(f64::from(panels::MIN_WIDTH))
@@ -549,11 +267,10 @@ impl Scene<'_, '_> {
                         {
                             scene.clear_press();
                             scene.panel_resize = Some(Resize {
-                                side,
                                 max_width,
                                 x: event.position.x,
                                 width,
-                                preferred: scene.panel(side).preferred,
+                                preferred: scene.files.preferred,
                                 viewport,
                                 scale,
                                 epoch,
@@ -569,19 +286,18 @@ impl Scene<'_, '_> {
                         if event.keystroke.modifiers.modified() {
                             return;
                         }
-                        let direction = if side == SIDE { 1. } else { -1. };
                         let requested = match event.keystroke.key.as_str() {
-                            "left" => dock_width(width - direction * WIDTH_STEP, max_width),
-                            "right" => dock_width(width + direction * WIDTH_STEP, max_width),
+                            "left" => dock_width(width - WIDTH_STEP, max_width),
+                            "right" => dock_width(width + WIDTH_STEP, max_width),
                             "home" => panels::MIN_WIDTH,
                             "end" => max_width,
-                            "enter" => panels::PREFERRED_WIDTH,
+                            "enter" => browser::DEFAULT_WIDTH,
                             _ => return,
                         };
                         window.prevent_default();
                         cx.stop_propagation();
                         if requested != width || event.keystroke.key == "enter" {
-                            host.resize_panel(side, epoch, requested, window, cx);
+                            host.resize_panel(epoch, requested, window, cx);
                         }
                     }),
             )
@@ -609,7 +325,7 @@ impl Scene<'_, '_> {
                 let requested = dock_width(width + delta, max_width);
                 if requested != width {
                     let _ = host.update(cx, |host, cx| {
-                        host.resize_panel(side, epoch, requested, window, cx)
+                        host.resize_panel(epoch, requested, window, cx)
                     });
                 }
             })
@@ -627,17 +343,16 @@ impl Scene<'_, '_> {
                     return;
                 };
                 if event.event.pressed_button != Some(MouseButton::Left)
-                    || !scene.accepts(resize.epoch, splitter_key(resize.side))
+                    || !scene.accepts(resize.epoch, Key::Splitter)
                     || resize.viewport != window.viewport_size()
                     || resize.scale != window.scale_factor()
                     || !window.is_window_active()
                 {
                     scene.interrupt_drag(window, cx);
                 } else if scene
-                    .panel_mut(resize.side)
+                    .files
                     .save_width(resize.width_at(event.event.position.x))
                 {
-                    scene.search.active_side = resize.side;
                     cx.notify();
                 }
             },
@@ -656,18 +371,16 @@ impl Scene<'_, '_> {
 impl Host {
     fn resize_panel(
         &mut self,
-        side: panels::Side,
         epoch: usize,
         width: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(scene) = self.workspace.as_mut()
-            && scene.accepts(epoch, splitter_key(side))
+            && scene.accepts(epoch, Key::Splitter)
             && window.is_window_active()
-            && scene.panel_mut(side).save_width(width)
+            && scene.files.save_width(width)
         {
-            scene.search.active_side = side;
             scene.interrupt_drag(window, cx);
             self.tab_navigation = true;
             cx.notify();
@@ -677,38 +390,84 @@ impl Host {
 
 #[test]
 fn files_reflow_restores_the_explicit_width_and_the_editor_keeps_its_floor() {
-    let mut files = Panel::for_side(panels::Side::Leading);
-    let layout = |width, preferred| {
-        panels::fit(width, panels::MIN_EDITOR_WIDTH, Some(preferred), None, SIDE)
+    let mut files = Panel::default();
+    let shown = |width, saved| {
+        let asked = Asked {
+            files: true,
+            ..Asked::default()
+        };
+        Shown::new(width, saved, asked)
     };
     assert!(files.save_width(380.));
-    let dock = layout(735., files.preferred);
-    assert!(files.update_mode(&dock));
-    assert!(files.mode == PanelMode::Dock);
+    let dock = shown(735., files.preferred);
+    assert_eq!(dock.files, PanelMode::Dock);
     assert_eq!(dock.editor.width(), 430.);
-    assert_eq!(dock.leading.map(panels::Bounds::width), Some(305.));
-    let sheet = layout(734.75, files.preferred);
-    assert!(files.update_mode(&sheet));
-    assert!(files.mode == PanelMode::Sheet);
-    assert_eq!(
-        sheet.sheet.map(|sheet| sheet.side),
-        Some(panels::Side::Leading)
-    );
+    assert_eq!(dock.docked, Some(305.));
+    let sheet = shown(734.75, files.preferred);
+    assert_eq!(sheet.files, PanelMode::Sheet);
+    assert_eq!(sheet.docked, None);
     assert_eq!(sheet.editor.width(), 734.75);
-    assert_eq!(
-        layout(930., files.preferred)
-            .leading
-            .map(panels::Bounds::width),
-        Some(380.)
-    );
+    assert_eq!(shown(930., files.preferred).docked, Some(380.));
     assert!(files.save_width(1000.));
     assert_eq!(files.preferred, panels::MAX_WIDTH);
 }
 
 #[test]
+fn results_take_the_place_of_files_and_find_uncovers_the_document() {
+    use PanelMode::{Closed, Dock, Sheet};
+
+    for files in [false, true] {
+        for full in [false, true] {
+            let shown = |width, find, results| {
+                let asked = Asked {
+                    files,
+                    full,
+                    find,
+                    results,
+                };
+                Shown::new(width, 300., asked)
+            };
+            let open = |mode| if files { mode } else { Closed };
+            // Wide enough for a dock, the results have the bounds of Files.
+            for width in [735., 1080.] {
+                assert!(docks(width));
+                let before = shown(width, false, false);
+                assert_eq!((before.files, before.results), (open(Dock), Closed));
+                assert_eq!(before.full, files && full);
+                let find = shown(width, true, false);
+                assert_eq!((find.files, find.results), (open(Dock), Closed));
+                assert!(!find.full);
+                // The document does not move when Files stops covering it.
+                assert_eq!(find.editor, before.editor);
+                let results = shown(width, true, true);
+                assert_eq!((results.files, results.results), (Closed, Dock));
+                if files {
+                    assert_eq!(results.editor, before.editor);
+                    assert_eq!(results.docked, before.docked);
+                }
+                assert_eq!(shown(width, false, false), before);
+            }
+            for width in [430., 734.] {
+                assert!(!docks(width));
+                let before = shown(width, false, false);
+                assert_eq!((before.files, before.results), (open(Sheet), Closed));
+                assert_eq!(before.full, files && full);
+                for results in [false, true] {
+                    let find = shown(width, true, results);
+                    assert_eq!(find.files, Closed);
+                    assert_eq!(find.results, if results { Sheet } else { Closed });
+                    assert!(!find.full);
+                    assert_eq!(find.editor.width(), width);
+                }
+                assert_eq!(shown(width, false, false), before);
+            }
+        }
+    }
+}
+
+#[test]
 fn dragging_a_constrained_splitter_keeps_the_saved_width_until_the_edge_moves() {
     let resize = Resize {
-        side: SIDE,
         max_width: 305.,
         x: px(300.),
         width: 305.,

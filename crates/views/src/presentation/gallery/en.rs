@@ -22,25 +22,82 @@ pub mod large {
 pub mod documents {
     use super::super::documents::{DocumentId, Row, Sample};
     use super::super::find::Landmark;
+    use super::super::patterns::RecoveryDraft;
 
     const HARBOR_HEADING: &str = "Harbor walk · December 12";
     const ISLAND_HEADING: &str = "Island station · December 12";
-    const SURVEY_HEADING: &str = "Winter seabird survey";
+    const SURVEY: &str = concat!(
+        "Winter seabird survey\n\n",
+        "07:40 · North point · 15 gulls and 2 cormorants\n",
+        "08:05 · West inlet · 6 eiders\n",
+        "08:25 · Lighthouse path · No sightings\n\n",
+        "North point\n\n",
+        "The count began at first light with a clear view across the harbor. ",
+        "Most of the gulls stood on the outer rocks, facing the wind.\n\n",
+        "Gulls\n\n",
+        "Thirteen adults and two young birds. They left the rocks together when ",
+        "the ferry passed and came back within ten minutes.\n\n",
+        "Cormorants\n\n",
+        "Both birds dried their wings on the marker beside the slipway. ",
+        "Neither one dived while the tide was falling.\n\n",
+        "West inlet\n\n",
+        "Six eiders kept close to the shore, where the water was calm. ",
+        "Ice along the edge made the last stretch of the path slow.\n\n",
+        "Lighthouse path\n\n",
+        "No birds in twenty minutes. Fog hid the far end of the path, so the ",
+        "count there is less certain than the others.\n\n",
+        "Next count\n\n",
+        "Repeat the north point count at the next low tide. ",
+        "Bring the spare battery and start from the west side."
+    );
+
+    const SURVEY_OUTLINE: [Landmark; 7] = [
+        heading(SURVEY, "Winter seabird survey", 1),
+        heading(SURVEY, "North point", 2),
+        heading(SURVEY, "Gulls", 3),
+        heading(SURVEY, "Cormorants", 3),
+        heading(SURVEY, "West inlet", 2),
+        heading(SURVEY, "Lighthouse path", 2),
+        heading(SURVEY, "Next count", 2),
+    ];
+
+    /// Find a heading that has a line of its own.
+    const fn heading(text: &str, label: &'static str, depth: usize) -> Landmark {
+        let (text, line) = (text.as_bytes(), label.as_bytes());
+        let mut offset = 0;
+        while offset + line.len() < text.len() {
+            let starts = offset == 0 || text[offset - 1] == b'\n';
+            if starts && text[offset + line.len()] == b'\n' {
+                let mut same = 0;
+                while same < line.len() && text[offset + same] == line[same] {
+                    same += 1;
+                }
+                if same == line.len() {
+                    return Landmark {
+                        offset,
+                        label,
+                        depth,
+                    };
+                }
+            }
+            offset += 1;
+        }
+        panic!("a sample heading is not in its text")
+    }
 
     pub fn outline(id: DocumentId) -> &'static [Landmark] {
         match id {
             DocumentId::HarborNotes => &[Landmark {
                 offset: 0,
                 label: HARBOR_HEADING,
+                depth: 1,
             }],
             DocumentId::IslandNotes => &[Landmark {
                 offset: 0,
                 label: ISLAND_HEADING,
+                depth: 1,
             }],
-            DocumentId::Survey => &[Landmark {
-                offset: 0,
-                label: SURVEY_HEADING,
-            }],
+            DocumentId::Survey => &SURVEY_OUTLINE,
             _ => &[],
         }
     }
@@ -58,7 +115,6 @@ pub mod documents {
     pub const DISMISS_FILES: &str = "Close Files";
     pub const RESIZE_FILES: &str = "Files panel width";
     pub const DISMISS_OVERFLOW: &str = "Close open documents list";
-    pub const RESET: &str = "Reset documents";
     pub const EMPTY: &str = "No open documents";
     pub const DISCARD_TITLE: &str = "Close modified document?";
     pub const DISCARD_WARNING: &str = "This example document has unsaved changes.";
@@ -67,9 +123,25 @@ pub mod documents {
     pub const RESTORE_NOTICE: &str = "Unsaved copy · Original draft retained";
     pub const SIMULATE_RECOVERED_EDIT: &str = "Simulate edit to recovered copy";
 
+    /// The first copy of a name goes without a number, as the first note does.
+    pub fn recovered(copy: u32) -> String {
+        if copy == 1 {
+            RECOVERED.to_owned()
+        } else {
+            format!("{RECOVERED} {copy}")
+        }
+    }
+
+    fn recovery(row: Row) -> Option<(String, RecoveryDraft)> {
+        let DocumentId::Recovered(id) = row.id else {
+            return None;
+        };
+        Some((recovered(id.copy()), row.recovery()?))
+    }
+
     pub fn modified_parent(row: Row) -> String {
-        if let Some(draft) = row.recovery() {
-            format!("{RECOVERED} · {} · {}", draft.origin, draft.modified)
+        if let Some((copy, draft)) = recovery(row) {
+            format!("{copy} · {} · {}", draft.origin, draft.modified)
         } else {
             format!("{} · Modified", row.parent)
         }
@@ -83,9 +155,7 @@ pub mod documents {
             DocumentId::IslandNotes => {
                 "Island station · December 12\n\nThe north path is passable to the first lookout. Ice covers the steps beyond the fence. Take the west route when carrying the tripod.\n\nAsk the afternoon team to check the spare battery."
             }
-            DocumentId::Survey => {
-                "Winter seabird survey\n\n07:40 · North point · 15 gulls and 2 cormorants\n08:05 · West inlet · 6 eiders\n08:25 · Lighthouse path · No sightings\n\nRepeat the north point count at the next low tide."
-            }
+            DocumentId::Survey => SURVEY,
             DocumentId::TideLog => {
                 "Date,Time,Level (m),Direction\nDecember 12,06:15,0.42,Rising\nDecember 12,09:30,1.67,Rising\nDecember 12,12:05,1.12,Falling"
             }
@@ -96,6 +166,9 @@ pub mod documents {
                 "Item\tCount\tLocation\nField radio\t2\tCharging shelf\nSpare batteries\t8\tDrawer B\nRain gauge\t1\tWeather cabinet"
             }
             DocumentId::Recovered(id) => id.text(false),
+            DocumentId::Untitled(_) => {
+                "New note\n\nThis sample note exists only while the gallery is open."
+            }
         }
     }
 
@@ -128,9 +201,9 @@ pub mod documents {
     }
 
     fn target_name(row: Row) -> String {
-        let Row { title, parent, .. } = row;
-        if let Some(draft) = row.recovery() {
-            format!("{title}, {RECOVERED}, {}, {}", draft.origin, draft.modified)
+        let (title, parent) = (row.name(), row.parent);
+        if let Some((copy, draft)) = recovery(row) {
+            format!("{title}, {copy}, {}, {}", draft.origin, draft.modified)
         } else {
             format!("{title}, {parent}")
         }

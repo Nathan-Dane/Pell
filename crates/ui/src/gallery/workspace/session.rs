@@ -1,6 +1,6 @@
 use super::{
-    Action, FilesCommand, FindControl, Key, PanelMode, Scene, Workspace, docs, large, library::en,
-    reading, strip::document_icon,
+    Action, FilesCommand, FindControl, Key, Scene, Workspace, docs, large, library::en, reading,
+    strip::document_icon,
 };
 use crate::{
     ButtonKind, controls,
@@ -40,6 +40,7 @@ impl Workspace {
             Some(Key::SampleCommands),
             view.quit_sample().map(|_| Key::QuitSample),
             view.fail_checkpoint().map(|_| Key::FailCheckpoint),
+            Some(Key::Recovery),
         ]
         .into_iter()
         .flatten()
@@ -65,7 +66,7 @@ impl Workspace {
     }
 
     pub(super) fn sample_return(&self) -> Key {
-        if self.files.mode != PanelMode::Sheet && self.search.accepts(FindControl::Query) {
+        if !self.covers_document() && self.search.accepts(FindControl::Query) {
             FindControl::Query.into()
         } else {
             Key::SampleCommands
@@ -89,21 +90,11 @@ impl Workspace {
         }
     }
 
-    fn retry_key(&self) -> Option<Key> {
+    pub(super) fn retry_key(&self) -> Option<Key> {
         self.documents
             .view()
             .checkpoint_warning()
             .map(|_| Key::RetryCheckpoint)
-    }
-
-    pub(super) fn sheet_footer_keys(&self) -> impl Iterator<Item = Key> {
-        [
-            self.accepts(self.epoch, Key::SampleCommands)
-                .then_some(Key::SampleCommands),
-            self.retry_key(),
-        ]
-        .into_iter()
-        .flatten()
     }
 
     pub(super) fn warning_band(&self) -> Pixels {
@@ -171,7 +162,7 @@ impl Scene<'_, '_> {
         let fail_checkpoint = view.fail_checkpoint();
         let recovered = matches!(view.active(), Some(super::DocumentId::Recovered(_)));
         let group_checkpoint = recovered && quit.is_some();
-        let group_files = group_checkpoint && fail_checkpoint.is_none();
+        let quits = quit.is_some() || fail_checkpoint.is_some();
         let menu = modal::menu_card("sample-command-menu", self.p)
             .absolute()
             .w(sample_menu_width(client_width, edge))
@@ -206,6 +197,16 @@ impl Scene<'_, '_> {
                 )
                 .when(group_checkpoint, |row| row.mt(px(MENU_GROUP_GAP)))
             }))
+            .child(
+                self.sample_command(
+                    style,
+                    Key::Recovery,
+                    en::RECOVERY,
+                    false,
+                    Action::OpenRecovery,
+                )
+                .when(quits, |row| row.mt(px(MENU_GROUP_GAP))),
+            )
             .children([false, true].map(|fail| {
                 self.sample_command(
                     style,
@@ -218,7 +219,6 @@ impl Scene<'_, '_> {
                     false,
                     Action::Files(FilesCommand::Scenario(fail)),
                 )
-                .when(!fail && group_files, |row| row.mt(px(MENU_GROUP_GAP)))
             }))
             .children(self.scene.reading_commands().enumerate().map(
                 |(index, (key, label, selected, action))| {
@@ -348,8 +348,8 @@ impl Scene<'_, '_> {
                     .child(
                         div()
                             .min_w_0()
-                            .child(div().font_weight(FontWeight::SEMIBOLD).child(row.title))
-                            .child(div().text_size(px(12.)).child(super::singleton_origin(row))),
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child(row.name()))
+                            .child(div().text_size(px(12.)).child(row.details())),
                     ),
             )
             .children(progress.map(|label| div().text_size(px(13.)).child(label)))

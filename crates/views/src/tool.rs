@@ -7,7 +7,11 @@ use crate::{
     en::{self, file},
     icon::Icon,
     presentation::{
-        gallery::en::{self as gallery, patterns as decision},
+        gallery::{
+            en::{self as gallery, patterns as decision},
+            git::en as git,
+            tree::en as tree,
+        },
         gallery_documents as documents, gallery_find as find,
         gallery_library::en as library,
         gallery_markdown as markdown,
@@ -92,9 +96,14 @@ tools! {
     Pin => library::PIN, Pin;
     Unpin => library::UNPIN, Unpin;
     FileOptions => library::FILE_OPTIONS, More;
+    SwitchSpace => documents::SWITCH_SPACE, Space;
+    Reconnect => tree::RECONNECT, Link;
+    Git => git::TITLE, Branch;
+    Commit => git::COMMIT, Check;
     Find => find::FIND, Search;
     PreviousMatch => find::PREVIOUS, ChevronUp;
     NextMatch => find::NEXT, ChevronDown;
+    FileMatches => find::FILE_MATCHES, List;
     AllResults => find::ALL_RESULTS, Results;
     CloseFind => find::CLOSE, Close;
     CloseResults => find::CLOSE_RESULTS, Close;

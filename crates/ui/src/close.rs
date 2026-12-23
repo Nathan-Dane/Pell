@@ -3,7 +3,7 @@ use super::{
     icon::{Icon, IconSize, LEAD, icon, text_icon, text_lead},
     modal::{
         decision::{self, DecisionLayout},
-        filename::{self, Preview},
+        filename,
     },
     surfaces,
 };
@@ -15,11 +15,11 @@ use pell_design::appearance::SurfaceRole;
 use pell_views::operations::{
     Continuation, Decision, FileCommand, FileKind, FilePhase, Transition,
 };
-use pell_views::presentation::{CloseAnswer, CloseRequest, files::labels};
+use pell_views::presentation::{CloseAnswer, CloseRequest, files::labels, shell::OpenState};
 use pell_views::{file_type::FileType, tool::Tool};
 use std::{
     cell::{Cell, RefCell},
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
 };
 
@@ -52,36 +52,116 @@ fn wheel_offset(offset: Pixels, total: f32, limit: Pixels) -> (Pixels, f32) {
     (next, remainder)
 }
 
-fn leave_save_feedback(phase: &FilePhase) -> Option<(String, bool)> {
+/// Where a save goes if that is not the folder of the shown file.
+fn elsewhere<'a>(phase: &'a FilePhase, shown: &Path) -> Option<&'a Path> {
+    match phase {
+        FilePhase::Working {
+            kind: FileKind::Save | FileKind::SaveAs,
+            path,
+        } if path.parent() != shown.parent() => Some(path),
+        _ => None,
+    }
+}
+
+/// Locations of the shown file and of a save to another folder. Preparing them
+/// reads every open file with the same name, so redraws reuse the last answer.
+#[derive(Default)]
+struct Places {
+    open: OpenState,
+    destination: Option<PathBuf>,
+    shown: Option<String>,
+    elsewhere: Option<String>,
+}
+
+impl Places {
+    /// `opened` says that the open files may have changed. Ask for `peers`, the
+    /// others with the same name, only if an answer depends on them.
+    fn refresh(
+        &mut self,
+        opened: bool,
+        shown: &Path,
+        destination: Option<&Path>,
+        peers: impl FnOnce() -> Vec<PathBuf>,
+    ) {
+        if !opened && self.destination.as_deref() == destination {
+            return;
+        }
+        let peers = peers();
+        let paths: Vec<&Path> = std::iter::once(shown)
+            .chain(destination)
+            .chain(peers.iter().map(PathBuf::as_path))
+            .collect();
+        let mut found = CloseRequest::locations(&paths).into_iter();
+        self.shown = found.next().flatten();
+        self.elsewhere = destination.and(found.next().flatten());
+        self.destination = destination.map(Path::to_owned);
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct Feedback {
+    message: String,
+    location: Option<String>,
+    failed: bool,
+}
+
+impl Feedback {
+    fn full(&self) -> String {
+        match &self.location {
+            Some(location) => format!("{} · {location}", self.message),
+            None => self.message.clone(),
+        }
+    }
+
+    /// A reason wraps, so that no word of it is lost. Progress keeps one line.
+    /// It shortens the name first, since the location tells files apart.
+    fn visible(&self, width: f32, measure: impl Fn(&str) -> f32) -> String {
+        if self.failed {
+            return self.message.clone();
+        }
+        let location = self.location.as_ref().map_or_else(String::new, |location| {
+            format!(
+                " · {}",
+                filename::fit_middle(location, "", width / 2., &measure)
+            )
+        });
+        filename::fit_middle(&self.message, &location, width, measure)
+    }
+}
+
+/// Name the destination only if it is not the file the question already shows.
+fn leave_save_feedback(
+    phase: &FilePhase,
+    shown: Option<&Path>,
+    location: Option<String>,
+) -> Option<Feedback> {
     match phase {
         FilePhase::Working {
             kind: FileKind::Save | FileKind::SaveAs,
             path,
         } => {
-            let basename = CloseRequest::native_label(path.file_name().unwrap_or(path.as_os_str()));
-            Some((format!("{} · {basename}", labels::SAVING), false))
+            let message = if shown == Some(path.as_path()) {
+                labels::SAVING.into()
+            } else {
+                let name = CloseRequest::native_label(path.file_name().unwrap_or(path.as_os_str()));
+                format!("{} · {name}", labels::SAVING)
+            };
+            Some(Feedback {
+                message,
+                location,
+                failed: false,
+            })
         }
         FilePhase::Failed {
             kind: FileKind::Save | FileKind::SaveAs,
             error,
             ..
-        } => Some((error.message().into(), true)),
+        } => Some(Feedback {
+            message: error.message().into(),
+            location: None,
+            failed: true,
+        }),
         _ => None,
-    }
-}
-
-/// A reason wraps, so that no word of it is lost. Progress keeps one line and
-/// shortens only the chosen name.
-fn visible_feedback(
-    message: &str,
-    failed: bool,
-    width: f32,
-    measure: impl Fn(&str) -> f32,
-) -> String {
-    if failed {
-        message.to_owned()
-    } else {
-        filename::fit_middle(message, "", width, measure)
     }
 }
 
@@ -92,10 +172,10 @@ pub(super) struct Dialog {
     discard: FocusHandle,
     previous: FocusHandle,
     item: (String, &'static str, Option<PathBuf>),
+    places: RefCell<Places>,
     details: ScrollHandle,
     wheel_remainder: Rc<Cell<f32>>,
     layout: DecisionLayout,
-    preview: Rc<RefCell<Option<(Pixels, Preview)>>>,
 }
 
 impl Host {
@@ -194,10 +274,10 @@ impl Host {
             discard: cx.focus_handle().tab_stop(true),
             previous: window.focused(cx).unwrap_or_else(|| self.focus.clone()),
             item: (name, state, path.map(ToOwned::to_owned)),
+            places: RefCell::default(),
             details: ScrollHandle::new(),
             wheel_remainder: Rc::new(Cell::new(0.)),
             layout: DecisionLayout::new(window),
-            preview: Rc::default(),
         });
         window.focus(&dialog.cancel, cx);
         cx.notify();
@@ -287,6 +367,26 @@ impl Host {
         self.run_file(self.file_target(), command, window, cx);
     }
 
+    /// A file can finish opening or saving behind the question, so look at the
+    /// open files on each frame. That allocates nothing until one changed.
+    fn close_places(&self, dialog: &Dialog) -> (Option<String>, Option<String>) {
+        let (Some(shown), Some(active)) = (dialog.item.2.as_deref(), self.sessions.active_id())
+        else {
+            return (None, None);
+        };
+        let mut places = dialog.places.borrow_mut();
+        let opened = places.open.changed(self.sessions.items(), active);
+        let destination = elsewhere(self.file_lifecycle.phase(), shown);
+        places.refresh(opened, shown, destination, || {
+            self.sessions
+                .items()
+                .filter_map(|(_, screen)| screen.path())
+                .filter(|peer| peer != shown && peer.file_name() == shown.file_name())
+                .collect()
+        });
+        (places.shown.clone(), places.elsewhere.clone())
+    }
+
     // The paint-only document and native caption masks sit below this overlay.
     pub(super) fn confirm_close(
         &self,
@@ -297,18 +397,16 @@ impl Host {
     ) -> Stateful<Div> {
         let decision = self.file_lifecycle.decision().expect("active confirmation");
         let request = decision.request();
-        let details_overflow = dialog
-            .preview
-            .borrow()
-            .as_ref()
-            .is_some_and(|(_, p)| p.details)
-            && dialog.details.max_offset().y > px(0.);
+        let details_overflow = dialog.details.max_offset().y > px(0.);
         let save_command = self.leave_save_command(request);
         let can_save = save_command.is_some();
         let note_discard = !can_save
             && matches!(self.sessions.active(), Some(Screen::Example(p)) if p.source_input().is_none());
         let busy = self.leave_actions_locked();
-        let feedback = leave_save_feedback(self.file_lifecycle.phase());
+        let phase = self.file_lifecycle.phase();
+        let shown = dialog.item.2.as_deref();
+        let (here, elsewhere) = self.close_places(dialog);
+        let feedback = leave_save_feedback(phase, shown, elsewhere);
         let attempt = self.file_lifecycle.generation();
         let title = request.title(can_save);
         let summary = if note_discard {
@@ -468,15 +566,17 @@ impl Host {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(affected_item(p, dialog, details_overflow))
+                            .child(affected_item(p, dialog, here, details_overflow))
                             .child(div().flex_none().min_h(px(DETAIL_LINE)).when_some(
                                 feedback,
-                                |row, (message, failed)| {
-                                    let visible = visible_feedback(
-                                        &message,
-                                        failed,
-                                        dialog.layout.body_width(window, p)
-                                            - LEAD
+                                |row, feedback| {
+                                    let (message, failed) = (feedback.full(), feedback.failed);
+                                    let visible = feedback.visible(
+                                        dialog.layout.body_width(
+                                            window,
+                                            p,
+                                            decision::DECISION_WIDTH,
+                                        ) - LEAD
                                             - FEEDBACK_GAP
                                             - 1.,
                                         |text| {
@@ -534,85 +634,20 @@ impl Host {
     }
 }
 
-fn affected_item(p: Palette, dialog: &Dialog, details_overflow: bool) -> Stateful<Div> {
+/// A long name wraps in full, so the file appears once. Its location is as long
+/// as it needs to be. The full path is the accessible name.
+fn affected_item(
+    p: Palette,
+    dialog: &Dialog,
+    folder: Option<String>,
+    details_overflow: bool,
+) -> Stateful<Div> {
     let (name, state, path) = &dialog.item;
     let accessible_name = path.as_ref().map_or_else(
         || name.clone(),
         |path| CloseRequest::native_label(path.as_os_str()),
     );
-    let parent = path
-        .as_deref()
-        .and_then(std::path::Path::parent)
-        .filter(|path| !path.as_os_str().is_empty())
-        .map(|path| CloseRequest::native_label(path.as_os_str()));
-    let extension = path
-        .as_ref()
-        .and_then(|path| path.extension())
-        .and_then(|_| name.rsplit_once('.'))
-        .map(|(_, extension)| extension.to_owned());
-    let preview = dialog.preview.borrow().as_ref().map_or_else(
-        || {
-            Preview::new(
-                name,
-                extension.as_deref(),
-                parent.as_deref(),
-                state,
-                40.,
-                |text, _| text.chars().count() as f32,
-            )
-        },
-        |(_, preview)| preview.clone(),
-    );
-    let preview_cache = dialog.preview.clone();
-    let preview_name = name.clone();
     let state = *state;
-    let pinned = div()
-        .on_children_prepainted(move |children, window, _| {
-            let Some(first) = children.first() else {
-                return;
-            };
-            let width = first.size.width;
-            if preview_cache
-                .borrow()
-                .as_ref()
-                .is_some_and(|(previous, _)| *previous == width)
-            {
-                return;
-            }
-            let fitted = Preview::new(
-                &preview_name,
-                extension.as_deref(),
-                parent.as_deref(),
-                state,
-                (width.as_f32() - 1.).max(0.),
-                |text, bold| filename::measure(window, text, bold),
-            );
-            *preview_cache.borrow_mut() = Some((width, fitted));
-            window.request_animation_frame();
-        })
-        .flex()
-        .flex_col()
-        .w_full()
-        .child(
-            div()
-                .w_full()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_size(px(14.))
-                .line_height(px(DETAIL_LINE))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(gpui::Text::new_inaccessible(preview.name.into())),
-        )
-        .child(
-            div()
-                .mt(px(2.))
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_size(px(12.))
-                .line_height(px(DETAIL_LINE))
-                .text_color(rgb(p.quiet))
-                .child(gpui::Text::new_inaccessible(preview.origin.into())),
-        );
     let layout_scroll = dialog.details.clone();
     let wheel_scroll = dialog.details.clone();
     let wheel_remainder = dialog.wheel_remainder.clone();
@@ -620,7 +655,7 @@ fn affected_item(p: Palette, dialog: &Dialog, details_overflow: bool) -> Statefu
     surfaces::paint(div(), surfaces::recipe(p, SurfaceRole::Card))
         .id("affected-document")
         .role(Role::Group)
-        .aria_label(accessible_name.clone())
+        .aria_label(accessible_name)
         .aria_description(state)
         .on_scroll(move |event, window, cx| {
             let limit = wheel_scroll.max_offset().y;
@@ -651,9 +686,8 @@ fn affected_item(p: Palette, dialog: &Dialog, details_overflow: bool) -> Statefu
                 .flex_col()
                 .flex_1()
                 .min_w_0()
-                .child(pinned)
-                .when(preview.details, |column| {
-                    let text = div()
+                .child(
+                    div()
                         .on_children_prepainted(move |_, window, _| {
                             if (layout_scroll.max_offset().y > px(0.)) != details_overflow {
                                 window.request_animation_frame();
@@ -663,28 +697,47 @@ fn affected_item(p: Palette, dialog: &Dialog, details_overflow: bool) -> Statefu
                         .flex()
                         .flex_col()
                         .w_full()
-                        .mt_1()
                         .max_h(px(DETAIL_LINES * DETAIL_LINE))
                         .overflow_hidden()
                         .track_scroll(&dialog.details)
                         .whitespace_normal()
+                        .text_size(px(14.))
                         .line_height(px(DETAIL_LINE))
-                        .text_size(px(12.))
-                        .text_color(rgb(p.quiet))
+                        .font_weight(FontWeight::SEMIBOLD)
                         .child(
                             div()
                                 .flex_none()
                                 .child(gpui::Text::new_inaccessible(name.clone().into())),
-                        )
-                        .when(path.is_some(), |el| {
-                            el.child(
+                        ),
+                )
+                .child(
+                    div()
+                        .mt(px(2.))
+                        .flex()
+                        .whitespace_nowrap()
+                        .text_size(px(12.))
+                        .line_height(px(DETAIL_LINE))
+                        .text_color(rgb(p.quiet))
+                        .when_some(folder, |row, folder| {
+                            row.child(
+                                div()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .text_ellipsis_middle()
+                                    .child(gpui::Text::new_inaccessible(folder.into())),
+                            )
+                            .child(
                                 div()
                                     .flex_none()
-                                    .child(gpui::Text::new_inaccessible(accessible_name.into())),
+                                    .child(gpui::Text::new_inaccessible(" · ".into())),
                             )
-                        });
-                    column.child(text)
-                })
+                        })
+                        .child(
+                            div()
+                                .flex_none()
+                                .child(gpui::Text::new_inaccessible(state.into())),
+                        ),
+                )
                 .when(details_overflow, |el| {
                     el.child(
                         div()
@@ -717,49 +770,117 @@ fn leave_actions_lock_from_picker_start_until_the_attempt_settles() {
     assert!(!leave_save_in_flight(&FilePhase::Idle));
 }
 
-#[test]
-fn inline_save_feedback_announces_only_the_chosen_basename_and_retains_errors() {
-    use pell_views::operations::FileError;
-    use std::path::Path;
-
-    let path = Path::new("destination").join("export.md");
-    for kind in [FileKind::Save, FileKind::SaveAs] {
-        assert_eq!(
-            leave_save_feedback(&FilePhase::Working {
-                kind,
-                path: path.clone(),
-            }),
-            Some(("Saving… · export.md".into(), false)),
-        );
+#[cfg(test)]
+fn saving(path: &Path) -> FilePhase {
+    FilePhase::Working {
+        kind: FileKind::SaveAs,
+        path: path.to_owned(),
     }
-    assert_eq!(
-        leave_save_feedback(&FilePhase::Failed {
-            kind: FileKind::SaveAs,
-            path: Some(path),
-            error: FileError::Exists,
-        }),
-        Some((FileError::Exists.message().into(), true)),
-    );
-    assert!(leave_save_feedback(&FilePhase::Picking(FileKind::SaveAs)).is_none());
 }
 
 #[test]
-fn long_escaped_save_feedback_preserves_the_accessible_value() {
-    let basename = format!("{}\u{200B}-final.md", "survey".repeat(90));
-    let phase = FilePhase::Working {
-        kind: FileKind::SaveAs,
-        path: basename.clone().into(),
+fn save_feedback_names_only_a_different_destination_and_retains_errors() {
+    use pell_views::operations::FileError;
+
+    let shown = Path::new("a").join("src").join("notes.md");
+    let other = Path::new("b").join("src").join("notes.md");
+    let say = |path: &Path, shown: Option<&Path>| {
+        let phase = saving(path);
+        let mut places = Places::default();
+        if let Some(shown) = shown {
+            places.refresh(true, shown, elsewhere(&phase, shown), Vec::new);
+        }
+        leave_save_feedback(&phase, shown, places.elsewhere)
+            .expect("saving feedback")
+            .full()
+            .replace(std::path::MAIN_SEPARATOR, "/")
     };
-    let (value, failed) = leave_save_feedback(&phase).expect("saving feedback");
-    let visible = visible_feedback(&value, failed, 42., |text| text.chars().count() as f32);
-    assert!(!failed);
+    assert_eq!(say(&shown, Some(&shown)), "Saving…");
     assert_eq!(
-        value,
+        say(&shown.with_file_name("copy.md"), Some(&shown)),
+        "Saving… · copy.md"
+    );
+    // The same name in another folder is a different file.
+    assert_eq!(say(&other, Some(&shown)), "Saving… · notes.md · b/src");
+    assert_eq!(
+        say(&other.with_file_name("copy.md"), Some(&shown)),
+        "Saving… · copy.md · b/src"
+    );
+    assert_eq!(say(&shown, None), "Saving… · notes.md");
+
+    let failed = FilePhase::Failed {
+        kind: FileKind::SaveAs,
+        path: Some(other),
+        error: FileError::Exists,
+    };
+    let feedback = leave_save_feedback(&failed, Some(&shown), None).expect("reason");
+    assert!(feedback.failed);
+    assert_eq!(feedback.full(), FileError::Exists.message());
+    assert!(leave_save_feedback(&FilePhase::Picking(FileKind::SaveAs), None, None).is_none());
+}
+
+#[test]
+fn locations_are_prepared_again_only_when_a_file_or_the_destination_changes() {
+    let shown = Path::new("a").join("src").join("notes.md");
+    let other = Path::new("b").join("src").join("notes.md");
+    let to_other = saving(&other);
+    let mut places = Places::default();
+    let reads = Cell::new(0);
+    let mut look = |opened, phase: &FilePhase, peers: &[PathBuf]| {
+        places.refresh(opened, &shown, elsewhere(phase, &shown), || {
+            reads.set(reads.get() + 1);
+            peers.to_vec()
+        });
+        let read = |place: &Option<String>| {
+            place
+                .as_ref()
+                .map(|text| text.replace(std::path::MAIN_SEPARATOR, "/"))
+        };
+        (read(&places.shown), read(&places.elsewhere), reads.get())
+    };
+    let some = |text: &str| Some(text.to_owned());
+    let peers = std::slice::from_ref(&other);
+
+    assert_eq!(look(true, &FilePhase::Idle, &[]), (some("src"), None, 1));
+    assert_eq!(look(false, &FilePhase::Idle, &[]), (some("src"), None, 1));
+    // A file with the same name opens behind the question, then closes.
+    assert_eq!(
+        look(true, &FilePhase::Idle, peers),
+        (some("a/src"), None, 2)
+    );
+    assert_eq!(look(true, &FilePhase::Idle, &[]), (some("src"), None, 3));
+    // A destination in a folder with the same name counts as well.
+    let both = (some("a/src"), some("b/src"));
+    assert_eq!(
+        look(false, &to_other, &[]),
+        (both.0.clone(), both.1.clone(), 4)
+    );
+    assert_eq!(look(false, &to_other, &[]), (both.0, both.1, 4));
+    assert_eq!(look(false, &FilePhase::Idle, &[]), (some("src"), None, 5));
+}
+
+#[test]
+fn long_save_feedback_keeps_the_location_and_the_accessible_value() {
+    let name = format!("{}\u{200B}-final.md", "survey".repeat(90));
+    let phase = saving(Path::new(&name));
+    let feedback = leave_save_feedback(&phase, None, None).expect("saving feedback");
+    let width = |text: &str| text.chars().count() as f32;
+    assert_eq!(
+        feedback.full(),
         format!("Saving… · \\!{}\\u{{200B}}-final.md", "survey".repeat(90))
     );
+    let visible = feedback.visible(42., width);
     assert!(visible.contains('…'));
     assert!(visible.starts_with(labels::SAVING));
     assert!(visible.ends_with("-final.md"));
+
+    let located = Feedback {
+        location: Some("b/src".into()),
+        ..feedback
+    };
+    let visible = located.visible(42., width);
+    assert!(visible.ends_with(" · b/src") && width(&visible) <= 42.);
+    assert!(located.full().ends_with("-final.md · b/src"));
 }
 
 #[test]
@@ -778,9 +899,9 @@ fn a_failed_save_keeps_every_word_of_its_reason_in_a_narrow_window() {
             path: None,
             error,
         };
-        let (value, failed) = leave_save_feedback(&phase).expect("reason");
-        assert!(failed);
-        let shown = visible_feedback(&value, failed, 42., |text| text.chars().count() as f32);
+        let feedback = leave_save_feedback(&phase, None, None).expect("reason");
+        assert!(feedback.failed);
+        let shown = feedback.visible(42., |text| text.chars().count() as f32);
         assert_eq!(shown, error.message());
     }
 }

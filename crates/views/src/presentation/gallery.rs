@@ -2,10 +2,12 @@ pub mod appearance;
 pub mod documents;
 pub(crate) mod en;
 pub mod find;
+pub mod git;
 pub mod library;
 pub mod markdown;
 pub(crate) mod patterns;
 pub(crate) mod review;
+pub mod tree;
 
 use super::{Action, Content, Control, Presentation, State, modes};
 use crate::tool::Tool;

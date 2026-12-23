@@ -981,12 +981,15 @@ mod tests {
             width,
             height: 30.,
         };
-        // Sort in the dock, the sheet and the full sidebar, then the location.
+        // Sort in the dock, the sheet and the full sidebar, where it ends level
+        // with the tree. Then a button before the middle, and the location.
         for (client, trigger, left, top) in [
-            ((740., 510.), area(204., 75., 28.), 204., 111.),
-            ((740., 510.), area(656., 75., 28.), 390., 111.),
+            ((740., 510.), area(236., 75., 28.), 236., 111.),
+            ((740., 510.), area(688., 75., 28.), 422., 111.),
+            ((430., 390.), area(236., 75., 28.), 8., 111.),
+            ((430., 390.), area(378., 75., 28.), 112., 111.),
+            ((1080., 720.), area(1028., 75., 28.), 762., 111.),
             ((430., 390.), area(204., 75., 28.), 128., 111.),
-            ((1080., 720.), area(996., 75., 28.), 730., 111.),
             ((740., 510.), area(52., 74., 212.), 52., 110.),
         ] {
             for parts in [PICKED, NESTED] {
@@ -1328,13 +1331,15 @@ mod tests {
             height: 30.,
         };
         for (client, full, trigger, left) in [
-            ((740., 510.), false, 204., 204.),
+            ((740., 510.), false, 236., 236.),
             // In the full sidebar it ends with the button.
-            ((740., 510.), true, 656., 390.),
-            ((1080., 720.), true, 996., 730.),
-            // The smallest window keeps a margin on the right.
+            ((740., 510.), true, 688., 422.),
+            ((1080., 720.), true, 1028., 762.),
+            ((430., 390.), true, 378., 112.),
+            // Past the middle of the smallest window, the left margin comes
+            // before the button's edge. Before the middle, the right one does.
+            ((430., 390.), false, 236., 8.),
             ((430., 390.), false, 204., 128.),
-            ((430., 390.), true, 346., 80.),
         ] {
             let tall = height(Kind::Sort { full }.parts(), &[32.; MAX_ITEMS], CAPTION_LINE);
             let place = browser::popup(client, sort(trigger), tall);

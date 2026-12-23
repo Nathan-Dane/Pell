@@ -1,9 +1,12 @@
 //! File authority and saved baselines belong to the editing session.
+mod compare;
+
 use super::{
     CloseRequest, Inspection, Model, NoteIdentity, Presenter, ReadError, Snapshot, en, en::facts,
 };
 pub use crate::en::file as labels;
 use crate::icon::Icon;
+pub use compare::{Comparison, Side};
 use pell_actions::{Rejection, SavedText, TextSnapshot};
 use std::{
     io::{self, ErrorKind},

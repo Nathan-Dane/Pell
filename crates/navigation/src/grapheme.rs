@@ -5,12 +5,18 @@
 //! lookahead and earlier context. Retry with a larger limit on `Incomplete`.
 
 use pell_document::TextSnapshot;
-use unicode_segmentation::{GraphemeCursor, GraphemeIncomplete};
+use unicode_segmentation::{GraphemeCursor, GraphemeIncomplete, UnicodeSegmentation};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     InvalidOffset,
     Incomplete,
+}
+
+/// Each grapheme of a short label with its byte offset. This reads all of the
+/// text, so use the bounded queries below for documents.
+pub fn indices(text: &str) -> impl DoubleEndedIterator<Item = (usize, &str)> {
+    text.grapheme_indices(true)
 }
 
 /// Strictly earlier boundary, or `None` at the start of the snapshot.
@@ -145,4 +151,14 @@ fn after(text: &TextSnapshot, start: usize, ceiling: usize) -> Result<&str, Erro
         .find_map(|last| text.chunks(start..last + 1).ok())
         .and_then(|mut chunks| chunks.find(|s| !s.is_empty()))
         .ok_or(Error::Incomplete)
+}
+
+#[test]
+fn label_graphemes_keep_accents_joined_emoji_and_flags_whole() {
+    let found: Vec<_> = indices("e\u{301}👩\u{200D}🚀🇩🇰x").collect();
+    assert_eq!(
+        found,
+        [(0, "e\u{301}"), (3, "👩\u{200D}🚀"), (14, "🇩🇰"), (22, "x")]
+    );
+    assert_eq!(indices("").next(), None);
 }

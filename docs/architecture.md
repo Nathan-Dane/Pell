@@ -15,7 +15,8 @@ Only the second path can change a file on disk.
 [Edits](#changes-have-one-owner) · [Input](#input-and-composition) ·
 [History](#document-history-and-lifetime) · [Files](#file-operations) ·
 [Folders](#folder-browsing) ·
-[Native UI](#native-presentation) · [Clipboard](#plain-text-clipboard) ·
+[Native UI](#native-presentation) · [Gallery workspace](#gallery-workspace) ·
+[Clipboard](#plain-text-clipboard) ·
 [Formats](#extend-a-format) · [Checks](#pull-request-gates)
 
 | Package group | Responsibility |
@@ -234,6 +235,11 @@ without waiting for a frame. `viewport::list_cue` paints the scroll position in
 the surface's inset, outside the rows and without input. The sidebar's splitter
 starts past it, so pressing the bar never resizes.
 
+Files and these lists share one search face in `field::search`. `Fit` takes its
+measurements from the search that Design places in Files. The `TextField` inside
+keeps the text, focus, input method and accessible node, and each host keeps its
+own filter. File names use the bordered field instead.
+
 The UI's `sidebar` module owns whether Files is hidden, docked, a sheet or full.
 Design's `placement::browser` decides which form fits and places the panel, its
 edge and the document pane together, then everything inside the panel. Design's
@@ -309,8 +315,7 @@ text once and scans it off the input thread, one scan per window. Closing the
 page cancels the scan. A cancelled scan keeps its slot until it returns, and
 only the latest request waits behind it. A result counts only for the same
 request, menu, `OpenId`, pane binding and revision. `Located` keeps that identity
-with the headings and checks it again before moving the caret. A future heading
-ruler should use the same result instead of scanning again. If the text changed,
+with the headings and checks it again before moving the caret. If the text changed,
 the page scans again and nothing moves. A jump that succeeds also uncovers a
 note behind Files. Rows are built only while visible. The
 status line holds focus until the scan ends, so a press that began before the
@@ -600,10 +605,15 @@ The kit consumes portable state and typed intents from the views presentation
 API. Never expose native builders, styles or arbitrary child content to
 features. The layout crate is reserved for configurable island layout.
 Platform owns window lifetime, caption constraints, geometry and native
-capabilities. The desktop host owns one `WindowMaterials`. On macOS it reads
-Reduce Transparency and Increase Contrast at creation and once a second,
+capabilities. Each desktop and gallery host owns one `WindowMaterials`. On macOS
+it reads Reduce Transparency and Increase Contrast at creation and once a second,
 even while inactive. Only a change in effective support updates the GPUI
-background and requests a redraw. Dropping the host cancels the timer.
+background. That or a change of contrast requests a redraw. Dropping the host
+cancels the timer. `increased_contrast` returns the last sample, and the kit's
+window palette turns it into Design's `HighContrast` borders. The gallery's
+Controls scene keeps the profile chosen there. GPUI reports no contrast setting,
+and Pell has no reader for the Windows or Linux one, so both keep the standard
+borders.
 The kit paints Design's window tint once on the outer root, below the live
 or passive document. Native blur acts behind the window. Local blur has a
 separate capability under the same accessibility settings. Platform supplies
@@ -652,6 +662,33 @@ in-process grant calls actions directly. Consent stays human-controlled. When ad
 exercise keyboard focus, screen readers, long labels, high contrast, reduced
 motion, narrow layouts and opaque fallback. Externalize English strings from
 the first control. English labels live in Views.
+
+### Gallery workspace
+
+The gallery workspace uses built-in text, headings and destinations. Desktop's
+real folder browser, save lifecycle and on-demand Document overview are separate.
+The workspace models in Views own sample state and issue typed intents. The
+gallery UI owns placement, focus, scroll and dispatch.
+
+| Module | Responsibility |
+| --- | --- |
+| [gallery/documents](../crates/views/src/presentation/gallery/documents.rs) | Per-space tabs and active document, shared pins, sample document identity and recovered copies |
+| [gallery/tree](../crates/views/src/presentation/gallery/tree.rs) | Synthetic folders, collections and references, expansion, filtering and reconnects. Its revision follows the set of searchable files. |
+| [gallery/git](../crates/views/src/presentation/gallery/git.rs) | Simulated changed files, staging, commit message and commit outcome in memory |
+| [gallery/library](../crates/views/src/presentation/gallery/library.rs) and [gallery/patterns](../crates/views/src/presentation/gallery/patterns.rs) | Library row and action targets, sample open completions, recovery choices and draft state |
+| [gallery/find/files](../crates/views/src/presentation/gallery/find/files.rs) | Bounded search over supplied sample texts, grouped results and cross-file stepping |
+| [gallery/find/sections](../crates/views/src/presentation/gallery/find/sections.rs) | Matches grouped by the preceding sample heading, with leading matches assigned to the first section |
+| [workspace/sidebar](../crates/ui/src/gallery/workspace/sidebar.rs) and [workspace/files](../crates/ui/src/gallery/workspace/files.rs) | Files and Git surfaces, shared sidebar geometry, and the dock, sheet and full-width modes |
+| [workspace/finder](../crates/ui/src/gallery/workspace/finder.rs) and [workspace/ruler](../crates/ui/src/gallery/workspace/ruler.rs) | Search and results surfaces, reading position, and heading ruler interaction. [Design](../crates/design/src/placement/ruler.rs) fits the strokes. |
+| [workspace/context](../crates/ui/src/gallery/workspace/context.rs) | Header menus, space switching, sample file actions and Document overview. The overview and ruler use the same supplied headings. |
+
+The finder gathers files from the current tree and tabs, deduplicates by
+document identity and refreshes the results when the query, file sources or
+sample text change. Results borrow the Files position. Closing Find restores
+the prior arrangement unless a jump or edit needs the document exposed.
+Heading, file and search actions are checked against the current projection
+before dispatch. The ruler and overview use sample landmarks rather than
+scanning real documents.
 
 ### Icons
 

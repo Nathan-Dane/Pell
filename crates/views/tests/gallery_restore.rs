@@ -1,9 +1,11 @@
 use pell_views::{
     patterns::{Action, Decision, DraftId, Example, Sample as RecoverySample, State},
     presentation::{
-        gallery_documents::{Collection, DocumentId, Focus, RESTORE_NOTICE, Row, Sample},
+        gallery_documents::{
+            Collection, DocumentId, Focus, RECOVERED, RESTORE_NOTICE, Row, Sample,
+        },
         gallery_find::{Finder, Summary},
-        gallery_library::{Library, Section},
+        gallery_library::Library,
     },
     source::{Affinity, Anchor, Selection, Zoom},
 };
@@ -75,19 +77,12 @@ fn restore_uses_the_selected_duplicate_and_keeps_survey_and_drafts() {
     assert!(copy.accessible_name().contains(selected.modified));
     assert_eq!(RESTORE_NOTICE, "Unsaved copy · Original draft retained");
     assert_eq!(row(&documents, survey.id), survey);
-    let listing = Library::default().listing(&documents.view(), Section::OpenTabs);
-    assert!(
-        listing
-            .files
-            .iter()
-            .any(|file| file.row == survey && !file.active)
-    );
-    assert!(
-        listing
-            .files
-            .iter()
-            .any(|file| file.row == copy && file.active)
-    );
+    let view = documents.view();
+    let library = Library::default();
+    for (expected, active) in [(survey, false), (copy, true)] {
+        let file = library.file(&view, expected.id).expect("open file");
+        assert_eq!((file.row, file.open, file.active), (expected, true, active));
+    }
 
     let receipt = recovery.view().expect("restore receipt");
     assert_eq!(receipt.state, State::Restored(selected.id));
@@ -203,7 +198,11 @@ fn repeated_copies_keep_independent_checked_history_and_reading_selection() {
     assert!(finder.set_query(&query, "next count"));
     assert_eq!(finder.view().summary(), Summary::NoMatches);
     let edit = finder.view().revision_target().expect("first copy edit");
-    finder.simulate_edit(&edit).expect("checked edit");
+    let addition = finder.simulate_edit(&edit).expect("checked edit");
+    let start = first.body().len() + "\n\n".len();
+    assert_eq!(addition.reveal, Some(start));
+    assert_eq!(finder.view().anchor(), start);
+    assert!(finder.view().text()[start..].starts_with("Check these notes"));
     assert_eq!(finder.view().hits().count(), 1);
     assert!(!finder.set_query(&query, "late query"));
     let edited = finder.view().reading_state();
@@ -222,12 +221,15 @@ fn repeated_copies_keep_independent_checked_history_and_reading_selection() {
         .simulate_edit(&second_edit)
         .expect("independent edit");
     let second_reading = finder.view().reading_state();
+    assert_eq!(second_reading.anchor(), 0, "Find is closed");
 
     finder.bind_row_reading(first, Some(edited));
     assert_eq!(finder.view().text(), edited.text());
     assert!(finder.undo_edit(&late_undo).is_none());
     let undo = finder.view().undo_target().expect("fresh first copy undo");
-    finder.undo_edit(&undo).expect("checked undo");
+    let restored = finder.undo_edit(&undo).expect("checked undo");
+    assert_eq!(restored.reveal, Some(first.body().len()));
+    assert!(finder.view().edit_span().is_none());
     assert_eq!(finder.view().text(), first.body());
     assert!(finder.undo_edit(&undo).is_none());
     assert!(row(&documents, first.id).modified);
@@ -239,4 +241,68 @@ fn repeated_copies_keep_independent_checked_history_and_reading_selection() {
     assert_eq!(finder.view().text(), survey.body());
     assert_eq!(finder.view().reading_state().selection(), Some(selection));
     assert_eq!(finder.view().reading_state().anchor(), 6);
+}
+
+#[test]
+fn a_recovered_tab_is_qualified_only_beside_a_tab_of_the_same_name() {
+    let mut documents = Collection::new(Sample::Single);
+    let mut recovery = Example::new(RecoverySample::Recovery);
+    let drafts = recovery.view().expect("recovery list").drafts;
+    let untitled = drafts
+        .iter()
+        .find(|draft| draft.name == "Untitled")
+        .expect("a draft without a file");
+    let copy = restore(&mut documents, &mut recovery, untitled.id);
+    assert_eq!(documents.view().qualifier(copy), None);
+
+    let Some(Focus::Row(note)) = documents.new_note() else {
+        panic!("expected a note");
+    };
+    let note = row(&documents, note);
+    assert_eq!(note.name(), copy.name());
+    assert_eq!(documents.view().qualifier(copy), Some(RECOVERED.to_owned()));
+    assert_eq!(documents.view().qualifier(note), None);
+    // The name stays as it was, and the full name already says recovered.
+    assert_eq!(row(&documents, copy.id).name(), "Untitled");
+    assert!(copy.accessible_name().contains(RECOVERED));
+    assert_ne!(copy.accessible_name(), note.accessible_name());
+
+    // The next note has a number, so only the first one needs telling apart.
+    documents.new_note().expect("another note");
+    let close = documents.view().close(note.id).expect("open note");
+    assert!(documents.activate(close));
+    assert_eq!(documents.view().qualifier(copy), None);
+}
+
+#[test]
+fn repeated_copies_of_a_name_keep_their_own_numbers() {
+    let mut documents = Collection::new(Sample::Many);
+    let mut recovery = Example::new(RecoverySample::Recovery);
+    let mut copies = Vec::new();
+    // The same draft twice, then another draft of the same name.
+    for draft in [DraftId::Island, DraftId::Island, DraftId::Harbor] {
+        copies.push(restore(&mut documents, &mut recovery, draft));
+        recovery.reopen();
+    }
+    let names = ["Recovered", "Recovered 2", "Recovered 3"];
+    for (copy, name) in copies.iter().zip(names) {
+        assert_eq!(documents.view().qualifier(*copy).as_deref(), Some(name));
+        assert!(copy.accessible_name().contains(&format!(", {name}, ")));
+        assert!(copy.details().starts_with(&format!("{name} · ")));
+        assert!(copy.close_label().contains(&format!(", {name}, ")));
+    }
+
+    // Closing the first renames nothing, and its number is not used again.
+    let close = documents.view().close(copies[0].id).expect("open copy");
+    documents.activate(close);
+    let discard = documents
+        .view()
+        .close_confirmation()
+        .expect("unsaved copy")
+        .discard;
+    assert!(documents.activate(discard));
+    let next = restore(&mut documents, &mut recovery, DraftId::Island);
+    let view = documents.view();
+    assert_eq!(view.qualifier(copies[1]).as_deref(), Some("Recovered 2"));
+    assert_eq!(view.qualifier(next).as_deref(), Some("Recovered 4"));
 }

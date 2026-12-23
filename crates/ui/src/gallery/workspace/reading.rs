@@ -221,10 +221,6 @@ pub(super) fn end_clearance(viewport: Pixels, bottom: Pixels) -> Pixels {
     (viewport - bottom).max(px(0.))
 }
 
-pub(super) fn quick_find_reveal_guide(guide: Pixels, quick_top: Pixels, line: Pixels) -> Pixels {
-    guide.min((quick_top - line).max(px(0.)))
-}
-
 fn reveal_delta(y: Pixels, top: Pixels, bottom: Pixels, line: Option<Pixels>) -> Pixels {
     let target = line.map_or(top, |line| y.clamp(top, (bottom - line).max(top)));
     target - y
@@ -238,32 +234,22 @@ fn compact_match_reveal_scrolls_only_until_the_whole_line_is_visible() {
     assert_eq!(reveal_delta(px(75.), top, bottom, line), px(10.));
 }
 
-#[test]
-fn compact_warning_reveal_keeps_a_whole_match_line_above_quick_find() {
-    let compact_height = px(320.);
-    let warning_band = px(50.);
-    let quick_top = super::large::reading_bottom(compact_height - warning_band, Some((5., None)));
-    let line = px(28.);
-    let guide = quick_find_reveal_guide(px(130.), quick_top, line);
-    assert!(guide < px(130.));
-    assert_eq!(guide + line, quick_top);
-    assert_eq!(
-        compact_height - warning_band - end_clearance(compact_height - warning_band, guide),
-        guide
-    );
-}
-
 #[derive(Default)]
 struct Viewport {
     rendered: Option<Rendered>,
     last_reported: Point<Pixels>,
     pending: Option<RevealPosition>,
     back: Option<BackPosition>,
+    /// Where the text stood when Find opened.
+    origin: Option<BackPosition>,
+    scrollable: bool,
     reveal_generation: usize,
 }
 
 struct RevealPosition {
     offset: usize,
+    /// Bring the line to the top, even if it is on screen already.
+    top: bool,
     back: Option<BackPosition>,
 }
 
@@ -309,24 +295,110 @@ impl Reading {
 
     pub(super) fn reveal(&self, offset: usize) {
         let mut state = self.state.borrow_mut();
-        state.pending = Some(RevealPosition { offset, back: None });
+        state.pending = Some(RevealPosition {
+            offset,
+            top: false,
+            back: None,
+        });
         state.reveal_generation += 1;
     }
 
-    pub(super) fn remember_back(&self, anchor: usize) {
-        let mut state = self.state.borrow_mut();
-        state.back = (state.rendered.is_some() && state.pending.is_none()).then(|| BackPosition {
+    fn position(&self, state: &Viewport, anchor: usize) -> Option<BackPosition> {
+        (state.rendered.is_some() && state.pending.is_none()).then(|| BackPosition {
             anchor,
             offset: self.scroll.offset(),
             viewport: self.scroll.bounds().size,
             extent: self.scroll.max_offset(),
+        })
+    }
+
+    /// Go to a heading, with its section below it.
+    pub(super) fn reveal_top(&self, offset: usize) {
+        self.reveal(offset);
+        if let Some(pending) = &mut self.state.borrow_mut().pending {
+            pending.top = true;
+        }
+    }
+
+    /// Whether the last layout had more text than room.
+    pub(super) fn scrollable(&self) -> bool {
+        self.state.borrow().scrollable
+    }
+
+    /// Where scrolling took the reader since the position was last recorded.
+    pub(super) fn moved_to(&self) -> Option<usize> {
+        self.state
+            .borrow()
+            .unreported_position(self.scroll.offset(), self.scroll.bounds())
+    }
+
+    pub(super) fn at_end(&self) -> bool {
+        let y = self.scroll.offset().y;
+        y < px(0.) && y <= -self.scroll.max_offset().y
+    }
+
+    pub(super) fn remember_back(&self, anchor: usize) {
+        let mut state = self.state.borrow_mut();
+        state.back = self.position(&state, anchor);
+    }
+
+    pub(super) fn remember_origin(&self, anchor: usize) {
+        let mut state = self.state.borrow_mut();
+        state.origin = self.position(&state, anchor);
+    }
+
+    pub(super) fn forget_origin(&self) {
+        self.state.borrow_mut().origin = None;
+    }
+
+    #[cfg(test)]
+    pub(super) fn begin_at(&self, anchor: usize) {
+        self.state.borrow_mut().origin = Some(BackPosition {
+            anchor,
+            offset: Point::default(),
+            viewport: Size::default(),
+            extent: Point::default(),
         });
+    }
+
+    #[cfg(test)]
+    pub(super) fn pending_offset(&self) -> Option<usize> {
+        self.state
+            .borrow()
+            .pending
+            .as_ref()
+            .map(|reveal| reveal.offset)
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_origin(&self) -> bool {
+        self.state.borrow().origin.is_some()
+    }
+
+    /// Put the text back exactly where it stood when Find opened, if the reader
+    /// is still at the same place. Results beside it can have wrapped it anew.
+    pub(super) fn restore_origin(&self, anchor: usize) -> bool {
+        let mut state = self.state.borrow_mut();
+        let Some(origin) = state.origin.take().filter(|origin| origin.anchor == anchor) else {
+            return false;
+        };
+        state.pending = Some(RevealPosition {
+            offset: anchor,
+            top: false,
+            back: Some(origin),
+        });
+        state.reveal_generation += 1;
+        true
     }
 
     pub(super) fn restore_back(&self, offset: usize) {
         let mut state = self.state.borrow_mut();
         let back = state.back.take();
-        state.pending = Some(RevealPosition { offset, back });
+        state.pending = Some(RevealPosition {
+            offset,
+            top: false,
+            back,
+        });
         state.reveal_generation += 1;
     }
 
@@ -371,6 +443,8 @@ impl Reading {
         let mut state = self.state.borrow_mut();
         let position = self.scroll.offset();
         let offset = state.unreported_position(position, self.scroll.bounds())?;
+        // Deliberate scrolling can stay on the same byte within a partial line.
+        state.origin = None;
         state.last_reported = position;
         Some(offset)
     }
@@ -382,7 +456,7 @@ impl Reading {
         guide: Pixels,
         complete_line: bool,
         horizontal: bool,
-        current_match: Option<Range<usize>>,
+        reveal_span: Option<Range<usize>>,
         snap_lines: bool,
     ) -> Canvas<()> {
         let scroll = self.scroll.clone();
@@ -393,7 +467,12 @@ impl Reading {
                 let mut state = viewport.borrow_mut();
                 let position = scroll.offset();
                 let y = position.y;
-                if let Some(RevealPosition { offset, back }) = state.pending.take() {
+                if let Some(RevealPosition {
+                    offset,
+                    top: at_top,
+                    back,
+                }) = state.pending.take()
+                {
                     let paragraph = paragraphs
                         .iter()
                         .find(|paragraph| offset <= paragraph.source.end);
@@ -403,7 +482,7 @@ impl Reading {
                             .position_for_index(offset.saturating_sub(paragraph.source.start))
                     {
                         let bounds = scroll.bounds();
-                        let hit = current_match.as_ref().filter(|hit| {
+                        let hit = reveal_span.as_ref().filter(|hit| {
                             (offset == hit.start || offset == hit.end)
                                 && paragraph.source.start <= hit.start
                                 && hit.end <= paragraph.source.end
@@ -431,7 +510,7 @@ impl Reading {
                                 line_y,
                                 top,
                                 bottom,
-                                complete_line.then_some(reveal_height),
+                                (complete_line && !at_top).then_some(reveal_height),
                             )
                             .clamp(-scroll.max_offset().y - y, -y);
                             let mut snapped = delta;
@@ -492,6 +571,11 @@ impl Reading {
                         }
                     }
                     state.last_reported = position;
+                }
+                // Only a finished layout tells whether the text needs a ruler.
+                let scrollable = scroll.max_offset().y > px(0.);
+                if std::mem::replace(&mut state.scrollable, scrollable) != scrollable {
+                    window.defer(cx, |window, _| window.refresh());
                 }
                 state.rendered = Some(Rendered {
                     paragraphs: paragraphs.clone(),
@@ -568,6 +652,82 @@ fn back_falls_back_to_the_byte_anchor_after_reflow() {
         .expect("byte reveal");
     assert_eq!(reveal.offset, back.anchor);
     assert!(reveal.back.is_none());
+}
+
+#[test]
+fn a_heading_goes_to_the_top_and_a_match_only_into_view() {
+    let reading = Reading::new();
+    reading.reveal_top(40);
+    let top = |reading: &Reading| {
+        let pending = reading.state.borrow_mut().pending.take();
+        pending.map(|reveal| (reveal.offset, reveal.top))
+    };
+    assert_eq!(top(&reading), Some((40, true)));
+    reading.reveal(40);
+    assert_eq!(top(&reading), Some((40, false)));
+    let (guide, bottom) = (px(100.), px(300.));
+    assert_eq!(reveal_delta(px(180.), guide, bottom, None), px(-80.));
+    assert_eq!(reveal_delta(px(180.), guide, bottom, Some(px(26.))), px(0.));
+    assert!(!reading.scrollable());
+    assert!(!reading.at_end());
+}
+
+#[test]
+fn cancelling_after_a_temporary_reflow_restores_the_partial_line() {
+    for reflow_on_close in [false, true] {
+        let mut scene = super::finder::search_scene("e");
+        let origin = BackPosition {
+            anchor: scene.search.view().anchor(),
+            offset: point(px(-12.), px(-50.)),
+            viewport: gpui::size(px(734.), px(240.)),
+            extent: point(px(120.), px(450.)),
+        };
+        scene.search.reading.state.borrow_mut().origin = Some(origin);
+        super::finder::show_results(&mut scene);
+        scene.search.place_text(true);
+        scene.close_find();
+        scene.search.place_text(reflow_on_close);
+        let pending = scene
+            .search
+            .reading
+            .state
+            .borrow_mut()
+            .pending
+            .take()
+            .expect("restore");
+        let back = pending.back.expect("original scroll");
+        assert_eq!(
+            back.restore(pending.offset, origin.viewport, origin.extent),
+            Some(origin.offset)
+        );
+    }
+}
+
+#[test]
+fn closing_find_restores_the_exact_scroll_only_at_the_same_place() {
+    let origin = BackPosition {
+        anchor: 18,
+        offset: point(px(0.), px(-13.)),
+        viewport: gpui::size(px(360.), px(180.)),
+        extent: point(px(0.), px(240.)),
+    };
+    let reading = Reading::new();
+    assert!(!reading.restore_origin(18));
+    reading.state.borrow_mut().origin = Some(origin);
+    // Wrapping the text anew forgets Back, not where Find began.
+    reading.forget_back_position();
+    assert!(reading.restore_origin(18));
+    let reveal = reading.state.borrow_mut().pending.take();
+    let reveal = reveal.expect("pending restore");
+    let back = reveal.back.expect("exact position");
+    assert_eq!(
+        back.restore(reveal.offset, origin.viewport, origin.extent),
+        Some(origin.offset)
+    );
+    // It applies once, and not after the reader scrolled.
+    assert!(!reading.restore_origin(18));
+    reading.state.borrow_mut().origin = Some(origin);
+    assert!(!reading.restore_origin(40));
 }
 
 impl Viewport {
@@ -1034,6 +1194,83 @@ fn fixture_line(text: &str, wraps: &[usize]) -> WrappedLineLayout {
 }
 
 #[test]
+fn an_unwrapped_find_edit_keeps_the_whole_word_inside_the_pane_after_reflow() {
+    use super::{DocumentId, Workspace};
+
+    fn round_trip(scene: &mut Workspace) {
+        for id in [DocumentId::IslandNotes, DocumentId::HarborNotes] {
+            let switch = scene.documents.view().switch(id).expect("open tab");
+            assert!(scene.documents.activate(switch));
+            scene.search.bind_document(&scene.documents.view(), false);
+        }
+    }
+
+    fn assert_visible(scene: &Workspace, word: &str) {
+        assert!(!scene.search.wrap);
+        let span = scene.search.reveal_span().expect("edit span");
+        let text = scene.search.view().text();
+        assert_eq!(&text[span.clone()], word);
+        assert_eq!(scene.search.reading.pending_offset(), Some(span.end));
+        assert!(scene.search.highlights().next().is_none());
+
+        let paragraph = text.rsplit("\n\n").next().expect("last paragraph");
+        let base = text.len() - paragraph.len();
+        let line = fixture_line(paragraph, &[]);
+        let pane = pell_design::placement::workspace::reading(430., 430.);
+        let left = px(pane.left);
+        let right = left + px(pane.width);
+        let scale = scene.search.view().reading_state().zoom().factor();
+        let x = |byte| left + line.unwrapped_layout.x_for_index(byte - base) * scale;
+        let (start, end) = (x(span.start), x(span.end));
+        assert!(end > right);
+        for pan in [px(0.), left - end] {
+            let delta = reveal_span_delta(start + pan, end + pan, left, right);
+            assert!(start + pan + delta >= left);
+            assert!(end + pan + delta <= right);
+        }
+    }
+
+    let mut scene = super::finder::search_scene("tide");
+    scene.search.change_reading(Command::Wrap).expect("unwrap");
+    for _ in 0..4 {
+        scene.search.change_reading(Command::ZoomIn).expect("zoom");
+    }
+    for word in ["gauge", "marker"] {
+        if !scene.search.finding() {
+            let open = scene.search.view().open_from_reading();
+            scene
+                .activate_find(FindControl::Open.into(), open)
+                .expect("Find");
+        }
+        let edit = scene.search.view().revision_target().expect("Harbor");
+        scene
+            .search
+            .change_reading(Command::Edit(edit))
+            .expect("edit");
+        scene.close_find();
+        scene.search.place_text(true);
+        assert_visible(&scene, word);
+        round_trip(&mut scene);
+        assert_visible(&scene, word);
+    }
+
+    // Moving away from the edit retires its span even across another tab trip.
+    let open = scene.search.view().open_from_reading();
+    scene
+        .activate_find(FindControl::Open.into(), open)
+        .expect("Find");
+    let target = scene.search.view().target();
+    assert!(scene.search.finder.set_query(&target, "tide"));
+    let next = scene.search.view().next().expect("tide");
+    scene
+        .activate_find(FindControl::Next.into(), next)
+        .expect("next");
+    scene.close_find();
+    round_trip(&mut scene);
+    assert!(scene.search.view().edit_span().is_none());
+}
+
+#[test]
 fn wrapped_unicode_hit_reveals_both_lines_and_hides_a_partial_following_line() {
     let line = fixture_line("aé tide", &[1, 4]);
     assert_eq!(projected_byte(&line, px(20.)), 3);
@@ -1105,19 +1342,15 @@ fn match_ranges_map_into_each_rendered_fragment() {
 }
 
 #[test]
-fn compact_quick_find_leaves_scroll_room_to_reveal_the_final_line() {
-    let viewport = px(390.);
+fn a_reveal_under_the_find_row_leaves_visible_lines_still() {
     let geometry = pell_design::placement::workspace::reading(430., 430.);
-    let guide = px(geometry.top);
-    let line_height = px(1.57 * geometry.text);
-    let tail = end_clearance(viewport, guide);
-    let last_line = px(290.);
-    let last_line_bottom = last_line + line_height;
-    let max_scroll = last_line_bottom + tail - viewport;
-    let reveal_scroll = last_line - guide;
-    assert!(max_scroll >= reveal_scroll);
-    assert!(guide + line_height < viewport - px(170.));
-    let line_at_full_scroll = last_line - max_scroll;
-    assert!(line_at_full_scroll > px(0.));
-    assert!((f32::from(last_line_bottom - max_scroll - guide)).abs() < 0.01);
+    let line = px(1.57 * geometry.text);
+    let (row, bottom) = (px(93.), super::large::reading_bottom(px(390.)));
+    let top = super::large::reading_top(px(geometry.top), Some(row));
+    assert!(top > row);
+    assert!(top + line * 3. <= bottom);
+    // A line the row would touch moves clear of it. The next ones stay.
+    assert_eq!(reveal_delta(row, top, bottom, Some(line)), top - row);
+    assert_eq!(reveal_delta(top, top, bottom, Some(line)), px(0.));
+    assert_eq!(reveal_delta(bottom - line, top, bottom, Some(line)), px(0.));
 }

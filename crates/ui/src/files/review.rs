@@ -3,14 +3,26 @@ use super::{FileCommand, FileMenu, Host, Palette, Panel, controls, modal, readin
 use crate::{
     ButtonKind, button,
     icon::{Icon, IconSize, icon, text_lead},
-    modal::decision,
+    modal::{decision, filename},
     surfaces,
 };
 use gpui::{
-    Context, Div, FontWeight, KeyDownEvent, Role, Stateful, Window, div, point, prelude::*, px, rgb,
+    Context, Div, FontWeight, HighlightStyle, KeyDownEvent, Pixels, Role, Stateful, StyledText,
+    Window, div, point, prelude::*, px, rgb,
 };
-use pell_design::appearance::SurfaceRole;
-use pell_views::{presentation::CloseRequest, tool::Tool};
+use pell_design::appearance::{HighlightRecipe, HighlightTone, SurfaceRole};
+use pell_views::{
+    presentation::{
+        CloseRequest,
+        files::{Comparison, Side},
+    },
+    tool::Tool,
+};
+
+const WIDE_CARD: f32 = 710.;
+/// Below this height the explanation scrolls, which leaves room for the texts.
+const TALL_WINDOW: f32 = 560.;
+const VERSION_HEADER: f32 = 26.;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Action {
@@ -72,6 +84,12 @@ impl Host {
         // The comparison replaces File details and must not lead back to it.
         panel.showing_destination = false;
         panel.scroll.set_offset(Default::default());
+        // Both texts are captured and small. Compare them once, not per frame.
+        panel.comparison = self
+            .file_lifecycle
+            .review()
+            .and_then(|review| Some(Comparison::between(review.disk()?, review.proposed())));
+        panel.reveal_change.set(true);
         self.tab_navigation = true;
         window.focus(&panel.back, cx);
         cx.notify();
@@ -100,19 +118,29 @@ impl Host {
         } else {
             text::COMPARE
         };
-        let summary = review.summary();
-        let summary = match self.file_lifecycle.phase() {
+        let explanation = match panel.comparison.as_ref().and_then(Comparison::note) {
+            Some(note) => format!("{} {note}", review.summary()),
+            None => review.summary().to_owned(),
+        };
+        let held = match self.file_lifecycle.phase() {
             super::FilePhase::Failed {
                 error:
                     error @ (super::FileError::Busy
                     | super::FileError::Unavailable
                     | super::FileError::Stale),
                 ..
-            } => format!("{} {summary}", error.message()),
-            _ => match self.hold_feedback() {
-                Some(held) => format!("{held} {summary}"),
-                None => summary.to_owned(),
-            },
+            } => Some(error.message()),
+            _ => self.hold_feedback(),
+        };
+        let summary = match held {
+            Some(held) => format!("{held} {explanation}"),
+            None => explanation.clone(),
+        };
+        // Revealing a change must not hide why an answer was refused.
+        let (pinned, scrolled) = if window.viewport_size().height >= px(TALL_WINDOW) {
+            (Some(summary.clone()), None)
+        } else {
+            (held.map(ToOwned::to_owned), Some(explanation))
         };
         let cancel = self.save_review_button(p, panel, Action::Cancel, cx);
         let footer = decision::footer(
@@ -122,15 +150,29 @@ impl Host {
                 .map(|action| self.save_review_button(p, panel, action, cx)),
         );
         let side_by_side = window.viewport_size().width >= px(630.);
+        let layout = decision::DecisionLayout::new(window);
+        let width = if side_by_side {
+            WIDE_CARD
+        } else {
+            decision::DECISION_WIDTH
+        };
+        // The file stays named while its text scrolls. A path too long for one
+        // line is also given in full above the texts.
+        let destination = filename::fit_middle(
+            &path,
+            "",
+            layout.body_width(window, p, width) - 1.,
+            |text| filename::measure_at(window, text, pell_design::BODY_SIZE, false),
+        );
+        let full_path = (destination != path).then(|| path.clone());
         let versions = div()
             .flex()
             .gap_2()
             .when(!side_by_side, |row| row.flex_col())
             .child(version(
                 p,
-                "disk-version",
-                Icon::Disk,
-                text::DISK_VERSION,
+                panel,
+                Side::Disk,
                 review.disk().unwrap_or(if review.is_missing() {
                     text::NOT_ON_DISK
                 } else {
@@ -140,15 +182,14 @@ impl Host {
             ))
             .child(version(
                 p,
-                "proposed-version",
-                Icon::Edit,
-                text::PROPOSED_VERSION,
+                panel,
+                Side::Draft,
                 review.proposed(),
                 side_by_side,
             ));
-        let card = decision::DecisionLayout::new(window)
+        let card = layout
             .shell("save-review-card", p)
-            .when(side_by_side, |card| card.max_w(px(710.)))
+            .max_w(px(width))
             .occlude()
             .child(
                 div()
@@ -165,6 +206,24 @@ impl Host {
                         crate::heading(title)
                             .text_size(px(19.))
                             .font_weight(FontWeight::SEMIBOLD),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_none()
+                    .gap_1()
+                    .whitespace_normal()
+                    .children(pinned.map(|text| gpui::Text::new_inaccessible(text.into())))
+                    .child(
+                        div()
+                            .id("review-destination")
+                            .role(Role::Label)
+                            .aria_value(path)
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .child(gpui::Text::new_inaccessible(destination.into())),
                     ),
             )
             .child(
@@ -186,8 +245,12 @@ impl Host {
                                     .flex_col()
                                     .gap_3()
                                     .whitespace_normal()
-                                    .child(gpui::Text::new_inaccessible(summary.clone().into()))
-                                    .child(gpui::text!(id = "review-destination", path))
+                                    .children(
+                                        scrolled
+                                            .into_iter()
+                                            .chain(full_path)
+                                            .map(|text| gpui::Text::new_inaccessible(text.into())),
+                                    )
                                     .child(versions),
                             ),
                     )
@@ -320,7 +383,12 @@ impl Host {
             let next = match key.key.as_str() {
                 "up" => Some((offset + px(18.)).min(px(0.))),
                 "down" => Some((offset - px(18.)).max(-limit)),
-                _ => reading_offset(&key.key, offset, scroll.bounds().size.height, limit),
+                _ => reading_offset(
+                    &key.key,
+                    offset,
+                    reading_page(scroll.bounds().size.height),
+                    limit,
+                ),
             };
             let Some(y) = next else { return };
             scroll.set_offset(point(px(0.), y));
@@ -340,39 +408,200 @@ impl Host {
 
 fn version(
     p: Palette,
-    id: &'static str,
-    mark: Icon,
-    label: &'static str,
+    panel: &Panel,
+    side: Side,
     value: &str,
     side_by_side: bool,
 ) -> Stateful<Div> {
+    let (id, mark, label, tone) = match side {
+        Side::Disk => (
+            "disk-version",
+            Icon::Disk,
+            text::DISK_VERSION,
+            HighlightTone::Warm,
+        ),
+        Side::Draft => (
+            "proposed-version",
+            Icon::Edit,
+            text::PROPOSED_VERSION,
+            HighlightTone::Cool,
+        ),
+    };
+    let comparison = panel.comparison.as_ref();
+    let marks = comparison.map_or(&[][..], |comparison| comparison.marks(side));
+    let changed = comparison.and_then(|comparison| comparison.spoken(side, value));
+    let style = change_style(p.theme.highlight(tone));
+    let text = StyledText::new(value.to_owned())
+        .with_highlights(marks.iter().cloned().map(|range| (range, style)));
+    let first = comparison
+        .and_then(Comparison::first)
+        .filter(|(first, _)| *first == side)
+        .map(|(_, byte)| byte);
+    let body = div()
+        .font_family("monospace")
+        .when_some(first, |body, byte| {
+            let layout = text.layout().clone();
+            let scroll = panel.scroll.clone();
+            let pending = panel.reveal_change.clone();
+            body.on_children_prepainted(move |_, window, _| {
+                if !pending.get() {
+                    return;
+                }
+                let Some(change) = layout.position_for_index(byte) else {
+                    return;
+                };
+                pending.set(false);
+                let viewport = scroll.bounds();
+                let offset = scroll.offset().y;
+                let next = change_offset(
+                    change.y - viewport.top() - offset,
+                    layout.line_height(),
+                    viewport.size.height,
+                    scroll.max_offset().y,
+                );
+                if next != offset {
+                    scroll.set_offset(point(px(0.), next));
+                    window.request_animation_frame();
+                }
+            })
+        });
     let mut accessible = gpui::accesskit::Node::new(Role::Label);
     accessible.set_value(value);
     surfaces::paint(div(), surfaces::recipe(p, SurfaceRole::Card))
         .id(id)
+        .relative()
         .p_2()
         .when(side_by_side, |card| card.flex_1().min_w_0())
         .role(Role::Group)
         .aria_label(label)
+        .when_some(changed, |card, changed| card.aria_description(changed))
         .a11y_synthetic_children(move |builder| {
             let id = builder.synthetic_node_id(0);
             builder.push_child(id, accessible.clone());
         })
-        .child(
-            div()
+        .child(body.pt(px(VERSION_HEADER)).child(text))
+        // Use the full card even when the other column has more lines.
+        .child(version_header(p, &panel.scroll, mark, label))
+}
+
+/// Keep the heading inside its own version. In a stack the next heading
+/// enters with its text, while the previous one leaves with its card.
+fn header_top(start: Pixels, end: Pixels, viewport: Pixels) -> Pixels {
+    viewport.min(end - px(VERSION_HEADER)).max(start)
+}
+
+fn version_header(
+    p: Palette,
+    scroll: &gpui::ScrollHandle,
+    mark: Icon,
+    label: &'static str,
+) -> impl IntoElement {
+    let scroll = scroll.clone();
+    gpui::canvas(
+        move |bounds, window, cx| {
+            let top = header_top(bounds.top(), bounds.bottom(), scroll.bounds().top());
+            // The card itself is translucent. Cover the passing text with
+            // the same color the card makes over the dialog.
+            let fill = surfaces::color(surfaces::recipe(p, SurfaceRole::Dialog).fill)
+                .blend(surfaces::color(surfaces::recipe(p, SurfaceRole::Card).fill));
+            let mut heading = div()
+                .w(bounds.size.width)
+                .h(px(VERSION_HEADER))
+                .px_1()
+                .bg(fill)
                 .flex()
                 .items_center()
                 .gap(px(6.))
                 .text_color(rgb(p.quiet))
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(text_lead(mark))
-                .child(gpui::Text::new_inaccessible(label.into())),
-        )
-        .child(
-            div()
-                .font_family("monospace")
-                .child(gpui::Text::new_inaccessible(value.to_owned().into())),
-        )
+                .child(gpui::Text::new_inaccessible(label.into()))
+                .into_any_element();
+            heading.prepaint_as_root(
+                point(bounds.left(), top),
+                gpui::size(
+                    gpui::AvailableSpace::MaxContent,
+                    gpui::AvailableSpace::MaxContent,
+                ),
+                window,
+                cx,
+            );
+            heading
+        },
+        |_, mut heading, window, cx| heading.paint(window, cx),
+    )
+    .absolute()
+    .inset_2()
+    .left_1()
+    .right_1()
+}
+
+fn reading_page(height: Pixels) -> Pixels {
+    (height - px(VERSION_HEADER)).max(px(1.))
+}
+
+/// Weight marks a change as well, so it never depends on color alone.
+fn change_style(recipe: HighlightRecipe) -> HighlightStyle {
+    HighlightStyle {
+        background_color: Some(surfaces::color(recipe.background)),
+        color: Some(surfaces::color(recipe.foreground)),
+        font_weight: Some(FontWeight::SEMIBOLD),
+        ..Default::default()
+    }
+}
+
+/// Where to scroll so that a change `top` below the start of the content shows.
+/// Stay at the start if it shows there. Otherwise keep one line above it.
+fn change_offset(top: Pixels, line: Pixels, page: Pixels, limit: Pixels) -> Pixels {
+    if top + line <= page {
+        return px(0.);
+    }
+    let context = if reading_page(page) >= line * 3. {
+        line
+    } else {
+        px(0.)
+    };
+    (px(VERSION_HEADER) + context - top).clamp(-limit, px(0.))
+}
+
+#[test]
+fn stacked_headers_follow_their_own_card_through_the_transition() {
+    let top = |start, end| header_top(px(start), px(end), px(100.));
+    // Both versions are in view, then only the tail of the disk card.
+    assert_eq!(top(-800., 160.), px(100.));
+    assert_eq!(top(184., 1100.), px(184.));
+    assert_eq!(top(-850., 110.), px(84.));
+    assert_eq!(top(134., 1050.), px(134.));
+    // The disk heading is gone before the draft pins.
+    assert!(top(-900., 60.) + px(VERSION_HEADER) < px(100.));
+    assert_eq!(top(84., 1000.), px(100.));
+}
+
+#[test]
+fn far_down_change_clears_the_heading_and_paging_skips_no_text() {
+    let line = px(24.);
+    for height in [px(196.), px(494.)] {
+        let change = px(VERSION_HEADER) + line * 54.;
+        let limit = px(VERSION_HEADER) + line * 71. - height;
+        let offset = change_offset(change, line, height, limit);
+        assert_eq!(header_top(offset, offset + limit + height, px(0.)), px(0.));
+        assert!(change + offset >= px(VERSION_HEADER) + line);
+        assert!(change + offset + line <= height);
+        let page = reading_page(height);
+        let next = reading_offset("pagedown", px(0.), page, limit)
+            .expect("Page Down returns a reading offset");
+        assert_eq!(height + next, px(VERSION_HEADER));
+        assert_eq!(reading_offset("pageup", next, page, limit), Some(px(0.)));
+    }
+}
+
+#[test]
+fn opening_shows_the_first_change_with_context_and_stays_put_when_it_fits() {
+    let offset = |top, page| change_offset(px(top), px(20.), px(page), px(900.));
+    assert_eq!(offset(80., 100.), px(0.));
+    assert_eq!(offset(81., 100.), px(-35.));
+    assert_eq!(offset(400., 50.), px(-374.));
+    assert_eq!(offset(2_000., 100.), px(-900.));
 }
 
 #[test]

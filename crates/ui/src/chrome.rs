@@ -26,21 +26,6 @@ pub(super) struct WorkspaceIslands {
     pub gap: Option<(Pixels, Pixels)>,
     pub tabs: Option<(Pixels, Pixels)>,
     pub native_edge: Pixels,
-    pub results_cover_caption: bool,
-}
-
-impl From<placement::workspace::HeaderIslands> for WorkspaceIslands {
-    fn from(islands: placement::workspace::HeaderIslands) -> Self {
-        Self {
-            gap: None,
-            files: (px(islands.files.start), px(islands.files.end)),
-            tabs: islands
-                .tabs
-                .map(|bounds| (px(bounds.start), px(bounds.end))),
-            native_edge: px(islands.native_edge),
-            results_cover_caption: false,
-        }
-    }
 }
 
 impl WorkspaceIslands {
@@ -59,7 +44,6 @@ impl WorkspaceIslands {
             gap: Some((px(header.files.end), px(header.strip.start))),
             tabs: Some((px(header.trailing.start), px(header.trailing.end))),
             native_edge: client - native_right,
-            results_cover_caption: false,
         }
     }
 }
@@ -108,46 +92,6 @@ impl Chrome {
             active,
             overflow,
         })
-    }
-
-    pub(super) fn workspace_lane(
-        self,
-        caption: Caption,
-        width: Pixels,
-        editor: placement::panels::Bounds,
-        files_inset: Pixels,
-    ) -> placement::workspace::HeaderLane {
-        let native_right = match caption {
-            Caption::Overlay { right, .. } => right,
-            _ => px(0.),
-        };
-        placement::workspace::header_lane(
-            width.into(),
-            editor,
-            self.leading.into(),
-            native_right.into(),
-            files_inset.into(),
-        )
-    }
-
-    pub(super) fn workspace_editor_minimum(
-        self,
-        caption: Caption,
-        width: Pixels,
-        inset: Pixels,
-        overflow: f32,
-    ) -> f32 {
-        let native_right = match caption {
-            Caption::Overlay { right, .. } => right,
-            _ => px(0.),
-        };
-        placement::workspace::editor_minimum(
-            width.into(),
-            self.leading.into(),
-            native_right.into(),
-            inset.into(),
-            overflow,
-        )
     }
 
     // Exclude the complete island including its inset and disabled controls.
@@ -317,12 +261,7 @@ pub(super) fn window(
         );
     }
     if let Caption::Overlay { right, height } = caption {
-        let results_cover_caption = islands
-            .workspace
-            .is_some_and(|workspace| workspace.results_cover_caption);
-        let mask = div().when(!results_cover_caption, |mask| {
-            surfaces::paint(mask, surfaces::recipe(p, SurfaceRole::Window))
-        });
+        let mask = surfaces::paint(div(), surfaces::recipe(p, SurfaceRole::Window));
         return root.child(
             mask.absolute()
                 .top_0()
@@ -379,7 +318,6 @@ fn centered_tabs_leave_drag_space_between_controls() {
             gap: Some((px(190.), px(500.))),
             tabs: Some((px(1200.), px(1390.))),
             native_edge: width,
-            results_cover_caption: false,
         }),
         ..Default::default()
     };
@@ -664,59 +602,5 @@ fn empty_space_above_and_beside_islands_drags_without_covering_controls() {
         assert!(drag(buttons, 49.));
         assert!(drag(px(175.), 31.));
         assert!(!drag(px(175.), 51.));
-    }
-}
-
-#[test]
-fn workspace_caption_preserves_two_measured_controls_and_drag_gaps_at_y31() {
-    for (width, editor_start) in [(430., 0.), (735., 252.), (1600., 252.)] {
-        let width = px(width);
-        for caption in [
-            Caption::System,
-            Caption::TrafficLights,
-            Caption::Overlay {
-                right: px(139.25),
-                height: px(32.),
-            },
-        ] {
-            let frame = Chrome::layout(caption, width);
-            let editor = placement::panels::Bounds {
-                start: editor_start,
-                end: width.into(),
-            };
-            let lane = frame.workspace_lane(caption, width, editor, px(4.));
-            let workspace = WorkspaceIslands::from(lane.islands(lane.tab_room.min(190.)));
-            let (left, right) = workspace.tabs.expect("tabs fit in the minimum client");
-            let islands = Islands {
-                workspace: Some(workspace),
-                ..Islands::default()
-            };
-            let band = frame.drag(islands);
-            assert_eq!(0.5 * (band.top + band.bottom), px(31.));
-            assert!(workspace.files.0 >= frame.leading);
-            assert_eq!(band.leading_end, workspace.files.1);
-            assert_eq!(workspace.native_edge - band.trailing_end, left);
-            assert_eq!(workspace.native_edge - band.trailing_start, right);
-            assert!(left - workspace.files.1 >= px(16.));
-            assert!(workspace.native_edge - right >= px(16.));
-            let regions = frame.regions(width, width - workspace.native_edge, islands);
-            let tinted = Islands {
-                workspace: Some(WorkspaceIslands {
-                    results_cover_caption: true,
-                    ..workspace
-                }),
-                ..islands
-            };
-            assert!(
-                frame
-                    .regions(width, width - workspace.native_edge, tinted)
-                    .eq(frame.regions(width, width - workspace.native_edge, islands))
-            );
-            let row = regions.filter(|(_, t, _, b)| *t <= px(31.) && px(31.) < *b);
-            for (l, _, r, _) in row {
-                assert!(r <= workspace.files.0 || l >= workspace.files.1);
-                assert!(r <= left || l >= right);
-            }
-        }
     }
 }

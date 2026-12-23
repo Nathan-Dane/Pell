@@ -397,6 +397,13 @@ A successful write can update the baseline even when a pending close is stale.
    [frame](../crates/ui/src/frame.rs) and `NoticePlace` in the
    [sidebar](../crates/ui/src/sidebar.rs). Run
    `cargo test --locked -p pell-ui --lib warning`.
+5. If a change on disk goes unnoticed after returning to the window or a tab,
+   follow `recheck_file` in the [file UI](../crates/ui/src/files.rs) to the
+   [recheck slot](../crates/views/src/operations/lifecycle/recheck.rs) and the
+   [comparison](../crates/storage/src/save/standing.rs). Run
+   `cargo test --locked -p pell-views --test save_lifecycle recheck`,
+   `cargo test --locked -p pell-storage --lib standing` and
+   `cargo test --locked -p pell-desktop recheck`.
 
 Check [busy retry](../crates/views/tests/save_busy.rs) and
 [close](../crates/views/tests/close.rs).

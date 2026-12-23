@@ -14,8 +14,9 @@ use std::{
 
 pub use pell_actions::OpenId;
 mod lifecycle;
+pub(crate) use lifecycle::Rechecks;
 pub use lifecycle::{FileCompletion, FileKind, FileLifecycle, FilePhase, PickerCompletion};
-pub use lifecycle::{OpenReply, OpenResult, OpenWork, WriteWork};
+pub use lifecycle::{OpenReply, OpenResult, OpenWork, RecheckReply, RecheckWork, WriteWork};
 
 #[derive(Clone, Copy)]
 pub enum FileSource<'a> {

@@ -1449,6 +1449,279 @@ fn request(
     workspace.start_open(flow, job)
 }
 
+fn tab_warning(w: &WindowSessions, id: OpenId) -> Option<&'static str> {
+    match w.items().find(|(key, _)| *key == id) {
+        Some((_, Screen::Example(p))) => p.disk_warning(),
+        _ => panic!("an open note"),
+    }
+}
+
+/// Return to the window and let the comparison finish before anything else.
+fn recheck(w: &mut WindowSessions) -> bool {
+    w.window_returned();
+    let work = w.start_recheck().expect("a free slot");
+    let changed = w.finish_recheck(work.execute(FILES));
+    assert!(w.start_recheck().is_none(), "one return asks once");
+    changed
+}
+
+fn take_file(path: &str) -> (u64, String) {
+    DISK.with_borrow_mut(|disk| disk.files.remove(Path::new(path)).expect("a file"))
+}
+
+fn put_file(path: &str, file: (u64, String)) {
+    DISK.with_borrow_mut(|disk| disk.files.insert(path.into(), file));
+}
+
+#[test]
+fn recheck_changes_only_the_warning_of_an_editable_checked_note() {
+    let mut w = WindowSessions::new(Screen::Example(opened()));
+    let id = w.active_id().expect("active item");
+    insert(editor(w.active_mut()), "edit ");
+    let draft = editor(w.active_mut()).draft().expect("draft");
+    let text = draft.text().to_owned();
+    assert!(!recheck(&mut w));
+    assert_eq!(tab_warning(&w, id), None);
+
+    let original = take_file("bound");
+    let copy = original.1.clone();
+    let deny = |deny| DISK.with_borrow_mut(|disk| disk.deny_probe = deny);
+    let steps: [(&dyn Fn(), Option<&str>); 6] = [
+        (&|| (), Some(labels::DISK_MISSING)),
+        // The same bytes in another file are still a replacement.
+        (&|| install("bound", &copy), Some(labels::DISK_CHANGED)),
+        (&|| install("bound", "outside"), Some(labels::DISK_CHANGED)),
+        // A read without an answer keeps what is known.
+        (&|| deny(true), Some(labels::DISK_CHANGED)),
+        (
+            &|| {
+                deny(false);
+                put_file("bound", original.clone());
+            },
+            None,
+        ),
+        (&|| deny(true), None),
+    ];
+    for (change, expected) in steps {
+        change();
+        let before = tab_warning(&w, id);
+        assert_eq!(recheck(&mut w), before != expected);
+        assert_eq!(tab_warning(&w, id), expected);
+        let p = editor(w.active_mut());
+        assert_eq!(p.save_status(), expected.unwrap_or(labels::MODIFIED));
+        // The same revision, baseline and write gate as before.
+        assert!(p.accepts_draft(&draft));
+        assert_eq!(p.draft().expect("draft").text(), text);
+        assert_eq!(p.destination(), Some(Path::new("bound")));
+    }
+    deny(false);
+    let p = editor(w.active_mut());
+    p.source_command(&p.source_input().expect("source"), SourceCommand::Undo)
+        .expect("one undo");
+    assert_eq!(p.draft().expect("draft").text(), INITIAL);
+    assert_eq!(p.save_status(), labels::CLEAN);
+    assert_eq!(DISK.with_borrow(|disk| disk.writes), 0);
+}
+
+#[test]
+fn recheck_skips_tabs_without_an_editable_checked_file() {
+    let mut w = WindowSessions::new(Screen::Example(Presenter::untitled()));
+    assert!(w.start_recheck().is_none());
+    DISK.set(Disk::default());
+    install("bound", INITIAL);
+    DISK.with_borrow_mut(|disk| disk.deny_probe = true);
+    let read_only = FILES.open("bound".into()).expect("readable");
+    assert!(matches!(read_only, Opened::ReadOnly(_)));
+    w.add(read_only.into());
+    assert!(w.start_recheck().is_none());
+    w.window_returned();
+    assert!(w.start_recheck().is_none());
+
+    let mut empty = emptied();
+    empty.window_returned();
+    assert!(empty.start_recheck().is_none());
+}
+
+#[test]
+fn recheck_runs_once_and_follows_up_for_the_tab_in_front() {
+    let mut w = WindowSessions::new(Screen::Example(opened()));
+    let first = w.active_id().expect("active item");
+    let [second, third] = ["second", "third"].map(|path| {
+        install(path, INITIAL);
+        w.add_background(FILES.open(path.into()).expect("peer").into())
+    });
+    let work = w.start_recheck().expect("the first tab came to the front");
+    // The worker has read a change, but its answer is late.
+    install("bound", "outside");
+    let reply = work.execute(FILES);
+
+    for id in [second, first, third, second, third] {
+        assert!(w.activate(id));
+        assert!(w.start_recheck().is_none());
+        w.window_returned();
+        assert!(w.start_recheck().is_none());
+    }
+    let p = editor(w.active_mut());
+    insert(p, "typed ");
+    let typed = p.draft().expect("draft").text().to_owned();
+    p.mark_source(&p.source_input().expect("source"), None, "日", None)
+        .expect("preedit");
+    let input = p.source_input().expect("source");
+    install("third", "outside");
+
+    assert!(w.finish_recheck(reply));
+    assert_eq!(tab_warning(&w, first), Some(labels::DISK_CHANGED));
+    assert_eq!(tab_warning(&w, second), None);
+    assert_eq!(tab_warning(&w, third), None);
+    assert_eq!(w.active_id(), Some(third));
+
+    let work = w.start_recheck().expect("one follow-up");
+    assert!(w.finish_recheck(work.execute(FILES)));
+    assert_eq!(tab_warning(&w, second), None);
+    assert_eq!(tab_warning(&w, third), Some(labels::DISK_CHANGED));
+    assert!(w.start_recheck().is_none());
+
+    // The composition from before both answers still accepts its commit.
+    let p = editor(w.active_mut());
+    assert!(p.source_capture().is_some_and(|input| input.is_marked()));
+    p.insert_source(&input, None, "日").expect("commit");
+    assert_eq!(
+        p.draft().expect("draft").text(),
+        typed.replace("typed ", "typed 日")
+    );
+    assert_eq!(DISK.with_borrow(|disk| disk.writes), 0);
+}
+
+#[test]
+fn recheck_begun_before_a_save_is_withdrawn_but_keeps_its_slot() {
+    for saved in [true, false] {
+        let mut w = WindowSessions::new(Screen::Example(opened()));
+        let id = w.active_id().expect("active item");
+        insert(editor(w.active_mut()), "edit ");
+        let stalled = w.start_recheck().expect("comparison");
+        let original = take_file("bound");
+        let reply = stalled.execute(FILES);
+        put_file("bound", original);
+
+        // The stalled read does not hold up the save or typing.
+        let mut flow = FileLifecycle::default();
+        let job = save(&mut flow, editor(w.active_mut()));
+        let work = w.start_write(&mut flow, job).expect("admitted");
+        insert(editor(w.active_mut()), "more ");
+        for _ in 0..2 {
+            w.window_returned();
+            assert!(w.start_recheck().is_none());
+        }
+        DISK.with_borrow_mut(|disk| disk.deny = !saved);
+        let delivery = work.execute(FILES);
+        let (_, result) = w.deliver_write(&mut flow, delivery).expect("settled");
+        assert_eq!(matches!(result, FileCompletion::Saved), saved);
+        assert_eq!(w.writer(), None);
+
+        // A failed save keeps the same capture, yet the old answer stays out.
+        assert!(w.start_recheck().is_none(), "the slot is still taken");
+        assert!(!w.finish_recheck(reply));
+        assert_eq!(tab_warning(&w, id), None);
+        let work = w.start_recheck().expect("one follow-up after the save");
+        assert!(!w.finish_recheck(work.execute(FILES)));
+        assert_eq!(tab_warning(&w, id), None);
+        assert!(w.start_recheck().is_none());
+        assert_eq!(DISK.with_borrow(|disk| disk.writes), usize::from(saved));
+        assert!(w.active().is_some_and(Screen::dirty));
+    }
+}
+
+#[test]
+fn recheck_waits_for_a_save_that_is_already_running() {
+    let mut w = WindowSessions::new(Screen::Example(opened()));
+    let id = w.active_id().expect("active item");
+    insert(editor(w.active_mut()), "edit ");
+    let mut flow = FileLifecycle::default();
+    let job = save(&mut flow, editor(w.active_mut()));
+    let work = w.start_write(&mut flow, job).expect("admitted");
+    for _ in 0..2 {
+        w.window_returned();
+        assert!(w.start_recheck().is_none());
+    }
+    let delivery = work.execute(FILES);
+    assert!(matches!(
+        w.deliver_write(&mut flow, delivery),
+        Some((_, FileCompletion::Saved))
+    ));
+    // The follow-up compares with what the save wrote.
+    let work = w.start_recheck().expect("one follow-up");
+    install("bound", "outside");
+    assert!(w.finish_recheck(work.execute(FILES)));
+    assert_eq!(tab_warning(&w, id), Some(labels::DISK_CHANGED));
+    assert!(w.start_recheck().is_none());
+    assert_eq!(DISK.with_borrow(|disk| disk.writes), 1);
+}
+
+#[test]
+fn recheck_never_clears_the_warning_of_a_refused_save() {
+    let mut w = WindowSessions::new(Screen::Example(opened()));
+    let id = w.active_id().expect("active item");
+    insert(editor(w.active_mut()), "edit ");
+    let original = take_file("bound");
+    assert!(recheck(&mut w));
+    assert_eq!(tab_warning(&w, id), Some(labels::DISK_MISSING));
+
+    install("bound", "outside");
+    let mut flow = FileLifecycle::default();
+    let mut attempt = |w: &mut WindowSessions| {
+        let job = save(&mut flow, editor(w.active_mut()));
+        let work = w.start_write(&mut flow, job).expect("admitted");
+        let delivery = work.execute(FILES);
+        let (_, result) = w.deliver_write(&mut flow, delivery).expect("settled");
+        let compared = flow.review().is_some();
+        flow.dismiss();
+        (matches!(result, FileCompletion::Saved), compared)
+    };
+    assert_eq!(attempt(&mut w), (false, true));
+    assert_eq!(tab_warning(&w, id), Some(labels::DISK_CHANGED));
+
+    // Neither a match nor a different finding replaces what the save found.
+    put_file("bound", original);
+    assert!(!recheck(&mut w));
+    assert_eq!(tab_warning(&w, id), Some(labels::DISK_CHANGED));
+    let original = take_file("bound");
+    assert!(!recheck(&mut w));
+    assert_eq!(tab_warning(&w, id), Some(labels::DISK_CHANGED));
+    assert_eq!(DISK.with_borrow(|disk| disk.writes), 0);
+
+    put_file("bound", original);
+    assert_eq!(attempt(&mut w), (true, false));
+    assert_eq!(tab_warning(&w, id), None);
+    assert!(!recheck(&mut w));
+    assert_eq!(DISK.with_borrow(|disk| disk.writes), 1);
+}
+
+#[test]
+fn recheck_answers_reach_only_their_own_window_and_open_tab() {
+    let mut peer = WindowSessions::new(Screen::Example(opened()));
+    let work = peer.start_recheck().expect("comparison");
+    take_file("bound");
+    let foreign = work.execute(FILES);
+
+    let mut w = WindowSessions::new(Screen::Example(opened()));
+    let id = w.active_id().expect("active item");
+    let work = w.start_recheck().expect("comparison");
+    take_file("bound");
+    assert!(!w.finish_recheck(foreign));
+    assert_eq!(tab_warning(&w, id), None);
+    w.window_returned();
+    assert!(w.start_recheck().is_none(), "the slot is still taken");
+    assert!(w.finish_recheck(work.execute(FILES)));
+    assert_eq!(tab_warning(&w, id), Some(labels::DISK_MISSING));
+
+    // Closing the tab does not wait for the read.
+    let work = w.start_recheck().expect("the earlier return");
+    w.begin_tab_close();
+    assert_eq!(w.finish_close(), pell_views::CloseStep::Removed(id));
+    assert!(!w.finish_recheck(work.execute(FILES)));
+    assert_eq!(w.count(), 0);
+}
+
 #[test]
 fn concurrent_open_routes_both_orders_and_coalesces_aliases() {
     for alias in [false, true] {

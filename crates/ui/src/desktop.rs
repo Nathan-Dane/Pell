@@ -160,6 +160,7 @@ impl Host {
         }
         self.file_notice = None;
         self.remember_current();
+        self.recheck_file(cx);
         self.focus_screen(window, cx);
         cx.notify();
     }

@@ -1,8 +1,8 @@
 use pell_views::{
     presentation::{
-        gallery_documents::{Collection, DocumentId, Sample, View},
+        gallery_documents::{Collection, DocumentId, Sample, Space, View},
         gallery_library::{
-            Command, Effect, FileStatus, Library, MenuItem, OpenRequest, OpenResult, Section,
+            Command, Effect, FileStatus, Library, MenuItem, OpenRequest, OpenResult,
         },
     },
     tool::Tool,
@@ -19,8 +19,8 @@ fn request(library: &mut Library, view: &View<'_>, id: DocumentId) -> OpenReques
 }
 
 #[test]
-fn menu_targets_duplicate_names_and_pins_without_changing_collection() {
-    let collection = Collection::new(Sample::Many);
+fn menu_targets_duplicate_names_and_leaves_pinning_to_the_collection() {
+    let mut collection = Collection::new(Sample::Many);
     let view = collection.view();
     let mut library = Library::default();
     let harbor = library.menu(&view, HarborNotes).expect("Harbor Notes menu");
@@ -38,7 +38,7 @@ fn menu_targets_duplicate_names_and_pins_without_changing_collection() {
                 command: Command::Open
             },
             MenuItem::Action {
-                label: "Pin",
+                label: "Pin in window",
                 tool: Tool::Pin,
                 command: Command::TogglePin
             },
@@ -57,67 +57,47 @@ fn menu_targets_duplicate_names_and_pins_without_changing_collection() {
     );
 
     let before = view.rows().to_vec();
-    assert!(matches!(
-        library.apply(&view, &island.target, Command::TogglePin),
-        Some(Effect::PinChanged {
-            id: IslandNotes,
-            pinned: true
-        })
-    ));
+    let Some(Effect::Pin(pin)) = library.apply(&view, &island.target, Command::TogglePin) else {
+        panic!("expected a pin decision");
+    };
+    // Nothing moves until the collection takes the decision.
     assert_eq!(view.rows(), before.as_slice());
     assert_eq!(view.active(), Some(HarborNotes));
+    assert!(collection.activate(pin));
+    library.invalidate_targets(&collection.view());
+
+    let view = collection.view();
+    assert!(view.pinned(IslandNotes));
     assert!(
         library
             .apply(&view, &island.target, Command::TogglePin)
             .is_none()
     );
-    let pinned = library.listing(&view, Section::Pinned);
-    assert_eq!(pinned.files.len(), 1);
-    assert_eq!(pinned.files[0].row.id, IslandNotes);
-    let tabs = library.listing(&view, Section::OpenTabs);
-    assert!(!tabs.files[0].pinned);
-    assert_eq!(tabs.files[1].pin.label(), "Unpin");
-    assert!(matches!(
-        library.apply(&view, &tabs.files[1].target, Command::TogglePin),
-        Some(Effect::PinChanged {
-            id: IslandNotes,
-            pinned: false
-        })
-    ));
-    assert_eq!(
-        library.listing(&view, Section::Pinned).empty,
-        Some("No pinned files")
-    );
+    let harbor = library.file(&view, HarborNotes).expect("Harbor Notes");
+    assert!(harbor.active && harbor.open && !harbor.pinned);
+    let island = library.file(&view, IslandNotes).expect("Island Notes");
+    assert!(island.pinned);
+    assert_eq!(island.pin.label(), "Unpin");
+    let Some(Effect::Pin(unpin)) = library.apply(&view, &island.target, Command::TogglePin) else {
+        panic!("expected an unpin decision");
+    };
+    assert!(collection.activate(unpin));
+    assert!(!collection.view().pinned(IslandNotes));
 }
 
 #[test]
-fn projection_filters_current_tabs_and_clean_available_samples() {
+fn every_catalog_file_is_clean_until_it_is_opened() {
     let collection = Collection::new(Sample::Single);
     let view = collection.view();
-    let mut library = Library::default();
-    assert_eq!(library.listing(&view, Section::OpenTabs).files.len(), 1);
-    assert_eq!(library.listing(&view, Section::Available).files.len(), 6);
-    library.set_filter("ISLAND STATION");
-    let listing = library.listing(&view, Section::Available);
-    let island = listing
-        .files
-        .iter()
-        .find(|file| file.row.id == IslandNotes)
-        .expect("Island Notes in the filtered listing");
-    assert!(!island.row.modified);
-    assert!(!island.active);
-    assert!(
-        listing
-            .files
-            .iter()
-            .all(|file| file.row.parent == "Island station")
-    );
-
-    library.set_filter("missing file");
-    assert_eq!(
-        library.listing(&view, Section::Available).empty,
-        Some("No matching files")
-    );
+    let library = Library::default();
+    assert_eq!(library.catalog().len(), 6);
+    for row in library.catalog() {
+        let file = library.file(&view, row.id).expect("catalog file");
+        assert!(!file.row.modified);
+        assert_eq!(file.open, row.id == HarborNotes);
+        assert_eq!(file.active, row.id == HarborNotes);
+        assert!(!file.pinned && file.status.is_none());
+    }
 }
 
 #[test]
@@ -188,11 +168,8 @@ fn failed_open_can_retry_and_ignores_late_completion_from_original_attempt() {
     let first = request(&mut library, &view, IslandNotes);
     let status = |library: &Library| {
         library
-            .listing(&view, Section::Available)
-            .files
-            .into_iter()
-            .find(|file| file.row.id == IslandNotes)
-            .expect("Island Notes in available files during open and retry")
+            .file(&view, IslandNotes)
+            .expect("Island Notes during open and retry")
             .status
     };
     assert!(matches!(status(&library), Some(FileStatus::Loading(_))));
@@ -314,7 +291,7 @@ fn close_uses_collection_guard_and_captured_open_actions_refuse_a_closed_tab() {
     let closed = library
         .menu(&view, IslandNotes)
         .expect("closed Island Notes sample menu");
-    assert_eq!(closed.items.len(), 3);
+    assert_eq!(closed.items.len(), 2);
     assert_eq!(
         closed.items[0],
         MenuItem::Action {
@@ -331,7 +308,7 @@ fn close_uses_collection_guard_and_captured_open_actions_refuse_a_closed_tab() {
 }
 
 #[test]
-fn pin_survives_close_and_late_insertion_keeps_the_active_tab() {
+fn late_insertion_behind_a_pin_keeps_the_active_tab() {
     let mut collection = Collection::new(Sample::Many);
     let mut library = Library::default();
     for id in [IslandNotes, Survey] {
@@ -344,22 +321,28 @@ fn pin_survives_close_and_late_insertion_keeps_the_active_tab() {
     let pending = request(&mut library, &collection.view(), IslandNotes);
     let view = collection.view();
     let target = library.menu(&view, HarborNotes).expect("Harbor tab").target;
-    assert!(matches!(
-        library.apply(&view, &target, Command::TogglePin),
-        Some(Effect::PinChanged { pinned: true, .. })
-    ));
-    let replacement = view.rows()[1].id;
-    let switch = view.switch(replacement).expect("second open tab");
+    let Some(Effect::Pin(pin)) = library.apply(&view, &target, Command::TogglePin) else {
+        panic!("expected a pin decision");
+    };
+    assert!(collection.activate(pin));
+    let view = collection.view();
+    let replacement = view.rows()[0].id;
+    assert_ne!(replacement, HarborNotes);
+    assert_eq!(view.active(), Some(HarborNotes));
+    // Choosing another tab while the file loads drops its claim to focus.
+    let target = library.menu(&view, replacement).expect("open tab").target;
+    let Some(Effect::Activate {
+        id,
+        decision: Some(switch),
+    }) = library.apply(&view, &target, Command::Open)
+    else {
+        panic!("expected a switch to the other tab");
+    };
+    assert_eq!(id, replacement);
     assert!(collection.activate(switch));
+    assert_eq!(collection.view().active(), Some(replacement));
     library.invalidate_targets(&collection.view());
 
-    let view = collection.view();
-    let target = library.menu(&view, HarborNotes).expect("pinned tab").target;
-    let Some(Effect::Close(close)) = library.apply(&view, &target, Command::Close) else {
-        panic!("expected guarded close");
-    };
-    assert!(collection.activate(close));
-    library.invalidate_targets(&collection.view());
     let Some(Effect::Open { row, activate }) =
         library.complete_open(&collection.view(), &pending, OpenResult::Ready)
     else {
@@ -369,24 +352,10 @@ fn pin_survives_close_and_late_insertion_keeps_the_active_tab() {
     assert!(collection.open_sample(row.id, activate));
     let view = collection.view();
     assert_eq!(view.active(), Some(replacement));
-    let pinned = library.listing(&view, Section::Pinned);
-    assert_eq!(pinned.files[0].row.id, HarborNotes);
-    assert!(!pinned.files[0].open);
-}
-
-#[test]
-fn filtering_distinguishes_empty_scope_from_no_matching_rows() {
-    let collection = Collection::new(Sample::Single);
-    let mut library = Library::default();
-    library.set_filter("missing file");
-    assert_eq!(
-        library.listing(&collection.view(), Section::Pinned).empty,
-        Some("No pinned files")
-    );
-    assert_eq!(
-        library.listing(&collection.view(), Section::OpenTabs).empty,
-        Some("No matching files")
-    );
+    // The new tab goes before the pin, which stays last.
+    let last = view.rows().last().expect("pinned row");
+    assert_eq!(last.id, HarborNotes);
+    assert!(view.pinned(HarborNotes));
 }
 
 #[test]
@@ -394,21 +363,30 @@ fn duplicate_origins_are_recognized_even_if_the_other_sample_is_closed() {
     let collection = Collection::new(Sample::Single);
     let view = collection.view();
     let library = Library::default();
-    let catalog = library.listing(&view, Section::Available);
+    let row = |id| library.file(&view, id).expect("sample file").row;
     for id in [HarborNotes, IslandNotes] {
-        let row = catalog
-            .files
-            .iter()
-            .find(|file| file.row.id == id)
-            .expect("duplicate sample")
-            .row;
-        assert!(library.has_duplicate(&view, row));
+        assert!(library.has_duplicate(&view, row(id)));
     }
-    let survey = catalog
-        .files
-        .iter()
-        .find(|file| file.row.id == Survey)
-        .expect("survey sample")
-        .row;
-    assert!(!library.has_duplicate(&view, survey));
+    assert!(!library.has_duplicate(&view, row(Survey)));
+}
+
+#[test]
+fn another_space_never_receives_what_the_last_one_was_opening() {
+    let mut collection = Collection::new(Sample::Single);
+    let mut library = Library::default();
+    let pending = request(&mut library, &collection.view(), Survey);
+    let switch = collection
+        .view()
+        .switch_space(Space::Journal)
+        .expect("another space");
+    assert!(collection.activate(switch));
+    library.change_space();
+    let view = collection.view();
+    assert!(
+        library
+            .complete_open(&view, &pending, OpenResult::Ready)
+            .is_none()
+    );
+    let file = library.file(&view, Survey).expect("sample file");
+    assert_eq!(file.status, None);
 }

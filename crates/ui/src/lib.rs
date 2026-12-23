@@ -40,7 +40,7 @@ use controls::{
     is_traversal, pointer_focus, repeated_activation,
 };
 use gpui::{Context, Div, FocusHandle, Render, Role, Stateful, Window, div, prelude::*, px, rgb};
-use pell_design::appearance::{ColorScheme, Theme};
+use pell_design::appearance::{BorderPolicy, ColorScheme, Theme};
 use pell_views::{
     presentation::{Content, Control, Inspection, Intent, Presentation, Presenter},
     window::{Screen, WindowSessions},
@@ -62,6 +62,7 @@ impl Palette {
         }
     }
 
+    #[cfg(test)]
     fn for_scheme(scheme: ColorScheme) -> Self {
         Self::new(Theme {
             scheme,
@@ -160,9 +161,12 @@ fn launch(
         })
         .detach();
         let mut host = Host {
-            materials: files
-                .as_ref()
-                .map(|_| pell_platform::WindowMaterials::new(window, cx)),
+            // The gallery stays opaque but follows the contrast setting.
+            materials: Some(pell_platform::WindowMaterials::new(
+                files.is_some(),
+                window,
+                cx,
+            )),
             #[cfg(target_os = "macos")]
             lights: None,
             local: Default::default(),
@@ -345,9 +349,58 @@ fn window_palette(window: &Window) -> Palette {
         Light | VibrantLight => ColorScheme::Light,
         Dark | VibrantDark => ColorScheme::Dark,
     };
+    native_palette(
+        scheme,
+        pell_platform::increased_contrast(),
+        window.scale_factor(),
+    )
+}
+
+/// What the system asks for: its colors, stronger borders and scale.
+fn native_palette(scheme: ColorScheme, increased_contrast: bool, scale_factor: f32) -> Palette {
+    let borders = if increased_contrast {
+        BorderPolicy::HighContrast
+    } else {
+        BorderPolicy::default()
+    };
     Palette {
-        scale_factor: window.scale_factor(),
-        ..Palette::for_scheme(scheme)
+        scale_factor,
+        ..Palette::new(Theme {
+            scheme,
+            borders,
+            ..Theme::default()
+        })
+    }
+}
+
+#[test]
+fn increased_contrast_strengthens_every_window_border_and_nothing_else() {
+    use pell_design::appearance::{BorderRole, SurfaceRole};
+    for scheme in [ColorScheme::Light, ColorScheme::Dark] {
+        let standard = native_palette(scheme, false, 2.);
+        let strong = native_palette(scheme, true, 2.);
+        assert_eq!(standard.theme, Palette::for_scheme(scheme).theme);
+        assert_eq!(strong.scale_factor, 2.);
+        assert_eq!((strong.ink, strong.paper), (standard.ink, standard.paper));
+        for role in [
+            BorderRole::Surface,
+            BorderRole::Control,
+            BorderRole::Field,
+            BorderRole::Overlay,
+            BorderRole::Entity,
+            BorderRole::Divider,
+        ] {
+            let border = strong.theme.border(role).expect("high contrast border");
+            assert_eq!((border.color.rgb, border.color.alpha), (strong.ink, 1.));
+        }
+        for role in [SurfaceRole::Island, SurfaceRole::Space, SurfaceRole::Menu] {
+            assert_ne!(
+                surfaces::recipe(strong, role).border,
+                surfaces::recipe(standard, role).border
+            );
+        }
+        // Keyboard focus still stands apart from a border at rest.
+        assert_ne!(strong.theme.focus_ring().stroke.color.rgb, strong.ink);
     }
 }
 

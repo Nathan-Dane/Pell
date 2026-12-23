@@ -1,11 +1,11 @@
 //! The folder tree and the search above it, bound to the window's browser. The
 //! browser owns every row, its focus and its filter. This draws them, passes on
 //! keys and presses, and runs the browser's work away from the input thread.
-use super::{BACK, BUTTON_BORDER, CHOOSE, SEARCH_TEXT, popup::Kind, within};
+use super::{BACK, BUTTON_BORDER, CHOOSE, popup::Kind, within};
 use crate::{
     Host, Palette, button,
     controls::ButtonKind,
-    field::{Event, TextField},
+    field::{Event, TextField, search},
     icon::{Hint, Icon, IconSize, icon, lead},
     modal, surfaces, viewport,
 };
@@ -28,6 +28,10 @@ use std::{ops::Range, time::Duration};
 
 const SEARCH_BYTES: usize = 256;
 const LABEL_LINE: f32 = 16.;
+/// A folder's name and the note below it share the height of one row.
+const NOTED_LABEL_TOP: f32 = 1.;
+const NOTE_TOP: f32 = 16.;
+const NOTE_LINE: f32 = 14.;
 const FOLDER_WEIGHT: FontWeight = FontWeight::MEDIUM;
 /// How long a scroll rests before the tree settles on a whole row.
 const SETTLE: Duration = Duration::from_millis(120);
@@ -149,6 +153,19 @@ fn row_detail(row: &Row<'_>) -> Option<&'static str> {
         (_, Some(FolderState::Loading)) => Some(text::LOADING_FOLDER),
         (EntryKind::Link, _) => Some(text::FOLDER_LINK),
         (EntryKind::Unavailable, _) => Some(text::ENTRY_UNAVAILABLE),
+        _ => folder_note(row),
+    }
+}
+
+/// What an open folder says below its name, where its missing rows cannot. An
+/// unreadable folder never looks empty, even without its color.
+fn folder_note(row: &Row<'_>) -> Option<&'static str> {
+    if row.expanded != Some(true) {
+        return None;
+    }
+    match (row.state, row.children) {
+        (Some(FolderState::Failed(error)), _) => Some(browse_error(error)),
+        (Some(FolderState::Ready), Some(0)) => Some(text::EMPTY_FOLDER),
         _ => None,
     }
 }
@@ -176,7 +193,7 @@ impl Host {
             return view.search.read(cx).focus().clone();
         }
         let model = Field::new("", SEARCH_BYTES).expect("empty search");
-        let search = cx.new(|cx| TextField::new(model, window, cx).with_text_size(px(SEARCH_TEXT)));
+        let search = cx.new(|cx| search::input(model, window, cx));
         cx.subscribe_in(&search, window, Self::search_event)
             .detach();
         let focus = search.read(cx).focus().clone();
@@ -853,12 +870,31 @@ impl Host {
                 .items_center()
                 .child(icon(arrow, IconSize::Medium, mark))
         });
-        let name = within(div(), place.label, origin)
+        let note = folder_note(row);
+        let mut label_area = place.label;
+        if note.is_some() {
+            label_area.top = NOTED_LABEL_TOP;
+        }
+        let name = within(div(), label_area, origin)
             .truncate()
             .line_height(px(LABEL_LINE))
             .text_color(rgb(ink))
             .when(folder, |el| el.font_weight(FOLDER_WEIGHT))
             .child(gpui::Text::new_inaccessible(label.clone().into()));
+        // The row's description already reads this to a screen reader.
+        let note = note.map(|note| {
+            let area = Area {
+                top: NOTE_TOP,
+                height: NOTE_LINE,
+                ..place.label
+            };
+            within(div(), area, origin)
+                .truncate()
+                .line_height(px(NOTE_LINE))
+                .text_size(px(search::TEXT_SIZE))
+                .text_color(rgb(mark))
+                .child(gpui::Text::new_inaccessible(note.into()))
+        });
         let target = within(div().id("folder-target"), place.target, origin)
             .rounded(px(ROW_RADIUS))
             .when(live, |el| {
@@ -923,6 +959,7 @@ impl Host {
             .children(disclosure)
             .child(within(div(), place.icon, origin).child(lead(row.icon(), mark)))
             .child(name)
+            .children(note)
             .children(options);
         if !live {
             return face;
@@ -1301,5 +1338,49 @@ mod tests {
         let row = browser.row(0).expect("failed folder");
         assert!(matches!(row.state, Some(FolderState::Failed(_))));
         assert!(row_detail(&row).is_some());
+        assert_eq!(folder_note(&row), row_detail(&row));
+        assert_ne!(folder_note(&row), Some(text::EMPTY_FOLDER));
+        // Closed again, only the icon and description report it.
+        assert!(browser.toggle(&entry));
+        let row = browser.row(0).expect("closed folder");
+        assert_eq!(folder_note(&row), None);
+    }
+
+    #[test]
+    fn an_open_empty_folder_says_so_until_it_has_an_entry() {
+        let folder = Folder::new("empty", &["a.md"]);
+        let inner = folder.0.join("Inbox");
+        fs::create_dir(&inner).expect("empty folder");
+        let mut browser = browse(&folder.0);
+        let inbox = labels(&browser)
+            .iter()
+            .position(|label| label == "Inbox")
+            .expect("folder row");
+        let notes = |browser: &Browser| {
+            let row = browser.row(inbox).expect("folder");
+            (folder_note(&row), row_detail(&row))
+        };
+        let rows = browser.count();
+        assert_eq!(notes(&browser), (None, None));
+        let entry = browser.row(inbox).expect("folder").target;
+        assert!(browser.toggle(&entry));
+        assert_ne!(notes(&browser).0, Some(text::EMPTY_FOLDER), "still reading");
+        finish(&mut browser);
+        let empty = Some(text::EMPTY_FOLDER);
+        assert_eq!(notes(&browser), (empty, empty));
+        // The note is not an entry, so keys and scrolling count the same rows.
+        assert_eq!(browser.count(), rows);
+
+        fs::write(inner.join("b.md"), "").expect("file");
+        browser.refresh();
+        finish(&mut browser);
+        assert_eq!(notes(&browser), (None, None));
+        assert_eq!(browser.count(), rows + 1);
+    }
+
+    #[test]
+    fn a_folder_note_fits_below_the_name_in_its_row() {
+        let row = browser::row(180., 9, RowKind::Folder);
+        assert!(NOTE_TOP + NOTE_LINE <= row.face.height);
     }
 }

@@ -1,83 +1,111 @@
 //! Portable workspace geometry in logical pixels.
 
-use super::{header, panels::Bounds};
+use super::{
+    panels::Bounds,
+    shell::{self, DocumentHeader, GAP, HeaderInput},
+};
+use crate::ISLAND_INSET;
 
-const DRAG_GAP: f32 = 16.;
+/// A space name shortens before it takes more of the header than this.
+const MAX_SPACE: f32 = 168.;
+const MIN_SPACE: f32 = 60.;
 
-/// A compressed header needs one Files control, the overflow trigger and
-/// a drag gap on either side of the tab lane.
-pub fn editor_minimum(
-    client: f32,
-    native_leading: f32,
-    native_trailing: f32,
-    inset: f32,
-    overflow: f32,
-) -> f32 {
-    let style = header(client);
-    let files_left = (native_leading + style.gap).max(style.edge);
-    let files_end = files_left + style.button + 2. * inset;
-    let tab_start = style.edge.max(files_end + DRAG_GAP);
-    let tab_end_inset = style.edge.max(native_trailing + DRAG_GAP);
-    let header = tab_start + overflow + 2. * inset + tab_end_inset;
-    header.max(super::panels::MIN_EDITOR_WIDTH)
+/// The desktop's document header with the space beside Files and a search
+/// button between File and More.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Header {
+    pub toggle: Bounds,
+    /// The space button, unless the window has no room for its name.
+    pub space: Option<Bounds>,
+    pub find: Bounds,
+    pub document: DocumentHeader,
 }
 
-#[test]
-fn compressed_header_can_raise_the_reading_floor() {
-    assert_eq!(editor_minimum(930., 0., 160., 5., 26.), 430.);
-    assert!(editor_minimum(930., 0., 390., 5., 26.) > 430.);
-}
-
-pub struct HeaderLane {
-    pub files_left: f32,
-    pub files_width: f32,
-    pub tab_left: f32,
-    pub tab_room: f32,
-    native_edge: f32,
-}
-
-pub struct HeaderIslands {
-    pub files: Bounds,
-    pub tabs: Option<Bounds>,
-    pub native_edge: f32,
-}
-
-impl HeaderLane {
-    pub fn islands(&self, tab_width: f32) -> HeaderIslands {
-        let start = self.tab_left + 0.5 * (self.tab_room - tab_width);
-        HeaderIslands {
-            files: Bounds {
-                start: self.files_left,
-                end: self.files_left + self.files_width,
-            },
-            tabs: (tab_width > 0.).then_some(Bounds {
-                start,
-                end: start + tab_width,
-            }),
-            native_edge: self.native_edge,
+/// `space` is the measured width of the space button. Beside a docked sidebar
+/// the button instead ends the island at the sidebar's edge.
+pub fn header(input: HeaderInput<'_>, space: Option<f32>, sidebar: Option<f32>) -> Header {
+    let button = super::header(input.client).button;
+    let leading = input.leading;
+    let toggle = Bounds {
+        start: leading + ISLAND_INSET,
+        end: leading + ISLAND_INSET + button,
+    };
+    let space = space.map(|measured| {
+        let start = toggle.end + GAP;
+        let width = match sidebar {
+            Some(edge) => edge - ISLAND_INSET - start,
+            None => measured.min(MAX_SPACE),
+        };
+        Bounds {
+            start,
+            end: start + width.max(MIN_SPACE),
         }
+    });
+    let before = space.map_or(0., |space| space.width() + GAP);
+    let after = button + GAP;
+    let mut document = shell::document_header(HeaderInput {
+        leading: leading + before,
+        trailing: input.trailing + after,
+        ..input
+    });
+    document.files.start = leading;
+    // Search takes the place More has on the desktop, and More moves outside it.
+    let find = document.more;
+    document.more = Bounds {
+        start: find.start + after,
+        end: find.end + after,
+    };
+    document.trailing.end += after;
+    Header {
+        toggle,
+        space,
+        find,
+        document,
     }
 }
 
-pub fn header_lane(
-    client: f32,
-    editor: Bounds,
-    native_leading: f32,
-    native_trailing: f32,
-    files_inset: f32,
-) -> HeaderLane {
-    let style = header(client);
-    let native_edge = client - native_trailing;
-    let files_left = (native_leading + style.gap).max(style.edge);
-    let files_width = style.button + 2. * files_inset;
-    let tab_left = (editor.start + style.edge).max(files_left + files_width + DRAG_GAP);
-    let tab_end = (editor.end - style.edge).min(native_edge - DRAG_GAP);
-    HeaderLane {
-        files_left,
-        files_width,
-        tab_left,
-        tab_room: (tab_end - tab_left).max(0.),
-        native_edge,
+#[test]
+fn the_header_keeps_its_ends_and_meets_the_docked_sidebar() {
+    for (client, leading, edge) in [
+        (1250., 93., Some(274.)),
+        (735., 76., Some(210.)),
+        (735., 10., Some(274.)),
+        (640., 93., None),
+        (430., 77., None),
+    ] {
+        let space = (client > super::COMPACT_WIDTH).then_some(132.);
+        let input = |tabs| HeaderInput {
+            client,
+            pane: Bounds {
+                start: edge.unwrap_or(0.),
+                end: client,
+            },
+            leading,
+            trailing: 10.,
+            file: true,
+            tabs,
+            active: 0,
+            overflow: 40.,
+        };
+        for tabs in [&[][..], &[120.][..], &[212.; 9][..]] {
+            let header = header(input(tabs), space, edge);
+            let document = &header.document;
+            assert_eq!(document.files.start, leading);
+            assert_eq!(document.trailing.end, client - 10.);
+            assert_eq!(header.space.is_some(), space.is_some());
+            if let (Some(space), Some(edge)) = (header.space, edge) {
+                assert_eq!(space.end + ISLAND_INSET, edge);
+                assert_eq!(document.files.end, edge);
+            }
+            assert_eq!(document.more.end + ISLAND_INSET, document.trailing.end);
+            assert_eq!(header.find.end + GAP, document.more.start);
+            if let Some(file) = document.file {
+                assert_eq!(file.end + GAP, header.find.start);
+            }
+            // The window can still be dragged beside the tabs.
+            assert!(document.strip.start - document.files.end >= 16.);
+            assert!(document.trailing.start - document.strip.end >= 16.);
+        }
     }
 }
 

@@ -5,7 +5,8 @@ use super::{
     files::{ActionReveal, retire_press, reveal_action},
     frame,
     icon::{Icon, IconSize, icon, lead, pointer_hint, side, text_icon},
-    modal, surfaces,
+    modal::{self, filename::fit_middle},
+    surfaces,
 };
 use gpui::{
     Context, Div, FocusHandle, FontWeight, KeyDownEvent, Pixels, Render, Role, ScrollHandle, Size,
@@ -24,7 +25,7 @@ use pell_views::{
     presentation::{
         CloseRequest, Content, Intent,
         files::{FileDetails, Opened, labels as text},
-        shell::{self, Tab},
+        shell::{self, Tab, graphemes},
     },
     tool::Tool,
     window::WindowSessions,
@@ -32,7 +33,7 @@ use pell_views::{
 use std::{
     cell::Cell,
     collections::HashMap,
-    path::{Path, PathBuf},
+    path::{MAIN_SEPARATOR, Path, PathBuf},
     rc::Rc,
 };
 use tab_list::Section;
@@ -76,7 +77,7 @@ pub(super) struct Tabs {
     slots: tab_list::Slots,
     /// The header's labels, prepared again only when a document changes.
     seen: shell::OpenState,
-    shown: Rc<[Tab]>,
+    shown: Rc<[TabFace]>,
     /// Focus follows a tab's identity, so it survives a move.
     focus: HashMap<OpenId, FocusHandle>,
     gesture: reorder::Gesture,
@@ -124,14 +125,15 @@ impl Tabs {
 }
 
 impl Host {
-    fn shell_tabs(&mut self) -> Rc<[Tab]> {
+    fn shell_tabs(&mut self) -> Rc<[TabFace]> {
         let Some(active) = self.sessions.active_id() else {
             return Rc::default();
         };
         if self.tabs.seen.changed(self.sessions.items(), active) {
             let items = self.sessions.items();
             let tabs = shell::tabs(items.map(|(id, screen)| (id, screen.details())), active);
-            self.tabs.shown = tabs.into();
+            let screens = self.sessions.items().map(|(_, screen)| screen);
+            self.tabs.shown = TabFace::all(tabs.into_iter().zip(screens)).into();
         }
         self.tabs.shown.clone()
     }
@@ -1346,14 +1348,14 @@ impl Host {
         let icons = client > px(COMPACT_WIDTH);
         let epoch = self.tabs.epoch;
         self.sync_tab_focus(cx);
-        let tabs: Vec<(Tab, String)> = self
-            .shell_tabs()
-            .iter()
-            .map(|tab| (tab.clone(), tab_title(tab)))
-            .collect();
+        let tabs = self.shell_tabs();
         let widths: Vec<f32> = tabs
             .iter()
-            .map(|(tab, title)| tab_width(title_width(window, title), icons, tab.active))
+            .map(|face| {
+                let (name, folder) = face.parts();
+                let title = title_width(window, name) + title_width(window, folder);
+                tab_width(title, icons, face.tab.active)
+            })
             .collect();
         let header = chrome.document_header(
             client,
@@ -1478,12 +1480,17 @@ impl Host {
                     .items_center()
                     .gap(px(header_layout::GAP));
                 for index in shown.clone() {
-                    let (tab, title) = &tabs[index];
+                    let TabFace { tab, title, .. } = &tabs[index];
+                    let (name, folder) = tabs[index].parts();
                     let width = if tab.active {
                         *active_width
                     } else {
                         widths[index]
                     };
+                    let room = title_room(width, icons, tab.active);
+                    let fitted = fit_title(name, folder, tabs[index].shared, room, |text| {
+                        title_width(window, text)
+                    });
                     let label = text::tab_name(title, tab.modified);
                     let ink = if tab.active {
                         tab_ink(p, true)
@@ -1525,8 +1532,7 @@ impl Host {
                                 .min_w_0()
                                 .overflow_hidden()
                                 .whitespace_nowrap()
-                                .text_ellipsis_middle()
-                                .child(gpui::Text::new_inaccessible(title.clone().into())),
+                                .child(gpui::Text::new_inaccessible(fitted.into())),
                         )
                         .child(
                             div()
@@ -1696,7 +1702,146 @@ const TAB_CLOSE: f32 = TAB_CLOSE_FACE + 3.;
 const MIN_TAB: f32 = 52.;
 const MAX_TAB: f32 = 185.;
 
+/// Between a file name and the folder that tells it apart.
+const FOLDER_MARK: &str = " · ";
+/// The most of a crowded title its folder can take from the name.
+const FOLDER_SHARE: f32 = 0.6;
+/// Graphemes a cut folder shows from where it differs, if they fit its share.
+const FOLDER_CUE: usize = 3;
+/// The most of a shortened name its extension can take from the rest.
+const EXTENSION_SHARE: f32 = 0.6;
+
+/// A tab with its title prepared once per document change.
+struct TabFace {
+    tab: Tab,
+    title: String,
+    /// Where the file name ends and the folder that tells it apart begins.
+    name_end: usize,
+    /// How much of the folder's start another tab with this name repeats.
+    shared: usize,
+}
+
+impl TabFace {
+    fn new(tab: Tab, screen: &Screen) -> Self {
+        let title = tab_title(&tab);
+        let name_end = screen
+            .details()
+            .map(|details| details.identity.name)
+            .filter(|name| title.starts_with(name.as_str()))
+            .map_or(title.len(), |name| name.len());
+        Self {
+            tab,
+            title,
+            name_end,
+            shared: 0,
+        }
+    }
+
+    fn all<'a>(tabs: impl Iterator<Item = (Tab, &'a Screen)>) -> Vec<Self> {
+        let mut faces: Vec<_> = tabs.map(|(tab, screen)| Self::new(tab, screen)).collect();
+        for index in 0..faces.len() {
+            let (name, folder) = faces[index].parts();
+            if folder.is_empty() {
+                continue;
+            }
+            let shared = faces
+                .iter()
+                .map(Self::parts)
+                .filter(|&(other, place)| other == name && place != folder)
+                .map(|(_, place)| common_start(folder, place))
+                .max();
+            faces[index].shared = shared.unwrap_or(0);
+        }
+        faces
+    }
+
+    /// The file name, then the separator and folder of a duplicate or nothing.
+    fn parts(&self) -> (&str, &str) {
+        self.title.split_at(self.name_end)
+    }
+}
+
+/// What the title keeps of a tab, the inverse of [`tab_width`].
+fn title_room(width: f32, icon: bool, active: bool) -> f32 {
+    let icon = if icon { TAB_ICON } else { 0. };
+    let close = if active { TAB_CLOSE } else { 0. };
+    (width - close - icon - TAB_MARK - 2. * TAB_SIDE).max(0.)
+}
+
+/// Compare whole graphemes, so a different accent counts from its letter.
+fn common_start(a: &str, b: &str) -> usize {
+    graphemes(a)
+        .zip(graphemes(b))
+        .take_while(|((_, a), (_, b))| a == b)
+        .map(|((_, a), _)| a.len())
+        .sum()
+}
+
+/// Shorten a title to its room. A long folder gives way until only the start of
+/// its difference shows, then the name does. `shared` is where that starts.
+fn fit_title(
+    name: &str,
+    folder: &str,
+    shared: usize,
+    room: f32,
+    measure: impl Fn(&str) -> f32,
+) -> String {
+    let whole = measure(name);
+    if whole + measure(folder) <= room {
+        return format!("{name}{folder}");
+    }
+    if folder.is_empty() {
+        return fit_name(name, room, measure);
+    }
+    let shared = shared.max(FOLDER_MARK.len());
+    let cue = graphemes(&folder[shared..])
+        .nth(FOLDER_CUE)
+        .map_or(folder.len(), |(at, _)| shared + at);
+    let least = measure(&format!("{}…", &folder[..cue])).min(room * FOLDER_SHARE);
+    let folder = fit_folder(folder, shared, least.max(room - whole), &measure);
+    // The name takes what is left, so no gap opens before the folder.
+    fit_name(name, room - measure(&folder), &measure) + &folder
+}
+
+/// Keep the extension while it leaves room for some of the name.
+fn fit_name(name: &str, room: f32, measure: impl Fn(&str) -> f32) -> String {
+    let (stem, extension) = match name.rfind('.') {
+        Some(dot) if dot > 0 && measure(&name[dot..]) <= room * EXTENSION_SHARE => {
+            name.split_at(dot)
+        }
+        _ => (name, ""),
+    };
+    fit_middle(stem, extension, room, measure)
+}
+
+/// Cut the end if the difference still shows. Otherwise keep both ends of the
+/// outer folder, which is the one that differs.
+fn fit_folder(folder: &str, shared: usize, room: f32, measure: impl Fn(&str) -> f32) -> String {
+    if measure(folder) <= room {
+        return folder.to_owned();
+    }
+    let ends: Vec<usize> = graphemes(folder).map(|(at, _)| at).collect();
+    let cut = |end: usize| format!("{}…", &folder[..end]);
+    let fits = ends.partition_point(|&end| measure(&cut(end)) <= room);
+    if let Some(&end) = ends[..fits].last()
+        && end > shared
+    {
+        return cut(end);
+    }
+    let place = folder.strip_prefix(FOLDER_MARK).unwrap_or(folder);
+    let measure = |text: &str| measure(&format!("{FOLDER_MARK}{text}"));
+    let shown = match place.split_once(MAIN_SEPARATOR) {
+        // Never show the outer folder whole, as if it held the file.
+        Some((outer, _)) => fit_middle(outer, "", room.min(measure(outer) - 1.), measure),
+        None => fit_middle(place, "", room, measure),
+    };
+    format!("{FOLDER_MARK}{shown}")
+}
+
 fn title_width(window: &Window, title: &str) -> f32 {
+    if title.is_empty() {
+        return 0.;
+    }
     let mut run = window.text_style().to_run(title.len());
     run.font.weight = TAB_TITLE_WEIGHT;
     window
@@ -1815,6 +1960,152 @@ mod tests {
         // The title's button stops at 185 px. The close control adds its own width.
         assert_eq!(tab_width(900., true, false), 185.);
         assert_eq!(tab_width(900., true, true), 212.);
+    }
+
+    /// Fit titles that share a name. Six pixels for each character is close to
+    /// the average.
+    fn fit<const N: usize>(name: &str, folders: [&str; N], room: f32) -> [String; N] {
+        let folders = folders.map(|folder| folder.replace('/', std::path::MAIN_SEPARATOR_STR));
+        std::array::from_fn(|index| {
+            let folder = &folders[index];
+            let shared = folders
+                .iter()
+                .filter(|other| *other != folder)
+                .map(|other| common_start(folder, other))
+                .max()
+                .unwrap_or(0);
+            let measure = |text: &str| 6. * text.chars().count() as f32;
+            let fitted = fit_title(name, folder, shared, room, measure);
+            assert!(measure(&fitted) <= room, "{fitted} is wider than {room}");
+            fitted.replace(std::path::MAIN_SEPARATOR, "/")
+        })
+    }
+
+    #[test]
+    fn a_duplicate_title_that_fits_stays_whole() {
+        for active in [false, true] {
+            for icons in [false, true] {
+                let width = tab_width(100., icons, active);
+                assert_eq!(title_room(width, icons, active), 100.);
+            }
+        }
+        assert_eq!(fit("x.md", [" · src"], 60.), ["x.md · src"]);
+        assert_eq!(fit("Plan.md", [""], 42.), ["Plan.md"]);
+    }
+
+    #[test]
+    fn a_crowded_duplicate_keeps_its_name_and_the_start_of_the_difference() {
+        let room = title_room(tab_width(900., true, true), true, true);
+        assert_eq!(room, 139.);
+        let folders = [" · alpha-project/src", " · bravo-project/src"];
+        assert_eq!(
+            fit("Travel notes.md", folders, room),
+            ["Travel notes.md · alph…", "Travel notes.md · brav…"]
+        );
+        assert_eq!(
+            fit("x.md", folders, room),
+            ["x.md · alpha-project/s…", "x.md · bravo-project/s…"]
+        );
+        // A draft with the same name has no folder to compare.
+        assert_eq!(
+            fit("Travel notes.md", [" · alpha-project/src"], room),
+            ["Travel notes.md · alph…"]
+        );
+        // The shortest active title still keeps a part of each.
+        assert_eq!(
+            fit("Travel notes.md", folders, 72.),
+            ["…s.md · alp…", "…s.md · bra…"]
+        );
+    }
+
+    #[test]
+    fn crowded_folders_with_the_same_start_stay_different() {
+        assert_eq!(
+            fit(
+                "Travel notes.md",
+                [" · project-alpha/src", " · project-bravo/src"],
+                139.
+            ),
+            ["Tra…tes.md · project-a…", "Tra…tes.md · project-b…"]
+        );
+        // An outer folder is never shown as if it held the file itself.
+        assert_eq!(
+            fit("x.md", [" · project-a/src", " · project-b/src"], 90.),
+            ["x.md · pro…ct-a", "x.md · pro…ct-b"]
+        );
+    }
+
+    #[test]
+    fn a_crowded_folder_keeps_accents_and_joined_emoji_whole() {
+        // Each room ends inside a grapheme, which then goes as one.
+        assert_eq!(
+            fit("x.md", [" · Cafe\u{301} de Paris"], 72.),
+            ["x.md · Caf…"]
+        );
+        assert_eq!(
+            fit("x.md", [" · Ski 👩\u{200D}🚀 trips"], 78.),
+            ["x.md · Ski …"]
+        );
+    }
+
+    #[test]
+    fn duplicate_folders_differ_from_the_start_of_a_grapheme() {
+        let start = " · Caf".len();
+        assert_eq!(common_start(" · Cafe\u{301}", " · Cafe\u{300}"), start);
+        assert_eq!(common_start(" · Cafe", " · Cafe\u{301}"), start);
+        assert_eq!(
+            common_start(" · 👩\u{200D}🚀", " · 👩\u{200D}🔬"),
+            FOLDER_MARK.len()
+        );
+    }
+
+    #[test]
+    fn a_long_extension_does_not_replace_the_name() {
+        assert_eq!(fit("Notes.verylongextension", [""], 60.), ["Note…nsion"]);
+        assert_eq!(fit(".gitignore-of-old", [""], 60.), [".git…f-old"]);
+        assert_eq!(fit("Long meeting notes.md", [""], 60.), ["Lon…tes.md"]);
+    }
+
+    #[test]
+    fn only_a_duplicate_title_gives_its_folder_a_part_of_its_own() {
+        use pell_views::presentation::Inspection;
+        let reader = |path: &str| {
+            let reader = Inspection::new(|_| unreachable!("a title reads nothing"));
+            Screen::Inspection(reader.with_path(path.into()))
+        };
+        // The separator inside this name is not where its folder begins.
+        let screens = [
+            reader("Engadin/Day · 1.md"),
+            reader("Journal/Day · 1.md"),
+            reader("Journal/Plan.md"),
+            untitled(),
+            untitled(),
+        ];
+        let ids = screens.each_ref().map(|_| OpenId::new());
+        let items = ids.into_iter().zip(screens.iter().map(Screen::details));
+        let faces = TabFace::all(shell::tabs(items, ids[0]).into_iter().zip(&screens));
+        assert_eq!(faces[0].parts(), ("Day · 1.md", " · Engadin"));
+        assert_eq!(faces[1].parts(), ("Day · 1.md", " · Journal"));
+        assert_eq!(faces[2].parts(), ("Plan.md", ""));
+        for draft in &faces[3..] {
+            assert_eq!(draft.parts(), (draft.title.as_str(), ""));
+        }
+        assert_eq!(faces[0].shared, FOLDER_MARK.len());
+        assert_eq!(faces[2].shared, 0);
+        // Screen readers and the drag preview get the whole title.
+        assert_eq!(faces[0].title, "Day · 1.md · Engadin");
+
+        let screens = [reader("a/src/x.md"), reader("b/src/x.md")];
+        let ids = screens.each_ref().map(|_| OpenId::new());
+        let items = ids.into_iter().zip(screens.iter().map(Screen::details));
+        let nested = TabFace::all(shell::tabs(items, ids[0]).into_iter().zip(&screens));
+        for (face, outer) in nested.iter().zip(["a", "b"]) {
+            let (name, folder) = face.parts();
+            assert_eq!(name, "x.md");
+            assert!(folder.starts_with(&format!(" · {outer}")));
+            // The spoken name carries the same difference.
+            assert!(text::tab_name(&face.title, true).contains(folder));
+        }
     }
 
     #[test]

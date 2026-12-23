@@ -74,6 +74,11 @@ history and viewport without accepting input meant for the previous tab.
 5. [Shell projections](../crates/views/src/presentation/shell.rs) qualify duplicate
    tab names and filter supplied listings. Run
    `cargo test -p pell-views --lib presentation::shell` for names and stale row targets.
+   If tabs in different folders look the same, start at `tell_apart` there. If a
+   crowded title loses too much or leaves a gap, start at `fit_title` in the
+   [desktop host](../crates/ui/src/desktop.rs). It cuts only between the graphemes
+   that `indices` in [navigation](../crates/navigation/src/grapheme.rs) finds. Run
+   `cargo test -p pell-ui --lib duplicate` and `cargo test -p pell-ui --lib crowded`.
    `OpenTabs` there owns the filter and locations in the open tab list, and
    `RecentFiles` those of recent files. The
    [header list](../crates/ui/src/desktop/tab_list.rs) shows open tabs, recent
@@ -83,6 +88,9 @@ history and viewport without accepting input meant for the previous tab.
    `cargo test -p pell-views --test open_tabs` for matching and identity, then
    `cargo test -p pell-ui --lib tab_list` for keyboard order, lost focus, presses
    and list height.
+   If a search looks different in Files and in a header list, start at
+   [search](../crates/ui/src/field/search.rs) and run
+   `cargo test -p pell-ui --lib field::search`.
    The [sidebar](../crates/ui/src/sidebar.rs) decides between a dock and a sheet
    from [its placement](../crates/design/src/placement/browser.rs). If focus
    lands in its search instead of the text, start at `takes_lost_focus`. If it
@@ -274,7 +282,8 @@ its own tests fill.
    their keys and runs the jobs. If a reply is lost, start at `run_browser` and
    `deliver_browse`. If the focused row is out of view, start at `hold_row`, or at
    `apply_filter` after a search. If a message is missing, start at `empty_message`
-   for the tree and `folder_notices` for the document.
+   for the tree, `folder_note` for an open folder's row and `folder_notices` for the
+   document.
 6. [Its menus](../crates/ui/src/sidebar/popup.rs) list Sort and browse, the folders
    to browse and a folder's options. If a menu stays open too long, start at
    `settle_popup`. If a shortcut acts behind one, start at `reaches_window`. If its
@@ -393,6 +402,19 @@ A successful write can update the baseline even when a pending close is stale.
 3. Follow a conflict into [review](../crates/ui/src/files/review.rs) or
    a pending decision into [close](../crates/views/src/presentation/close.rs).
    Busy must preserve the draft and any still-valid comparison.
+   If a mark is wrong or missing, start at `Comparison::between` in
+   `presentation/files/compare.rs` in Views, which also bounds the work and
+   supplies `note` and the `spoken` changes. `blank` there counts changed spaces
+   and tabs for speech. If the marks are right but the
+   comparison opens in the wrong place, follow `reveal_change` and
+   `change_offset` in review. For the name and saving text in the close
+   question, see `affected_item` and `leave_save_feedback` in the
+   [close dialog](../crates/ui/src/close.rs). If its folders do not tell two files
+   apart, start at `CloseRequest::locations` in Views. Run
+   `cargo test --locked -p pell-views --lib files::compare`,
+   `cargo test --locked -p pell-views --lib locations`,
+   `cargo test --locked -p pell-ui --lib first_change` and
+   `cargo test --locked -p pell-ui --lib close::`.
 4. If the disk warning is missing or shows twice, start at `messages` in
    [frame](../crates/ui/src/frame.rs) and `NoticePlace` in the
    [sidebar](../crates/ui/src/sidebar.rs). Run
@@ -455,7 +477,9 @@ For window translucency follow [native materials](../crates/platform/src/materia
 through the [host](../crates/ui/src/lib.rs) to [surface recipes](../crates/ui/src/surfaces.rs).
 Check `cargo test --locked -p pell-platform --lib materials` for preference
 changes and `cargo test --locked -p pell-ui --lib only_the_window_root` for
-the tint and opaque masks. For macOS traffic lights compare the transparent
+the tint and opaque masks. If borders ignore Increase contrast, start at
+`native_palette` in the host and run
+`cargo test --locked -p pell-ui --lib increased_contrast`. For macOS traffic lights compare the transparent
 [hit shield](../crates/ui/src/chrome.rs) with `ButtonFade` in the
 [viewport](../crates/ui/src/viewport.rs), which dims text near them. The
 editor places those glyphs itself in `dimmed_glyphs`.
@@ -507,6 +531,40 @@ you test states such as replacement confirmation without risking a document.
   [native controls](../crates/ui/src/gallery.rs). Check
   [review](../crates/views/tests/gallery_review.rs) or
   [patterns](../crates/views/tests/patterns.rs).
+- For tabs, spaces and pins, start at
+  [documents](../crates/views/src/presentation/gallery/documents.rs). For
+  which files and references a space exposes, check
+  [tree](../crates/views/src/presentation/gallery/tree.rs). For file actions
+  and recovery copies, follow
+  [library](../crates/views/src/presentation/gallery/library.rs) and
+  [patterns](../crates/views/src/presentation/gallery/patterns.rs) into
+  [context](../crates/ui/src/gallery/workspace/context.rs) and
+  [recovery tests](../crates/ui/src/gallery/workspace/recovery_tests.rs).
+- For simulated staging and commit, check
+  [git](../crates/views/src/presentation/gallery/git.rs). For the rendered
+  Files tree, Git controls and Full sidebar button, follow
+  [sidebar](../crates/ui/src/gallery/workspace/sidebar.rs) and
+  [files](../crates/ui/src/gallery/workspace/files.rs). The desktop's real
+  picker and tree have a [separate trail](#browse-a-folder-tree).
+- For an incorrect result, start at `refresh_results` in
+  [finder](../crates/ui/src/gallery/workspace/finder.rs) and `Found::update`
+  in [find/files](../crates/views/src/presentation/gallery/find/files.rs).
+  For results that cover a match or Files that reopens unexpectedly, check
+  `shown` in [workspace](../crates/ui/src/gallery/workspace.rs) and
+  `settle_files` in the finder.
+  `gallery::workspace::finder` covers cancellation, navigation, edits and
+  placement at either side of the dock threshold.
+- For sample headings, follow `View::outline` in
+  [find](../crates/views/src/presentation/gallery/find.rs) into Document
+  overview in Context or the [ruler](../crates/ui/src/gallery/workspace/ruler.rs).
+  [Find/sections](../crates/views/src/presentation/gallery/find/sections.rs)
+  groups matches, and [Design's ruler](../crates/design/src/placement/ruler.rs)
+  fits strokes into the free space. For the real document scan follow
+  [Window and tabs](#window-and-tabs).
+- Run `cargo test --locked -p pell-views --lib presentation::gallery` for
+  portable sample behavior and `cargo test --locked -p pell-ui --lib gallery::workspace`
+  for workspace routing and placement. See the
+  [manual gallery checks](../CONTRIBUTING.md#check-the-gallery-workspace).
 - Check [workspace dependencies](../Cargo.toml), [ownership rules](../tools/xtask/src/main.rs)
   and [CI](../.github/workflows/verify.yml) when a package edge changes.
   Run `cargo xtask architecture`. Preferences and configurable layout have

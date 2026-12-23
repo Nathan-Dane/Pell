@@ -66,10 +66,17 @@ fn workspace_edit_requeries_and_retires_old_callbacks() {
     assert!(find.set_query(&current_field, "marker"));
     assert_eq!(find.view().summary(), Summary::NoMatches);
     let revision = find.view().revision_target().expect("edited revision");
-    find.simulate_edit(&revision)
+    let restored = find
+        .simulate_edit(&revision)
         .expect("restore original body");
+    let marker = harbor.text.find("marker").expect("original word") + "marker".len();
+    assert_eq!(restored.reveal, Some(marker));
     assert_eq!(find.view().text(), harbor.text);
     assert_eq!(find.view().hits().count(), 1);
+    let hit = find.view().hits().next().expect("marker");
+    assert_eq!(find.view().edit_span(), Some(hit.range));
+    find.activate(hit.select).expect("navigate to marker");
+    assert!(find.view().edit_span().is_none());
 }
 
 #[test]
@@ -107,8 +114,11 @@ fn workspace_marker_and_tab_return_preserve_independent_reading_state() {
     assert_eq!(find.activate(back).expect("Back").reveal, Some(7));
 
     let revision = find.view().revision_target().expect("Harbor revision");
-    find.simulate_edit(&revision).expect("edit last paragraph");
+    let edit = find.simulate_edit(&revision).expect("edit last paragraph");
     let edited = find.view().text();
+    let gauge = edited.find("gauge").expect("changed word") + "gauge".len();
+    assert_eq!(edit.reveal, Some(gauge));
+    assert_eq!(find.view().anchor(), gauge);
     assert_eq!(find.view().reading_state().selection(), Some(selection));
     let saved = find.view().reading_state();
     let field = find.view().target();
@@ -122,7 +132,7 @@ fn workspace_marker_and_tab_return_preserve_independent_reading_state() {
         text: Box::leak(harbor.text.to_owned().into_boxed_str()),
         ..harbor
     };
-    assert_eq!(find.bind_reading(returned, Some(saved)).reveal, Some(7));
+    assert_eq!(find.bind_reading(returned, Some(saved)).reveal, Some(gauge));
     let open = find.view().open_from_reading();
     find.activate(open).expect("open Find on return");
     assert!(!find.set_query(&field, "late input"));
@@ -194,8 +204,8 @@ fn results_dismissal_preserves_the_exact_back_offset_and_retires_old_rows() {
         finder.activate(row.select).expect("jump").reveal,
         Some(row.range.start)
     );
-    let escape = finder.view().escape().expect("dismiss results");
-    finder.activate(escape).expect("return to Quick");
+    let hide = finder.view().hide_results().expect("dismiss results");
+    finder.activate(hide).expect("return to Quick");
     assert!(finder.activate(stale).is_none());
     assert_eq!(finder.view().query(), "tide");
     assert!(finder.view().hits().next().expect("active hit").current);
@@ -258,16 +268,20 @@ fn quick_find_and_results_share_selection_and_focus_handoff() {
     let select = hits[1].select.clone();
     assert_eq!(find.activate(select).expect("result").reveal, Some(offset));
 
-    let escape = find.view().escape().expect("escape results");
+    let hide = find.view().hide_results().expect("hide results");
     assert_eq!(
-        find.activate(escape).expect("quick").focus,
+        find.activate(hide).expect("quick").focus,
         Some(Focus::QuickQuery)
     );
-    let escape = find.view().escape().expect("escape quick");
-    assert_eq!(
-        find.activate(escape).expect("return").focus,
-        Some(Focus::Reading)
-    );
+    assert!(find.view().hide_results().is_none());
+    // Escape closes Find from either surface and leaves the text in place.
+    let results = find.view().results().expect("results again");
+    find.activate(results).expect("open results");
+    let anchor = find.view().anchor();
+    let escape = find.view().escape().expect("escape results");
+    let effect = find.activate(escape).expect("return");
+    assert_eq!((effect.focus, effect.reveal), (Some(Focus::Reading), None));
+    assert_eq!(find.view().anchor(), anchor);
     assert_eq!(find.view().surface(), Surface::Closed);
     assert_eq!(find.view().hits().count(), 0);
     assert_eq!(find.view().text(), HARBOR_NOTES.text);
@@ -385,6 +399,7 @@ fn reading_anchors_survive_find_and_retired_targets_cannot_jump() {
         outline: &[Landmark {
             offset: 1,
             label: "Plain text",
+            depth: 1,
         }],
     });
     let open = find.view().open_from_reading();

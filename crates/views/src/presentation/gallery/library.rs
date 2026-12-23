@@ -1,16 +1,16 @@
-//! Portable Files state for the gallery's synthetic documents.
+//! Opening files, and what a menu can do with one, for the gallery's synthetic
+//! documents. The [`super::tree`] decides which rows Files shows.
 
 use super::documents::{Collection, Decision, DocumentId, Row, Sample, View};
 use crate::tool::Tool;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 pub mod en;
+pub use super::{git, tree};
 
 pub struct Library {
     catalog: Vec<Row>,
-    pinned: HashSet<DocumentId>,
-    filter: String,
     generation: Arc<()>,
     loads: HashMap<DocumentId, Load>,
     activation: Option<Arc<()>>,
@@ -56,10 +56,8 @@ pub enum Effect {
         id: DocumentId,
     },
     Close(Decision),
-    PinChanged {
-        id: DocumentId,
-        pinned: bool,
-    },
+    /// The collection owns pins, which stay across its spaces.
+    Pin(Decision),
 }
 
 #[derive(Clone, Debug)]
@@ -67,6 +65,12 @@ pub struct Target {
     generation: Arc<()>,
     row: Row,
     open: bool,
+}
+
+impl Target {
+    pub fn id(&self) -> DocumentId {
+        self.row.id
+    }
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -88,7 +92,7 @@ pub enum MenuItem {
 }
 
 pub struct Menu {
-    pub filename: &'static str,
+    pub filename: String,
     pub accessible_name: String,
     pub target: Target,
     pub items: Vec<MenuItem>,
@@ -114,31 +118,6 @@ pub enum FileStatus {
     },
 }
 
-#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
-pub enum Section {
-    OpenTabs,
-    Pinned,
-    Available,
-}
-
-pub struct Listing {
-    pub label: &'static str,
-    pub files: Vec<File>,
-    pub empty: Option<&'static str>,
-}
-
-impl Section {
-    pub const ALL: [Self; 3] = [Self::OpenTabs, Self::Pinned, Self::Available];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::OpenTabs => en::OPEN_TABS,
-            Self::Pinned => en::PINNED,
-            Self::Available => en::AVAILABLE,
-        }
-    }
-}
-
 impl Default for Library {
     fn default() -> Self {
         let many = Collection::new(Sample::Many);
@@ -152,8 +131,6 @@ impl Default for Library {
                     ..*row
                 })
                 .collect(),
-            pinned: HashSet::new(),
-            filter: String::new(),
             generation: Arc::new(()),
             loads: HashMap::new(),
             activation: None,
@@ -162,10 +139,6 @@ impl Default for Library {
 }
 
 impl Library {
-    pub fn pinned(&self, id: DocumentId) -> bool {
-        self.pinned.contains(&id)
-    }
-
     /// Retire displayed callbacks while preserving outstanding requests.
     pub fn retarget(&mut self) {
         self.generation = Arc::new(());
@@ -182,27 +155,19 @@ impl Library {
             .then_some(row)
     }
 
-    pub fn filter(&self) -> &str {
-        &self.filter
-    }
-
-    pub fn set_filter(&mut self, value: &str) {
-        if self.filter != value {
-            self.filter = value.to_owned();
-            self.retarget();
-        }
-    }
-
     /// Call after Collection changes, including when it is replaced.
     /// Unrelated synthetic opens keep their request tokens.
     pub fn invalidate_targets(&mut self, documents: &View<'_>) {
         self.retarget();
-        self.pinned.retain(|id| {
-            !matches!(id, DocumentId::Recovered(_))
-                || documents.rows().iter().any(|row| row.id == *id)
-        });
         self.loads
             .retain(|id, _| !documents.rows().iter().any(|row| row.id == *id));
+    }
+
+    /// Forget what this space was opening. A late result then has nowhere to go.
+    pub fn change_space(&mut self) {
+        self.loads.clear();
+        self.retain_focus();
+        self.retarget();
     }
 
     /// Call when navigation outside Files supersedes a pending open's focus intent.
@@ -210,80 +175,56 @@ impl Library {
         self.activation = None;
     }
 
-    pub fn listing(&self, documents: &View<'_>, section: Section) -> Listing {
-        let empty = match section {
-            Section::OpenTabs => en::NO_OPEN_TABS,
-            Section::Pinned => en::NO_PINNED,
-            Section::Available => en::NO_AVAILABLE,
+    /// One file as Files shows it, whether or not it is open.
+    pub fn file(&self, documents: &View<'_>, id: DocumentId) -> Option<File> {
+        let (row, open) = self.resolve(documents, id)?;
+        let pinned = documents.pinned(id);
+        let status = match self.loads.get(&id) {
+            _ if open => None,
+            Some(Load::Pending(_)) => Some(FileStatus::Loading(en::LOADING)),
+            Some(Load::Failed) => Some(FileStatus::Failed {
+                message: en::FAILED,
+                retry_label: en::RETRY,
+            }),
+            None => None,
         };
-        let query = self.filter.to_lowercase();
-        let mut has_rows = false;
-        let files: Vec<_> = documents
-            .rows()
-            .iter()
-            .map(|&row| (row, true))
-            .chain(
-                self.catalog
-                    .iter()
-                    .copied()
-                    .filter(|row| !documents.rows().iter().any(|open| open.id == row.id))
-                    .map(|row| (row, false)),
-            )
-            .filter(|(row, open)| match section {
-                Section::OpenTabs => *open,
-                Section::Pinned => self.pinned.contains(&row.id),
-                Section::Available => true,
-            })
-            .filter(|(row, _)| {
-                has_rows = true;
-                row.title.to_lowercase().contains(&query)
-                    || row.parent.to_lowercase().contains(&query)
-                    || row
-                        .recovery()
-                        .is_some_and(|_| row.details().to_lowercase().contains(&query))
-            })
-            .map(|(row, open)| {
-                let pinned = self.pinned.contains(&row.id);
-                let status = if open {
-                    None
-                } else {
-                    match self.loads.get(&row.id) {
-                        Some(Load::Pending(_)) => Some(FileStatus::Loading(en::LOADING)),
-                        Some(Load::Failed) => Some(FileStatus::Failed {
-                            message: en::FAILED,
-                            retry_label: en::RETRY,
-                        }),
-                        None => None,
-                    }
-                };
-                File {
-                    row,
-                    active: documents.active() == Some(row.id),
-                    open,
-                    pinned,
-                    pin: pin_tool(pinned),
-                    status,
-                    target: self.capture(row, open),
-                }
-            })
-            .collect();
-        Listing {
-            label: section.label(),
-            empty: files
-                .is_empty()
-                .then_some(if !has_rows { empty } else { en::NO_MATCHES }),
-            files,
+        Some(File {
+            row,
+            active: documents.active() == Some(id),
+            open,
+            pinned,
+            pin: pin_tool(pinned),
+            status,
+            target: self.capture(row, open),
+        })
+    }
+
+    /// Every file as [`Library::file`] finds it, for a caller that needs many.
+    pub fn rows(&self, documents: &View<'_>) -> HashMap<DocumentId, Row> {
+        let open = documents.rows().iter().copied();
+        let rows = open
+            .chain(documents.parked_rows())
+            .chain(self.catalog.iter().copied());
+        let mut found = HashMap::new();
+        for row in rows {
+            found.entry(row.id).or_insert(row);
         }
+        found
+    }
+
+    /// Every file a reference or Open can point to.
+    pub fn catalog(&self) -> &[Row] {
+        &self.catalog
     }
 
     pub fn has_duplicate(&self, documents: &View<'_>, row: Row) -> bool {
         documents
             .rows()
             .iter()
-            .any(|other| other.id != row.id && other.title == row.title)
+            .any(|other| other.id != row.id && other.same_name(row))
             || self.catalog.iter().any(|other| {
                 other.id != row.id
-                    && other.title == row.title
+                    && other.same_name(row)
                     && !documents.rows().iter().any(|open| open.id == other.id)
             })
     }
@@ -291,17 +232,12 @@ impl Library {
     /// Open a context menu for a Files label or tab without activating the row.
     pub fn menu(&self, documents: &View<'_>, id: DocumentId) -> Option<Menu> {
         let (row, open) = self.resolve(documents, id)?;
-        let pin = pin_tool(self.pinned.contains(&id));
+        let pin = pin_tool(documents.pinned(id));
         let mut items = vec![
             MenuItem::Action {
                 label: if open { en::SWITCH } else { en::OPEN },
                 tool: Tool::OpenDocument,
                 command: Command::Open,
-            },
-            MenuItem::Action {
-                label: pin.label(),
-                tool: pin,
-                command: Command::TogglePin,
             },
             MenuItem::Action {
                 label: en::FILE_OPTIONS,
@@ -310,6 +246,15 @@ impl Library {
             },
         ];
         if open {
+            // Only an open tab can be pinned.
+            items.insert(
+                1,
+                MenuItem::Action {
+                    label: pin.label(),
+                    tool: pin,
+                    command: Command::TogglePin,
+                },
+            );
             items.extend([
                 MenuItem::Rule,
                 MenuItem::Action {
@@ -320,14 +265,14 @@ impl Library {
             ]);
         }
         Some(Menu {
-            filename: row.title,
+            filename: row.name(),
             accessible_name: row.accessible_name(),
             target: self.capture(row, open),
             items,
         })
     }
 
-    /// Apply a label, ribbon, menu or Retry action. Pin membership changes here.
+    /// Apply a row, menu or Retry action.
     pub fn apply(
         &mut self,
         documents: &View<'_>,
@@ -362,14 +307,7 @@ impl Library {
                 self.retarget();
                 Some(Effect::Load(request))
             }
-            Command::TogglePin => {
-                let pinned = !self.pinned.remove(&id);
-                if pinned {
-                    self.pinned.insert(id);
-                }
-                self.retarget();
-                Some(Effect::PinChanged { id, pinned })
-            }
+            Command::TogglePin => documents.toggle_pin(id).map(Effect::Pin),
             Command::FileOptions => {
                 self.retain_focus();
                 Some(Effect::FileOptions { id })
@@ -434,6 +372,8 @@ impl Library {
             .iter()
             .find(|row| row.id == id)
             .map(|&row| (row, true))
+            // Edits made in another space show here too.
+            .or_else(|| documents.parked(id).map(|row| (row, false)))
             .or_else(|| {
                 self.catalog
                     .iter()
@@ -449,7 +389,28 @@ fn pin_tool(pinned: bool) -> Tool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::documents::Space;
     use super::*;
+
+    #[test]
+    fn many_files_resolve_as_one_does() {
+        let mut collection = Collection::new(Sample::Many);
+        collection.new_note().expect("a note without a file");
+        let library = Library::default();
+        for space in Space::ALL {
+            if let Some(switch) = collection.view().switch_space(space) {
+                assert!(collection.activate(switch));
+            }
+            let view = collection.view();
+            let rows = library.rows(&view);
+            for (id, row) in &rows {
+                assert_eq!(library.file(&view, *id).map(|file| file.row), Some(*row));
+            }
+            for row in view.rows().iter().chain(library.catalog()) {
+                assert!(rows.contains_key(&row.id));
+            }
+        }
+    }
 
     #[test]
     fn renamed_target_refuses_captured_action() {
@@ -465,11 +426,8 @@ mod tests {
             .expect("Island Notes in the available sample catalog")
             .title = "Renamed.md";
 
-        assert!(
-            library
-                .apply(&view, &menu.target, Command::TogglePin)
-                .is_none()
-        );
-        assert!(library.listing(&view, Section::Pinned).files.is_empty());
+        assert!(library.apply(&view, &menu.target, Command::Open).is_none());
+        let file = library.file(&view, id).expect("renamed sample");
+        assert_eq!((file.row.title, file.status), ("Renamed.md", None));
     }
 }

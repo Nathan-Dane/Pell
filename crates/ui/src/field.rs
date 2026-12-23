@@ -14,6 +14,7 @@ use pell_views::presentation::{
 mod accessibility;
 mod layout;
 mod native;
+pub(crate) mod search;
 use layout::Layout;
 
 /// Use one entity per mounted input session. Keep it across repaints and moves
@@ -208,13 +209,21 @@ impl TextField {
         });
     }
 
-    fn press(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    /// Take focus from a press, without moving the caret.
+    fn begin_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.retired {
             return;
         }
         window.focus(&self.focus, cx);
         self.refresh_registration(window, cx);
         window.request_virtual_keyboard();
+    }
+
+    fn press(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.retired {
+            return;
+        }
+        self.begin_input(window, cx);
         if self.accepts_edits() {
             self.point_selection(event.position, event.modifiers.shift, window, cx);
             self.dragging = true;

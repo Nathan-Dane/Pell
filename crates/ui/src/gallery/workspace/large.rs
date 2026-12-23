@@ -21,7 +21,6 @@ use std::{ops::Range, time::Duration};
 pub(super) const HEADER_WIDTH: f32 = 152.;
 pub(super) const FOOTER_INSET: f32 = 12.;
 pub(super) const FOOTER_GAP: f32 = 6.;
-pub(super) const SUMMARY_TOP: f32 = 3.;
 pub(super) const STATUS_LINE: f32 = 17.;
 const RAW_LINE: f32 = 17.;
 const RAW_COLUMNS: usize = 8;
@@ -49,20 +48,27 @@ fn progress_action(phase: Phase) -> Option<&'static str> {
     }
 }
 
-pub(super) fn reading_bottom(viewport: Pixels, quick: Option<(f32, Option<Progress>)>) -> Pixels {
-    let quick_height = quick.map_or(0., |(inset, progress)| {
-        let status_height = progress.map_or(0., |progress| {
-            let lines = if progress.phase == Phase::Complete {
-                1.
-            } else {
-                2.
-            };
-            let action = progress_action(progress.phase).map_or(0., |_| CONTROL_HEIGHT);
-            lines * STATUS_LINE + action
-        });
-        FOOTER_GAP + 2. * inset + CONTROL_HEIGHT + SUMMARY_TOP + 2. * STATUS_LINE + status_height
-    });
-    viewport - px(FOOTER_INSET + GROUP + quick_height + REVEAL_GAP)
+/// The lines and command that the row shows while it searches.
+pub(super) fn progress_height(progress: Option<Progress>) -> f32 {
+    progress.map_or(0., |progress| {
+        let lines = if progress.phase == Phase::Complete {
+            1.
+        } else {
+            2.
+        };
+        let action = progress_action(progress.phase).map_or(0., |_| CONTROL_HEIGHT);
+        lines * STATUS_LINE + action
+    })
+}
+
+/// Where text stops above the footer.
+pub(super) fn reading_bottom(viewport: Pixels) -> Pixels {
+    viewport - px(FOOTER_INSET + GROUP + REVEAL_GAP)
+}
+
+/// Where a line that the reader goes to can start, below the Find row.
+pub(super) fn reading_top(guide: Pixels, find: Option<Pixels>) -> Pixels {
+    find.map_or(guide, |bottom| guide.max(bottom + px(REVEAL_GAP)))
 }
 
 #[derive(Default)]
@@ -81,19 +87,26 @@ impl Large {
         self.example.presentation() == Presentation::Raw
     }
 
-    pub(super) fn raw_layout(&self, guide: Pixels, bottom: Pixels) -> Option<RawLayout> {
+    /// `find` is the lower edge of the Find row while it is open.
+    pub(super) fn raw_layout(
+        &self,
+        guide: Pixels,
+        find: Option<Pixels>,
+        bottom: Pixels,
+    ) -> Option<RawLayout> {
         if !self.is_raw() {
             return None;
         }
         let (start, bytes) = self.example.raw_page();
         let within = (self.example.view().anchor() - start).min(bytes.len() - 1);
         let rows = bytes.len().div_ceil(RAW_COLUMNS);
-        // Move the block toward the header when space is tight. The heading
-        // always takes the first line and the page retains its byte boundaries.
-        let header_bottom = px(TOP + GROUP + 4.);
+        // Move the block toward the header, or the row below it, when space is
+        // tight. The heading always takes the first line and the page retains
+        // its byte boundaries.
+        let above = reading_top(px(TOP + GROUP + 4.), find);
         let top = guide
             .min(bottom - px((rows + 1) as f32 * RAW_LINE))
-            .max(header_bottom);
+            .max(above);
         let capacity = ((f32::from(bottom - top) / RAW_LINE).floor() as usize)
             .saturating_sub(1)
             .clamp(1, rows);
@@ -149,7 +162,7 @@ impl super::Search {
                     return false;
                 }
                 self.wrapped = false;
-                self.panel.scroll.set_offset(point(px(0.), px(0.)));
+                self.match_scroll().set_offset(point(px(0.), px(0.)));
                 true
             }
             _ => false,
@@ -346,8 +359,8 @@ impl Scene<'_, '_> {
 }
 
 #[test]
-fn compact_end_reveal_keeps_context_and_fits_the_raw_page_above_quick_find() {
-    use pell_design::placement::{TOP, workspace};
+fn compact_end_reveal_keeps_context_and_fits_the_raw_page_below_find() {
+    use pell_design::placement::workspace;
 
     let active = Summary::Matches {
         count: 1,
@@ -358,12 +371,11 @@ fn compact_end_reveal_keeps_context_and_fits_the_raw_page_above_quick_find() {
         scanned: 49152,
         total: 49152,
     };
-    let progress = visible_progress(complete, active);
-    assert!(progress.is_none());
+    assert!(visible_progress(complete, active).is_none());
     for (width, height) in [(430., 390.), (430., 420.65), (740., 540.)] {
-        let guide = px(workspace::reading(width, width).top);
-        assert!(guide >= px(TOP + GROUP + REVEAL_GAP));
-        let bottom = reading_bottom(px(height), Some((5., progress)));
+        let guide = reading_top(px(workspace::reading(width, width).top), Some(px(93.)));
+        assert!(guide >= px(93. + REVEAL_GAP));
+        let bottom = reading_bottom(px(height));
         assert!(guide + px(9. * RAW_LINE) <= bottom);
 
         let tail = super::reading::end_clearance(px(height), bottom);
@@ -374,24 +386,48 @@ fn compact_end_reveal_keeps_context_and_fits_the_raw_page_above_quick_find() {
 }
 
 #[test]
-fn compact_reveal_band_accounts_for_two_progress_lines_and_the_action() {
-    let viewport = px(390.);
+fn compact_reveals_clear_the_progress_lines_and_their_command() {
     let searching = Progress {
         phase: Phase::Searching,
         scanned: 4096,
         total: 49152,
     };
-    let simple = reading_bottom(viewport, Some((5., None)));
-    let busy = reading_bottom(viewport, Some((5., Some(searching))));
-    assert_eq!(simple - busy, px(2. * STATUS_LINE + CONTROL_HEIGHT));
-    assert!(busy >= px(89. + 18. + REVEAL_GAP));
+    assert_eq!(progress_height(None), 0.);
+    let busy = progress_height(Some(searching));
+    assert_eq!(busy, 2. * STATUS_LINE + CONTROL_HEIGHT);
+    let top = reading_top(px(89.), Some(px(93. + busy)));
+    assert_eq!(top, px(93. + busy + REVEAL_GAP));
+    assert!(top + px(2. * RAW_LINE) <= reading_bottom(px(390.)));
+    assert_eq!(reading_top(px(89.), None), px(89.));
 }
 
 #[test]
-fn cancelled_quick_find_reveals_the_boundary_byte_on_entry_navigation_and_resize() {
+fn restarting_a_cancelled_search_returns_local_matches_to_the_top() {
+    let mut search = super::finder::Search::new();
+    search.id = Some(pell_views::presentation::gallery_documents::DocumentId::HarborNotes);
     let mut large = Large::default();
     let open = large.example.view().open_from_reading();
-    large.example.activate(open).expect("open Quick Find");
+    large.example.activate(open).expect("open Find");
+    let target = large.example.view().target();
+    assert!(large.example.set_query(&target, "tide"));
+    let batch = large.example.work().expect("first batch").scan();
+    assert!(large.example.deliver(batch));
+    search.large = Some(large);
+    search.list = true;
+    assert!(search.lists());
+    let scrolled = point(px(0.), px(-69.));
+    search.match_scroll().set_offset(scrolled);
+    assert!(search.toggle_search(Phase::Searching));
+    assert_eq!(search.match_scroll().offset(), scrolled);
+    assert!(search.toggle_search(Phase::Cancelled));
+    assert_eq!(search.match_scroll().offset(), point(px(0.), px(0.)));
+}
+
+#[test]
+fn cancelled_find_reveals_the_boundary_byte_on_entry_navigation_and_resize() {
+    let mut large = Large::default();
+    let open = large.example.view().open_from_reading();
+    large.example.activate(open).expect("open Find");
     let target = large.example.view().target();
     assert!(large.example.set_query(&target, "tide"));
     let batch = large.example.work().expect("first batch").scan();
@@ -405,35 +441,33 @@ fn cancelled_quick_find_reveals_the_boundary_byte_on_entry_navigation_and_resize
     let (page_start, _) = large.example.raw_page();
     assert_eq!(page_start, 4032);
     let guide = px(89.);
-    let progress = Some((5., Some(large.example.progress())));
-    let band_bottom = |height| reading_bottom(px(height), progress);
-    for (height, expected) in [(390., 2..8), (420., 0..8), (420.65, 0..8), (540., 0..8)] {
-        let bottom = band_bottom(height);
-        let raw = large.raw_layout(guide, bottom).expect("raw layout");
-        assert_eq!(raw.rows, expected);
-        assert!(raw.top >= px(TOP + GROUP + 4.));
+    let find = Some(px(93. + progress_height(Some(large.example.progress()))));
+    let shown = |large: &Large, height| {
+        let bottom = reading_bottom(px(height));
+        let raw = large.raw_layout(guide, find, bottom).expect("raw layout");
+        assert!(raw.top >= reading_top(px(0.), find));
         assert!(raw.top + px((raw.rows.len() + 1) as f32 * RAW_LINE) <= bottom);
-        assert_eq!(page_start + (raw.rows.end - 1) * RAW_COLUMNS, 0x0FF8);
-        assert!(raw.rows.contains(&((anchor - page_start) / RAW_COLUMNS)));
+        raw.rows
+    };
+    for height in [340., 390., 420., 420.65, 540.] {
+        let rows = shown(&large, height);
+        assert!(rows.contains(&((anchor - page_start) / RAW_COLUMNS)));
+        assert_eq!(page_start + (rows.end - 1) * RAW_COLUMNS, 0x0FF8);
     }
+    // A short window drops the first rows of the page, not the match.
+    assert!(shown(&large, 340.).start > 0);
+    assert_eq!(shown(&large, 540.), 0..8);
+
     let next = large.example.view().next().expect("wrap to first hit");
     large.example.activate(next).expect("select first hit");
     assert_eq!(large.example.raw_page().0, 0);
-    let raw = large
-        .raw_layout(guide, band_bottom(390.))
-        .expect("raw layout");
-    assert_eq!(raw.rows, 0..6);
+    assert_eq!(shown(&large, 340.).start, 0);
     let next = large.example.view().next().expect("boundary hit again");
     large
         .example
         .activate(next)
         .expect("select boundary hit again");
     assert_eq!(large.example.raw_page().0, page_start);
-    let raw = large
-        .raw_layout(guide, band_bottom(390.))
-        .expect("raw layout");
-    assert_eq!(raw.rows, 2..8);
-    assert_eq!(page_start + raw.rows.start * RAW_COLUMNS, 0x0FD0);
     assert_eq!(
         large.example.set_presentation(Presentation::Wrapped),
         anchor

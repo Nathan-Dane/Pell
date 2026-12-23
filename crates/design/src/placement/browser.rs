@@ -13,7 +13,7 @@ pub const RESIZE_STEP: f32 = 12.;
 pub const PANEL_RADIUS: f32 = 16.;
 /// Between the panel's edge and everything inside it.
 pub const PANEL_PADDING: f32 = 10.;
-/// Search and the two tools beside it.
+/// Search and the tool beside it.
 pub const TOOL_RADIUS: f32 = 7.;
 /// Rows, their context controls and the location buttons.
 pub const ROW_RADIUS: f32 = 8.;
@@ -31,7 +31,6 @@ const LOCATION_HEIGHT: f32 = 28.;
 const TOOL_HEIGHT: f32 = 30.;
 const SORT_WIDTH: f32 = 28.;
 const ICON: f32 = 16.;
-const ADD_ICON: f32 = 18.;
 /// The width of Back and of a row's options.
 const NARROW_BUTTON: f32 = 26.;
 const INDENT: f32 = 17.;
@@ -210,8 +209,6 @@ pub struct Contents {
     pub search: Search,
     /// Sort and browse.
     pub sort: Button,
-    /// Create or add.
-    pub add: Button,
     /// The tree's scroll viewport, a whole number of rows high.
     pub tree: Area,
     pub visible_rows: usize,
@@ -241,8 +238,7 @@ impl Placement {
             place_location(row, location == LocationRow::CurrentWithBack)
         });
 
-        let add = Area::new(left + width - TOOL_HEIGHT, top, TOOL_HEIGHT, TOOL_HEIGHT);
-        let sort = Area::new(add.left - GAP - SORT_WIDTH, top, SORT_WIDTH, TOOL_HEIGHT);
+        let sort = Area::new(left + width - SORT_WIDTH, top, SORT_WIDTH, TOOL_HEIGHT);
         let field = Area::new(left, top, sort.left - GAP - left, TOOL_HEIGHT);
 
         let tree_top = field.bottom() + SECTION_GAP;
@@ -254,10 +250,6 @@ impl Placement {
             sort: Button {
                 target: sort,
                 icon: sort.icon(6., ICON),
-            },
-            add: Button {
-                target: add,
-                icon: add.icon(6., ADD_ICON),
             },
             tree: Area::new(left, tree_top, width, visible_rows as f32 * ROW_PITCH),
             visible_rows,

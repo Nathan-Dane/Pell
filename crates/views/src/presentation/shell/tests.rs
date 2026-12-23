@@ -95,6 +95,49 @@ fn only_duplicate_tab_names_show_their_parent() {
 }
 
 #[test]
+fn duplicate_tabs_in_folders_with_one_name_show_where_they_differ() {
+    let titles = |paths: &[Option<&str>]| -> Vec<String> {
+        let ids: Vec<_> = paths.iter().map(|_| OpenId::new()).collect();
+        let details = paths
+            .iter()
+            .map(|path| path.map(|path| FileDetails::inspection(Path::new(path))));
+        tabs(ids.iter().copied().zip(details), ids[0])
+            .iter()
+            .map(|tab| tab.label().replace(MAIN_SEPARATOR_STR, "/"))
+            .collect()
+    };
+    assert_eq!(
+        titles(&[
+            Some("a/src/x.md"),
+            Some("b/src/x.md"),
+            Some("src/x.md"),
+            Some("home/x.md"),
+            Some("a/src/only.md"),
+        ]),
+        [
+            "x.md · a/src",
+            "x.md · b/src",
+            "x.md · src",
+            // Folders that already differ stay short.
+            "x.md · home",
+            "only.md",
+        ]
+    );
+    // The outermost folder shown is the one that differs.
+    assert_eq!(
+        titles(&[Some("top/a/lib/src/x.md"), Some("top/b/lib/src/x.md")]),
+        ["x.md · a/lib/src", "x.md · b/lib/src"]
+    );
+    // Closing one leaves nothing to tell apart.
+    assert_eq!(titles(&[Some("a/src/x.md")]), ["x.md"]);
+    // A repeated path and drafts end the search without a difference.
+    assert_eq!(
+        titles(&[Some("a/src/x.md"), Some("a/src/x.md"), None, None]),
+        ["x.md · a/src", "x.md · a/src", labels::TITLE, labels::TITLE]
+    );
+}
+
+#[test]
 fn filtering_reveals_matches_and_restores_the_supplied_expansion() {
     let mut tree = Tree::default();
     tree.replace(sample());

@@ -5,7 +5,10 @@
 use super::{Action, tab_ink};
 use crate::{
     ButtonKind, Host, Palette, button,
-    field::{Event, TextField},
+    field::{
+        Event, TextField,
+        search::{self, Fit, Search},
+    },
     icon::{Icon, IconSize, icon, lead},
     modal, surfaces, viewport,
 };
@@ -322,7 +325,7 @@ impl Host {
         cx: &mut Context<Self>,
     ) -> FocusHandle {
         let model = Field::new("", FILTER_BYTES).expect("empty tab filter");
-        let field = cx.new(|cx| TextField::new(model, window, cx));
+        let field = cx.new(|cx| search::input(model, window, cx));
         cx.subscribe_in(&field, window, Self::tab_filter_event)
             .detach();
         let focus = field.read(cx).focus().clone();
@@ -559,26 +562,16 @@ impl Host {
         let list = self.tabs.list.as_ref()?;
         let blank = list.field.read(cx).blank();
         let count = list.count();
-        let height = list_height(count, room - CONTROL_HEIGHT);
+        let fit = Fit::standard();
+        let height = list_height(count, room - fit.height());
         let label = list.section.filter();
-        let id = "open-tabs-filter";
-        let filter = TextField::element(&list.field, id, label, p, self.tab_navigation, cx)
-            .children(blank.then(|| {
-                div()
-                    .absolute()
-                    .left(px(10.))
-                    .right(px(8.))
-                    .top_0()
-                    .bottom_0()
-                    .flex()
-                    .items_center()
-                    .text_color(gpui::rgb(p.quiet))
-                    .child(
-                        div()
-                            .truncate()
-                            .child(gpui::Text::new_inaccessible(label.into())),
-                    )
-            }));
+        let filter = Search {
+            id: "open-tabs-filter",
+            label,
+            hint: label,
+            fit,
+        }
+        .face(&list.field, true, p, cx);
         // Listen on the window because controls hide presses from the surface.
         let host = cx.weak_entity();
         let presses = canvas(

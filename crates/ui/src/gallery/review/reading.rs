@@ -229,7 +229,7 @@ impl Host {
         } else {
             super::name(label)
         });
-        let text_slot = |viewport| {
+        let text_slot = |viewport: gpui::AnyElement| {
             div()
                 .flex()
                 .flex_col()
@@ -243,11 +243,11 @@ impl Host {
             return super::stack()
                 .gap(px(4.))
                 .child(header)
-                .child(text_slot(viewport));
+                .child(text_slot(viewport.into_any_element()));
         }
 
         let tab_navigation = self.tab_navigation;
-        let focus = self.button_focus(("review-reading", 0), cx).clone();
+        let focus = self.button_focus(super::READING, cx).clone();
         let key_focus = focus.clone();
         let cue = Example::reading_position(first + 1, first + visible, lines);
         let viewport = viewport
@@ -278,6 +278,7 @@ impl Host {
                     cx.stop_propagation();
                 }
             }));
+        let viewport = self.review_reveal(super::READING, viewport);
         super::stack()
             .gap(px(4.))
             .child(
@@ -293,7 +294,7 @@ impl Host {
                         .child(gpui::text!(id = "review-line-range", cue)),
                 ),
             )
-            .child(text_slot(viewport))
+            .child(text_slot(viewport.into_any_element()))
     }
 
     fn page_review_text(

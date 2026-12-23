@@ -6,19 +6,26 @@
 //! effects to the currently displayed controls and text. Route Return and
 //! Escape here only after the query input has handled active composition.
 
-use std::{ops::Range, sync::Arc};
+use std::{
+    ops::Range,
+    sync::{Arc, OnceLock},
+};
 
+pub mod files;
 pub mod progress;
 pub mod reading;
+pub mod sections;
 
 pub const QUERY_BYTES: usize = 256;
 const SEARCH_BYTES: usize = 32 * 1024;
 pub const MATCH_LIMIT: usize = 80;
+/// The most headings that navigation offers.
+pub const HEADING_LIMIT: usize = 64;
 
 pub use en::{
-    ALL_RESULTS, BACK, BACK_SHORT, CLOSE, CLOSE_RESULTS, FIND, FIND_INPUT, FIND_PROMPT, NEXT,
-    NEXT_KEY, OPEN_KEY, OUTLINE, PREVIOUS, PREVIOUS_KEY, READING, RESIZE_RESULTS, RESULTS,
-    RETURN_KEY, WRAPPED, open_hint, outline_name, result_name, wrapped_summary,
+    ALL_RESULTS, BACK, BACK_SHORT, CLOSE, CLOSE_RESULTS, FILE_MATCHES, FIND, FIND_INPUT,
+    FIND_PROMPT, HIDE_FILE_MATCHES, NEXT, NEXT_KEY, OPEN_KEY, PREVIOUS, PREVIOUS_KEY, READING,
+    RESULTS, RETURN_KEY, WRAPPED, open_hint, result_name, wrapped_summary,
 };
 
 #[derive(Clone, Copy)]
@@ -31,6 +38,8 @@ pub struct Document {
 pub struct Landmark {
     pub offset: usize,
     pub label: &'static str,
+    /// 1 for the title, up to 6.
+    pub depth: usize,
 }
 
 pub const HARBOR_NOTES: Document = Document {
@@ -38,6 +47,7 @@ pub const HARBOR_NOTES: Document = Document {
     outline: &[Landmark {
         offset: 0,
         label: en::HARBOR_TITLE,
+        depth: 1,
     }],
 };
 
@@ -79,6 +89,11 @@ impl Summary {
     pub fn label(self, partial: bool) -> String {
         en::summary(self, partial)
     }
+
+    /// The same count, short enough to stand beside the query.
+    pub fn count(self, partial: bool) -> String {
+        en::count(self, partial)
+    }
 }
 
 /// Keep this token with the query input until the Find surface or document changes.
@@ -99,6 +114,7 @@ pub struct Intent {
 enum Action {
     Open(Focus),
     Results,
+    HideResults,
     Escape,
     Close,
     Step(bool),
@@ -133,6 +149,7 @@ pub struct OutlineEntry {
 
 pub struct Finder {
     document: Document,
+    sections: OnceLock<Vec<sections::Section>>,
     target: Target,
     viewport: Option<ViewportTarget>,
     generation: Arc<()>,
@@ -140,11 +157,13 @@ pub struct Finder {
     return_focus: Focus,
     query: String,
     matches: Vec<Range<usize>>,
+    // The global search may stop partway through this file, or before it.
+    result_limit: Option<usize>,
     partial: bool,
     current: Option<usize>,
     anchor: usize,
+    edit_span: Option<Range<usize>>,
     back: Option<usize>,
-    origin: Option<(usize, Option<usize>)>,
     reading: Option<reading::Reading>,
 }
 
@@ -154,6 +173,7 @@ impl Finder {
     pub fn new(document: Document) -> Self {
         Self {
             document,
+            sections: OnceLock::new(),
             target: Target(Arc::new(())),
             viewport: None,
             generation: Arc::new(()),
@@ -161,11 +181,12 @@ impl Finder {
             return_focus: Focus::Reading,
             query: String::new(),
             matches: Vec::new(),
+            result_limit: None,
             partial: false,
             current: None,
             anchor: 0,
+            edit_span: None,
             back: None,
-            origin: None,
             reading: None,
         }
     }
@@ -177,18 +198,6 @@ impl Finder {
 
     pub fn view(&self) -> View<'_> {
         View(self)
-    }
-
-    /// Cancel navigation after closing the Find surface. A committed result
-    /// keeps its reading position and does not use this restoration.
-    pub fn restore_reading_origin(&mut self, effect: &mut Effect) {
-        if self.surface == Surface::Closed
-            && let Some((anchor, back)) = self.origin.take()
-        {
-            self.back = back;
-            self.current = None;
-            self.reveal(anchor, effect);
-        }
     }
 
     pub fn begin_viewport_report(&mut self) -> ViewportTarget {
@@ -203,8 +212,15 @@ impl Finder {
         if !self.take_viewport_report(target) || !self.document.text.is_char_boundary(offset) {
             return false;
         }
-        self.anchor = offset;
+        self.record_position(offset);
         true
+    }
+
+    fn record_position(&mut self, offset: usize) {
+        if self.anchor != offset {
+            self.edit_span = None;
+            self.anchor = offset;
+        }
     }
 
     fn take_viewport_report(&mut self, target: &ViewportTarget) -> bool {
@@ -229,7 +245,15 @@ impl Finder {
         true
     }
 
+    fn visible_matches(&self) -> &[Range<usize>] {
+        match self.result_limit {
+            Some(limit) => &self.matches[..limit],
+            None => &self.matches,
+        }
+    }
+
     fn requery(&mut self) {
+        self.result_limit = None;
         (self.matches, self.partial) = search(self.document.text, self.query.trim());
         self.current = None;
         self.refresh();
@@ -259,7 +283,6 @@ impl Finder {
             Action::Open(origin) => {
                 if self.surface == Surface::Closed {
                     self.return_focus = origin;
-                    self.origin = Some((self.anchor, self.back));
                     self.show(Surface::Quick);
                 }
                 effect.focus = Some(match self.surface {
@@ -271,7 +294,7 @@ impl Finder {
                 self.show(Surface::Results);
                 effect.focus = Some(Focus::ResultsQuery);
             }
-            Action::Escape if self.surface == Surface::Results => {
+            Action::HideResults => {
                 self.show(Surface::Quick);
                 effect.focus = Some(Focus::QuickQuery);
             }
@@ -284,7 +307,7 @@ impl Finder {
                 effect.focus = Some(self.return_focus);
             }
             Action::Step(forward) => {
-                let last = self.matches.len() - 1;
+                let last = self.visible_matches().len() - 1;
                 effect.wrapped = self.current == Some(if forward { last } else { 0 });
                 let index = match (self.current, forward, effect.wrapped) {
                     (None, true, _) | (_, true, true) => 0,
@@ -310,11 +333,14 @@ impl Finder {
 
     fn show(&mut self, surface: Surface) {
         self.surface = surface;
+        self.result_limit = None;
         self.target = Target(Arc::new(()));
         self.refresh();
     }
 
     fn refresh(&mut self) {
+        // Both heading jumps and match selections carry this generation.
+        self.sections.take();
         self.generation = Arc::new(());
     }
 
@@ -331,6 +357,7 @@ impl Finder {
     }
 
     fn reveal(&mut self, offset: usize, effect: &mut Effect) {
+        self.edit_span = None;
         self.anchor = offset;
         self.viewport = None;
         effect.reveal = Some(offset);
@@ -347,6 +374,11 @@ impl<'a> View<'a> {
         self.0.target.clone()
     }
 
+    /// The static inputs to heading validation and layout.
+    pub fn document(&self) -> Document {
+        self.0.document
+    }
+
     pub fn text(&self) -> &'static str {
         self.0.document.text
     }
@@ -360,20 +392,26 @@ impl<'a> View<'a> {
     }
 
     pub fn partial(&self) -> bool {
-        self.0.surface != Surface::Closed && self.0.partial
+        self.0.surface != Surface::Closed
+            && (self.0.partial || self.0.visible_matches().len() < self.0.matches.len())
     }
 
     pub fn summary(&self) -> Summary {
         if self.0.surface == Surface::Closed || self.0.query.trim().is_empty() {
             Summary::Empty
-        } else if self.0.matches.is_empty() {
+        } else if self.0.visible_matches().is_empty() {
             Summary::NoMatches
         } else {
             Summary::Matches {
-                count: self.0.matches.len(),
+                count: self.0.visible_matches().len(),
                 current: self.0.current.map(|index| index + 1),
             }
         }
+    }
+
+    /// Switching back to this file can reveal hits beyond the global limit.
+    pub fn has_local_matches(&self) -> bool {
+        !self.0.matches.is_empty()
     }
 
     pub fn hits(&self) -> impl Iterator<Item = Hit> + use<'a> {
@@ -381,7 +419,7 @@ impl<'a> View<'a> {
         let matches = if finder.surface == Surface::Closed {
             &[]
         } else {
-            finder.matches.as_slice()
+            finder.visible_matches()
         };
         matches.iter().enumerate().map(move |(index, range)| Hit {
             range: range.clone(),
@@ -417,6 +455,7 @@ impl<'a> View<'a> {
                     jump: self.intent(Action::Landmark(landmark.offset)),
                 })
             })
+            .take(HEADING_LIMIT)
     }
 
     pub fn open_from_more(&self) -> Intent {
@@ -431,6 +470,12 @@ impl<'a> View<'a> {
         (self.0.surface == Surface::Quick).then(|| self.intent(Action::Results))
     }
 
+    /// Go back to the matches in this document alone.
+    pub fn hide_results(&self) -> Option<Intent> {
+        (self.0.surface == Surface::Results).then(|| self.intent(Action::HideResults))
+    }
+
+    /// Close Find and return to the text, which stays where it is.
     pub fn escape(&self) -> Option<Intent> {
         self.when_open(Action::Escape)
     }
@@ -452,7 +497,7 @@ impl<'a> View<'a> {
     }
 
     fn step(&self, forward: bool) -> Option<Intent> {
-        if self.0.matches.is_empty() {
+        if self.0.visible_matches().is_empty() {
             return None;
         }
         self.when_open(Action::Step(forward))
@@ -596,8 +641,8 @@ mod en {
     pub const BACK: &str = "Back to previous reading position";
     pub const BACK_SHORT: &str = "Back";
     pub const READING: &str = "Reading";
-    pub const RESIZE_RESULTS: &str = "Results panel width";
-    pub const OUTLINE: &str = "Outline";
+    pub const FILE_MATCHES: &str = "Matches in this file";
+    pub const HIDE_FILE_MATCHES: &str = "Hide matches in this file";
     /// Pair with the platform's primary shortcut modifier.
     pub const OPEN_KEY: &str = "F";
     pub const NEXT_KEY: &str = "Enter";
@@ -608,10 +653,6 @@ mod en {
     pub fn open_hint(mac: bool) -> String {
         let modifier = if mac { "⌘" } else { "Ctrl+" };
         format!("{FIND} · {modifier}{OPEN_KEY}")
-    }
-
-    pub fn outline_name(heading: &str) -> String {
-        format!("{OUTLINE} · {heading}")
     }
 
     pub fn result_name(index: usize, excerpt: &str, current: bool) -> String {
@@ -632,6 +673,22 @@ mod en {
         "Record the high tide after lunch and leave the gauge in place.\n",
         "At dusk, compare today's tide with yesterday's reading."
     );
+
+    pub fn count(summary: Summary, partial: bool) -> String {
+        let more = if partial { "+" } else { "" };
+        match summary {
+            Summary::Empty => String::new(),
+            Summary::NoMatches => format!("0{more}"),
+            Summary::Matches {
+                count,
+                current: None,
+            } => format!("{count}{more}"),
+            Summary::Matches {
+                count,
+                current: Some(index),
+            } => format!("{index} / {count}{more}"),
+        }
+    }
 
     pub fn summary(summary: Summary, partial: bool) -> String {
         match summary {

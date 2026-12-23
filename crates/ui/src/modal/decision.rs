@@ -7,7 +7,7 @@ use std::{cell::Cell, rc::Rc};
 pub(crate) struct DecisionLayout(Rc<Cell<bool>>);
 
 pub(crate) const CLIENT_MARGIN: f32 = 14.;
-const DECISION_WIDTH: f32 = 418.;
+pub(crate) const DECISION_WIDTH: f32 = 418.;
 
 fn compact(width: gpui::Pixels) -> bool {
     width <= px(COMPACT_DIALOG_MAX_WIDTH)
@@ -26,10 +26,11 @@ impl DecisionLayout {
         }
     }
 
-    pub(crate) fn body_width(&self, window: &Window, p: Palette) -> f32 {
+    /// The room inside a shell at most `max` wide.
+    pub(crate) fn body_width(&self, window: &Window, p: Palette, max: f32) -> f32 {
         let client = window.viewport_size().width.as_f32();
         let inset = self.inset(surfaces::recipe(p, SurfaceRole::Dialog).geometry.inset);
-        (client - 2. * CLIENT_MARGIN).min(DECISION_WIDTH) - 2. * inset
+        (client - 2. * CLIENT_MARGIN).min(max) - 2. * inset
     }
 
     pub(crate) fn shell(&self, id: impl Into<ElementId>, p: Palette) -> Stateful<Div> {

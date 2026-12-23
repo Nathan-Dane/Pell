@@ -1,4 +1,4 @@
-use super::Sample;
+use super::{Sample, Space};
 
 pub const QUIT_SAMPLE: &str = "Quit sample";
 pub const SAMPLE_COMMANDS: &str = "Sample commands";
@@ -24,4 +24,32 @@ pub fn compact_sample_label(sample: Sample) -> &'static str {
         Sample::Single => "One",
         Sample::Many => "Many",
     }
+}
+
+/// The name of a window's first, second or later new note.
+pub fn untitled(number: u32) -> String {
+    let name = crate::en::UNTITLED_NAME;
+    if number > 1 {
+        format!("{name} {number}")
+    } else {
+        name.to_owned()
+    }
+}
+pub const NEVER_SAVED: &str = "Never saved";
+pub const SWITCH_SPACE: &str = "Switch space";
+pub fn space_button(space: Space) -> String {
+    format!("{SWITCH_SPACE} · {}", space.label())
+}
+pub fn space(space: Space) -> &'static str {
+    match space {
+        Space::None => "No space",
+        Space::Survey => "Coastal survey",
+        Space::Journal => "Winter journal",
+    }
+}
+pub const OPEN_SAMPLE: &str = "Open a sample file";
+pub const OPEN_SAMPLE_DETAIL: &str = "Simulated · No file on this computer is read";
+/// The name of a tab that every space shows.
+pub fn pinned(name: &str) -> String {
+    format!("{name}, pinned")
 }

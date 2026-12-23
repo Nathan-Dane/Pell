@@ -7,7 +7,7 @@ use super::{
     ButtonKind, ControlId, Host, Palette, button,
     controls::{self, BUTTON_BORDER},
     desktop,
-    field::TextField,
+    field::search::{self, Fit, Search},
     files,
     icon::{Hint, Icon, lead},
     modal, surfaces,
@@ -17,11 +17,11 @@ use gpui::{
     Stateful, Window, div, prelude::*, px, rgb,
 };
 use pell_design::{
-    appearance::{BorderPolicy, BorderRole, Stroke, SurfaceRole, Theme},
+    appearance::SurfaceRole,
     placement::{
         browser::{
             self, Area, Button, Contents, DEFAULT_WIDTH, LocationRow, PANEL_PADDING, PANEL_RADIUS,
-            Placement, ROW_RADIUS, SEARCH_FOCUS_OUTSIDE, TOOL_RADIUS,
+            Placement, ROW_RADIUS, TOOL_RADIUS,
         },
         panels::Bounds,
     },
@@ -53,7 +53,6 @@ const CONTROLS: usize = FIRST_ITEM + popup::MAX_ITEMS;
 /// The narrowest place for file messages beside a sheet. The default width
 /// leaves this much in the smallest window. A wider sheet lists them inside.
 const NOTICE_LANE: f32 = 156.;
-const SEARCH_TEXT: f32 = 12.;
 
 fn control_id(slot: usize) -> ControlId {
     ("sidebar", slot)
@@ -298,32 +297,6 @@ impl Sidebar {
             },
         }
     }
-}
-
-/// Strip a text field down to its text, which the search's own face surrounds.
-fn bare_field<E: Styled>(field: E, area: Area, origin: (f32, f32)) -> E {
-    within(field, area, origin)
-        .border_0()
-        .px_0()
-        .rounded(px(0.))
-        .bg(gpui::transparent_black())
-        .shadow(Vec::new())
-}
-
-/// The line outside the search field while it has focus. High contrast keeps one
-/// at rest. Otherwise the wash alone marks the field.
-fn search_edge(theme: Theme, focused: bool) -> Option<Stroke> {
-    let stroke = if focused {
-        theme.focus_ring().stroke
-    } else if theme.borders == BorderPolicy::HighContrast {
-        theme.border(BorderRole::Field)?
-    } else {
-        return None;
-    };
-    Some(Stroke {
-        width: SEARCH_FOCUS_OUTSIDE,
-        ..stroke
-    })
 }
 
 /// What stands above the search. Earlier locations are limited, so a folder
@@ -769,7 +742,7 @@ impl Host {
         let label = within(div(), place.label, inset)
             .flex()
             .items_center()
-            .text_size(px(SEARCH_TEXT))
+            .text_size(px(search::TEXT_SIZE))
             .child(
                 div()
                     .truncate()
@@ -784,81 +757,38 @@ impl Host {
         row
     }
 
-    /// The search field. Its magnifier and padding belong to it, as a press
-    /// there starts typing.
+    /// The search field, in the place Design gives it above the tree.
     fn search_face(
         &self,
         place: &browser::Search,
         origin: (f32, f32),
         live: bool,
         p: Palette,
-        window: &Window,
         cx: &Context<Self>,
     ) -> Option<Stateful<Div>> {
         let field = &self.sidebar.view.as_ref()?.search;
-        let inner = (place.field.left, place.field.top);
-        let input = if live {
-            let label = text::SEARCH_FILES;
-            let input = TextField::element(field, "files-search", label, p, false, cx);
-            bare_field(input, place.input, inner).into_any_element()
-        } else {
-            let input = TextField::paint_only(field, p, cx);
-            bare_field(input, place.input, inner).into_any_element()
+        let search = Search {
+            id: "files-search",
+            label: text::SEARCH_FILES,
+            hint: text::SEARCH_FILES,
+            fit: Fit::placed(place),
         };
-        let secondary = p.theme.files_secondary().rgb;
-        let hint = field.read(cx).blank().then(|| {
-            within(div(), place.input, inner)
-                .flex()
-                .items_center()
-                .text_size(px(SEARCH_TEXT))
-                .text_color(rgb(secondary))
-                .child(
-                    div()
-                        .truncate()
-                        .child(gpui::Text::new_inaccessible(text::SEARCH_FILES.into())),
-                )
-        });
-        let focused = live && field.read(cx).focus().is_focused(window);
-        let edge = search_edge(p.theme, focused);
-        let wash = p.theme.control(ButtonKind::Quiet).hover;
-        Some(
-            within(div().id("files-search-field"), place.field, origin)
-                .rounded(px(TOOL_RADIUS))
-                .bg(surfaces::color(wash))
-                .when(live, |el| {
-                    el.cursor_text().on_mouse_down(
-                        gpui::MouseButton::Left,
-                        cx.listener(|host, _, window, cx| {
-                            window.prevent_default();
-                            host.focus_search(window, cx);
-                        }),
-                    )
-                })
-                .child(
-                    within(div(), place.icon, inner)
-                        .child(lead(Tool::SearchFiles.icon(), secondary)),
-                )
-                .children(hint)
-                .child(input)
-                .children(edge.map(|edge| surfaces::outside_edge(TOOL_RADIUS, edge))),
-        )
+        Some(within(search.face(field, live, p, cx), place.field, origin))
     }
 
-    /// The controls above the tree, in the order Tab visits them. The space for
-    /// Create or add stays empty until it can create something.
+    /// The controls above the tree, in the order Tab visits them.
     fn sidebar_tools(
         &mut self,
         contents: &Contents,
         origin: (f32, f32),
         live: bool,
         p: Palette,
-        window: &Window,
         cx: &Context<Self>,
     ) -> Vec<Stateful<Div>> {
         let mut tools = contents.location.map_or_else(Vec::new, |place| {
             self.location_row(place, origin, live, p, cx)
         });
-        tools.extend(self.search_face(&contents.search, origin, live, p, window, cx));
+        tools.extend(self.search_face(&contents.search, origin, live, p, cx));
         if let Some(clear) = contents.search.clear {
             let tool = ToolButton {
                 slot: CLEAR,
@@ -941,7 +871,7 @@ impl Host {
         let notices = NoticePlace::new(&self.sidebar, &place);
         let contents = self.sidebar_contents(window, cx);
         let origin = (place.panel.left, place.panel.top);
-        let tools = self.sidebar_tools(&contents, origin, live, p, window, cx);
+        let tools = self.sidebar_tools(&contents, origin, live, p, cx);
         let body = self.tree_body(&contents, live, p, window, cx);
         let role = if mode == Mode::Dock {
             SurfaceRole::Space
@@ -1239,36 +1169,6 @@ mod tests {
         sidebar.popup = Some(popup::Popup::at_origin());
         for slot in behind.into_iter().chain(items) {
             assert!(!sidebar.admits(epoch, slot));
-        }
-    }
-
-    #[test]
-    fn the_search_has_one_thin_edge_when_focused_and_in_high_contrast() {
-        use pell_design::appearance::ColorScheme;
-        for scheme in [ColorScheme::Light, ColorScheme::Dark] {
-            for borders in [
-                BorderPolicy::Subtle,
-                BorderPolicy::Defined,
-                BorderPolicy::Minimal,
-                BorderPolicy::HighContrast,
-            ] {
-                let theme = Theme {
-                    scheme,
-                    borders,
-                    ..Theme::default()
-                };
-                let focused = search_edge(theme, true).expect("focus ring");
-                assert_eq!(focused.width, 1.);
-                assert_eq!(focused.color, theme.focus_ring().stroke.color);
-                let rest = search_edge(theme, false);
-                if borders == BorderPolicy::HighContrast {
-                    let rest = rest.expect("high contrast edge");
-                    assert_eq!(rest.width, 1.);
-                    assert_eq!(rest.color.rgb, theme.palette().ink);
-                } else {
-                    assert_eq!(rest, None);
-                }
-            }
         }
     }
 

@@ -2,9 +2,9 @@
 mod actions;
 mod reading;
 
-use super::controls_scroll_insets;
+use super::{controls_scroll_insets, patterns::reveal_control};
 use crate::{
-    Host, Palette, application,
+    ControlId, Host, Palette, application,
     chrome::Chrome,
     field::{Event, TextField},
     heading,
@@ -12,7 +12,10 @@ use crate::{
     modal, surfaces,
 };
 use actions::{Command, Control, Press};
-use gpui::{Context, Div, Entity, FontWeight, Role, Stateful, Window, div, prelude::*, px, rgb};
+use gpui::{
+    Context, Div, Entity, FontWeight, Pixels, Role, ScrollHandle, Size, Stateful, Window, div,
+    prelude::*, px, rgb,
+};
 use pell_design::appearance::{HighlightTone, SurfaceRole};
 use pell_views::{
     gallery_review::{
@@ -31,6 +34,27 @@ enum Page {
 
 const SAMPLE_CONTROLS: &str = "review-samples";
 const BACK: &str = "review-back";
+const AFTER: ControlId = ("review-after", 0);
+const READING: ControlId = ("review-reading", 0);
+
+/// Height kept for an outcome while a request is open. A stacked card has no
+/// height to spare, so its outcome takes room only once there is one to read.
+fn outcome_room(wide: bool) -> f32 {
+    if wide { 16. } else { 0. }
+}
+
+/// A focused control, the state it was drawn from and the window's size.
+type Revealed = (ControlId, u64, Size<Pixels>);
+
+/// The control to scroll into view: one that focus just reached in either
+/// direction, or one that a change to the card or window may have hidden.
+/// Otherwise the body stays where the pointer scrolled it.
+fn control_to_reveal(last: &mut Option<Revealed>, next: Option<Revealed>) -> Option<ControlId> {
+    (std::mem::replace(last, next) != next)
+        .then_some(next)
+        .flatten()
+        .map(|(id, ..)| id)
+}
 
 pub(crate) struct Scene {
     example: Example,
@@ -40,6 +64,9 @@ pub(crate) struct Scene {
     reader: Reader,
     epoch: u64,
     press: Option<Press>,
+    scroll: ScrollHandle,
+    revealed: Option<Revealed>,
+    reveal: Option<ControlId>,
 }
 
 impl Scene {
@@ -52,6 +79,9 @@ impl Scene {
             reader: Reader::default(),
             epoch: 0,
             press: None,
+            scroll: ScrollHandle::new(),
+            revealed: None,
+            reveal: None,
         }
     }
 
@@ -171,6 +201,8 @@ impl Host {
         scene.advance();
         if scene.page != previous_page {
             scene.reader.reset();
+            scene.scroll.set_offset(Default::default());
+            scene.revealed = None;
             if scene.page != Page::Review {
                 scene.retire_field(window, cx);
             } else if scene.field.is_none() && scene.visible_preview().is_some() {
@@ -240,6 +272,7 @@ impl Host {
     ) -> Stateful<Div> {
         let width = window.viewport_size().width;
         let chrome = Chrome::layout(self.caption, width);
+        self.reveal_review_focus(window, cx);
         let (top, _) = controls_scroll_insets(self.caption, chrome);
         let wide = width >= px(541.);
         let inset = if wide { 18. } else { 16. };
@@ -274,9 +307,7 @@ impl Host {
             .flex_none()
             .text_size(px(12.))
             .line_height(px(16.))
-            .when(preview.is_some(), |line| {
-                line.min_h(px(if wide { 16. } else { 32. }))
-            })
+            .when(preview.is_some(), |line| line.min_h(px(outcome_room(wide))))
             .text_color(result_color)
             .a11y_synthetic_children(|b| b.parent_node().set_live(gpui::accesskit::Live::Polite))
             .children(message.map(|message| gpui::text!(id = "review-outcome", message)));
@@ -312,10 +343,10 @@ impl Host {
             match page {
                 Page::Review if refresh.is_some() => quiet(p, Example::REFRESH_REQUIRED),
                 Page::Review => stack().child(div().child(Example::NO_REQUEST)).child(
-                    row().children(
-                        Target::ALL
-                            .map(|target| self.review_button(Control::request(target), p, cx)),
-                    ),
+                    row()
+                        .children(Target::ALL.map(|target| {
+                            self.review_body_button(Control::request(target), p, cx)
+                        })),
                 ),
                 Page::Setup => self.review_setup(p, cx),
                 Page::Document(target) => {
@@ -334,6 +365,7 @@ impl Host {
         } else {
             self.review_navigation(BACK, Example::BACK, Page::Review, p, cx)
         };
+        let scroll = self.review.as_ref().expect("review scene").scroll.clone();
         let safe_exit = footer.as_ref().map(|[deny, _]| deny.clone());
         application("review", p)
             .relative()
@@ -388,7 +420,12 @@ impl Host {
                             .p(px(inset))
                             .gap(px(if wide { 15. } else { 8. }))
                             .child(review_heading(page, p))
-                            .child(body)
+                            .child(
+                                body.id("review-body")
+                                    .min_h_0()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&scroll),
+                            )
                             .when(
                                 (report.is_some() && page != Page::Setup) || footer.is_some(),
                                 |card| card.child(result),
@@ -430,6 +467,47 @@ impl Host {
             )
     }
 
+    /// Choose the control that this frame scrolls into view. A pointer reaches
+    /// only what it can see, so its press never moves the body.
+    fn reveal_review_focus(&mut self, window: &Window, cx: &Context<Self>) {
+        let focused = self
+            .buttons
+            .iter()
+            .find_map(|(id, focus)| focus.is_focused(window).then_some(*id));
+        let keyboard = self.tab_navigation;
+        let scene = self.review.as_mut().expect("review scene");
+        scene.reveal = None;
+        if !keyboard {
+            return;
+        }
+        let in_field = scene
+            .field
+            .as_ref()
+            .is_some_and(|field| field.read(cx).focus().is_focused(window));
+        let next = in_field
+            .then_some(AFTER)
+            .or(focused)
+            .map(|id| (id, scene.epoch, window.viewport_size()));
+        scene.reveal = control_to_reveal(&mut scene.revealed, next);
+    }
+
+    /// Wrap a control in the scrolling body, so that keyboard focus shows it.
+    fn review_reveal(&self, id: ControlId, control: impl IntoElement) -> Div {
+        let scene = self.review.as_ref().expect("review scene");
+        let slot = div().min_w_0().max_w_full().child(control);
+        if scene.reveal == Some(id) {
+            reveal_control(slot, 0, &scene.scroll)
+        } else {
+            slot
+        }
+    }
+
+    fn review_body_button(&mut self, control: Control, p: Palette, cx: &Context<Self>) -> Div {
+        let id = control.id;
+        let button = self.review_button(control, p, cx);
+        self.review_reveal(id, button)
+    }
+
     fn review_preview(
         &mut self,
         before: reading::Text<'_>,
@@ -451,13 +529,9 @@ impl Host {
                     .text_color(rgb(p.quiet))
                     .child(gpui::Text::new_inaccessible(review::AFTER.into())),
             )
-            .child(TextField::element(
-                field,
-                "review-after",
-                review::AFTER,
-                p,
-                self.tab_navigation,
-                cx,
+            .child(self.review_reveal(
+                AFTER,
+                TextField::element(field, AFTER.0, review::AFTER, p, self.tab_navigation, cx),
             ));
         stack()
             .when(wide, |comparison| comparison.flex_row().gap(px(12.)))
@@ -487,8 +561,8 @@ impl Host {
                 Control::setup("disk-access", Example::TRY_DISK, Some(Command::Disk)),
             ]);
         stack()
-            .child(row().children(controls.map(|control| self.review_button(control, p, cx))))
-            .child(row().child(self.review_navigation(
+            .child(row().children(controls.map(|control| self.review_body_button(control, p, cx))))
+            .child(row().child(self.review_link(
                 "review-documents",
                 Example::DOCUMENTS,
                 Page::Document(Target::HarborNotes),
@@ -536,29 +610,34 @@ impl Host {
                             .child(quiet(p, scope.requester()))
                             .child(quiet(p, scope.operation_label()))
                     }))
-                    .child(
-                        row().children(doc.undo.into_iter().chain(doc.revoke).map(|decision| {
-                            self.review_button(Control::decision(decision), p, cx)
-                        })),
-                    ),
+                    .child(row().children(doc.undo.into_iter().chain(doc.revoke).map(
+                        |decision| self.review_body_button(Control::decision(decision), p, cx),
+                    ))),
             )
             .child(
                 row()
-                    .child(self.review_navigation(
+                    .child(self.review_link(
                         "review-other-document",
                         other.label(),
                         Page::Document(other),
                         p,
                         cx,
                     ))
-                    .child(self.review_navigation(
-                        "review-setup",
-                        Example::SETUP,
-                        Page::Setup,
-                        p,
-                        cx,
-                    )),
+                    .child(self.review_link("review-setup", Example::SETUP, Page::Setup, p, cx)),
             )
+    }
+
+    /// A page link inside the scrolling body.
+    fn review_link(
+        &mut self,
+        id: &'static str,
+        label: &'static str,
+        page: Page,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> Div {
+        let link = self.review_navigation(id, label, page, p, cx);
+        self.review_reveal((id, 0), link)
     }
 
     fn review_navigation(
@@ -627,6 +706,34 @@ fn sample_pages_keep_pending_consent_hidden_and_undo_still_retires_it() {
     scene.page = Page::Review;
     assert!(scene.visible_preview().is_none());
     assert_eq!(scene.example.refresh_target(), Some(target));
+}
+
+#[test]
+fn a_short_card_spends_no_room_on_an_empty_outcome() {
+    assert_eq!(outcome_room(false), 0.);
+    assert!(outcome_room(true) > 0.);
+}
+
+#[test]
+fn focus_reveals_controls_both_ways_and_leaves_pointer_scrolling_alone() {
+    let first = ("review-request", 0);
+    let last = ("review-documents", 0);
+    let short = gpui::size(px(430.), px(390.));
+    let mut revealed = None;
+    let mut reveal =
+        |id, epoch, client| control_to_reveal(&mut revealed, Some((id, epoch, client)));
+    assert_eq!(reveal(first, 1, short), Some(first));
+    assert_eq!(reveal(last, 1, short), Some(last));
+    // Repainting, as a wheel does, keeps the scroll position.
+    assert_eq!(reveal(last, 1, short), None);
+    assert_eq!(reveal(first, 1, short), Some(first));
+    // An outcome or a shorter window can hide the control again.
+    assert_eq!(reveal(first, 2, short), Some(first));
+    assert_eq!(
+        reveal(first, 2, gpui::size(px(430.), px(360.))),
+        Some(first)
+    );
+    assert_eq!(control_to_reveal(&mut revealed, None), None);
 }
 
 fn review_heading(page: Page, p: Palette) -> Div {

@@ -374,11 +374,31 @@ pub mod file {
     pub const DISK_MISSING: &str = "Missing on disk";
     pub const COMPARE: &str = "Compare";
     pub const DISK_VERSION: &str = "On disk";
-    pub const PROPOSED_VERSION: &str = "Proposed";
+    pub const PROPOSED_VERSION: &str = "Your edits";
+    pub const CHANGED_TEXT: &str = "Changed text";
+    pub const ONLY_HIDDEN: &str = "Only line breaks or hidden characters differ.";
+    pub const ALSO_HIDDEN: &str = "Line breaks or hidden characters also differ.";
+    pub fn spaces(count: usize) -> String {
+        let unit = if count == 1 { "space" } else { "spaces" };
+        format!("{count} {unit}")
+    }
+    pub fn tabs(count: usize) -> String {
+        let unit = if count == 1 { "tab" } else { "tabs" };
+        format!("{count} {unit}")
+    }
+    /// Spaces other than the ordinary one, such as a no-break space.
+    pub fn special_spaces(count: usize) -> String {
+        let unit = if count == 1 {
+            "special space"
+        } else {
+            "special spaces"
+        };
+        format!("{count} {unit}")
+    }
     pub const DISK_UNAVAILABLE: &str = "The disk version is unavailable.";
     pub const NOT_ON_DISK: &str = "No file is at this location.";
     pub const REPLACE_TITLE: &str = "Replace this file?";
-    pub const REPLACE_MESSAGE: &str = "Review the disk version and your proposed text.";
+    pub const REPLACE_MESSAGE: &str = "Review the disk version and your edits.";
     pub const REPLACE_SAME_TEXT: &str = "This file already has the same text as your draft.";
     pub const REPLACE_FILE: &str = "Replace File";
     pub const INVALID: &str = "Remove unsupported control characters before saving.";

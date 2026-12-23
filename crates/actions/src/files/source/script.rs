@@ -5,7 +5,7 @@ use std::time::SystemTime;
 type Supply = dyn Fn(u64, usize) -> Result<Vec<u8>, ReadError> + Send + Sync;
 
 /// Records physical requests before invoking the callback, which may block
-/// or fail independently for each offset. Short replies simulate early EOF.
+/// or fail independently for each offset. A short reply signals EOF.
 #[derive(Clone)]
 pub struct Script {
     len: u64,
@@ -33,11 +33,11 @@ impl Script {
         let len = self.len;
         inspection::Reader::from_source(
             move || Ok((len, SystemTime::UNIX_EPOCH)),
-            move |offset, bytes| script.read_exact_at(offset, bytes),
+            move |offset, bytes| script.read_at(offset, bytes),
         )
     }
 
-    fn read_exact_at(&self, offset: u64, bytes: &mut [u8]) -> Result<(), inspection::Failure> {
+    fn read_at(&self, offset: u64, bytes: &mut [u8]) -> Result<usize, inspection::Failure> {
         use inspection::Failure;
         self.requests
             .lock()
@@ -48,10 +48,10 @@ impl Script {
             ReadError::Unsupported => Failure::Unsupported,
             ReadError::Failed => Failure::Io(std::io::Error::other("scripted failure")),
         })?;
-        if supplied.len() != bytes.len() {
+        if supplied.len() > bytes.len() {
             return Err(Failure::Changed);
         }
-        bytes.copy_from_slice(&supplied);
-        Ok(())
+        bytes[..supplied.len()].copy_from_slice(&supplied);
+        Ok(supplied.len())
     }
 }

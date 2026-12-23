@@ -69,8 +69,8 @@ fn same_logical_prefix_different_page_boundaries() {
 #[test]
 fn complete_opening_reuses_the_read_even_for_late_unsafe_bytes() {
     for unsafe_at in [None, Some(65535), Some(65536), Some(65537), Some(131071)] {
-        let script = Script::new(131072, move |_, count| {
-            let mut input = vec![b'a'; count];
+        let script = Script::new(131072, move |_, _| {
+            let mut input = vec![b'a'; 131072];
             if let Some(at) = unsafe_at {
                 input[at] = 0;
             }
@@ -93,7 +93,7 @@ fn complete_opening_reuses_the_read_even_for_late_unsafe_bytes() {
         let page = reader.page(0).expect("derived");
         assert_eq!(page.editable.is_some(), unsafe_at.is_none());
         assert_eq!(page.more, unsafe_at.is_some());
-        assert_eq!(script.requests(), [(0, 131072)]);
+        assert_eq!(script.requests(), [(0, 131073)]);
     }
 }
 
@@ -133,7 +133,7 @@ fn delayed_windows_do_not_hold_up_other_offsets_or_reuse_generations() {
                 .recv_timeout(Duration::from_secs(5))
                 .expect("released");
         }
-        Ok(vec![b'x'; count])
+        Ok(vec![b'x'; count.min(20000 - at as usize)])
     });
     let mut reader = PageReader::scripted(script.clone());
     let held = reader.held().expect("held");
@@ -154,7 +154,7 @@ fn delayed_windows_do_not_hold_up_other_offsets_or_reuse_generations() {
     );
     let new = PageReader::scripted(script.clone()).held().expect("reopen");
     assert_ne!(old, new.generation());
-    assert_eq!(script.requests(), [(8192, 8192), (16384, 3616)]);
+    assert_eq!(script.requests(), [(8192, 8192), (16384, 3617)]);
     resume.send(()).expect("release");
     assert_eq!(job.join().expect("joined").expect("read").offset, 8192);
 }
@@ -178,6 +178,18 @@ fn failures_and_short_reads_are_not_empty_successes() {
     );
     assert_eq!(
         script.requests(),
-        [(0, 30000), (8192, 8192), (16384, 8192), (24576, 5424)]
+        [(0, 30001), (8192, 8192), (16384, 8192), (24576, 5425)]
     );
+}
+
+#[test]
+fn empty_opening_needs_one_eof_request_and_no_page_reread() {
+    let script = Script::new(0, |_, _| Ok(Vec::new()));
+    let mut pages = PageReader::scripted(script.clone());
+    let opening = pages.opening().expect("verified empty");
+    assert!(opening.window.bytes.is_empty());
+    assert!(!opening.window.more);
+    let page = pages.page(0).expect("reuse empty opening");
+    assert_eq!(page.editable, Some((b"".as_slice(), String::new())));
+    assert_eq!(script.requests(), [(0, 1)]);
 }

@@ -163,15 +163,14 @@ pub enum UnsafeKind {
 }
 
 fn reason(error: inspection::Unsafe) -> Unsafe {
-    use inspection::UnsafeKind as Kind;
     Unsafe {
         at: error.at,
         kind: match error.kind {
-            Kind::InvalidUtf8 => UnsafeKind::InvalidUtf8,
-            Kind::Nul => UnsafeKind::Nul,
-            Kind::Control => UnsafeKind::Control,
-            Kind::Utf16 => UnsafeKind::Utf16,
-            Kind::Utf32 => UnsafeKind::Utf32,
+            inspection::UnsafeKind::InvalidUtf8 => UnsafeKind::InvalidUtf8,
+            inspection::UnsafeKind::Nul => UnsafeKind::Nul,
+            inspection::UnsafeKind::Control => UnsafeKind::Control,
+            inspection::UnsafeKind::Utf16 => UnsafeKind::Utf16,
+            inspection::UnsafeKind::Utf32 => UnsafeKind::Utf32,
         },
     }
 }

@@ -179,9 +179,9 @@ fn changed_during_read_and_early_eof_never_publish() {
     let before = size.clone();
     let reader = Reader::from_source(
         move || Ok((before.load(Ordering::Relaxed), SystemTime::UNIX_EPOCH)),
-        move |_, _| {
+        move |_, bytes| {
             size.store(9001, Ordering::Relaxed);
-            Ok(())
+            Ok(bytes.len())
         },
     )
     .expect("open");
@@ -210,4 +210,43 @@ fn sparse_offsets_stay_wide() -> io::Result<()> {
     assert_eq!(&*tail.bytes, b"tail");
     assert!(!tail.more);
     Ok(())
+}
+
+#[test]
+fn understated_lengths_cannot_admit_an_empty_file_or_a_prefix() {
+    for len in [0, 3, 8192, 131072] {
+        let mut reader = Reader::from_source(
+            move || Ok((len, SystemTime::UNIX_EPOCH)),
+            move |offset, bytes| {
+                assert_eq!(offset, 0);
+                assert_eq!(bytes.len(), len as usize + 1);
+                bytes.fill(b'a');
+                Ok(bytes.len())
+            },
+        )
+        .expect("open");
+        assert!(matches!(reader.opening(), Err(Failure::Changed)));
+        assert!(matches!(reader.page(0), Err(Failure::Changed)));
+    }
+}
+
+#[test]
+fn errors_reading_a_zero_length_handle_are_not_eof() {
+    let mut reader = Reader::from_source(
+        || Ok((0, SystemTime::UNIX_EPOCH)),
+        |_, bytes| {
+            assert_eq!(bytes.len(), 1);
+            Err(io::Error::from(io::ErrorKind::PermissionDenied).into())
+        },
+    )
+    .expect("open");
+    assert!(
+        matches!(reader.opening(), Err(Failure::Io(e)) if e.kind() == io::ErrorKind::PermissionDenied)
+    );
+    assert!(
+        matches!(reader.page(0), Err(Failure::Io(e)) if e.kind() == io::ErrorKind::PermissionDenied)
+    );
+    assert!(
+        matches!(reader.window(0), Err(Failure::Io(e)) if e.kind() == io::ErrorKind::PermissionDenied)
+    );
 }

@@ -162,7 +162,9 @@ replies against the current operation and source.
 Storage reads original bytes at absolute offsets from one held handle.
 `Reader::window` returns up to 8,192 bytes without trimming split characters.
 `opening` returns the complete file through 131,072 bytes, including unsafe
-bytes. Above that limit it requests 8,195 bytes once. Only the first 8,192
+bytes. Reads that reach the stamped length request one extra byte to
+verify EOF, even for an empty file. Unexpected data invalidates the read.
+Above the editing limit the opening requests 8,195 bytes once. Only the first 8,192
 reach the logical window. The last three resolve the UTF-8 boundary for
 page zero, which consumes the pending opening without a second data read.
 A 64 KiB logical probe would therefore request 65,539 bytes in eight reads.

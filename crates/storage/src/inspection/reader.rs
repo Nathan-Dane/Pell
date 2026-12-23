@@ -23,7 +23,7 @@ impl From<std::io::Error> for Failure {
 }
 
 type Stamp = (u64, SystemTime);
-type ReadAt = dyn Fn(u64, &mut [u8]) -> Result<(), Failure> + Send + Sync;
+type ReadAt = dyn Fn(u64, &mut [u8]) -> Result<usize, Failure> + Send + Sync;
 
 #[derive(Clone, Debug)]
 pub struct Window {
@@ -85,21 +85,20 @@ impl Reader {
         Self::from_source(
             move || stamp(&held),
             move |offset, bytes| {
-                At {
+                let mut source = At {
                     file: &file,
                     offset,
-                }
-                .read_exact(bytes)?;
-                Ok(())
+                };
+                Ok(super::read_until_eof(&mut source, bytes)?)
             },
         )
     }
 
-    /// Both operations must refer to the same held object. Reads must fill
-    /// the supplied slice at the given offset or report an error.
+    /// Both operations must refer to the same held object. Read until the
+    /// buffer is full or EOF is observed, returning the number of bytes read.
     pub fn from_source(
         current: impl Fn() -> Result<Stamp, Failure> + Send + Sync + 'static,
-        read: impl Fn(u64, &mut [u8]) -> Result<(), Failure> + Send + Sync + 'static,
+        read: impl Fn(u64, &mut [u8]) -> Result<usize, Failure> + Send + Sync + 'static,
     ) -> Result<Self, Failure> {
         let stamp = current()?;
         Ok(Self(Arc::new(Held {
@@ -119,17 +118,23 @@ impl Reader {
 
     fn read(&self, offset: u64, limit: usize) -> Result<Vec<u8>, Failure> {
         self.verify()?;
-        let remaining = self.0.stamp.0.saturating_sub(offset);
-        let mut bytes = vec![0; remaining.min(limit as u64) as usize];
-        if !bytes.is_empty() {
-            let result = (self.0.read)(offset, &mut bytes);
-            self.verify()?;
-            match result {
-                Err(Failure::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
-                    return Err(Failure::Changed);
-                }
-                other => other?,
+        let Some(remaining) = self.0.stamp.0.checked_sub(offset) else {
+            return Ok(Vec::new());
+        };
+        // A regular file can report a length of zero and still yield data.
+        // Require an observed EOF before certifying even an empty result.
+        let expected = remaining.min(limit as u64) as usize;
+        let probe = usize::from(remaining <= limit as u64);
+        let mut bytes = vec![0; expected + probe];
+        let result = (self.0.read)(offset, &mut bytes);
+        self.verify()?;
+        match result {
+            Ok(n) if n == expected => bytes.truncate(n),
+            Ok(_) => return Err(Failure::Changed),
+            Err(Failure::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                return Err(Failure::Changed);
             }
+            Err(error) => return Err(error),
         }
         Ok(bytes)
     }

@@ -130,15 +130,7 @@ fn read_from(source: &mut (impl Read + Seek), offset: u64, limit: usize) -> io::
         return Err(io::Error::other("seek returned an unexpected file offset"));
     }
     let mut bytes = vec![0; read_len];
-    let mut filled = 0;
-    while filled < bytes.len() {
-        match source.read(&mut bytes[filled..]) {
-            Ok(0) => break,
-            Ok(n) => filled += n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
+    let filled = read_until_eof(source, &mut bytes)?;
     bytes.truncate(filled);
     let more = filled > limit;
     if more {
@@ -151,6 +143,19 @@ fn read_from(source: &mut (impl Read + Seek), offset: u64, limit: usize) -> io::
         more,
         stamped_len: None,
     })
+}
+
+fn read_until_eof(source: &mut impl Read, bytes: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0;
+    while filled < bytes.len() {
+        match source.read(&mut bytes[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
 }
 
 // Lookahead distinguishes a crossing scalar from malformed input.

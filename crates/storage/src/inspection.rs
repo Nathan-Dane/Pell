@@ -1,9 +1,11 @@
 //! Bounded, read-only inspection without decoding or editing a whole document.
 
 mod reader;
+mod safety;
 pub use pell_document::EDITABLE_LIMIT;
 pub(crate) use pell_document::is_raw_control;
-pub use reader::{Failure, Reader};
+pub use reader::{Failure, Opening, Reader, WINDOW, Window};
+pub use safety::{TextCheck, Unsafe, UnsafeKind};
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -73,9 +75,7 @@ impl Page {
     }
 
     fn safe_text(&self) -> Option<&str> {
-        std::str::from_utf8(&self.bytes)
-            .ok()
-            .filter(|text| !text.contains(is_raw_control))
+        safety::safe_text(&self.bytes)
     }
 
     /// Absolute start of the next page, or None at observed EOF.
@@ -130,15 +130,7 @@ fn read_from(source: &mut (impl Read + Seek), offset: u64, limit: usize) -> io::
         return Err(io::Error::other("seek returned an unexpected file offset"));
     }
     let mut bytes = vec![0; read_len];
-    let mut filled = 0;
-    while filled < bytes.len() {
-        match source.read(&mut bytes[filled..]) {
-            Ok(0) => break,
-            Ok(n) => filled += n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
+    let filled = read_until_eof(source, &mut bytes)?;
     bytes.truncate(filled);
     let more = filled > limit;
     if more {
@@ -151,6 +143,19 @@ fn read_from(source: &mut (impl Read + Seek), offset: u64, limit: usize) -> io::
         more,
         stamped_len: None,
     })
+}
+
+fn read_until_eof(source: &mut impl Read, bytes: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0;
+    while filled < bytes.len() {
+        match source.read(&mut bytes[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
 }
 
 // Lookahead distinguishes a crossing scalar from malformed input.

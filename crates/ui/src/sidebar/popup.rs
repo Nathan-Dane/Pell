@@ -1,20 +1,21 @@
 //! The menus that open from the sidebar's own controls: sorting and browsing,
 //! and a folder's options. They list only what works now.
-use super::{CONTROLS, FIRST_ITEM, Mode, SORT, Sidebar, control_id};
+use super::{BROWSE, CONTROLS, FIRST_ITEM, Mode, SORT, Sidebar, control_id, lines};
 use crate::{
-    Host, Palette, controls,
+    Host, Palette,
+    controls::{self, MENU_LINE_HEIGHT},
     desktop::close_request,
-    icon::{Icon, lead},
+    icon::{Hint, Icon, LEAD, lead},
     modal,
     new_note::file_shortcut,
 };
 use gpui::{
-    Context, Div, FontWeight, KeyDownEvent, Pixels, Role, ScrollHandle, SharedString, Size,
-    Stateful, TextRun, Toggled, Window, WindowTextSystem, div, point, prelude::*, px, rgb,
+    Context, Div, FocusHandle, FontWeight, KeyDownEvent, Pixels, Role, ScrollHandle, SharedString,
+    Size, Stateful, Toggled, Window, div, point, prelude::*, px, rgb,
 };
 use pell_design::{
-    CONTROL_HEIGHT,
-    appearance::MENU_INSET,
+    CONTROL_HEIGHT, LABEL_SIZE,
+    appearance::{MENU_INSET, MENU_ROW_PADDING},
     placement::browser::{self, Area},
 };
 use pell_views::{
@@ -23,7 +24,7 @@ use pell_views::{
         sidebar::{EntryKind, Target as Entry},
     },
     tool::Tool,
-    window::browser::Browser,
+    window::browser::{Browser, Place},
 };
 
 /// The most items any of these menus has.
@@ -35,6 +36,26 @@ const CAPTION_INDENT: f32 = 9.;
 const RULE_INDENT: f32 = 6.;
 /// The part of a row's width that a rule crosses.
 const RULE_WIDTH: f32 = 0.94;
+/// Above and below a place's name, once it needs more than a row's height.
+const NAME_SPACE: f32 = 4.;
+
+/// The control that asked to browse. Its menu opens there and returns there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Origin {
+    /// Sort and browse, whose own menu this one replaces.
+    Sort,
+    /// The folder's name above the search.
+    Location,
+}
+
+impl Origin {
+    fn slot(self) -> usize {
+        match self {
+            Self::Sort => SORT,
+            Self::Location => BROWSE,
+        }
+    }
+}
 
 pub(super) enum Kind {
     /// Sort and browse. Leaving or entering the full sidebar closes it.
@@ -42,6 +63,11 @@ pub(super) enum Kind {
         full: bool,
     },
     Folder(Entry, String),
+    /// The picked folder, the current one inside it and the picker.
+    Browse {
+        from: Origin,
+        places: Vec<Place>,
+    },
 }
 
 pub(super) struct Popup {
@@ -51,6 +77,8 @@ pub(super) struct Popup {
     client: Size<Pixels>,
     /// A caption too tall for the window. Every menu starts at its first line.
     caption: ScrollHandle,
+    /// The menu itself, when long names leave it taller than the window.
+    scroll: ScrollHandle,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,12 +88,19 @@ pub(super) enum Item {
     Restore,
     Name,
     Enter,
+    Picked,
+    Current,
+    Open,
 }
 
 impl Item {
+    /// Its text and identity. A place shows its folder's name instead.
     fn label(self) -> &'static str {
         match self {
+            Self::Picked => "picked-place",
+            Self::Current => "current-place",
             Self::Name => text::SORT_NAME,
+            Self::Open => Tool::OpenFolder.label(),
             Self::Browse => Tool::BrowseFolders.label(),
             Self::Full => Tool::FullSidebar.label(),
             Self::Restore => Tool::RestoreSidebar.label(),
@@ -73,14 +108,17 @@ impl Item {
         }
     }
 
-    fn icon(self) -> Icon {
+    /// A place has the icon of its folder instead.
+    fn icon(self) -> Option<Icon> {
         match self {
             // The chosen order, not a command.
-            Self::Name => Icon::Check,
-            Self::Browse => Tool::BrowseFolders.icon(),
-            Self::Full => Tool::FullSidebar.icon(),
-            Self::Restore => Tool::RestoreSidebar.icon(),
-            Self::Enter => Tool::BrowseFolder.icon(),
+            Self::Name => Some(Icon::Check),
+            Self::Picked | Self::Current => None,
+            Self::Open => Some(Tool::OpenFolder.icon()),
+            Self::Browse => Some(Tool::BrowseFolders.icon()),
+            Self::Full => Some(Tool::FullSidebar.icon()),
+            Self::Restore => Some(Tool::RestoreSidebar.icon()),
+            Self::Enter => Some(Tool::BrowseFolder.icon()),
         }
     }
 }
@@ -95,9 +133,26 @@ enum Part {
 /// A folder's options, below its name.
 const FOLDER: &[Part] = &[Part::Caption, Part::Item(Item::Enter)];
 
+/// The folders to browse, with the current one last if it is inside the other.
+const PICKED: &[Part] = &[
+    Part::Caption,
+    Part::Item(Item::Picked),
+    Part::Rule,
+    Part::Item(Item::Open),
+];
+const NESTED: &[Part] = &[
+    Part::Caption,
+    Part::Item(Item::Picked),
+    Part::Item(Item::Current),
+    Part::Rule,
+    Part::Item(Item::Open),
+];
+
 impl Kind {
     fn parts(&self) -> &'static [Part] {
         match self {
+            Self::Browse { places, .. } if places.len() > 1 => NESTED,
+            Self::Browse { .. } => PICKED,
             Self::Sort { full: false } => &[
                 Part::Item(Item::Browse),
                 Part::Item(Item::Full),
@@ -127,6 +182,28 @@ impl Kind {
         match self {
             Self::Sort { .. } => text::SORT_BY,
             Self::Folder(_, name) => name,
+            Self::Browse { .. } => text::BROWSE_TITLE,
+        }
+    }
+
+    /// The folder that an item stands for.
+    fn place(&self, item: Item) -> Option<&Place> {
+        let Self::Browse { places, .. } = self else {
+            return None;
+        };
+        match item {
+            Item::Picked => places.first(),
+            Item::Current => places.get(1),
+            _ => None,
+        }
+    }
+
+    /// The button this menu belongs to. A folder's options belong to the tree.
+    fn trigger(&self) -> Option<usize> {
+        match self {
+            Self::Sort { .. } => Some(SORT),
+            Self::Browse { from, .. } => Some(from.slot()),
+            Self::Folder(..) => None,
         }
     }
 
@@ -134,14 +211,18 @@ impl Kind {
         match self {
             Self::Sort { .. } => text::SORT,
             Self::Folder(..) => text::FOLDER_OPTIONS,
+            Self::Browse { .. } => text::BROWSE_TITLE,
         }
     }
 
-    /// Whether the folder this menu acts on has left the tree. Opening the menu
-    /// focused its row, and that focus moves on only when the row is gone.
+    /// Whether the folder this menu acts on has left the tree, or its places
+    /// belong to another location. Opening a folder's options focused its row,
+    /// and that focus moves on only when the row is gone.
     pub(super) fn is_gone(&self, browser: &Browser) -> bool {
-        let Self::Folder(entry, _) = self else {
-            return false;
+        let entry = match self {
+            Self::Sort { .. } => return false,
+            Self::Browse { places, .. } => return *places != browser.places(),
+            Self::Folder(entry, _) => entry,
         };
         let row = browser.focused_row().and_then(|row| browser.row(row));
         row.is_none_or(|row| row.kind != EntryKind::Folder || row.target.key() != entry.key())
@@ -165,25 +246,34 @@ fn row_height(shared: f32) -> f32 {
     shared.max(CONTROL_HEIGHT)
 }
 
+/// The room for a name beside its icon.
+fn name_width(menu: f32) -> f32 {
+    (menu - 2. * MENU_INSET - 3. * MENU_ROW_PADDING - LEAD).max(0.)
+}
+
+/// The height of a place's row, which grows with the lines of its name.
+fn place_height(lines: usize, painted: f32, row: f32) -> f32 {
+    row.max(lines as f32 * painted + 2. * NAME_SPACE)
+}
+
 fn caption_width(menu: f32) -> f32 {
     (menu - 2. * (MENU_INSET + CAPTION_INDENT)).max(0.)
 }
 
-/// The lines a caption wraps to. This shapes the text as painting does, with the
-/// same fonts, so a word too long for a line breaks at the same letter.
-fn caption_lines(
-    text: &WindowTextSystem,
-    caption: SharedString,
-    run: TextRun,
-    width: f32,
-) -> usize {
-    text.shape_text(caption, px(CAPTION_SIZE), &[run], Some(px(width)), None)
-        .map_or(1, |lines| {
-            lines
-                .iter()
-                .map(|line| line.wrap_boundaries().len() + 1)
-                .sum()
-        })
+/// The part of the menu that an item is, and how far down the menu to be for it.
+/// The first and last items take the menu to its ends, with the space there.
+/// Another only has to be in view.
+fn resting(parts: &[Part], item: usize, limit: f32) -> Option<(usize, Option<f32>)> {
+    let items = parts.iter().enumerate();
+    let mut items = items.filter(|(_, part)| matches!(part, Part::Item(_)));
+    let (part, _) = items.nth(item)?;
+    Some(if items.next().is_none() {
+        (part, Some(limit))
+    } else if item == 0 {
+        (0, Some(0.))
+    } else {
+        (part, None)
+    })
 }
 
 /// The height of a caption with this many lines. Further lines have the height
@@ -199,8 +289,8 @@ fn whole_lines(height: f32, painted: f32) -> f32 {
 
 /// Shorten a caption that would push the menu past this height to the whole
 /// lines that fit. It scrolls on its own, so the items below stay in view.
-fn fit_caption(parts: &[Part], row: f32, caption: f32, painted: f32, max_height: f32) -> f32 {
-    let room = max_height - height(parts, row, 0.);
+fn fit_caption(parts: &[Part], rows: &[f32], caption: f32, painted: f32, max_height: f32) -> f32 {
+    let room = max_height - height(parts, rows, 0.);
     if caption <= room.max(CAPTION_LINE) {
         return caption;
     }
@@ -229,8 +319,10 @@ fn page_caption(key: &str, top: f32, shown: f32, limit: f32, painted: f32) -> Op
     Some((line * painted).clamp(0., end))
 }
 
-/// Each part of a menu this wide, from the menu's own corner.
-fn layout(parts: &[Part], row: f32, caption: f32, width: f32) -> Vec<Area> {
+/// Each part of a menu this wide, from the menu's own corner. Its items have
+/// these heights, in order.
+fn layout(parts: &[Part], rows: &[f32], caption: f32, width: f32) -> Vec<Area> {
+    let mut rows = rows.iter().copied();
     let inner = (width - 2. * MENU_INSET).max(0.);
     let mut bottom = MENU_INSET;
     let mut below = 0_f32;
@@ -241,7 +333,7 @@ fn layout(parts: &[Part], row: f32, caption: f32, width: f32) -> Vec<Area> {
             let (indent, width, height) = match part {
                 Part::Caption => (CAPTION_INDENT, caption_width(width), caption),
                 Part::Rule => (RULE_INDENT, inner * RULE_WIDTH, 1.),
-                Part::Item(_) => (0., inner, row),
+                Part::Item(_) => (0., inner, rows.next().unwrap_or(CONTROL_HEIGHT)),
             };
             let area = Area {
                 left: MENU_INSET + indent,
@@ -258,9 +350,23 @@ fn layout(parts: &[Part], row: f32, caption: f32, width: f32) -> Vec<Area> {
 
 /// A menu's full height. Every menu ends with an item, and its width does not
 /// change the height.
-fn height(parts: &[Part], row: f32, caption: f32) -> f32 {
-    let last = layout(parts, row, caption, 0.).pop();
+fn height(parts: &[Part], rows: &[f32], caption: f32) -> f32 {
+    let last = layout(parts, rows, caption, 0.).pop();
     last.map_or(0., |area| area.top + area.height) + MENU_INSET
+}
+
+/// The space above each of these areas, once they are stacked.
+fn gaps(areas: &[Area]) -> Vec<f32> {
+    let mut bottom = MENU_INSET;
+    let gap = |area: &Area| area.top - std::mem::replace(&mut bottom, area.top + area.height);
+    areas.iter().map(gap).collect()
+}
+
+/// A part in a box with the space above it. GPUI measures what can scroll from
+/// the top of the first box and leaves out its margin, so a margin here would
+/// be missing below the last item.
+fn spaced(gap: f32, part: impl IntoElement) -> Div {
+    div().flex_none().w_full().pt(px(gap)).child(part)
 }
 
 /// Whether a key would act on the window or a document behind the menu.
@@ -294,14 +400,10 @@ impl Sidebar {
             if shown.key() == entry.key())
     }
 
-    pub(super) fn sorting(&self) -> bool {
-        matches!(
-            &self.popup,
-            Some(Popup {
-                kind: Kind::Sort { .. },
-                ..
-            })
-        )
+    /// Whether the open menu belongs to this button.
+    pub(super) fn opened_from(&self, slot: usize) -> bool {
+        let trigger = self.popup.as_ref().and_then(|popup| popup.kind.trigger());
+        trigger == Some(slot)
     }
 }
 
@@ -312,6 +414,20 @@ impl Popup {
             anchor,
             client,
             caption: ScrollHandle::new(),
+            scroll: ScrollHandle::new(),
+        }
+    }
+
+    /// Bring an item into view if the menu is taller than the window.
+    fn reveal(&self, item: usize) {
+        let limit = self.scroll.max_offset().y.into();
+        let Some((part, top)) = resting(self.kind.parts(), item, limit) else {
+            return;
+        };
+        // This also replaces an earlier request that was not painted yet.
+        self.scroll.scroll_to_item(part);
+        if let Some(top) = top {
+            self.scroll.set_offset(point(px(0.), px(-top)));
         }
     }
 
@@ -370,6 +486,32 @@ impl Host {
         cx.notify();
     }
 
+    /// The button a menu opens from, where it is now.
+    fn trigger_area(&self, slot: usize, window: &Window, cx: &gpui::App) -> Option<Area> {
+        let contents = self.sidebar_contents(window, cx);
+        if slot == BROWSE {
+            contents.location.map(|location| location.browse.target)
+        } else {
+            Some(contents.sort.target)
+        }
+    }
+
+    /// List the folders this window can browse, or go straight to the picker
+    /// before there is one.
+    pub(super) fn show_places(
+        &mut self,
+        from: Origin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let places = self.sessions.browser().places();
+        if places.is_empty() {
+            self.browse_folders(window, cx);
+        } else if let Some(anchor) = self.trigger_area(from.slot(), window, cx) {
+            self.open_popup(Kind::Browse { from, places }, anchor, window, cx);
+        }
+    }
+
     /// Close the menu and return to the control it opened from.
     pub(super) fn close_popup(
         &mut self,
@@ -378,9 +520,9 @@ impl Host {
     ) -> Option<Kind> {
         let popup = self.sidebar.popup.take()?;
         self.modal_press = None;
-        let focus = match popup.kind {
-            Kind::Sort { .. } => Some(self.button_focus(control_id(SORT), cx).clone()),
-            Kind::Folder(..) => self.tree_focus(),
+        let focus = match popup.kind.trigger() {
+            Some(slot) => Some(self.button_focus(control_id(slot), cx).clone()),
+            None => self.tree_focus(),
         };
         if let Some(focus) = focus {
             window.focus(&focus, cx);
@@ -389,7 +531,7 @@ impl Host {
         Some(popup.kind)
     }
 
-    /// A menu ends with the space it was placed in, with the folder it acts on
+    /// A menu ends with the space it was placed in, with the folders it acts on
     /// or when another surface takes over. Until then it keeps the focus and
     /// stays below its button. Run this before anything is placed.
     pub(super) fn settle_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -405,16 +547,19 @@ impl Host {
             return;
         }
         let count = popup.kind.items().count();
-        let sorting = self.sidebar.sorting();
+        let trigger = popup.kind.trigger();
         // Assistive technology can move focus behind the menu.
         if !(0..count).any(|item| self.sidebar_control_focused(FIRST_ITEM + item, window)) {
             let first = self.button_focus(control_id(FIRST_ITEM), cx).clone();
             window.focus(&first, cx);
+            if let Some(popup) = &self.sidebar.popup {
+                popup.reveal(0);
+            }
         }
         // A folder that finished opening can add or remove the location row.
-        let sort = self.sidebar_contents(window, cx).sort.target;
-        if let Some(popup) = self.sidebar.popup.as_mut().filter(|_| sorting) {
-            popup.anchor = sort;
+        let anchor = trigger.and_then(|slot| self.trigger_area(slot, window, cx));
+        if let (Some(anchor), Some(popup)) = (anchor, &mut self.sidebar.popup) {
+            popup.anchor = anchor;
         }
     }
 
@@ -471,6 +616,7 @@ impl Host {
         let Some(next) = step(at, count, &key.key, m.shift) else {
             return false;
         };
+        popup.reveal(next);
         let focus = self.button_focus(control_id(FIRST_ITEM + next), cx).clone();
         self.tab_navigation = true;
         window.focus(&focus, cx);
@@ -481,14 +627,20 @@ impl Host {
     fn choose_item(&mut self, item: Item, window: &mut Window, cx: &mut Context<Self>) {
         let kind = self.close_popup(window, cx);
         match (item, kind) {
-            (Item::Browse, Some(_)) => self.browse_folders(window, cx),
+            (Item::Browse, Some(_)) => self.show_places(Origin::Sort, window, cx),
+            (Item::Open, Some(_)) => self.browse_folders(window, cx),
+            (Item::Picked | Item::Current, Some(kind)) => {
+                if let Some(place) = kind.place(item) {
+                    self.visit_place(&place.target, window, cx);
+                }
+            }
             (Item::Full | Item::Restore, Some(_)) => {
                 self.sidebar.toggle_full();
                 cx.notify();
             }
             (Item::Enter, Some(Kind::Folder(entry, _))) => self.enter_folder(&entry, window, cx),
             // Rows are always in this order, so choosing it only confirms it.
-            (Item::Name, _) | (_, None) | (Item::Enter, Some(Kind::Sort { .. })) => {}
+            (Item::Name, _) | (_, None) | (Item::Enter, Some(_)) => {}
         }
     }
 
@@ -507,56 +659,92 @@ impl Host {
         let client = (client.width.into(), client.height.into());
         let parts = popup.kind.parts();
         let caption = SharedString::from(popup.kind.caption().to_owned());
+        let places: Vec<Option<Place>> = popup
+            .kind
+            .items()
+            .map(|item| popup.kind.place(item).cloned())
+            .collect();
         // Neither the width nor the limit depends on the height.
         let space = browser::popup(client, popup.anchor, 0.);
         let mut run = window.text_style().to_run(caption.len());
         run.font.weight = FontWeight::SEMIBOLD;
         // Layout rounds the caption's width and line height to device pixels.
         let wrap = window.pixel_snap(px(caption_width(space.width)));
-        let lines = caption_lines(window.text_system(), caption.clone(), run, wrap.into());
-        let painted = window.pixel_snap(px(CAPTION_LINE)).into();
-        let tall = caption_height(lines, painted);
-        let tall = fit_caption(parts, row, tall, painted, space.max_height);
-        let place = browser::popup(client, popup.anchor, height(parts, row, tall));
+        let text = window.text_system();
+        let caption_lines = lines::wrap(text, &caption, CAPTION_SIZE, &run, wrap.into());
+        let caption_line = window.pixel_snap(px(CAPTION_LINE));
+        let painted = caption_line.into();
+        let tall = caption_height(caption_lines.len(), painted);
+        let name_width = window.pixel_snap(px(name_width(space.width)));
+        let name_line = window.pixel_snap(px(MENU_LINE_HEIGHT));
+        let places: Vec<Option<(Place, Vec<SharedString>)>> = places
+            .into_iter()
+            .map(|place| {
+                let place = place?;
+                let name = &place.location.label;
+                let mut run = window.text_style().to_run(name.len());
+                if place.current {
+                    run.font.weight = FontWeight::SEMIBOLD;
+                }
+                let lines = lines::wrap(text, name, LABEL_SIZE, &run, name_width.into());
+                Some((place, lines))
+            })
+            .collect();
+        let rows: Vec<f32> = places
+            .iter()
+            .map(|place| match place {
+                Some((_, lines)) => place_height(lines.len(), name_line.into(), row),
+                None => row,
+            })
+            .collect();
+        let tall = fit_caption(parts, &rows, tall, painted, space.max_height);
+        let place = browser::popup(client, popup.anchor, height(parts, &rows, tall));
         let label = popup.kind.label();
-        let scroll = popup.caption.clone();
+        let (scroll, card_scroll) = (popup.caption.clone(), popup.scroll.clone());
+        let mut places = places.into_iter();
         let mut slot = FIRST_ITEM;
         let mut content = Vec::new();
-        let mut bottom = MENU_INSET;
-        for (part, area) in parts.iter().zip(layout(parts, row, tall, place.width)) {
-            let gap = px(area.top - bottom);
-            bottom = area.top + area.height;
+        let areas = layout(parts, &rows, tall, place.width);
+        for ((part, area), gap) in parts.iter().zip(&areas).zip(gaps(&areas)) {
             let indent = px(area.left - MENU_INSET);
-            content.push(match part {
+            let part = match part {
                 Part::Rule => modal::menu_rule(p)
-                    .mt(gap)
-                    .mb_0()
+                    .my_0()
                     .ml(indent)
                     .mr_0()
                     .w(px(area.width))
                     .into_any_element(),
                 Part::Caption => div()
                     .id("files-popup-caption")
-                    .flex_none()
-                    .mt(gap)
                     .ml(indent)
                     .w(px(area.width))
                     .h(px(area.height))
                     .overflow_y_scroll()
                     .track_scroll(&scroll)
-                    .whitespace_normal()
                     .text_size(px(CAPTION_SIZE))
-                    .line_height(px(CAPTION_LINE))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(p.theme.files_secondary().rgb))
-                    .child(gpui::text!(id = "files-popup-name", caption.clone()))
+                    .child(
+                        lines::stack(caption_lines.clone(), caption_line)
+                            .id("files-popup-name")
+                            .role(Role::Label)
+                            .aria_value(caption.clone()),
+                    )
                     .into_any_element(),
                 Part::Item(item) => {
-                    let row = self.popup_item(*item, slot, menu, cx).mt(gap);
+                    let row = match places.next().flatten() {
+                        Some((place, lines)) => {
+                            let name = lines::stack(lines, name_line).flex_none().w(name_width);
+                            self.popup_place(*item, place, name, slot, menu, cx)
+                                .h(px(area.height))
+                        }
+                        None => self.popup_item(*item, slot, menu, cx),
+                    };
                     slot += 1;
                     row.into_any_element()
                 }
-            });
+            };
+            content.push(spaced(gap, part));
         }
         let card = modal::menu_card("files-popup", p)
             .absolute()
@@ -564,6 +752,7 @@ impl Host {
             .top(px(place.top))
             .w(px(place.width))
             .max_h(px(place.max_height))
+            .track_scroll(&card_scroll)
             .occlude()
             .role(Role::Menu)
             .aria_label(label)
@@ -600,12 +789,59 @@ impl Host {
             .justify_start()
             .map(|row| match item {
                 Item::Name => row.role(Role::MenuItemRadio).aria_toggled(Toggled::True),
-                Item::Browse | Item::Full | Item::Restore | Item::Enter => row.role(Role::MenuItem),
+                _ => row.role(Role::MenuItem),
             })
-            .child(lead(item.icon(), p.ink))
+            .children(item.icon().map(|icon| lead(icon, p.ink)))
             .child(gpui::Text::new_inaccessible(item.label().into()));
+        self.popup_action(row, item, slot, &focus, cx)
+    }
+
+    /// A folder to browse, with the lines of its name. Its path tells it from
+    /// another with the same name.
+    fn popup_place(
+        &mut self,
+        item: Item,
+        place: Place,
+        lines: Div,
+        slot: usize,
+        menu: controls::MenuStyle,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let p = menu.palette;
+        let focus = self.button_focus(control_id(slot), cx).clone();
+        let (kind, toggled) = if place.current {
+            (controls::ButtonKind::Selected, Toggled::True)
+        } else {
+            (controls::ButtonKind::Quiet, Toggled::False)
+        };
+        let ink = p.theme.menu_row(kind).foreground.rgb;
+        let icon = place.icon();
+        let id = item.label();
+        let name = SharedString::from(place.location.label);
+        let path = SharedString::from(place.location.full_path);
+        let hint = path.clone();
+        let row = controls::styled_menu_row(self.tab_navigation, cx, menu, id, id, kind, &focus)
+            .justify_start()
+            .role(Role::MenuItemRadio)
+            .aria_toggled(toggled)
+            .aria_label(name)
+            .aria_description(path)
+            .tooltip(move |_, cx| cx.new(|_| Hint(p, hint.clone())).into())
+            .child(lead(icon, ink))
+            .child(lines);
+        self.popup_action(row, item, slot, &focus, cx)
+    }
+
+    fn popup_action(
+        &self,
+        row: Stateful<Div>,
+        item: Item,
+        slot: usize,
+        focus: &FocusHandle,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
         let target = modal::Target::Sidebar(self.sidebar.epoch, slot);
-        self.guarded_action(row, target, &focus, cx, move |host, window, cx| {
+        self.guarded_action(row, target, focus, cx, move |host, window, cx| {
             host.choose_item(item, window, cx);
         })
     }
@@ -614,7 +850,7 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{NoopTextSystem, TextSystem};
+    use gpui::{NoopTextSystem, TextSystem, WindowTextSystem};
     use pell_design::appearance::{COARSE_MENU_ROW_HEIGHT, MENU_ROW_HEIGHT};
     use std::sync::Arc;
 
@@ -637,7 +873,7 @@ mod tests {
                 ]
             );
             assert_eq!(menu.items().count(), MAX_ITEMS);
-            assert_eq!((size.label(), size.icon()), (label, icon));
+            assert_eq!((size.label(), size.icon()), (label, Some(icon)));
         }
     }
 
@@ -646,7 +882,7 @@ mod tests {
     }
 
     fn check(parts: &[Part], row: f32, width: f32, expected: &[[f32; 4]], total: f32) {
-        let areas = layout(parts, row, CAPTION_LINE, width);
+        let areas = layout(parts, &[row; MAX_ITEMS], CAPTION_LINE, width);
         assert_eq!(areas.len(), expected.len());
         for (area, [left, top, width, height]) in areas.into_iter().zip(expected) {
             near(area.left, *left);
@@ -654,7 +890,7 @@ mod tests {
             near(area.width, *width);
             near(area.height, *height);
         }
-        near(height(parts, row, CAPTION_LINE), total);
+        near(height(parts, &[row; MAX_ITEMS], CAPTION_LINE), total);
     }
 
     #[test]
@@ -701,13 +937,192 @@ mod tests {
     }
 
     #[test]
+    fn browsing_lists_its_places_above_the_picker() {
+        for (parts, row, total) in [
+            (PICKED, 32., 107.04),
+            (PICKED, 36., 115.04),
+            (NESTED, 32., 139.04),
+            (NESTED, 36., 151.04),
+        ] {
+            let mut expected = vec![[14., 9., 266., 17.04], [5., 31.04, 284., row]];
+            let mut bottom = 31.04 + row;
+            if parts == NESTED {
+                expected.push([5., bottom, 284., row]);
+                bottom += row;
+            }
+            expected.push([11., bottom + 3., 266.96, 1.]);
+            expected.push([5., bottom + 7., 284., row]);
+            check(parts, row, 294., &expected, total);
+        }
+    }
+
+    #[test]
+    fn a_long_place_name_makes_only_its_own_row_taller() {
+        assert_eq!(name_width(294.), 244.);
+        assert_eq!(place_height(1, 20., 32.), 32.);
+        assert_eq!(place_height(1, 20., 36.), 36.);
+        let tall = place_height(3, 20., 32.);
+        assert_eq!(tall, 68.);
+        let rows = [32., tall, 32.];
+        let areas = layout(NESTED, &rows, CAPTION_LINE, 294.);
+        let items: Vec<_> = areas.iter().map(|area| (area.top, area.height)).collect();
+        near(items[1].1, 32.);
+        near(items[2].0, 63.04);
+        near(items[2].1, tall);
+        near(items[4].0, 63.04 + tall + 7.);
+        near(height(NESTED, &rows, CAPTION_LINE), 139.04 + tall - 32.);
+    }
+
+    #[test]
+    fn the_places_menu_opens_beside_either_button() {
+        let area = |left, top, width| Area {
+            left,
+            top,
+            width,
+            height: 30.,
+        };
+        // Sort in the dock, the sheet and the full sidebar, then the location.
+        for (client, trigger, left, top) in [
+            ((740., 510.), area(204., 75., 28.), 204., 111.),
+            ((740., 510.), area(656., 75., 28.), 390., 111.),
+            ((430., 390.), area(204., 75., 28.), 128., 111.),
+            ((1080., 720.), area(996., 75., 28.), 730., 111.),
+            ((740., 510.), area(52., 74., 212.), 52., 110.),
+        ] {
+            for parts in [PICKED, NESTED] {
+                let tall = height(parts, &[32.; MAX_ITEMS], CAPTION_LINE);
+                let place = browser::popup(client, trigger, tall);
+                assert_eq!((place.left, place.top), (left, top));
+                assert!(tall <= place.max_height);
+            }
+        }
+    }
+
+    #[test]
+    fn the_places_menu_follows_the_location_and_its_button() {
+        let temporary = std::env::temp_dir()
+            .canonicalize()
+            .expect("temporary folder");
+        let root = temporary.join(format!("pell-places-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("same/same")).expect("folders");
+        let finish = |browser: &mut Browser| {
+            while let Some(work) = browser.next_work() {
+                browser.deliver(work.run());
+            }
+        };
+        let mut browser = Browser::default();
+        assert!(browser.places().is_empty(), "the picker opens directly");
+        let picker = browser.begin_choice();
+        assert!(browser.finish_choice(picker, Some(root.join("same"))));
+        finish(&mut browser);
+        let menu = |browser: &Browser, from| Kind::Browse {
+            from,
+            places: browser.places(),
+        };
+
+        let picked = menu(&browser, Origin::Sort);
+        assert_eq!(picked.parts(), PICKED);
+        assert_eq!(picked.trigger(), Some(SORT));
+        assert!(
+            picked
+                .place(Item::Picked)
+                .is_some_and(|place| place.current)
+        );
+        assert!(picked.place(Item::Current).is_none());
+        // A place shows its folder's state, not what an item does.
+        assert_eq!([Item::Picked, Item::Current].map(Item::icon), [None; 2]);
+        assert_eq!(Item::Open.label(), "Open folder…");
+        assert_eq!(Item::Open.icon(), Some(Icon::FolderBrowse));
+
+        let inner = browser.row(0).expect("inner folder").target;
+        assert!(browser.enter(&inner));
+        assert!(picked.is_gone(&browser));
+        finish(&mut browser);
+        let nested = menu(&browser, Origin::Location);
+        assert_eq!(nested.parts(), NESTED);
+        assert_eq!(nested.items().count(), MAX_ITEMS);
+        assert_eq!(nested.trigger(), Some(BROWSE));
+        // Equal names have different paths, and only one is marked.
+        let outer = nested.place(Item::Picked).expect("picked folder");
+        let current = nested.place(Item::Current).expect("current folder");
+        assert_eq!(outer.location.label, current.location.label);
+        assert_ne!(outer.location.full_path, current.location.full_path);
+        assert_eq!((outer.current, current.current), (false, true));
+        // Listing the folder again keeps the menu.
+        browser.refresh();
+        finish(&mut browser);
+        assert!(!nested.is_gone(&browser));
+        let target = outer.target;
+        assert!(browser.visit_place(&target));
+        assert!(nested.is_gone(&browser));
+        std::fs::remove_dir_all(&root).expect("clean up");
+    }
+
+    #[test]
+    fn the_first_and_last_items_show_the_ends_of_a_menu() {
+        // The menu can move 71 px, 5 of them below Open folder….
+        assert_eq!(resting(NESTED, 0, 71.), Some((0, Some(0.))));
+        assert_eq!(resting(NESTED, 1, 71.), Some((2, None)));
+        assert_eq!(resting(NESTED, 2, 71.), Some((4, Some(71.))));
+        assert_eq!(resting(NESTED, 3, 71.), None);
+        assert_eq!(resting(PICKED, 1, 71.), Some((3, Some(71.))));
+        // The only item is the last. It has to be in view.
+        assert_eq!(resting(FOLDER, 0, 9.), Some((1, Some(9.))));
+    }
+
+    #[test]
+    fn a_menu_can_scroll_through_all_of_its_height() {
+        // GPUI adds the card's padding to the span of the boxes in it, which has
+        // their padding but not the margin above the first.
+        let scrolls = |areas: &[Area], shown: f32| {
+            let boxes = areas.iter().zip(gaps(areas)).map(|(area, gap)| {
+                let mut part = spaced(gap, div());
+                let style = part.style();
+                assert!(style.margin.top.is_none());
+                assert_eq!(style.padding.top, Some(px(gap).into()));
+                gap + area.height
+            });
+            boxes.sum::<f32>() + 2. * MENU_INSET - shown
+        };
+        // Two names of 240 letters in a low window, below either button.
+        let rows = [168., 168., 32.];
+        for (width, left, top) in [430., 740., 1080.]
+            .into_iter()
+            .flat_map(|width| [(width, 20., 96.), (width, 238., 52.)])
+        {
+            let anchor = Area {
+                left,
+                top,
+                width: 28.,
+                height: 30.,
+            };
+            let space = browser::popup((width, 400.), anchor, 0.);
+            let areas = layout(NESTED, &rows, CAPTION_LINE, space.width);
+            let limit = scrolls(&areas, space.max_height);
+            assert!(limit > 0., "the menu is too tall for the window");
+            // At the end, the last item stops the whole inset above the edge.
+            let last = areas.last().expect("an item");
+            near(
+                space.max_height - (last.top + last.height - limit),
+                MENU_INSET,
+            );
+            assert_eq!(areas[0].top, MENU_INSET + 4.);
+        }
+        for full in [false, true] {
+            let parts = Kind::Sort { full }.parts();
+            let areas = layout(parts, &[32.; MAX_ITEMS], CAPTION_LINE, 294.);
+            near(scrolls(&areas, 100.), 36.04);
+        }
+    }
+
+    #[test]
     fn a_long_folder_name_wraps_between_words_and_inside_one() {
         let fonts = Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new())));
         let text = WindowTextSystem::new(fonts);
         // Every letter here is 7.2 px wide, and an emoji twice that.
         let lines = |name: &str, width| {
             let run = gpui::TextStyle::default().to_run(name.len());
-            caption_lines(&text, name.to_owned().into(), run, width)
+            lines::wrap(&text, name, CAPTION_SIZE, &run, width).len()
         };
         let width = caption_width(294.);
         assert_eq!(width, 266.);
@@ -735,13 +1150,16 @@ mod tests {
                 // The box and its text round to the same device pixels.
                 let text = lines as f32 * painted * scale;
                 near((caption * scale).round(), text);
-                let [name, item] = layout(FOLDER, 32., caption, 294.)[..] else {
+                let [name, item] = layout(FOLDER, &[32.], caption, 294.)[..] else {
                     panic!("a caption and one item");
                 };
                 near(name.top, 9.);
                 near(name.height, caption);
                 near(item.top, 9. + caption + 5.);
-                near(height(FOLDER, 32., caption), 68.04 + caption - CAPTION_LINE);
+                near(
+                    height(FOLDER, &[32.], caption),
+                    68.04 + caption - CAPTION_LINE,
+                );
             }
         }
     }
@@ -766,7 +1184,7 @@ mod tests {
             let space = browser::popup((430., 390.), anchor, 0.);
             let fit = |lines| {
                 let caption = caption_height(lines, painted);
-                fit_caption(FOLDER, row, caption, painted, space.max_height)
+                fit_caption(FOLDER, &[row], caption, painted, space.max_height)
             };
             // A caption that fits keeps its height.
             assert_eq!(fit(1), CAPTION_LINE);
@@ -774,7 +1192,7 @@ mod tests {
             let caption = fit(60);
             let lines = caption / painted;
             near(lines, lines.round());
-            let tall = height(FOLDER, row, caption);
+            let tall = height(FOLDER, &[row], caption);
             assert!(tall <= space.max_height + 0.01);
             assert!(tall + painted > space.max_height, "one more line fits");
             let place = browser::popup((430., 390.), anchor, tall);
@@ -783,11 +1201,11 @@ mod tests {
                 (space.width, space.max_height)
             );
             near(place.top + tall, 382.);
-            let item = layout(FOLDER, row, caption, place.width)[1];
+            let item = layout(FOLDER, &[row], caption, place.width)[1];
             near(item.top + item.height + MENU_INSET, tall);
         }
         // Without any room it keeps one line, and the whole menu scrolls.
-        assert_eq!(fit_caption(FOLDER, 32., 500., 17., 20.), 17.);
+        assert_eq!(fit_caption(FOLDER, &[32.], 500., 17., 20.), 17.);
     }
 
     #[test]
@@ -798,7 +1216,7 @@ mod tests {
             .flat_map(|lines| painted_lines().map(|painted| (lines, painted)))
         {
             let caption = caption_height(lines, painted);
-            let shown = fit_caption(FOLDER, 32., caption, painted, space.max_height);
+            let shown = fit_caption(FOLDER, &[32.], caption, painted, space.max_height);
             let limit = lines as f32 * painted - shown;
             let page = (shown / painted).round() - 1.;
             let turn = |key, top| page_caption(key, top, shown, limit, painted);
@@ -838,7 +1256,7 @@ mod tests {
             let painted = (CAPTION_LINE * scale).round() / scale;
             for lines in [17, 60] {
                 let caption = caption_height(lines, painted);
-                let shown = fit_caption(FOLDER, 32., caption, painted, space.max_height);
+                let shown = fit_caption(FOLDER, &[32.], caption, painted, space.max_height);
                 let last = lines as f32 * painted - shown;
                 let page = shown - painted;
                 // The text can be a device pixel taller than its lines, and the
@@ -918,7 +1336,7 @@ mod tests {
             ((430., 390.), false, 204., 128.),
             ((430., 390.), true, 346., 80.),
         ] {
-            let tall = height(Kind::Sort { full }.parts(), 32., CAPTION_LINE);
+            let tall = height(Kind::Sort { full }.parts(), &[32.; MAX_ITEMS], CAPTION_LINE);
             let place = browser::popup(client, sort(trigger), tall);
             assert_eq!((place.left, place.top, place.width), (left, 111., 294.));
             assert!(tall <= place.max_height);
@@ -932,7 +1350,7 @@ mod tests {
         };
         for parts in [FOLDER, Kind::Sort { full: false }.parts()] {
             for row in [32., 36.] {
-                let tall = height(parts, row, CAPTION_LINE);
+                let tall = height(parts, &[row; MAX_ITEMS], CAPTION_LINE);
                 let place = browser::popup((740., 510.), low, tall);
                 near(place.top + tall, 502.);
             }

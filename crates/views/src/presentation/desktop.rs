@@ -189,29 +189,3 @@ fn scan<'a>(
     }
     (!cancelled()).then_some((headings, false))
 }
-
-/// Borrow labels from an already projected source for synchronous display.
-pub fn headings(text: &str) -> impl Iterator<Item = (usize, &str)> {
-    let mut offset = 0;
-    text.split_inclusive('\n').filter_map(move |text| {
-        let start = offset;
-        offset += text.len();
-        let mut line = Line::default();
-        for (byte, ch) in text.char_indices() {
-            line.push(byte, ch);
-            if line.rejected {
-                return None;
-            }
-        }
-        Some((start, &text[line.start?..line.end]))
-    })
-}
-
-#[test]
-fn outline_keeps_native_newlines_and_utf8_offsets() {
-    let src = "# Ø\r\nnot a heading\n## Second\n#tag\n";
-    assert_eq!(
-        headings(src).collect::<Vec<_>>(),
-        vec![(0, "Ø"), (src.find("##").expect("heading"), "Second")]
-    );
-}

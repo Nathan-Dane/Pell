@@ -22,7 +22,7 @@ use pell_views::{
         sidebar::{BrowseError, EntryKind, FolderState, Move, Row, Target as Entry},
     },
     tool::Tool,
-    window::browser::{Browser, Reply},
+    window::browser::{Browser, PlaceTarget, Reply},
 };
 use std::{ops::Range, time::Duration};
 
@@ -384,6 +384,26 @@ impl Host {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Browse a place from the menu. The marked one only closed it, which left
+    /// the focus on its button.
+    pub(super) fn visit_place(
+        &mut self,
+        place: &PlaceTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.sessions.browser_mut().visit_place(place) {
+            return;
+        }
+        self.sidebar.choice_failure = None;
+        self.scroll_tree(0);
+        if let Some(tree) = self.tree_focus() {
+            self.tab_navigation |= window.last_input_was_keyboard();
+            window.focus(&tree, cx);
+        }
+        self.browsed(window, cx);
     }
 
     pub(super) fn enter_folder(

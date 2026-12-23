@@ -3,7 +3,7 @@ use pell_views::{
     icon::Icon,
     operations::OpenId,
     presentation::sidebar::{BrowseError, EntryKind, FolderState, Move, Row, Target},
-    window::browser::{Browser, Reply, Work},
+    window::browser::{Browser, PlaceTarget, Reply, Work},
 };
 use std::{
     collections::HashMap,
@@ -750,6 +750,247 @@ fn back_restores_the_earlier_location() {
     assert!(!browser.can_go_back() && !browser.back());
 }
 
+/// The names of the places on offer. A star marks the current one.
+fn places(browser: &Browser) -> String {
+    let mark = |current| if current { "*" } else { "" };
+    let names: Vec<String> = browser
+        .places()
+        .into_iter()
+        .map(|place| format!("{}{}", place.location.label, mark(place.current)))
+        .collect();
+    names.join(", ")
+}
+
+fn place(browser: &Browser, index: usize) -> PlaceTarget {
+    browser.places()[index].target
+}
+
+fn enter(browser: &mut Browser, label: &str) {
+    let folder = target(browser, label);
+    assert!(browser.enter(&folder));
+    settle(browser);
+}
+
+fn location(browser: &Browser) -> String {
+    browser.location().expect("location").full_path
+}
+
+/// Folders 1 to 9, each inside the one before, and a browser at the innermost.
+fn nine_deep() -> Browser {
+    let disk = Disk::default();
+    let names: Vec<String> = (1..=9).map(|level| level.to_string()).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    for level in 0..names.len() {
+        disk.put(&names[..level], &[(names[level], FOLDER)]);
+    }
+    disk.put(&names, &[]);
+    let mut browser = disk.browse();
+    settle(&mut browser);
+    for name in names {
+        enter(&mut browser, name);
+    }
+    browser
+}
+
+#[test]
+fn places_are_the_picked_folder_and_the_current_one_inside_it() {
+    assert!(Browser::default().places().is_empty());
+    assert!(!Browser::default().is_below_picked());
+
+    let (_, mut browser) = engadin();
+    assert_eq!(places(&browser), "Engadin*");
+    let icons = |browser: &Browser| -> Vec<Icon> {
+        let places = browser.places();
+        places.iter().map(|place| place.icon()).collect()
+    };
+    assert_eq!(icons(&browser), [Icon::FolderOpen]);
+    assert!(!browser.is_below_picked());
+    enter(&mut browser, "Transport");
+    assert_eq!(places(&browser), "Engadin, Transport*");
+    // The folder between the two is not listed.
+    enter(&mut browser, "Route");
+    let route = "Engadin, Route*";
+    assert_eq!(places(&browser), route);
+    assert_eq!(icons(&browser), [Icon::Folder, Icon::FolderOpen]);
+    assert!(browser.is_below_picked());
+    let current = browser.places().remove(1).location;
+    assert_eq!(Some(current), browser.location());
+
+    // Another pick replaces both, though Back still leads to them.
+    pick(&mut browser, "/Reading");
+    assert_eq!(places(&browser), route, "until it has opened");
+    settle(&mut browser);
+    assert_eq!(places(&browser), "Reading*");
+    assert!(browser.back());
+    assert_eq!(places(&browser), route);
+}
+
+#[test]
+fn a_location_can_be_inside_the_picked_folder_with_nothing_to_go_back_to() {
+    let mut browser = nine_deep();
+    assert_eq!(places(&browser), "Engadin, 9*");
+    for _ in 0..8 {
+        assert!(browser.back());
+        settle(&mut browser);
+    }
+    // The ninth earlier location, the picked folder, was dropped.
+    assert!(!browser.can_go_back() && !browser.back());
+    assert!(browser.is_below_picked());
+    assert_eq!(places(&browser), "Engadin, 1*");
+
+    let nested = location(&browser);
+    let picked = place(&browser, 0);
+    assert!(browser.visit_place(&picked));
+    settle(&mut browser);
+    assert_eq!(labels(&browser), ["1"]);
+    assert!(!browser.is_below_picked());
+    assert!(browser.back());
+    assert_eq!(location(&browser), nested);
+}
+
+#[test]
+fn back_from_a_visited_place_restores_the_nested_folder() {
+    let (_, mut browser) = engadin();
+    enter(&mut browser, "Transport");
+    toggle(&mut browser, "Route");
+    settle(&mut browser);
+    let pass = target(&browser, "Pass.md");
+    assert!(browser.focus(&pass));
+    browser.set_filter("pass");
+    settle(&mut browser);
+
+    let picked = place(&browser, 0);
+    assert!(browser.visit_place(&picked));
+    assert_eq!(browser.filter(), "");
+    settle(&mut browser);
+    assert_eq!(labels(&browser), ["Huts.csv", "lake.md", "Transport"]);
+    assert_eq!(browser.focused_row(), None);
+
+    assert!(browser.back());
+    settle(&mut browser);
+    assert_eq!(labels(&browser), ["Route", "Pass.md", "Timetable.csv"]);
+    assert_eq!(focused(&browser), Some("Pass.md"));
+}
+
+#[test]
+fn the_current_place_changes_nothing() {
+    for nested in [false, true] {
+        let (_, mut browser) = engadin();
+        if nested {
+            enter(&mut browser, "Transport");
+        }
+        browser.set_filter("t");
+        settle(&mut browser);
+        let before = (location(&browser), places(&browser), browser.can_go_back());
+        let current = place(&browser, usize::from(nested));
+
+        let picker = browser.begin_choice();
+        assert!(!browser.visit_place(&current));
+        assert!(browser.is_current_picker(&picker));
+        assert!(browser.finish_choice(picker, Some("/Reading".into())));
+        assert!(!browser.visit_place(&current));
+        assert!(browser.is_opening());
+        let after = (location(&browser), places(&browser), browser.can_go_back());
+        assert_eq!(after, before);
+        assert_eq!(browser.filter(), "t");
+
+        // The pick that was pending still opens.
+        settle(&mut browser);
+        assert_eq!(location(&browser), "/Reading");
+    }
+}
+
+#[test]
+fn a_visited_place_retires_a_pending_pick() {
+    // While the picker is open, and while its answer is still opening.
+    let (_, mut browser) = engadin();
+    enter(&mut browser, "Transport");
+    let picker = browser.begin_choice();
+    let picked = place(&browser, 0);
+    assert!(browser.visit_place(&picked));
+    assert!(!browser.finish_choice(picker, Some("/Reading".into())));
+
+    settle(&mut browser);
+    enter(&mut browser, "Transport");
+    pick(&mut browser, "/Reading");
+    let reply = browser.next_work().expect("open root").run();
+    let picked = place(&browser, 0);
+    assert!(browser.visit_place(&picked));
+    assert!(!browser.is_opening());
+    assert!(!browser.deliver(reply));
+    settle(&mut browser);
+    assert_eq!(location(&browser), "/Engadin");
+}
+
+#[test]
+fn a_place_from_another_location_or_browser_is_refused() {
+    let (_, mut browser) = engadin();
+    enter(&mut browser, "Transport");
+    let transport = place(&browser, 0);
+    enter(&mut browser, "Route");
+    let (_, mut other) = engadin();
+    enter(&mut other, "Transport");
+    for stale in [transport, place(&other, 0)] {
+        assert!(!browser.visit_place(&stale));
+        assert_eq!(places(&browser), "Engadin, Route*");
+    }
+    // A pick that finished meanwhile is another location too.
+    let route = place(&browser, 0);
+    pick(&mut browser, "/Reading");
+    settle(&mut browser);
+    assert!(!browser.visit_place(&route));
+    assert_eq!(location(&browser), "/Reading");
+}
+
+#[test]
+fn a_cancelled_or_failed_pick_keeps_every_place() {
+    use std::fs;
+
+    let real = Real::new("places").expect("real folder");
+    fs::create_dir(real.0.join("inner")).expect("inner folder");
+    let mut browser = real.browse();
+    enter(&mut browser, "inner");
+    let before = browser.places();
+    let picker = browser.begin_choice();
+    assert!(!browser.finish_choice(picker, None));
+    assert_eq!(browser.places(), before);
+    let picker = browser.begin_choice();
+    assert!(browser.finish_choice(picker, Some(real.0.join("nowhere"))));
+    settle(&mut browser);
+    assert!(browser.choice_error().is_some());
+    assert_eq!(browser.places(), before);
+    assert!(browser.visit_place(&before[0].target));
+}
+
+#[test]
+fn a_visit_reports_a_picked_folder_that_was_removed_or_replaced() {
+    use std::fs;
+
+    for replaced in [false, true] {
+        let real = Real::new("replaced").expect("real folder");
+        fs::create_dir(real.0.join("inner")).expect("inner folder");
+        let mut browser = real.browse();
+        enter(&mut browser, "inner");
+        let away = Real(real.0.with_extension("away"));
+        fs::rename(&real.0, &away.0).expect("move away");
+        if replaced {
+            fs::create_dir(&real.0).expect("another folder");
+            fs::write(real.0.join("other.md"), "").expect("other file");
+        }
+
+        let picked = place(&browser, 0);
+        assert!(browser.visit_place(&picked));
+        settle(&mut browser);
+        let error = if replaced {
+            BrowseError::Replaced
+        } else {
+            BrowseError::Missing
+        };
+        assert_eq!(browser.state(), Some(FolderState::Failed(error)));
+        assert_eq!(browser.count(), 0);
+    }
+}
+
 #[test]
 fn nothing_from_another_browser_is_accepted() {
     // Equal disks and equal steps, as after closing and reopening a window.
@@ -1074,8 +1315,8 @@ fn a_blocked_root_leaves_room_for_another_location() {
 struct Real(PathBuf);
 
 impl Real {
-    fn new() -> std::io::Result<Self> {
-        let name = format!("pell-sidebar-{}", std::process::id());
+    fn new(test: &str) -> std::io::Result<Self> {
+        let name = format!("pell-sidebar-{test}-{}", std::process::id());
         let path = std::env::temp_dir().canonicalize()?.join(name);
         std::fs::create_dir(&path)?;
         Ok(Self(path))
@@ -1100,7 +1341,7 @@ impl Drop for Real {
 fn only_a_current_row_of_this_window_opens_its_own_file() -> std::io::Result<()> {
     use std::fs;
 
-    let real = Real::new()?;
+    let real = Real::new("open")?;
     let note = real.0.join("note.md");
     fs::write(&note, "listed")?;
     fs::write(real.0.join("other.md"), "other")?;

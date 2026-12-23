@@ -5,6 +5,7 @@
 //! each on a worker and pass its reply to [`Browser::deliver`]. Nothing here
 //! reads a disk, sorts or filters on the calling thread.
 mod listing;
+mod place;
 mod tree;
 mod work;
 
@@ -19,6 +20,8 @@ use crate::presentation::{
 };
 use listing::Item;
 use pell_actions::{OpenId, browse::BrowseFiles};
+use place::PlaceFolder;
+pub use place::{Place, PlaceTarget};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     mem,
@@ -189,10 +192,52 @@ impl Browser {
         let tree = self.tree.as_ref()?;
         let mut path = tree.root().path().to_owned();
         path.extend(tree.names());
-        Some(Location {
-            label: CloseRequest::native_label(path.file_name().unwrap_or(path.as_os_str())),
-            full_path: CloseRequest::native_label(path.as_os_str()),
-        })
+        Some(describe(&path))
+    }
+
+    /// Whether the location is inside the picked folder. Earlier locations are
+    /// limited, so there may be none to go back to from here.
+    pub fn is_below_picked(&self) -> bool {
+        self.tree.as_ref().is_some_and(Tree::is_below_root)
+    }
+
+    /// The picked folder, then the current one when it is inside that. Earlier
+    /// locations and other picks are never listed. Empty before the first pick.
+    pub fn places(&self) -> Vec<Place> {
+        let (Some(tree), Some(location)) = (&self.tree, self.location()) else {
+            return Vec::new();
+        };
+        let place = |folder, location, current| Place {
+            target: PlaceTarget {
+                base: tree.base,
+                folder,
+            },
+            location,
+            current,
+        };
+        if !tree.is_below_root() {
+            return vec![place(PlaceFolder::Picked, location, true)];
+        }
+        let picked = describe(tree.root().path());
+        vec![
+            place(PlaceFolder::Picked, picked, false),
+            place(PlaceFolder::Current, location, true),
+        ]
+    }
+
+    /// Browse the picked folder again under the authority it already has. Back
+    /// returns from it. This clears the filter and retires a pending pick. The
+    /// current place, or a target from another location, changes nothing.
+    pub fn visit_place(&mut self, target: &PlaceTarget) -> bool {
+        let Some(tree) = self.tree.as_ref().filter(|tree| {
+            tree.base == target.base && target.folder == PlaceFolder::Picked && tree.is_below_root()
+        }) else {
+            return false;
+        };
+        let tree = tree.at_root(mint());
+        self.retire_choice();
+        self.visit(tree);
+        true
     }
 
     /// The state of the browsed folder itself, which has no row.
@@ -755,6 +800,13 @@ impl Browser {
     /// Forget a closed document.
     pub fn forget_open(&mut self, document: OpenId) {
         self.opened.retain(|_, open| *open != document);
+    }
+}
+
+fn describe(path: &Path) -> Location {
+    Location {
+        label: CloseRequest::native_label(path.file_name().unwrap_or(path.as_os_str())),
+        full_path: CloseRequest::native_label(path.as_os_str()),
     }
 }
 

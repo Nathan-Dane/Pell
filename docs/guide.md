@@ -166,17 +166,22 @@ device, is marked as unavailable. Point at a row for its full name. The list
 does not follow changes on disk by itself. Close and reopen Files to read the
 open folders again.
 
-- **Sort and browse**, beside the search, has **Browse folders…** for picking
-  another folder. The current one stays until the new one is ready. Name is the
-  only order.
-- **Full sidebar**, in the same menu, widens Files across the window, over the
-  note. **Restore sidebar** takes its place there and brings back the usual width.
+- **Sort and browse**, beside the search, has **Browse folders…**. It lists the
+  folder you picked and, when you are inside it, the one you are browsing, which
+  is marked. Choose the picked folder to return to it, or **Open folder…** to pick
+  another. The current one stays until the new one is ready. Before you have
+  picked a folder, **Browse folders…** opens the picker directly. Name is the only
+  order.
+- **Full sidebar**, in **Sort and browse**, widens Files across the window, over
+  the note. **Restore sidebar** takes its place there and brings back the usual
+  width.
 - **Folder options**, the dots that appear when you point at a folder, has
   **Browse folder**, which shows only that folder. A long folder name wraps
   above it, and scrolls when the window is too short for all of it.
 - **Previous location** appears once you have browsed another folder and goes
-  back, up to eight times.
-  The folder's name beside it opens the picker.
+  back, up to eight times. The folder's name beside it opens the same list as
+  **Browse folders…**. The name stays while you are inside the picked folder, even
+  with nothing left to go back to.
 
 **Search files** matches names in the folders you have opened in this location,
 including ones you have closed again. It does not look inside files or in folders

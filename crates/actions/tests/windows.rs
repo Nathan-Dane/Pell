@@ -178,6 +178,6 @@ fn failures_and_short_reads_are_not_empty_successes() {
     );
     assert_eq!(
         script.requests(),
-        [(0, 8195), (8192, 8192), (16384, 8192), (24576, 5424)]
+        [(0, 30000), (8192, 8192), (16384, 8192), (24576, 5424)]
     );
 }

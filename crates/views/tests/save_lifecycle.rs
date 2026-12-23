@@ -258,6 +258,7 @@ fn a_refused_probe_says_why_and_still_offers_the_text_it_read() {
 
 #[test]
 fn text_without_a_copy_keeps_its_own_reason_and_is_never_probed() {
+    type Inspect = fn(PathBuf) -> Inspection;
     fn page(span: SourceSpan, more: bool) -> Inspection {
         let mut span = Some(span);
         Inspection::new(move |_| {
@@ -275,7 +276,7 @@ fn text_without_a_copy_keeps_its_own_reason_and_is_never_probed() {
     fn paged(_: PathBuf) -> Inspection {
         page(SourceSpan::Text("a".into()), true)
     }
-    let cases: [(fn(PathBuf) -> Inspection, &str); 2] = [
+    let cases: [(Inspect, &str); 2] = [
         (raw, "Read-only. This page contains raw bytes."),
         (
             paged,

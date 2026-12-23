@@ -1586,6 +1586,8 @@ mod tests {
         assert!(warnings(&mut w).is_empty());
         assert_eq!(fs::read_to_string(&fresh)?, draft);
         assert_eq!(fs::read_to_string(&path)?, "outside");
+        // The note holds its file open.
+        drop((w, flow));
         fs::remove_dir_all(folder)
     }
 

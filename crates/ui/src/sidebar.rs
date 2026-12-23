@@ -343,6 +343,26 @@ fn notices_beside(place: &Placement) -> bool {
     place.pane.end - place.panel.right() >= NOTICE_LANE
 }
 
+/// The one surface that shows file messages while Files is in this form.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoticePlace {
+    Document,
+    BesideSheet,
+    InSheet,
+}
+
+impl NoticePlace {
+    fn new(sidebar: &Sidebar, place: &Placement) -> Self {
+        if !sidebar.covers() {
+            Self::Document
+        } else if notices_beside(place) {
+            Self::BesideSheet
+        } else {
+            Self::InSheet
+        }
+    }
+}
+
 impl Host {
     /// Whether a sheet or the full sidebar covers the document.
     pub(super) fn sheet_open(&self) -> bool {
@@ -918,7 +938,7 @@ impl Host {
         }
         let live = self.sidebar_ready();
         let place = self.sidebar_place(window);
-        let beside = notices_beside(&place);
+        let notices = NoticePlace::new(&self.sidebar, &place);
         let contents = self.sidebar_contents(window, cx);
         let origin = (place.panel.left, place.panel.top);
         let tools = self.sidebar_tools(&contents, origin, live, p, window, cx);
@@ -952,7 +972,7 @@ impl Host {
         let root =
             root.children(backdrop.map(|face| within(div(), place.panel, (0., 0.)).child(face)));
         // A dock's messages are in the document pane.
-        let warnings = (mode != Mode::Dock && !beside)
+        let warnings = (notices == NoticePlace::InSheet)
             .then(|| self.sheet_warnings(contents.tree.width, p, window))
             .flatten();
         // The tree's whole rows can leave part of this space unused.
@@ -973,7 +993,7 @@ impl Host {
                     .child(body)
                     .children(warnings),
             );
-        let notices = (mode != Mode::Dock && beside)
+        let notices = (notices == NoticePlace::BesideSheet)
             .then(|| self.sheet_notices(place.panel.right(), p, window));
         if !live {
             return root.child(panel).children(notices);
@@ -1044,10 +1064,16 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::frame::{Messages, messages};
     use pell_views::{
-        presentation::{Affinity, Anchor, Presenter, Selection},
+        operations::{FileCompletion, FileKind, FileLifecycle, PickerCompletion},
+        presentation::{
+            Affinity, Anchor, Inspection, Presenter, Selection,
+            files::{Files, Opened},
+        },
         window::{Screen, WindowSessions},
     };
+    use std::{fs, io, path::Path};
 
     fn wide() -> Sidebar {
         let mut sidebar = Sidebar::default();
@@ -1463,6 +1489,175 @@ mod tests {
             };
             assert!(lane >= NOTICE_LANE);
         }
+    }
+
+    /// A saved note that another program changed, after Save and Cancel.
+    fn conflicted(path: &Path) -> io::Result<(WindowSessions, FileLifecycle)> {
+        fs::write(path, "original")?;
+        let Some(Opened::Editable(p)) = native().open(path.to_owned()) else {
+            panic!("expected an editable note")
+        };
+        let mut w = WindowSessions::new(Screen::Example(p));
+        type_text(&mut w, "first ");
+        fs::write(path, "outside")?;
+        let mut flow = FileLifecycle::default();
+        flow.open_menu();
+        let job = flow.start_save(w.file_source()).expect("save");
+        let done = flow.deliver_document(job.execute(native()), editor(&mut w));
+        assert!(matches!(done, Some(FileCompletion::Failed)));
+        assert!(flow.review().is_some());
+        flow.dismiss();
+        Ok((w, flow))
+    }
+
+    fn native() -> Files {
+        Files::native(Inspection::from_path)
+    }
+
+    fn editor(w: &mut WindowSessions) -> &mut Presenter {
+        let Some(Screen::Example(p)) = w.active_mut() else {
+            panic!("editor")
+        };
+        p
+    }
+
+    fn type_text(w: &mut WindowSessions, typed: &str) {
+        let p = editor(w);
+        let input = p.source_input().expect("source");
+        p.insert_source(&input, None, typed).expect("typed");
+    }
+
+    /// The disk warnings a surface would show for the active tab, in full.
+    fn warnings(w: &mut WindowSessions) -> Vec<String> {
+        messages(Messages {
+            disk_warning: editor(w).disk_warning(),
+            hold: Some(text::SAVE_BUSY),
+            progress: Some((Icon::Loading, text::OPENING)),
+            ..Messages::default()
+        })
+        .filter(|message| message.id == "disk-warning")
+        .map(|message| message.text.to_string())
+        .collect()
+    }
+
+    #[test]
+    fn a_conflict_warning_stays_with_its_tab_until_a_save_succeeds() -> io::Result<()> {
+        let folder = std::env::temp_dir()
+            .canonicalize()?
+            .join(format!("pell-warning-{}", std::process::id()));
+        fs::create_dir(&folder)?;
+        let path = folder.join("note");
+        let (mut w, mut flow) = conflicted(&path)?;
+        let id = w.active_id().expect("the note");
+        let once = [text::DISK_CHANGED];
+
+        type_text(&mut w, "second ");
+        assert_eq!(warnings(&mut w), once);
+        // File repeats it once, also while another state comes first.
+        let p = editor(&mut w);
+        for state in [p.save_status(), text::SAVING] {
+            let description = files::file_description(state, p.disk_warning(), p.destination());
+            assert_eq!(description.matches(text::DISK_CHANGED).count(), 1);
+        }
+
+        flow.open_menu();
+        assert_eq!(warnings(&mut w), once);
+        flow.dismiss();
+        assert_eq!(warnings(&mut w), once);
+
+        w.add(Screen::Example(Presenter::untitled()));
+        assert!(w.active_id() != Some(id) && warnings(&mut w).is_empty());
+        assert!(w.activate(id));
+        assert_eq!(warnings(&mut w), once);
+
+        let fresh = folder.join("fresh");
+        let draft = editor(&mut w).draft().expect("draft").text().to_owned();
+        flow.open_menu();
+        let picker = flow
+            .start_picker(FileKind::SaveAs, w.file_source())
+            .expect("Save As");
+        let Some(PickerCompletion::Job(job)) =
+            flow.picked(picker, w.file_source(), Ok::<_, ()>(Some(fresh.clone())))
+        else {
+            panic!("chosen name")
+        };
+        let done = flow.deliver_document(job.execute(native()), editor(&mut w));
+        assert!(matches!(done, Some(FileCompletion::Saved)));
+        assert!(warnings(&mut w).is_empty());
+        assert_eq!(fs::read_to_string(&fresh)?, draft);
+        assert_eq!(fs::read_to_string(&path)?, "outside");
+        fs::remove_dir_all(folder)
+    }
+
+    #[test]
+    fn a_warning_has_one_readable_place_in_every_window_form() {
+        use crate::{chrome::Chrome, frame::notices_top};
+        use pell_design::placement::panels::MAX_WIDTH;
+        use pell_platform::Caption;
+
+        // Full screen hides the native buttons, which leaves the system caption.
+        // On Windows that also moves File into More.
+        let captions = [
+            Caption::System,
+            Caption::TrafficLights,
+            Caption::Overlay {
+                right: px(138.5),
+                height: px(32.),
+            },
+        ];
+        let mut seen = Vec::new();
+        for (client, height) in [(430., 390.), (734., 390.), (1080., 720.)] {
+            for caption in captions {
+                let depth = Chrome::layout(caption, px(client)).depth;
+                let top: f32 = notices_top(depth).into();
+                assert!(top >= f32::from(depth) && top + 2. * 16. < height);
+                for width in [DEFAULT_WIDTH, MAX_WIDTH] {
+                    let mut sidebar = Sidebar {
+                        width,
+                        ..Sidebar::default()
+                    };
+                    let view = gpui::size(px(client), px(height));
+                    sidebar.settle(sidebar.place(view, depth).docked, false);
+                    let mut check = |sidebar: &Sidebar| {
+                        let place = sidebar.place(view, depth);
+                        let shown = NoticePlace::new(sidebar, &place);
+                        let lane = match shown {
+                            NoticePlace::Document => {
+                                assert!(!sidebar.covers());
+                                sidebar.pane(&place).width()
+                            }
+                            NoticePlace::BesideSheet => {
+                                assert_eq!(sidebar.mode(), Mode::Sheet);
+                                client - place.panel.right()
+                            }
+                            NoticePlace::InSheet => {
+                                assert!(sidebar.covers());
+                                place.panel.width - 2. * PANEL_PADDING
+                            }
+                        };
+                        assert!(lane >= NOTICE_LANE, "{client} {width} {shown:?} {lane}");
+                        seen.push((sidebar.mode(), shown));
+                    };
+                    check(&sidebar);
+                    sidebar.show();
+                    check(&sidebar);
+                    sidebar.toggle_full();
+                    check(&sidebar);
+                    sidebar.close();
+                    check(&sidebar);
+                }
+            }
+        }
+        for form in [
+            (Mode::Hidden, NoticePlace::Document),
+            (Mode::Dock, NoticePlace::Document),
+            (Mode::Sheet, NoticePlace::BesideSheet),
+            (Mode::Sheet, NoticePlace::InSheet),
+            (Mode::Full, NoticePlace::InSheet),
+        ] {
+            assert!(seen.contains(&form), "{form:?}");
+        }
+        assert!(!seen.contains(&(Mode::Full, NoticePlace::BesideSheet)));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use super::{
     ButtonKind, Host, Palette, Screen, button,
-    icon::{Icon, IconSize, LEAD, icon, text_icon},
+    icon::{Icon, IconSize, LEAD, icon, text_icon, text_lead},
     modal::{
         decision::{self, DecisionLayout},
         filename::{self, Preview},
@@ -67,6 +67,21 @@ fn leave_save_feedback(phase: &FilePhase) -> Option<(String, bool)> {
             ..
         } => Some((error.message().into(), true)),
         _ => None,
+    }
+}
+
+/// A reason wraps, so that no word of it is lost. Progress keeps one line and
+/// shortens only the chosen name.
+fn visible_feedback(
+    message: &str,
+    failed: bool,
+    width: f32,
+    measure: impl Fn(&str) -> f32,
+) -> String {
+    if failed {
+        message.to_owned()
+    } else {
+        filename::fit_middle(message, "", width, measure)
     }
 }
 
@@ -454,12 +469,12 @@ impl Host {
                             .flex_col()
                             .gap_1()
                             .child(affected_item(p, dialog, details_overflow))
-                            .child(div().flex_none().h(px(DETAIL_LINE)).when_some(
+                            .child(div().flex_none().min_h(px(DETAIL_LINE)).when_some(
                                 feedback,
                                 |row, (message, failed)| {
-                                    let visible = filename::fit_middle(
+                                    let visible = visible_feedback(
                                         &message,
-                                        "",
+                                        failed,
                                         dialog.layout.body_width(window, p)
                                             - LEAD
                                             - FEEDBACK_GAP
@@ -482,22 +497,34 @@ impl Host {
                                                 });
                                             })
                                             .flex()
-                                            .items_center()
                                             .gap(px(FEEDBACK_GAP))
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
+                                            .when(!failed, |el| {
+                                                el.overflow_hidden().whitespace_nowrap()
+                                            })
                                             .text_size(px(FEEDBACK_SIZE))
-                                            .line_height(px(18.))
+                                            .line_height(px(DETAIL_LINE))
                                             .text_color(rgb(if failed {
                                                 p.danger
                                             } else {
                                                 p.quiet
                                             }))
-                                            .child(text_icon(
-                                                if failed { Icon::Warning } else { Icon::Loading },
-                                                IconSize::Small,
-                                            ))
-                                            .child(gpui::Text::new_inaccessible(visible.into())),
+                                            .child(
+                                                text_lead(if failed {
+                                                    Icon::Warning
+                                                } else {
+                                                    Icon::Loading
+                                                })
+                                                .h(px(DETAIL_LINE)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .when(failed, |el| el.whitespace_normal())
+                                                    .child(gpui::Text::new_inaccessible(
+                                                        visible.into(),
+                                                    )),
+                                            ),
                                     )
                                 },
                             )),
@@ -724,7 +751,7 @@ fn long_escaped_save_feedback_preserves_the_accessible_value() {
         path: basename.clone().into(),
     };
     let (value, failed) = leave_save_feedback(&phase).expect("saving feedback");
-    let visible = filename::fit_middle(&value, "", 42., |text| text.chars().count() as f32);
+    let visible = visible_feedback(&value, failed, 42., |text| text.chars().count() as f32);
     assert!(!failed);
     assert_eq!(
         value,
@@ -733,6 +760,29 @@ fn long_escaped_save_feedback_preserves_the_accessible_value() {
     assert!(visible.contains('…'));
     assert!(visible.starts_with(labels::SAVING));
     assert!(visible.ends_with("-final.md"));
+}
+
+#[test]
+fn a_failed_save_keeps_every_word_of_its_reason_in_a_narrow_window() {
+    use pell_views::operations::FileError;
+
+    for error in [
+        FileError::OwnMoved,
+        FileError::OpenElsewhere,
+        FileError::Unverified,
+        FileError::UnsupportedTarget,
+        FileError::Write,
+    ] {
+        let phase = FilePhase::Failed {
+            kind: FileKind::SaveAs,
+            path: None,
+            error,
+        };
+        let (value, failed) = leave_save_feedback(&phase).expect("reason");
+        assert!(failed);
+        let shown = visible_feedback(&value, failed, 42., |text| text.chars().count() as f32);
+        assert_eq!(shown, error.message());
+    }
 }
 
 #[test]

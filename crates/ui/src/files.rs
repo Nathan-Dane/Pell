@@ -438,11 +438,6 @@ impl Host {
         let keyboard = self.tab_navigation;
         let description = match self.sessions.active() {
             Some(Screen::Example(p)) => {
-                let mut description = self.file_state(p).to_owned();
-                if let Some(warning) = additional_warning(&description, p.disk_warning()) {
-                    description.push_str(" · ");
-                    description.push_str(warning);
-                }
                 let destination = match self.displayed_phase() {
                     Some(FilePhase::Working {
                         kind: FileKind::Save | FileKind::SaveAs,
@@ -450,11 +445,8 @@ impl Host {
                     }) => Some(path.as_path()),
                     _ => p.destination(),
                 };
-                if let Some(path) = destination {
-                    description.push('\n');
-                    description.push_str(&CloseRequest::native_label(path.as_os_str()));
-                }
-                Some(description)
+                let state = self.file_state(p);
+                Some(file_description(state, p.disk_warning(), destination))
             }
             Some(Screen::Inspection(_)) | None => None,
         };
@@ -1659,6 +1651,24 @@ impl Host {
             }
         })
     }
+}
+
+/// What File says about the active tab, on hover and to assistive technology.
+pub(super) fn file_description(
+    state: &str,
+    warning: Option<&'static str>,
+    destination: Option<&Path>,
+) -> String {
+    let mut description = state.to_owned();
+    if let Some(warning) = additional_warning(state, warning) {
+        description.push_str(" · ");
+        description.push_str(warning);
+    }
+    if let Some(path) = destination {
+        description.push('\n');
+        description.push_str(&CloseRequest::native_label(path.as_os_str()));
+    }
+    description
 }
 
 fn additional_warning(state: &str, warning: Option<&'static str>) -> Option<&'static str> {

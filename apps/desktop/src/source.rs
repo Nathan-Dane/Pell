@@ -30,7 +30,10 @@ mod tests {
             Continuation, Decision, FileCommand, FileCompletion, FileError, FileKind,
             FileLifecycle, FilePhase, FileSource, OpenResult, PickerCompletion, Transition,
         },
-        presentation::{Presenter, SourceCommand, SourceSpan, files::Opened},
+        presentation::{
+            Presenter, SourceCommand, SourceSpan,
+            files::{Opened, labels},
+        },
         window::{Screen, WindowSessions},
     };
     use std::{
@@ -379,6 +382,111 @@ mod tests {
             FileCompletion::Failed
         ));
         assert_eq!(fs::read(&path)?, NOTE.as_bytes());
+        Ok(())
+    }
+
+    /// Open a file that must stay read-only, check why, then edit a copy of it.
+    fn refuses(files: Files, path: &Path, reason: &str) {
+        let Some(Opened::ReadOnly(mut inspection)) = files.open(path.to_owned()) else {
+            panic!("expected a read-only file: {reason}")
+        };
+        let [.., writing] = inspection.file_facts();
+        assert!(writing.value.starts_with(reason), "{}", writing.value);
+        let (offer, _) = inspection.present().edit_copy.expect("complete text");
+        let mut copy = inspection
+            .promote(offer.activation.expect("offer"))
+            .expect("current page");
+        assert_eq!(copy.draft().expect("shown bytes").text(), NOTE);
+        edit(&mut copy, SourceCommand::Newline);
+        assert!(copy.destination().is_none() && !copy.can_save());
+    }
+
+    #[test]
+    fn a_read_only_file_says_why_and_its_copy_writes_nothing() -> io::Result<()> {
+        const NOT_WRITABLE: &str = "Read-only. This file is not writable now.";
+        const UNSUPPORTED: &str = "Read-only. The path may use a link, or the file may have";
+        const CHANGED: &str = "Read-only. The file changed or moved while it was opening.";
+        let folder = Folder::new("reasons")?;
+        let path = folder.0.join("note");
+        fs::write(&path, NOTE)?;
+
+        let writable = fs::metadata(&path)?.permissions();
+        let mut protected = writable.clone();
+        protected.set_readonly(true);
+        fs::set_permissions(&path, protected)?;
+        refuses(files(), &path, NOT_WRITABLE);
+        fs::set_permissions(&path, writable)?;
+
+        let hard = folder.0.join("hard");
+        fs::hard_link(&path, &hard)?;
+        refuses(files(), &path, UNSUPPORTED);
+        refuses(files(), &hard, UNSUPPORTED);
+        fs::remove_file(&hard)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            const LOCATION: &str = "Read-only. Pell cannot save to this kind of path.";
+            let real = folder.0.join("real");
+            fs::create_dir(&real)?;
+            fs::write(real.join("note"), NOTE)?;
+            symlink(&path, folder.0.join("link"))?;
+            symlink(&real, folder.0.join("linked"))?;
+            refuses(files(), &folder.0.join("link"), UNSUPPORTED);
+            refuses(files(), &folder.0.join("linked/note"), UNSUPPORTED);
+            refuses(files(), &real.join("../note"), LOCATION);
+            assert_eq!(fs::read(real.join("note"))?, NOTE.as_bytes());
+        }
+        assert_eq!(fs::read(&path)?, NOTE.as_bytes());
+
+        // Another program writes between the read and the check.
+        let mut changing = files();
+        changing.inspect = |path| {
+            let mut reader = pell_actions::files::PageReader::new(path.clone());
+            Inspection::new(move |index| {
+                let page = reader.page(index);
+                fs::write(&path, "outside").expect("outside edit");
+                page
+            })
+        };
+        refuses(changing, &path, CHANGED);
+        assert_eq!(fs::read(&path)?, b"outside");
+
+        // Nothing keeps the file read-only once the cause is gone.
+        assert!(matches!(files().open(path), Some(Opened::Editable(_))));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_permission_change_is_compared_as_the_same_text() -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = Folder::new("mode")?;
+        let path = folder.0.join("note");
+        fs::write(&path, NOTE)?;
+        let original = fs::metadata(&path)?.permissions();
+        let Some(Opened::Editable(mut p)) = files().open(path.clone()) else {
+            panic!("expected editable file")
+        };
+        let mode = if original.mode() & 0o777 == 0o600 {
+            0o640
+        } else {
+            0o600
+        };
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
+        let mut flow = FileLifecycle::default();
+        assert!(matches!(save(&mut flow, &mut p), FileCompletion::Failed));
+        let review = flow.review().expect("comparison");
+        assert_eq!(review.disk(), Some(review.proposed()));
+        assert_eq!(review.summary(), labels::CONFLICT_SAME_TEXT);
+        assert!(!review.can_replace());
+        assert_eq!(fs::read(&path)?, NOTE.as_bytes());
+        assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, mode);
+
+        flow.dismiss();
+        assert_eq!(p.disk_warning(), Some(labels::DISK_CHANGED));
+        fs::set_permissions(&path, original)?;
+        assert!(matches!(save(&mut flow, &mut p), FileCompletion::Saved));
+        assert_eq!(p.disk_warning(), None);
         Ok(())
     }
 

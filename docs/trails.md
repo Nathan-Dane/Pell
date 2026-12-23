@@ -147,12 +147,16 @@ are three different decisions.
 2. [Inspection](../crates/views/src/presentation/inspection.rs) decides
    whether a complete editable copy is possible. In
    [Files::open_checked](../crates/views/src/presentation/files.rs), trace
-   the disk probe and exact match before promotion.
+   the disk probe and exact match before promotion. `ReadOnlyReason` there turns
+   a refused probe into the text under Writing in File details.
 3. For hints follow [format core](../formats/core/src/lib.rs) to
    [tabular defaults](../formats/families/tabular/src/lib.rs) and the
    [CSV](../formats/adapters/csv/README.md) or [TSV](../formats/adapters/tsv/README.md)
    adapter. An extension grants no write permission.
 
+For a wrong read-only reason run
+`cargo test --locked -p pell-views --test save_lifecycle refused_probe` and
+`cargo test --locked -p pell-desktop read_only_file`.
 Check [reader](../crates/storage/tests/reader.rs),
 [temporary copy](../crates/views/tests/temporary_copy.rs) or
 `cargo test --locked -p pell-desktop --test utf8_admission`. Include a BOM,
@@ -389,6 +393,10 @@ A successful write can update the baseline even when a pending close is stale.
 3. Follow a conflict into [review](../crates/ui/src/files/review.rs) or
    a pending decision into [close](../crates/views/src/presentation/close.rs).
    Busy must preserve the draft and any still-valid comparison.
+4. If the disk warning is missing or shows twice, start at `messages` in
+   [frame](../crates/ui/src/frame.rs) and `NoticePlace` in the
+   [sidebar](../crates/ui/src/sidebar.rs). Run
+   `cargo test --locked -p pell-ui --lib warning`.
 
 Check [busy retry](../crates/views/tests/save_busy.rs) and
 [close](../crates/views/tests/close.rs).

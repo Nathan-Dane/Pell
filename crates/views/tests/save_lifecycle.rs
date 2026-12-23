@@ -201,6 +201,152 @@ fn open_requires_exact_bytes_including_bom_and_keeps_edit_copy() {
 }
 
 #[test]
+fn a_refused_probe_says_why_and_still_offers_the_text_it_read() {
+    type Probe = fn(&Path) -> io::Result<DiskVersion>;
+    const NOT_WRITABLE: &str = "Read-only. This file is not writable now.";
+    const UNSUPPORTED: &str = "Read-only. The path may use a link, or the file may have";
+    const LOCATION: &str = "Read-only. Pell cannot save to this kind of path.";
+    const CHANGED: &str = "Read-only. The file changed or moved while it was opening.";
+    const UNCHECKED: &str = "Read-only. Pell could not check this file for saving.";
+    let cases: [(Probe, &str); 10] = [
+        (|_| Err(ErrorKind::PermissionDenied.into()), NOT_WRITABLE),
+        (|_| Err(ErrorKind::ReadOnlyFilesystem.into()), NOT_WRITABLE),
+        (|_| Err(ErrorKind::Unsupported.into()), UNSUPPORTED),
+        (|_| Err(ErrorKind::InvalidInput.into()), LOCATION),
+        (|_| Err(ErrorKind::AlreadyExists.into()), CHANGED),
+        (|_| Err(ErrorKind::NotFound.into()), CHANGED),
+        (|_| Ok(DiskVersion::fixture("original\r\n", 1)), CHANGED),
+        // Unreadable text has more than one cause.
+        (|_| Err(ErrorKind::InvalidData.into()), UNCHECKED),
+        (|_| Err(io::Error::other("unknown")), UNCHECKED),
+        // The system reports an invalid argument. No rule rejected the path.
+        (
+            |_| {
+                let code = if cfg!(windows) { 87 } else { 22 };
+                let error = io::Error::from_raw_os_error(code);
+                assert_eq!(error.kind(), ErrorKind::InvalidInput);
+                Err(error)
+            },
+            UNCHECKED,
+        ),
+    ];
+    for (probe, reason) in cases {
+        DISK.set(Disk::default());
+        let mut files = FILES;
+        let CheckedFiles::Fixture(ref mut checked) = files.checked else {
+            unreachable!()
+        };
+        checked.probe = probe;
+        let Some(Opened::ReadOnly(mut inspection)) = files.open("bound".into()) else {
+            panic!("{reason}");
+        };
+        let [.., writing] = inspection.file_facts();
+        assert_eq!(writing.label, "Writing");
+        assert!(writing.value.starts_with(reason), "{}", writing.value);
+        assert!(writing.value.contains("copy"), "{}", writing.value);
+        let (offer, _) = inspection.present().edit_copy.expect("safe copy");
+        let mut p = inspection
+            .promote(offer.activation.expect("copy activation"))
+            .expect("temporary copy");
+        assert_eq!(p.draft().expect("shown bytes").text(), INITIAL);
+        insert(&mut p, "edit ");
+        assert!(!p.can_save());
+        assert_eq!(p.destination(), None);
+        assert_eq!(DISK.with_borrow(|disk| disk.writes), 0);
+    }
+}
+
+#[test]
+fn text_without_a_copy_keeps_its_own_reason_and_is_never_probed() {
+    fn page(span: SourceSpan, more: bool) -> Inspection {
+        let mut span = Some(span);
+        Inspection::new(move |_| {
+            Ok(SourcePage {
+                offset: 0,
+                more,
+                spans: vec![span.take().expect("one read")],
+                editable: None,
+            })
+        })
+    }
+    fn raw(_: PathBuf) -> Inspection {
+        page(SourceSpan::Raw(vec![0xff]), false)
+    }
+    fn paged(_: PathBuf) -> Inspection {
+        page(SourceSpan::Text("a".into()), true)
+    }
+    let cases: [(fn(PathBuf) -> Inspection, &str); 2] = [
+        (raw, "Read-only. This page contains raw bytes."),
+        (
+            paged,
+            "Read-only. Editing needs complete, supported text within the limit.",
+        ),
+    ];
+    for (inspect, reason) in cases {
+        let mut files = Files { inspect, ..FILES };
+        let CheckedFiles::Fixture(ref mut checked) = files.checked else {
+            unreachable!()
+        };
+        checked.probe = |_| panic!("there is nothing to edit");
+        let Some(Opened::ReadOnly(inspection)) = files.open("bound".into()) else {
+            panic!("{reason}");
+        };
+        assert!(inspection.present().edit_copy.is_none());
+        let [.., writing] = inspection.file_facts();
+        assert_eq!(writing.value, reason);
+    }
+}
+
+#[test]
+fn a_comparison_of_matching_texts_says_so() {
+    // The same bytes in another file, before any edit.
+    let mut p = opened();
+    let mut flow = FileLifecycle::default();
+    install("bound", INITIAL);
+    let job = save(&mut flow, &p);
+    assert!(matches!(
+        finish(&mut flow, &mut p, job),
+        FileCompletion::Failed
+    ));
+    let review = flow.review().expect("comparison");
+    assert_eq!(review.disk(), Some(review.proposed()));
+    assert!(!review.can_replace());
+    assert_eq!(review.summary(), labels::CONFLICT_SAME_TEXT);
+    flow.dismiss();
+
+    // An edit makes the texts differ, so the usual explanation returns.
+    insert(&mut p, "edit ");
+    let draft = p.draft().expect("draft").text().to_owned();
+    let job = save(&mut flow, &p);
+    assert!(matches!(
+        finish(&mut flow, &mut p, job),
+        FileCompletion::Failed
+    ));
+    let review = flow.review().expect("comparison");
+    assert_eq!(review.summary(), labels::CONFLICT);
+    flow.dismiss();
+
+    install("other", &draft);
+    install("different", "outside");
+    for (path, summary) in [
+        ("other", labels::REPLACE_SAME_TEXT),
+        ("different", labels::REPLACE_MESSAGE),
+    ] {
+        flow.open_menu();
+        let job = select(&mut flow, &p, path);
+        assert!(matches!(
+            finish(&mut flow, &mut p, job),
+            FileCompletion::Failed
+        ));
+        let review = flow.review().expect("replacement");
+        assert!(review.can_replace());
+        assert_eq!(review.summary(), summary);
+        flow.dismiss();
+    }
+    assert_eq!(DISK.with_borrow(|disk| disk.writes), 0);
+}
+
+#[test]
 fn multichunk_open_and_save_preserve_exact_bytes_across_later_edits() {
     fn body() -> String {
         "🌱\r\nø\rb\n".repeat(1024) + "tail"

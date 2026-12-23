@@ -166,7 +166,8 @@ preserves a still-valid comparison for retry. Cancellation has its own path.
 
 Desktop Open stages an editable session only when inspection admits the
 complete text and storage can bind the same bytes to a writable file version.
-Other readable inputs stay in inspection. Launch paths use the same eligibility checks as Open.
+Other readable inputs stay in inspection. Views words the reason from the kind of
+error Storage reports, and claims no cause that the kind does not prove. Launch paths use the same eligibility checks as Open.
 The Actions workspace owns the ordered open items, the active identity and
 the close sequence. Each desktop item contains an editor with its own session
 or a read-only inspection. Switching changes which item receives native input.

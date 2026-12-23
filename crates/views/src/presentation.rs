@@ -18,6 +18,7 @@ mod viewport;
 pub use super::en::UNAVAILABLE;
 pub use super::source::{Affinity, Anchor, CommandError, Direction, Selection, Viewport, Zoom};
 use super::{EditIntent, SAMPLE, en, task_marker};
+use crate::surface::{Display, ViewState};
 use crate::{file_type::FileType, icon::Icon, tool::Tool};
 pub use clipboard::{ClipboardCommand, ClipboardReply, ClipboardRequest};
 pub use close::{CloseAnswer, CloseRequest};
@@ -43,6 +44,19 @@ pub use viewport::SourceBinding;
 
 pub struct Presenter(Model);
 
+// Only the bundled sample can show Note instead of a document surface.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PaneView {
+    SampleNote,
+    Surface(ViewState),
+}
+
+impl PaneView {
+    const SOURCE: Self = Self::Surface(ViewState {
+        active: Display::Text,
+    });
+}
+
 enum Model {
     Editor(Box<Editor>),
     Gallery(Gallery),
@@ -58,7 +72,10 @@ impl Intent {
     pub fn is_document(self) -> bool {
         matches!(
             self.0,
-            Action::New(_) | Action::Edit(..) | Action::Source(Some(_), _)
+            Action::New(_)
+                | Action::Edit(..)
+                | Action::View(Some(_), _)
+                | Action::SampleNote(Some(_))
         )
     }
 
@@ -72,7 +89,8 @@ impl Intent {
 enum Action {
     New((Snapshot, u64)),
     NewInspection(u64),
-    Source(Option<(Snapshot, u64)>, bool),
+    View(Option<(Snapshot, u64)>, Display),
+    SampleNote(Option<(Snapshot, u64)>),
     Edit(editor::EditTarget, EditIntent),
     Appearance(gallery_appearance::Change),
     ExampleTask,
@@ -222,8 +240,11 @@ impl Presenter {
             return false;
         }
         match action {
-            Action::Source(Some(target), source) => {
-                source != editor.pane.in_source() && target == editor.view_target()
+            Action::View(Some(target), Display::Text) => {
+                editor.pane.view != PaneView::SOURCE && target == editor.view_target()
+            }
+            Action::SampleNote(Some(target)) => {
+                editor.pane.view != PaneView::SampleNote && target == editor.view_target()
             }
             Action::Edit(target, edit) => editor.check_edit(target, edit).is_ok(),
             Action::New(target) => target == editor.view_target(),
@@ -266,10 +287,15 @@ impl Presenter {
 
     pub fn activate(&mut self, Intent(action): Intent) {
         match (&mut self.0, action) {
-            (Model::Editor(editor), Action::Source(Some(target), value))
+            (Model::Editor(editor), Action::View(Some(target), Display::Text))
                 if editor.close.is_none() && target == editor.view_target() =>
             {
-                editor.switch(value)
+                editor.switch(PaneView::SOURCE)
+            }
+            (Model::Editor(editor), Action::SampleNote(Some(target)))
+                if editor.close.is_none() && target == editor.view_target() =>
+            {
+                editor.switch(PaneView::SampleNote)
             }
             (Model::Editor(editor), Action::Edit(target, edit)) => {
                 let result = if editor.close.is_some() {
@@ -294,7 +320,7 @@ impl Presenter {
                 let sample_text = (!editor.session.source_only()).then(|| editor.session.text());
                 let available = sample_text.as_deref().is_some_and(editor::note_available);
                 let modes = if sample_text.is_some() {
-                    let mut controls = modes(editor.pane.in_source(), Some(editor.view_target()));
+                    let mut controls = modes(editor.pane.view, Some(editor.view_target()));
                     if !available {
                         controls[0].activation = None;
                     }
@@ -334,17 +360,17 @@ impl Presenter {
                     ),
                     modes,
                     undo: history("undo", Tool::Undo, HistoryCommand::Undo),
-                    content: if editor.pane.in_source() {
-                        Content::Source { redo, status }
-                    } else {
-                        Content::Note {
+                    content: match editor.pane.view {
+                        PaneView::SOURCE => Content::Source { redo, status },
+                        PaneView::SampleNote => Content::Note {
                             lines: lines(
                                 sample_text.as_deref().expect("Note requires a sample"),
                                 target,
                             ),
                             redo,
                             status,
-                        }
+                        },
+                        PaneView::Surface(_) => unreachable!("only text is offered by the editor"),
                     },
                 }
             }
@@ -376,19 +402,19 @@ fn lines(text: &str, target: editor::EditTarget) -> Vec<Line> {
         .collect()
 }
 
-fn modes(source: bool, target: Option<(Snapshot, u64)>) -> Vec<Control> {
+fn modes(view: PaneView, target: Option<(Snapshot, u64)>) -> Vec<Control> {
     vec![
         Control::new(
             "note",
             en::NOTE,
-            State::Selected(!source),
-            Some(Action::Source(target, false)),
+            State::Selected(view == PaneView::SampleNote),
+            Some(Action::SampleNote(target)),
         ),
         Control::new(
             "source",
             en::SOURCE,
-            State::Selected(source),
-            Some(Action::Source(target, true)),
+            State::Selected(view == PaneView::SOURCE),
+            Some(Action::View(target, Display::Text)),
         ),
     ]
 }

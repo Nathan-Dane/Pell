@@ -1,4 +1,4 @@
-use super::{Model, Presenter};
+use super::{Model, PaneView, Presenter};
 use crate::source::{Composition, Pane, Selection, Target};
 use crate::{EditIntent, SAMPLE, dispatch, en, sample_text};
 use pell_actions::{EDITABLE_LIMIT, EditOutcome, Rejection, Session, Snapshot};
@@ -42,6 +42,7 @@ pub(super) struct EditorSession {
 }
 
 pub(super) struct PaneState {
+    pub(super) view: PaneView,
     pub(super) source: Pane,
     pub(super) composition: Option<Mark>,
     // A queued selection needs the same freshness check as a replacement.
@@ -265,12 +266,17 @@ impl EditorSession {
 impl PaneState {
     fn new(session: &EditorSession) -> Self {
         let mut pane = Self {
+            view: if session.source_only() {
+                PaneView::SOURCE
+            } else {
+                PaneView::SampleNote
+            },
             source: Pane::new(&session.actions),
             active: None,
             composition: None,
             message: None,
         };
-        if session.source_only() {
+        if pane.view == PaneView::SOURCE {
             pane.refresh_target();
         }
         pane
@@ -288,16 +294,12 @@ impl PaneState {
             .observe_from(outcome, self.original_selection())?;
         if outcome.delta().is_some() {
             self.composition = None;
-            if self.in_source() {
+            if self.active.is_some() {
                 self.refresh_target();
             }
             self.message = None;
         }
         Ok(())
-    }
-
-    pub fn in_source(&self) -> bool {
-        self.active.is_some()
     }
 
     pub(super) fn refresh_target(&mut self) {
@@ -339,15 +341,16 @@ impl Editor {
         self.pane.active = None;
     }
 
-    pub fn switch(&mut self, source: bool) {
-        if self.session.source_only() || source == self.pane.in_source() {
+    pub fn switch(&mut self, view: PaneView) {
+        if self.session.source_only() || view == self.pane.view {
             return;
         }
-        if !source && !note_available(&self.session.text()) {
+        if view == PaneView::SampleNote && !note_available(&self.session.text()) {
             return;
         }
         self.retire_binding();
-        if source {
+        self.pane.view = view;
+        if view == PaneView::SOURCE {
             self.pane.refresh_target();
         }
         self.pane.message = None;
@@ -376,7 +379,9 @@ impl Editor {
             {
                 Err(Rejection::EmptyHistory)
             }
-            EditIntent::Toggle(_) if self.pane.in_source() => Err(Rejection::Stale),
+            EditIntent::Toggle(_) if self.pane.view != PaneView::SampleNote => {
+                Err(Rejection::Stale)
+            }
             _ => Ok(()),
         }
     }
@@ -397,8 +402,8 @@ impl Editor {
         self.pane
             .observe(&outcome)
             .expect("editor delivers each external edit in order");
-        if !self.pane.in_source() && !note_available(&self.session.text()) {
-            self.switch(true);
+        if self.pane.view == PaneView::SampleNote && !note_available(&self.session.text()) {
+            self.switch(PaneView::SOURCE);
         }
         Ok(outcome)
     }

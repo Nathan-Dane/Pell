@@ -257,7 +257,7 @@ impl Presenter {
         editor.close = editor
             .modified()
             .then(|| CloseRequest::new(snapshot, destination));
-        if editor.close.is_some() && editor.pane.in_source() {
+        if editor.close.is_some() && editor.pane.active.is_some() {
             editor.cancel_mark();
             editor.pane.refresh_target();
         }

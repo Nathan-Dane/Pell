@@ -9,7 +9,7 @@ pub(crate) mod patterns;
 pub(crate) mod review;
 pub mod tree;
 
-use super::{Action, Content, Control, Presentation, State, modes};
+use super::{Action, Content, Control, Display, PaneView, Presentation, State, modes};
 use crate::tool::Tool;
 
 pub struct Gallery {
@@ -40,7 +40,8 @@ impl Gallery {
     pub(super) fn activate(&mut self, action: Action) {
         let before = (self.source, self.done);
         match action {
-            Action::Source(None, value) => self.source = value,
+            Action::View(None, Display::Text) => self.source = true,
+            Action::SampleNote(None) => self.source = false,
             Action::Appearance(change) => self.appearance.activate(change),
             Action::ExampleTask => self.done = !self.done,
             Action::DiscardExample(generation) if self.discard_generation() == Some(generation) => {
@@ -65,7 +66,14 @@ impl Gallery {
             status_is_refusal: false,
             near_limit: false,
             notice: None,
-            modes: modes(self.source, None),
+            modes: modes(
+                if self.source {
+                    PaneView::SOURCE
+                } else {
+                    PaneView::SampleNote
+                },
+                None,
+            ),
             undo: Control::tool("undo", Tool::Undo, None),
             content: Content::Gallery {
                 title: en::CONTROLS,

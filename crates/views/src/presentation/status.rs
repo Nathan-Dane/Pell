@@ -1,4 +1,4 @@
-use super::{Model, Presenter, Snapshot};
+use super::{Model, PaneView, Presenter, Snapshot};
 use crate::en::status as labels;
 use pell_actions::{Delta, Session, TextSnapshot};
 use std::ops::Range;
@@ -194,7 +194,7 @@ impl Presenter {
             }
         });
         let range = editor.pane.original_selection().range();
-        let selection = if !editor.pane.in_source() || range.is_empty() {
+        let selection = if editor.pane.view != PaneView::SOURCE || range.is_empty() {
             None
         } else if range == full {
             Some(cached.document)

@@ -183,11 +183,10 @@ fn pending_close_requires_a_receipt_for_its_exact_decision_and_revision() {
     let picker = Picker::start(2, Document(&p), true).expect("picker before edit");
     let old = job(3, Document(&p), true, "before-edit.txt").execute(FILES);
     type_text(&mut p, "d");
-    assert!(
-        picker
-            .picked(2, Document(&p), Ok::<_, ()>(Some("late.txt".into())))
-            .is_none()
-    );
+    assert!(matches!(
+        picker.picked(2, Document(&p), Ok::<_, ()>(Some("late.txt".into()))),
+        Some(Err(FileError::Stale))
+    ));
 
     assert!(receipt(old, 3, "before-edit.txt", &p).record(&mut p));
     assert!(p.file_identity().expect("saved identity").modified);
@@ -200,11 +199,10 @@ fn pending_close_requires_a_receipt_for_its_exact_decision_and_revision() {
         panic!("dirty Close");
     };
     let request = close.request();
-    assert!(
-        picker
-            .picked(4, Document(&p), Ok::<_, ()>(Some("late.txt".into())))
-            .is_none()
-    );
+    assert!(matches!(
+        picker.picked(4, Document(&p), Ok::<_, ()>(Some("late.txt".into()))),
+        Some(Err(FileError::Stale))
+    ));
 
     let stale = receipt(stale, 5, "from-new.txt", &p);
     let Transition::Confirm(close) = close.written(&mut p, stale) else {

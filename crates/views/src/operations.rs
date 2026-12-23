@@ -2,8 +2,8 @@
 use crate::presentation::{
     CloseAnswer, CloseRequest, Inspection, Intent, Presenter, ReadError, Rejection,
     files::{
-        CheckedFiles, DiskVersion, Draft, DraftTarget, Files, OpenTarget, Opened, WriteLease,
-        labels,
+        CheckedFiles, DiskConflict, DiskVersion, Draft, DraftTarget, Files, OpenTarget, Opened,
+        WriteLease, labels,
     },
 };
 use crate::tool::Tool;
@@ -211,6 +211,17 @@ impl<'a> FileSource<'a> {
         FileTarget { scope, origin }
     }
 
+    /// The save to offer while a close or replacement waits for an answer. A
+    /// known disk warning does not withhold Save, because the original may be
+    /// back. The write checks it again and refuses a changed file.
+    pub fn leave_save(self, request: CloseRequest) -> Option<FileCommand> {
+        let scope = FileScope::Confirmation(request);
+        let target = self.target(scope);
+        [FileCommand::Save, FileCommand::SaveAs]
+            .into_iter()
+            .find(|&command| target.allows(command, self, scope))
+    }
+
     fn document(self) -> Option<&'a Presenter> {
         match self {
             Self::Document(p) => Some(p),
@@ -260,6 +271,20 @@ enum Operation {
     Create(DraftTarget),
 }
 
+impl Operation {
+    /// Whether the same document or read-only view is still in front. It may
+    /// have been edited, saved or paged since.
+    fn began_in(&self, current: FileSource<'_>) -> bool {
+        match self {
+            Self::Create(target) | Self::Read(ReadSource::Document(target)) => {
+                current.document().is_some_and(|p| p.owns_target(target))
+            }
+            Self::Read(ReadSource::Page(_)) => matches!(current, FileSource::Inspection(_)),
+            Self::Read(ReadSource::Empty) => matches!(current, FileSource::Empty),
+        }
+    }
+}
+
 pub struct Picker {
     id: u64,
     operation: Operation,
@@ -304,12 +329,31 @@ enum DeliveryOutcome {
     Review(FileReview),
 }
 
+/// What a comparison found at the destination.
+enum Found {
+    Text(DiskVersion),
+    Missing,
+    /// Something is there, but its text cannot be shown.
+    Unreadable,
+}
+
+impl Found {
+    fn probe(checked: CheckedFiles, path: &Path) -> std::io::Result<Self> {
+        match checked.probe(path) {
+            Ok(version) => Ok(Self::Text(version)),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(Self::Missing),
+            Err(error) if error.kind() == ErrorKind::InvalidData => Ok(Self::Unreadable),
+            Err(error) => Err(error),
+        }
+    }
+}
+
 /// Captured comparison shown before a checked replace or after a conflict.
 pub struct FileReview {
     kind: FileKind,
     path: PathBuf,
     draft: Draft,
-    disk: Option<DiskVersion>,
+    disk: Found,
     expected: Option<DiskVersion>,
     bound_conflict: bool,
     lease: Option<WriteLease>,
@@ -323,9 +367,24 @@ impl FileReview {
     fn error(&self) -> FileError {
         if self.can_replace() {
             FileError::Exists
+        } else if self.is_missing() {
+            FileError::Missing
         } else {
             FileError::Conflict
         }
+    }
+
+    /// Nothing was at the destination, so there is no file to compare.
+    pub fn is_missing(&self) -> bool {
+        matches!(self.disk, Found::Missing)
+    }
+
+    fn bound_conflict(&self) -> Option<DiskConflict> {
+        self.bound_conflict.then_some(if self.is_missing() {
+            DiskConflict::Missing
+        } else {
+            DiskConflict::Changed
+        })
     }
 
     pub fn path(&self) -> &Path {
@@ -333,7 +392,10 @@ impl FileReview {
     }
 
     pub fn disk(&self) -> Option<&str> {
-        self.disk.as_ref().map(DiskVersion::text)
+        match &self.disk {
+            Found::Text(version) => Some(version.text()),
+            Found::Missing | Found::Unreadable => None,
+        }
     }
 
     pub fn proposed(&self) -> &str {
@@ -344,7 +406,7 @@ impl FileReview {
 enum WriteResult {
     Saved(Option<DiskVersion>),
     Review {
-        disk: Option<DiskVersion>,
+        disk: Found,
         expected: Option<DiskVersion>,
         bound_conflict: bool,
     },
@@ -354,7 +416,7 @@ enum WriteResult {
 impl WriteResult {
     fn conflict(checked: CheckedFiles, path: &Path, bound_conflict: bool) -> Self {
         Self::Review {
-            disk: checked.probe(path).ok(),
+            disk: Found::probe(checked, path).unwrap_or(Found::Unreadable),
             expected: None,
             bound_conflict,
         }
@@ -400,6 +462,17 @@ pub enum FileError {
     Write,
     Exists,
     Conflict,
+    /// The compared or bound file is no longer at its path.
+    Missing,
+    /// Something is at a new destination, but it cannot be compared.
+    Unreadable,
+    /// The destination is a link, a folder or another item Pell never replaces.
+    UnsupportedTarget,
+    /// The destination is this tab's own file under another name.
+    OwnMoved,
+    OpenElsewhere,
+    /// Another tab could already have the destination.
+    Unverified,
     Invalid,
     Stale,
 }
@@ -433,6 +506,12 @@ impl FileError {
             Self::Write => labels::WRITE,
             Self::Exists => labels::EXISTS,
             Self::Conflict => labels::CONFLICT,
+            Self::Missing => labels::MISSING,
+            Self::Unreadable => labels::UNREADABLE,
+            Self::UnsupportedTarget => labels::UNSUPPORTED_TARGET,
+            Self::OwnMoved => labels::OWN_MOVED,
+            Self::OpenElsewhere => labels::OPEN_ELSEWHERE,
+            Self::Unverified => labels::UNVERIFIED,
             Self::Invalid => labels::INVALID,
             Self::Stale => labels::STALE,
         }
@@ -460,7 +539,8 @@ impl Picker {
         Some(Self { id, operation })
     }
 
-    /// Cancellation and superseded pickers leave the restored window alone.
+    /// Cancellation and superseded pickers leave the restored window alone. A
+    /// file chosen after the same document changed must be chosen again.
     pub fn picked<E>(
         self,
         current_id: u64,
@@ -475,7 +555,10 @@ impl Picker {
             Operation::Create(target) if current.document()?.accepts_target(target) => {
                 FileError::Write
             }
-            _ => return None,
+            operation => {
+                let lost = matches!(selected, Ok(Some(_))) && operation.began_in(current);
+                return lost.then_some(Err(FileError::Stale));
+            }
         };
         let path = match selected {
             Ok(path) => path?,
@@ -567,7 +650,10 @@ fn composition_started_after_picker_creation_blocks_save_as_and_open_delivery() 
     p.mark_source(&p.source_input().expect("input"), None, "日", None)
         .expect("preedit");
     let current = FileSource::Document(&p);
-    assert!(save.picked(1, current, selected()).is_none());
+    assert!(matches!(
+        save.picked(1, current, selected()),
+        Some(Err(FileError::Stale))
+    ));
     assert!(matches!(
         delivery.finish(2, Some(Path::new("note")), current),
         Some(Err(FileError::Stale))
@@ -617,11 +703,10 @@ fn checked_writes_only_materialize_the_draft_for_review() {
     deliver(&mut flow, &mut p, create);
     // Recording the save retires the baseline without changing the revision.
     let selected = Ok::<_, ()>(Some("other".into()));
-    assert!(
-        stale
-            .picked(1, FileSource::Document(&p), selected)
-            .is_none()
-    );
+    assert!(matches!(
+        stale.picked(1, FileSource::Document(&p), selected),
+        Some(Err(FileError::Stale))
+    ));
     assert_eq!(DRAFT_CAPTURES.get(), 1);
     let replace = flow
         .start_save(FileSource::Document(&p))
@@ -663,11 +748,10 @@ fn checked_writes_only_materialize_the_draft_for_review() {
     assert_eq!(flow.review().expect("comparison").proposed(), "draft");
     assert!(p.disk_warning().is_some());
     let current = FileSource::Document(&p);
-    assert!(
-        save_as
-            .picked(3, current, Ok::<_, ()>(Some("copy".into())))
-            .is_none()
-    );
+    assert!(matches!(
+        save_as.picked(3, current, Ok::<_, ()>(Some("copy".into()))),
+        Some(Err(FileError::Stale))
+    ));
     assert!(matches!(
         activation.finish_for_lifecycle(4, Some(Path::new("other")), current),
         Some(Err(FileError::Stale))
@@ -710,6 +794,7 @@ fn review_text_and_a_different_capture_cannot_prove_a_checked_write() {
 fn resolve_open(
     checked: CheckedFiles,
     selected: &Path,
+    active: Option<OpenId>,
     tabs: &[(OpenId, OpenTarget)],
     write: Option<&WriteJob>,
 ) -> Result<Option<OpenId>, FileError> {
@@ -723,8 +808,11 @@ fn resolve_open(
     Resolution::new(selected, tabs, intent)
         .execute(checked)
         .map_err(|error| match error {
-            ResolveError::Write => FileError::Write,
-            ResolveError::Exists => FileError::Exists,
+            ResolveError::Unverified => FileError::Unverified,
+            ResolveError::Target(ErrorKind::Unsupported) => FileError::UnsupportedTarget,
+            ResolveError::Target(kind) => FileError::write(kind),
+            ResolveError::Held(id) if Some(id) == active => FileError::OwnMoved,
+            ResolveError::Held(_) | ResolveError::Competing => FileError::OpenElsewhere,
             ResolveError::Ambiguous => FileError::Ambiguous,
         })
 }
@@ -740,7 +828,7 @@ fn read(
     tabs: &[(OpenId, OpenTarget)],
     loaded: Option<Opened>,
 ) -> Result<ReadOutcome, FileError> {
-    if let Some(id) = resolve_open(files.checked, path, tabs, None)? {
+    if let Some(id) = resolve_open(files.checked, path, None, tabs, None)? {
         return Ok(ReadOutcome::Activate(id));
     }
     if let Some(item) = loaded {
@@ -793,11 +881,12 @@ impl FileJob {
                 Completed::Read(source, read(files, &self.path, tabs, None))
             }
             JobOperation::Write(mut job) => {
-                let existing = resolve_open(files.checked, &self.path, tabs, Some(&job));
+                let existing =
+                    resolve_open(files.checked, &self.path, Some(active), tabs, Some(&job));
                 let lease = job.draft.try_write();
                 let result = match existing {
                     Err(error) => WriteResult::Failed(error),
-                    Ok(Some(id)) if id != active => WriteResult::Failed(FileError::Exists),
+                    Ok(Some(id)) if id != active => WriteResult::Failed(FileError::OpenElsewhere),
                     _ if lease.is_some() => job.execute(files, &self.path),
                     _ => WriteResult::Failed(FileError::Stale),
                 };
@@ -832,14 +921,19 @@ impl WriteJob {
         if bound && self.draft.version().is_none() {
             return Failed(FileError::Write);
         }
-        let disk = match checked.probe(path) {
-            Ok(disk) => disk,
-            Err(error) if error.kind() == ErrorKind::NotFound => {
+        let disk = match Found::probe(checked, path) {
+            Ok(Found::Text(disk)) => disk,
+            // The draft is not at fault, and nothing here can be compared.
+            Ok(Found::Unreadable) if !bound => return Failed(FileError::Unreadable),
+            Ok(disk) => {
                 return Review {
-                    disk: None,
+                    disk,
                     expected: None,
                     bound_conflict: bound,
                 };
+            }
+            Err(error) if error.kind() == ErrorKind::Unsupported => {
+                return Failed(FileError::UnsupportedTarget);
             }
             Err(error) => return Failed(FileError::write(error.kind())),
         };
@@ -848,14 +942,14 @@ impl WriteJob {
         let expected = if bound {
             self.draft
                 .version()
-                .filter(|prior| !self.draft.disk_changed && prior.text() == disk.text())
+                .filter(|prior| self.draft.disk_conflict.is_none() && prior.text() == disk.text())
                 .cloned()
         } else {
             Some(disk.clone())
         };
         Review {
             bound_conflict: bound && expected.is_none(),
-            disk: Some(disk),
+            disk: Found::Text(disk),
             expected,
         }
     }
@@ -881,9 +975,8 @@ impl WriteJob {
             }
         };
         if let Some(expected) = &self.replace {
-            if bound && self.draft.disk_changed {
-                return self.review(checked, path, bound);
-            }
+            // After a conflict, this is still the version last saved here. It
+            // succeeds only if that exact file is back.
             if bound
                 && self
                     .draft
@@ -902,7 +995,18 @@ impl WriteJob {
             return WriteResult::written(result, &mut self.draft);
         }
         if bound {
-            return self.review(checked, path, bound);
+            let review = self.review(checked, path, bound);
+            // Save As may create a missing file again. Creation never replaces
+            // a file that has appeared since.
+            if !matches!(
+                review,
+                WriteResult::Review {
+                    disk: Found::Missing,
+                    ..
+                }
+            ) {
+                return review;
+            }
         }
         match checked.publish(path, None, self.draft.parts()).execute() {
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {
@@ -995,7 +1099,7 @@ impl FileDelivery {
                         lease,
                     }))
                 }
-                WriteResult::Failed(error) if current.accepts(&job.draft) => Err(error),
+                WriteResult::Failed(error) if current.owns(&job.draft) => Err(error),
                 _ => Err(FileError::Stale),
             },
             _ => Err(FileError::Stale),

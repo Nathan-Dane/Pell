@@ -219,8 +219,8 @@ impl FileLifecycle {
         let kind = picker.kind();
         match picker.picked(self.generation, source, selected) {
             Some(Ok(job)) => Some(PickerCompletion::Job(self.start_job(job, kind))),
-            Some(Err(error @ (FileError::Busy | FileError::Unavailable))) => {
-                self.restore_review(source, Some(error));
+            Some(Err(error @ (FileError::Busy | FileError::Unavailable | FileError::Stale))) => {
+                self.restore_review(source, Some((kind, error)));
                 Some(PickerCompletion::Failed)
             }
             Some(Err(error)) => {
@@ -239,7 +239,7 @@ impl FileLifecycle {
         }
     }
 
-    fn restore_review(&mut self, source: FileSource<'_>, failure: Option<FileError>) {
+    fn restore_review(&mut self, source: FileSource<'_>, failure: Option<(FileKind, FileError)>) {
         self.generation = next_generation();
         self.phase = match &self.review {
             Some(review)
@@ -249,14 +249,14 @@ impl FileLifecycle {
                 FilePhase::Failed {
                     kind: review.kind,
                     path: Some(review.path.clone()),
-                    error: failure.unwrap_or_else(|| review.error()),
+                    error: failure.map_or_else(|| review.error(), |(_, error)| error),
                 }
             }
             _ => {
                 self.review = None;
                 match failure {
-                    Some(error) => FilePhase::Failed {
-                        kind: FileKind::SaveAs,
+                    Some((kind, error)) => FilePhase::Failed {
+                        kind,
                         path: None,
                         error,
                     },
@@ -318,10 +318,10 @@ impl FileLifecycle {
             }
             Ok(DeliveryOutcome::Review(mut review)) => {
                 let error = review.error();
-                if review.bound_conflict
+                if let Some(conflict) = review.bound_conflict()
                     && let Some(presenter) = presenter
                 {
-                    presenter.note_disk_conflict(&review.draft);
+                    presenter.note_disk_conflict(&review.draft, conflict);
                 }
                 drop(review.lease.take());
                 self.review = Some(review);

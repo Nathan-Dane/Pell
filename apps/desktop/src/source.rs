@@ -20,16 +20,416 @@ pub fn inspect(path: PathBuf) -> Inspection {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pell_actions::{EDITABLE_LIMIT, Session, files::CheckedFiles};
-    use pell_views::presentation::SourceSpan;
+    use pell_actions::{
+        EDITABLE_LIMIT, OpenId, Session,
+        browse::{BrowseFiles, FolderBatch, PinnedFile},
+        files::{CheckedFiles, HeldOwner},
+    };
+    use pell_views::{
+        operations::{
+            Continuation, Decision, FileCommand, FileCompletion, FileError, FileKind,
+            FileLifecycle, FilePhase, FileSource, OpenResult, PickerCompletion, Transition,
+        },
+        presentation::{Presenter, SourceCommand, SourceSpan, files::Opened},
+        window::{Screen, WindowSessions},
+    };
     use std::{
         fs,
         io::{self, Write},
+        path::Path,
     };
+
+    /// A folder that removes itself, so no test needs another dependency.
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(name: &str) -> io::Result<Self> {
+            let path = std::env::temp_dir()
+                .canonicalize()?
+                .join(format!("pell-{name}-{}", std::process::id()));
+            fs::create_dir(&path)?;
+            Ok(Self(path))
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const NOTE: &str = "\u{feff}港\r\n🌱\re\u{301}\n";
+
+    fn edit(p: &mut Presenter, command: SourceCommand) {
+        p.source_command(&p.source_input().expect("source"), command)
+            .expect("edit");
+    }
+
+    fn save_as(flow: &mut FileLifecycle, p: &mut Presenter, path: &Path) -> FileCompletion {
+        flow.open_menu();
+        let picker = flow
+            .start_picker(FileKind::SaveAs, FileSource::Document(p))
+            .expect("Save As");
+        let Some(PickerCompletion::Job(job)) = flow.picked(
+            picker,
+            FileSource::Document(p),
+            Ok::<_, ()>(Some(path.to_owned())),
+        ) else {
+            panic!("chosen destination")
+        };
+        flow.deliver_document(job.execute(files()), p)
+            .expect("matching delivery")
+    }
+
+    fn save(flow: &mut FileLifecycle, p: &mut Presenter) -> FileCompletion {
+        flow.open_menu();
+        let job = flow.start_save(FileSource::Document(p)).expect("save");
+        flow.deliver_document(job.execute(files()), p)
+            .expect("matching delivery")
+    }
+
+    fn failure(flow: &FileLifecycle) -> Option<FileError> {
+        match flow.phase() {
+            FilePhase::Failed { error, .. } => Some(*error),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn save_as_leaves_a_file_it_cannot_compare_alone() -> io::Result<()> {
+        let folder = Folder::new("incomparable")?;
+        let path = folder.0.join("note");
+        let mut p = Presenter::untitled();
+        edit(&mut p, SourceCommand::Newline);
+        let draft = p.draft().expect("draft").text().to_owned();
+        let mut flow = FileLifecycle::default();
+        for bytes in [
+            b"\xff".to_vec(),
+            b"a\0b".to_vec(),
+            vec![b'a'; EDITABLE_LIMIT + 1],
+        ] {
+            fs::write(&path, &bytes)?;
+            assert!(matches!(
+                save_as(&mut flow, &mut p, &path),
+                FileCompletion::Failed
+            ));
+            assert_eq!(failure(&flow), Some(FileError::Unreadable));
+            assert!(flow.review().is_none());
+            assert!(p.destination().is_none());
+            assert_eq!(p.draft().expect("kept").text(), draft);
+            assert_eq!(fs::read(&path)?, bytes);
+        }
+        assert_eq!(folder.0.read_dir()?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_moved_original_saves_again_once_it_is_back_or_created_again() -> io::Result<()> {
+        for restore in [false, true] {
+            let folder = Folder::new("moved")?;
+            let path = folder.0.join("note");
+            let moved = folder.0.join("moved");
+            fs::write(&path, NOTE)?;
+            let Some(Opened::Editable(mut p)) = files().open(path.clone()) else {
+                panic!("expected editable file")
+            };
+            edit(&mut p, SourceCommand::Newline);
+            let draft = p.draft().expect("draft").text().to_owned();
+            let mut flow = FileLifecycle::default();
+            fs::rename(&path, &moved)?;
+            assert!(matches!(save(&mut flow, &mut p), FileCompletion::Failed));
+            assert_eq!(failure(&flow), Some(FileError::Missing));
+            assert!(p.disk_warning().is_some());
+            assert!(!path.exists());
+            // The moved file is still this tab's own, but not its destination.
+            assert_eq!(fs::read(&moved)?, NOTE.as_bytes());
+
+            let saved = if restore {
+                fs::rename(&moved, &path)?;
+                save(&mut flow, &mut p)
+            } else {
+                save_as(&mut flow, &mut p, &path)
+            };
+            assert!(matches!(saved, FileCompletion::Saved));
+            assert!(p.disk_warning().is_none());
+            assert_eq!(p.destination(), Some(path.as_path()));
+            assert_eq!(fs::read_to_string(&path)?, draft);
+            if !restore {
+                assert_eq!(fs::read(&moved)?, NOTE.as_bytes());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn closing_can_save_an_original_that_was_moved_back() -> io::Result<()> {
+        let folder = Folder::new("closing")?;
+        let path = folder.0.join("note");
+        let moved = folder.0.join("moved");
+        fs::write(&path, NOTE)?;
+        let Some(Opened::Editable(mut p)) = files().open(path.clone()) else {
+            panic!("expected editable file")
+        };
+        edit(&mut p, SourceCommand::Newline);
+        let draft = p.draft().expect("draft").text().to_owned();
+        let mut flow = FileLifecycle::default();
+        fs::rename(&path, &moved)?;
+        assert!(matches!(save(&mut flow, &mut p), FileCompletion::Failed));
+        assert_eq!(failure(&flow), Some(FileError::Missing));
+        flow.dismiss();
+        let Transition::Confirm(decision) = Decision::start(&mut p, Continuation::Close) else {
+            panic!("unsaved edits")
+        };
+        let offered = FileSource::Document(&p).leave_save(decision.request());
+        assert_eq!(offered, Some(FileCommand::Save));
+        flow.set_decision(decision);
+        fs::rename(&moved, &path)?;
+        assert!(matches!(
+            save(&mut flow, &mut p),
+            FileCompletion::Proceed(Continuation::Close)
+        ));
+        assert_eq!(fs::read_to_string(&path)?, draft);
+        Ok(())
+    }
+
+    #[test]
+    fn a_target_that_cannot_be_replaced_is_not_blamed_on_open_tabs() -> io::Result<()> {
+        let folder = Folder::new("targets")?;
+        let path = folder.0.join("note");
+        let other = folder.0.join("other");
+        fs::write(&path, NOTE)?;
+        fs::write(&other, "kept")?;
+        let Some(Opened::Editable(mut p)) = files().open(path.clone()) else {
+            panic!("expected editable file")
+        };
+        edit(&mut p, SourceCommand::Newline);
+        let id = OpenId::new();
+        let tab = |p: &Presenter| p.file_details()?.open_target();
+        let tabs = [(id, tab(&p).expect("saved note"))];
+        let choose = |p: &mut Presenter, tabs: &[_], path: &Path| {
+            let mut flow = FileLifecycle::default();
+            flow.open_menu();
+            let source = FileSource::Document(p);
+            let picker = flow.start_picker(FileKind::SaveAs, source).expect("picker");
+            let Some(PickerCompletion::Job(job)) =
+                flow.picked(picker, source, Ok::<_, ()>(Some(path.to_owned())))
+            else {
+                panic!("chosen destination")
+            };
+            let delivery = job.execute_with_tabs(files(), id, tabs);
+            assert!(matches!(
+                flow.deliver_document(delivery, p),
+                Some(FileCompletion::Failed)
+            ));
+            assert!(flow.review().is_none());
+            failure(&flow)
+        };
+
+        let directory = folder.0.join("directory");
+        fs::create_dir(&directory)?;
+        #[cfg(unix)]
+        let links = {
+            use std::os::unix::fs::symlink;
+            let [link, dangling] = ["link", "dangling"].map(|name| folder.0.join(name));
+            symlink(&other, &link)?;
+            symlink(folder.0.join("absent"), &dangling)?;
+            vec![link, dangling]
+        };
+        #[cfg(not(unix))]
+        let links: Vec<PathBuf> = Vec::new();
+        let mut untitled = Presenter::untitled();
+        edit(&mut untitled, SourceCommand::Newline);
+        for target in links.iter().chain([&directory]) {
+            let refused = Some(FileError::UnsupportedTarget);
+            assert_eq!(choose(&mut p, &tabs, target), refused);
+            // The reason does not depend on what else is open.
+            assert_eq!(choose(&mut untitled, &[], target), refused);
+        }
+        // A place Pell does not write to is a fault of the location instead.
+        let relative = choose(&mut p, &tabs, Path::new("relative"));
+        assert_eq!(relative, Some(FileError::Write));
+        #[cfg(unix)]
+        {
+            assert!(links.iter().all(|link| link.is_symlink()));
+            assert!(!folder.0.join("absent").exists());
+            // Here the choice is ordinary, and another tab's path is in doubt.
+            let elsewhere = folder.0.join("elsewhere");
+            fs::write(&elsewhere, NOTE)?;
+            let Some(Opened::Editable(peer)) = files().open(elsewhere.clone()) else {
+                panic!("expected editable file")
+            };
+            let peers = [(OpenId::new(), tab(&peer).expect("saved peer"))];
+            fs::remove_file(&elsewhere)?;
+            std::os::unix::fs::symlink(&path, &elsewhere)?;
+            let unverified = choose(&mut untitled, &peers, &other);
+            assert_eq!(unverified, Some(FileError::Unverified));
+        }
+        assert_eq!(fs::read(&path)?, NOTE.as_bytes());
+        assert_eq!(fs::read(&other)?, b"kept");
+        assert!(p.disk_warning().is_none());
+        Ok(())
+    }
+
+    fn open_path(w: &mut WindowSessions, path: &Path) -> OpenResult {
+        let mut flow = FileLifecycle::default();
+        flow.open_menu();
+        let source = w.file_source();
+        let picker = flow.start_picker(FileKind::Open, source).expect("Open");
+        let Some(PickerCompletion::Job(job)) =
+            flow.picked(picker, source, Ok::<_, ()>(Some(path.to_owned())))
+        else {
+            panic!("chosen file")
+        };
+        let work = w.start_open(&mut flow, job).expect("room to open");
+        w.finish_open(work.execute(files()))
+    }
+
+    fn opened_by(w: &mut WindowSessions, path: &Path) -> Option<OpenId> {
+        match open_path(w, path) {
+            OpenResult::Activate(id, _) => Some(id),
+            _ => None,
+        }
+    }
+
+    fn pin(folder: &Path, name: &str) -> PinnedFile {
+        let root = BrowseFiles::Native
+            .open(folder.to_owned())
+            .expect("picked folder");
+        let FolderBatch::Complete(entries) =
+            root.folder().list().expect("listing").next_batch(|| false)
+        else {
+            panic!("a small folder completes in one batch")
+        };
+        let entry = entries.iter().find(|entry| entry.name() == name);
+        let file = entry.expect("listed entry").file().expect("listed file");
+        file.open().expect("pinned file")
+    }
+
+    fn owner(w: &WindowSessions, pin: &PinnedFile) -> HeldOwner {
+        let targets: Vec<_> = w
+            .items()
+            .filter_map(|(id, screen)| Some((id, screen.details()?.open_target()?)))
+            .collect();
+        let held = targets
+            .iter()
+            .filter_map(|(id, target)| Some((*id, target.held()?)));
+        HeldOwner::find(pin, held)
+    }
+
+    fn editor(w: &mut WindowSessions) -> &mut Presenter {
+        let Some(Screen::Example(p)) = w.active_mut() else {
+            panic!("an open note")
+        };
+        p
+    }
+
+    #[test]
+    fn every_route_to_an_open_file_reaches_its_one_history() -> io::Result<()> {
+        let folder = Folder::new("routes")?;
+        let notes = folder.0.join("notes");
+        fs::create_dir(&notes)?;
+        let path = notes.join("note");
+        fs::write(&path, NOTE)?;
+        let Some(Opened::Editable(p)) = files().open(path.clone()) else {
+            panic!("expected editable file")
+        };
+        let mut w = WindowSessions::new(Screen::Example(p));
+        let id = w.active_id().expect("the open note");
+        edit(editor(&mut w), SourceCommand::Newline);
+        let draft = editor(&mut w).draft().expect("draft").text().to_owned();
+
+        assert_eq!(opened_by(&mut w, &path), Some(id));
+        assert_eq!(owner(&w, &pin(&notes, "note")), HeldOwner::One(id));
+        let hard = folder.0.join("hard");
+        fs::hard_link(&path, &hard)?;
+        assert_eq!(opened_by(&mut w, &hard), Some(id));
+        assert_eq!(owner(&w, &pin(&folder.0, "hard")), HeldOwner::One(id));
+        fs::remove_file(&hard)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(&path, folder.0.join("link"))?;
+            symlink(&notes, folder.0.join("linked"))?;
+            assert_eq!(opened_by(&mut w, &folder.0.join("link")), Some(id));
+            assert_eq!(opened_by(&mut w, &folder.0.join("linked/note")), Some(id));
+        }
+
+        // The open file is renamed, and an identical file takes its name.
+        let moved = notes.join("moved");
+        fs::rename(&path, &moved)?;
+        fs::write(&path, NOTE)?;
+        assert_eq!(opened_by(&mut w, &moved), Some(id));
+        assert_eq!(owner(&w, &pin(&notes, "moved")), HeldOwner::One(id));
+        assert_eq!(owner(&w, &pin(&notes, "note")), HeldOwner::Unmatched);
+
+        // No route added a tab, touched the draft or its history, or wrote.
+        assert_eq!(w.count(), 1);
+        assert_eq!(editor(&mut w).draft().expect("draft").text(), draft);
+        edit(editor(&mut w), SourceCommand::Undo);
+        assert_eq!(editor(&mut w).draft().expect("draft").text(), NOTE);
+        assert!(!editor(&mut w).file_identity().expect("note").modified);
+        for file in [&path, &moved] {
+            assert_eq!(fs::read(file)?, NOTE.as_bytes());
+        }
+        // The replacement never receives the draft.
+        edit(editor(&mut w), SourceCommand::Redo);
+        let mut flow = FileLifecycle::default();
+        assert!(matches!(
+            save(&mut flow, editor(&mut w)),
+            FileCompletion::Failed
+        ));
+        assert_eq!(fs::read(&path)?, NOTE.as_bytes());
+        Ok(())
+    }
+
+    /// Find the open session for a listed file, or open the file at its path. The
+    /// desktop does not open files from Files yet, so this covers ownership only.
+    fn open_listed(w: &mut WindowSessions, folder: &Path, name: &str) -> OpenId {
+        let pinned = pin(folder, name);
+        match owner(w, &pinned) {
+            HeldOwner::One(id) => id,
+            HeldOwner::Unmatched => match open_path(w, pinned.label()) {
+                OpenResult::Opened(opened, _) => w.add(opened.into()),
+                _ => panic!("a file that is not open yet"),
+            },
+            other => panic!("uncertain owner: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_listed_file_and_its_path_share_one_session_and_baseline() -> io::Result<()> {
+        let folder = Folder::new("listed")?;
+        let path = folder.0.join("note");
+        fs::write(&path, NOTE)?;
+        let mut w = WindowSessions::new(Screen::Example(Presenter::untitled()));
+        let id = open_listed(&mut w, &folder.0, "note");
+        assert!(w.activate(id));
+        edit(editor(&mut w), SourceCommand::Newline);
+        assert_eq!(opened_by(&mut w, &path), Some(id));
+        edit(editor(&mut w), SourceCommand::Newline);
+        edit(editor(&mut w), SourceCommand::Undo);
+        let draft = editor(&mut w).draft().expect("draft").text().to_owned();
+        assert_ne!(draft, NOTE);
+
+        let mut flow = FileLifecycle::default();
+        assert!(matches!(
+            save(&mut flow, editor(&mut w)),
+            FileCompletion::Saved
+        ));
+        assert_eq!(fs::read_to_string(&path)?, draft);
+        // The save published a new file object. Both routes find the new baseline.
+        assert_eq!(open_listed(&mut w, &folder.0, "note"), id);
+        assert_eq!(opened_by(&mut w, &path), Some(id));
+        assert_eq!(w.count(), 2);
+        assert!(!editor(&mut w).file_identity().expect("note").modified);
+        edit(editor(&mut w), SourceCommand::Undo);
+        assert_eq!(editor(&mut w).draft().expect("draft").text(), NOTE);
+        assert_eq!(fs::read_to_string(&path)?, draft);
+        Ok(())
+    }
 
     #[test]
     fn picker_round_trip_and_failed_replacement() -> io::Result<()> {
-        use pell_views::presentation::files::Opened;
         let files = files();
         let path = std::env::temp_dir()
             .canonicalize()?
@@ -74,10 +474,6 @@ mod tests {
     #[test]
     fn checked_save_records_only_the_written_revision_and_refuses_external_edits() -> io::Result<()>
     {
-        use pell_views::operations::{FileCompletion, FileLifecycle, FileSource};
-        use pell_views::presentation::SourceCommand;
-        use pell_views::presentation::files::Opened;
-
         let files = files();
         let path = std::env::temp_dir()
             .canonicalize()?
@@ -138,10 +534,7 @@ mod tests {
 
     #[test]
     fn save_as_requires_a_fresh_choice_for_each_occupied_version() -> io::Result<()> {
-        use pell_views::operations::{
-            FileCompletion, FileKind, FileLifecycle, FileSource::Document, PickerCompletion,
-        };
-        use pell_views::presentation::{Presenter, SourceCommand};
+        use pell_views::operations::FileSource::Document;
 
         let files = files();
         let path = std::env::temp_dir()
@@ -295,7 +688,7 @@ mod tests {
 
     #[test]
     fn offer_uses_the_inspected_bytes_and_never_writes_back() -> io::Result<()> {
-        use pell_views::presentation::{CloseAnswer, SourceCommand};
+        use pell_views::presentation::CloseAnswer;
         let path = std::env::temp_dir().join(format!("pell-copy-{}", std::process::id()));
         let original = "\u{feff}Orø\r\n🌱\re\u{301}\n日本";
         fs::File::create_new(&path)?.write_all(original.as_bytes())?;

@@ -164,6 +164,17 @@ fn select(flow: &mut FileLifecycle, p: &Presenter, path: &str) -> FileJob {
     job
 }
 
+fn failure(flow: &FileLifecycle) -> Option<FileError> {
+    match flow.phase() {
+        FilePhase::Failed { error, .. } => Some(*error),
+        _ => None,
+    }
+}
+
+fn on_disk(path: &str) -> Option<String> {
+    DISK.with_borrow(|disk| Some(disk.files.get(Path::new(path))?.1.clone()))
+}
+
 fn finish(flow: &mut FileLifecycle, p: &mut Presenter, job: FileJob) -> FileCompletion {
     flow.deliver_document(job.execute(FILES), p)
         .expect("matching delivery")
@@ -491,14 +502,10 @@ fn confirmation_is_version_bound_and_cancel_restores_the_comparison() {
         finish(&mut flow, &mut p, replace),
         FileCompletion::Failed
     ));
-    assert!(matches!(
-        flow.phase(),
-        FilePhase::Failed {
-            error: FileError::Conflict,
-            ..
-        }
-    ));
-    assert_eq!(flow.review().expect("deletion comparison").disk(), None);
+    assert_eq!(failure(&flow), Some(FileError::Missing));
+    let review = flow.review().expect("deletion comparison");
+    assert!(review.is_missing());
+    assert_eq!(review.disk(), None);
     assert_eq!(p.destination(), Some(Path::new("bound")));
     assert_eq!(DISK.with_borrow(|disk| disk.writes), 0);
 
@@ -737,6 +744,354 @@ fn uncertain_alias_check_and_inaccessible_same_path_probe_are_retryable() {
 }
 
 #[test]
+fn a_save_reports_what_happened_on_disk_while_typing_continued() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Outside {
+        Nothing,
+        Replaced,
+        Deleted,
+        Denied,
+    }
+    use Outside::{Deleted, Denied, Nothing, Replaced};
+
+    for (outside, error, warning) in [
+        (Nothing, None, None),
+        (
+            Replaced,
+            Some(FileError::Conflict),
+            Some(labels::DISK_CHANGED),
+        ),
+        (
+            Deleted,
+            Some(FileError::Missing),
+            Some(labels::DISK_MISSING),
+        ),
+        (Denied, Some(FileError::Write), None),
+    ] {
+        let mut p = opened();
+        insert(&mut p, "first ");
+        let captured = p.draft().expect("captured").text().to_owned();
+        let mut flow = FileLifecycle::default();
+        let job = save(&mut flow, &p);
+        insert(&mut p, "later ");
+        let typed = p.draft().expect("typed").text().to_owned();
+        let original = DISK.with_borrow(|disk| disk.files[Path::new("bound")].clone());
+        match outside {
+            Nothing => {}
+            Replaced => install("bound", "outside"),
+            Deleted => DISK.with_borrow_mut(|disk| {
+                disk.files.remove(Path::new("bound"));
+            }),
+            Denied => DISK.with_borrow_mut(|disk| disk.deny = true),
+        }
+        let completion = finish(&mut flow, &mut p, job);
+        assert_eq!(
+            matches!(completion, FileCompletion::Saved),
+            error.is_none(),
+            "{outside:?}"
+        );
+        assert_eq!(failure(&flow), error, "{outside:?}");
+        assert_eq!(p.disk_warning(), warning, "{outside:?}");
+        assert_eq!(p.destination(), Some(Path::new("bound")));
+        let expected = match outside {
+            Nothing => Some(captured.as_str()),
+            Replaced => Some("outside"),
+            Deleted => None,
+            Denied => Some(INITIAL),
+        };
+        assert_eq!(on_disk("bound").as_deref(), expected, "{outside:?}");
+        let writes = usize::from(outside == Nothing);
+        assert_eq!(DISK.with_borrow(|disk| disk.writes), writes);
+        match flow.review() {
+            Some(review) => {
+                assert!(warning.is_some());
+                assert!(!review.can_replace());
+                assert_eq!(review.is_missing(), outside == Deleted);
+                assert_eq!(review.disk(), expected);
+                assert_eq!(review.proposed(), captured);
+            }
+            None => assert!(warning.is_none(), "{outside:?}"),
+        }
+
+        // The failure is not in history, and one Undo removes only the later edit.
+        p.source_command(&p.source_input().expect("source"), SourceCommand::Undo)
+            .expect("undo later edit");
+        assert_eq!(p.draft().expect("undone").text(), captured);
+        assert_eq!(p.disk_warning(), warning);
+        assert_eq!(
+            p.file_identity().expect("identity").modified,
+            error.is_some()
+        );
+        p.source_command(&p.source_input().expect("source"), SourceCommand::Redo)
+            .expect("redo later edit");
+
+        // Save works again once the exact original is back within reach.
+        if outside != Nothing {
+            DISK.with_borrow_mut(|disk| {
+                disk.deny = false;
+                disk.files.insert("bound".into(), original);
+            });
+        }
+        let retry = save(&mut flow, &p);
+        assert!(matches!(
+            finish(&mut flow, &mut p, retry),
+            FileCompletion::Saved
+        ));
+        assert_eq!(on_disk("bound"), Some(typed), "{outside:?}");
+        assert_eq!(p.disk_warning(), None);
+        assert_eq!(p.save_status(), labels::CLEAN);
+    }
+}
+
+#[test]
+fn a_missing_original_is_created_again_only_by_save_as() {
+    for appears in [false, true] {
+        let mut p = opened();
+        insert(&mut p, "edit ");
+        let mut flow = FileLifecycle::default();
+        DISK.with_borrow_mut(|disk| {
+            let original = disk.files.remove(Path::new("bound")).expect("original");
+            disk.files.insert("moved".into(), original);
+        });
+        for _ in 0..2 {
+            let missing = save(&mut flow, &p);
+            assert!(matches!(
+                finish(&mut flow, &mut p, missing),
+                FileCompletion::Failed
+            ));
+            assert_eq!(failure(&flow), Some(FileError::Missing));
+            assert!(flow.review().expect("missing file").is_missing());
+            assert!(flow.confirm_replace(Document(&p)).is_none());
+            assert_eq!(p.save_status(), labels::DISK_MISSING);
+            assert_eq!(
+                p.file_details().expect("details").state(),
+                labels::DISK_MISSING
+            );
+            assert_eq!(on_disk("bound"), None);
+            assert_eq!(DISK.with_borrow(|disk| disk.writes), 0);
+        }
+
+        let mut files = FILES;
+        if appears {
+            let CheckedFiles::Fixture(ref mut checked) = files.checked else {
+                unreachable!()
+            };
+            // Another program takes the name after the check and before creation.
+            checked.create = |path, _| {
+                DISK.with_borrow_mut(|disk| disk.install(path, "appeared"));
+                Err(ErrorKind::AlreadyExists.into())
+            };
+        }
+        let again = select(&mut flow, &p, "bound");
+        let completion = flow
+            .deliver_document(again.execute(files), &mut p)
+            .expect("matching delivery");
+        if appears {
+            assert!(matches!(completion, FileCompletion::Failed));
+            assert_eq!(failure(&flow), Some(FileError::Conflict));
+            let review = flow.review().expect("comparison");
+            assert_eq!(review.disk(), Some("appeared"));
+            assert!(!review.can_replace());
+            assert_eq!(p.disk_warning(), Some(labels::DISK_CHANGED));
+            assert_eq!(on_disk("bound").as_deref(), Some("appeared"));
+        } else {
+            assert!(matches!(completion, FileCompletion::Saved));
+            assert_eq!(p.destination(), Some(Path::new("bound")));
+            assert_eq!(p.disk_warning(), None);
+            assert_eq!(p.save_status(), labels::CLEAN);
+            let draft = p.draft().expect("saved").text().to_owned();
+            assert_eq!(on_disk("bound"), Some(draft));
+        }
+        assert_eq!(DISK.with_borrow(|disk| disk.writes), usize::from(!appears));
+        assert_eq!(on_disk("moved").as_deref(), Some(INITIAL));
+    }
+}
+
+#[test]
+fn the_close_question_saves_a_restored_original_and_refuses_a_changed_one() {
+    for restored in [true, false] {
+        let mut p = opened();
+        insert(&mut p, "edit ");
+        let draft = p.draft().expect("draft").text().to_owned();
+        let mut flow = FileLifecycle::default();
+        let original = DISK
+            .with_borrow_mut(|disk| disk.files.remove(Path::new("bound")))
+            .expect("original");
+        let missing = save(&mut flow, &p);
+        assert!(matches!(
+            finish(&mut flow, &mut p, missing),
+            FileCompletion::Failed
+        ));
+        flow.dismiss();
+        let Transition::Confirm(decision) = Decision::start(&mut p, Continuation::Close) else {
+            panic!("unsaved edits")
+        };
+        let request = decision.request();
+        flow.set_decision(decision);
+        assert_eq!(p.disk_warning(), Some(labels::DISK_MISSING));
+        assert_eq!(Document(&p).leave_save(request), Some(FileCommand::Save));
+        if restored {
+            DISK.with_borrow_mut(|disk| disk.files.insert("bound".into(), original));
+        } else {
+            install("bound", INITIAL);
+        }
+        let job = save(&mut flow, &p);
+        let completion = finish(&mut flow, &mut p, job);
+        if restored {
+            assert!(matches!(
+                completion,
+                FileCompletion::Proceed(Continuation::Close)
+            ));
+            assert_eq!(p.disk_warning(), None);
+            assert_eq!(on_disk("bound"), Some(draft));
+        } else {
+            // An identical file is still not the one this note was saved to.
+            assert!(matches!(completion, FileCompletion::Failed));
+            assert_eq!(failure(&flow), Some(FileError::Conflict));
+            assert!(!flow.review().expect("comparison").can_replace());
+            assert!(p.pending_close() == Some(request));
+            assert_eq!(p.disk_warning(), Some(labels::DISK_CHANGED));
+            assert_eq!(on_disk("bound").as_deref(), Some(INITIAL));
+        }
+        assert_eq!(DISK.with_borrow(|disk| disk.writes), usize::from(restored));
+    }
+}
+
+#[test]
+fn a_file_without_comparable_text_is_not_reported_as_a_fault_in_the_draft() {
+    let mut p = opened();
+    insert(&mut p, "edit ");
+    install("binary", "kept");
+    let mut files = FILES;
+    let CheckedFiles::Fixture(ref mut checked) = files.checked else {
+        unreachable!()
+    };
+    checked.probe = |_| Err(ErrorKind::InvalidData.into());
+    let mut flow = FileLifecycle::default();
+    flow.open_menu();
+    let job = select(&mut flow, &p, "binary");
+    assert!(matches!(
+        flow.deliver_document(job.execute(files), &mut p),
+        Some(FileCompletion::Failed)
+    ));
+    assert_eq!(failure(&flow), Some(FileError::Unreadable));
+    assert!(flow.review().is_none());
+    assert_eq!(p.disk_warning(), None);
+    assert_eq!(on_disk("binary").as_deref(), Some("kept"));
+
+    // A draft that cannot be saved still says so.
+    let mut invalid = FILES;
+    let CheckedFiles::Fixture(ref mut checked) = invalid.checked else {
+        unreachable!()
+    };
+    checked.create = |_, _| Err(ErrorKind::InvalidData.into());
+    let job = select(&mut flow, &p, "fresh");
+    assert!(matches!(
+        flow.deliver_document(job.execute(invalid), &mut p),
+        Some(FileCompletion::Failed)
+    ));
+    assert_eq!(failure(&flow), Some(FileError::Invalid));
+
+    // The bound file had text when it opened, so this is a change to it.
+    install("bound", "no longer text");
+    let job = save(&mut flow, &p);
+    assert!(matches!(
+        flow.deliver_document(job.execute(files), &mut p),
+        Some(FileCompletion::Failed)
+    ));
+    assert_eq!(failure(&flow), Some(FileError::Conflict));
+    let review = flow.review().expect("changed file");
+    assert_eq!(review.disk(), None);
+    assert!(!review.is_missing() && !review.can_replace());
+    assert_eq!(p.disk_warning(), Some(labels::DISK_CHANGED));
+    assert_eq!(on_disk("bound").as_deref(), Some("no longer text"));
+    assert_eq!(DISK.with_borrow(|disk| disk.writes), 0);
+}
+
+#[test]
+fn a_destination_is_checked_when_the_picker_answers_and_not_when_it_opened() {
+    // The open file is renamed while the picker is up, then a new name is chosen.
+    let mut p = opened();
+    insert(&mut p, "edit ");
+    let mut flow = FileLifecycle::default();
+    flow.open_menu();
+    let start = |flow: &mut FileLifecycle, p: &Presenter| {
+        flow.start_picker(FileKind::SaveAs, Document(p))
+            .expect("picker")
+    };
+    let choose = |flow: &mut FileLifecycle, p: &mut Presenter, picker, path: &str| {
+        let Some(PickerCompletion::Job(job)) =
+            flow.picked(picker, Document(p), Ok::<_, ()>(Some(path.into())))
+        else {
+            panic!("the draft has not changed")
+        };
+        finish(flow, p, job)
+    };
+    let picker = start(&mut flow, &p);
+    DISK.with_borrow_mut(|disk| {
+        let original = disk.files.remove(Path::new("bound")).expect("original");
+        disk.files.insert("renamed".into(), original);
+    });
+    assert!(matches!(
+        choose(&mut flow, &mut p, picker, "fresh"),
+        FileCompletion::Saved
+    ));
+    assert_eq!(p.destination(), Some(Path::new("fresh")));
+    assert_eq!(on_disk("renamed").as_deref(), Some(INITIAL));
+    assert_eq!(on_disk("bound"), None);
+
+    // The open file is replaced while the picker is up, then its name is chosen.
+    insert(&mut p, "more ");
+    flow.open_menu();
+    let picker = start(&mut flow, &p);
+    install("fresh", "outside");
+    assert!(matches!(
+        choose(&mut flow, &mut p, picker, "fresh"),
+        FileCompletion::Failed
+    ));
+    let review = flow.review().expect("comparison");
+    assert_eq!(review.disk(), Some("outside"));
+    assert!(!review.can_replace());
+    assert_eq!(p.disk_warning(), Some(labels::DISK_CHANGED));
+    assert_eq!(on_disk("fresh").as_deref(), Some("outside"));
+    assert_eq!(DISK.with_borrow(|disk| disk.writes), 1);
+}
+
+#[test]
+fn a_late_choice_from_a_conflict_keeps_its_comparison() {
+    let mut p = opened();
+    insert(&mut p, "edit ");
+    let mut flow = FileLifecycle::default();
+    let conflict = save(&mut flow, &p);
+    install("bound", "outside");
+    assert!(matches!(
+        finish(&mut flow, &mut p, conflict),
+        FileCompletion::Failed
+    ));
+    let picker = flow
+        .start_picker(FileKind::SaveAs, Document(&p))
+        .expect("another path");
+    insert(&mut p, "later ");
+    assert!(matches!(
+        flow.picked(picker, Document(&p), Ok::<_, ()>(Some("fresh".into()))),
+        Some(PickerCompletion::Failed)
+    ));
+    assert_eq!(failure(&flow), Some(FileError::Stale));
+    assert_eq!(
+        flow.review().expect("same comparison").disk(),
+        Some("outside")
+    );
+    assert_eq!(p.disk_warning(), Some(labels::DISK_CHANGED));
+    assert_eq!(on_disk("fresh"), None);
+    let retry = select(&mut flow, &p, "fresh");
+    assert!(matches!(
+        finish(&mut flow, &mut p, retry),
+        FileCompletion::Saved
+    ));
+    assert_eq!(p.disk_warning(), None);
+}
+
+#[test]
 fn lifecycle_and_public_picker_share_the_write_gate() {
     use pell_views::operations::Picker;
 
@@ -794,6 +1149,7 @@ fn alias_of_another_open_tab_cannot_receive_a_write() {
         Some(FileCompletion::Failed)
     ));
     assert!(flow.review().is_none());
+    assert_eq!(failure(&flow), Some(FileError::OpenElsewhere));
     DISK.with_borrow(|disk| assert_eq!(disk.writes, 0));
     flow.dismiss();
     flow.open_menu();
@@ -851,6 +1207,15 @@ fn open_identity_uses_held_object_and_rejects_competing_paths() {
         flow.deliver_document(delivery, &mut p),
         Some(FileCompletion::Failed)
     ));
+    assert_eq!(failure(&flow), Some(FileError::OwnMoved));
+    assert_eq!(p.disk_warning(), None);
+    // The same file held by another tab is not this tab's own.
+    let delivery = select(&mut flow, &p, "moved").execute_with_tabs(FILES, OpenId::new(), &tabs);
+    assert!(matches!(
+        flow.deliver_document(delivery, &mut p),
+        Some(FileCompletion::Failed)
+    ));
+    assert_eq!(failure(&flow), Some(FileError::OpenElsewhere));
     tabs.push((OpenId::new(), PathBuf::from("moved").into()));
     for _ in 0..2 {
         assert!(matches!(open(&mut p, &tabs), Some(FileCompletion::Failed)));
@@ -880,6 +1245,7 @@ fn open_identity_error_cannot_authorize_an_unbound_save_as() {
         flow.deliver_document(delivery, &mut p),
         Some(FileCompletion::Failed)
     ));
+    assert_eq!(failure(&flow), Some(FileError::Unverified));
     assert!(p.destination().is_none());
     DISK.with_borrow(|d| assert_eq!(d.writes, 0));
 }

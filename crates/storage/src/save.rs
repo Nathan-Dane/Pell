@@ -25,6 +25,14 @@ fn identity(path: &Path) -> io::Result<Option<Handle>> {
     Handle::from_file(no_follow_options().open(path)?).map(Some)
 }
 
+/// Refuse a chosen destination that is a link or another special item, or that
+/// cannot be read to identify it. A missing file is fine. Nothing here grants a
+/// write.
+pub fn check_target(selected: &Path) -> io::Result<()> {
+    parent_path(selected)?;
+    identity(selected).map(drop)
+}
+
 /// Save As must not exchange a conflicted binding for a fresh version of
 /// the same file through a different spelling of the name.
 pub fn same_destination(bound: &Path, selected: &Path) -> io::Result<bool> {
@@ -86,6 +94,27 @@ impl Version {
         Ok(identity(selected)?.as_ref() == Some(self.file.as_ref()))
     }
 
+    /// Whether reading `selected` reaches the held object, even through links.
+    /// Use this only to find the session that already has the file. Every write
+    /// goes through [`Self::same_object`] and refuses links.
+    pub fn same_read(&self, selected: &Path) -> io::Result<bool> {
+        if !selected.is_absolute() {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        // Like an inspection, do not open a device or wait on a pipe.
+        if !fs::metadata(selected)?.is_file() {
+            return Ok(false);
+        }
+        let mut options = File::options();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+        }
+        Ok(Handle::from_file(options.open(selected)?)? == *self.file)
+    }
+
     pub fn text(&self) -> &str {
         &self.text
     }
@@ -126,9 +155,10 @@ pub fn probe(path: &Path) -> io::Result<Version> {
 /// Check the expected path, identity, exact bytes and permissions. An unchanged
 /// save still checks disk. A changed save syncs a sibling file, then publishes
 /// it by rename. The last check and rename are separate OS operations, so an
-/// external writer can still race between them. Directory durability and
-/// ACL preservation are outside this contract. On macOS, the replacement
-/// must retain the exact extended attributes visible on the original.
+/// external writer can still race between them. Directory durability is outside
+/// this contract. A replacement that cannot keep the original's access rules and
+/// supported metadata is refused. On macOS, it must retain the exact extended
+/// attributes visible on the original.
 pub fn replace(path: &Path, expected: &Version, text: &str) -> io::Result<Version> {
     replace_checked(path, expected, SaveText::Flat(text), |_| Ok(()))
 }
@@ -363,10 +393,19 @@ fn directory(path: &Path) -> io::Result<Handle> {
 }
 
 fn check_parent(dir: &Path, expected: &Handle) -> io::Result<()> {
-    if directory(dir)? != *expected {
+    if directory(dir).map_err(changed_kind)? != *expected {
         return Err(ErrorKind::AlreadyExists.into());
     }
     Ok(())
+}
+
+/// Something captured as a plain file or folder is now a link or another kind of
+/// item. That is a change to the destination, not an unsupported choice.
+fn changed_kind(error: io::Error) -> io::Error {
+    match error.kind() {
+        ErrorKind::Unsupported => ErrorKind::AlreadyExists.into(),
+        _ => error,
+    }
 }
 
 fn no_follow_options() -> OpenOptions {
@@ -600,7 +639,13 @@ fn capture(
     expected: Option<&Expected<'_>>,
 ) -> io::Result<Captured> {
     check_parent(dir, parent)?;
-    let source = Handle::from_file(open_regular(path, true)?)?;
+    let open = |write| {
+        open_regular(path, write).map_err(|error| match expected {
+            Some(_) => changed_kind(error),
+            None => error,
+        })
+    };
+    let source = Handle::from_file(open(true)?)?;
     let metadata = check_file(source.as_file())?;
     let before = stamp(&metadata)?;
     if let Some(expected) = expected
@@ -620,7 +665,7 @@ fn capture(
     let limit = before.len + 1;
     let mut bytes = Vec::with_capacity(limit as usize);
     source.as_file().take(limit).read_to_end(&mut bytes)?;
-    let current = Handle::from_file(open_regular(path, false)?)?;
+    let current = Handle::from_file(open(false)?)?;
     #[cfg(target_os = "macos")]
     let attributes = mac_attributes(source.as_file())?;
     #[cfg(windows)]
@@ -976,6 +1021,75 @@ mod tests {
         fs::write(&path, "original")?;
         assert!(!version.same_object(&path)?);
         assert!(version.same_object(&moved)?);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reads_through_links_find_the_held_object_but_writes_refuse_them() -> io::Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let folder = root.join("folder");
+        fs::create_dir(&folder)?;
+        let path = folder.join("note");
+        fs::write(&path, "original")?;
+        let version = probe(&path)?;
+        symlink(&path, root.join("link"))?;
+        symlink(&folder, root.join("linked"))?;
+        for alias in [root.join("link"), root.join("linked/note")] {
+            assert!(version.same_read(&alias)?);
+            assert!(replace(&alias, &version, "changed").is_err());
+        }
+        assert!(version.same_object(&root.join("link")).is_err());
+
+        // The link now leads to another file with the same bytes.
+        fs::rename(&path, folder.join("moved"))?;
+        fs::write(&path, "original")?;
+        assert!(!version.same_read(&root.join("link"))?);
+        assert!(version.same_read(&folder.join("moved"))?);
+        assert!(!version.same_read(&folder)?);
+        assert!(version.same_read(&root.join("missing")).is_err());
+        assert_eq!(fs::read(path)?, b"original");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_place_of_the_file_or_its_folder_is_a_conflict() -> io::Result<()> {
+        use std::os::unix::fs::symlink;
+
+        for through_folder in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let root = dir.path().canonicalize()?;
+            let folder = root.join("folder");
+            fs::create_dir(&folder)?;
+            let path = folder.join("note");
+            let before = create(&path, "original")?;
+            // Same bytes and even the same object, now reached through a link.
+            let (original, moved) = if through_folder {
+                (&folder, root.join("moved"))
+            } else {
+                (&path, folder.join("moved"))
+            };
+            fs::rename(original, &moved)?;
+            symlink(&moved, original)?;
+            for text in ["original", "ours"] {
+                assert_eq!(
+                    replace(&path, &before, text)
+                        .expect_err("a link took the captured place")
+                        .kind(),
+                    ErrorKind::AlreadyExists
+                );
+            }
+            assert_eq!(fs::read(&path)?, b"original");
+            assert!(fs::symlink_metadata(original)?.is_symlink());
+            assert_eq!(
+                folder.read_dir()?.count(),
+                if through_folder { 1 } else { 2 }
+            );
+        }
         Ok(())
     }
 

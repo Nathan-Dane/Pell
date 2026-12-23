@@ -42,6 +42,20 @@ and check that the external edit and your draft both survive. Use Save As
 replacement in Pell, verify the file is unchanged, then repeat and confirm.
 Use temporary examples for these checks.
 
+Delete the open file and try Save. It should say the file is missing, and Save As
+with the same name should create it. Repeat with a renamed file, which should keep
+its bytes, then move it back and Save. Rename it again, let Save fail, choose
+Close, move the file back and press Save in the question. The window should close
+with your edits in the file. Make the file read-only and Save. Your edits
+should stay, and Save should work once access returns. Save As over a file that is
+not UTF-8 text should leave it alone and ask for another name. So should Save As
+over a symbolic link, with a message about the link and not about open tabs.
+
+Where the file picker leaves the window usable, choose Save As, type in the note
+behind it, then choose a name. Nothing should be written, a message should ask you
+to check the destination, and focus should stay in the note. Repeat with Open…,
+while composing text, and with Cancel, which should show no message.
+
 Pass a path or use + → Open… to edit an eligible UTF-8 note up to 128 KiB.
 Open a second note, switch back with Ctrl+Tab, and check that Undo still works.
 Reopen the first file to check it activates its existing tab. Close with

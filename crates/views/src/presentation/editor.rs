@@ -35,7 +35,7 @@ pub(super) struct EditorSession {
     pub(super) saved: Option<Arc<super::files::Saved>>,
     modified_cache: Mutex<(Snapshot, bool)>,
     pub(super) write_gate: Arc<super::files::WriteGate>,
-    pub(super) disk_changed: bool,
+    pub(super) disk_conflict: Option<super::files::DiskConflict>,
 }
 
 pub(super) struct PaneState {
@@ -117,7 +117,7 @@ impl Presenter {
             origin,
             saved: None,
             write_gate: Arc::default(),
-            disk_changed: false,
+            disk_conflict: None,
         };
         let pane = PaneState::new(&session);
         Self(Model::Editor(Box::new(Editor {

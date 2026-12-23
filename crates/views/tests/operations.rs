@@ -729,11 +729,10 @@ fn foreign_delivery_and_stale_picker_are_rejected_for_reads_and_creates() {
         let late = job(3, Document(&p), save, "fresh").execute(FILES);
         p.insert_source(&p.source_input().expect("input"), None, "!")
             .expect("edit");
-        assert!(
-            picker
-                .picked(2, Document(&p), Ok::<_, ()>(Some("fresh".into())))
-                .is_none()
-        );
+        assert!(matches!(
+            picker.picked(2, Document(&p), Ok::<_, ()>(Some("fresh".into()))),
+            Some(Err(FileError::Stale))
+        ));
         if save {
             let written = receipt(late, 3, "fresh", &p);
             let mut foreign = note("original!");
@@ -762,11 +761,10 @@ fn paging_retires_both_picker_and_in_flight_read() {
     let failed = job(3, page, false, "missing").execute(FILES);
     i.activate(i.present().navigation[1].activation.expect("next"));
     let next = FileSource::Inspection(&i);
-    assert!(
-        picker
-            .picked(1, next, Ok::<_, ()>(Some("new".into())))
-            .is_none()
-    );
+    assert!(matches!(
+        picker.picked(1, next, Ok::<_, ()>(Some("new".into()))),
+        Some(Err(FileError::Stale))
+    ));
     assert!(matches!(
         failed.finish(3, Some(Path::new("missing")), next),
         Some(Err(FileError::Stale))
@@ -789,11 +787,10 @@ fn replaced_open_at_the_same_revision_keeps_the_write_but_requires_a_new_answer(
         Transition::Stay
     ));
     let next = open(&mut p);
-    assert!(
-        picker
-            .picked(1, Document(&p), Ok::<_, ()>(Some("fresh".into())))
-            .is_none()
-    );
+    assert!(matches!(
+        picker.picked(1, Document(&p), Ok::<_, ()>(Some("fresh".into()))),
+        Some(Err(FileError::Stale))
+    ));
     let written = receipt(written, 2, "fresh", &p);
     let request = next.request();
     assert!(matches!(
@@ -1108,7 +1105,7 @@ mod lifecycle {
     }
 
     #[test]
-    fn cancellation_and_late_picker_leave_the_restored_surface_alone() {
+    fn cancellation_and_superseded_pickers_leave_the_restored_surface_alone() {
         let mut p = note("original");
         let mut flow = FileLifecycle::default();
         flow.open_menu();
@@ -1147,12 +1144,65 @@ mod lifecycle {
         assert!(matches!(flow.phase(), FilePhase::Picking(FileKind::Open)));
         p.insert_source(&p.source_input().expect("input"), None, "!")
             .expect("type before picker return");
+        // The picker belongs to a document that is no longer in front.
+        let other = note("original!");
         assert!(
-            flow.picked(next, Document(&p), Ok::<_, ()>(Some("new".into())))
+            flow.picked(next, Document(&other), Ok::<_, ()>(Some("new".into())))
                 .is_none()
         );
         assert!(matches!(flow.phase(), FilePhase::Idle));
         assert_eq!(p.draft().expect("draft").text(), "original!");
+    }
+
+    #[test]
+    fn a_file_chosen_after_an_edit_is_reported_and_a_late_cancel_is_silent() {
+        let edits: [fn(&mut Presenter); 3] = [
+            |p| {
+                p.insert_source(&p.source_input().expect("input"), None, "!")
+                    .expect("type behind the picker");
+            },
+            |p| {
+                p.insert_source(&p.source_input().expect("input"), None, "!")
+                    .expect("type behind the picker");
+                p.source_command(&p.source_input().expect("input"), SourceCommand::Undo)
+                    .expect("return to the same text");
+            },
+            |p| {
+                p.mark_source(&p.source_input().expect("input"), None, "日", None)
+                    .expect("compose behind the picker");
+            },
+        ];
+        for kind in [FileKind::Open, FileKind::SaveAs] {
+            for edit in edits {
+                let mut p = note("original");
+                let mut flow = FileLifecycle::default();
+                flow.open_menu();
+                let picker = flow.start_picker(kind, Document(&p)).expect("picker");
+                edit(&mut p);
+                let shown = p.source_input().expect("input").text;
+                assert!(matches!(
+                    flow.picked(picker, Document(&p), Ok::<_, ()>(Some("fresh".into()))),
+                    Some(PickerCompletion::Failed)
+                ));
+                assert!(matches!(
+                    flow.phase(),
+                    FilePhase::Failed { kind: failed, path: None, error: FileError::Stale }
+                        if *failed == kind
+                ));
+                assert_eq!(p.source_input().expect("input").text, shown);
+                assert!(p.destination().is_none());
+
+                let mut p = note("original");
+                flow.open_menu();
+                let picker = flow.start_picker(kind, Document(&p)).expect("picker");
+                edit(&mut p);
+                assert!(
+                    flow.picked(picker, Document(&p), Ok::<_, ()>(None))
+                        .is_none()
+                );
+                assert!(matches!(flow.phase(), FilePhase::Idle));
+            }
+        }
     }
 
     #[test]

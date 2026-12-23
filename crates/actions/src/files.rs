@@ -111,6 +111,15 @@ impl CheckedFiles {
         }
     }
 
+    /// Whether a new destination can be compared at all, apart from any tab.
+    fn check_target(self, path: &Path) -> io::Result<()> {
+        match self {
+            Self::Native => save::check_target(path),
+            #[cfg(feature = "test-support")]
+            Self::Fixture(_) | Self::CreateOnly(_) => Ok(()),
+        }
+    }
+
     fn same_object(self, version: &DiskVersion, path: &Path) -> io::Result<bool> {
         match self {
             Self::Native => version.version()?.same_object(path),
@@ -118,6 +127,16 @@ impl CheckedFiles {
             Self::Fixture(f) => (f.same_object)(version, path),
             #[cfg(feature = "test-support")]
             Self::CreateOnly(_) => Ok(false),
+        }
+    }
+
+    /// Whether an Open of this path reads the held object, even through links.
+    /// This only finds the item that has it. A write uses [`Self::same_object`].
+    fn same_read(self, version: &DiskVersion, path: &Path) -> io::Result<bool> {
+        match self {
+            Self::Native => version.version()?.same_read(path),
+            #[cfg(feature = "test-support")]
+            Self::Fixture(_) | Self::CreateOnly(_) => self.same_object(version, path),
         }
     }
 

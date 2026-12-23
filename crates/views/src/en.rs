@@ -349,11 +349,25 @@ pub mod file {
     pub const EXISTS: &str = "A file already exists here. Choose another name or location.";
     pub const CONFLICT: &str =
         "The destination changed on disk. Compare the files or choose another location.";
+    pub const MISSING: &str =
+        "This file was moved or deleted. Save As can create it again or use another name.";
+    pub const UNREADABLE: &str =
+        "The file already here cannot be compared as text. Choose another name or location.";
+    pub const OWN_MOVED: &str =
+        "This is the file this tab opened, now renamed. Choose another name or location.";
+    pub const OPEN_ELSEWHERE: &str =
+        "This file is open in another tab. Choose another name or location.";
+    pub const UNVERIFIED: &str =
+        "Could not check this file against your open tabs. Choose a new name or try again.";
+    pub const UNSUPPORTED_TARGET: &str =
+        "Pell cannot check or replace this item, such as a link or folder. Choose another name.";
     pub const DISK_CHANGED: &str = "Changed on disk";
+    pub const DISK_MISSING: &str = "Missing on disk";
     pub const COMPARE: &str = "Compare";
     pub const DISK_VERSION: &str = "On disk";
     pub const PROPOSED_VERSION: &str = "Proposed";
     pub const DISK_UNAVAILABLE: &str = "The disk version is unavailable.";
+    pub const NOT_ON_DISK: &str = "No file is at this location.";
     pub const REPLACE_TITLE: &str = "Replace this file?";
     pub const REPLACE_MESSAGE: &str = "Review the disk version and your proposed text.";
     pub const REPLACE_FILE: &str = "Replace File";
@@ -366,6 +380,13 @@ pub mod file {
     pub const NAME_TAKEN: &str = "Name taken · Choose a new name";
     pub const UNSUPPORTED_CHARACTERS: &str = "Unsupported control characters";
     pub const DOCUMENT_CHANGED: &str = "Document changed · Check destination";
+    pub const OPEN_AGAIN: &str = "Document changed · Open the file again";
+    pub const FILE_MISSING: &str = "File moved or deleted · Use Save As";
+    pub const CANNOT_COMPARE: &str = "Cannot compare that file · Choose a new name";
+    pub const OWN_FILE: &str = "This tab's own file · Choose a new name";
+    pub const OTHER_TAB: &str = "Open in another tab · Choose a new name";
+    pub const CANNOT_REPLACE: &str = "Cannot save over that item · Choose a new name";
+    pub const TABS_UNCHECKED: &str = "Could not check open tabs · Choose a new name";
     pub const KEYS: [&[&str]; 4] = if cfg!(target_os = "macos") {
         [&["⌘N"], &["⌘O"], &["⌘S"], &["⇧⌘S"]]
     } else {

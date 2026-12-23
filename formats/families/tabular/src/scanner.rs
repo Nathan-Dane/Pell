@@ -1,0 +1,169 @@
+use crate::Dialect;
+
+pub const MAX_FIELDS: usize = 4096;
+/// Yield to the caller for cancellation even inside a single field.
+pub const MAX_STEP_BYTES: usize = 8 * 1024;
+
+/// Absolute file offsets. The body is start..end and the ending is end..next.
+/// An initial UTF-8 BOM precedes the first record.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Record {
+    pub start: u64,
+    pub end: u64,
+    pub next: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Limit {
+    Fields { start: u64 },
+    Offset { start: u64 },
+}
+
+#[must_use]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Step {
+    pub consumed: usize,
+    pub limit: Option<Limit>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum End {
+    Complete,
+    Unclosed { start: u64 },
+    Limit(Limit),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum State {
+    Prefix,
+    FieldStart,
+    Bare,
+    Quoted,
+    AfterQuote,
+    AfterCr,
+}
+
+/// Incremental record boundaries only. The caller retains the original bytes.
+pub struct Scanner {
+    dialect: Dialect,
+    start: u64,
+    offset: u64,
+    fields: usize,
+    state: State,
+    limit: Option<Limit>,
+}
+
+impl Scanner {
+    /// Start at zero or resume at a known record boundary.
+    pub fn new(dialect: Dialect, start: u64) -> Self {
+        Self {
+            dialect,
+            start,
+            offset: start,
+            fields: 1,
+            state: if start == 0 {
+                State::Prefix
+            } else {
+                State::FieldStart
+            },
+            limit: None,
+        }
+    }
+
+    /// Append complete records and consume up to MAX_STEP_BYTES. Check for
+    /// cancellation before feeding the remainder. A limit is terminal and
+    /// leaves the offending byte unconsumed.
+    pub fn push(&mut self, bytes: &[u8], out: &mut Vec<Record>) -> Step {
+        let before = self.offset;
+        if self.limit.is_none() {
+            for &byte in bytes.iter().take(MAX_STEP_BYTES) {
+                if let Err(limit) = self.advance(byte, out) {
+                    self.limit = Some(limit);
+                    break;
+                }
+            }
+        }
+        Step {
+            consumed: (self.offset - before) as usize,
+            limit: self.limit,
+        }
+    }
+
+    fn advance(&mut self, byte: u8, out: &mut Vec<Record>) -> Result<(), Limit> {
+        if self.state == State::AfterCr && byte != b'\n' {
+            self.publish(1, out);
+        }
+        let at = self.offset;
+        let next = at
+            .checked_add(1)
+            .ok_or(Limit::Offset { start: self.start })?;
+
+        if self.state == State::Prefix {
+            const BOM: &[u8] = b"\xef\xbb\xbf";
+            if byte == BOM[at as usize] {
+                self.offset = next;
+                if next == BOM.len() as u64 {
+                    self.start = next;
+                    self.state = State::FieldStart;
+                }
+                return Ok(());
+            }
+            // A partial match is ordinary non-ASCII field data.
+            self.state = if at == 0 {
+                State::FieldStart
+            } else {
+                State::Bare
+            };
+        }
+
+        let quote = Some(byte) == self.dialect.quote;
+        self.state = match self.state {
+            State::Quoted if quote => State::AfterQuote,
+            State::Quoted => State::Quoted,
+            State::FieldStart | State::AfterQuote if quote => State::Quoted,
+            _ if byte == b'\r' => State::AfterCr,
+            _ if byte == b'\n' => {
+                let ending = if self.state == State::AfterCr { 2 } else { 1 };
+                self.offset = next;
+                self.publish(ending, out);
+                return Ok(());
+            }
+            _ if byte == self.dialect.delimiter => {
+                if self.fields == MAX_FIELDS {
+                    return Err(Limit::Fields { start: self.start });
+                }
+                self.fields += 1;
+                State::FieldStart
+            }
+            // Text following a closing quote cannot reopen that field.
+            _ => State::Bare,
+        };
+        self.offset = next;
+        Ok(())
+    }
+
+    /// Only call at verified EOF after feeding all input.
+    pub fn finish(mut self, out: &mut Vec<Record>) -> End {
+        if let Some(limit) = self.limit {
+            return End::Limit(limit);
+        }
+        if self.state == State::Quoted {
+            return End::Unclosed { start: self.start };
+        }
+        if self.offset > self.start {
+            self.publish(u64::from(self.state == State::AfterCr), out);
+        }
+        End::Complete
+    }
+
+    fn publish(&mut self, ending: u64, out: &mut Vec<Record>) {
+        out.push(Record {
+            start: self.start,
+            end: self.offset - ending,
+            next: self.offset,
+        });
+        self.start = self.offset;
+        self.fields = 1;
+        self.state = State::FieldStart;
+    }
+}

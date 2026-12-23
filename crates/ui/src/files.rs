@@ -370,6 +370,26 @@ impl DetailsReturn {
     }
 }
 
+/// What holds focus after a reading key scrolls the open panel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadingFocus {
+    /// Back stays above the text that scrolls, so Enter and Space can use it.
+    Back,
+    /// A menu row can scroll out of view, where Enter must not activate it. Tab
+    /// returns to the rows.
+    Card,
+}
+
+impl ReadingFocus {
+    fn new(showing_destination: bool) -> Self {
+        if showing_destination {
+            Self::Back
+        } else {
+            Self::Card
+        }
+    }
+}
+
 /// The failure File details shows. A failure from the progress card waits in
 /// the phase, and one that arrived beneath an open page in `file_failure`.
 /// Progress is already part of the save state.
@@ -1265,9 +1285,13 @@ impl Host {
                 panel.scroll.max_offset().y,
             )
         {
-            // Reading moves focus off the action so Enter cannot activate a row
-            // that has scrolled out of view. Tab returns to the action loop.
-            window.focus(&panel.focus, cx);
+            match ReadingFocus::new(panel.showing_destination) {
+                ReadingFocus::Back => {
+                    window.focus(&panel.back, cx);
+                    self.tab_navigation = true;
+                }
+                ReadingFocus::Card => window.focus(&panel.focus, cx),
+            }
             panel.scroll.set_offset(point(px(0.), y));
             cx.notify();
         } else {
@@ -2067,6 +2091,23 @@ fn keyboard_can_page_through_a_destination_taller_than_the_menu() {
         );
     }
     assert_eq!(reading_offset("enter", px(0.), page, limit), None);
+}
+
+#[test]
+fn reading_keys_keep_back_focused_in_details_and_release_menu_rows() {
+    let page = px(320.);
+    let limit = px(1150.);
+    for name in ["pageup", "pagedown", "home", "end"] {
+        let key = gpui::Keystroke::parse(name).expect("reading key");
+        // In details every one of them scrolls and none looks for a row.
+        assert!(MenuNavigation::for_key(&key, true).is_none(), "{name}");
+        assert!(reading_offset(&key.key, px(-400.), page, limit).is_some());
+        // The menu scrolls by page only. Home and End move to a row instead.
+        let moves = MenuNavigation::for_key(&key, false).is_some();
+        assert_eq!(moves, matches!(name, "home" | "end"), "{name}");
+    }
+    assert_eq!(ReadingFocus::new(true), ReadingFocus::Back);
+    assert_eq!(ReadingFocus::new(false), ReadingFocus::Card);
 }
 
 fn file_row_kind(command: FileCommand) -> ButtonKind {

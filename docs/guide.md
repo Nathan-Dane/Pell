@@ -289,7 +289,8 @@ Length and modification checks cannot detect every change.
 
 ### Check File details
 
-Choose **File**, then **File details**. Scroll with Page Up and Page Down.
+Choose **File**, then **File details**. Scroll with Page Up and Page Down. Back
+keeps the focus, so Enter or Space returns to the menu.
 You can keep reading and go back while a save finishes. If it fails, the reason
 appears here too. A file that changed or went missing opens the comparison instead.
 

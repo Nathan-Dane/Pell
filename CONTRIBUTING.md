@@ -79,6 +79,14 @@ copy and check that the original keeps its bytes. Save As over a file that is
 not UTF-8 text should leave it alone and ask for another name. So should Save As
 over a symbolic link, with a message about the link and not about open tabs.
 
+At 430 × 390 px, choose **File**, then **File details**, for a note and for a
+read-only file with a long path. Press Page Down, Page Up, End and Home. The text
+should scroll, and Back should keep its focus ring after each key. Enter should
+then return to the **File details** row without another Tab. Repeat with Space,
+and after opening the details with the pointer. In a File menu too tall for its
+window, Page Down should still move focus off the rows, so that Enter does nothing
+until Tab.
+
 Where the file picker leaves the window usable, choose Save As, type in the note
 behind it, then choose a name. Nothing should be written, a message should ask you
 to check the destination, and focus should stay in the note. Repeat with Open…,

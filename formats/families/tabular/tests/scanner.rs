@@ -231,7 +231,9 @@ fn field_limit_is_terminal_and_keeps_prior_records() {
     bytes.extend_from_slice(b"\"\n");
     let expected = read(&bytes, COMMA);
     check_coverage(&bytes, &expected);
-    compare(bytes.chunks(1), COMMA, &expected);
+    for size in 1..=4096 {
+        compare(bytes.chunks(size), COMMA, &expected);
+    }
     let mut scanner = Scanner::new(COMMA, 0);
     let mut out = Vec::new();
     let limit = Limit::Fields { start };

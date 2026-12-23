@@ -14,8 +14,8 @@ const COMMA: Dialect = Dialect {
 #[test]
 fn absolute_fields_and_values_across_dialects() {
     let at = (1_u64 << 32) + 17;
-    for delimiter in [b',', b';', b'\t'] {
-        for quote in [b'"', b'\''] {
+    for &delimiter in b",;\t" {
+        for &quote in b"\"'" {
             let d = Dialect {
                 delimiter,
                 quote: Some(quote),
@@ -88,7 +88,7 @@ fn bom_blank_short_and_final_records() {
 
 #[test]
 fn literal_quotes_never_hide_separators() {
-    for delimiter in [b',', b';', b'\t'] {
+    for &delimiter in b",;\t" {
         let d = Dialect {
             delimiter,
             quote: None,

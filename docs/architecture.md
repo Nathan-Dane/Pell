@@ -186,8 +186,9 @@ item. Views still validates each individual save or discard. Recent paths are ke
 Actions issues a process-local OpenId for each open item, including inspections.
 The desktop carries it with the screen and resolves it to a tab position only
 when an activation arrives. Closing or replacing the item retires that ID.
-A checked file can also match its held object after a rename. That match
-allows activation only. Conflicting matches stop the operation. An uncertain peer
+A checked file can also match its held object after a rename. An Open follows
+links to find that object, and a write never does. The match allows activation
+only. Conflicting matches stop the operation. An uncertain peer
 binding blocks Save As to a new destination. A checked save to the original
 path still reaches the version check, even if a peer is offline.
 
@@ -199,7 +200,9 @@ The kit mounts that document at once and keeps the picker's request. Its later
 answer cannot move focus or end a composition in the document. The empty window
 has no menu, so failures appear as status messages beside its buttons.
 Before a picker reply changes anything, the host asks `FileLifecycle::awaits`
-whether its generation and kind are still current.
+whether its generation and kind are still current. A file chosen after the same
+document changed becomes `FileError::Stale`, which the host reports without
+moving focus or ending a composition. A late cancel stays silent.
 If the set of file bindings changes before delivery, the worker checks the
 current paths and held versions again before installing any loaded session.
 A competing match activates the existing owner or leaves it parked.
@@ -328,7 +331,8 @@ with fixtures and grants no filesystem access.
 A window serializes writes against other file operations. A normal save
 follows its originating OpenId across tab changes. Its receipt updates that
 session's saved baseline, even if a different tab is now active. Close
-decisions and native pickers remain modal.
+decisions remain modal. A native picker can leave the window usable, so its
+answer is checked against the document again.
 
 Storage owns the file identity and version. Only Actions depends directly on
 Storage. Its opaque `DiskVersion` shares a held version and the exact bytes,
@@ -340,6 +344,14 @@ the bytes need no update. Save As first tries exclusive creation. Replacing
 an occupied destination requires a fresh decision for the specific document
 revision, path and observed version. A conflict preserves the draft and
 offers comparison and Save As. Dismissing a warning grants no write access.
+
+A refused save marks the session as changed or missing on disk until a checked
+save succeeds. A later direct Save tries the same held version again and never
+adopts a newer one, so it works only if that exact file is back. Save As to a
+missing original uses exclusive creation. A link or another kind of item in
+place of the file or its folder counts as a change. `FileError` keeps apart a
+destination that cannot be compared, one held by this or another tab and one
+whose owner could not be checked.
 
 Storage serializes writes within the process. It syncs a sibling temporary
 file and rechecks the staged bytes and destination before rename. The last

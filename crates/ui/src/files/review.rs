@@ -95,17 +95,24 @@ impl Host {
         let path = CloseRequest::native_label(review.path().as_os_str());
         let title = if can_replace {
             text::REPLACE_TITLE
+        } else if review.is_missing() {
+            text::DISK_MISSING
         } else {
             text::COMPARE
         };
         let summary = if can_replace {
             text::REPLACE_MESSAGE
+        } else if review.is_missing() {
+            text::MISSING
         } else {
             text::CONFLICT
         };
         let summary = match self.file_lifecycle.phase() {
             super::FilePhase::Failed {
-                error: error @ (super::FileError::Busy | super::FileError::Unavailable),
+                error:
+                    error @ (super::FileError::Busy
+                    | super::FileError::Unavailable
+                    | super::FileError::Stale),
                 ..
             } => format!("{} {summary}", error.message()),
             _ => match self.hold_feedback() {
@@ -130,7 +137,11 @@ impl Host {
                 "disk-version",
                 Icon::Disk,
                 text::DISK_VERSION,
-                review.disk().unwrap_or(text::DISK_UNAVAILABLE),
+                review.disk().unwrap_or(if review.is_missing() {
+                    text::NOT_ON_DISK
+                } else {
+                    text::DISK_UNAVAILABLE
+                }),
                 side_by_side,
             ))
             .child(version(

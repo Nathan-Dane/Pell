@@ -394,9 +394,14 @@ Check [busy retry](../crates/views/tests/save_busy.rs) and
 [close](../crates/views/tests/close.rs).
 [Target resolution](../crates/actions/src/files/resolve.rs) keeps a held
 object match from authorizing a write. See the alias regression in
-[save_lifecycle](../crates/views/tests/save_lifecycle.rs). Run
+[save_lifecycle](../crates/views/tests/save_lifecycle.rs), which also covers
+typing during a save, a missing file and a late picker answer. The
+[desktop source tests](../apps/desktop/src/source.rs) repeat the open routes,
+missing originals and incomparable files with real files. Run
+`cargo test --locked -p pell-views --test save_lifecycle`,
+`cargo test --locked -p pell-desktop source`,
 `cargo test --locked -p pell-actions --features test-support --lib files` and
-`cargo test --locked -p pell-storage --lib snapshot_round_trip`.
+`cargo test --locked -p pell-storage --lib save`.
 Use disposable paths and compare exact bytes on success and refusal.
 
 ## Native presentation

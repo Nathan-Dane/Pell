@@ -121,6 +121,16 @@ impl CheckedFiles {
         }
     }
 
+    /// Whether an Open of this path reads the held object, even through links.
+    /// This only finds the item that has it. A write uses [`Self::same_object`].
+    fn same_read(self, version: &DiskVersion, path: &Path) -> io::Result<bool> {
+        match self {
+            Self::Native => version.version()?.same_read(path),
+            #[cfg(feature = "test-support")]
+            Self::Fixture(_) | Self::CreateOnly(_) => self.same_object(version, path),
+        }
+    }
+
     pub fn publish<'a>(
         self,
         path: &'a Path,

@@ -1,4 +1,4 @@
-use super::{CheckedFiles, DiskVersion, OpenId, Path, PathBuf};
+use super::{CheckedFiles, DiskVersion, HeldFile, OpenId, Path, PathBuf};
 
 /// A read-only inspection has a path but no writable binding.
 pub struct OpenTarget {
@@ -9,6 +9,10 @@ pub struct OpenTarget {
 impl OpenTarget {
     pub fn new(path: PathBuf, version: Option<DiskVersion>) -> Self {
         Self { path, version }
+    }
+    /// The object this item holds, for a route that starts from another held read.
+    pub fn held(&self) -> Option<HeldFile<'_>> {
+        self.version.as_ref().map(HeldFile::Version)
     }
     pub fn same_binding(&self, other: &Self) -> bool {
         self.path == other.path
@@ -33,12 +37,18 @@ pub enum Intent<'a> {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ResolveError {
+    /// An Open matches more than one item.
     Ambiguous,
-    Exists,
-    Write,
+    /// This item holds the selected file, now under another name.
+    Held(OpenId),
+    /// More than one item already has the selected file.
+    Competing,
+    /// A query failed, so an item could still have the selected file.
+    Unverified,
 }
 
-/// A held object can route an Open after a rename. It never grants a write.
+/// A held object can route an Open after a rename or through a link. It never
+/// grants a write.
 pub struct Resolution<'a> {
     selected: &'a Path,
     tabs: &'a [(OpenId, OpenTarget)],
@@ -71,7 +81,7 @@ impl<'a> Resolution<'a> {
                     // Only a new write destination needs proof against every
                     // other writable binding. Inspections have no write claim.
                     Err(_) if writing && !direct && target.version.is_some() => {
-                        return Err(ResolveError::Write);
+                        return Err(ResolveError::Unverified);
                     }
                     Err(_) => false,
                 }
@@ -85,17 +95,22 @@ impl<'a> Resolution<'a> {
                 let Some(version) = &target.version else {
                     continue;
                 };
-                match host.same_object(version, selected) {
+                let held = if writing {
+                    host.same_object(version, selected)
+                } else {
+                    host.same_read(version, selected)
+                };
+                match held {
                     Ok(false) => continue,
-                    Ok(true) if writing => return Err(ResolveError::Exists),
+                    Ok(true) if writing => return Err(ResolveError::Held(*id)),
                     Ok(true) => (),
-                    Err(_) if writing => return Err(ResolveError::Write),
+                    Err(_) if writing => return Err(ResolveError::Unverified),
                     Err(_) => continue,
                 }
             }
             if found.is_some() {
                 return Err(if writing {
-                    ResolveError::Exists
+                    ResolveError::Competing
                 } else {
                     ResolveError::Ambiguous
                 });

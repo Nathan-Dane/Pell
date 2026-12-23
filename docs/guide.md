@@ -69,7 +69,7 @@ The **File** icon at the right shows the current name, folder and save state,
 followed by Save, Save As, **File details** and Close tab. Details shows the full
 path and [what Pell knows about the file](#check-file-details). A dot on the
 icon marks unsaved edits. An exclamation mark in the warning color means the
-file changed on disk. On Windows, File is hidden in full screen and when the system
+last save found the file changed or missing on disk. On Windows, File is hidden in full screen and when the system
 draws the title bar. Use **More** or **+** for Save, Save As and File details
 there. Back from the details opens the rest of the File menu.
 
@@ -289,7 +289,7 @@ Length and modification checks cannot detect every change.
 
 Choose **File**, then **File details**. Scroll with Page Up and Page Down.
 You can keep reading and go back while a save finishes. If it fails, the reason
-appears here too. A file that changed on disk opens the comparison instead.
+appears here too. A file that changed or went missing opens the comparison instead.
 
 | Detail | What it reports |
 | --- | --- |
@@ -350,16 +350,35 @@ operation is refused, check the selection and size limit before retrying.
 
 Use **Save** for the current destination. An untitled note needs a file name.
 Use **Save As** to choose a different destination. Picking an existing file
-can require a separate replacement decision.
+can require a separate replacement decision. If you edit the note while the file
+picker is open, Pell asks you to choose again and saves nothing.
+
+Pell checks the file when you save, not while you work. A change made by another
+program shows up at your next Save.
 
 - **Modified after saving?** If you kept typing while a save ran, the file
   contains the earlier draft. Save again to include the newer edits.
 - **File changed on disk?** Compare the disk version with your draft.
   Cancel leaves your edits open. Use Save As with a fresh name to keep both.
+  To load the disk version instead, close the tab without saving and open the
+  file again. A change to the file's permissions alone counts too.
+- **Missing on disk?** The file was moved, renamed or deleted. Save As with the
+  same name creates it again, and never replaces a file that has appeared there.
+  Moving the original back lets Save work again.
+- **Cannot compare that file?** Save As found a file that is too large or is not
+  plain UTF-8 text. Pell leaves it alone. Choose another name.
+- **Open in another tab, or this tab's own file?** You cannot save over a file
+  that is already open, even if it was renamed. Choose another name.
+- **Read-only file or folder?** The save fails and your edits stay open. Restore
+  access and save again, or use Save As in another folder.
 - **Busy?** Wait briefly and retry. A refused edit was not applied. A refused
   save leaves the draft in memory.
 - **Closing with unsaved edits?** Save and confirm that it succeeded, or
   cancel. Discard gives up the unsaved changes.
+
+Choosing Open for a file that is already open returns to its tab with your edits
+and Undo intact. This works after a rename and through a link to the file. It
+does not cover files that opened read-only, which are matched by their path.
 
 Save checks the destination again before replacement. Avoid simultaneous
 writes from other programs. A change between the last check and the rename

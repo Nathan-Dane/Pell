@@ -275,7 +275,13 @@ pub(super) fn failure(kind: FileKind, error: FileError) -> &'static str {
         FileError::Write => text::SAVE_FAILED,
         FileError::Exists => text::NAME_TAKEN,
         FileError::Invalid => text::UNSUPPORTED_CHARACTERS,
+        FileError::Stale if kind == FileKind::Open => text::OPEN_AGAIN,
         FileError::Stale => text::DOCUMENT_CHANGED,
+        FileError::Missing => text::FILE_MISSING,
+        FileError::Unreadable => text::CANNOT_COMPARE,
+        FileError::OwnMoved => text::OWN_FILE,
+        FileError::OpenElsewhere => text::OTHER_TAB,
+        FileError::Unverified => text::TABS_UNCHECKED,
         FileError::Busy if kind == FileKind::Open => text::FILES_BUSY,
         FileError::Busy
         | FileError::Unavailable
@@ -875,6 +881,19 @@ impl Host {
                     cx.notify();
                     return;
                 };
+                let stale = matches!(
+                    host.file_lifecycle.phase(),
+                    FilePhase::Failed {
+                        error: FileError::Stale,
+                        ..
+                    }
+                );
+                if stale && host.file_lifecycle.review().is_none() && host.dialog.is_none() {
+                    // The document was edited behind the picker. Say so without
+                    // moving focus or ending a composition.
+                    host.show_file_failure(window, cx);
+                    return;
+                }
                 if to != PickerReturn::Arrived {
                     host.press = None;
                     host.end_input(window, cx);
@@ -2193,6 +2212,7 @@ fn standard_menus_only_contain_supported_commands_and_compact_status() {
     assert_eq!(save_command(SaveAs, true), SaveAs);
     assert_eq!(feedback(&FilePhase::Menu), None);
     assert_eq!(failure(FileKind::Open, FileError::Busy), text::FILES_BUSY);
+    assert_eq!(failure(FileKind::Open, FileError::Stale), text::OPEN_AGAIN);
     for (error, fragment) in [
         (FileError::Busy, "Save busy. Try again shortly."),
         (
@@ -2204,6 +2224,23 @@ fn standard_menus_only_contain_supported_commands_and_compact_status() {
         (FileError::Exists, "Name taken · Choose a new name"),
         (FileError::Invalid, "Unsupported control characters"),
         (FileError::Stale, "Document changed · Check destination"),
+        (FileError::Missing, "File moved or deleted · Use Save As"),
+        (
+            FileError::Unreadable,
+            "Cannot compare that file · Choose a new name",
+        ),
+        (
+            FileError::OwnMoved,
+            "This tab's own file · Choose a new name",
+        ),
+        (
+            FileError::OpenElsewhere,
+            "Open in another tab · Choose a new name",
+        ),
+        (
+            FileError::Unverified,
+            "Could not check open tabs · Choose a new name",
+        ),
     ] {
         assert_eq!(
             feedback(&FilePhase::Failed {

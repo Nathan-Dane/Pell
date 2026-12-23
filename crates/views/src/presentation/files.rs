@@ -157,6 +157,23 @@ impl Saved {
     }
 }
 
+/// Why the last save could not use the bound file. It stays until a checked save
+/// succeeds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DiskConflict {
+    Changed,
+    Missing,
+}
+
+impl DiskConflict {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Changed => labels::DISK_CHANGED,
+            Self::Missing => labels::DISK_MISSING,
+        }
+    }
+}
+
 /// Each saved baseline has one nonblocking write gate. Retiring it invalidates
 /// all queued jobs captured against that baseline, even before they execute.
 #[derive(Default)]
@@ -203,9 +220,12 @@ impl DraftTarget {
         }
     }
 
-    fn owns_baseline(&self, e: &super::Editor) -> bool {
+    fn owns_session(&self, e: &super::Editor) -> bool {
         self.snapshot.same_session(e.session.actions.snapshot())
-            && Arc::ptr_eq(&self.gate, &e.session.write_gate)
+    }
+
+    fn owns_baseline(&self, e: &super::Editor) -> bool {
+        self.owns_session(e) && Arc::ptr_eq(&self.gate, &e.session.write_gate)
     }
 }
 
@@ -221,7 +241,7 @@ pub struct Draft {
     bytes: OnceLock<String>,
     verified: Option<DiskVersion>,
     prior: Option<Arc<Saved>>,
-    pub(crate) disk_changed: bool,
+    pub(crate) disk_conflict: Option<DiskConflict>,
 }
 
 impl Draft {
@@ -344,13 +364,17 @@ impl Presenter {
             bytes: OnceLock::new(),
             verified: None,
             prior: e.session.saved.clone(),
-            disk_changed: e.session.disk_changed,
+            disk_conflict: e.session.disk_conflict,
         })
     }
 
     pub(crate) fn owns_draft(&self, draft: &Draft) -> bool {
-        matches!(&self.0, Model::Editor(e)
-            if draft.target.snapshot.same_session(e.session.actions.snapshot()))
+        self.owns_target(&draft.target)
+    }
+
+    /// Whether the target began in this session, whatever has changed since.
+    pub(crate) fn owns_target(&self, target: &DraftTarget) -> bool {
+        matches!(&self.0, Model::Editor(e) if target.owns_session(e))
     }
 
     pub(crate) fn owns_baseline(&self, draft: &Draft) -> bool {
@@ -428,7 +452,7 @@ impl Presenter {
         });
         e.session.write_gate.retire();
         e.session.write_gate = Arc::default();
-        e.session.disk_changed = false;
+        e.session.disk_conflict = None;
         if exact {
             e.pane.message = None;
             if complete_decision {
@@ -443,19 +467,21 @@ impl Presenter {
             if e.session.saved.as_ref().is_some_and(|saved| saved.version().is_some()))
     }
 
-    pub(crate) fn note_disk_conflict(&mut self, draft: &Draft) {
+    pub(crate) fn note_disk_conflict(&mut self, draft: &Draft, conflict: DiskConflict) {
         if self.owns_baseline(draft)
             && let Model::Editor(e) = &mut self.0
         {
             e.session.write_gate.retire();
             e.session.write_gate = Arc::default();
-            e.session.disk_changed = true;
+            e.session.disk_conflict = Some(conflict);
         }
     }
 
     pub fn disk_warning(&self) -> Option<&'static str> {
-        matches!(&self.0, Model::Editor(e) if e.session.disk_changed)
-            .then_some(labels::DISK_CHANGED)
+        let Model::Editor(e) = &self.0 else {
+            return None;
+        };
+        e.session.disk_conflict.map(DiskConflict::label)
     }
 
     pub fn save_status(&self) -> &'static str {

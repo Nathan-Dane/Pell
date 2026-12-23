@@ -100,7 +100,7 @@ fn new_rechecks_revision_and_byte_limit() -> Result<(), Rejection> {
 #[test]
 fn canceling_a_picker_preserves_the_decision_and_undo_invalidates_it() -> Result<(), Rejection> {
     use crate::{
-        operations::{Decision, FileOutcome, FileSource::Document, Picker, Transition},
+        operations::{Decision, FileError, FileOutcome, FileSource::Document, Picker, Transition},
         presentation::files::Files,
     };
     use std::path::Path;
@@ -137,11 +137,10 @@ fn canceling_a_picker_preserves_the_decision_and_undo_invalidates_it() -> Result
         });
     deliver_external_undo(&mut p)?;
     assert!(matches!(p.draft(), Err(pell_actions::Rejection::Stale)));
-    assert!(
-        pending
-            .picked(2, Document(&p), Ok::<_, ()>(Some("late".into())))
-            .is_none()
-    );
+    assert!(matches!(
+        pending.picked(2, Document(&p), Ok::<_, ()>(Some("late".into()))),
+        Some(Err(FileError::Stale))
+    ));
     let Some(Ok(FileOutcome::Written(receipt))) =
         delivery.finish(3, Some(Path::new("saved")), Document(&p))
     else {

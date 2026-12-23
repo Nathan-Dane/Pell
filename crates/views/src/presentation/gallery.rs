@@ -3,6 +3,7 @@ pub mod documents;
 pub(crate) mod en;
 pub mod find;
 pub mod library;
+pub mod markdown;
 pub(crate) mod patterns;
 pub(crate) mod review;
 

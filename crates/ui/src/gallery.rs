@@ -1,5 +1,6 @@
 //! The original Controls gallery and its sample reset behavior.
 pub(crate) mod appearance;
+mod markdown;
 pub(super) mod patterns;
 pub(super) mod review;
 pub(super) mod workspace;
@@ -123,7 +124,8 @@ impl Host {
                         patterns::reveal_control(row, i, &scroll)
                     }),
             )
-            .child(self.pattern_launchers(p, reveal, cx));
+            .child(self.pattern_launchers(p, reveal, cx))
+            .child(markdown::icons(p));
         application("surface", p)
             .relative()
             .track_focus(&self.focus)

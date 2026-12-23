@@ -12,9 +12,10 @@ pub(in crate::icon) struct Point {
 pub(in crate::icon) enum Step {
     Move(Point),
     Line(Point),
-    /// A circular arc, which takes the longer way around if `large`.
+    /// Part of a circle, or of an oval with one radius across and one down. It
+    /// takes the longer way around if `large`.
     Arc {
-        radius: f32,
+        radii: Point,
         large: bool,
         clockwise: bool,
         to: Point,
@@ -72,8 +73,23 @@ impl Path {
 
     pub fn arc(mut self, radius: f32, large: bool, clockwise: bool, x: f32, y: f32) -> Self {
         self.0.push(Step::Arc {
-            radius,
+            radii: Point {
+                x: radius,
+                y: radius,
+            },
             large,
+            clockwise,
+            to: Point { x, y },
+        });
+        self
+    }
+
+    /// The shorter way along an oval, with its radius across and its radius down.
+    pub fn oval(mut self, radii: (f32, f32), clockwise: bool, x: f32, y: f32) -> Self {
+        let (across, down) = radii;
+        self.0.push(Step::Arc {
+            radii: Point { x: across, y: down },
+            large: false,
             clockwise,
             to: Point { x, y },
         });

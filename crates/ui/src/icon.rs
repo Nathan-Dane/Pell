@@ -148,15 +148,30 @@ pub(super) fn hint_face(p: Palette, lines: impl IntoIterator<Item = String>) -> 
 
 /// Draw an icon at one of its own sizes. Nothing else in the kit draws icons.
 pub(super) fn icon(icon: Icon, size: IconSize, ink: u32) -> impl IntoElement + Styled {
-    element(icon, size, Some(rgb(ink).into()))
+    weighted_icon(icon, size, ICON_WEIGHT, ink)
+}
+
+/// The same icon at another weight, which the gallery shows for comparison.
+pub(super) fn weighted_icon(
+    icon: Icon,
+    size: IconSize,
+    weight: f32,
+    ink: u32,
+) -> impl IntoElement + Styled {
+    element(icon, size, weight, Some(rgb(ink).into()))
 }
 
 /// The same icon in the color of the text around it, which can change on hover.
 pub(super) fn text_icon(icon: Icon, size: IconSize) -> impl IntoElement + Styled {
-    element(icon, size, None)
+    element(icon, size, ICON_WEIGHT, None)
 }
 
-fn element(icon: Icon, size: IconSize, ink: Option<Hsla>) -> impl IntoElement + Styled {
+fn element(
+    icon: Icon,
+    size: IconSize,
+    weight: f32,
+    ink: Option<Hsla>,
+) -> impl IntoElement + Styled {
     canvas(
         |_, _, _| (),
         move |bounds, (), window, _| {
@@ -164,7 +179,7 @@ fn element(icon: Icon, size: IconSize, ink: Option<Hsla>) -> impl IntoElement + 
             // Only the corner moves to a whole device pixel. Rounding a line's
             // width too would undo the balance between sizes and weights.
             let origin = window.pixel_snap_point(bounds.origin);
-            let drawing = geometry::drawing(icon, size, IconWeight::new(ICON_WEIGHT));
+            let drawing = geometry::drawing(icon, size, IconWeight::new(weight));
             for stroke in &drawing.strokes {
                 // One path for all lines of a width, so crossings stay even in
                 // translucent ink.
@@ -204,12 +219,12 @@ fn paint(
             Step::Move(to) => path.move_to(at(to)),
             Step::Line(to) => path.line_to(at(to)),
             Step::Arc {
-                radius,
+                radii,
                 large,
                 clockwise,
                 to,
             } => path.arc_to(
-                point(px(radius), px(radius)),
+                point(px(radii.x), px(radii.y)),
                 px(0.),
                 large,
                 clockwise,

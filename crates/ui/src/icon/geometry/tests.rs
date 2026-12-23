@@ -21,14 +21,17 @@ fn numbers(step: &Step) -> (char, Vec<f32>) {
         Step::Move(to) => ('M', vec![to.x, to.y]),
         Step::Line(to) => ('L', vec![to.x, to.y]),
         Step::Arc {
-            radius,
+            radii,
             large,
             clockwise,
             to,
         } => {
             let flag = |on| if on { 1. } else { 0. };
             let flags = [0., flag(large), flag(clockwise)];
-            ('A', [&[radius, radius], &flags[..], &[to.x, to.y]].concat())
+            (
+                'A',
+                [&[radii.x, radii.y], &flags[..], &[to.x, to.y]].concat(),
+            )
         }
         Step::Curve { control, to } => ('Q', vec![control.x, control.y, to.x, to.y]),
         Step::Close => ('Z', vec![]),
@@ -79,19 +82,21 @@ fn flatten(steps: &[Step]) -> Vec<Vec<Point>> {
                 }
             })),
             Step::Arc {
-                radius,
+                radii,
                 large,
                 clockwise,
                 to,
             } => {
-                let (dx, dy) = (to.x - from.x, to.y - from.y);
+                // Stretch an oval into a circle and back.
+                let (radius, stretch) = (radii.x, radii.x / radii.y);
+                let (dx, dy) = (to.x - from.x, (to.y - from.y) * stretch);
                 let chord = dx.hypot(dy);
                 let height = (radius * radius - chord * chord / 4.).max(0.).sqrt();
                 let side = if large == clockwise { -height } else { height };
                 let x = f32::midpoint(from.x, to.x) - dy / chord * side;
-                let y = f32::midpoint(from.y, to.y) + dx / chord * side;
-                let start = (from.y - y).atan2(from.x - x);
-                let end = (to.y - y).atan2(to.x - x);
+                let y = f32::midpoint(from.y, to.y) * stretch + dx / chord * side;
+                let start = (from.y * stretch - y).atan2(from.x - x);
+                let end = (to.y * stretch - y).atan2(to.x - x);
                 let turn = if clockwise {
                     (end - start).rem_euclid(TAU)
                 } else {
@@ -101,7 +106,7 @@ fn flatten(steps: &[Step]) -> Vec<Vec<Point>> {
                     let angle = start + turn * piece as f32 / PIECES as f32;
                     Point {
                         x: x + radius * angle.cos(),
-                        y: y + radius * angle.sin(),
+                        y: (y + radius * angle.sin()) / stretch,
                     }
                 }));
             }
@@ -302,6 +307,72 @@ fn gaps_stay_open_at_every_weight() {
                 regular,
                 "{icon:?} {size:?} closes at {weight}"
             );
+        }
+    }
+}
+
+/// The upper curve of the S stops above the line, round end included. The lower
+/// one starts on the line without showing above it.
+#[test]
+fn the_strikethrough_line_joins_only_the_lower_curve() {
+    for size in IconSize::ALL {
+        // The same at every weight.
+        let gap = match size {
+            IconSize::Small => 1.,
+            IconSize::Medium => 1.125,
+            IconSize::Large => 1.5,
+        };
+        for weight in (500..=700).step_by(10) {
+            let weight = weight as f32;
+            let drawing = drawn(Icon::Strike, size, weight);
+            assert!(drawing.filled.is_empty());
+            let [stroke] = &drawing.strokes[..] else {
+                panic!("one set of lines");
+            };
+            let lines = flatten(&stroke.steps);
+            let [upper, lower, bar] = &lines[..] else {
+                panic!("two curves and a line");
+            };
+            // One unbroken line, wider than the letter.
+            let [from, to] = bar[..] else {
+                panic!("a straight line");
+            };
+            assert_eq!(from.y, to.y);
+            for point in upper.iter().chain(lower) {
+                assert!((from.x..=to.x).contains(&point.x));
+            }
+            // Half of each line's width lies between their centers.
+            let clear = upper
+                .iter()
+                .map(|point| from.y - point.y - stroke.width)
+                .fold(f32::MAX, f32::min);
+            assert!(
+                (clear - gap).abs() < 0.01,
+                "{size:?} at {weight} leaves {clear}"
+            );
+            // The lower curve is as wide as the line, so none of it shows above
+            // the line while its center is no higher.
+            assert_eq!(lower[0].y, from.y, "{size:?} at {weight} misses the line");
+            assert!(
+                lower.iter().all(|point| point.y > from.y - 0.001),
+                "{size:?} at {weight} shows above the line"
+            );
+            // Turned halfway around, the lower curve covers the upper one, so
+            // the gap is all that was taken from the letter.
+            let side = side(Icon::Strike, size);
+            for point in upper {
+                let (x, y) = (side - point.x, side - point.y);
+                let away = lower.windows(2).map(|pair| {
+                    let (dx, dy) = (pair[1].x - pair[0].x, pair[1].y - pair[0].y);
+                    let (x, y) = (x - pair[0].x, y - pair[0].y);
+                    let along = ((x * dx + y * dy) / (dx * dx + dy * dy)).clamp(0., 1.);
+                    (x - dx * along).hypot(y - dy * along)
+                });
+                let away = away.fold(f32::MAX, f32::min);
+                assert!(away < 0.02, "{size:?} at {weight} is {away} off");
+            }
+            let painted = Coverage::of(Icon::Strike, size, weight, 0.);
+            assert_eq!(painted.parts_and_holes(), (2, 0), "{size:?} at {weight}");
         }
     }
 }

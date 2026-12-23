@@ -65,6 +65,16 @@ icons! {
     ZoomOut,
     ZoomReset,
     Results,
+    // What can be written in Markdown.
+    Heading,
+    Bold,
+    Italic,
+    Strike,
+    Highlight,
+    Quote,
+    List,
+    Task,
+    Columns,
     // Places in the window.
     Actions,
     Tabs,

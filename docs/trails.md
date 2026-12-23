@@ -162,6 +162,12 @@ are three different decisions.
    [CSV](../formats/adapters/csv/README.md) or [TSV](../formats/adapters/tsv/README.md)
    adapter. An extension grants no write permission.
 
+For untrimmed bytes trace [byte sources](../crates/actions/src/files/source.rs)
+and [streaming safety](../crates/storage/src/inspection/safety.rs). Run
+`cargo test --locked -p pell-storage --test windows` for file changes and split
+characters, and `cargo test --locked -p pell-actions --features test-support --test windows`
+for request counts, delayed reads and session offsets.
+
 For a wrong read-only reason run
 `cargo test --locked -p pell-views --test save_lifecycle refused_probe` and
 `cargo test --locked -p pell-desktop read_only_file`.

@@ -159,6 +159,26 @@ file work off the input thread. Actions resolves open targets, converts
 inspection pages and submits checked snapshot writes to Storage. Views checks picker and worker
 replies against the current operation and source.
 
+Storage reads original bytes at absolute offsets from one held handle.
+`Reader::window` returns up to 8,192 bytes without trimming split characters.
+`opening` returns the complete file through 131,072 bytes, including unsafe
+bytes. Reads that reach the stamped length request one extra byte to
+verify EOF, even for an empty file. Unexpected data invalidates the read.
+Above the editing limit the opening requests 8,195 bytes once. Only the first 8,192
+reach the logical window. The last three resolve the UTF-8 boundary for
+page zero, which consumes the pending opening without a second data read.
+A 64 KiB logical probe would therefore request 65,539 bytes in eight reads.
+`TextCheck` carries incomplete characters between windows and reports the
+first unsafe byte in file coordinates. Only verified EOF ends the stream.
+
+Actions exposes the same window shape for a captured session with its
+original prefix and for a shared reader. A generation identifies that reader
+across pages and jobs. Neither source grants write access. Storage checks
+length and modification time around reads and before returning a pending
+page. A short read or changed stamp invalidates the result. Replacing a
+path leaves the original handle in use. A same-length change with a restored
+timestamp can escape these checks.
+
 A picker holds target metadata. Open needs no draft. Direct Save and an
 accepted Save As validate the target before capturing a reader. Clones of
 `SavedText` share one reservation. Writers borrow the prefix and snapshot

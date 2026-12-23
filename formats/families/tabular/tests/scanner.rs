@@ -1,4 +1,6 @@
-use pell_format_tabular::{Dialect, End, Limit, MAX_FIELDS, MAX_STEP_BYTES, Record, Scanner, Step};
+use pell_format_tabular::{
+    Dialect, End, Form, Limit, MAX_FIELDS, MAX_STEP_BYTES, Record, Scanner, Step, fields, value,
+};
 
 const COMMA: Dialect = Dialect {
     delimiter: b',',
@@ -89,11 +91,36 @@ fn compare<'a>(
     assert_eq!(&(records, end), expected, "{d:?}");
 }
 
-fn check_coverage(bytes: &[u8], (records, end): &(Vec<Record>, End)) {
+fn check_coverage(bytes: &[u8], d: Dialect, (records, end): &(Vec<Record>, End)) {
     let mut rebuilt = bytes[..if bytes.starts_with(BOM) { 3 } else { 0 }].to_vec();
     for &Record { start, end, next } in records {
         assert_eq!(start as usize, rebuilt.len());
-        rebuilt.extend_from_slice(&bytes[start as usize..end as usize]);
+        let body = &bytes[start as usize..end as usize];
+        let mut row = Vec::new();
+        fields(body, start, d, &mut row).expect("complete record");
+        assert!(!row.is_empty());
+        for (i, field) in row.iter().enumerate() {
+            if i != 0 {
+                rebuilt.push(d.delimiter);
+            }
+            assert_eq!(field.range.start, rebuilt.len() as u64);
+            let decoded = value(body, start, field, d).expect("field in record");
+            if field.form == Form::Quoted {
+                let quote = d.quote.expect("quoted dialect");
+                rebuilt.push(quote);
+                for &byte in decoded.iter() {
+                    if byte == quote {
+                        rebuilt.push(quote);
+                    }
+                    rebuilt.push(byte);
+                }
+                rebuilt.push(quote);
+            } else {
+                rebuilt.extend_from_slice(&decoded);
+            }
+            assert_eq!(field.range.end, rebuilt.len() as u64);
+        }
+        assert_eq!(end, rebuilt.len() as u64);
         rebuilt.extend_from_slice(&bytes[end as usize..next as usize]);
     }
     let stop = match *end {
@@ -134,7 +161,7 @@ fn every_partition_of_short_inputs() {
     for &bytes in fixtures {
         for d in dialects() {
             let expected = read(bytes, d);
-            check_coverage(bytes, &expected);
+            check_coverage(bytes, d, &expected);
             for mask in 0..1usize << bytes.len().saturating_sub(1) {
                 let mut index = 0;
                 let chunks = bytes.split_inclusive(|_| {
@@ -159,7 +186,7 @@ fn long_input_matches_at_every_chunk_size_through_4096() {
     }
     bytes.extend_from_slice(b"ok,\r\n\"unfinished");
     let expected = read(&bytes, COMMA);
-    check_coverage(&bytes, &expected);
+    check_coverage(&bytes, COMMA, &expected);
     for size in (1..=4096).chain([8192, bytes.len()]) {
         compare(bytes.chunks(size), COMMA, &expected);
     }
@@ -179,7 +206,7 @@ fn seeded_bytes_and_splits() {
             .collect();
         for d in dialects() {
             let expected = read(&bytes, d);
-            check_coverage(&bytes, &expected);
+            check_coverage(&bytes, d, &expected);
             compare(
                 bytes.split_inclusive(|_| random().is_multiple_of(13)),
                 d,
@@ -231,7 +258,7 @@ fn field_limit_is_terminal_and_keeps_prior_records() {
     bytes.extend(vec![b','; MAX_FIELDS]);
     bytes.extend_from_slice(b"\"\n");
     let expected = read(&bytes, COMMA);
-    check_coverage(&bytes, &expected);
+    check_coverage(&bytes, COMMA, &expected);
     for size in 1..=4096 {
         compare(bytes.chunks(size), COMMA, &expected);
     }

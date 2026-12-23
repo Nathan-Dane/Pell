@@ -61,35 +61,59 @@ pub(super) fn notices_top(depth: Pixels) -> Pixels {
     depth.max(px(TOP + GROUP)) + px(CLEAR)
 }
 
+/// What there is to say about files, whichever surface shows it.
+#[derive(Default)]
+pub(super) struct Messages {
+    /// Belongs to the tab on screen and stays until a save succeeds.
+    pub disk_warning: Option<&'static str>,
+    pub failure: Option<&'static str>,
+    pub other: Option<gpui::SharedString>,
+    pub hold: Option<&'static str>,
+    /// A folder that could not be chosen, then one that could not be listed.
+    pub folder: [Option<&'static str>; 2],
+    pub progress: Option<(Icon, &'static str)>,
+}
+
+pub(super) fn messages(from: Messages) -> impl Iterator<Item = Message> {
+    let plain = |text: Option<&'static str>| text.map(gpui::SharedString::from);
+    let [choice, listing] = from.folder;
+    let (background, progress) = from.progress.unzip();
+    [
+        ("disk-warning", Icon::FileChanged, plain(from.disk_warning)),
+        ("file-failure", Icon::Warning, plain(from.failure)),
+        ("other-file", Icon::Warning, from.other),
+        ("file-hold", Icon::Info, plain(from.hold)),
+        ("folder-choice", Icon::FolderWarning, plain(choice)),
+        ("folder-listing", Icon::FolderWarning, plain(listing)),
+        (
+            "file-progress",
+            background.unwrap_or(Icon::Loading),
+            plain(progress),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(id, icon, text)| {
+        Some(Message {
+            id,
+            icon,
+            text: text?,
+        })
+    })
+}
+
 impl Host {
     /// Messages about files, most urgent first, with every name in full.
     pub(super) fn file_messages(
         &self,
         progress: Option<&'static str>,
     ) -> impl Iterator<Item = Message> + use<> {
-        let [choice, listing] = self.folder_notices();
-        let plain = |text: Option<&'static str>| text.map(gpui::SharedString::from);
-        let other = self.file_notice.as_ref().map(FileNotice::full);
-        [
-            (
-                "disk-warning",
-                Icon::FileChanged,
-                plain(self.disk_warning()),
-            ),
-            ("file-failure", Icon::Warning, plain(self.file_failure)),
-            ("other-file", Icon::Warning, other),
-            ("file-hold", Icon::Info, plain(self.hold_feedback())),
-            ("folder-choice", Icon::FolderWarning, plain(choice)),
-            ("folder-listing", Icon::FolderWarning, plain(listing)),
-            ("file-progress", self.background_icon(), plain(progress)),
-        ]
-        .into_iter()
-        .filter_map(|(id, icon, text)| {
-            Some(Message {
-                id,
-                icon,
-                text: text?,
-            })
+        messages(Messages {
+            disk_warning: self.disk_warning(),
+            failure: self.file_failure,
+            other: self.file_notice.as_ref().map(FileNotice::full),
+            hold: self.hold_feedback(),
+            folder: self.folder_notices(),
+            progress: progress.map(|text| (self.background_icon(), text)),
         })
     }
 

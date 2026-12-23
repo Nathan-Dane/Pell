@@ -1,9 +1,12 @@
 //! File authority and saved baselines belong to the editing session.
-use super::{CloseRequest, Inspection, Model, NoteIdentity, Presenter, ReadError, Snapshot, en};
+use super::{
+    CloseRequest, Inspection, Model, NoteIdentity, Presenter, ReadError, Snapshot, en, en::facts,
+};
 pub use crate::en::file as labels;
 use crate::icon::Icon;
 use pell_actions::{Rejection, SavedText, TextSnapshot};
 use std::{
+    io::{self, ErrorKind},
     path::{Path, PathBuf},
     sync::{
         Arc, OnceLock,
@@ -549,6 +552,42 @@ impl Presenter {
     }
 }
 
+/// Why complete, safe text still opened read-only. Say only what the check
+/// proved. One error kind can have several causes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReadOnlyReason {
+    NotWritable,
+    /// A link in the path, extra hard links or metadata a save cannot keep.
+    Unsupported,
+    Location,
+    Changed,
+    Unchecked,
+}
+
+impl ReadOnlyReason {
+    fn from_probe(error: &io::Error) -> Self {
+        match error.kind() {
+            ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => Self::NotWritable,
+            ErrorKind::Unsupported => Self::Unsupported,
+            // Storage rejects a path itself. The system uses the same kind for
+            // other failures, which say nothing about the location.
+            ErrorKind::InvalidInput if error.raw_os_error().is_none() => Self::Location,
+            ErrorKind::AlreadyExists | ErrorKind::NotFound => Self::Changed,
+            _ => Self::Unchecked,
+        }
+    }
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::NotWritable => facts::SOURCE_NOT_WRITABLE,
+            Self::Unsupported => facts::SOURCE_UNSUPPORTED,
+            Self::Location => facts::SOURCE_LOCATION,
+            Self::Changed => facts::SOURCE_CHANGED,
+            Self::Unchecked => facts::SOURCE_UNCHECKED,
+        }
+    }
+}
+
 /// Stage a replacement completely before requesting permission to leave the
 /// current document. Large or undecodable input stays in read-only inspection.
 pub enum Opened {
@@ -572,13 +611,15 @@ impl Files {
         let Some((control, _)) = i.present().edit_copy else {
             return Ok(Opened::ReadOnly(i.with_path(path)));
         };
-        let Some(version) = self
-            .checked
-            .probe(&path)
-            .ok()
-            .filter(|version| i.editable_matches(version.text()))
-        else {
-            return Ok(Opened::ReadOnly(i.with_path(path)));
+        let version = match self.checked.probe(&path) {
+            Ok(version) if i.editable_matches(version.text()) => version,
+            refused => {
+                let reason = refused.map_or_else(
+                    |error| ReadOnlyReason::from_probe(&error),
+                    |_| ReadOnlyReason::Changed,
+                );
+                return Ok(Opened::ReadOnly(i.with_path(path).with_reason(reason)));
+            }
         };
         let hint = i.extension_hint();
         let mut p = i

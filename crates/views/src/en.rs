@@ -152,6 +152,14 @@ pub(super) mod facts {
     pub const SAVE_AS: &str = "Use Save As to create a file.";
     pub const SOURCE: &str = "Read-only.";
     pub const SOURCE_COPY: &str = "The original is read-only. Edits need a separate copy.";
+    pub const SOURCE_NOT_WRITABLE: &str =
+        "Read-only. This file is not writable now. Edits need a separate copy.";
+    pub const SOURCE_UNSUPPORTED: &str = "Read-only. The path may use a link, or the file may have extra hard links or metadata that Pell cannot keep. Edits need a separate copy.";
+    pub const SOURCE_LOCATION: &str =
+        "Read-only. Pell cannot save to this kind of path. Edits need a separate copy.";
+    pub const SOURCE_CHANGED: &str = "Read-only. The file changed or moved while it was opening. Close this tab and open it again, or edit a copy of the text shown.";
+    pub const SOURCE_UNCHECKED: &str =
+        "Read-only. Pell could not check this file for saving. Edits need a separate copy.";
     pub const SOURCE_RAW: &str = "Read-only. This page contains raw bytes.";
     pub const SOURCE_INCOMPLETE: &str =
         "Read-only. Editing needs complete, supported text within the limit.";
@@ -349,6 +357,7 @@ pub mod file {
     pub const EXISTS: &str = "A file already exists here. Choose another name or location.";
     pub const CONFLICT: &str =
         "The destination changed on disk. Compare the files or choose another location.";
+    pub const CONFLICT_SAME_TEXT: &str = "Both versions have the same text, but the file changed on disk since Pell last checked it. Choose another location to save.";
     pub const MISSING: &str =
         "This file was moved or deleted. Save As can create it again or use another name.";
     pub const UNREADABLE: &str =
@@ -370,6 +379,7 @@ pub mod file {
     pub const NOT_ON_DISK: &str = "No file is at this location.";
     pub const REPLACE_TITLE: &str = "Replace this file?";
     pub const REPLACE_MESSAGE: &str = "Review the disk version and your proposed text.";
+    pub const REPLACE_SAME_TEXT: &str = "This file already has the same text as your draft.";
     pub const REPLACE_FILE: &str = "Replace File";
     pub const INVALID: &str = "Remove unsupported control characters before saving.";
     pub const STALE: &str = "The document changed. Check the destination before trying again.";

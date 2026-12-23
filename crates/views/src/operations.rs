@@ -379,6 +379,22 @@ impl FileReview {
         matches!(self.disk, Found::Missing)
     }
 
+    fn same_text(&self) -> bool {
+        self.disk() == Some(self.proposed())
+    }
+
+    /// Two identical texts look like a mistake, so say that they match. The check
+    /// does not tell what else about the file changed.
+    pub fn summary(&self) -> &'static str {
+        match (self.can_replace(), self.same_text()) {
+            (true, true) => labels::REPLACE_SAME_TEXT,
+            (true, false) => labels::REPLACE_MESSAGE,
+            (false, _) if self.is_missing() => labels::MISSING,
+            (false, true) => labels::CONFLICT_SAME_TEXT,
+            (false, false) => labels::CONFLICT,
+        }
+    }
+
     fn bound_conflict(&self) -> Option<DiskConflict> {
         self.bound_conflict.then_some(if self.is_missing() {
             DiskConflict::Missing

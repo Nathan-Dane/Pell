@@ -1,4 +1,7 @@
-use super::{Action, Control, FileFacts, Intent, Presenter, en, file_facts, files::FileDetails};
+use super::{
+    Action, Control, FileFacts, Intent, Presenter, en, file_facts,
+    files::{FileDetails, ReadOnlyReason},
+};
 use crate::tool::Tool;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -43,6 +46,8 @@ pub struct Inspection {
     result: Option<Result<InspectedPage, ReadError>>,
     extension_hint: Option<&'static str>,
     path: Option<PathBuf>,
+    /// Set only when complete text could not open for editing.
+    reason: Option<ReadOnlyReason>,
 }
 
 pub struct InspectionView<'a> {
@@ -107,7 +112,13 @@ impl Inspection {
             result: None,
             extension_hint: None,
             path: None,
+            reason: None,
         }
+    }
+
+    pub(super) fn with_reason(mut self, reason: ReadOnlyReason) -> Self {
+        self.reason = Some(reason);
+        self
     }
 
     pub fn with_path(mut self, path: PathBuf) -> Self {
@@ -154,7 +165,8 @@ impl Inspection {
             labels::size(end, false)
         };
         let writing = if copy.is_some() {
-            labels::SOURCE_COPY
+            self.reason
+                .map_or(labels::SOURCE_COPY, ReadOnlyReason::label)
         } else if raw {
             labels::SOURCE_RAW
         } else {

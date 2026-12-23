@@ -44,10 +44,22 @@ Use temporary examples for these checks.
 
 Delete the open file and try Save. It should say the file is missing, and Save As
 with the same name should create it. Repeat with a renamed file, which should keep
-its bytes, then move it back and Save. Rename it again, let Save fail, choose
-Close, move the file back and press Save in the question. The window should close
-with your edits in the file. Make the file read-only and Save. Your edits
-should stay, and Save should work once access returns. Save As over a file that is
+its bytes, then move it back and Save. Rename it again, let Save fail and close
+the window. Move the file back and press Save in the question. The window should
+close with your edits in the file. Closing only the last tab instead leaves an
+empty window. Make the file read-only and Save. Your edits
+should stay, and Save should work once access returns. While the closing question
+is open, choose Save As and pick the file's own new name. The whole reason should
+be readable at the smallest window size.
+
+Change only the permissions of an open, unedited file and Save. The comparison
+should say that both versions have the same text. Cancel, then check that one
+warning stays visible while you type, open Files, fill the window with it, switch
+tabs and back, and enter full screen. Save As with a new name should clear it.
+
+Open a read-only file, a symbolic link and a file with a second hard link. Each
+should offer Edit a copy, and File details should say why under Writing. Edit the
+copy and check that the original keeps its bytes. Save As over a file that is
 not UTF-8 text should leave it alone and ask for another name. So should Save As
 over a symbolic link, with a message about the link and not about open tabs.
 

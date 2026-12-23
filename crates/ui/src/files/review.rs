@@ -100,13 +100,7 @@ impl Host {
         } else {
             text::COMPARE
         };
-        let summary = if can_replace {
-            text::REPLACE_MESSAGE
-        } else if review.is_missing() {
-            text::MISSING
-        } else {
-            text::CONFLICT
-        };
+        let summary = review.summary();
         let summary = match self.file_lifecycle.phase() {
             super::FilePhase::Failed {
                 error:

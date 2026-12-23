@@ -270,7 +270,7 @@ Enter restores the original width.
 | What you see | What it means | What to do |
 | --- | --- | --- |
 | Editable note | Pell read the complete text and checked a matching writable version. | Edit normally and use Save. |
-| Read-only with **Edit a copy** | The text fits, but direct editing of the original is unavailable. | Edit a separate copy and use Save As with a new name. |
+| Read-only with **Edit a copy** | The text fits, but direct editing of the original is unavailable. [File details](#check-file-details) says why. | Edit a separate copy and use Save As with a new name. |
 | Read-only pages | The file is too large, or contains bytes that cannot be edited safely. Even a small file can span several pages. | Next and Previous are available only when there is a page in that direction. Offsets count bytes from the start of the file. |
 | Open failed | Pell could not obtain a usable read. | Check the path and access, then reopen. |
 
@@ -298,6 +298,21 @@ appears here too. A file that changed or went missing opens the comparison inste
 | Size | UTF-8 bytes in the open text, including any BOM and unsaved edits. A read-only file shows More than until you reach its last page. |
 | Edit limit | The most bytes the editor accepts. |
 | Writing | Whether to use Save or Save As, or what keeps the file read-only. |
+
+When a file offers **Edit a copy**, Writing gives the reason that the original
+stays read-only.
+
+| Writing says | What to know |
+| --- | --- |
+| Not writable now | The system refused write access. Pell does not know whether the file, its folder or the disk is the cause. |
+| Links or metadata | The file or a folder in its path can be a link, or the file has extra hard links or metadata that a save could lose. These share one message. |
+| This kind of path | Pell does not save there. On Windows this includes network paths without a drive letter. |
+| Changed or moved | The file on disk no longer matched the text that Pell had read. Close the tab and open the file again. |
+| Could not check | The check failed without a clear reason. |
+
+The copy starts with the text on screen, even if the file has changed since.
+Making or editing it never writes to the original. Pell checks once, when the file opens. To check
+again, close the tab and open the file.
 
 Size counts committed text. It can differ from the file on disk while you
 have unsaved edits or after another program changes the file.
@@ -361,7 +376,9 @@ program shows up at your next Save.
 - **File changed on disk?** Compare the disk version with your draft.
   Cancel leaves your edits open. Use Save As with a fresh name to keep both.
   To load the disk version instead, close the tab without saving and open the
-  file again. A change to the file's permissions alone counts too.
+  file again. A change to the file's permissions alone counts too. If both
+  versions have the same text, the comparison says so. Pell does not tell you
+  what else about the file changed.
 - **Missing on disk?** The file was moved, renamed or deleted. Save As with the
   same name creates it again, and never replaces a file that has appeared there.
   Moving the original back lets Save work again, also from the question Pell asks

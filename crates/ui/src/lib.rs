@@ -302,6 +302,7 @@ impl Host {
                 window.focus(&focus, cx);
             } else if let Some(focus) = self
                 .tab_list_fallback(cx)
+                .or_else(|| self.overview_fallback(window))
                 .or_else(|| self.sidebar_fallback(window, cx))
             {
                 window.focus(&focus, cx);

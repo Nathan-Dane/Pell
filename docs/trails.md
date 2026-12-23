@@ -40,9 +40,16 @@ history and viewport without accepting input meant for the previous tab.
    for Undo after a cancelled quit. The active item is optional. Run
    `cargo test -p pell-actions empty` for a workspace without one. The [desktop host](../crates/ui/src/desktop.rs)
    restores parked viewports and builds the header menus. Check active input retirement in [editor](../crates/ui/src/editor.rs).
-3. [Heading extraction](../crates/views/src/presentation/desktop.rs) returns
-   UTF-8 byte offsets. Check `outline_keeps_native_newlines_and_utf8_offsets`
-   in `pell-views`. Check [file operations](../crates/views/tests/operations.rs)
+3. For a missing or wrong heading, start at `scan` in
+   [heading extraction](../crates/views/src/presentation/desktop.rs), which finds
+   UTF-8 byte offsets, and run `cargo test -p pell-views --lib presentation::desktop`.
+   If Document overview keeps looking, lists old text or refuses a jump, follow
+   `Scans` and `Located` in [outline](../crates/ui/src/desktop/outline.rs) and run
+   `cargo test -p pell-ui --lib desktop::outline`. The
+   [overview page](../crates/ui/src/desktop/overview.rs) owns rows, keys and
+   focus. Use the `desktop::overview` filter for those, then follow the
+   manual steps in [Contributing](../CONTRIBUTING.md).
+   Check [file operations](../crates/views/tests/operations.rs)
    for pending Open decisions and [save lifecycle](../crates/views/tests/save_lifecycle.rs)
    for aliases of another tab. Follow `resolve_open` in
    [operations](../crates/views/src/operations.rs) through `Workspace::position`.
@@ -250,7 +257,8 @@ its own tests fill.
 2. [Browser](../crates/views/src/window/browser.rs) owns the picker, location,
    filter and job limits. If a folder never loads, check that the host delivers
    every reply, then follow `next_job`. If a late reply changes something, start
-   at `deliver`.
+   at `deliver`. If the list of folders is wrong or a visit is refused, start at
+   `places` and `visit_place`.
 3. [Tree](../crates/views/src/window/browser/tree.rs) keeps folders, focus and
    the displayed rows. `install` replaces a listing and repairs focus. Keys that
    survive a refresh come from `arrange` in
@@ -263,22 +271,27 @@ its own tests fill.
    `deliver_browse`. If the focused row is out of view, start at `hold_row`, or at
    `apply_filter` after a search. If a message is missing, start at `empty_message`
    for the tree and `folder_notices` for the document.
-6. [Its menus](../crates/ui/src/sidebar/popup.rs) list Sort and browse and a
-   folder's options. If a menu stays open too long, start at `settle_popup`. If a
-   shortcut acts behind one, start at `reaches_window`. If its rows, rule or
-   caption are misplaced, start at `layout`, or at `caption_lines` when a long
-   folder name wraps. A press that reaches the
-   wrong row starts at `Target` in [modal](../crates/ui/src/modal.rs).
+6. [Its menus](../crates/ui/src/sidebar/popup.rs) list Sort and browse, the folders
+   to browse and a folder's options. If a menu stays open too long, start at
+   `settle_popup`. If a shortcut acts behind one, start at `reaches_window`. If its
+   rows, rule or caption are misplaced, start at `layout`. If the focused item is
+   cut off in a low window, start at `resting`. If a long folder name breaks or
+   reads wrongly, start at `wrap` in [its lines](../crates/ui/src/sidebar/lines.rs).
+   A press that reaches the wrong row starts at `Target` in
+   [modal](../crates/ui/src/modal.rs). If the folder's name above the search is
+   missing, start at `location_parts` in [sidebar](../crates/ui/src/sidebar.rs).
 
 Run `cargo test --locked -p pell-ui --lib sidebar::tree` for rows, messages, focus and
 the search over real folders, and `cargo test --locked -p pell-ui --lib sidebar::popup`
-for menu items and keys. Follow the manual steps in
+for menu items and keys. `cargo test --locked -p pell-ui --lib sidebar::lines` covers
+long names in either direction, and `cargo test --locked -p pell-ui --lib sidebar::tests`
+the name above the search. Follow the manual steps in
 [Contributing](../CONTRIBUTING.md) for focus and scrolling in a window.
 
 Run `cargo test --locked -p pell-actions --features test-support --test browse` for
 real folders, links, a replaced root and shared names in deep listings. Run
 `cargo test --locked -p pell-views --test sidebar` for late replies, refresh,
-limits, filtering, keyboard movement and the file behind a real row. Run
+places, limits, filtering, keyboard movement and the file behind a real row. Run
 `cargo test --locked -p pell-views --lib browser` for a very deep tree on a small
 stack and for a filter cancelled partway.
 
@@ -447,9 +460,10 @@ See [performance review](performance.md) for measurement boundaries.
 
 1. If the wrong icon or name shows, start at [tools](../crates/views/src/tool.rs)
    or [file types](../crates/views/src/file_type.rs). Rows choose theirs in
-   `Row::icon` in [sidebar](../crates/views/src/presentation/sidebar.rs), and
-   file states in `state_icon` in
-   [files](../crates/views/src/presentation/files.rs).
+   `Row::icon` in [sidebar](../crates/views/src/presentation/sidebar.rs), folders
+   to browse in `Place::icon` in
+   [place](../crates/views/src/window/browser/place.rs), and file states in
+   `state_icon` in [files](../crates/views/src/presentation/files.rs).
 2. If a shape is wrong, find its entry in `master` in
    [geometry](../crates/ui/src/icon/geometry.rs). If only its place, color or
    sharpness is wrong, start at `element` in [icon](../crates/ui/src/icon.rs).

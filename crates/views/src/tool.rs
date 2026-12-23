@@ -63,7 +63,9 @@ tools! {
     OpenTabs => file::OPEN_TABS, Tabs;
     UnsavedTabs => file::RECOVER_DRAFTS, FileMarked;
     Recent => file::RECENT, Recent;
-    Outline => file::OUTLINE, Outline;
+    Outline => file::DOCUMENT_OVERVIEW, Outline;
+    /// Looks for headings again when Document overview could not list them.
+    TryAgain => file::TRY_AGAIN, Retry;
     DocumentDetails => file::DOCUMENT_DETAILS, TextDetails;
     // The text.
     Undo => en::UNDO, Undo;
@@ -79,6 +81,8 @@ tools! {
     ClearSearch => file::CLEAR_SEARCH, Close;
     Sort => file::SORT, Sort;
     BrowseFolders => file::BROWSE_FOLDERS, FolderBrowse;
+    /// The folder picker, below the folders that Browse folders lists.
+    OpenFolder => file::OPEN_FOLDER, FolderBrowse;
     BrowseFolder => file::BROWSE_FOLDER, FolderEnter;
     FolderOptions => file::FOLDER_OPTIONS, More;
     FullSidebar => file::FULL_SIDEBAR, SidebarFull;
@@ -144,11 +148,15 @@ mod tests {
         assert_eq!(Tool::AllActions.label(), Tool::BackToActions.label());
         assert_eq!(Tool::AllActions.icon(), Icon::Actions);
         assert_eq!(Tool::BackToActions.icon(), Icon::Back);
+        // Trying again opens the same page as Document overview does.
+        assert_ne!(Tool::TryAgain.label(), Tool::Outline.label());
+        assert_ne!(Tool::TryAgain.icon(), Tool::Outline.icon());
         assert_ne!(Tool::Retry.icon(), Tool::Outline.icon());
         // Replacing a file is not the same as throwing something away.
         assert_ne!(Tool::ReplaceFile.icon(), Tool::Discard.icon());
         // Only files use these. A folder has its own.
         assert_eq!(Tool::Open.icon(), Icon::OpenFile);
+        assert_eq!(Tool::OpenFolder.icon(), Icon::FolderBrowse);
         assert_eq!(Tool::Files.icon(), Icon::Sidebar);
     }
 

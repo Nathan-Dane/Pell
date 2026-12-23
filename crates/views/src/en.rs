@@ -243,10 +243,25 @@ pub mod file {
     pub const NEW_NOTE: &str = "New note";
     pub const START_WRITING: &str = "Start writing…";
     pub const RECOVER_DRAFTS: &str = "Unsaved tabs";
-    pub const OUTLINE: &str = "Outline";
+    pub const DOCUMENT_OVERVIEW: &str = "Document overview";
     pub const MORE: &str = "More";
     pub const ALL_ACTIONS: &str = "All actions";
-    pub const NO_HEADINGS: &str = "No headings";
+    pub const FINDING_HEADINGS: &str = "Finding headings…";
+    pub const NO_SOURCE: &str = "No source text in this view";
+    pub const HEADINGS_BUSY: &str = "Could not list headings. Try again shortly.";
+    pub const TRY_AGAIN: &str = "Try again";
+    pub fn listed_headings(count: usize, more: bool) -> String {
+        let number = super::facts::grouped(count as u64);
+        match count {
+            0 => "No headings".to_owned(),
+            _ if more => format!("First {number} headings"),
+            1 => format!("{number} heading"),
+            _ => format!("{number} headings"),
+        }
+    }
+    pub fn heading_level(depth: usize) -> String {
+        format!("Level {depth}")
+    }
     pub const NO_RECENT: &str = "No recent files";
     pub const NO_DRAFTS: &str = "No unsaved tabs";
     pub fn more_tabs(hidden: usize) -> String {
@@ -274,6 +289,9 @@ pub mod file {
     pub const SORT_BY: &str = "Sort by";
     pub const SORT_NAME: &str = "Name";
     pub const BROWSE_FOLDERS: &str = "Browse folders…";
+    /// Names the menu that lists the folders. It opens nothing itself.
+    pub const BROWSE_TITLE: &str = "Browse folders";
+    pub const OPEN_FOLDER: &str = "Open folder…";
     pub const BROWSE_LOCATIONS: &str = "Browse locations";
     pub const PREVIOUS_LOCATION: &str = "Previous location";
     pub const BROWSE_FOLDER: &str = "Browse folder";

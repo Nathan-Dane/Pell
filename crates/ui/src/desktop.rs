@@ -22,7 +22,7 @@ use pell_views::{
         Continuation, FileCommand, FileCompletion, FileKind, FileMenu, OpenId, PickerCompletion,
     },
     presentation::{
-        Affinity, Anchor, CloseRequest, Content, Intent, Selection,
+        CloseRequest, Content, Intent,
         files::{FileDetails, Opened, labels as text},
         shell::{self, Tab},
     },
@@ -38,6 +38,8 @@ use std::{
 use tab_list::Section;
 
 mod details;
+mod outline;
+mod overview;
 mod reorder;
 pub(super) mod tab_list;
 
@@ -78,6 +80,7 @@ pub(super) struct Tabs {
     /// Focus follows a tab's identity, so it survives a move.
     focus: HashMap<OpenId, FocusHandle>,
     gesture: reorder::Gesture,
+    scans: outline::Scans,
     /// Where the last moved tab went, for screen readers.
     moved: Option<gpui::SharedString>,
     /// The painted header, which menus use as their anchor.
@@ -409,7 +412,8 @@ pub(super) enum Page {
     Start,
     /// A live list of tabs or files. The overflow control opens the first.
     List(Section),
-    Outline,
+    /// Headings of the active note.
+    Overview,
     /// Folded header commands and the way to every other action.
     More,
     /// Every action the active document supports.
@@ -429,7 +433,7 @@ impl Page {
 
     /// Whether the menu's scroll position belongs to its rows.
     fn scrolls_rows(self) -> bool {
-        !matches!(self, Self::List(_) | Self::Document)
+        !matches!(self, Self::List(_) | Self::Document | Self::Overview)
     }
 }
 
@@ -449,7 +453,7 @@ impl Trigger {
         match page {
             Page::Start => Self::Plus,
             Page::List(_) => open.unwrap_or(Self::Overflow),
-            Page::Outline | Page::More | Page::Actions | Page::Document => Self::More,
+            Page::Overview | Page::More | Page::Actions | Page::Document => Self::More,
         }
     }
 }
@@ -529,7 +533,7 @@ fn actions(screen: &Screen, pending: Pending) -> Vec<(Home, Tool, Action)> {
     list.push((Home::Window, Tool::OpenTabs, list_page(Section::Tabs)));
     list.push((Home::Window, Tool::UnsavedTabs, list_page(Section::Unsaved)));
     if matches!(screen, Screen::Example(_)) {
-        list.push((Home::More, Tool::Outline, Action::Page(Page::Outline)));
+        list.push((Home::More, Tool::Outline, Action::Page(Page::Overview)));
         list.push((
             Home::Window,
             Tool::DocumentDetails,
@@ -584,23 +588,20 @@ enum Entry {
     Tool(Tool),
     /// A file, by its name and folder, with its type.
     File(String, FileType),
-    /// A heading in the text. Its words are enough, so it has no icon.
-    Heading(String),
 }
 
 impl Entry {
     fn label(&self) -> &str {
         match self {
             Self::Tool(tool) => tool.label(),
-            Self::File(label, _) | Self::Heading(label) => label,
+            Self::File(label, _) => label,
         }
     }
 
-    fn icon(&self) -> Option<Icon> {
+    fn icon(&self) -> Icon {
         match self {
-            Self::Tool(tool) => Some(tool.icon()),
-            Self::File(_, kind) => Some(kind.icon()),
-            Self::Heading(_) => None,
+            Self::Tool(tool) => tool.icon(),
+            Self::File(_, kind) => kind.icon(),
         }
     }
 }
@@ -650,19 +651,29 @@ enum Action {
     Details,
     Close,
     Open(PathBuf),
+    /// A row of the headings in Document overview.
     Heading(usize),
 }
+
+impl Action {
+    /// Whether the note must show afterwards, even if Files covers it now.
+    fn shows_text(&self) -> bool {
+        matches!(self, Self::Control(..) | Self::Heading(_))
+    }
+}
+
 pub(super) struct Menu {
     page: Page,
     trigger: Trigger,
     rows: Vec<MenuRow>,
     scroll: ScrollHandle,
     revealed: Cell<Option<ActionReveal>>,
+    overview: Option<overview::Overview>,
 }
 
 impl Menu {
     /// The focused row to scroll to after a resize, new rows or a focus change.
-    /// Tab lists and Document details keep their own scroll position.
+    /// Tab lists and the document pages keep their own scroll position.
     fn reveal(
         &self,
         focused: Option<usize>,
@@ -696,6 +707,7 @@ impl Host {
             if menu.page.section().is_some() {
                 self.retire_menu_list(window, cx);
             }
+            self.tabs.scans.cancel();
             self.tabs.epoch += 1;
             self.modal_press = None;
         }
@@ -740,6 +752,11 @@ impl Host {
             self.show_desktop_menu(page, window, cx);
             return;
         }
+        if let Action::Heading(row) = action
+            && !self.reach_heading(row, window, cx)
+        {
+            return;
+        }
         self.hide_desktop_menu(window, cx);
         match action {
             Action::Command(cmd) => {
@@ -760,8 +777,7 @@ impl Host {
         }
         self.panel = None;
         self.file_lifecycle.dismiss();
-        if matches!(action, Action::Control(..) | Action::Heading(_)) {
-            // These change the note, so it must show.
+        if action.shows_text() {
             self.sidebar.dismiss_sheet();
         }
         match action {
@@ -774,21 +790,10 @@ impl Host {
                 }
             }
             Action::Close => self.close_tab(window, cx),
-            Action::Heading(byte) => {
+            Action::Heading(_) => {
                 self.sessions.yield_focus();
-                if let Some(Screen::Example(p)) = self.sessions.active_mut()
-                    && let Some(input) = p.source_input()
-                {
-                    let _ = p.select_source(
-                        &input,
-                        Selection::caret(Anchor {
-                            byte,
-                            affinity: Affinity::After,
-                        }),
-                    );
-                    self.editor.reveal();
-                    self.focus_editor(window, cx);
-                }
+                self.editor.reveal();
+                self.focus_editor(window, cx);
             }
             _ => {}
         }
@@ -954,14 +959,7 @@ impl Host {
                     Action::Page(Page::List(Section::Recent)),
                 );
             }
-        } else if page == Page::Outline {
-            if let Some(Screen::Example(p)) = self.sessions.active()
-                && let Some(input) = p.source_input()
-            {
-                for (byte, name) in pell_views::presentation::desktop::headings(&input.text) {
-                    row(Entry::Heading(name.to_owned()), Action::Heading(byte));
-                }
-            }
+        } else if page == Page::Overview {
             // A way back, and a focus target when there are no headings.
             row(
                 Entry::Tool(Tool::BackToActions),
@@ -975,8 +973,12 @@ impl Host {
         if previous.is_some_and(|menu| menu.page.section().is_some()) {
             self.retire_menu_list(window, cx);
         }
+        self.tabs.scans.cancel();
+        let overview = (page == Page::Overview).then(|| overview::Overview::new(cx));
         let focus = if let Some(section) = page.section() {
             self.mount_tab_list(section, window, cx)
+        } else if let Some(overview) = &overview {
+            overview.status().clone()
         } else {
             rows[0].focus.clone()
         };
@@ -987,7 +989,11 @@ impl Host {
             rows,
             scroll: ScrollHandle::new(),
             revealed: Cell::new(None),
+            overview,
         });
+        if page == Page::Overview {
+            self.scan_headings(window, cx);
+        }
         cx.notify();
     }
 
@@ -1063,6 +1069,10 @@ impl Host {
             self.tab_list_key(event, window, cx);
             return;
         }
+        if menu.page == Page::Overview && key.key != "escape" {
+            self.overview_key(event, window, cx);
+            return;
+        }
         let n = menu.rows.len();
         let current = menu
             .rows
@@ -1131,8 +1141,9 @@ impl Host {
             menu.scroll.scroll_to_item(item);
         }
         let document = menu.page == Page::Document;
+        let overview = menu.page == Page::Overview;
         let list = menu.page.section();
-        let role = if list.is_some() || document {
+        let role = if list.is_some() || document || overview {
             Role::Dialog
         } else {
             Role::Menu
@@ -1142,7 +1153,7 @@ impl Host {
             Page::List(section) => section.label(),
             Page::More => text::MORE,
             Page::Actions => text::ALL_ACTIONS,
-            Page::Outline => text::OUTLINE,
+            Page::Overview => text::DOCUMENT_OVERVIEW,
             Page::Document => text::DOCUMENT_DETAILS,
         };
         let card = modal::menu_card(("desktop-menu", epoch), p)
@@ -1163,6 +1174,12 @@ impl Host {
                         focus,
                     },
                 )| {
+                    // A link in the overview keeps its slot as headings arrive.
+                    let slot = if overview {
+                        overview::link_slot(i, menu.rows.len())
+                    } else {
+                        i
+                    };
                     let label: gpui::SharedString = entry.label().to_owned().into();
                     let command = match action {
                         Action::Command(cmd) => Some(*cmd),
@@ -1172,11 +1189,11 @@ impl Host {
                         self.tab_navigation,
                         cx,
                         p,
-                        ("nav-row", i),
+                        ("nav-row", slot),
                         text::FILES,
                         ButtonKind::Quiet,
                     )
-                    .role(if document {
+                    .role(if document || overview {
                         Role::Button
                     } else {
                         Role::MenuItem
@@ -1188,7 +1205,7 @@ impl Host {
                     .when_some(command, |el, cmd| {
                         el.aria_keyshortcuts(cmd.accessible_shortcuts())
                     })
-                    .children(entry.icon().map(|icon| lead(icon, p.ink)))
+                    .child(lead(entry.icon(), p.ink))
                     .child(
                         div()
                             .truncate()
@@ -1210,7 +1227,7 @@ impl Host {
                     let action = action.clone();
                     self.guarded_action(
                         row,
-                        modal::Target::Desktop(epoch, i),
+                        modal::Target::Desktop(epoch, slot),
                         focus,
                         cx,
                         move |h, w, cx| h.activate_desktop(action.clone(), w, cx),
@@ -1221,8 +1238,7 @@ impl Host {
         let inset = surfaces::recipe(p, SurfaceRole::Menu).geometry.inset;
         let room = client.height - top - px(14. + 2. * inset);
         let list = list.and_then(|_| self.menu_list(room.into(), p, cx));
-        // Only the link to every action is left without headings.
-        let empty = menu.page == Page::Outline && menu.rows.len() == 1;
+        let headings = self.overview_body(menu, room.into(), p, cx);
         let card = if document {
             self.document_details(card, menu, rows, p, window)
         } else {
@@ -1231,14 +1247,7 @@ impl Host {
                 .w(width)
                 .max_h(client.height - top - px(14.))
                 .track_scroll(&menu.scroll)
-                .when(empty, |el| {
-                    el.child(
-                        div()
-                            .p_2()
-                            .text_color(gpui::rgb(p.disabled))
-                            .child(text::NO_HEADINGS),
-                    )
-                })
+                .children(headings.into_iter().flatten())
                 .children(rows)
                 .children(list.into_iter().flatten())
         };
@@ -1891,7 +1900,7 @@ mod tests {
         };
         assert_eq!(
             more(&screen, true, true),
-            [text::OUTLINE, text::ALL_ACTIONS]
+            [text::DOCUMENT_OVERVIEW, text::ALL_ACTIONS]
         );
         assert_eq!(
             more(&screen, true, false),
@@ -1899,7 +1908,7 @@ mod tests {
                 text::SAVE,
                 text::DETAILS,
                 text::CLOSE_TAB,
-                text::OUTLINE,
+                text::DOCUMENT_OVERVIEW,
                 text::ALL_ACTIONS,
             ]
         );
@@ -2014,7 +2023,7 @@ mod tests {
         let screen = untitled();
         let mut icons = Vec::new();
         for (_, tool, _) in actions(&screen, Pending::Nothing) {
-            let icon = Entry::Tool(tool).icon().expect("a command has an icon");
+            let icon = Entry::Tool(tool).icon();
             assert!(!icons.contains(&icon), "{tool:?} repeats an icon");
             icons.push(icon);
         }
@@ -2022,9 +2031,8 @@ mod tests {
         let back = Entry::Tool(Tool::BackToActions);
         assert_eq!(on.label(), back.label());
         assert_ne!(on.icon(), back.icon());
-        assert_eq!(Entry::Heading("Lake.csv".into()).icon(), None);
         let recent = Entry::File("Lake.csv · Trips".into(), FileType::Table);
-        assert_eq!(recent.icon(), Some(Icon::Table));
+        assert_eq!(recent.icon(), Icon::Table);
     }
 
     #[test]
@@ -2035,6 +2043,7 @@ mod tests {
             rows: Vec::new(),
             scroll: ScrollHandle::new(),
             revealed: Cell::new(None),
+            overview: None,
         };
         let client = |height| gpui::size(px(430.), px(height));
         let last = Some(11);
@@ -2065,6 +2074,7 @@ mod tests {
             rows: Vec::new(),
             scroll: ScrollHandle::new(),
             revealed: Cell::new(None),
+            overview: None,
         };
         let key = |key, is_held| KeyDownEvent {
             keystroke: gpui::Keystroke::parse(key).expect("menu key"),
@@ -2129,7 +2139,7 @@ mod tests {
 
     #[test]
     fn pages_opened_from_more_stay_under_it() {
-        for page in [Page::More, Page::Actions, Page::Outline] {
+        for page in [Page::More, Page::Actions, Page::Overview] {
             assert!(Trigger::new(page, None) == Trigger::More);
         }
         assert!(Trigger::new(Page::Start, None) == Trigger::Plus);
@@ -2139,6 +2149,31 @@ mod tests {
             for open in [Trigger::Plus, Trigger::More] {
                 assert!(Trigger::new(list, Some(open)) == open);
             }
+        }
+    }
+
+    #[test]
+    fn choosing_a_heading_uncovers_the_note_but_opening_the_list_does_not() {
+        assert!(Action::Heading(0).shows_text());
+        for page in [Page::Overview, Page::Actions, Page::List(Section::Tabs)] {
+            assert!(!Action::Page(page).shows_text());
+        }
+        // Saving in place leaves Files open.
+        assert!(!Action::Command(FileCommand::Save).shows_text());
+    }
+
+    #[test]
+    fn headings_and_live_lists_scroll_themselves() {
+        assert!(Page::Overview.section().is_none());
+        for page in [Page::Overview, Page::Document] {
+            assert!(!page.scrolls_rows());
+        }
+        for section in Section::ALL {
+            assert!(Page::List(section).section() == Some(section));
+            assert!(!Page::List(section).scrolls_rows());
+        }
+        for page in [Page::Start, Page::More, Page::Actions] {
+            assert!(page.scrolls_rows());
         }
     }
 
@@ -2155,11 +2190,11 @@ mod tests {
                     "{section:?}"
                 );
             }
-            // Outline has no other home.
+            // Document overview has no other home.
             assert!(
                 more_actions(&screen, pending, true, true)
                     .iter()
-                    .any(|(_, action)| matches!(action, Action::Page(Page::Outline)))
+                    .any(|(_, action)| matches!(action, Action::Page(Page::Overview)))
             );
         }
     }

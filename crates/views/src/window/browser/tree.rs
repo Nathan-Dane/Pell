@@ -196,6 +196,16 @@ impl Tree {
         &self.root
     }
 
+    /// Whether this browses a folder inside the picked one.
+    pub fn is_below_root(&self) -> bool {
+        !self.names().is_empty()
+    }
+
+    /// The picked folder again, with nothing in it opened yet.
+    pub fn at_root(&self, serial: u32) -> Self {
+        Self::new(self.root.clone(), self.root.folder(), serial)
+    }
+
     /// Names from the root down to the browsed folder.
     pub fn names(&self) -> Vec<&OsStr> {
         self.folders

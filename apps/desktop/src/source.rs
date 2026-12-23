@@ -27,8 +27,8 @@ mod tests {
     };
     use pell_views::{
         operations::{
-            FileCompletion, FileError, FileKind, FileLifecycle, FilePhase, FileSource, OpenResult,
-            PickerCompletion,
+            Continuation, Decision, FileCommand, FileCompletion, FileError, FileKind,
+            FileLifecycle, FilePhase, FileSource, OpenResult, PickerCompletion, Transition,
         },
         presentation::{Presenter, SourceCommand, SourceSpan, files::Opened},
         window::{Screen, WindowSessions},
@@ -161,6 +161,115 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn closing_can_save_an_original_that_was_moved_back() -> io::Result<()> {
+        let folder = Folder::new("closing")?;
+        let path = folder.0.join("note");
+        let moved = folder.0.join("moved");
+        fs::write(&path, NOTE)?;
+        let Some(Opened::Editable(mut p)) = files().open(path.clone()) else {
+            panic!("expected editable file")
+        };
+        edit(&mut p, SourceCommand::Newline);
+        let draft = p.draft().expect("draft").text().to_owned();
+        let mut flow = FileLifecycle::default();
+        fs::rename(&path, &moved)?;
+        assert!(matches!(save(&mut flow, &mut p), FileCompletion::Failed));
+        assert_eq!(failure(&flow), Some(FileError::Missing));
+        flow.dismiss();
+        let Transition::Confirm(decision) = Decision::start(&mut p, Continuation::Close) else {
+            panic!("unsaved edits")
+        };
+        let offered = FileSource::Document(&p).leave_save(decision.request());
+        assert_eq!(offered, Some(FileCommand::Save));
+        flow.set_decision(decision);
+        fs::rename(&moved, &path)?;
+        assert!(matches!(
+            save(&mut flow, &mut p),
+            FileCompletion::Proceed(Continuation::Close)
+        ));
+        assert_eq!(fs::read_to_string(&path)?, draft);
+        Ok(())
+    }
+
+    #[test]
+    fn a_target_that_cannot_be_replaced_is_not_blamed_on_open_tabs() -> io::Result<()> {
+        let folder = Folder::new("targets")?;
+        let path = folder.0.join("note");
+        let other = folder.0.join("other");
+        fs::write(&path, NOTE)?;
+        fs::write(&other, "kept")?;
+        let Some(Opened::Editable(mut p)) = files().open(path.clone()) else {
+            panic!("expected editable file")
+        };
+        edit(&mut p, SourceCommand::Newline);
+        let id = OpenId::new();
+        let tab = |p: &Presenter| p.file_details()?.open_target();
+        let tabs = [(id, tab(&p).expect("saved note"))];
+        let choose = |p: &mut Presenter, tabs: &[_], path: &Path| {
+            let mut flow = FileLifecycle::default();
+            flow.open_menu();
+            let source = FileSource::Document(p);
+            let picker = flow.start_picker(FileKind::SaveAs, source).expect("picker");
+            let Some(PickerCompletion::Job(job)) =
+                flow.picked(picker, source, Ok::<_, ()>(Some(path.to_owned())))
+            else {
+                panic!("chosen destination")
+            };
+            let delivery = job.execute_with_tabs(files(), id, tabs);
+            assert!(matches!(
+                flow.deliver_document(delivery, p),
+                Some(FileCompletion::Failed)
+            ));
+            assert!(flow.review().is_none());
+            failure(&flow)
+        };
+
+        let directory = folder.0.join("directory");
+        fs::create_dir(&directory)?;
+        #[cfg(unix)]
+        let links = {
+            use std::os::unix::fs::symlink;
+            let [link, dangling] = ["link", "dangling"].map(|name| folder.0.join(name));
+            symlink(&other, &link)?;
+            symlink(folder.0.join("absent"), &dangling)?;
+            vec![link, dangling]
+        };
+        #[cfg(not(unix))]
+        let links: Vec<PathBuf> = Vec::new();
+        let mut untitled = Presenter::untitled();
+        edit(&mut untitled, SourceCommand::Newline);
+        for target in links.iter().chain([&directory]) {
+            let refused = Some(FileError::UnsupportedTarget);
+            assert_eq!(choose(&mut p, &tabs, target), refused);
+            // The reason does not depend on what else is open.
+            assert_eq!(choose(&mut untitled, &[], target), refused);
+        }
+        // A place Pell does not write to is a fault of the location instead.
+        let relative = choose(&mut p, &tabs, Path::new("relative"));
+        assert_eq!(relative, Some(FileError::Write));
+        #[cfg(unix)]
+        {
+            assert!(links.iter().all(|link| link.is_symlink()));
+            assert!(!folder.0.join("absent").exists());
+            // Here the choice is ordinary, and another tab's path is in doubt.
+            let elsewhere = folder.0.join("elsewhere");
+            fs::write(&elsewhere, NOTE)?;
+            let Some(Opened::Editable(peer)) = files().open(elsewhere.clone()) else {
+                panic!("expected editable file")
+            };
+            let peers = [(OpenId::new(), tab(&peer).expect("saved peer"))];
+            fs::remove_file(&elsewhere)?;
+            std::os::unix::fs::symlink(&path, &elsewhere)?;
+            let unverified = choose(&mut untitled, &peers, &other);
+            assert_eq!(unverified, Some(FileError::Unverified));
+        }
+        assert_eq!(fs::read(&path)?, NOTE.as_bytes());
+        assert_eq!(fs::read(&other)?, b"kept");
+        assert!(p.disk_warning().is_none());
+        Ok(())
+    }
+
     fn open_path(w: &mut WindowSessions, path: &Path) -> OpenResult {
         let mut flow = FileLifecycle::default();
         flow.open_menu();
@@ -273,33 +382,27 @@ mod tests {
         Ok(())
     }
 
-    /// A stand-in for an entry that points at a file kept elsewhere. It holds a
-    /// place and a name, with no text, history or save authority. Pell has no
-    /// such entries yet, so this shows only that one can use the open session.
-    struct Reference(PathBuf, &'static str);
-
-    impl Reference {
-        fn open(&self, w: &mut WindowSessions) -> OpenId {
-            let pinned = pin(&self.0, self.1);
-            match owner(w, &pinned) {
-                HeldOwner::One(id) => id,
-                HeldOwner::Unmatched => match open_path(w, pinned.label()) {
-                    OpenResult::Opened(opened, _) => w.add(opened.into()),
-                    _ => panic!("a file that is not open yet"),
-                },
-                other => panic!("uncertain owner: {other:?}"),
-            }
+    /// Find the open session for a listed file, or open the file at its path. The
+    /// desktop does not open files from Files yet, so this covers ownership only.
+    fn open_listed(w: &mut WindowSessions, folder: &Path, name: &str) -> OpenId {
+        let pinned = pin(folder, name);
+        match owner(w, &pinned) {
+            HeldOwner::One(id) => id,
+            HeldOwner::Unmatched => match open_path(w, pinned.label()) {
+                OpenResult::Opened(opened, _) => w.add(opened.into()),
+                _ => panic!("a file that is not open yet"),
+            },
+            other => panic!("uncertain owner: {other:?}"),
         }
     }
 
     #[test]
-    fn a_reference_and_its_file_share_one_session_and_baseline() -> io::Result<()> {
-        let folder = Folder::new("reference")?;
+    fn a_listed_file_and_its_path_share_one_session_and_baseline() -> io::Result<()> {
+        let folder = Folder::new("listed")?;
         let path = folder.0.join("note");
         fs::write(&path, NOTE)?;
         let mut w = WindowSessions::new(Screen::Example(Presenter::untitled()));
-        let reference = Reference(folder.0.clone(), "note");
-        let id = reference.open(&mut w);
+        let id = open_listed(&mut w, &folder.0, "note");
         assert!(w.activate(id));
         edit(editor(&mut w), SourceCommand::Newline);
         assert_eq!(opened_by(&mut w, &path), Some(id));
@@ -315,7 +418,7 @@ mod tests {
         ));
         assert_eq!(fs::read_to_string(&path)?, draft);
         // The save published a new file object. Both routes find the new baseline.
-        assert_eq!(reference.open(&mut w), id);
+        assert_eq!(open_listed(&mut w, &folder.0, "note"), id);
         assert_eq!(opened_by(&mut w, &path), Some(id));
         assert_eq!(w.count(), 2);
         assert!(!editor(&mut w).file_identity().expect("note").modified);

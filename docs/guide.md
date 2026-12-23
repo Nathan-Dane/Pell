@@ -364,9 +364,12 @@ program shows up at your next Save.
   file again. A change to the file's permissions alone counts too.
 - **Missing on disk?** The file was moved, renamed or deleted. Save As with the
   same name creates it again, and never replaces a file that has appeared there.
-  Moving the original back lets Save work again.
+  Moving the original back lets Save work again, also from the question Pell asks
+  when you close.
 - **Cannot compare that file?** Save As found a file that is too large or is not
   plain UTF-8 text. Pell leaves it alone. Choose another name.
+- **Cannot save over that item?** The name belongs to a link, a folder or another
+  item Pell does not replace. Choose another name.
 - **Open in another tab, or this tab's own file?** You cannot save over a file
   that is already open, even if it was renamed. Choose another name.
 - **Read-only file or folder?** The save fails and your edits stay open. Restore

@@ -43,8 +43,11 @@ pub enum ResolveError {
     Held(OpenId),
     /// More than one item already has the selected file.
     Competing,
-    /// A query failed, so an item could still have the selected file.
+    /// The selected file could not be compared with an item that may have it.
     Unverified,
+    /// The selected destination itself could not be identified, for example
+    /// because it is a link. No open item is at fault.
+    Target(std::io::ErrorKind),
 }
 
 /// A held object can route an Open after a rename or through a link. It never
@@ -71,6 +74,11 @@ impl<'a> Resolution<'a> {
         } = self;
         let writing = matches!(intent, Intent::Write { .. });
         let direct = matches!(intent,Intent::Write{bound:Some(path)} if path==selected);
+        // Check the choice first, so its own fault is not blamed on a tab.
+        if writing && !direct {
+            host.check_target(selected)
+                .map_err(|error| ResolveError::Target(error.kind()))?;
+        }
         let mut found = None;
         for (id, target) in tabs {
             let bound = if target.path == selected {

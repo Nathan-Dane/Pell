@@ -13,7 +13,7 @@ use gpui::{
 };
 use pell_design::appearance::SurfaceRole;
 use pell_views::operations::{
-    Continuation, Decision, FileCommand, FileKind, FilePhase, FileScope, Transition,
+    Continuation, Decision, FileCommand, FileKind, FilePhase, Transition,
 };
 use pell_views::presentation::{CloseAnswer, CloseRequest, files::labels};
 use pell_views::{file_type::FileType, tool::Tool};
@@ -242,7 +242,10 @@ impl Host {
         let Some(decision) = self.file_lifecycle.decision() else {
             return;
         };
-        let focus = if self.leave_save_command(decision.request()).is_some() {
+        // After a disk warning, saving may be refused. Return to the safe answer.
+        let focus = if self.disk_warning().is_none()
+            && self.leave_save_command(decision.request()).is_some()
+        {
             &dialog.save
         } else {
             &dialog.cancel
@@ -253,15 +256,7 @@ impl Host {
 
     fn leave_save_command(&self, request: CloseRequest) -> Option<FileCommand> {
         self.files?;
-        let source = self.sessions.file_source();
-        let confirmation = FileScope::Confirmation(request);
-        let target = source.target(confirmation);
-        [FileCommand::Save, FileCommand::SaveAs]
-            .into_iter()
-            .find(|&command| {
-                (command != FileCommand::Save || self.disk_warning().is_none())
-                    && target.allows(command, source, confirmation)
-            })
+        self.sessions.file_source().leave_save(request)
     }
 
     fn save_before_leave(

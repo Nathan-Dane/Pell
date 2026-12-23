@@ -908,6 +908,56 @@ fn a_missing_original_is_created_again_only_by_save_as() {
 }
 
 #[test]
+fn the_close_question_saves_a_restored_original_and_refuses_a_changed_one() {
+    for restored in [true, false] {
+        let mut p = opened();
+        insert(&mut p, "edit ");
+        let draft = p.draft().expect("draft").text().to_owned();
+        let mut flow = FileLifecycle::default();
+        let original = DISK
+            .with_borrow_mut(|disk| disk.files.remove(Path::new("bound")))
+            .expect("original");
+        let missing = save(&mut flow, &p);
+        assert!(matches!(
+            finish(&mut flow, &mut p, missing),
+            FileCompletion::Failed
+        ));
+        flow.dismiss();
+        let Transition::Confirm(decision) = Decision::start(&mut p, Continuation::Close) else {
+            panic!("unsaved edits")
+        };
+        let request = decision.request();
+        flow.set_decision(decision);
+        assert_eq!(p.disk_warning(), Some(labels::DISK_MISSING));
+        assert_eq!(Document(&p).leave_save(request), Some(FileCommand::Save));
+        if restored {
+            DISK.with_borrow_mut(|disk| disk.files.insert("bound".into(), original));
+        } else {
+            install("bound", INITIAL);
+        }
+        let job = save(&mut flow, &p);
+        let completion = finish(&mut flow, &mut p, job);
+        if restored {
+            assert!(matches!(
+                completion,
+                FileCompletion::Proceed(Continuation::Close)
+            ));
+            assert_eq!(p.disk_warning(), None);
+            assert_eq!(on_disk("bound"), Some(draft));
+        } else {
+            // An identical file is still not the one this note was saved to.
+            assert!(matches!(completion, FileCompletion::Failed));
+            assert_eq!(failure(&flow), Some(FileError::Conflict));
+            assert!(!flow.review().expect("comparison").can_replace());
+            assert!(p.pending_close() == Some(request));
+            assert_eq!(p.disk_warning(), Some(labels::DISK_CHANGED));
+            assert_eq!(on_disk("bound").as_deref(), Some(INITIAL));
+        }
+        assert_eq!(DISK.with_borrow(|disk| disk.writes), usize::from(restored));
+    }
+}
+
+#[test]
 fn a_file_without_comparable_text_is_not_reported_as_a_fault_in_the_draft() {
     let mut p = opened();
     insert(&mut p, "edit ");

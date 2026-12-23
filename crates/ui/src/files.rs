@@ -279,6 +279,7 @@ pub(super) fn failure(kind: FileKind, error: FileError) -> &'static str {
         FileError::Stale => text::DOCUMENT_CHANGED,
         FileError::Missing => text::FILE_MISSING,
         FileError::Unreadable => text::CANNOT_COMPARE,
+        FileError::UnsupportedTarget => text::CANNOT_REPLACE,
         FileError::OwnMoved => text::OWN_FILE,
         FileError::OpenElsewhere => text::OTHER_TAB,
         FileError::Unverified => text::TABS_UNCHECKED,
@@ -2228,6 +2229,10 @@ fn standard_menus_only_contain_supported_commands_and_compact_status() {
         (
             FileError::Unreadable,
             "Cannot compare that file · Choose a new name",
+        ),
+        (
+            FileError::UnsupportedTarget,
+            "Cannot save over that item · Choose a new name",
         ),
         (
             FileError::OwnMoved,

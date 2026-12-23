@@ -201,8 +201,10 @@ answer cannot move focus or end a composition in the document. The empty window
 has no menu, so failures appear as status messages beside its buttons.
 Before a picker reply changes anything, the host asks `FileLifecycle::awaits`
 whether its generation and kind are still current. A file chosen after the same
-document changed becomes `FileError::Stale`, which the host reports without
-moving focus or ending a composition. A late cancel stays silent.
+document changed becomes `FileError::Stale`. The host reports it without moving
+focus or ending a composition, unless a comparison is waiting or a close question
+is open. Those finish the composition and take focus again. A late cancel reports
+no error.
 If the set of file bindings changes before delivery, the worker checks the
 current paths and held versions again before installing any loaded session.
 A competing match activates the existing owner or leaves it parked.
@@ -347,11 +349,12 @@ offers comparison and Save As. Dismissing a warning grants no write access.
 
 A refused save marks the session as changed or missing on disk until a checked
 save succeeds. A later direct Save tries the same held version again and never
-adopts a newer one, so it works only if that exact file is back. Save As to a
+adopts a newer one, so it works only if that exact file is back. The close
+question offers it too, with Cancel as the safe default. Save As to a
 missing original uses exclusive creation. A link or another kind of item in
 place of the file or its folder counts as a change. `FileError` keeps apart a
-destination that cannot be compared, one held by this or another tab and one
-whose owner could not be checked.
+destination that cannot be compared, a link or folder that is never replaced, one
+held by this or another tab and one whose owner could not be checked.
 
 Storage serializes writes within the process. It syncs a sibling temporary
 file and rechecks the staged bytes and destination before rename. The last

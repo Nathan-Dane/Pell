@@ -211,6 +211,17 @@ impl<'a> FileSource<'a> {
         FileTarget { scope, origin }
     }
 
+    /// The save to offer while a close or replacement waits for an answer. A
+    /// known disk warning does not withhold Save, because the original may be
+    /// back. The write checks it again and refuses a changed file.
+    pub fn leave_save(self, request: CloseRequest) -> Option<FileCommand> {
+        let scope = FileScope::Confirmation(request);
+        let target = self.target(scope);
+        [FileCommand::Save, FileCommand::SaveAs]
+            .into_iter()
+            .find(|&command| target.allows(command, self, scope))
+    }
+
     fn document(self) -> Option<&'a Presenter> {
         match self {
             Self::Document(p) => Some(p),
@@ -455,6 +466,8 @@ pub enum FileError {
     Missing,
     /// Something is at a new destination, but it cannot be compared.
     Unreadable,
+    /// The destination is a link, a folder or another item Pell never replaces.
+    UnsupportedTarget,
     /// The destination is this tab's own file under another name.
     OwnMoved,
     OpenElsewhere,
@@ -495,6 +508,7 @@ impl FileError {
             Self::Conflict => labels::CONFLICT,
             Self::Missing => labels::MISSING,
             Self::Unreadable => labels::UNREADABLE,
+            Self::UnsupportedTarget => labels::UNSUPPORTED_TARGET,
             Self::OwnMoved => labels::OWN_MOVED,
             Self::OpenElsewhere => labels::OPEN_ELSEWHERE,
             Self::Unverified => labels::UNVERIFIED,
@@ -795,6 +809,8 @@ fn resolve_open(
         .execute(checked)
         .map_err(|error| match error {
             ResolveError::Unverified => FileError::Unverified,
+            ResolveError::Target(ErrorKind::Unsupported) => FileError::UnsupportedTarget,
+            ResolveError::Target(kind) => FileError::write(kind),
             ResolveError::Held(id) if Some(id) == active => FileError::OwnMoved,
             ResolveError::Held(_) | ResolveError::Competing => FileError::OpenElsewhere,
             ResolveError::Ambiguous => FileError::Ambiguous,
@@ -915,6 +931,9 @@ impl WriteJob {
                     expected: None,
                     bound_conflict: bound,
                 };
+            }
+            Err(error) if error.kind() == ErrorKind::Unsupported => {
+                return Failed(FileError::UnsupportedTarget);
             }
             Err(error) => return Failed(FileError::write(error.kind())),
         };

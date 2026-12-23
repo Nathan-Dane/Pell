@@ -359,6 +359,8 @@ pub mod file {
         "This file is open in another tab. Choose another name or location.";
     pub const UNVERIFIED: &str =
         "Could not check this file against your open tabs. Choose a new name or try again.";
+    pub const UNSUPPORTED_TARGET: &str =
+        "Pell cannot check or replace this item, such as a link or folder. Choose another name.";
     pub const DISK_CHANGED: &str = "Changed on disk";
     pub const DISK_MISSING: &str = "Missing on disk";
     pub const COMPARE: &str = "Compare";
@@ -383,6 +385,7 @@ pub mod file {
     pub const CANNOT_COMPARE: &str = "Cannot compare that file · Choose a new name";
     pub const OWN_FILE: &str = "This tab's own file · Choose a new name";
     pub const OTHER_TAB: &str = "Open in another tab · Choose a new name";
+    pub const CANNOT_REPLACE: &str = "Cannot save over that item · Choose a new name";
     pub const TABS_UNCHECKED: &str = "Could not check open tabs · Choose a new name";
     pub const KEYS: [&[&str]; 4] = if cfg!(target_os = "macos") {
         [&["⌘N"], &["⌘O"], &["⌘S"], &["⇧⌘S"]]

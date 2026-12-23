@@ -25,6 +25,14 @@ fn identity(path: &Path) -> io::Result<Option<Handle>> {
     Handle::from_file(no_follow_options().open(path)?).map(Some)
 }
 
+/// Refuse a chosen destination that is a link or another special item, or that
+/// cannot be read to identify it. A missing file is fine. Nothing here grants a
+/// write.
+pub fn check_target(selected: &Path) -> io::Result<()> {
+    parent_path(selected)?;
+    identity(selected).map(drop)
+}
+
 /// Save As must not exchange a conflicted binding for a fresh version of
 /// the same file through a different spelling of the name.
 pub fn same_destination(bound: &Path, selected: &Path) -> io::Result<bool> {

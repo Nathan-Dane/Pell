@@ -34,13 +34,32 @@ pub enum End {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum State {
+pub(crate) enum State {
     Prefix,
     FieldStart,
     Bare,
     Quoted,
     AfterQuote,
+    Malformed,
     AfterCr,
+    AfterLf,
+}
+
+impl State {
+    pub(crate) fn advance(self, byte: u8, dialect: Dialect) -> Self {
+        let quote = Some(byte) == dialect.quote;
+        match self {
+            Self::Quoted if quote => Self::AfterQuote,
+            Self::Quoted => Self::Quoted,
+            Self::FieldStart | Self::AfterQuote if quote => Self::Quoted,
+            _ if byte == b'\r' => Self::AfterCr,
+            _ if byte == b'\n' => Self::AfterLf,
+            _ if byte == dialect.delimiter => Self::FieldStart,
+            // Text following a closing quote cannot reopen that field.
+            Self::AfterQuote | Self::Malformed => Self::Malformed,
+            _ => Self::Bare,
+        }
+    }
 }
 
 /// Incremental record boundaries only. The caller retains the original bytes.
@@ -116,28 +135,20 @@ impl Scanner {
             };
         }
 
-        let quote = Some(byte) == self.dialect.quote;
-        self.state = match self.state {
-            State::Quoted if quote => State::AfterQuote,
-            State::Quoted => State::Quoted,
-            State::FieldStart | State::AfterQuote if quote => State::Quoted,
-            _ if byte == b'\r' => State::AfterCr,
-            _ if byte == b'\n' => {
-                let ending = if self.state == State::AfterCr { 2 } else { 1 };
-                self.offset = next;
-                self.publish(ending, out);
-                return Ok(());
+        let state = self.state.advance(byte, self.dialect);
+        if state == State::AfterLf {
+            let ending = if self.state == State::AfterCr { 2 } else { 1 };
+            self.offset = next;
+            self.publish(ending, out);
+            return Ok(());
+        }
+        if state == State::FieldStart {
+            if self.fields == MAX_FIELDS {
+                return Err(Limit::Fields { start: self.start });
             }
-            _ if byte == self.dialect.delimiter => {
-                if self.fields == MAX_FIELDS {
-                    return Err(Limit::Fields { start: self.start });
-                }
-                self.fields += 1;
-                State::FieldStart
-            }
-            // Text following a closing quote cannot reopen that field.
-            _ => State::Bare,
-        };
+            self.fields += 1;
+        }
+        self.state = state;
         self.offset = next;
         Ok(())
     }

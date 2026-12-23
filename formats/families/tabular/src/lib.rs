@@ -1,7 +1,9 @@
 //! Shared delimited table semantics.
 
+mod fields;
 mod scanner;
 
+pub use fields::{Field, FieldError, Form, fields, value};
 pub use scanner::{End, Limit, MAX_FIELDS, MAX_STEP_BYTES, Record, Scanner, Step};
 
 /// ASCII field separator and optional quote, distinct from each other and CR/LF.

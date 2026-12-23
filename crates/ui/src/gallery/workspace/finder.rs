@@ -1,13 +1,13 @@
 use super::{
     Action, Key, Scene, Workspace,
     files::{Panel, PanelFrame, PanelMode},
-    glyph::Glyph,
     large::{Large, STATUS_LINE, SUMMARY_TOP},
     result_row::WholeRow,
 };
 use crate::{
-    ButtonKind, Host,
+    ButtonKind, Host, controls,
     field::{Event, TextField},
+    icon::{IconSize, LEAD, side, text_icon, text_lead},
     island, modal, surfaces,
 };
 use copy::{Document, Effect, Finder, Focus, Intent, Surface};
@@ -23,6 +23,7 @@ use pell_design::{
 pub(super) use pell_views::presentation::gallery_find as copy;
 use pell_views::presentation::{field::Field, gallery_documents::DocumentId};
 use pell_views::source::{Affinity, Anchor, Selection, Zoom};
+use pell_views::tool::Tool;
 use std::{collections::HashMap, ops::Range};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -706,6 +707,15 @@ impl Host {
     }
 }
 
+const FIND_ICON: IconSize = IconSize::Medium;
+
+/// What the icons add to the width of Find, and of Back when it shows.
+pub(super) fn icons_width(back: bool) -> f32 {
+    let find = side(Tool::Find.icon(), FIND_ICON) + controls::LABEL_GAP;
+    let back = if back { LEAD + controls::LABEL_GAP } else { 0. };
+    find + back
+}
+
 impl Scene<'_, '_> {
     pub(super) fn find_trigger(&self) -> Stateful<Div> {
         let view = self.scene.search.view();
@@ -723,6 +733,7 @@ impl Scene<'_, '_> {
             } else {
                 "Control+F"
             })
+            .child(text_icon(Tool::Find.icon(), FIND_ICON))
             .child(copy::FIND)
             .tooltip(move |_, cx| cx.new(|_| FindHint(palette)).into())
     }
@@ -806,25 +817,25 @@ impl Scene<'_, '_> {
                 Control::Previous,
                 copy::PREVIOUS,
                 copy::PREVIOUS_KEY,
-                Glyph::Previous,
+                Tool::PreviousMatch,
                 view.previous(),
             ),
             (
                 Control::Next,
                 copy::NEXT,
                 copy::NEXT_KEY,
-                Glyph::Next,
+                Tool::NextMatch,
                 view.next(),
             ),
         ]
-        .map(|(key, label, shortcut, icon, intent)| {
+        .map(|(key, label, shortcut, tool, intent)| {
             self.find_button(key, label, ButtonKind::Quiet, intent)
                 .aria_keyshortcuts(shortcut)
                 .w(px(28.))
                 .min_w(px(28.))
                 .px_0()
                 .flex_none()
-                .child(icon.element())
+                .child(text_icon(tool.icon(), IconSize::Large))
         })
     }
 
@@ -864,6 +875,7 @@ impl Scene<'_, '_> {
                 Some(entry.jump),
             )
             .aria_label(copy::outline_name(entry.landmark.label))
+            .child(text_lead(Tool::Outline.icon()))
             .child(copy::OUTLINE),
         )
     }
@@ -872,6 +884,7 @@ impl Scene<'_, '_> {
         let intent = self.scene.search.view().back()?;
         Some(
             self.find_button(Control::Back, copy::BACK, ButtonKind::Quiet, Some(intent))
+                .child(text_lead(Tool::Back.icon()))
                 .child(copy::BACK_SHORT),
         )
     }
@@ -903,7 +916,7 @@ impl Scene<'_, '_> {
                         .w(px(28.))
                         .min_w(px(28.))
                         .px_0()
-                        .child(Glyph::Close.element()),
+                        .child(text_icon(Tool::CloseFind.icon(), IconSize::Medium)),
                     ),
             )
             .child(
@@ -933,7 +946,7 @@ impl Scene<'_, '_> {
                         .when(self.scene.search.large.is_some(), |button| {
                             button.flex_none()
                         })
-                        .child(Glyph::Panel.element())
+                        .child(text_lead(Tool::AllResults.icon()))
                         .child(copy::ALL_RESULTS),
                     ),
             )
@@ -959,7 +972,7 @@ impl Scene<'_, '_> {
             .w(px(28.))
             .min_w(px(28.))
             .px_0()
-            .child(Glyph::Close.element());
+            .child(text_icon(Tool::CloseResults.icon(), IconSize::Medium));
         let frame = PanelFrame {
             side: Side::Trailing,
             bounds,

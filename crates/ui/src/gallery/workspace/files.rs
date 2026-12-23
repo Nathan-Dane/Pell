@@ -1,18 +1,22 @@
 use super::{
     Action, FilesCommand, Key, Scene, docs,
-    glyph::Glyph,
     library::{Section, en},
 };
-use crate::{ButtonKind, Host, Palette, controls, island, surfaces};
+use crate::{
+    ButtonKind, Host, Palette, controls,
+    icon::{IconSize, icon, text_icon, text_lead},
+    island, surfaces,
+};
 use gpui::{
-    Context, Div, DragMoveEvent, KeyDownEvent, MouseButton, PathBuilder, Pixels, Render, Role,
-    ScrollHandle, Size, Stateful, Window, accesskit, canvas, div, point, prelude::*, px, rgb,
+    Context, Div, DragMoveEvent, KeyDownEvent, MouseButton, Pixels, Render, Role, ScrollHandle,
+    Size, Stateful, Window, accesskit, div, prelude::*, px, rgb,
 };
 use pell_design::{
     appearance::{DockSide, SurfaceRole},
     placement::panels,
 };
 use pell_views::presentation::gallery_documents::View;
+use pell_views::tool::Tool;
 
 const SPLITTER_WIDTH: f32 = 8.;
 const WIDTH_STEP: f32 = 16.;
@@ -148,26 +152,7 @@ fn files_status_exposes_one_named_value_for_loading_and_failure() {
 impl Scene<'_, '_> {
     pub(super) fn files_trigger(&self, left: Pixels, top: Pixels, button: Pixels) -> Div {
         let open = self.scene.files.mode != PanelMode::Closed;
-        let palette = self.p;
-        let glyph = canvas(
-            |_, _, _| (),
-            move |bounds, (), window, _| {
-                let at = |x, y| bounds.origin + point(px(x), px(y));
-                let mut path = PathBuilder::stroke(px(1.25));
-                path.move_to(at(1.5, 3.));
-                path.line_to(at(14.5, 3.));
-                path.line_to(at(14.5, 13.));
-                path.line_to(at(1.5, 13.));
-                path.close();
-                path.move_to(at(6., 3.));
-                path.line_to(at(6., 13.));
-                if let Ok(path) = path.build() {
-                    window.paint_path(path, rgb(if open { palette.accent } else { palette.ink }));
-                }
-            },
-        )
-        .size(px(16.))
-        .flex_none();
+        let ink = if open { self.p.accent } else { self.p.ink };
         let backing = if open {
             div().flex().p(trigger_inset(self.p))
         } else {
@@ -193,7 +178,7 @@ impl Scene<'_, '_> {
                 .min_w(button)
                 .px_0()
                 .when(open, |button| button.aria_description(docs::DISMISS_FILES))
-                .child(glyph),
+                .child(icon(Tool::Files.icon(), IconSize::Small, ink)),
             ),
         )
     }
@@ -220,7 +205,7 @@ impl Scene<'_, '_> {
             .min_h(px(28.))
             .px_0()
             .flex_none()
-            .child(Glyph::Close.element());
+            .child(text_icon(Tool::CloseFiles.icon(), IconSize::Medium));
         let state = &self.scene.file_state;
         let listing = state.library.listing(view, state.section);
         let filter = state.field.as_ref().map(|field| {
@@ -286,6 +271,7 @@ impl Scene<'_, '_> {
                             Action::Files(FilesCommand::Retry),
                         )
                         .text_color(rgb(self.p.accent))
+                        .child(text_lead(Tool::Retry.icon()))
                         .child(en::RETRY),
                     )
                 })

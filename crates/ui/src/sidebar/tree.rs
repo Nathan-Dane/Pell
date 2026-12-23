@@ -6,8 +6,7 @@ use crate::{
     Host, Palette, button,
     controls::ButtonKind,
     field::{Event, TextField},
-    files::glyph::Glyph,
-    icon::Hint,
+    icon::{Hint, Icon, IconSize, icon, lead},
     modal, surfaces, viewport,
 };
 use gpui::{
@@ -22,13 +21,13 @@ use pell_views::{
         files::labels as text,
         sidebar::{BrowseError, EntryKind, FolderState, Move, Row, Target as Entry},
     },
+    tool::Tool,
     window::browser::{Browser, Reply},
 };
 use std::{ops::Range, time::Duration};
 
 const SEARCH_BYTES: usize = 256;
 const LABEL_LINE: f32 = 16.;
-const ICON: f32 = 16.;
 const FOLDER_WEIGHT: FontWeight = FontWeight::MEDIUM;
 /// How long a scroll rests before the tree settles on a whole row.
 const SETTLE: Duration = Duration::from_millis(120);
@@ -132,6 +131,17 @@ fn empty_message(
     }
 }
 
+/// The icon beside a message about the whole folder. An empty folder and a
+/// search without matches are plain words.
+fn message_icon(state: Option<FolderState>, opening: bool) -> Option<Icon> {
+    match state {
+        _ if opening => Some(Icon::Loading),
+        Some(FolderState::Loading | FolderState::Unlisted) => Some(Icon::Loading),
+        Some(FolderState::Failed(_) | FolderState::Stopped) => Some(Icon::FolderWarning),
+        Some(FolderState::Ready) | None => None,
+    }
+}
+
 /// What a screen reader adds after a row's name, and its tooltip below it.
 fn row_detail(row: &Row<'_>) -> Option<&'static str> {
     match (row.kind, row.state) {
@@ -140,15 +150,6 @@ fn row_detail(row: &Row<'_>) -> Option<&'static str> {
         (EntryKind::Link, _) => Some(text::FOLDER_LINK),
         (EntryKind::Unavailable, _) => Some(text::ENTRY_UNAVAILABLE),
         _ => None,
-    }
-}
-
-fn row_glyph(kind: EntryKind, label: &str) -> Glyph {
-    match kind {
-        EntryKind::Folder => Glyph::Folder,
-        EntryKind::File => Glyph::for_file(label),
-        EntryKind::Link => Glyph::Link,
-        EntryKind::Unavailable => Glyph::Warning,
     }
 }
 
@@ -640,6 +641,7 @@ impl Host {
         let around = (cue && message.is_none() && browser.focused_row().is_none())
             .then(|| surfaces::menu_focus_cue(&view.tree, ROW_RADIUS, stroke, 0.));
         let (host, epoch) = (cx.weak_entity(), self.sidebar.epoch);
+        let mark = message_icon(browser.state(), browser.is_opening());
         let message = message.map(|message| {
             div()
                 .absolute()
@@ -653,6 +655,8 @@ impl Host {
                 .text_size(px(12.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(secondary))
+                .gap(px(6.))
+                .children(mark.map(|mark| lead(mark, secondary)))
                 .child(
                     div()
                         .truncate()
@@ -742,7 +746,9 @@ impl Host {
         let inset = (BUTTON_BORDER, BUTTON_BORDER);
         let secondary = p.theme.files_secondary().rgb;
         self.sidebar_control(face, CHOOSE, live, cx, Self::browse_folders)
-            .child(within(div(), place.icon, inset).child(Glyph::Folder.element(ICON, secondary)))
+            .child(
+                within(div(), place.icon, inset).child(lead(Tool::BrowseFolders.icon(), secondary)),
+            )
             .child(
                 within(div(), place.label, inset)
                     .truncate()
@@ -817,15 +823,15 @@ impl Host {
         let entry = row.target;
 
         let disclosure = place.disclosure.map(|area| {
-            let glyph = if row.expanded == Some(true) {
-                Glyph::Open
+            let arrow = if row.expanded == Some(true) {
+                Icon::ChevronDown
             } else {
-                Glyph::Closed
+                Icon::ChevronRight
             };
             within(div(), area, origin)
                 .flex()
                 .items_center()
-                .child(glyph.element(area.width, mark))
+                .child(icon(arrow, IconSize::Medium, mark))
         });
         let name = within(div(), place.label, origin)
             .truncate()
@@ -874,8 +880,11 @@ impl Host {
                 .opacity(if shown { 1. } else { 0. })
                 .group_hover(ROW, |style| style.opacity(1.))
                 .hover(move |style| style.opacity(1.).bg(surfaces::color(hover)))
-                .tooltip(move |_, cx| cx.new(|_| Hint(p, text::FOLDER_OPTIONS.into())).into())
-                .child(Glyph::Options.element(ICON, secondary));
+                .tooltip(move |_, cx| {
+                    cx.new(|_| Hint(p, Tool::FolderOptions.label().into()))
+                        .into()
+                })
+                .child(lead(Tool::FolderOptions.icon(), secondary));
             let press = modal::Target::FolderOptions(epoch, entry.key());
             self.guarded_row(button, press, cx, move |host, window, cx| {
                 host.show_folder_options(&entry, window, cx);
@@ -892,10 +901,7 @@ impl Host {
             })
             .child(target)
             .children(disclosure)
-            .child(
-                within(div(), place.icon, origin)
-                    .child(row_glyph(row.kind, row.label).element(ICON, mark)),
-            )
+            .child(within(div(), place.icon, origin).child(lead(row.icon(), mark)))
             .child(name)
             .children(options);
         if !live {
@@ -1101,7 +1107,9 @@ mod tests {
         let child = browser.row(row + 1).expect("child");
         assert!(child.focused);
         assert_eq!((child.label, child.depth), ("Route.json", 1));
-        assert_eq!(row_glyph(child.kind, child.label), Glyph::Data);
+        assert_eq!(child.icon(), Icon::Data);
+        let parent = browser.row(row).expect("open folder");
+        assert_eq!(parent.icon(), Icon::FolderOpen);
         for _ in 0..2 {
             browser.move_focus(tree_move("left").expect("left"));
         }

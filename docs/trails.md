@@ -443,6 +443,23 @@ Run `cargo test --locked -p pell-ui --lib editor::layout` or filter on
 IME placement and the last visible row on the affected platform.
 See [performance review](performance.md) for measurement boundaries.
 
+### Icons and tool names
+
+1. If the wrong icon or name shows, start at [tools](../crates/views/src/tool.rs)
+   or [file types](../crates/views/src/file_type.rs). Rows choose theirs in
+   `Row::icon` in [sidebar](../crates/views/src/presentation/sidebar.rs), and
+   file states in `state_icon` in
+   [files](../crates/views/src/presentation/files.rs).
+2. If a shape is wrong, find its entry in `master` in
+   [geometry](../crates/ui/src/icon/geometry.rs). If only its place, color or
+   sharpness is wrong, start at `element` in [icon](../crates/ui/src/icon.rs).
+3. For a new icon, add its name to [the list](../crates/views/src/icon.rs) and
+   its drawing to `master`. The build fails until both exist. Follow
+   [the icon rule](architecture.md#icons).
+
+Run `cargo test --locked -p pell-ui --lib icon`. If it says the shared file no
+longer matches, see [Contributing](../CONTRIBUTING.md#try-controls-in-isolation).
+
 ## Gallery and workspace
 
 The gallery isolates controls from real files. Its synthetic workflows let

@@ -68,8 +68,8 @@ button is gone.
 The **File** icon at the right shows the current name, folder and save state,
 followed by Save, Save As, **File details** and Close tab. Details shows the full
 path and [what Pell knows about the file](#check-file-details). A dot on the
-icon marks unsaved edits, or a file that changed on disk in the
-warning color. On Windows, File is hidden in full screen and when the system
+icon marks unsaved edits. An exclamation mark in the warning color means the
+file changed on disk. On Windows, File is hidden in full screen and when the system
 draws the title bar. Use **More** or **+** for Save, Save As and File details
 there. Back from the details opens the rest of the File menu.
 

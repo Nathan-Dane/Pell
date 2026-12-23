@@ -1,6 +1,7 @@
 //! Portable Files state for the gallery's synthetic documents.
 
 use super::documents::{Collection, Decision, DocumentId, Row, Sample, View};
+use crate::tool::Tool;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -80,6 +81,7 @@ pub enum Command {
 pub enum MenuItem {
     Action {
         label: &'static str,
+        tool: Tool,
         command: Command,
     },
     Rule,
@@ -97,7 +99,8 @@ pub struct File {
     pub active: bool,
     pub open: bool,
     pub pinned: bool,
-    pub pin_label: &'static str,
+    /// Pin, or Unpin for a pinned file.
+    pub pin: Tool,
     pub status: Option<FileStatus>,
     pub target: Target,
 }
@@ -258,7 +261,7 @@ impl Library {
                     active: documents.active() == Some(row.id),
                     open,
                     pinned,
-                    pin_label: pin_label(pinned),
+                    pin: pin_tool(pinned),
                     status,
                     target: self.capture(row, open),
                 }
@@ -288,17 +291,21 @@ impl Library {
     /// Open a context menu for a Files label or tab without activating the row.
     pub fn menu(&self, documents: &View<'_>, id: DocumentId) -> Option<Menu> {
         let (row, open) = self.resolve(documents, id)?;
+        let pin = pin_tool(self.pinned.contains(&id));
         let mut items = vec![
             MenuItem::Action {
                 label: if open { en::SWITCH } else { en::OPEN },
+                tool: Tool::OpenDocument,
                 command: Command::Open,
             },
             MenuItem::Action {
-                label: pin_label(self.pinned.contains(&id)),
+                label: pin.label(),
+                tool: pin,
                 command: Command::TogglePin,
             },
             MenuItem::Action {
                 label: en::FILE_OPTIONS,
+                tool: Tool::FileOptions,
                 command: Command::FileOptions,
             },
         ];
@@ -307,6 +314,7 @@ impl Library {
                 MenuItem::Rule,
                 MenuItem::Action {
                     label: en::CLOSE,
+                    tool: Tool::CloseTab,
                     command: Command::Close,
                 },
             ]);
@@ -435,8 +443,8 @@ impl Library {
     }
 }
 
-fn pin_label(pinned: bool) -> &'static str {
-    if pinned { en::UNPIN } else { en::PIN }
+fn pin_tool(pinned: bool) -> Tool {
+    if pinned { Tool::Unpin } else { Tool::Pin }
 }
 
 #[cfg(test)]

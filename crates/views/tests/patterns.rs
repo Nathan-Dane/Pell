@@ -1,4 +1,7 @@
-use pell_views::patterns::{Action, Decision, Example, SAVE_LABELS, Sample, State, View};
+use pell_views::{
+    patterns::{Action, Decision, Example, SAVE_LABELS, Sample, State, View},
+    tool::Tool,
+};
 use std::collections::HashSet;
 
 fn ids(view: &View) -> Vec<Action> {
@@ -41,6 +44,32 @@ fn launchers_offer_named_choices_and_reachable_focus() {
         }
         assert!(actions.contains(&view.preferred_focus));
     }
+}
+
+#[test]
+fn choices_name_their_tools_and_plain_answers_have_none() {
+    let tool = |view: &View, action| {
+        let mut choices = view.choices.iter();
+        let choice = choices.find(|choice| choice.decision.id() == action);
+        choice.expect("offered choice").tool
+    };
+    let mut example = Example::new(Sample::Conflict);
+    let conflict = example.view().expect("conflict");
+    assert_eq!(tool(&conflict, Action::Cancel), None);
+    assert_eq!(tool(&conflict, Action::Compare), Some(Tool::Compare));
+    assert_eq!(tool(&conflict, Action::SaveAs), Some(Tool::SaveCopy));
+    choose(&mut example, Action::Compare);
+    let versions = example.view().expect("comparison");
+    assert_eq!(tool(&versions, Action::Back), Some(Tool::Back));
+    assert_eq!(tool(&versions, Action::KeepOne), None);
+    choose(&mut example, Action::KeepOne);
+    let versions = example.view().expect("versions to keep");
+    // Replacing the disk version and dropping edits lose different things.
+    assert_eq!(
+        tool(&versions, Action::ReplaceDisk),
+        Some(Tool::ReplaceFile)
+    );
+    assert_eq!(tool(&versions, Action::UseDisk), Some(Tool::Discard));
 }
 
 #[test]

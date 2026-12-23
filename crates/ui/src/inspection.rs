@@ -118,7 +118,7 @@ impl Host {
         let action =
             |(item, description): (pell_views::presentation::Control, Option<&'static str>)| {
                 let focus = item.activation.and_then(|_| self.buttons.get(&item.id));
-                let kind = controls::control_kind(&item, None);
+                let kind = controls::control_kind(&item, controls::Face::Label);
                 control(self.tab_navigation && focus.is_none(), p, item, cx)
                     .when_some(description, |el, description| {
                         el.aria_description(description)
@@ -147,7 +147,9 @@ impl Host {
             ),
             view.status,
             view.failed,
-            actions.iter().map(|(action, _)| action.label),
+            actions
+                .iter()
+                .map(|(action, _)| (action.label, action.tool.is_some())),
         );
         let tools = lower.tools.map(|bounds| {
             island(p)

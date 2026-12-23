@@ -1,6 +1,5 @@
-use super::{
-    Action, Control, FileFacts, Intent, Presenter, State, en, file_facts, files::FileDetails,
-};
+use super::{Action, Control, FileFacts, Intent, Presenter, en, file_facts, files::FileDetails};
+use crate::tool::Tool;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -91,10 +90,9 @@ impl Inspection {
     }
 
     pub fn new_note(&self) -> Control {
-        Control::new(
+        Control::tool(
             "new-inspection",
-            super::en::NEW,
-            State::Normal,
+            Tool::Start,
             Some(Action::NewInspection(self.ticket)),
         )
     }
@@ -259,11 +257,10 @@ impl Inspection {
                 en::range(page.offset, page_end(page) - 1, hint)
             }
         };
-        let button = |id, label, target: Option<u64>| {
-            Control::new(
+        let button = |id, tool, target: Option<u64>| {
+            Control::tool(
                 id,
-                label,
-                State::Normal,
+                tool,
                 target.map(|index| Action::Page {
                     ticket: self.ticket,
                     index,
@@ -289,10 +286,9 @@ impl Inspection {
             edit_copy: self.result.as_ref().and_then(|result| {
                 result.as_ref().ok()?.1.as_ref()?;
                 Some((
-                    Control::new(
+                    Control::tool(
                         "edit-copy",
-                        en::EDIT_COPY,
-                        State::Normal,
+                        Tool::EditCopy,
                         Some(Action::EditCopy(self.ticket)),
                     ),
                     en::INSPECTION_COPY,
@@ -301,8 +297,8 @@ impl Inspection {
             title: en::READ_ONLY,
             reason,
             navigation: [
-                button("previous", en::PREVIOUS, previous),
-                button("next", en::NEXT, next),
+                button("previous", Tool::PreviousPage, previous),
+                button("next", Tool::NextPage, next),
             ],
             status,
             failed: matches!(self.result, Some(Err(_))),

@@ -6,6 +6,7 @@ use crate::presentation::{
         labels,
     },
 };
+use crate::tool::Tool;
 use std::{
     io::ErrorKind,
     path::{Path, PathBuf},
@@ -57,11 +58,15 @@ impl FileCommand {
     }
 
     pub fn label(self) -> &'static str {
+        self.tool().label()
+    }
+
+    pub fn tool(self) -> Tool {
         match self {
-            Self::New => labels::NEW,
-            Self::Open => labels::OPEN,
-            Self::Save => labels::SAVE_CURRENT,
-            Self::SaveAs => labels::SAVE,
+            Self::New => Tool::New,
+            Self::Open => Tool::Open,
+            Self::Save => Tool::Save,
+            Self::SaveAs => Tool::SaveAs,
         }
     }
 

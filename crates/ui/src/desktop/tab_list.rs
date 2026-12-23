@@ -6,7 +6,8 @@ use super::{Action, tab_ink};
 use crate::{
     ButtonKind, Host, Palette, button,
     field::{Event, TextField},
-    files, modal, surfaces, viewport,
+    icon::{Icon, IconSize, icon, lead},
+    modal, surfaces, viewport,
 };
 use gpui::{
     AnyElement, Context, Entity, FocusHandle, KeyDownEvent, KeyUpEvent, MouseDownEvent, Pixels,
@@ -15,6 +16,7 @@ use gpui::{
 };
 use pell_design::CONTROL_HEIGHT;
 use pell_views::{
+    file_type::FileType,
     operations::OpenId,
     presentation::{
         field::Field,
@@ -768,7 +770,7 @@ struct RowFace {
 impl RowFace {
     fn fill<E: ParentElement>(&self, row: E, p: Palette) -> E {
         let ink = if self.active { tab_ink(p, true) } else { p.ink };
-        row.child(files::note_icon(ink))
+        row.child(lead(FileType::of(&self.name).icon(), ink))
             .child(
                 div()
                     .flex_1()
@@ -790,7 +792,7 @@ impl RowFace {
             }))
             .children(
                 self.modified
-                    .then(|| gpui::Text::new_inaccessible("•".into())),
+                    .then(|| icon(Icon::Dot, IconSize::Medium, ink)),
             )
     }
 }

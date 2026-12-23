@@ -2,7 +2,10 @@
 //! and a folder's options. They list only what works now.
 use super::{CONTROLS, FIRST_ITEM, Mode, SORT, Sidebar, control_id};
 use crate::{
-    Host, Palette, controls, desktop::close_request, files::glyph::Glyph, modal,
+    Host, Palette, controls,
+    desktop::close_request,
+    icon::{Icon, lead},
+    modal,
     new_note::file_shortcut,
 };
 use gpui::{
@@ -19,12 +22,12 @@ use pell_views::{
         files::labels as text,
         sidebar::{EntryKind, Target as Entry},
     },
+    tool::Tool,
     window::browser::Browser,
 };
 
 /// The most items any of these menus has.
 pub(super) const MAX_ITEMS: usize = 3;
-const ICON: f32 = 16.;
 const CAPTION_SIZE: f32 = 12.;
 const CAPTION_LINE: f32 = CAPTION_SIZE * 1.42;
 /// Left of a caption, and right of it.
@@ -62,20 +65,22 @@ pub(super) enum Item {
 impl Item {
     fn label(self) -> &'static str {
         match self {
-            Self::Browse => text::BROWSE_FOLDERS,
-            Self::Full => text::FULL_SIDEBAR,
-            Self::Restore => text::RESTORE_SIDEBAR,
             Self::Name => text::SORT_NAME,
-            Self::Enter => text::BROWSE_FOLDER,
+            Self::Browse => Tool::BrowseFolders.label(),
+            Self::Full => Tool::FullSidebar.label(),
+            Self::Restore => Tool::RestoreSidebar.label(),
+            Self::Enter => Tool::BrowseFolder.label(),
         }
     }
 
-    fn glyph(self) -> Glyph {
+    fn icon(self) -> Icon {
         match self {
-            Self::Browse | Self::Enter => Glyph::Folder,
-            Self::Full => Glyph::Widen,
-            Self::Restore => Glyph::Shrink,
-            Self::Name => Glyph::Check,
+            // The chosen order, not a command.
+            Self::Name => Icon::Check,
+            Self::Browse => Tool::BrowseFolders.icon(),
+            Self::Full => Tool::FullSidebar.icon(),
+            Self::Restore => Tool::RestoreSidebar.icon(),
+            Self::Enter => Tool::BrowseFolder.icon(),
         }
     }
 }
@@ -597,7 +602,7 @@ impl Host {
                 Item::Name => row.role(Role::MenuItemRadio).aria_toggled(Toggled::True),
                 Item::Browse | Item::Full | Item::Restore | Item::Enter => row.role(Role::MenuItem),
             })
-            .child(item.glyph().element(ICON, p.ink))
+            .child(lead(item.icon(), p.ink))
             .child(gpui::Text::new_inaccessible(item.label().into()));
         let target = modal::Target::Sidebar(self.sidebar.epoch, slot);
         self.guarded_action(row, target, &focus, cx, move |host, window, cx| {
@@ -615,9 +620,9 @@ mod tests {
 
     #[test]
     fn sorting_offers_the_picker_the_other_size_and_the_order() {
-        for (full, size, label, glyph) in [
-            (false, Item::Full, "Full sidebar", Glyph::Widen),
-            (true, Item::Restore, "Restore sidebar", Glyph::Shrink),
+        for (full, size, label, icon) in [
+            (false, Item::Full, "Full sidebar", Icon::SidebarFull),
+            (true, Item::Restore, "Restore sidebar", Icon::SidebarRestore),
         ] {
             let menu = Kind::Sort { full };
             // The rule and caption come between the actions and the order.
@@ -632,7 +637,7 @@ mod tests {
                 ]
             );
             assert_eq!(menu.items().count(), MAX_ITEMS);
-            assert_eq!((size.label(), size.glyph()), (label, glyph));
+            assert_eq!((size.label(), size.icon()), (label, icon));
         }
     }
 

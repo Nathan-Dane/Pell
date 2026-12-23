@@ -2,7 +2,6 @@
 mod context;
 mod files;
 mod finder;
-mod glyph;
 mod large;
 mod reading;
 #[cfg(test)]
@@ -14,7 +13,9 @@ mod strip;
 use super::super::{
     ButtonKind, Host, Palette, application, button,
     chrome::{Chrome, WorkspaceIslands},
-    controls, heading, island, modal, viewport,
+    controls, heading,
+    icon::{Icon, IconSize, text_icon, text_lead},
+    island, modal, viewport,
 };
 use context::{FilesCommand, FilesState};
 use files::{Panel, PanelMode, Resize};
@@ -30,6 +31,7 @@ use pell_views::presentation::gallery_documents::{
     self as docs, Collection, Decision, DocumentId, Focus, Row, Sample, View,
 };
 use pell_views::presentation::gallery_library as library;
+use pell_views::tool::Tool;
 use std::collections::HashMap;
 use strip::Strip;
 
@@ -1048,6 +1050,7 @@ fn commands_hide_quick_find_only_where_their_footprints_intersect() {
 fn footer_width(
     inset: Pixels,
     labels: &[&str],
+    icons: f32,
     commands: bool,
     measure: impl Fn(&str) -> Pixels,
 ) -> Pixels {
@@ -1057,6 +1060,7 @@ fn footer_width(
         .map(|label| (measure(label) + padding).max(px(pell_design::CONTROL_HEIGHT)))
         .sum();
     buttons
+        + px(icons)
         + 2. * inset
         + px(controls::BUTTON_GAP * (labels.len() + usize::from(commands) - 1) as f32)
         + if commands { px(26.) } else { px(0.) }
@@ -1065,17 +1069,24 @@ fn footer_width(
 #[test]
 fn compact_sample_labels_leave_a_gap_beside_find_and_back() {
     let measure = |label: &str| px(7. * label.len() as f32);
-    let find = footer_width(px(4.), &["Find", "Back"], false, measure);
+    let find = footer_width(
+        px(4.),
+        &["Find", "Back"],
+        finder::icons_width(true),
+        false,
+        measure,
+    );
     let room = px(430. - 10. - 4. - large::FOOTER_GAP) - find;
     assert!(
         footer_width(
             px(4.),
             &["One document", "Many documents", "Large"],
+            0.,
             true,
             measure
         ) > room
     );
-    assert!(footer_width(px(4.), &["One", "Many", "Large"], true, measure) <= room);
+    assert!(footer_width(px(4.), &["One", "Many", "Large"], 0., true, measure) <= room);
 }
 
 fn passive_wheel_shield() -> Stateful<Div> {
@@ -1643,16 +1654,26 @@ impl Host {
                 ))
             };
             let find_width = active.map_or(px(0.), |_| {
-                footer_width(inset, find_labels, false, measure) + px(large::FOOTER_GAP)
+                footer_width(
+                    inset,
+                    find_labels,
+                    finder::icons_width(back.is_some()),
+                    false,
+                    measure,
+                ) + px(large::FOOTER_GAP)
             });
             let sample_labels = [
                 Sample::Single.label(),
                 Sample::Many.label(),
                 finder::copy::progress::SAMPLE,
             ];
-            let compact_samples =
-                footer_width(inset, &sample_labels, ui.shows_sample_trigger(), measure)
-                    > px(layout.editor.width()) - clearance - edge - find_width;
+            let compact_samples = footer_width(
+                inset,
+                &sample_labels,
+                0.,
+                ui.shows_sample_trigger(),
+                measure,
+            ) > px(layout.editor.width()) - clearance - edge - find_width;
             let bottom = px(large::FOOTER_INSET) + warning_band;
             root.child(
                 div()
@@ -2047,6 +2068,7 @@ impl Scene<'_, '_> {
                         Action::ReturnToControls,
                     )
                     .aria_keyshortcuts("Escape")
+                    .child(text_lead(Tool::Back.icon()))
                     .child(library::en::BACK),
                 )
                 .when(self.shows_sample_trigger(), |samples| {
@@ -2209,7 +2231,7 @@ impl Scene<'_, '_> {
         .aria_label(row.close_label())
         .flex_none()
         .w(px(pell_design::CONTROL_HEIGHT))
-        .child(glyph::Glyph::Close.element())
+        .child(text_icon(Icon::Close, IconSize::Medium))
     }
 
     fn with_escape(&self, root: Stateful<Div>, key: Key, action: Action) -> Stateful<Div> {

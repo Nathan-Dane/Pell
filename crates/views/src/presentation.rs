@@ -18,7 +18,7 @@ mod viewport;
 pub use super::en::UNAVAILABLE;
 pub use super::source::{Affinity, Anchor, CommandError, Direction, Selection, Viewport, Zoom};
 use super::{EditIntent, SAMPLE, en, task_marker};
-use crate::surface::{Display, ViewState};
+use crate::surface::{ContentKey, Display, SurfaceKey, ViewState};
 use crate::{file_type::FileType, icon::Icon, tool::Tool};
 pub use clipboard::{ClipboardCommand, ClipboardReply, ClipboardRequest};
 pub use close::{CloseAnswer, CloseRequest};
@@ -221,6 +221,24 @@ pub enum Line {
 }
 
 impl Presenter {
+    /// The sample note and gallery do not present document surfaces.
+    pub fn surface_key(&self, open: pell_actions::OpenId) -> Option<SurfaceKey> {
+        let Model::Editor(editor) = &self.0 else {
+            return None;
+        };
+        let PaneView::Surface(view) = editor.pane.view else {
+            return None;
+        };
+        let (snapshot, generation) = editor.view_target();
+        Some(SurfaceKey {
+            open,
+            content: ContentKey::Session(snapshot),
+            display: view.active,
+            settings: editor.pane.settings,
+            generation,
+        })
+    }
+
     pub fn source_fixture() -> Self {
         let mut presenter = Self::sample(pell_actions::Session::new(SAMPLE.into()));
         let view = presenter

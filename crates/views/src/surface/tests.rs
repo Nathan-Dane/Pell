@@ -215,3 +215,86 @@ fn display_and_access_reasons_are_shown_independently() -> io::Result<()> {
     );
     fs::remove_file(path)
 }
+
+fn large_text(bytes: Vec<u8>) -> Inspection {
+    let script = Script::new(bytes.len() as u64, move |offset, size| {
+        let start = offset as usize;
+        Ok(bytes[start..start + size].to_vec())
+    });
+    let mut inspection = Inspection::scripted(script.clone())
+        .with_path("notes.txt".into())
+        .with_formats(ALL);
+    let read = inspection.take_read().expect("opening").execute();
+    assert!(inspection.deliver(read));
+    assert_eq!(script.requests(), [(0, 8195)]);
+    assert_eq!(inspection.shown(), Some(Shown::text(Some(TEXT[0]))));
+    assert!(inspection.present().edit_copy.is_none());
+    inspection
+}
+
+fn turn(inspection: &mut Inspection, direction: usize) {
+    let action = inspection.present().navigation[direction]
+        .activation
+        .expect("page");
+    inspection.activate(action);
+    let read = inspection.take_read().expect("read").execute();
+    assert!(inspection.deliver(read));
+    assert!(inspection.present().edit_copy.is_none());
+}
+
+#[test]
+fn paging_lookahead_cannot_decide_the_first_display() {
+    for tail in [0xa9, 0xff] {
+        let mut bytes = vec![b'a'; EDITABLE_LIMIT + 1];
+        bytes[8191..8193].copy_from_slice(&[0xc3, tail]);
+        let mut inspection = large_text(bytes.clone());
+        let shown = inspection.shown();
+        let mut first = vec![SourceSpan::Text("a".repeat(8191))];
+        if tail == 0xff {
+            first.push(SourceSpan::Raw(vec![0xc3]));
+        }
+        assert_eq!(inspection.present().spans, first);
+        let mut recovered = Vec::new();
+        for page in 0..2 {
+            if page == 1 {
+                turn(&mut inspection, 1);
+            }
+            for span in inspection.present().spans {
+                recovered.extend_from_slice(match span {
+                    SourceSpan::Text(text) => text.as_bytes(),
+                    SourceSpan::Raw(raw) => raw,
+                });
+            }
+        }
+        assert_eq!(recovered, bytes[..16381]);
+        assert_eq!(inspection.shown(), shown);
+        assert_eq!(inspection.content_reasons().raw.is_some(), tail == 0xff);
+    }
+}
+
+#[test]
+fn later_raw_bytes_restrict_content_without_replacing_recognition() {
+    let mut bytes = vec![b'a'; EDITABLE_LIMIT + 1];
+    bytes[9000] = 0xff;
+    let mut inspection = large_text(bytes);
+    let shown = inspection.shown();
+    assert_eq!(inspection.content_reasons().raw, None);
+    turn(&mut inspection, 1);
+    assert_eq!(inspection.shown(), shown);
+    assert_eq!(inspection.present().spans[1], SourceSpan::Raw(vec![0xff]));
+    assert_eq!(inspection.content_reasons().raw, Some(Raw::Bytes));
+    turn(&mut inspection, 0);
+    assert_eq!(inspection.shown(), shown);
+    assert_eq!(
+        inspection.present().spans,
+        &[SourceSpan::Text("a".repeat(8192))]
+    );
+    assert_eq!(
+        inspection.content_reasons(),
+        ContentReasons {
+            raw: Some(Raw::Bytes),
+            oversized: true
+        }
+    );
+    assert!(inspection.file_facts()[4].value.contains("raw bytes"));
+}

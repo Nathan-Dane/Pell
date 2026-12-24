@@ -27,25 +27,40 @@ pub struct ReadEffect {
     ticket: u64,
     index: u64,
     read: Box<Reader>,
+    opening_path: Option<PathBuf>,
 }
 
 type InspectedPage = (SourcePage, Option<Presenter>);
 
-pub struct Delivery(
-    ReadEffect,
-    Result<InspectedPage, ReadError>,
-    ContentReasons,
-    Option<Builtin>,
-);
+pub struct Delivery(ReadEffect, Result<InspectedPage, ReadError>, ContentReasons);
 
 impl ReadEffect {
     pub fn execute(mut self) -> Delivery {
         let mut content = ContentReasons::default();
-        let mut signature = None;
+        let initial = self.read.shown.is_none();
+        let formats = self.read.formats;
+        let fallback = |content: ContentReasons| {
+            if content.raw.is_some() {
+                Shown::BYTES
+            } else {
+                Shown::text(
+                    self.opening_path
+                        .as_deref()
+                        .and_then(|path| resolve(path, formats)),
+                )
+            }
+        };
         let result = match &mut self.read.source {
-            Read::Native(reader) if self.index == 0 => reader.opening().and_then(|opening| {
-                (signature, content) = first(&opening, self.read.formats);
-                if signature.is_some() {
+            Read::Native(reader) if initial => reader.opening().and_then(|opening| {
+                let (signature, reasons) = first(&opening, formats);
+                content = reasons;
+                if let Some(binary) = signature {
+                    self.read.shown = Some(Shown {
+                        display: Display::Table,
+                        recognized: Some(binary),
+                        offered: &[Display::Table, Display::Bytes],
+                        reason: None,
+                    });
                     return Ok(SourcePage {
                         editable: None,
                         offset: 0,
@@ -53,7 +68,9 @@ impl ReadEffect {
                         more: opening.window.more,
                     });
                 }
-                // Consume the cached opening only after signature confirmation.
+                // Page zero can see beyond the logical window to resolve a split
+                // character. Only the opening itself decides the display.
+                self.read.shown = Some(fallback(content));
                 reader.page(0)
             }),
             Read::Native(reader) => reader.page(self.index),
@@ -68,8 +85,11 @@ impl ReadEffect {
             {
                 content.raw = Some(Raw::Bytes);
             }
+            // Custom readers supply only spans. Later pages can restrict
+            // editing without changing the original display or recognition.
+            self.read.shown.get_or_insert_with(|| fallback(content));
             let copy = page.editable.take().and_then(|(prefix, body)| {
-                if self.index != 0 || content.raw.is_some() || content.oversized {
+                if !initial || content.raw.is_some() || content.oversized {
                     return None;
                 }
                 let displayed = page.copy_body(prefix)?;
@@ -77,7 +97,7 @@ impl ReadEffect {
             });
             (page, copy)
         });
-        Delivery(self, result, content, signature)
+        Delivery(self, result, content)
     }
 }
 
@@ -280,36 +300,26 @@ impl Inspection {
         if self.result.is_some() {
             return None;
         }
+        let read = self.read.take()?;
         Some(ReadEffect {
             ticket: self.ticket,
             index: self.index,
-            read: self.read.take()?,
+            opening_path: if read.shown.is_none() {
+                self.path.clone()
+            } else {
+                None
+            },
+            read,
         })
     }
 
-    pub fn deliver(&mut self, Delivery(mut effect, result, content, signature): Delivery) -> bool {
+    pub fn deliver(&mut self, Delivery(effect, result, content): Delivery) -> bool {
         if effect.ticket != self.ticket {
             return false;
         }
         if result.is_ok() {
             self.content.raw = self.content.raw.or(content.raw);
             self.content.oversized |= content.oversized;
-            if let Some(binary) = signature {
-                effect.read.shown = Some(Shown {
-                    display: Display::Table,
-                    recognized: Some(binary),
-                    offered: &[Display::Table, Display::Bytes],
-                    reason: None,
-                });
-            } else if self.content.raw.is_some() {
-                effect.read.shown = Some(Shown::BYTES);
-            } else if self.index == 0 {
-                let name = self
-                    .path
-                    .as_deref()
-                    .and_then(|path| resolve(path, effect.read.formats));
-                effect.read.shown = Some(Shown::text(name));
-            }
         }
         self.read = Some(effect.read);
         self.result = Some(result);

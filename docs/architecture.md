@@ -896,6 +896,18 @@ retain focus, panels, hints and gesture state. Each event and background
 completion borrows the host’s window sessions to check the live pane and use
 its document history. The host supplies Save and Save As availability.
 
+For an admitted Table, the desktop mounts the grid on the same content
+plane as Source and Inspection. It reserves the toolbar width in the shared
+status layout. The trailing header and More use the same editable view
+destination. All actions uses the enabled table tools from Views. Inspection
+can change presentation but cannot move records or save the held file.
+
+The window delivers index replies even after a tab switch. Each tab keeps its
+rebuild request with its native viewport. A busy rebuild waits for worker
+completion or remount, and a failed binding stays idle. Grid selection,
+scroll and accepted order belong to the pane. Native controls reconstruct
+their draft from that order on mount and discard it when the index changes.
+
 The gallery opens one pathless sample in those sessions. It owns the presets,
 caption layout and disabled file commands. Moving rows changes the sample
 without enabling source input, file operations or close prompts.

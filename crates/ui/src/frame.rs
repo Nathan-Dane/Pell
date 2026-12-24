@@ -170,7 +170,7 @@ impl Host {
         &mut self,
         p: Palette,
         view: Presentation,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> (Stateful<Div>, Option<Control>, Option<AnyElement>) {
         // The desktop offers this view in More.
@@ -192,6 +192,7 @@ impl Host {
             Content::Source { redo, status, .. } => (None, redo, status),
             Content::Gallery { .. } => unreachable!("catalog has its own surface"),
         };
+        let table = self.table_surface();
         let history = [view.undo, redo];
         let details = self.status_button(p, cx);
         let Some(Screen::Example(presenter)) = self.sessions.active() else {
@@ -220,7 +221,8 @@ impl Host {
             !file_notices.is_empty(),
             self.menu_open() || self.tabs.menu.is_some(),
         );
-        if lines.is_none()
+        if table.is_none()
+            && lines.is_none()
             && above.keeps_ink()
             && p.theme.local_surface(SurfaceRole::Island).is_some()
             && let Some(materials) = &self.materials
@@ -241,7 +243,16 @@ impl Host {
             status::StatusPane {
                 layer: layer.clone(),
                 width: pane.width(),
-                source: lines.is_none(),
+                source: lines.is_none() && table.is_none(),
+                table: table.map(|key| {
+                    presenter.table(key.open).map_or_else(
+                        || pell_views::presentation::table_tools::Status {
+                            location: None,
+                            size: pell_views::commands::LOADING.into(),
+                        },
+                        |grid| pell_views::presentation::table_tools::status(&grid),
+                    )
+                }),
                 // Document details leaves the row it explains in place.
                 sheet_open: self.panel.is_some() && !self.showing_document_details(),
             },
@@ -255,6 +266,14 @@ impl Host {
         );
         insets.leading = px(pane.start);
         insets.clear_top(obstruction);
+        if table.is_some() && (self.dialog.is_some() || self.file_lifecycle.review().is_some()) {
+            let body = self.desktop_grid(p, insets.start, lower, window, cx);
+            return (
+                content::mount(content_layer("document-backdrop", p), pane, body, None),
+                None,
+                None,
+            );
+        }
         if let Some(dialog) = &self.dialog {
             // The mask stays in window coordinates, like the pane it is compared with.
             let caption = caption_mask(self.caption, client.width);
@@ -285,7 +304,11 @@ impl Host {
         // A sheet shows the file messages itself and covers the rest, which
         // screen readers must not reach either.
         let sheet = self.sheet_open();
-        let body = if let Some(lines) = lines {
+        let body = if table.is_some() {
+            self.note_focus = None;
+            self.desktop_grid(p, insets.start, lower, window, cx)
+                .id("table-body")
+        } else if let Some(lines) = lines {
             if sheet {
                 self.note_focus = None;
                 self.note_paint_only(p, lines, insets, None, viewport, Default::default())
@@ -343,21 +366,24 @@ impl Host {
                         ),
                 )
             })
-            .when_some(lower.tools.filter(|_| !sheet), |controls, bounds| {
-                controls.child(
-                    layer
-                        .island(p)
-                        .absolute()
-                        .left(px(bounds.left))
-                        .bottom(px(bounds.bottom))
-                        .flex_nowrap()
-                        .children(
-                            history
-                                .into_iter()
-                                .map(|item| self.tracked_button(p, item, Face::Icon, cx)),
-                        ),
-                )
-            })
+            .when_some(
+                lower.tools.filter(|_| !sheet && table.is_none()),
+                |controls, bounds| {
+                    controls.child(
+                        layer
+                            .island(p)
+                            .absolute()
+                            .left(px(bounds.left))
+                            .bottom(px(bounds.bottom))
+                            .flex_nowrap()
+                            .children(
+                                history
+                                    .into_iter()
+                                    .map(|item| self.tracked_button(p, item, Face::Icon, cx)),
+                            ),
+                    )
+                },
+            )
             .children(status_island.filter(|_| !sheet))
             .children(file_notices);
         (

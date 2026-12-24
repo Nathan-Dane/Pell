@@ -57,6 +57,7 @@ pub(crate) struct Toolbar<'a, F> {
     pub files: FileAvailability,
     pub history: &'a [Control; 2],
     pub top: f32,
+    pub left: f32,
     pub scroll: &'a gpui::ScrollHandle,
     pub choices: &'a Choices,
     pub pins: (usize, usize),
@@ -79,7 +80,31 @@ pub(crate) struct Placement {
     labels: [(String, f32); 2],
 }
 
+pub(crate) fn bar_width(width: f32) -> f32 {
+    tools::layout(width, 100., 0., crate::BUTTON_GAP, [0.; 2])
+        .map_or(0., |layout| layout.bar.right - layout.bar.left)
+}
+
 impl Placement {
+    // Desktop measures its disclosure and feedback in the common status
+    // lane. Move all targets with the bar and keep popovers pane-local.
+    pub(super) fn desktop(&mut self, lower: pell_design::placement::LowerLayout, height: f32) {
+        self.layout.status = None;
+        self.layout.usable.bottom = (height - lower.clearance).max(0.);
+        if let Some(slot) = lower.tools {
+            let dx = slot.left - self.layout.bar.left;
+            for b in self
+                .layout
+                .targets
+                .iter_mut()
+                .chain([&mut self.layout.bar, &mut self.layout.divider])
+            {
+                b.left += dx;
+                b.right += dx;
+            }
+        }
+    }
+
     pub fn new(
         grid: &GridState<'_, impl std::ops::Deref<Target = TablePane>>,
         width: f32,

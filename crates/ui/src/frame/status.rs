@@ -32,11 +32,13 @@ pub(super) struct StatusPane {
     pub layer: surfaces::Layer,
     pub width: f32,
     pub source: bool,
+    pub table: Option<pell_views::presentation::table_tools::Status>,
     pub sheet_open: bool,
 }
 
 /// Fit the lower controls to the pane. The pane's parent supplies its offset,
 /// so there are no side insets to add here.
+#[cfg(test)]
 pub(super) fn lower(
     width: f32,
     document_width: f32,
@@ -44,17 +46,36 @@ pub(super) fn lower(
     source: bool,
     sheet_open: bool,
 ) -> LowerLayout {
+    with_tools(
+        width,
+        document_width,
+        selection_width,
+        source,
+        sheet_open,
+        HISTORY_WIDTH,
+    )
+}
+
+fn with_tools(
+    width: f32,
+    document_width: f32,
+    selection_width: Option<f32>,
+    source: bool,
+    sheet_open: bool,
+    tools_width: f32,
+) -> LowerLayout {
     placement::lower(LowerInput {
         client_width: width,
         left_inset: 0.,
         right_inset: 0.,
-        tools_width: HISTORY_WIDTH,
+        tools_width,
         tools_height: GROUP,
         status: Some(StatusInput {
             side: placement::StatusSide::Right,
             document_width,
             selection_width,
-            selection_kind: source.then_some(placement::SelectionKind::Text),
+            selection_kind: (source || tools_width > HISTORY_WIDTH)
+                .then_some(placement::SelectionKind::Text),
         }),
         sheet_open,
     })
@@ -196,8 +217,6 @@ pub(crate) fn inspection_notice(
     tools: impl Iterator<Item = (&'static str, bool)>,
 ) -> (LowerLayout, Div) {
     let style = window.text_style();
-    let width_of =
-        |text: &SharedString| label_width(window, text.clone(), style.to_run(text.len()));
     let tools_width = tools
         .enumerate()
         .map(|(index, (label, icon))| {
@@ -218,6 +237,21 @@ pub(crate) fn inspection_notice(
         })
         .sum::<f32>()
         + 2. * ISLAND_INSET;
+    inspection_status(window, p, pane_width, heading, message, failed, tools_width)
+}
+
+pub(crate) fn inspection_status(
+    window: &Window,
+    p: Palette,
+    pane_width: f32,
+    heading: String,
+    message: String,
+    failed: bool,
+    tools_width: f32,
+) -> (LowerLayout, Div) {
+    let style = window.text_style();
+    let width_of =
+        |text: &SharedString| label_width(window, text.clone(), style.to_run(text.len()));
     let labels: [SharedString; 2] = [heading.into(), message.into()];
     let marks = [Some(Icon::Lock), failed.then_some(Icon::Warning)];
     let room = marks.map(|mark| if mark.is_some() { MARK } else { 0. });
@@ -370,6 +404,7 @@ pub(super) fn layout(
         layer,
         width,
         source,
+        table,
         sheet_open,
     }: StatusPane,
     // Opens the details. It fills the document row and never affects the fit.
@@ -396,16 +431,33 @@ pub(super) fn layout(
     let required = required_width(feedback_width, notice_width, separator);
 
     // Probe the document lane before introducing selection content.
-    let lane = lower(width, width, None, source, sheet_open);
+    let bar = if table.is_some() {
+        crate::content::table::tools::bar_width(width)
+    } else {
+        HISTORY_WIDTH
+    };
+    let lane = with_tools(width, width, None, source, sheet_open, bar);
     let Some(lane) = lane.status else {
         return (lane, None);
     };
     let fits = |row| row <= lane.centered_width_limit;
     let inline = fits(required);
-    let document = metric_labels(metrics.document);
+    let document = table.map_or_else(
+        || metric_labels(metrics.document),
+        |status| {
+            [
+                status
+                    .location
+                    .unwrap_or_else(|| status.size.clone())
+                    .into(),
+                status.size.into(),
+            ]
+        },
+    );
     let additions =
         metric_widths(window, &style, &document).map(|label| label + separator + 2. * LABEL_GAP);
-    let metric_count = fit_metrics(required, additions, fits);
+    let metric_count =
+        fit_metrics(required, additions, fits).min(if document[0] == document[1] { 1 } else { 2 });
     // Words come first. Without room for everything, the icon goes.
     let marked =
         metric_count == additions.len() && fits(required + additions.iter().sum::<f32>() + MARK);
@@ -448,12 +500,13 @@ pub(super) fn layout(
             + separator
             + 2. * ROW_PAD
     });
-    let mut layout = lower(
+    let mut layout = with_tools(
         width,
         document_width,
         selection_text_width.map(SelectionFit::preferred_width),
         source,
         sheet_open,
+        bar,
     );
     grow_document(&mut layout, height);
     let mut selection_fit = None;

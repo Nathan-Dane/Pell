@@ -197,6 +197,16 @@ caret boundaries with `cargo test --locked -p pell-views --test table_switch` an
 `cargo test --locked -p pell-format-tabular --test fields`. For selection and scrolling
 across asynchronous rebuilds run `cargo test --locked -p pell-views --lib table_switch`.
 
+For desktop Table dispatch follow [command offers](../crates/views/src/commands.rs)
+through the [header and menus](../crates/ui/src/desktop.rs) to the
+[grid controls](../crates/ui/src/content/table/controls.rs). For late work
+or a stale toolbar follow [history and rebuilds](../crates/ui/src/content/table/controls/history.rs)
+through the [window sessions](../crates/views/src/window.rs).
+Run `cargo test --locked -p pell-ui --lib desktop_table` for dispatch and
+hidden delivery, `cargo test --locked -p pell-ui --lib content::table::controls`
+for gestures and history, and `cargo test --locked -p pell-views --lib commands::tests`
+for read-only and editable command availability.
+
 For untrimmed bytes trace [byte sources](../crates/actions/src/files/source.rs)
 and [streaming safety](../crates/storage/src/inspection/safety.rs). Run
 `cargo test --locked -p pell-storage --test windows` for file changes and split

@@ -73,6 +73,7 @@ impl Chrome {
         self.file_face + px(2. * pell_design::ISLAND_INSET)
     }
 
+    #[cfg(test)]
     pub(super) fn document_header(
         self,
         client: Pixels,
@@ -82,7 +83,19 @@ impl Chrome {
         active: usize,
         overflow: f32,
     ) -> shell::DocumentHeader {
-        shell::document_header(shell::HeaderInput {
+        shell::document_header(self.header_input(client, pane, file, tabs, active, overflow))
+    }
+
+    pub(super) fn header_input<'a>(
+        self,
+        client: Pixels,
+        pane: placement::panels::Bounds,
+        file: bool,
+        tabs: &'a [f32],
+        active: usize,
+        overflow: f32,
+    ) -> shell::HeaderInput<'a> {
+        shell::HeaderInput {
             client: client.into(),
             pane,
             leading: self.new_left().into(),
@@ -91,7 +104,7 @@ impl Chrome {
             tabs,
             active,
             overflow,
-        })
+        }
     }
 
     // Exclude the complete island including its inset and disabled controls.

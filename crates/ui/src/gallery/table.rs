@@ -43,8 +43,8 @@ impl Host {
         let chrome = Chrome::layout(caption, size.width);
         let (top, _) = controls_scroll_insets(caption, chrome);
         let root = application("table-gallery", p).pt(top);
-        let Some((pane, key)) = self.table_pane(p, top, size, SAMPLE_FILES, window, cx) else {
-            return root.track_focus(&self.focus);
+        let Some((pane, key)) = self.table_pane(p, top, None, SAMPLE_FILES, window, cx) else {
+            return root.track_focus(&self.grid_focus);
         };
         root.child(pane)
             .on_scroll(cx.listener(move |host, event: &ScrollEvent, _, cx| {
@@ -53,7 +53,7 @@ impl Host {
                 {
                     return;
                 }
-                host.scroll_table(key, top, event, cx);
+                host.scroll_table(key, gpui::point(gpui::px(0.), top), event, cx);
             }))
     }
 }

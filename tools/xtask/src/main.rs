@@ -1,5 +1,5 @@
 use serde_json::Value;
-use std::{env, error::Error, fs, path::Path, process::Command};
+use std::{collections::HashSet, env, error::Error, fs, path::Path, process::Command};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -37,7 +37,8 @@ fn run(args: &[&str]) -> Result<()> {
 }
 
 // Every new workspace edge needs a deliberate ownership decision.
-fn allowed(name: &str) -> Option<&'static str> {
+// Adapters come from their validated manifests instead of this list.
+fn allowed(name: &str, adapters: &HashSet<String>) -> Option<&'static str> {
     Some(match name {
         "document" | "settings" | "design" | "format-core" | "windows-caption" | "clipboard"
         | "file-metadata" | "xtask" => "",
@@ -49,18 +50,20 @@ fn allowed(name: &str) -> Option<&'static str> {
         "ui" => "design platform views",
         "views" => "navigation actions format-core format-tabular",
         "mcp" => "actions",
-        "desktop" => "actions ui views format-core format-csv format-tsv",
+        "desktop" => "actions ui views format-core",
         "gallery" => "actions ui views",
         "format-tabular" => "format-core",
-        "format-csv" | "format-tsv" => "format-core format-tabular",
+        _ if adapters.contains(name) => "format-core format-tabular",
         _ => return None,
     })
 }
 
-fn check_edge(owner: &str, dependency: &str) -> Result<()> {
-    let rules = allowed(owner).ok_or_else(|| format!("unclassified package {owner}"))?;
+fn check_edge(owner: &str, dependency: &str, adapters: &HashSet<String>) -> Result<()> {
+    let rules = allowed(owner, adapters).ok_or_else(|| format!("unclassified package {owner}"))?;
     if let Some(target) = dependency.strip_prefix("pell-") {
-        if !rules.split_whitespace().any(|name| name == target) {
+        if !(rules.split_whitespace().any(|name| name == target)
+            || (owner == "desktop" && adapters.contains(target)))
+        {
             return Err(format!("forbidden dependency: {owner} -> {dependency}").into());
         }
     } else if dependency == "xtask"
@@ -73,13 +76,18 @@ fn check_edge(owner: &str, dependency: &str) -> Result<()> {
 }
 
 // Cargo reports the package name even for renamed and target-specific dependencies.
-fn check_dependencies(owner: &str, package: &Value, version: &str) -> Result<()> {
+fn check_dependencies(
+    owner: &str,
+    package: &Value,
+    version: &str,
+    adapters: &HashSet<String>,
+) -> Result<()> {
     for dep in package["dependencies"]
         .as_array()
         .ok_or("missing dependencies")?
     {
         let target = dep["name"].as_str().ok_or("missing dependency name")?;
-        check_edge(owner, target)?;
+        check_edge(owner, target, adapters)?;
         if target == "pell-actions"
             && dep["kind"] != "dev"
             && dep["features"]
@@ -154,6 +162,54 @@ fn bridge_lints(root: &toml::Table) -> Result<toml::Table> {
 
 mod boundary;
 
+// Compare each resolved package path with the unresolved adapter path, so
+// redirected directories and manifests are rejected.
+fn adapters(root: &Path, packages: &[Value]) -> Result<HashSet<String>> {
+    let root = fs::canonicalize(root)?;
+    let mut adapters = HashSet::new();
+    for entry in fs::read_dir(root.join("formats").join("adapters"))? {
+        let dir = entry?.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let id = dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or("invalid adapter name")?;
+        for file in ["README.md", "src/lib.rs", "tests/contract.rs", "Cargo.toml"] {
+            if !dir.join(file).is_file() {
+                return Err(format!("missing {id}/{file}").into());
+            }
+        }
+        let manifest = fs::read_to_string(dir.join("format.toml"))?.parse::<toml::Table>()?;
+        let owner = format!("format-{id}");
+        let package_name = format!("pell-{owner}");
+        let located = packages.iter().any(|package| {
+            package["name"] == package_name
+                && package["manifest_path"]
+                    .as_str()
+                    .and_then(|path| fs::canonicalize(path).ok())
+                    .is_some_and(|path| path == dir.join("Cargo.toml"))
+        });
+        if !located
+            || allowed(&owner, &adapters).is_some()
+            || manifest.get("id").and_then(toml::Value::as_str) != Some(id)
+            || manifest.get("family").and_then(toml::Value::as_str) != Some("tabular")
+            || manifest
+                .get("capabilities")
+                .and_then(toml::Value::as_array)
+                .is_none_or(|caps| {
+                    caps.is_empty() || caps.iter().any(|v| v.as_str() != Some("hint"))
+                })
+            || !dir.join(format!("fixtures/sample.{id}")).is_file()
+        {
+            return Err(format!("invalid adapter {id}").into());
+        }
+        adapters.insert(owner);
+    }
+    Ok(adapters)
+}
+
 fn architecture() -> Result<()> {
     let output = cargo()
         .args(["metadata", "--locked", "--no-deps", "--format-version", "1"])
@@ -172,6 +228,7 @@ fn architecture() -> Result<()> {
         return Err("GPUI and gpui_platform must have matching exact versions".into());
     }
     let packages = metadata["packages"].as_array().ok_or("missing packages")?;
+    let adapters = adapters(Path::new("."), packages)?;
     for package in packages {
         let name = package["name"].as_str().ok_or("missing name")?;
         let owner = match name {
@@ -180,8 +237,8 @@ fn architecture() -> Result<()> {
                 .strip_prefix("pell-")
                 .ok_or("expected pell- package prefix")?,
         };
-        allowed(owner).ok_or_else(|| format!("unclassified package {owner}"))?;
-        check_dependencies(owner, package, version)?;
+        allowed(owner, &adapters).ok_or_else(|| format!("unclassified package {owner}"))?;
+        check_dependencies(owner, package, version, &adapters)?;
         let path = package["manifest_path"]
             .as_str()
             .ok_or_else(|| format!("missing manifest path for {name}"))?;
@@ -191,42 +248,168 @@ fn architecture() -> Result<()> {
             .map_err(|error| format!("{path}: {error}"))?;
         check_lints(name, &manifest, &bridge_lints)?;
     }
-    for entry in fs::read_dir("formats/adapters")? {
-        let dir = entry?.path();
-        if !dir.is_dir() {
-            continue;
-        }
-        let id = dir
-            .file_name()
-            .and_then(|s| s.to_str())
-            .ok_or("invalid adapter name")?;
-        for file in ["README.md", "src/lib.rs", "tests/contract.rs", "Cargo.toml"] {
-            if !dir.join(file).is_file() {
-                return Err(format!("missing {id}/{file}").into());
-            }
-        }
-        let manifest = fs::read_to_string(dir.join("format.toml"))?.parse::<toml::Table>()?;
-        let package_name = format!("pell-format-{id}");
-        if !packages.iter().any(|p| p["name"] == package_name)
-            || manifest.get("id").and_then(toml::Value::as_str) != Some(id)
-            || manifest.get("family").and_then(toml::Value::as_str) != Some("tabular")
-            || manifest
-                .get("capabilities")
-                .and_then(toml::Value::as_array)
-                .is_none_or(|caps| {
-                    caps.is_empty() || caps.iter().any(|v| v.as_str() != Some("hint"))
-                })
-            || !dir.join(format!("fixtures/sample.{id}")).is_file()
-        {
-            return Err(format!("invalid adapter {id}").into());
-        }
-    }
     println!("workspace ownership, lint and adapter checks passed");
+    Ok(())
+}
+
+#[cfg(test)]
+fn sample_adapters() -> HashSet<String> {
+    ["format-csv", "format-tsv"].map(String::from).into()
+}
+
+// Write a complete adapter in a fresh workspace and return its Cargo metadata.
+#[cfg(test)]
+fn adapter_fixture(root: &Path, id: &str) -> Result<Value> {
+    if root.exists() {
+        fs::remove_dir_all(root)?;
+    }
+    let dir = root.join("formats").join("adapters").join(id);
+    for (file, text) in [
+        ("Cargo.toml", String::new()),
+        ("README.md", String::new()),
+        ("src/lib.rs", String::new()),
+        ("tests/contract.rs", String::new()),
+        (&format!("fixtures/sample.{id}"), String::new()),
+        (
+            "format.toml",
+            format!("id = '{id}'\nfamily = 'tabular'\ncapabilities = ['hint']"),
+        ),
+    ] {
+        let path = dir.join(file);
+        fs::create_dir_all(path.parent().ok_or("missing parent")?)?;
+        fs::write(path, text)?;
+    }
+    Ok(serde_json::json!({
+        "name": format!("pell-format-{id}"),
+        "manifest_path": dir.join("Cargo.toml"),
+    }))
+}
+
+#[test]
+fn validated_adapter_needs_no_central_edit() -> Result<()> {
+    let root = env::temp_dir().join(format!("pell-xtask-valid-{}", std::process::id()));
+    let package = adapter_fixture(&root, "synthetic")?;
+    let mut adapters = adapters(&root, &[package])?;
+    fs::remove_dir_all(&root)?;
+    assert_eq!(adapters, ["format-synthetic".to_owned()].into());
+
+    adapters.extend(sample_adapters());
+    let check_edge = |owner, target| check_edge(owner, target, &adapters);
+    assert!(check_edge("desktop", "pell-format-synthetic").is_ok());
+    for target in ["pell-format-core", "pell-format-tabular"] {
+        assert!(check_edge("format-synthetic", target).is_ok());
+    }
+    for target in [
+        "pell-format-csv",
+        "pell-document",
+        "pell-storage",
+        "pell-actions",
+        "pell-views",
+        "pell-ui",
+        "pell-desktop",
+        "gpui",
+        "gpui_platform",
+        "xtask",
+    ] {
+        assert!(check_edge("format-synthetic", target).is_err(), "{target}");
+    }
+    for owner in [
+        "views",
+        "ui",
+        "gallery",
+        "storage",
+        "actions",
+        "mcp",
+        "format-core",
+        "format-tabular",
+        "format-csv",
+    ] {
+        assert!(
+            check_edge(owner, "pell-format-synthetic").is_err(),
+            "{owner}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn unvalidated_adapter_is_unclassified() {
+    let adapters = sample_adapters();
+    assert!(allowed("format-foo", &adapters).is_none());
+    assert!(check_edge("format-foo", "pell-format-core", &adapters).is_err());
+    assert!(check_edge("desktop", "pell-format-foo", &adapters).is_err());
+}
+
+#[test]
+fn false_adapter_identities_are_rejected() -> Result<()> {
+    let root = env::temp_dir().join(format!("pell-xtask-false-{}", std::process::id()));
+    let rejected = |packages: &[Value]| {
+        adapters(&root, packages).is_err_and(|error| error.to_string().contains("invalid adapter"))
+    };
+    let package = adapter_fixture(&root, "foo")?;
+    let packages = [package.clone()];
+    let dir = root.join("formats").join("adapters").join("foo");
+    assert!(adapters(&root, &packages).is_ok());
+
+    let valid = fs::read_to_string(dir.join("format.toml"))?;
+    for (from, to) in [
+        ("id = 'foo'", "id = 'bar'"),
+        ("id = 'foo'", ""),
+        ("'tabular'", "'source'"),
+        ("['hint']", "['hint', 'write']"),
+    ] {
+        fs::write(dir.join("format.toml"), valid.replace(from, to))?;
+        assert!(rejected(&packages), "{from} -> {to}");
+    }
+    fs::write(dir.join("format.toml"), &valid)?;
+
+    // The adapter name belongs to a package somewhere else.
+    let elsewhere = root.join("elsewhere");
+    fs::create_dir(&elsewhere)?;
+    fs::write(elsewhere.join("Cargo.toml"), "")?;
+    let mut moved = package.clone();
+    moved["manifest_path"] = serde_json::json!(elsewhere.join("Cargo.toml"));
+    assert!(rejected(&[moved.clone()]));
+
+    // The adapter directory holds a package with another name.
+    let mut other = package;
+    other["name"] = "pell-other".into();
+    assert!(rejected(&[other.clone()]));
+    assert!(rejected(&[other, moved]));
+    assert!(adapters(&root, &packages).is_ok());
+
+    for id in ["core", "tabular"] {
+        let package = adapter_fixture(&root, id)?;
+        assert!(rejected(&[package]), "{id}");
+    }
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn redirected_adapters_are_rejected() -> Result<()> {
+    let root = env::temp_dir().join(format!("pell-xtask-redirect-{}", std::process::id()));
+    for path in [
+        "formats/adapters",
+        "formats/adapters/foo",
+        "formats/adapters/foo/Cargo.toml",
+    ] {
+        let packages = [adapter_fixture(&root, "foo")?];
+        assert!(adapters(&root, &packages).is_ok());
+        fs::rename(root.join(path), root.join("target"))?;
+        std::os::unix::fs::symlink(root.join("target"), root.join(path))?;
+        let error = adapters(&root, &packages).expect_err(path).to_string();
+        assert_eq!(error, "invalid adapter foo");
+    }
+    fs::remove_dir_all(&root)?;
     Ok(())
 }
 
 #[test]
 fn boundaries() {
+    let adapters = sample_adapters();
+    let check_edge = |owner, target| check_edge(owner, target, &adapters);
     assert!(check_edge("document", "gpui").is_err());
     assert!(check_edge("gallery", "pell-actions").is_ok());
     assert!(check_edge("gallery", "pell-document").is_err());
@@ -237,6 +420,8 @@ fn boundaries() {
 
 #[test]
 fn session_and_composition_boundaries() {
+    let adapters = sample_adapters();
+    let check_edge = |owner, target| check_edge(owner, target, &adapters);
     assert!(check_edge("actions", "pell-format-core").is_err());
     assert!(check_edge("views", "pell-layout").is_err());
     assert!(check_edge("desktop", "pell-mcp").is_err());
@@ -253,6 +438,8 @@ fn session_and_composition_boundaries() {
 
 #[test]
 fn desktop_composes_format_hints() {
+    let adapters = sample_adapters();
+    let check_edge = |owner, target| check_edge(owner, target, &adapters);
     for target in ["pell-format-core", "pell-format-csv", "pell-format-tsv"] {
         assert!(check_edge("desktop", target).is_ok());
         assert_eq!(
@@ -271,6 +458,8 @@ fn desktop_composes_format_hints() {
 
 #[test]
 fn native_dependencies_stay_behind_the_kit() {
+    let adapters = sample_adapters();
+    let check_edge = |owner, target| check_edge(owner, target, &adapters);
     for owner in ["desktop", "gallery", "views"] {
         for target in ["gpui", "gpui_platform", "pell-platform", "pell-design"] {
             assert!(check_edge(owner, target).is_err());
@@ -278,7 +467,7 @@ fn native_dependencies_stay_behind_the_kit() {
                 "name": target, "rename": "native", "target": "cfg(windows)",
                 "req": "=0.3.0", "source": "registry+https://github.com/rust-lang/crates.io-index"
             }]});
-            assert!(check_dependencies(owner, &package, "=0.3.0").is_err());
+            assert!(check_dependencies(owner, &package, "=0.3.0", &adapters).is_err());
         }
     }
     assert!(check_edge("views", "pell-ui").is_err());

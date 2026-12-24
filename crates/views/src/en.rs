@@ -453,3 +453,37 @@ pub mod file {
         [&["Ctrl+N"], &["Ctrl+O"], &["Ctrl+S"], &["Ctrl+Shift+S"]]
     };
 }
+
+pub fn table_cell(record: usize, column: &str, kind: crate::surface::table::CellKind) -> String {
+    use crate::surface::table::CellKind;
+    let state = match kind {
+        CellKind::Value => "",
+        CellKind::Empty => ", empty",
+        CellKind::Missing => ", missing",
+        CellKind::Malformed => ", malformed",
+        CellKind::Multiline => ", multiple lines",
+    };
+    format!("Record {record}, column {column}{state}")
+}
+
+pub fn table_name(
+    records: usize,
+    columns: usize,
+    state: crate::surface::table::TableState,
+) -> String {
+    use crate::surface::table::{Limit, Stop, TableState};
+    let status = match state {
+        TableState::Complete => return format!("Table, {records} records, {columns} columns"),
+        TableState::Loading => "Loading".into(),
+        TableState::Partial => "Reading paused".into(),
+        TableState::Stopped(reason) => match reason {
+            Stop::Unsafe { at } => format!("Unsafe bytes at offset {at}"),
+            Stop::Unclosed { line } => format!("Unclosed quote on line {line}"),
+            Stop::Limit(Limit::Fields { .. }) => "Field limit reached".into(),
+            Stop::Limit(Limit::Offset { .. }) => "Byte offset limit reached".into(),
+            Stop::ReadFailed { at } => format!("Could not read at offset {at}"),
+            Stop::Changed => "File changed".into(),
+        },
+    };
+    format!("Table, {records} records so far, {columns} columns. {status}")
+}

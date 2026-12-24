@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 pell-actions = { path = "../actions" }
 pell-format-core = { path = "../../formats/core" }
+pell-format-tabular = { path = "../../formats/families/tabular" }
 pell-navigation = { path = "../navigation" }
 
 [dev-dependencies]

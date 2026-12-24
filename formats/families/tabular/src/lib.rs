@@ -18,6 +18,7 @@ pub struct Dialect {
 }
 
 /// Initial interpretation before inspecting the file or applying preferences.
+#[derive(Debug, Eq, PartialEq)]
 pub struct Delimited {
     pub format: pell_format_core::Format,
     pub delimiter: u8,

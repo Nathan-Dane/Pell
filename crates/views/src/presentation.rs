@@ -20,13 +20,14 @@ pub use super::source::{Affinity, Anchor, CommandError, Direction, Selection, Vi
 use super::{EditIntent, SAMPLE, en, task_marker};
 use crate::surface::{
     ContentKey, Display, Shown, SurfaceKey, ViewState,
-    table::{Accepted, GridState, TableReply, TableWork},
+    table::{Accepted, GridState, TablePane, TableReply, TableWork},
 };
 use crate::{file_type::FileType, icon::Icon, tool::Tool};
 pub use clipboard::{ClipboardCommand, ClipboardReply, ClipboardRequest};
 pub use close::{CloseAnswer, CloseRequest};
 pub use document_facts::FactGroup;
 use editor::Editor;
+pub use editor::{TableMove, TableMoveReply, TableMoveWork};
 pub use file_facts::{FileFact, FileFacts};
 pub use gallery::Gallery;
 pub use gallery::appearance as gallery_appearance;
@@ -238,11 +239,22 @@ impl Presenter {
         Some(shown)
     }
 
-    pub fn table(&self, open: pell_actions::OpenId) -> Option<GridState<'_>> {
+    pub fn table(&self, open: pell_actions::OpenId) -> Option<GridState<'_, &TablePane>> {
         let Model::Editor(e) = &self.0 else {
             return None;
         };
         e.pane.table.as_ref()?.grid(self.surface_key(open)?)
+    }
+
+    pub fn table_mut(
+        &mut self,
+        open: pell_actions::OpenId,
+    ) -> Option<GridState<'_, &mut TablePane>> {
+        let surface = self.surface_key(open)?;
+        let Model::Editor(e) = &mut self.0 else {
+            return None;
+        };
+        e.pane.table.as_mut()?.grid_mut(surface)
     }
 
     pub(crate) fn table_work(
@@ -297,7 +309,11 @@ impl Presenter {
             open,
             content: ContentKey::Session(snapshot),
             display: view.active,
-            settings: editor.pane.settings,
+            settings: editor
+                .pane
+                .table
+                .as_ref()
+                .map_or(editor.pane.settings, |t| t.settings(editor.pane.settings)),
             generation,
         })
     }

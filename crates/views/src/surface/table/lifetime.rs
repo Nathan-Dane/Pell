@@ -1,4 +1,4 @@
-use super::{Dialect, GridState, IndexKey, TableError, TableIndex, index::Offsets};
+use super::{Dialect, GridState, IndexKey, TableError, TableIndex, TablePane, index::Offsets};
 use crate::surface::{ContentKey, Display, SurfaceKey};
 use pell_actions::{OpenId, SavedText};
 use std::sync::{
@@ -18,6 +18,7 @@ pub(crate) struct Table {
     content: ContentKey,
     dialect: Dialect,
     ready: Option<Ready>,
+    state: TablePane,
     current: Option<Request>,
     running: Arc<()>,
 }
@@ -34,6 +35,7 @@ impl Table {
             pane,
             content,
             dialect,
+            state: TablePane::default(),
             ready: Some(Ready {
                 bytes,
                 offsets: offsets.into(),
@@ -57,25 +59,80 @@ impl Table {
         }
     }
 
-    pub(crate) fn grid(&self, surface: SurfaceKey) -> Option<GridState<'_>> {
-        if surface.display != Display::Table || surface.content != self.content {
+    // Both counters only advance over the pane lifetime, including rebuilds.
+    pub(crate) fn settings(&self, zoom_epoch: u64) -> u64 {
+        zoom_epoch
+            .checked_add(self.state.epoch)
+            .expect("settings exhausted")
+    }
+
+    fn index(ready: Option<&Ready>, surface: SurfaceKey, key: IndexKey) -> Option<TableIndex<'_>> {
+        if surface.display != Display::Table || surface.content != key.content {
             return None;
         }
-        let ready = self.ready.as_ref()?;
-        Some(GridState::project(
+        let ready = ready?;
+        Some(TableIndex {
+            key,
+            bytes: &ready.bytes,
+            offsets: ready.offsets.clone(),
+        })
+    }
+
+    pub(crate) fn grid(&self, surface: SurfaceKey) -> Option<GridState<'_, &TablePane>> {
+        Some(GridState {
             surface,
-            TableIndex {
-                key: self.key(surface.open),
-                bytes: &ready.bytes,
-                offsets: ready.offsets.clone(),
-            },
-        ))
+            index: Self::index(self.ready.as_ref(), surface, self.key(surface.open))?,
+            state: &self.state,
+        })
+    }
+
+    pub(crate) fn grid_mut(
+        &mut self,
+        surface: SurfaceKey,
+    ) -> Option<GridState<'_, &mut TablePane>> {
+        Some(GridState {
+            surface,
+            index: Self::index(self.ready.as_ref(), surface, self.key(surface.open))?,
+            state: &mut self.state,
+        })
+    }
+
+    pub(crate) fn capture_move(&mut self) -> std::sync::Weak<()> {
+        let token = Arc::new(());
+        let request = Arc::downgrade(&token);
+        self.state.movement = Some(token);
+        request
+    }
+
+    pub(crate) fn cancel_move(&mut self) {
+        self.state.movement = None;
+    }
+
+    pub(crate) fn move_input(&self) -> Result<MoveInput, pell_actions::Rejection> {
+        let ready = self.ready.as_ref().ok_or(pell_actions::Rejection::Stale)?;
+        Ok(MoveInput {
+            bytes: ready.bytes.clone(),
+            _slot: Slot::reserve(&self.running).ok_or(pell_actions::Rejection::Busy)?,
+        })
+    }
+
+    pub(crate) fn select_moved(&mut self, record: usize, column: usize) {
+        self.state.set_selected(Some((record, column)));
+    }
+
+    pub(crate) fn cancel_order(&mut self) {
+        self.state.pending = None;
     }
 
     fn invalidate(&mut self, content: ContentKey, dialect: Dialect) {
         if (content, dialect) != (self.content, self.dialect) {
             self.current = None;
             self.ready = None;
+            self.cancel_order();
+            self.cancel_move();
+            self.state.projection = None;
+            self.state.empty_column = None;
+            self.state.cursor = Default::default();
             self.content = content;
             self.dialect = dialect;
         }
@@ -86,6 +143,8 @@ impl Table {
     }
 
     pub(crate) fn cancel(&mut self) {
+        self.cancel_order();
+        self.cancel_move();
         self.current = None;
     }
 
@@ -164,6 +223,11 @@ impl Drop for Request {
     fn drop(&mut self) {
         self.token.store(true, Ordering::Relaxed);
     }
+}
+
+pub(crate) struct MoveInput {
+    pub(crate) bytes: Arc<[u8]>,
+    _slot: Slot,
 }
 
 static RUNNING: AtomicUsize = AtomicUsize::new(0);

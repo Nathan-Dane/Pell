@@ -27,8 +27,8 @@ pub struct Status {
 }
 
 /// Supply the actual sidebar inset, shared button gap and unpadded widths
-/// for position, dimensions and format. Omit the bar if its controls cannot fit.
-pub fn layout(width: f32, height: f32, sidebar: f32, gap: f32, labels: [f32; 3]) -> Option<Layout> {
+/// for position and dimensions. Omit the bar if its controls cannot fit.
+pub fn layout(width: f32, height: f32, sidebar: f32, gap: f32, labels: [f32; 2]) -> Option<Layout> {
     let pane = width - sidebar;
     let step = CONTROL_HEIGHT + gap;
     let margin = 5.;
@@ -54,8 +54,8 @@ pub fn layout(width: f32, height: f32, sidebar: f32, gap: f32, labels: [f32; 3])
         })
     };
     // Fit whole labels within the budget that keeps the tools centered.
-    let [position, size, format] = labels.map(|w| w.max(0.) + 2. * LABEL_PADDING);
-    let full = position + size + format + 2. * gap;
+    let [position, size] = labels.map(|w| w.max(0.) + 2. * LABEL_PADDING);
+    let full = position + size + gap;
     let row = lower(Some(full)).status.and_then(|lane| {
         [full, position]
             .into_iter()

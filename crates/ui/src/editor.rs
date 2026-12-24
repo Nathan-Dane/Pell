@@ -426,10 +426,16 @@ impl Host {
     /// Focus the text, or Files while it covers the text.
     pub(super) fn focus_editor(&self, window: &mut Window, cx: &mut Context<Self>) {
         let cover = self.cover_focus(cx);
-        self.focus_control(cover.as_ref().unwrap_or(&self.editor.focus), window, cx);
+        let focus = if self.table_surface().is_some() {
+            &self.grid_focus
+        } else {
+            &self.editor.focus
+        };
+        self.focus_control(cover.as_ref().unwrap_or(focus), window, cx);
     }
 
-    pub(super) fn end_input(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn end_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_table(window, cx);
         self.editor.set_measured(None);
         self.editor.drag = None;
         self.editor.preferred_x = None;

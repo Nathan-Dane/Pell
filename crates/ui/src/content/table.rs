@@ -1,6 +1,6 @@
 //! Native measurement and rendering for a retained grid.
 mod controls;
-pub(crate) use controls::{Scene, grid};
+pub(crate) use controls::{Rebuild, Scene, grid};
 mod motion;
 mod paint;
 pub(crate) use motion::Motion;
@@ -54,6 +54,8 @@ pub(crate) struct Area<'a> {
     pub height: f32,
     pub usable: Bounds,
     pub motion: &'a mut Motion,
+    pub passive: bool,
+    pub movable: bool,
 }
 
 struct Frame {
@@ -265,9 +267,9 @@ impl Renderer {
         let Some((frame, columns)) = self.current_frame(grid, key) else {
             return false;
         };
-        let Some(from) = selected(grid) else {
-            return false;
-        };
+        // An inspection or a new file can start without a selection. Only
+        // explicit navigation should replace an unmapped Source selection.
+        let from = selected(grid).unwrap_or(DisplayCell { row: 0, column: 0 });
         let layout = frame.geometry.layout(columns, current(grid));
         let Some((cell, scroll)) = layout.navigate(from, movement) else {
             return false;
@@ -322,6 +324,8 @@ impl Renderer {
             height,
             usable,
             motion,
+            passive,
+            movable,
         } = area;
         let mut font = window.text_style().font();
         font.features = TABULAR.clone();
@@ -359,11 +363,14 @@ impl Renderer {
         if reveal && let Some(scroll) = selected(grid).and_then(|cell| layout.reveal(cell)) {
             layout = frame.layout(&widths.columns, scroll);
         }
-        let drawing = motion.sample(&layout, frame.view, grid.moves_locked());
+        let drawing = motion.sample(&layout, frame.view, !movable || grid.moves_locked());
         let Ok(rows) = paint::rows(grid, &layout, frame.view, focused, p, &drawing, frame.scale)
         else {
             return root;
         };
+        if passive {
+            return root.child(rows);
+        }
         grid.set_position(position(layout.scroll()));
         self.frame = Some(PaintedFrame {
             displaced: drawing.displaced(),

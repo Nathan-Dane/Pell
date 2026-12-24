@@ -48,10 +48,12 @@ pub struct DocumentHeader {
     pub overflow: Option<Overflow>,
     /// The plus button inside the strip, unless it folded into More.
     pub plus: Option<Bounds>,
-    /// The island holding File and More.
+    /// The island holding File, the optional view destination and More.
     pub trailing: Bounds,
     /// The File button inside the trailing island, unless it folded into More.
     pub file: Option<Bounds>,
+    /// The view destination immediately before More, when offered.
+    pub view: Option<Bounds>,
     /// The More button, which is always present.
     pub more: Bounds,
 }
@@ -77,7 +79,14 @@ impl DocumentHeader {
 /// the active one. File folds into More next, followed by plus. The overflow
 /// count goes only when both are folded and the title still has no room.
 pub fn document_header(input: HeaderInput<'_>) -> DocumentHeader {
+    document_header_with_view(input, false)
+}
+
+/// Keep an offered destination beside More. File and plus fold using the
+/// remaining room, just as they do for a document with only one view.
+pub fn document_header_with_view(input: HeaderInput<'_>, view: bool) -> DocumentHeader {
     let button = header(input.client).button;
+    let extra = if view { button + GAP } else { 0. };
     let files = Bounds {
         start: input.leading,
         end: input.leading + button + 2. * ISLAND_INSET,
@@ -87,7 +96,7 @@ pub fn document_header(input: HeaderInput<'_>) -> DocumentHeader {
         let end = input.client - input.trailing;
         let buttons = if file { 2. * button + GAP } else { button };
         Bounds {
-            start: end - buttons - 2. * ISLAND_INSET,
+            start: end - buttons - extra - 2. * ISLAND_INSET,
             end,
         }
     };
@@ -181,6 +190,10 @@ pub fn document_header(input: HeaderInput<'_>) -> DocumentHeader {
         }),
         trailing,
         file,
+        view: view.then_some(Bounds {
+            start: more.start - GAP - button,
+            end: more.start - GAP,
+        }),
         more,
     }
 }
@@ -381,6 +394,50 @@ mod tests {
             assert_eq!(offset.files, whole.files);
             assert_eq!(offset.trailing, whole.trailing);
             assert_eq!((offset.file, offset.more), (whole.file, whole.more));
+        }
+    }
+
+    #[test]
+    fn view_destination_shares_folding_drag_space_and_menu_anchors() {
+        for client in [430., 630.25, 735., 1080., 5120.] {
+            for start in [0., 252.] {
+                if start > 0. && client < 735. {
+                    continue;
+                }
+                let input = || HeaderInput {
+                    client,
+                    pane: Bounds { start, end: client },
+                    leading: 4.,
+                    trailing: 141.25,
+                    file: true,
+                    tabs: &[180.; 12],
+                    active: 1,
+                    overflow: 43.,
+                };
+                let original = document_header(input());
+                assert_eq!(document_header_with_view(input(), false), original);
+                let layout = document_header_with_view(input(), true);
+                assert_eq!(layout.more, original.more);
+                let view = layout.view.expect("destination");
+                assert_eq!(view.width(), layout.more.width());
+                assert_eq!(view.end + GAP, layout.more.start);
+                assert!(layout.strip.end + DRAG_GAP <= layout.trailing.start);
+                assert!(layout.files.end + DRAG_GAP <= layout.strip.start);
+                if let Some(file) = layout.file {
+                    assert_eq!(file.end + GAP, view.start);
+                    assert_eq!(layout.menu_face(true), file);
+                } else {
+                    assert_eq!(layout.menu_face(true), layout.more);
+                    assert_eq!(layout.trailing.start + ISLAND_INSET, view.start);
+                }
+                if client == 430. {
+                    assert!(layout.file.is_none() && layout.plus.is_none());
+                    assert!(layout.overflow.is_some());
+                }
+                if client >= 735. {
+                    assert!(layout.file.is_some() && layout.plus.is_some());
+                }
+            }
         }
     }
 

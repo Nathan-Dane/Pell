@@ -156,6 +156,16 @@ pub(crate) fn scrolling_renderer(grid: &GridState<'_, impl Deref<Target = TableP
 }
 
 #[test]
+fn desktop_table_navigation_can_start_without_a_pointer() {
+    let mut grid = synthetic(b"one,two\nthree,four", COMMA).expect("sample");
+    let key = grid.surface_key();
+    let renderer = scrolling_renderer(&grid);
+    assert_eq!(grid.selected, None);
+    assert!(renderer.navigate(&mut grid, key, Movement::Right));
+    assert_eq!(grid.selected, Some((0, 1)));
+}
+
+#[test]
 fn old_scroll_events_cannot_move_a_new_frame() {
     let input = "x,y\n".repeat(50);
     let mut grid = synthetic(input.as_bytes(), COMMA).expect("safe sample");

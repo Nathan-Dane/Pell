@@ -57,6 +57,7 @@ pub(crate) struct Toolbar<'a, F> {
     pub files: FileAvailability,
     pub history: &'a [Control; 2],
     pub top: f32,
+    pub left: f32,
     pub scroll: &'a gpui::ScrollHandle,
     pub choices: &'a Choices,
     pub pins: (usize, usize),
@@ -77,6 +78,11 @@ const STATUS_SIZE: f32 = 12.;
 pub(crate) struct Placement {
     pub layout: Layout,
     labels: [(String, f32); 2],
+}
+
+pub(crate) fn bar_width(width: f32) -> f32 {
+    tools::layout(width, 100., 0., crate::BUTTON_GAP, [0.; 2])
+        .map_or(0., |layout| layout.bar.right - layout.bar.left)
 }
 
 impl Placement {

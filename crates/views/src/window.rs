@@ -3,7 +3,9 @@
 use crate::surface::table::{Accepted, TableReply, TableWork};
 use crate::{
     CloseStep, Workspace,
-    operations::{FileError, FileKind, FileLifecycle, FilePhase, FileSource, OpenId, Rechecks},
+    operations::{
+        FileError, FileKind, FileLifecycle, FilePhase, FileSource, OpenId, Rechecks, SystemOpens,
+    },
     presentation::{
         Delivery, Inspection, Presenter,
         files::{FileDetails, Opened},
@@ -68,6 +70,7 @@ pub enum Shift {
 pub struct WindowSessions {
     pub(crate) workspace: Workspace<Screen>,
     pub(crate) parked: HashMap<OpenId, FileLifecycle>,
+    pub(crate) system: SystemOpens,
     pub(crate) rechecks: Rechecks,
     browser: Browser,
 }
@@ -85,6 +88,7 @@ impl WindowSessions {
         Self {
             workspace,
             parked: HashMap::new(),
+            system: Default::default(),
             rechecks: Rechecks::default(),
             browser: Browser::default(),
         }
@@ -130,9 +134,14 @@ impl WindowSessions {
         self.workspace.opening()
     }
     pub fn cancel_open(&mut self, generation: u64) -> bool {
-        self.workspace.cancel_open(generation)
+        let cancelled = self.workspace.cancel_open(generation);
+        if cancelled {
+            self.system.settle_first(generation);
+        }
+        cancelled
     }
     pub fn yield_focus(&mut self) {
+        self.system.yield_focus();
         self.workspace.yield_focus()
     }
     pub fn writer(&self) -> Option<OpenId> {
@@ -250,8 +259,9 @@ impl WindowSessions {
         self.workspace.begin_tab_close();
     }
     pub fn begin_window_close(&mut self) {
-        if self.pending_review().is_none() {
+        if self.pending_review().is_none() && self.writer().is_none() {
             self.workspace.begin_window_close(Screen::dirty);
+            self.retire_system_reads();
         }
     }
     pub fn cancel_close(&mut self) -> Option<OpenId> {

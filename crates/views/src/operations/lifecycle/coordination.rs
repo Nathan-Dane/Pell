@@ -1,11 +1,15 @@
-//! One window can load several files. Only an accepted picker can detach
-//! a read. Save and close decisions still use the original lifecycle.
+//! One window can load several files. Picker and system reads share admission.
+//! Save and close decisions still use the original lifecycle.
 use super::{
     FileCompletion, FileDelivery, FileError, FileJob, FileKind, FileLifecycle, FilePhase, Opened,
 };
-use crate::operations::{Files, JobOperation, OpenId, OpenTarget, ReadOutcome, ReadSource, read};
+use crate::operations::{
+    Decision, Files, JobOperation, OpenId, OpenTarget, ReadOutcome, ReadSource, Transition, read,
+};
+use crate::presentation::{CloseAnswer, CloseRequest};
 
 use crate::window::{Screen, WindowSessions};
+use std::{collections::VecDeque, path::PathBuf};
 
 type Targets = Vec<(OpenId, OpenTarget)>;
 
@@ -46,6 +50,10 @@ impl OpenReply {
     /// A successful read still needs ownership validation in finish_open.
     pub fn succeeded(&self) -> bool {
         self.outcome.is_ok()
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.request.path
     }
 
     pub fn generation(&self) -> u64 {
@@ -124,6 +132,18 @@ impl WindowSessions {
         Some((owner, result))
     }
 
+    /// The early worker has its own channel, but precedes all queued
+    /// deliveries even after New or a picker replaces the loading shell.
+    pub fn start_launch(
+        &mut self,
+        flow: &mut FileLifecycle,
+        job: FileJob,
+    ) -> Result<OpenWork, FileError> {
+        let work = self.start_open(flow, job)?;
+        self.system.first = Some(work.request.id);
+        Ok(work)
+    }
+
     pub fn start_open(
         &mut self,
         flow: &mut FileLifecycle,
@@ -138,16 +158,25 @@ impl WindowSessions {
         if !source.matches(self.file_source()) {
             return Err(flow.refuse(FileError::Stale));
         }
-        if !self.workspace.reserve_open(job.id) {
-            return Err(flow.refuse(FileError::Busy));
-        }
+        self.system.yield_focus();
+        let request = Request {
+            id: job.id,
+            path: job.path,
+            source,
+        };
+        let work = self
+            .reserve_read(request)
+            .map_err(|_| flow.refuse(FileError::Busy))?;
         flow.phase = FilePhase::Idle;
+        Ok(work)
+    }
+
+    fn reserve_read(&mut self, request: Request) -> Result<OpenWork, Request> {
+        if !self.workspace.reserve_open(request.id) {
+            return Err(request);
+        }
         Ok(OpenWork {
-            request: Request {
-                id: job.id,
-                path: job.path,
-                source,
-            },
+            request,
             targets: self.targets(),
             loaded: None,
         })
@@ -155,6 +184,7 @@ impl WindowSessions {
 
     /// The worker stopped without a reply, including a failed thread start.
     pub fn fail_open(&mut self, generation: u64, path: std::path::PathBuf) -> OpenResult {
+        self.system.settle_first(generation);
         match self.workspace.resolve_open(generation, false) {
             Some(_) => OpenResult::Failed(path, FileError::Read),
             None => OpenResult::Ignore,
@@ -186,7 +216,19 @@ impl WindowSessions {
                 loaded,
             });
         }
-        let focus = focus && request.source.unchanged(self.file_source());
+        self.system.settle_first(id);
+        let current = self.file_source();
+        let focus =
+            focus
+                && match request.source {
+                    ReadSource::System => {
+                        matches!(current, super::FileSource::Empty)
+                            || self.system.focus.as_ref().is_some_and(|(key, origin)| {
+                                *key == id && origin.unchanged(current)
+                            })
+                    }
+                    source => source.unchanged(current),
+                };
         match outcome {
             Ok(ReadOutcome::Opened(opened)) => OpenResult::Opened(opened, focus),
             Ok(ReadOutcome::Activate(target)) => OpenResult::Activate(target, focus),
@@ -248,5 +290,152 @@ impl FileLifecycle {
             };
         }
         error
+    }
+}
+
+/// Only admitted requests can hold a document. Keep their order through
+/// ownership retries even if the last worker finishes first.
+#[derive(Default)]
+pub(crate) struct SystemOpens {
+    first: Option<u64>,
+    waiting: VecDeque<Request>,
+    focus: Option<(u64, ReadSource)>,
+    running: VecDeque<(u64, Option<OpenReply>)>,
+}
+
+impl SystemOpens {
+    pub(crate) fn settle_first(&mut self, id: u64) {
+        if self.first == Some(id) {
+            self.first = None;
+        }
+    }
+
+    pub(crate) fn yield_focus(&mut self) {
+        self.focus = None;
+    }
+}
+
+impl WindowSessions {
+    /// Only a confirmed Cancel retires the captured prompt. Tab close has
+    /// no window origin to restore, and a stale answer keeps the decision.
+    pub fn answer_decision(
+        &mut self,
+        decision: Decision,
+        request: CloseRequest,
+        answer: CloseAnswer,
+    ) -> Transition {
+        let Some(Screen::Example(presenter)) = self.active_mut() else {
+            return Transition::Confirm(decision);
+        };
+        let transition = decision.answer(presenter, request, answer);
+        if matches!(transition, Transition::Stay)
+            && matches!(answer, CloseAnswer::Cancel)
+            && let Some((_, ReadSource::Document(target))) = &mut self.system.focus
+        {
+            target.cancel_focus_prompt(request);
+        }
+        transition
+    }
+
+    /// Capture focus eligibility at intake, before waiting for a write,
+    /// close decision or worker slot. No picker or save state is changed.
+    #[must_use]
+    pub fn queue_system_open(&mut self, path: PathBuf) -> bool {
+        if self.system.waiting.len() >= 1024 {
+            return false;
+        }
+        self.yield_focus();
+        let origin = match self.file_source() {
+            super::FileSource::Document(p) => p.draft_target().map(ReadSource::Document),
+            super::FileSource::Inspection(i) => Some(ReadSource::Page(i.page_id())),
+            super::FileSource::Empty => Some(ReadSource::Empty),
+        };
+        let id = super::next_generation();
+        self.system.focus = origin.map(|origin| (id, origin));
+        self.system.waiting.push_back(Request {
+            id,
+            path,
+            source: ReadSource::System,
+        });
+        true
+    }
+
+    pub fn start_system_open(&mut self) -> Option<OpenWork> {
+        let request = self.system.waiting.pop_front()?;
+        match self.reserve_read(request) {
+            Ok(work) => {
+                self.system.running.push_back((work.request.id, None));
+                Some(work)
+            }
+            Err(request) => {
+                self.system.waiting.push_front(request);
+                None
+            }
+        }
+    }
+
+    /// Window close has abandoned these generations. Settle replies already
+    /// here and let late ones release their own slots through finish_open.
+    /// After Cancel they must not hold up the next ordered delivery.
+    pub(crate) fn retire_system_reads(&mut self) {
+        self.system.waiting.clear();
+        self.system.first = None;
+        self.system.yield_focus();
+        for (generation, reply) in self.system.running.drain(..) {
+            if reply.is_some() {
+                let retired = self.workspace.resolve_open(generation, false);
+                debug_assert!(retired.is_none());
+            }
+        }
+    }
+
+    /// Picker and first-launch replies stay on their original routes.
+    pub fn stage_system_reply(&mut self, reply: OpenReply) -> Option<OpenReply> {
+        if let Some((_, slot)) = self
+            .system
+            .running
+            .iter_mut()
+            .find(|(id, _)| *id == reply.generation())
+        {
+            *slot = Some(reply);
+            None
+        } else {
+            Some(reply)
+        }
+    }
+
+    /// Move the next success to the launch handoff without settling its
+    /// reservation. Failures still pass through ordinary ordered delivery.
+    pub fn take_system_handoff(&mut self) -> Option<OpenReply> {
+        if self.system.first.is_some() || self.active().is_some() {
+            return None;
+        }
+        let (id, slot) = self.system.running.front_mut()?;
+        let reply = slot.take_if(|reply| reply.succeeded())?;
+        self.system.first = Some(*id);
+        self.system.running.pop_front();
+        self.system.yield_focus();
+        Some(reply)
+    }
+
+    pub fn next_system_result(&mut self) -> Option<(u64, OpenResult)> {
+        if self.system.first.is_some() {
+            return None;
+        }
+        let reply = self.system.running.front_mut()?.1.take()?;
+        let generation = reply.generation();
+        let result = self.finish_open(reply);
+        if !matches!(result, OpenResult::Retry(_)) {
+            self.system.running.pop_front();
+            if self
+                .system
+                .focus
+                .as_ref()
+                .is_some_and(|(id, _)| *id == generation)
+            {
+                self.system.yield_focus();
+            }
+        }
+        Some((generation, result))
     }
 }

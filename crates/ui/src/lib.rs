@@ -87,7 +87,6 @@ pub fn run(presenter: Presenter) {
         presenter.title(),
         WindowSessions::new(Screen::Example(presenter)),
         None,
-        None,
     );
 }
 
@@ -113,7 +112,6 @@ fn launch_gallery(title: &'static str, scene: GalleryScene) {
     launch(
         title,
         WindowSessions::new(Screen::Example(presenter)),
-        None,
         Some(scene),
     );
 }
@@ -123,15 +121,27 @@ pub fn inspect(session: Inspection) {
         session.present().title,
         WindowSessions::new(Screen::Inspection(session)),
         None,
-        None,
     );
 }
 
 use pell_views::presentation::files::Files;
 
-pub fn desktop(files: Files, initial: Option<FileLaunch>) {
-    let (title, sessions, pending) = desktop_start(initial);
-    launch(title, sessions, Some((files, pending)), None);
+pub fn desktop(files: Files, mut paths: impl Iterator<Item = std::path::PathBuf> + 'static) {
+    let start = move |path| FileLaunch::start(path, files);
+    let initial = paths.next().map(start);
+    let title = pell_views::presentation::files::labels::EMPTY_WINDOW;
+    pell_platform::run_window(title, true, move |mut events| {
+        // Finder normally delivers before the launch callback. Check again
+        // at construction for callbacks during asynchronous window creation.
+        let initial = initial.or_else(|| events.first().map(start));
+        move |window: &mut Window, cx: &mut Context<Host>| {
+            let initial = initial.or_else(|| events.first().map(start));
+            let (_, sessions, pending) = desktop_start(initial);
+            let mut host = build_host(title, sessions, Some((files, pending)), None)(window, cx);
+            host.accept_files(paths, events, window, cx);
+            host
+        }
+    });
 }
 
 fn desktop_start(
@@ -152,14 +162,18 @@ fn desktop_start(
     )
 }
 
-fn launch(
+fn launch(title: &'static str, sessions: WindowSessions, scene: Option<GalleryScene>) {
+    pell_platform::run(title, build_host(title, sessions, None, scene));
+}
+
+fn build_host(
     title: &'static str,
     sessions: WindowSessions,
     desktop: Option<(Files, Option<launch::Pending>)>,
     scene: Option<GalleryScene>,
-) {
+) -> impl FnOnce(&mut Window, &mut Context<Host>) -> Host {
     let (files, initial) = desktop.map_or((None, None), |(files, pending)| (Some(files), pending));
-    pell_platform::run(title, move |window, cx: &mut Context<Host>| {
+    move |window, cx| {
         if files.is_some()
             || matches!(sessions.active(), Some(Screen::Example(presenter)) if presenter.is_editable())
         {
@@ -210,7 +224,7 @@ fn launch(
             panel: None,
             file_lifecycle: Default::default(),
             file_failure: None,
-            file_notice: None,
+            file_notice: Default::default(),
             file_hold: false,
             tab_navigation: false,
             dialog: None,
@@ -227,6 +241,7 @@ fn launch(
             focus,
             sessions,
             opening: None,
+            native_events: None,
             launch_delivery: None,
             launch_keys: Default::default(),
             editor: editor::Editor::new(window, cx),
@@ -251,7 +266,7 @@ fn launch(
             host.schedule_read(cx);
         }
         host
-    });
+    }
 }
 
 type ControlId = (&'static str, usize);
@@ -265,6 +280,7 @@ struct HeaderControls {
 
 struct Host {
     opening: Option<empty::Opening>,
+    native_events: Option<gpui::Task<()>>,
     launch_delivery: Option<gpui::Task<()>>,
     launch_keys: empty::LaunchKeys,
     materials: Option<pell_platform::WindowMaterials>,
@@ -280,7 +296,7 @@ struct Host {
     panel: Option<files::Panel>,
     file_failure: Option<&'static str>,
     /// A named background failure survives automatic tab activation.
-    file_notice: Option<frame::FileNotice>,
+    file_notice: files::Notices,
     /// An action was refused while file work is pending.
     file_hold: bool,
     file_lifecycle: pell_views::operations::FileLifecycle,

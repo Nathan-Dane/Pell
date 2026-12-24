@@ -21,6 +21,7 @@ pub(crate) struct Table {
     state: TablePane,
     current: Option<Request>,
     running: Arc<()>,
+    movement: Option<Arc<()>>,
 }
 
 impl Table {
@@ -42,6 +43,7 @@ impl Table {
             }),
             current: None,
             running: Arc::new(()),
+            movement: None,
         })
     }
 
@@ -97,6 +99,29 @@ impl Table {
         })
     }
 
+    pub(crate) fn capture_move(&mut self) -> std::sync::Weak<()> {
+        let token = Arc::new(());
+        let request = Arc::downgrade(&token);
+        self.movement = Some(token);
+        request
+    }
+
+    pub(crate) fn cancel_move(&mut self) {
+        self.movement = None;
+    }
+
+    pub(crate) fn move_input(&self) -> Result<MoveInput, pell_actions::Rejection> {
+        let ready = self.ready.as_ref().ok_or(pell_actions::Rejection::Stale)?;
+        Ok(MoveInput {
+            bytes: ready.bytes.clone(),
+            _slot: Slot::reserve(&self.running).ok_or(pell_actions::Rejection::Busy)?,
+        })
+    }
+
+    pub(crate) fn select_moved(&mut self, record: usize, column: usize) {
+        self.state.cursor.selected = Some((record, column));
+    }
+
     pub(crate) fn cancel_order(&mut self) {
         self.state.pending = None;
     }
@@ -106,6 +131,7 @@ impl Table {
             self.current = None;
             self.ready = None;
             self.cancel_order();
+            self.cancel_move();
             self.state.projection = None;
             self.state.empty_column = None;
             self.state.cursor = Default::default();
@@ -120,6 +146,7 @@ impl Table {
 
     pub(crate) fn cancel(&mut self) {
         self.cancel_order();
+        self.cancel_move();
         self.current = None;
     }
 
@@ -198,6 +225,11 @@ impl Drop for Request {
     fn drop(&mut self) {
         self.token.store(true, Ordering::Relaxed);
     }
+}
+
+pub(crate) struct MoveInput {
+    pub(crate) bytes: Arc<[u8]>,
+    _slot: Slot,
 }
 
 static RUNNING: AtomicUsize = AtomicUsize::new(0);

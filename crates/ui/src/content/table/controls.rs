@@ -95,7 +95,7 @@ impl Scene {
         let input = cx.new(|cx| {
             search::input(
                 Field::new(value, pell_views::presentation::field::MAX_BYTES)
-                    .expect("empty filter"),
+                    .expect("bounded table filter"),
                 window,
                 cx,
             )
@@ -135,7 +135,7 @@ impl Scene {
         let input = Self::filter(&choices.contains, window, cx);
         let mut focus = Vec::new();
         for item in items(&grid, 0, &history, files).ok()? {
-            focus.push((item.target, cx.focus_handle()));
+            focus.push((item.target, cx.focus_handle().tab_stop(true)));
         }
         for i in 0..grid.index().columns() {
             focus.push((Target::Pin(i), cx.focus_handle()));
@@ -187,24 +187,32 @@ fn movement(key: &Keystroke, focused: bool) -> Option<Movement> {
     })
 }
 
+fn file_availability(sessions: &WindowSessions, available: bool) -> FileAvailability {
+    use pell_views::operations::{FileCommand, FileScope};
+    let scope = FileScope::Background;
+    let allows = |cmd| {
+        available
+            && !sessions.opening()
+            && sessions
+                .file_source()
+                .target(scope)
+                .allows(cmd, sessions.file_source(), scope)
+    };
+    FileAvailability {
+        save: allows(FileCommand::Save),
+        save_as: allows(FileCommand::SaveAs),
+    }
+}
+
 impl Host {
     fn table_files(&self) -> FileAvailability {
-        use pell_views::operations::{FileCommand, FileScope};
-        let available = self.files.is_some()
-            && !self.table_blocked()
-            && !self.file_in_flight()
-            && !self.sessions.opening()
-            && self.file_scope() == FileScope::Background;
-        let allows = |cmd| {
-            available
-                && self
-                    .file_target()
-                    .allows(cmd, self.sessions.file_source(), self.file_scope())
-        };
-        FileAvailability {
-            save: allows(FileCommand::Save),
-            save_as: allows(FileCommand::SaveAs),
-        }
+        file_availability(
+            &self.sessions,
+            self.files.is_some()
+                && !self.table_blocked()
+                && !self.file_in_flight()
+                && self.file_scope() == pell_views::operations::FileScope::Background,
+        )
     }
 
     pub(crate) fn desktop_grid(
@@ -227,11 +235,7 @@ impl Host {
         let Some((body, key)) =
             self.table_pane(p, top, Some(lower), self.table_files(), window, cx)
         else {
-            let label = if self.rebuild.failed() {
-                pell_views::commands::UNAVAILABLE
-            } else {
-                pell_views::commands::LOADING
-            };
+            let label = self.rebuild.label();
             return root.child(
                 div()
                     .id("table-progress")
@@ -267,7 +271,13 @@ impl Host {
         let passive = self.table_blocked();
         let scene = self.table.as_mut()?;
         scene.motion.reduced = cx.reduce_motion() || pell_platform::reduced_motion();
-        scene.tick(&mut self.sessions);
+        if passive {
+            scene.moves.cancel(&mut self.sessions);
+            scene.motion.reset();
+        } else {
+            scene.tick(&mut self.sessions);
+        }
+        let movable = matches!(self.sessions.active(), Some(Screen::Example(_)));
         let focused = scene.focused(window);
         let history = history(&self.sessions)?;
         let mut live = grid(&mut self.sessions)?;
@@ -296,13 +306,16 @@ impl Host {
                 height,
                 usable,
                 motion: &mut scene.motion,
+                passive,
+                movable,
             },
-            std::mem::take(&mut scene.reveal),
+            !passive && std::mem::take(&mut scene.reveal),
             !passive && self.grid_focus.is_focused(window),
             p,
             window,
         );
         if passive {
+            let table = table.a11y_synthetic_children(|builder| builder.parent_node().set_hidden());
             return Some((div().relative().size_full().child(table), key));
         }
         let table = table
@@ -474,6 +487,20 @@ mod tests {
         let edit = field::Event::Change("Clay".into());
         assert!(!dismiss_filter(&edit, Some(Filter), &mut keyboard));
         assert!(!keyboard);
+    }
+
+    #[test]
+    fn desktop_table_file_buttons_require_the_current_file_target() {
+        let sample = pell_views::presentation::gallery_table::small_session();
+        let gallery = file_availability(&sample, false);
+        assert!(!gallery.save && !gallery.save_as);
+        let copy = file_availability(&sample, true);
+        assert!(!copy.save && copy.save_as);
+        let inspection = WindowSessions::new(Screen::Inspection(
+            pell_views::presentation::Inspection::new(|_| unreachable!()),
+        ));
+        let reader = file_availability(&inspection, true);
+        assert!(!reader.save && !reader.save_as);
     }
 
     #[test]

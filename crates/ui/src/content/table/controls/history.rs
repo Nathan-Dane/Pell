@@ -146,8 +146,12 @@ impl Rebuild {
             self.requested = None;
         }
     }
-    pub(crate) fn failed(&self) -> bool {
-        self.failed
+    pub(crate) fn label(&self) -> &'static str {
+        if self.failed {
+            pell_views::commands::UNAVAILABLE
+        } else {
+            pell_views::commands::LOADING
+        }
     }
 
     fn next(&mut self, sessions: &mut WindowSessions) -> Option<TableWork> {
@@ -302,11 +306,12 @@ impl Host {
                     scene.moves.held = None;
                     scene.motion.reset();
                     window.focus(&self.grid_focus, cx);
-                    cx.notify();
                 }
+                cx.notify();
             }
             Command::Move { down } => {
                 let Some(work) = scene.moves.start(frame, &mut self.sessions, down) else {
+                    cx.notify();
                     return;
                 };
                 self.run_table_move(work, window, cx);
@@ -431,7 +436,7 @@ mod tests {
         let work = rebuild.next(&mut sessions).expect("new index");
         drop(work);
         rebuild.complete(key, Accepted::Failed(TableError::TooLarge));
-        assert!(rebuild.failed());
+        assert_eq!(rebuild.label(), pell_views::commands::UNAVAILABLE);
         assert!(rebuild.next(&mut sessions).is_none());
     }
 

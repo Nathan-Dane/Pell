@@ -614,10 +614,13 @@ struct MenuRow<F = FocusHandle> {
 /// Whether a menu's rows still match the commands it should offer.
 fn same_commands<F>(rows: &[MenuRow<F>], next: &[(Tool, Action)]) -> bool {
     rows.len() == next.len()
-        && rows
-            .iter()
-            .zip(next)
-            .all(|(row, (tool, _))| row.entry == Entry::Tool(*tool))
+        && rows.iter().zip(next).all(|(row, (tool, action))| {
+            row.entry == Entry::Tool(*tool)
+                && match (&row.action, action) {
+                    (Action::Table(old, _), Action::Table(new, _)) => old == new,
+                    _ => true,
+                }
+        })
 }
 
 /// Replace a menu's commands. A command that stays keeps its focus target.
@@ -2046,7 +2049,9 @@ mod tests {
             (home, tool, action),
             (Home::More, Tool::ViewSource, Action::Control(..))
         )));
-        assert!(commands.iter().any(|(_,tool,action)|matches!((tool,action),(Tool::FilterRows,Action::Table(key,_)) if key.open==open)));
+        assert!(commands.iter().any(|(_, tool, action)| {
+            matches!((tool, action), (Tool::FilterRows, Action::Table(key, _)) if key.open == open)
+        }));
         assert!(
             commands
                 .iter()
@@ -2058,6 +2063,24 @@ mod tests {
                 Action::Command(FileCommand::SaveAs | FileCommand::Save)
             )
         ));
+    }
+
+    #[test]
+    fn desktop_table_menu_refreshes_after_a_projection_changes_the_frame() {
+        let mut sessions = pell_views::presentation::gallery_table::small_session();
+        let open = sessions.active_id().expect("table");
+        let list = |sessions: &WindowSessions| {
+            super::actions(sessions.active().expect("active"), Pending::Nothing, open)
+                .into_iter()
+                .map(|(_, tool, action)| (tool, action))
+                .collect::<Vec<_>>()
+        };
+        let rows = carry_rows(Vec::new(), list(&sessions), || ());
+        assert!(same_commands(&rows, &list(&sessions)));
+        crate::content::table::grid(&mut sessions)
+            .expect("grid")
+            .set_compact(true);
+        assert!(!same_commands(&rows, &list(&sessions)));
     }
 
     #[test]

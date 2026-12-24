@@ -248,7 +248,7 @@ impl Host {
                     presenter.table(key.open).map_or_else(
                         || pell_views::presentation::table_tools::Status {
                             location: None,
-                            size: pell_views::commands::LOADING.into(),
+                            size: self.rebuild.label().into(),
                         },
                         |grid| pell_views::presentation::table_tools::status(&grid),
                     )

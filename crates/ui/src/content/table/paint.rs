@@ -121,10 +121,12 @@ fn row(
         .line_height(px(height - 1.));
     if let Some(i) = index {
         if highlighted {
+            let radius = px(8. * zoom);
             line = line.child(
                 rect(heading_start(layout)..right, 0.0..height - 1.)
-                    .rounded_tl(px(8. * zoom))
-                    .rounded_bl(px(8. * zoom))
+                    .rounded_tl(radius)
+                    .rounded_bl(radius)
+                    .when(layout.is_fitted(), |band| band.rounded(radius))
                     .bg(rgb(p.hover)),
             );
         }

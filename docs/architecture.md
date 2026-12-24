@@ -781,10 +781,10 @@ bytes, history and command validation in the existing session layers.
 The kit mounts every renderer across the window. On macOS a transparent hit
 shield leaves the root tint continuous behind the traffic lights and keeps
 presses from whatever scrolls there. No renderer clips itself around the
-buttons. `viewport::ButtonFade` dims each editor glyph by its distance from
-them. It follows the place on screen, not the byte order, so right-to-left and
-mixed rows dim alike and no glyph moves. Color emoji, inspection and the gallery Note page pass behind at full
-strength. The opaque workspace gallery
+buttons. `viewport::ButtonFade` dims glyphs in the editor and byte listings
+by their distance from the buttons. Right-to-left and mixed rows dim alike
+and no glyph moves. Color emoji, text-only inspection pages and the gallery
+Note page pass behind at full strength. The opaque workspace gallery
 uses its own scroller and retains a filled shield behind the buttons.
 Scroll geometry stays unchanged.
 On Windows the platform asks AppWindow to extend the client and draws no buttons.

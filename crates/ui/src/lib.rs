@@ -18,6 +18,7 @@
 //! ```
 mod chrome;
 mod close;
+mod content;
 mod controls;
 mod desktop;
 mod editor;
@@ -687,7 +688,7 @@ impl Host {
                         .or_insert_with(|| cx.focus_handle().tab_stop(true));
                 }
                 let page = session.page_id();
-                let root = self.inspection(p, view, page, window, cx);
+                let root = self.inspection(p, view, session, window, cx);
                 let new = session.new_note();
                 let generation = self.file_lifecycle.generation();
                 let menu = new.activation.filter(|_| {

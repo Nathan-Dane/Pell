@@ -2,12 +2,13 @@ use super::{
     Anchor, Editor, Insets, Presenter, SourceCapture, SourceChange, SourceInput, at, line_height,
 };
 use crate::Palette;
+use crate::content::line::{TextRole, paint_line, shape};
 use crate::frame::{CLEAR, passive_clearance};
 use crate::surfaces::{Layer, Source};
-use crate::viewport::{self, ButtonFade};
+use crate::viewport::{self, ButtonFade, visible_rows};
 use gpui::{
-    App, Bounds, ContentMask, DecorationRun, FontId, GlyphId, LineLayout, Pixels, Point, TextAlign,
-    TextRun, Window, fill, font, point, px, rgb, size,
+    App, Bounds, ContentMask, LineLayout, Pixels, Point, TextAlign, TextRun, Window, fill, point,
+    px, rgb, size,
 };
 
 use pell_views::presentation::{
@@ -71,107 +72,16 @@ impl RowMetrics {
 
 fn row_shaper(input: &SourceCapture, window: &Window) -> impl Fn(&str) -> Arc<LineLayout> {
     let ink = crate::window_palette(window).ink;
-    move |text| {
-        let (font_size, run) = row_style(input, ink, text.len());
-        window
-            .text_system()
-            .layout_line(text, font_size, &[run], None)
-    }
+    let size = row_size(input);
+    move |text| shape(text, size, ink, window)
+}
+
+fn row_size(input: &SourceCapture) -> Pixels {
+    px(14. * input.viewport().zoom.factor())
 }
 
 fn row_style(input: &SourceCapture, ink: u32, len: usize) -> (Pixels, TextRun) {
-    let family = if cfg!(target_os = "macos") {
-        "Menlo"
-    } else if cfg!(windows) {
-        "Consolas"
-    } else {
-        "monospace"
-    };
-    let run = TextRun {
-        len,
-        font: font(family),
-        color: rgb(ink).into(),
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    (px(14. * input.viewport().zoom.factor()), run)
-}
-
-fn row_decoration(source: SourceRow, ink: u32) -> DecorationRun {
-    DecorationRun {
-        len: u32::try_from(source.end - source.start).expect("bounded source row fits in u32"),
-        color: rgb(ink).into(),
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    }
-}
-
-/// A glyph as GPUI places it, with its own opacity.
-#[derive(Debug, PartialEq)]
-struct DimmedGlyph {
-    font: FontId,
-    id: GlyphId,
-    at: Point<Pixels>,
-    emoji: bool,
-    opacity: f32,
-}
-
-/// The glyphs of a row that can show in `clip`, in paint order and exactly where
-/// `ShapedLine::paint` puts them. Opacity follows the place on screen. Styles
-/// follow bytes, which run right to left or jump in bidirectional text.
-/// `reach` is the widest glyph of a font.
-fn dimmed_glyphs(
-    line: &LineLayout,
-    origin: Point<Pixels>,
-    height: Pixels,
-    clip: Range<Pixels>,
-    fade: ButtonFade,
-    reach: impl Fn(FontId) -> Pixels,
-) -> impl Iterator<Item = DimmedGlyph> {
-    let baseline = origin.y + (height - line.ascent - line.descent) / 2. + line.ascent;
-    let (middle, half) = (origin.y + height * 0.5, line.font_size * 0.3);
-    line.runs.iter().flat_map(move |run| {
-        let (font, clip) = (run.font_id, clip.start - reach(run.font_id)..clip.end);
-        run.glyphs.iter().filter_map(move |glyph| {
-            let x = origin.x + glyph.position.x;
-            (clip.start < x && x < clip.end).then(|| DimmedGlyph {
-                font,
-                id: glyph.id,
-                at: point(x, baseline + glyph.position.y),
-                emoji: glyph.is_emoji,
-                opacity: fade.opacity(point(x + half, middle)),
-            })
-        })
-    })
-}
-
-/// Paint a row beside the window buttons. The filter still receives full ink,
-/// which it cannot tell apart after blurring. Color emoji keep full strength.
-fn paint_dimmed(
-    line: &LineLayout,
-    origin: Point<Pixels>,
-    height: Pixels,
-    ink: u32,
-    fade: ButtonFade,
-    window: &mut Window,
-) -> gpui::Result<()> {
-    window.paint_layer(|window| {
-        let clip = window.content_mask().bounds;
-        let text = window.text_system().clone();
-        let reach = |font| text.bounding_box(font, line.font_size).size.width;
-        let clip = clip.left()..clip.right();
-        for glyph in dimmed_glyphs(line, origin, height, clip, fade, reach) {
-            if glyph.emoji {
-                window.paint_emoji(glyph.at, glyph.font, glyph.id, line.font_size)?;
-            } else {
-                let color = gpui::Hsla::from(rgb(ink)).opacity(glyph.opacity);
-                window.paint_glyph(glyph.at, glyph.font, glyph.id, line.font_size, color)?;
-            }
-        }
-        Ok(())
-    })
+    (row_size(input), TextRole::Mono.run(ink, len))
 }
 
 pub(super) fn clamp_offset(offset: Point<Pixels>, maximum: Point<Pixels>) -> Point<Pixels> {
@@ -224,17 +134,6 @@ fn scroll_position(
         ),
     );
     clamp_offset(offset + adjustment, maximum)
-}
-
-fn visible_rows(
-    bounds: Bounds<Pixels>,
-    first_top: Pixels,
-    height: Pixels,
-    rows: usize,
-) -> Range<usize> {
-    let first = ((bounds.top() - first_top) / height).floor() as usize;
-    let end = ((bounds.bottom() - first_top) / height).ceil() as usize;
-    first.min(rows)..end.min(rows)
 }
 
 fn tracked_caret(tracking: bool, input: &SourceCapture) -> Option<usize> {
@@ -892,17 +791,10 @@ impl Layout {
     }
 
     fn scroll_thumb(&self) -> Option<Bounds<Pixels>> {
-        let right = self.bounds.right() - viewport::SCROLL_THUMB_INSET;
-        let track = Bounds::from_corners(
-            point(
-                right - viewport::SCROLL_THUMB_WIDTH,
-                self.bounds.top() + self.insets.above,
-            ),
-            point(right, self.bounds.bottom() - self.insets.below),
-        );
-        viewport::scroll_thumb(
-            track,
-            self.bounds.size.height,
+        viewport::content_thumb(
+            self.bounds,
+            self.insets.above,
+            self.insets.below,
             self.maximum.y,
             self.offset.y,
         )
@@ -963,26 +855,15 @@ impl Layout {
             if let Some(source) = source.as_deref_mut() {
                 source.line(origin, self.height, row.line, self.palette.ink);
             }
-            if fade.reaches(origin.y, origin.y + self.height) {
-                paint_dimmed(
-                    row.line,
-                    origin,
-                    self.height,
-                    self.palette.ink,
-                    fade,
-                    window,
-                )
-            } else {
-                row.line.paint(
-                    origin,
-                    self.height,
-                    TextAlign::Left,
-                    None,
-                    &[row_decoration(row.source, self.palette.ink)],
-                    window,
-                    cx,
-                )
-            }
+            paint_line(
+                row.line,
+                origin,
+                self.height,
+                self.palette.ink,
+                fade,
+                window,
+                cx,
+            )
             .expect("paint measured source row");
         }
     }
@@ -1034,7 +915,7 @@ mod tests {
             let bytes = text[source.start..source.end].len();
             for ink in [0x123456, 0xabcdef] {
                 let (_, run) = row_style(&input, ink, bytes);
-                let decoration = row_decoration(source, ink);
+                let decoration = crate::content::line::row_decoration(bytes, ink);
                 assert_eq!(decoration.len as usize, run.len);
                 assert_eq!(decoration.color, run.color);
                 assert_eq!(decoration.background_color, run.background_color);
@@ -1042,75 +923,6 @@ mod tests {
                 assert_eq!(decoration.strikethrough, run.strikethrough);
             }
         }
-    }
-
-    #[test]
-    fn rows_beside_the_window_buttons_dim_by_place_in_every_direction() {
-        use gpui::{ShapedGlyph, ShapedRun};
-        const COUNT: usize = 90;
-        let fade = ButtonFade::at(px(740.));
-        let origin = point(px(4.), px(20.));
-        let everything = px(-1000.)..px(5000.);
-        // The byte index of each glyph from left to right, two bytes apiece.
-        let row = |index: &dyn Fn(usize) -> usize| LineLayout {
-            font_size: px(14.),
-            ascent: px(13.),
-            descent: px(3.),
-            len: 2 * COUNT,
-            runs: (0..COUNT)
-                .collect::<Vec<_>>()
-                .chunks(30)
-                .enumerate()
-                .map(|(run, places)| ShapedRun {
-                    font_id: FontId(run),
-                    glyphs: places
-                        .iter()
-                        .map(|&i| ShapedGlyph {
-                            id: GlyphId(i as u32),
-                            position: point(px(8. * i as f32), px((i % 3) as f32)),
-                            index: 2 * index(i),
-                            is_emoji: i == 40,
-                        })
-                        .collect(),
-                })
-                .collect(),
-            ..Default::default()
-        };
-        let dim = |line: &LineLayout, clip: Range<Pixels>| {
-            dimmed_glyphs(line, origin, px(HEIGHT), clip, fade, |_| px(20.)).collect::<Vec<_>>()
-        };
-        let left_to_right = dim(&row(&|i| i), everything.clone());
-        assert_eq!(left_to_right.len(), COUNT);
-        for (i, glyph) in left_to_right.iter().enumerate() {
-            // The same place GPUI derives for an unwrapped, left-aligned line.
-            let x = origin.x + px(8. * i as f32);
-            let y = origin.y + px((HEIGHT - 16.) / 2. + 13. + (i % 3) as f32);
-            assert_eq!(
-                (glyph.at, glyph.id, glyph.font, glyph.emoji),
-                (point(x, y), GlyphId(i as u32), FontId(i / 30), i == 40)
-            );
-        }
-        let faintest = |glyphs: &[DimmedGlyph]| glyphs.iter().map(|g| g.opacity).fold(1., f32::min);
-        assert!(faintest(&left_to_right) < 0.2);
-        // Dimming is local: it starts, eases and ends within the row.
-        assert!(left_to_right[20..].iter().all(|glyph| glyph.opacity == 1.));
-        for pair in left_to_right.windows(2) {
-            assert!((pair[1].opacity - pair[0].opacity).abs() < 0.5);
-        }
-        // Hebrew or Arabic, then a reversed middle run, then reversed runs.
-        let orders: [&dyn Fn(usize) -> usize; 3] = [
-            &|i| COUNT - 1 - i,
-            &|i| if i / 30 == 1 { 89 - i } else { i },
-            &|i| (2 - i / 30) * 30 + i % 30,
-        ];
-        for order in orders {
-            assert_eq!(dim(&row(order), everything.clone()), left_to_right);
-        }
-        // A long row only considers what can show.
-        let shown = dim(&row(&|i| COUNT - 1 - i), px(100.)..px(200.));
-        assert_eq!(shown, left_to_right[10..25]);
-        assert!(!fade.reaches(px(90.), px(90. + HEIGHT)));
-        assert!(!ButtonFade::default().reaches(px(20.), px(20. + HEIGHT)));
     }
 
     #[test]

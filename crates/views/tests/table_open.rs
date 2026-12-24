@@ -64,6 +64,30 @@ impl Drop for Folder {
     }
 }
 
+/// Every offered display must be reachable, and no others. Read-only input has
+/// no view command, so it reaches only the display it opened with.
+fn assert_offers_are_reachable(opened: Opened) {
+    let shown = match &opened {
+        Opened::Editable(p) => p.shown(),
+        Opened::ReadOnly(i) => i.shown(),
+    }
+    .expect("display");
+    let mut reached = vec![shown.display];
+    if let Opened::Editable(mut p) = opened {
+        while let Some(control) = p.present().view_destination() {
+            let action = control.activation.expect("enabled");
+            assert!(p.accepts_document_intent(action));
+            p.activate(action);
+            let display = p.shown().expect("switched").display;
+            if reached.contains(&display) {
+                break;
+            }
+            reached.push(display);
+        }
+    }
+    assert_eq!(shown.offered, reached);
+}
+
 #[test]
 fn the_same_complete_index_opens_with_and_without_write_access() {
     let dir = Folder::new("access");
@@ -97,7 +121,12 @@ fn the_same_complete_index_opens_with_and_without_write_access() {
             };
             let shown = shown.expect("first display");
             assert_eq!(shown.display, Display::Table);
-            assert_eq!(shown.offered, &[Display::Table, Display::Text]);
+            let offered: &[Display] = if writable {
+                &[Display::Table, Display::Text]
+            } else {
+                &[Display::Table]
+            };
+            assert_eq!(shown.offered, offered);
             assert_eq!(shown.recognized, Some(entry));
             assert_eq!(shown.reason, None);
             let grid = grid.expect("index delivered on open");
@@ -117,6 +146,7 @@ fn the_same_complete_index_opens_with_and_without_write_access() {
             assert_eq!(window.cell(0, 0).expect("first").range, Some(3..6));
             assert_eq!(window.cell(0, 1).expect("second").value, "0042");
             assert_eq!(window.cell(1, 0).expect("quoted").value, "a\nb");
+            assert_offers_are_reachable(opened);
         }
     }
 }
@@ -150,7 +180,8 @@ fn weak_evidence_keeps_its_reason_through_both_probe_results() {
         ),
     ] {
         for writable in [false, true] {
-            let shown = match dir.open(name, text.as_bytes(), writable) {
+            let opened = dir.open(name, text.as_bytes(), writable);
+            let shown = match &opened {
                 Opened::Editable(p) => {
                     assert!(writable);
                     assert_eq!(p.source_input().expect("source").text, text);
@@ -166,7 +197,8 @@ fn weak_evidence_keeps_its_reason_through_both_probe_results() {
             .expect("display");
             assert_eq!(shown.display, Display::Text);
             assert_eq!(shown.reason, Some(reason));
-            assert_eq!(shown.offered.contains(&Display::Table), !text.is_empty());
+            assert_eq!(shown.offered, &[Display::Text]);
+            assert_offers_are_reachable(opened);
         }
     }
 }

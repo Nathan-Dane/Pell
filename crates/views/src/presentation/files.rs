@@ -6,7 +6,7 @@ use super::{
 };
 pub use crate::en::file as labels;
 use crate::icon::Icon;
-use crate::surface::{Builtin, Shown, resolve};
+use crate::surface::{Builtin, Display, Shown, resolve};
 pub use compare::{Comparison, Side};
 use pell_actions::{Rejection, SavedText, TextSnapshot};
 use std::{
@@ -414,7 +414,7 @@ impl Presenter {
         &mut self,
         path: PathBuf,
         version: DiskVersion,
-        shown: Shown,
+        mut shown: Shown,
         mut table: Option<Box<crate::surface::table::Table>>,
     ) {
         let Model::Editor(e) = &mut self.0 else {
@@ -423,6 +423,8 @@ impl Presenter {
         if let Some(table) = table.as_mut() {
             table.promote(e.session.actions.snapshot());
             e.pane.active = None;
+            // Only an editor can switch between a table and its source.
+            shown.offered = &[Display::Table, Display::Text];
         }
         e.pane.table = table;
         e.pane.view = super::PaneView::Surface(crate::surface::ViewState {

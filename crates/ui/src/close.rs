@@ -293,9 +293,6 @@ impl Host {
         if self.panel.is_some() || self.leave_actions_locked() {
             return;
         }
-        let Some(Screen::Example(presenter)) = self.sessions.active_mut() else {
-            return;
-        };
         let Some(dialog) = self.dialog.take() else {
             return;
         };
@@ -304,7 +301,7 @@ impl Host {
             .take_decision()
             .expect("active confirmation");
         let replacement = decision.is_replacement();
-        match decision.answer(presenter, *request, answer) {
+        match self.sessions.answer_decision(decision, *request, answer) {
             Transition::Proceed(next) => {
                 self.file_lifecycle.dismiss();
                 self.proceed(next, window, cx);
@@ -318,7 +315,9 @@ impl Host {
                 self.tab_navigation = window.last_input_was_keyboard();
                 if self.files.is_some() && !replacement {
                     self.cancel_window_close(window, cx);
-                } else if replacement && presenter.source_input().is_some() {
+                } else if replacement
+                    && matches!(self.sessions.active(), Some(Screen::Example(p)) if p.source_input().is_some())
+                {
                     self.focus_editor(window, cx);
                 } else {
                     self.focus_control(&dialog.previous, window, cx);

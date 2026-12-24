@@ -214,6 +214,15 @@ only. Conflicting matches stop the operation. An uncertain peer
 binding blocks Save As to a new destination. A checked save to the original
 path still reaches the version check, even if a peer is offline.
 
+Platform registers for native file URLs before the application runs. The
+callback queues local paths and wakes the desktop outside the callback.
+Views admits system paths through the same workspace reservation as picker
+reads. A system path has no draft dependency. Its origin only determines
+focus, even if admission waits for Save, a close decision or a free slot.
+The host delivers system replies in request order, keeping the first launch
+handoff and each ownership retry ahead of later replies. Each waiting queue
+holds at most 1,024 paths. Overflow and invalid events raise a file notice.
+
 Actions tracks up to eight accepted Opens per workspace. Each has a separate generation. Only
 the latest request can take focus, and only while its source is still current.
 With no active item, the first result to arrive takes focus and later ones stay
@@ -609,6 +618,17 @@ miss composed text.
 
 ## Native presentation
 
+Before building from a prototype, name what it demonstrates and what it
+excludes. Only the named scope carries approval. Surrounding placeholders
+set no requirements. Resolve material uncertainty before implementation
+and verify the boundary in review.
+
+Keep format-specific behavior and code to a minimum. Families supply shared
+semantics and adapters supply dialect differences. Pane state determines
+relevant content and actions. The common shell, Design and kit controls own
+window appearance, islands, layout and resizing behavior. Reuse those rules
+unless an explicit product need justifies an exception.
+
 Desktop launches with an untitled note or an empty workspace awaiting a file.
 The host times the opening notice and Cancel. Window sessions route cancellation
 to the workspace by request generation. The workspace keeps that worker slot
@@ -849,15 +869,25 @@ CSV and TSV remain filename hints. Nonempty text pages include the hint
 beside byte offsets, and raw pages omit it there. Recognition never grants
 write access or changes the document, history or icon.
 
-Only the synthetic gallery model uses the table view. Views uses the
-tabular family's shared scanner and decoder to index complete input and
-prepare bounded windows of visible cells. The index stores one byte offset
-per complete record. Only Desktop depends on the CSV and TSV adapters.
+Desktop registers both extensions as plain hints. With a delimited descriptor,
+Views uses the tabular family's evidence and scanner inside the open job.
+Complete safe input with confident evidence gets a table index before the
+write probe. Inspection keeps the held file generation. Exact promotion
+binds the same index to the session snapshot. Weak evidence keeps Source
+and its display reason. Larger files stay paged.
+
+The pane retains one byte offset per complete record and prepares bounded
+windows of cells from the matching bytes. After edits, Undo or Redo, only
+the front table can request a rebuild. A reply must match the open item,
+pane, snapshot, dialect and current request. A hidden tab can accept its
+own result without taking focus. Only Desktop depends on the adapters.
 
 Use one adapter package per format and group equivalent extensions together.
 Start from CSV or TSV. Supply Cargo.toml, format.toml, README.md, src/lib.rs,
-tests/contract.rs and a synthetic fixtures/sample file. Register the allowed
-edges in tools/xtask. The initial checker recognizes tabular hints only.
+tests/contract.rs and a synthetic fixtures/sample file.
+`cargo xtask architecture` derives the allowed edges from the validated
+directory, format.toml and package name. Another tabular hint adapter needs
+no edit in tools/xtask, but a new family or capability does.
 Add shared behavior and tests at the family level before enabling new capabilities.
 Keep disk writes, independent undo and UI out of adapters.
 

@@ -29,6 +29,8 @@ mod frame;
 mod gallery;
 mod icon;
 mod inspection;
+mod launch;
+pub use launch::FileLaunch;
 mod modal;
 mod new_note;
 mod sidebar;
@@ -85,7 +87,6 @@ pub fn run(presenter: Presenter) {
         presenter.title(),
         WindowSessions::new(Screen::Example(presenter)),
         None,
-        None,
     );
 }
 
@@ -100,10 +101,22 @@ pub fn run_review() {
     launch_gallery(pell_views::gallery_review::TITLE, GalleryScene::Review);
 }
 
+pub use gallery::table::TablePreset;
+
+pub fn run_table(preset: TablePreset) {
+    let presenter = Presenter::gallery(Default::default());
+    launch(
+        presenter.title(),
+        WindowSessions::new(Screen::Example(presenter)),
+        Some(GalleryScene::Table(preset)),
+    );
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GalleryScene {
     Workspace,
     Review,
+    Table(TablePreset),
 }
 
 fn launch_gallery(title: &'static str, scene: GalleryScene) {
@@ -111,7 +124,6 @@ fn launch_gallery(title: &'static str, scene: GalleryScene) {
     launch(
         title,
         WindowSessions::new(Screen::Example(presenter)),
-        None,
         Some(scene),
     );
 }
@@ -121,39 +133,59 @@ pub fn inspect(session: Inspection) {
         session.present().title,
         WindowSessions::new(Screen::Inspection(session)),
         None,
-        None,
     );
 }
 
 use pell_views::presentation::files::Files;
 
-pub fn desktop(files: Files, initial: Option<std::path::PathBuf>) {
-    let (title, sessions) = desktop_start(initial.is_some());
-    launch(title, sessions, Some((files, initial)), None);
+pub fn desktop(files: Files, mut paths: impl Iterator<Item = std::path::PathBuf> + 'static) {
+    let start = move |path| FileLaunch::start(path, files);
+    let initial = paths.next().map(start);
+    let title = pell_views::presentation::files::labels::EMPTY_WINDOW;
+    pell_platform::run_window(title, true, move |mut events| {
+        // Finder normally delivers before the launch callback. Check again
+        // at construction for callbacks during asynchronous window creation.
+        let initial = initial.or_else(|| events.first().map(start));
+        move |window: &mut Window, cx: &mut Context<Host>| {
+            let initial = initial.or_else(|| events.first().map(start));
+            let (_, sessions, pending) = desktop_start(initial);
+            let mut host = build_host(title, sessions, Some((files, pending)), None)(window, cx);
+            host.accept_files(paths, events, window, cx);
+            host
+        }
+    });
 }
 
-fn desktop_start(with_file: bool) -> (&'static str, WindowSessions) {
-    if with_file {
+fn desktop_start(
+    initial: Option<FileLaunch>,
+) -> (&'static str, WindowSessions, Option<launch::Pending>) {
+    if let Some(initial) = initial {
         return (
             pell_views::presentation::files::labels::EMPTY_WINDOW,
-            WindowSessions::empty(),
+            initial.sessions,
+            Some(initial.pending),
         );
     }
     let presenter = Presenter::untitled();
     (
         presenter.title(),
         WindowSessions::new(Screen::Example(presenter)),
+        None,
     )
 }
 
-fn launch(
+fn launch(title: &'static str, sessions: WindowSessions, scene: Option<GalleryScene>) {
+    pell_platform::run(title, build_host(title, sessions, None, scene));
+}
+
+fn build_host(
     title: &'static str,
     sessions: WindowSessions,
-    desktop: Option<(Files, Option<std::path::PathBuf>)>,
+    desktop: Option<(Files, Option<launch::Pending>)>,
     scene: Option<GalleryScene>,
-) {
-    let (files, initial) = desktop.map_or((None, None), |(files, path)| (Some(files), path));
-    pell_platform::run(title, move |window, cx: &mut Context<Host>| {
+) -> impl FnOnce(&mut Window, &mut Context<Host>) -> Host {
+    let (files, initial) = desktop.map_or((None, None), |(files, pending)| (Some(files), pending));
+    move |window, cx| {
         if files.is_some()
             || matches!(sessions.active(), Some(Screen::Example(presenter)) if presenter.is_editable())
         {
@@ -164,6 +196,12 @@ fn launch(
         cx.observe_window_appearance(window, |_, _, cx| cx.notify())
             .detach();
         cx.on_focus_lost(window, Host::restore_focus).detach();
+        if matches!(scene, Some(GalleryScene::Table(_))) {
+            cx.on_blur(&focus, window, |host, _, cx| host.cancel_table_move(cx))
+                .detach();
+            cx.observe_window_bounds(window, |host, _, cx| host.cancel_table_move(cx))
+                .detach();
+        }
         cx.observe_window_activation(window, |host, window, cx| {
             host.restore_focus(window, cx);
             if window.is_window_active() {
@@ -204,7 +242,7 @@ fn launch(
             panel: None,
             file_lifecycle: Default::default(),
             file_failure: None,
-            file_notice: None,
+            file_notice: Default::default(),
             file_hold: false,
             tab_navigation: false,
             dialog: None,
@@ -214,6 +252,12 @@ fn launch(
             patterns: None,
             workspace: workspace.then(|| Box::new(gallery::workspace::Workspace::new(cx))),
             workspace_visible: workspace,
+            table: match scene {
+                Some(GalleryScene::Table(preset)) => {
+                    Some(Box::new(gallery::table::Scene::new(preset, window, cx)))
+                }
+                _ => None,
+            },
             review: (scene == Some(GalleryScene::Review))
                 .then(|| Box::new(gallery::review::Scene::new())),
             note_focus: None,
@@ -221,6 +265,8 @@ fn launch(
             focus,
             sessions,
             opening: None,
+            native_events: None,
+            launch_delivery: None,
             launch_keys: Default::default(),
             editor: editor::Editor::new(window, cx),
             scroll: gpui::ScrollHandle::new(),
@@ -238,13 +284,13 @@ fn launch(
         host.tabs.pristine =
             matches!(host.sessions.active(), Some(Screen::Example(p)) if p.destination().is_none());
         host.remember_current();
-        if let Some(path) = initial {
-            host.launch_file(path, window, cx);
+        if let Some(pending) = initial {
+            host.launch_file(pending, window, cx);
         } else {
             host.schedule_read(cx);
         }
         host
-    });
+    }
 }
 
 type ControlId = (&'static str, usize);
@@ -258,6 +304,8 @@ struct HeaderControls {
 
 struct Host {
     opening: Option<empty::Opening>,
+    native_events: Option<gpui::Task<()>>,
+    launch_delivery: Option<gpui::Task<()>>,
     launch_keys: empty::LaunchKeys,
     materials: Option<pell_platform::WindowMaterials>,
     local: surfaces::Local,
@@ -272,7 +320,7 @@ struct Host {
     panel: Option<files::Panel>,
     file_failure: Option<&'static str>,
     /// A named background failure survives automatic tab activation.
-    file_notice: Option<frame::FileNotice>,
+    file_notice: files::Notices,
     /// An action was refused while file work is pending.
     file_hold: bool,
     file_lifecycle: pell_views::operations::FileLifecycle,
@@ -288,6 +336,7 @@ struct Host {
     patterns: Option<Box<gallery::patterns::Gallery>>,
     workspace: Option<Box<gallery::workspace::Workspace>>,
     workspace_visible: bool,
+    table: Option<Box<gallery::table::Scene>>,
     review: Option<Box<gallery::review::Scene>>,
     note_focus: Option<frame::NoteFocus>,
     note_scroll: gpui::ScrollHandle,
@@ -305,6 +354,7 @@ impl Host {
 
     fn restore_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !window.is_window_active() {
+            self.cancel_table_move(cx);
             self.launch_keys.deactivate();
             self.press = None;
             self.modal_press = None;
@@ -579,6 +629,7 @@ impl Render for Host {
                 }
                 if host.workspace.is_none()
                     && host.review.is_none()
+                    && host.table.is_none()
                     && host.patterns.is_none()
                     && host.new_shortcut(event, window, cx)
                 {
@@ -652,6 +703,9 @@ impl Render for Host {
 impl Host {
     fn content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> (Stateful<Div>, Palette) {
         let p = window_palette(window);
+        if self.table.is_some() {
+            return (self.gallery_table(p, window, cx), p);
+        }
         if self.review.is_some() {
             return (self.gallery_review(p, window, cx), p);
         }

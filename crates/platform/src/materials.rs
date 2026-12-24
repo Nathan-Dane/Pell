@@ -45,6 +45,23 @@ pub fn increased_contrast() -> bool {
     }
 }
 
+#[cfg(target_os = "macos")]
+static REDUCED_MOTION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The last macOS Reduce Motion sample from [`WindowMaterials`]. Returns false
+/// before the first sample and on unsupported platforms, including Windows and
+/// Linux. Callers combine this with GPUI's app preference.
+pub fn reduced_motion() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        REDUCED_MOTION.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 /// What one window last applied.
 #[cfg(any(target_os = "macos", test))]
 #[derive(Default)]
@@ -53,16 +70,18 @@ struct Applied {
     translucent: bool,
     capabilities: std::cell::Cell<MaterialCapabilities>,
     increased_contrast: std::cell::Cell<bool>,
+    reduced_motion: std::cell::Cell<bool>,
 }
 
 #[cfg(any(target_os = "macos", test))]
 impl Applied {
-    /// Whether the window needs another frame. Contrast alone can need one,
-    /// because Reduce Transparency may already have made the window opaque.
+    /// Whether the window needs another frame. Contrast and motion changes
+    /// also redraw windows that are already opaque.
     fn update(
         &self,
         reduce_transparency: bool,
         increase_contrast: bool,
+        reduce_motion: bool,
         set_mode: impl FnOnce(WindowBackgroundAppearance),
     ) -> bool {
         let next = if self.translucent {
@@ -72,7 +91,8 @@ impl Applied {
         };
         let surfaces = next.apply_to(&self.capabilities, set_mode);
         let contrast = self.increased_contrast.replace(increase_contrast) != increase_contrast;
-        surfaces || contrast
+        let motion = self.reduced_motion.replace(reduce_motion) != reduce_motion;
+        surfaces || contrast || motion
     }
 }
 
@@ -86,7 +106,7 @@ pub struct WindowMaterials {
 
 impl WindowMaterials {
     /// Attach once during construction, before the first frame. A window that is
-    /// not `translucent` stays opaque and still follows the contrast setting.
+    /// not `translucent` stays opaque and still follows contrast and motion settings.
     #[cfg(target_os = "macos")]
     pub fn new(translucent: bool, window: &Window, cx: &App) -> Self {
         use std::{rc::Rc, time::Duration};
@@ -159,10 +179,13 @@ async fn observe_preferences<E>(mut tick: impl AsyncFnMut() -> Result<(), E>) {
 fn apply(window: &Window, applied: &Applied) -> bool {
     let workspace = objc2_app_kit::NSWorkspace::sharedWorkspace();
     let contrast = workspace.accessibilityDisplayShouldIncreaseContrast();
+    let motion = workspace.accessibilityDisplayShouldReduceMotion();
+    REDUCED_MOTION.store(motion, std::sync::atomic::Ordering::Relaxed);
     INCREASED_CONTRAST.store(contrast, std::sync::atomic::Ordering::Relaxed);
     applied.update(
         workspace.accessibilityDisplayShouldReduceTransparency(),
         contrast,
+        motion,
         |mode| window.set_background_appearance(mode),
     )
 }
@@ -204,6 +227,7 @@ mod tests {
         let materials = WindowMaterials {};
         assert_eq!(materials.capabilities(), MaterialCapabilities::default());
         assert!(!increased_contrast());
+        assert!(!reduced_motion());
     }
 
     #[test]
@@ -259,7 +283,7 @@ mod tests {
                 ..Applied::default()
             };
             let update = |reduce, contrast| {
-                applied.update(reduce, contrast, |mode| {
+                applied.update(reduce, contrast, false, |mode| {
                     assert!(
                         translucent,
                         "an opaque window keeps its background: {mode:?}"
@@ -278,6 +302,38 @@ mod tests {
             assert_eq!(update(false, false), translucent);
             assert_eq!(applied.capabilities.get().window_blur, translucent);
         }
+    }
+
+    #[test]
+    fn motion_redraws_each_window_once_without_changing_composition() {
+        let opaque = Applied::default();
+        let blurred = Applied {
+            translucent: true,
+            ..Applied::default()
+        };
+        let unchanged = |mode| panic!("unexpected background change: {mode:?}");
+        assert!(opaque.update(false, false, true, unchanged));
+        assert!(blurred.update(false, false, true, |mode| {
+            assert_eq!(mode, WindowBackgroundAppearance::Blurred);
+        }));
+        for window in [&opaque, &blurred] {
+            assert!(window.reduced_motion.get());
+            assert!(!window.update(false, false, true, unchanged));
+        }
+
+        for motion in [false, true] {
+            for window in [&opaque, &blurred] {
+                assert!(window.update(false, false, motion, unchanged));
+                assert_eq!(window.reduced_motion.get(), motion);
+                assert!(!window.increased_contrast.get());
+                assert!(!window.update(false, false, motion, unchanged));
+            }
+        }
+        assert!(opaque.update(false, true, true, unchanged));
+        assert!(opaque.reduced_motion.get());
+        assert!(opaque.update(false, true, false, unchanged));
+        assert!(opaque.increased_contrast.get());
+        assert!(!opaque.update(false, true, false, unchanged));
     }
 
     #[test]

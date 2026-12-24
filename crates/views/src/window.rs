@@ -1,8 +1,11 @@
 //! Portable window sessions. The native host mounts views and schedules work.
 //! Only this owner may route a completion to an open item.
+use crate::surface::table::{Accepted, TableReply, TableWork};
 use crate::{
     CloseStep, Workspace,
-    operations::{FileError, FileKind, FileLifecycle, FilePhase, FileSource, OpenId, Rechecks},
+    operations::{
+        FileError, FileKind, FileLifecycle, FilePhase, FileSource, OpenId, Rechecks, SystemOpens,
+    },
     presentation::{
         Delivery, Inspection, Presenter,
         files::{FileDetails, Opened},
@@ -15,6 +18,7 @@ use std::{
 };
 
 pub mod browser;
+mod table_move;
 
 /// The native host fits the display name to the available title width.
 pub fn opening_title(name: &str) -> String {
@@ -67,6 +71,7 @@ pub enum Shift {
 pub struct WindowSessions {
     pub(crate) workspace: Workspace<Screen>,
     pub(crate) parked: HashMap<OpenId, FileLifecycle>,
+    pub(crate) system: SystemOpens,
     pub(crate) rechecks: Rechecks,
     browser: Browser,
 }
@@ -84,6 +89,7 @@ impl WindowSessions {
         Self {
             workspace,
             parked: HashMap::new(),
+            system: Default::default(),
             rechecks: Rechecks::default(),
             browser: Browser::default(),
         }
@@ -129,9 +135,15 @@ impl WindowSessions {
         self.workspace.opening()
     }
     pub fn cancel_open(&mut self, generation: u64) -> bool {
-        self.workspace.cancel_open(generation)
+        let cancelled = self.workspace.cancel_open(generation);
+        if cancelled {
+            self.system.settle_first(generation);
+        }
+        cancelled
     }
     pub fn yield_focus(&mut self) {
+        self.cancel_table_move();
+        self.system.yield_focus();
         self.workspace.yield_focus()
     }
     pub fn writer(&self) -> Option<OpenId> {
@@ -141,6 +153,9 @@ impl WindowSessions {
     pub fn activate(&mut self, id: OpenId) -> bool {
         if self.writer().is_some() && self.holds_review(id) {
             return false;
+        }
+        if self.active_id() != Some(id) && self.position(id).is_some() {
+            self.cancel_table_move();
         }
         self.workspace.activate(id)
     }
@@ -159,6 +174,7 @@ impl WindowSessions {
         target.is_some_and(|target| self.move_tab(id, target))
     }
     pub fn add(&mut self, screen: Screen) -> OpenId {
+        self.cancel_table_move();
         self.workspace.add(screen)
     }
     pub fn add_background(&mut self, screen: Screen) -> OpenId {
@@ -170,6 +186,36 @@ impl WindowSessions {
             self.browser.forget_open(id);
         }
         self.workspace.replace_active(screen)
+    }
+
+    /// Only the front pane may request a rebuild. Opening already supplied
+    /// the first index, including for background and read-only tabs.
+    pub fn table_work(&mut self) -> Result<Option<TableWork>, pell_actions::Rejection> {
+        let Some(id) = self.active_id() else {
+            return Ok(None);
+        };
+        match self.active_mut() {
+            Some(Screen::Example(p)) => p.table_work(id),
+            _ => Ok(None),
+        }
+    }
+
+    pub fn cancel_table(&mut self) {
+        if let Some(Screen::Example(p)) = self.active_mut() {
+            p.cancel_table();
+        }
+    }
+
+    pub fn deliver_table(&mut self, reply: TableReply) -> Accepted {
+        let visible = self.active_id() == Some(reply.open());
+        let Some((_, Screen::Example(p))) = self
+            .workspace
+            .iter_mut()
+            .find(|(id, _)| *id == reply.open())
+        else {
+            return Accepted::Dropped;
+        };
+        p.deliver_table(reply, visible)
     }
 
     pub fn deliver_page(&mut self, ticket: u64, response: Delivery) -> Option<OpenId> {
@@ -216,11 +262,14 @@ impl WindowSessions {
             .filter(|flow| flow.review().is_some())
     }
     pub fn begin_tab_close(&mut self) {
+        self.cancel_table_move();
         self.workspace.begin_tab_close();
     }
     pub fn begin_window_close(&mut self) {
-        if self.pending_review().is_none() {
+        if self.pending_review().is_none() && self.writer().is_none() {
+            self.cancel_table_move();
             self.workspace.begin_window_close(Screen::dirty);
+            self.retire_system_reads();
         }
     }
     pub fn cancel_close(&mut self) -> Option<OpenId> {

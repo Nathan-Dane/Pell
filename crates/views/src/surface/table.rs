@@ -1,12 +1,21 @@
 //! Portable projection of complete delimited input. All ranges are zero-based.
 mod index;
+mod lifetime;
+mod order;
 use super::{ContentKey, Display, SurfaceKey};
 use crate::en;
 pub use index::TableIndex;
+pub use lifetime::{Accepted, TableReply, TableWork};
+pub(crate) use lifetime::{MoveInput, Table};
+pub use order::{Direction, Order, OrderReply, OrderWork};
 use pell_actions::{OpenId, files::Unsafe};
 pub use pell_format_tabular::{Dialect, Limit};
 use pell_format_tabular::{Field, FieldError, Form, value};
-use std::ops::Range;
+use std::ops::{Deref, DerefMut, Range};
+
+// All tests that reserve the application-wide worker slots share this lock.
+#[cfg(test)]
+pub(crate) static TABLE_JOB_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub const MAX_CELLS: usize = 4096;
 pub const MAX_CELL_BYTES: usize = 256;
@@ -23,6 +32,8 @@ pub struct IndexKey {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TableError {
     TooLarge,
+    Incomplete,
+    InvalidColumn,
     InvalidDialect,
     Unsafe(Unsafe),
     Field(FieldError),
@@ -132,7 +143,9 @@ impl ColumnLabel {
 #[derive(Debug)]
 pub struct Window {
     pub key: SurfaceKey,
+    /// Display positions, including a pinned header.
     pub records: Range<usize>,
+    file_records: Option<Vec<usize>>,
     pub columns: Range<usize>,
     pub labels: Vec<ColumnLabel>,
     /// Row major, with no gaps for missing fields.
@@ -140,6 +153,17 @@ pub struct Window {
 }
 
 impl Window {
+    pub fn file_record(&self, row: usize) -> Option<usize> {
+        if !self.records.contains(&row) {
+            return None;
+        }
+        Some(
+            self.file_records
+                .as_ref()
+                .map_or(row, |ids| ids[row - self.records.start]),
+        )
+    }
+
     pub fn cell(&self, row: usize, column: usize) -> Option<&Cell> {
         if !self.records.contains(&row) || !self.columns.contains(&column) {
             return None;
@@ -156,7 +180,7 @@ impl Window {
     ) -> Option<impl std::fmt::Display + '_> {
         let cell = self.cell(row, column)?;
         Some(en::table_cell(
-            row + 1,
+            self.file_record(row)? + 1,
             self.labels[column - self.columns.start].accessible_name(),
             cell.kind,
         ))
@@ -165,17 +189,68 @@ impl Window {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Position {
+    /// Display position.
     pub record: u64,
     pub offset: f32,
     pub x: f32,
 }
 
-pub struct GridState<'a> {
+/// Live grids borrow the pane. Standalone gallery grids own their state.
+pub struct GridState<'a, S = Box<TablePane>> {
     index: TableIndex<'a>,
     surface: SurfaceKey,
+    state: S,
+}
+
+#[derive(Default)]
+pub struct TablePane {
+    epoch: u64,
     header: bool,
+    compact: bool,
+    requested_pins: usize,
+    cursor: GridCursor,
+    // Absolute directed endpoints for this selection, or the baseline
+    // while Source is displayed before a rebuild.
+    source: Option<(u64, u64)>,
+    // Survives content revisions. Only the live Source pane can supply
+    // endpoints for a new index, including after Undo during a rebuild.
+    follow_source: bool,
+    movement: Option<std::sync::Arc<()>>,
+    projection: Option<order::Projection>,
+    order_cleared: bool,
+    pending: Option<std::sync::Arc<()>>,
+    /// Retained only while the projection has no visible rows.
+    empty_column: Option<usize>,
+}
+
+#[derive(Default)]
+pub struct GridCursor {
     pub position: Position,
+    /// File record and column, independent of display order.
     pub selected: Option<(usize, usize)>,
+    /// UTF-8 byte position of the Source head within the decoded cell.
+    /// Absent for a missing field or a selection made in the grid.
+    pub decoded_offset: Option<usize>,
+}
+
+impl<S: Deref<Target = TablePane>> Deref for GridState<'_, S> {
+    type Target = GridCursor;
+
+    fn deref(&self) -> &GridCursor {
+        &self.state.cursor
+    }
+}
+
+impl TablePane {
+    fn set_selected(&mut self, selected: Option<(usize, usize)>) {
+        if self.cursor.selected != selected {
+            self.movement = None;
+            self.source = None;
+            self.follow_source = false;
+            self.cursor.decoded_offset = None;
+            self.cursor.selected = selected;
+        }
+    }
 }
 
 impl<'a> GridState<'a> {
@@ -191,16 +266,20 @@ impl<'a> GridState<'a> {
             content: surface.content,
             dialect,
         };
-        let index = TableIndex::build(key, bytes)?;
+        let offsets = index::Offsets::build(dialect, bytes, || false)?;
         Ok(Self {
-            index,
             surface,
-            header: false,
-            position: Position::default(),
-            selected: None,
+            index: TableIndex {
+                key,
+                bytes,
+                offsets: offsets.into(),
+            },
+            state: Box::default(),
         })
     }
+}
 
+impl<'a, S: Deref<Target = TablePane>> GridState<'a, S> {
     pub fn index(&self) -> &TableIndex<'a> {
         &self.index
     }
@@ -215,7 +294,7 @@ impl<'a> GridState<'a> {
 
     pub fn accessible_name(&self) -> String {
         en::table_name(
-            self.index.records(),
+            self.display_rows(),
             self.index.columns(),
             self.index.state(),
         )
@@ -230,18 +309,16 @@ impl<'a> GridState<'a> {
     }
 
     pub fn header(&self) -> bool {
-        self.header
+        self.state.header
     }
 
-    pub fn set_header(&mut self, header: bool) {
-        if self.header != header {
-            self.surface.settings = self
-                .surface
-                .settings
-                .checked_add(1)
-                .expect("settings exhausted");
-            self.header = header;
-        }
+    pub fn compact(&self) -> bool {
+        self.state.compact
+    }
+
+    /// Layout may temporarily show fewer pinned columns in a narrow pane.
+    pub fn requested_pins(&self) -> usize {
+        self.state.requested_pins
     }
 
     /// Intersect with known records and columns. Keep the requested rows
@@ -259,7 +336,7 @@ impl<'a> GridState<'a> {
         {
             return Err(TableError::Stale);
         }
-        let mut records = intersect(rows, self.index.records(), MAX_CELLS);
+        let mut records = intersect(rows, self.display_rows(), MAX_CELLS);
         let columns = intersect(
             columns,
             self.index.columns(),
@@ -274,7 +351,7 @@ impl<'a> GridState<'a> {
             .map(|column| ColumnLabel((column + 1).to_string()))
             .collect();
         let dialect = self.index.key.dialect;
-        if self.header && !columns.is_empty() {
+        if self.state.header && !columns.is_empty() {
             let (body, at) = self.index.record(0, &mut fields)?;
             for (column, label) in columns.clone().zip(&mut labels) {
                 let cell = Cell::decode(body, at, fields.get(column), dialect)?;
@@ -286,8 +363,17 @@ impl<'a> GridState<'a> {
         // Cells and labels each decode at most 128 KiB of input. With up to
         // 4096 cells and numbered fallbacks the window stays below 4 MiB.
         let mut cells = Vec::with_capacity(records.len() * columns.len());
+        let mut file_records = self
+            .state
+            .projection
+            .as_ref()
+            .map(|_| Vec::with_capacity(records.len()));
         for row in records.clone() {
-            let (body, at) = self.index.record(row, &mut fields)?;
+            let record = self.file_record(row).expect("intersected display range");
+            if let Some(ids) = &mut file_records {
+                ids.push(record);
+            }
+            let (body, at) = self.index.record(record, &mut fields)?;
             for column in columns.clone() {
                 cells.push(Cell::decode(body, at, fields.get(column), dialect)?);
             }
@@ -295,10 +381,57 @@ impl<'a> GridState<'a> {
         Ok(Window {
             key,
             records,
+            file_records,
             columns,
             labels,
             cells,
         })
+    }
+}
+
+impl<S: DerefMut<Target = TablePane>> GridState<'_, S> {
+    /// Changing the file record or column retires a move even if selection returns.
+    pub fn set_selected(&mut self, selected: Option<(usize, usize)>) {
+        self.state.set_selected(selected);
+    }
+
+    /// Drag autoscroll changes only the viewport.
+    pub fn set_position(&mut self, position: Position) {
+        self.state.cursor.position = position;
+    }
+
+    pub fn set_compact(&mut self, compact: bool) {
+        if self.state.compact != compact {
+            self.state.compact = compact;
+            self.invalidate_frame();
+        }
+    }
+
+    pub fn set_requested_pins(&mut self, pins: usize) {
+        if self.state.requested_pins != pins {
+            self.state.requested_pins = pins;
+            self.invalidate_frame();
+        }
+    }
+
+    pub fn set_header(&mut self, header: bool) {
+        if self.state.header != header {
+            self.state.header = header;
+            self.invalidate_frame();
+            if self.state.projection.is_some() {
+                self.reconcile_selection();
+            }
+        }
+    }
+
+    fn invalidate_frame(&mut self) {
+        self.state.pending = None;
+        self.state.epoch = self.state.epoch.checked_add(1).expect("settings exhausted");
+        self.surface.settings = self
+            .surface
+            .settings
+            .checked_add(1)
+            .expect("settings exhausted");
     }
 }
 

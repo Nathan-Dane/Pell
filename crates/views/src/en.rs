@@ -1,3 +1,6 @@
+pub const TABLE: &str = "Table";
+pub const VIEW_TABLE: &str = "View Table";
+pub const ORDER_CLEARED: &str = "Sort and filter cleared to reveal the selected record";
 pub const NOTE: &str = "Note";
 pub const SOURCE: &str = "Source";
 pub const VIEW_SOURCE: &str = "View Source";
@@ -437,6 +440,19 @@ pub mod file {
     pub const STALE: &str = "The document changed. Check the destination before trying again.";
     pub const REPLACE: &str = super::CLOSE_WARNING;
     pub const HINT: &str = "Save As creates a file or asks before replacing an existing file.";
+    pub fn failed_names(names: &[String], omitted: usize) -> String {
+        let listed = names.join(", ");
+        if omitted == 0 {
+            listed
+        } else {
+            format!("{listed} and {omitted} more")
+        }
+    }
+
+    pub const OPEN_MULTIPLE_FAILED: &str = "Could not open these files";
+    pub const OPEN_FAILED_AND_REFUSED: &str = "Open failed · Other requests were refused";
+    pub const OPEN_REFUSED: &str =
+        "Some files could not be opened · Choose local files in smaller groups";
     pub const OPEN_FAILED: &str = "Open failed · Check access";
     pub const SAVE_FAILED: &str = "Save failed · Try another location";
     pub const NAME_TAKEN: &str = "Name taken · Choose a new name";
@@ -495,4 +511,84 @@ pub fn table_name(
         },
     };
     format!("Table, at least {counts}. {status}")
+}
+
+pub(crate) mod table_tools {
+    use crate::surface::table::Direction;
+
+    pub const GROUP: &str = "Table tools";
+    pub const PIN: &str = "Pin first columns";
+    pub const COLUMNS: &str = "Columns to pin";
+    pub const NONE: &str = "None";
+    pub const SORT_BY: &str = "Sort by column";
+    pub const FILTER_BY: &str = "Filter by column";
+    pub const ORDER: &str = "Order";
+    pub const ORDERS: [&str; 3] = ["File order", "Ascending", "Descending"];
+    pub const CONTAINS: &str = "Contains";
+    pub const HINT: &str = "Contains…";
+    pub const CLEAR: &str = "Clear";
+
+    pub fn first(count: usize) -> String {
+        if count == 0 {
+            NONE.into()
+        } else {
+            format!("First {count}")
+        }
+    }
+
+    pub fn pin_note(names: &[String], count: usize) -> String {
+        if count == 0 {
+            return "Pinned columns stay in view as you scroll sideways.".into();
+        }
+        let mut text = names.join(", ");
+        if count > names.len() {
+            text.push_str(&format!(" and {} more", count - names.len()));
+        }
+        let verb = if count == 1 { "stays" } else { "stay" };
+        format!("{text} {verb} in view as you scroll.")
+    }
+
+    pub fn found(rows: usize, total: usize, filtered: bool) -> String {
+        if filtered {
+            format!("{rows} of {total} rows")
+        } else {
+            format!("{total} rows")
+        }
+    }
+    pub const HEADER: &str = "First row as header";
+    pub const COMPACT: &str = "Compact spacing";
+    pub const SORT: &str = "Sort";
+    pub const FILTER: &str = "Filter";
+    pub const NO_ROWS: &str = "No rows";
+
+    pub fn pins(count: usize) -> String {
+        match count {
+            0 => PIN.into(),
+            1 => "Pinned first column".into(),
+            _ => format!("Pinned first {count} columns"),
+        }
+    }
+
+    pub fn column(number: usize) -> String {
+        format!("Column {number}")
+    }
+
+    pub fn sorted(column: &str, direction: Direction) -> String {
+        match direction {
+            Direction::Ascending => format!("Sorted by {column}, ascending"),
+            Direction::Descending => format!("Sorted by {column}, descending"),
+        }
+    }
+
+    pub fn filtered(column: &str) -> String {
+        format!("Filtered by {column}")
+    }
+
+    pub fn location(row: usize, column: usize) -> String {
+        format!("Row {row} · Col {column}")
+    }
+
+    pub fn size(rows: usize, columns: usize) -> String {
+        format!("{rows} × {columns}")
+    }
 }

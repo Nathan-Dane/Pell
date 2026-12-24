@@ -17,8 +17,8 @@ pub(crate) struct ViewState {
 }
 
 mod open;
-pub(crate) use open::first;
 pub use open::{ContentReasons, Raw};
+pub(crate) use open::{first, settle};
 
 #[cfg(test)]
 mod tests;
@@ -27,6 +27,7 @@ mod tests;
 pub enum DisplayReason {
     UnsafeBytes,
     Ambiguous,
+    Weak(pell_format_tabular::Weakness),
 }
 
 mod bytes;

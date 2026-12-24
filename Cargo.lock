@@ -3717,6 +3717,7 @@ dependencies = [
  "pell-clipboard",
  "pell-windows-caption",
  "raw-window-handle",
+ "url",
 ]
 
 [[package]]

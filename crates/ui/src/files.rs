@@ -1,9 +1,14 @@
 //! Writes run one at a time. Reads continue in the background.
+#[cfg(test)]
+mod close;
+mod notices;
+pub(crate) use notices::Notices;
 mod placement;
 mod review;
 
 use super::{
     ButtonKind, Host, Palette, Screen, controls,
+    desktop::Mount,
     empty::PickerReturn,
     frame,
     icon::{Icon, IconSize, icon, lead, text_lead},
@@ -800,6 +805,7 @@ impl Host {
                     let launch = self.acknowledge_launch(Some(command));
                     self.add_document(
                         Opened::Editable(pell_views::presentation::Presenter::untitled()),
+                        Mount::Choose,
                         window,
                         cx,
                     );
@@ -865,7 +871,7 @@ impl Host {
         let began_empty = self.window_empty();
         if began_empty && !self.sessions.opening() {
             // Repeating the same failure must announce it again.
-            self.file_notice = None;
+            self.file_notice.replace(None);
         }
         let panel = self.panel.take();
         // The native dialog owns modality. Restore the underlying tree before
@@ -977,7 +983,7 @@ impl Host {
                     ..
                 }
             ) {
-                self.file_notice = message.map(Into::into);
+                self.file_notice.replace(message.map(Into::into));
             } else {
                 self.file_failure = message;
             }
@@ -998,6 +1004,66 @@ impl Host {
     ) {
         self.file_lifecycle = review;
         self.focus_file_review(window, cx);
+    }
+
+    pub(super) fn accept_files(
+        &mut self,
+        paths: impl Iterator<Item = std::path::PathBuf>,
+        mut events: pell_platform::OpenEvents,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Save, Cancel, close decisions and abandoned reads can all free
+        // slots. Resume on state changes, without polling a busy workspace.
+        cx.observe_in(&cx.entity(), window, |host, _, window, cx| {
+            host.drain_system_opens(window, cx);
+        })
+        .detach();
+        self.queue_paths(paths, false, window, cx);
+        self.native_events = Some(cx.spawn_in(window, async move |host, cx| {
+            loop {
+                let (paths, refused) = events.receive().await;
+                if host
+                    .update_in(cx, |host, window, cx| {
+                        host.queue_paths(paths.into_iter(), refused, window, cx);
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn queue_paths(
+        &mut self,
+        mut paths: impl Iterator<Item = std::path::PathBuf>,
+        refused: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !paths.all(|path| self.sessions.queue_system_open(path)) || refused {
+            self.file_notice.refuse();
+        }
+        self.drain_system_opens(window, cx);
+        cx.notify();
+    }
+
+    fn drain_system_opens(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let files = self.files.expect("desktop");
+        // A failure can leave a handoff pending for the very next reply.
+        while self.opening.is_none() && !self.hold_next_launch(window, cx) {
+            let Some((id, result)) = self.sessions.next_system_result() else {
+                break;
+            };
+            self.apply_open(id, result, files, window, cx);
+            self.refresh_tab_list(window, cx);
+        }
+        if self.file_lifecycle.decision().is_none() && self.dialog.is_none() {
+            while let Some(work) = self.sessions.start_system_open() {
+                self.run_open(work, files, window, cx);
+            }
+        }
     }
 
     fn run_open(
@@ -1025,21 +1091,31 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(reply) = self.sessions.stage_system_reply(reply) else {
+            self.drain_system_opens(window, cx);
+            return;
+        };
         if let Some(request) = &mut self.opening
             && request.should_hold(&reply)
         {
             request.hold(reply);
-            self.tabs.retire_empty_controls();
-            self.modal_press = None;
-            window.focus(&self.focus, cx);
-            cx.notify();
+            self.show_launch_handoff(window, cx);
             return;
         }
         let generation = reply.generation();
         let result = self.sessions.finish_open(reply);
+        self.apply_open(generation, result, files, window, cx);
+    }
+
+    pub(super) fn apply_open(
+        &mut self,
+        generation: u64,
+        result: OpenResult,
+        files: pell_views::presentation::files::Files,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         cx.notify();
-        // Automatic activation must not clear a sibling Open's failure.
-        let notice = self.file_notice.take();
         match result {
             OpenResult::Retry(work) => self.run_open(work, files, window, cx),
             OpenResult::Ignore => {}
@@ -1053,25 +1129,22 @@ impl Host {
                 }
                 let name = CloseRequest::native_label(path.file_name().unwrap_or(path.as_os_str()));
                 let message = failure(FileKind::Open, error);
-                self.file_notice = Some(frame::FileNotice::named(name, message));
+                self.file_notice.failed(name, message);
             }
             OpenResult::Opened(opened, focus) => {
                 // The first document has nothing to interrupt, even while a
                 // picker is open.
                 if self.window_empty() || (focus && self.open_can_focus(window, cx)) {
-                    self.add_document(opened, window, cx);
+                    self.add_document(opened, Mount::Automatic, window, cx);
                 } else {
                     self.add_background_document(opened);
                 }
             }
             OpenResult::Activate(id, focus) => {
                 if focus && self.open_can_focus(window, cx) {
-                    self.switch_tab(id, window, cx);
+                    self.mount_tab(id, Mount::Automatic, window, cx);
                 }
             }
-        }
-        if self.file_notice.is_none() {
-            self.file_notice = notice;
         }
     }
 
@@ -1097,7 +1170,7 @@ impl Host {
     ) {
         self.file_failure = None;
         if !self.sessions.opening() {
-            self.file_notice = None;
+            self.file_notice.start_job(&self.file_lifecycle);
         }
         self.file_hold = false;
         cx.notify();

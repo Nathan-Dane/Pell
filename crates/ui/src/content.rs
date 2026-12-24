@@ -6,6 +6,7 @@ mod source;
 pub(super) use source::SourceFrame;
 #[cfg(test)]
 pub(super) use source::frame_is_current;
+pub(super) mod table;
 
 use super::{Host, Palette, Screen, inspection::LISTING, surfaces, viewport};
 use gpui::{Context, Div, Pixels, Role, Stateful, Window, canvas, div, prelude::*, px, rgb};

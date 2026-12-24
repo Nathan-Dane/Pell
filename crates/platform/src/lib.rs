@@ -1,6 +1,8 @@
 //! Shared native window lifecycle for the desktop and component gallery.
 mod materials;
-pub use materials::{MaterialCapabilities, WindowMaterials, increased_contrast};
+mod urls;
+pub use materials::{MaterialCapabilities, WindowMaterials, increased_contrast, reduced_motion};
+pub use urls::OpenEvents;
 
 use gpui::{
     App, AppContext, Bounds, Context, Render, TitlebarOptions, Window, WindowBounds, WindowOptions,
@@ -11,10 +13,26 @@ pub fn run<V: Render + 'static>(
     title: &'static str,
     build: impl FnOnce(&mut Window, &mut Context<V>) -> V + 'static,
 ) {
+    run_window(title, false, move |_| build);
+}
+
+pub fn run_window<V: Render + 'static, B>(
+    title: &'static str,
+    accept_files: bool,
+    prepare: impl FnOnce(OpenEvents) -> B + 'static,
+) where
+    B: FnOnce(&mut Window, &mut Context<V>) -> V + 'static,
+{
     let platform = gpui_platform::current_platform(false);
     #[cfg(target_os = "macos")]
     let text = platform.text_system();
-    gpui::Application::with_platform(platform).run(move |cx: &mut App| {
+    let application = gpui::Application::with_platform(platform);
+    let events = OpenEvents::default();
+    if accept_files {
+        events.register(&application);
+    }
+    application.run(move |cx: &mut App| {
+        let build = prepare(events);
         #[cfg(target_os = "macos")]
         materials::install_text_system(cx, text);
         cx.on_window_closed(|cx, _| {

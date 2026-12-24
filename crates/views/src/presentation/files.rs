@@ -6,7 +6,7 @@ use super::{
 };
 pub use crate::en::file as labels;
 use crate::icon::Icon;
-use crate::surface::{Builtin, Shown, resolve};
+use crate::surface::{Builtin, Display, Shown, resolve};
 pub use compare::{Comparison, Side};
 use pell_actions::{Rejection, SavedText, TextSnapshot};
 use std::{
@@ -228,6 +228,14 @@ impl DraftTarget {
         }
     }
 
+    /// Only the system Open focus origin follows the exact canceled prompt.
+    /// Keep the original session, revision and write gate for delivery.
+    pub(crate) fn cancel_focus_prompt(&mut self, request: CloseRequest) {
+        if self.decision == Some(request) {
+            self.decision = None;
+        }
+    }
+
     fn owns_session(&self, e: &super::Editor) -> bool {
         self.snapshot.same_session(e.session.actions.snapshot())
     }
@@ -406,15 +414,27 @@ impl Presenter {
         &mut self,
         path: PathBuf,
         version: DiskVersion,
-        recognized: Option<Builtin>,
+        mut shown: Shown,
+        mut table: Option<Box<crate::surface::table::Table>>,
     ) {
         let Model::Editor(e) = &mut self.0 else {
             unreachable!("inspection promotion creates an editor");
         };
+        if let Some(table) = table.as_mut() {
+            table.promote(e.session.actions.snapshot());
+            e.pane.active = None;
+            // Only an editor can switch between a table and its source.
+            shown.offered = &[Display::Table, Display::Text];
+        }
+        e.pane.table = table;
+        e.pane.view = super::PaneView::Surface(crate::surface::ViewState {
+            active: shown.display,
+        });
+        e.pane.opened = Some(shown);
         e.session.set_saved(Saved {
             path,
             snapshot: e.session.actions.snapshot(),
-            recognized,
+            recognized: shown.recognized,
             content: SavedContent::Checked(version),
         });
     }
@@ -590,7 +610,7 @@ impl Presenter {
 /// Why complete, safe text still opened read-only. Say only what the check
 /// proved. One error kind can have several causes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ReadOnlyReason {
+pub enum ReadOnlyReason {
     NotWritable,
     /// A link in the path, extra hard links or metadata a save cannot keep.
     Unsupported,
@@ -658,11 +678,12 @@ impl Files {
                 return Ok(Opened::ReadOnly(i.with_reason(reason)));
             }
         };
-        let Shown { recognized, .. } = i.shown().ok_or(ReadError::Failed)?;
+        let shown = i.shown().ok_or(ReadError::Failed)?;
+        let table = i.take_table();
         let mut p = i
             .promote(control.activation.ok_or(ReadError::Failed)?)
             .ok_or(ReadError::Failed)?;
-        p.initialize_opened_baseline(path, version, recognized);
+        p.initialize_opened_baseline(path, version, shown, table);
         Ok(Opened::Editable(p))
     }
 }

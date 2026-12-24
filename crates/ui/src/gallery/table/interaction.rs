@@ -1,0 +1,443 @@
+use super::*;
+use crate::modal::Escape;
+use pell_views::surface::table::OrderWork;
+use std::time::Duration;
+
+fn change(grid: &mut GridState<'_, &mut TablePane>, choices: &mut Choices, target: Target) -> bool {
+    let pending = grid.order_pending();
+    match target {
+        Target::Tool(Header) => grid.set_header(!grid.header()),
+        Target::Tool(Compact) => {
+            let mut position = grid.position;
+            position.offset *= if grid.compact() { 32. / 24. } else { 24. / 32. };
+            grid.set_position(position);
+            grid.set_compact(!grid.compact());
+        }
+        Target::Pin(n) => table_tools::pin(grid, n),
+        Target::Order(i) => {
+            choices.direction = DIRECTIONS[i];
+            return true;
+        }
+        _ => return false,
+    }
+    pending && !grid.order_pending()
+}
+
+fn run(work: OrderWork, cx: &mut Context<Host>) {
+    let job = cx.background_spawn(async move { work.run(|| false) });
+    cx.spawn(async move |host, cx| {
+        let Ok(reply) = job.await else { return };
+        let _ = host.update(cx, |host, cx| {
+            if let Some(scene) = &mut host.table
+                && let Some(mut grid) = grid(&mut scene.sessions)
+                && grid.accept_order(reply).is_ok()
+            {
+                scene.reveal = true;
+                cx.notify();
+            }
+        });
+    })
+    .detach();
+}
+
+fn adjacent(i: usize, len: usize, back: bool) -> usize {
+    if back {
+        (i + len - 1) % len
+    } else {
+        (i + 1) % len
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Level {
+    Columns,
+    Panel,
+}
+
+// One press leaves one level, so a held Escape leaves no more.
+fn leaving(event: &KeyDownEvent, choosing: bool) -> Option<Level> {
+    (Escape::from_event(event) == Some(Escape::Fresh)).then_some(if choosing {
+        Level::Columns
+    } else {
+        Level::Panel
+    })
+}
+
+impl MoveGuard {
+    pub(super) fn allows_hints(&self, open: Option<TableTool>) -> bool {
+        self.held.is_none() && open.is_none()
+    }
+}
+
+impl Scene {
+    pub(super) fn clear_hint(&mut self) {
+        self.delay = None;
+        self.hint = None;
+    }
+
+    pub(super) fn submit(&mut self, cx: &mut Context<Host>) {
+        if let Some(mut grid) = grid(&mut self.sessions)
+            && let Ok(work) = self.choices.submit(&mut grid)
+        {
+            run(work, cx);
+        }
+    }
+
+    pub(super) fn focused(&self, window: &Window) -> Option<Target> {
+        self.focus
+            .iter()
+            .find(|(_, f)| f.is_focused(window))
+            .map(|(key, _)| *key)
+    }
+
+    pub(super) fn focus(&self, key: Target, window: &mut Window, cx: &mut Context<Host>) {
+        if let Target::Option(i) = key {
+            self.scroll.scroll_to_item(i);
+        }
+        if let Some((_, handle)) = self.focus.iter().find(|(k, _)| *k == key) {
+            window.focus(handle, cx);
+        }
+    }
+
+    pub(super) fn close(&mut self, window: &mut Window, cx: &mut Context<Host>) {
+        self.choosing = false;
+        if let Some(tool) = self.open.take() {
+            self.focus(Target::Tool(tool), window, cx);
+        }
+    }
+
+    fn order(&self) -> Target {
+        Target::Order(
+            DIRECTIONS
+                .iter()
+                .position(|&d| d == self.choices.direction)
+                .expect("sort direction"),
+        )
+    }
+
+    fn column(&self) -> usize {
+        if self.open == Some(Sort) {
+            self.choices.sort_column
+        } else {
+            self.choices.filter_column
+        }
+    }
+
+    fn activate(&mut self, key: Target, window: &mut Window, cx: &mut Context<Host>) {
+        self.clear_hint();
+        let mut next = key;
+        match key {
+            Target::Tool(tool @ (Pins | Sort | Filter)) => {
+                self.choosing = false;
+                if self.open == Some(tool) {
+                    self.close(window, cx);
+                    return;
+                }
+                self.open = Some(tool);
+                let Some(grid) = grid(&mut self.sessions) else {
+                    return;
+                };
+                self.choices.open(&grid, tool);
+                next = match tool {
+                    Pins => Target::Pin(self.renderer.pins().0),
+                    Sort => self.order(),
+                    _ => Target::Input,
+                };
+            }
+            Target::Column => {
+                self.choosing = true;
+                next = Target::Option(self.column());
+            }
+            Target::Option(i) => {
+                self.choosing = false;
+                next = Target::Column;
+                match self.open {
+                    Some(Sort) => self.choices.sort_column = i,
+                    Some(Filter) => self.choices.filter_column = i,
+                    _ => return,
+                }
+                self.submit(cx);
+            }
+            Target::Clear => {
+                self.input.update(cx, |field, cx| field.clear(window, cx));
+                next = Target::Input;
+            }
+            Target::Tool(Header | Compact) | Target::Pin(_) | Target::Order(_) => {
+                if matches!(key, Target::Tool(_)) {
+                    self.open = None;
+                    self.choosing = false;
+                }
+                self.reveal |= key == Target::Tool(Header);
+                if let Some(mut grid) = grid(&mut self.sessions)
+                    && change(&mut grid, &mut self.choices, key)
+                {
+                    self.submit(cx);
+                }
+            }
+            _ => return,
+        }
+        self.focus(next, window, cx);
+    }
+
+    fn tab(
+        &mut self,
+        grid_focus: &FocusHandle,
+        back: bool,
+        window: &mut Window,
+        cx: &mut Context<Host>,
+    ) {
+        let current = self.focused(window);
+        let mut stops = vec![None];
+        let Some(history) = history(&self.sessions) else {
+            return;
+        };
+        let Some(grid) = grid(&mut self.sessions) else {
+            return;
+        };
+        let Ok(items) = items(&grid, self.renderer.pins().0, &history) else {
+            return;
+        };
+        for item in items.into_iter().filter(|item| item.enabled) {
+            stops.push(Some(item.target));
+            if let Some(tool) = self.open
+                && item.target == Target::Tool(tool)
+            {
+                if self.choosing {
+                    stops.push(current);
+                } else {
+                    match tool {
+                        Pins => stops.push(Some(Target::Pin(self.renderer.pins().0))),
+                        Sort => stops.extend([Some(Target::Column), Some(self.order())]),
+                        Filter => {
+                            stops.extend([Some(Target::Column), Some(Target::Input)]);
+                            if !self.choices.contains.is_empty() {
+                                stops.push(Some(Target::Clear));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let i = stops.iter().position(|&s| s == current).unwrap_or(0);
+        let next = stops[adjacent(i, stops.len(), back)];
+        if matches!(next, None | Some(Target::Tool(_) | Target::Command(_))) {
+            self.open = None;
+            self.choosing = false;
+        }
+        self.clear_hint();
+        if let Some(target) = next {
+            self.focus(target, window, cx)
+        } else {
+            window.focus(grid_focus, cx)
+        }
+    }
+}
+
+impl Host {
+    pub(super) fn table_event(
+        &mut self,
+        frame: Frame,
+        event: Event,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(scene) = &mut self.table else { return };
+        if !frame.current(&scene.sessions) {
+            return;
+        }
+        match event {
+            Event::Activate(Target::Command(tool @ (Tool::Undo | Tool::Redo))) => {
+                self.table_command(frame, Command::History(tool), window, cx);
+            }
+            Event::Activate(key) => {
+                scene.activate(key, window, cx);
+                if matches!(key, Target::Tool(Header | Compact)) && !self.tab_navigation {
+                    window.focus(&self.focus, cx);
+                }
+            }
+            Event::Dismiss => scene.close(window, cx),
+            Event::Hover(target, over) => {
+                scene.clear_hint();
+                if over && scene.moves.allows_hints(scene.open) {
+                    let timer = cx.background_executor().timer(Duration::from_millis(380));
+                    scene.delay = Some(cx.spawn(async move |host, cx| {
+                        timer.await;
+                        let _ = host.update(cx, |host, cx| {
+                            if let Some(scene) = &mut host.table
+                                && scene.moves.allows_hints(scene.open)
+                            {
+                                scene.hint = Some(target);
+                                cx.notify();
+                            }
+                        });
+                    }));
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn table_key(
+        &mut self,
+        frame: Frame,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(scene) = &mut self.table else { return };
+        if !frame.current(&scene.sessions) {
+            return;
+        }
+        let stroke = &event.keystroke;
+        let focused = scene.focused(window);
+        // Let the button arm on key down, then keep Windows from queuing
+        // a space for a filter field opened by the matching release.
+        #[cfg(windows)]
+        if crate::controls::is_button_space(stroke)
+            && focused.is_some_and(|target| target != Target::Input)
+        {
+            cx.stop_propagation();
+            return;
+        }
+        if focused == Some(Target::Input) && scene.input.read(cx).composing() {
+            if crate::is_traversal(stroke) {
+                cx.stop_propagation();
+            }
+            return;
+        }
+        let key = stroke.key.as_str();
+        if crate::is_traversal(stroke) {
+            scene.tab(&self.focus, stroke.modifiers.shift, window, cx);
+        } else if key == "escape" && scene.open.is_some() {
+            match leaving(event, scene.choosing) {
+                Some(Level::Columns) => {
+                    scene.choosing = false;
+                    scene.focus(Target::Column, window, cx);
+                }
+                Some(Level::Panel) => scene.close(window, cx),
+                None => {}
+            }
+        } else if matches!(key, "left" | "right" | "up" | "down") && !stroke.modifiers.modified() {
+            let back = matches!(key, "left" | "up");
+            let Some(grid) = grid(&mut scene.sessions) else {
+                return;
+            };
+            let columns = grid.index().columns();
+            match focused {
+                Some(Target::Pin(i)) => scene.activate(
+                    Target::Pin(adjacent(i, scene.renderer.pins().1 + 1, back)),
+                    window,
+                    cx,
+                ),
+                Some(Target::Order(i)) => scene.activate(
+                    Target::Order(adjacent(i, DIRECTIONS.len(), back)),
+                    window,
+                    cx,
+                ),
+                Some(Target::Option(i)) => {
+                    scene.focus(Target::Option(adjacent(i, columns, back)), window, cx)
+                }
+                Some(Target::Column) => scene.activate(
+                    Target::Option(adjacent(scene.column(), columns, back)),
+                    window,
+                    cx,
+                ),
+                _ => return,
+            }
+        } else {
+            return;
+        }
+        self.tab_navigation = true;
+        window.prevent_default();
+        cx.stop_propagation();
+        cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pell_views::surface::table::{Direction, TableError};
+
+    #[test]
+    fn settings_resubmit_the_combined_draft_and_ignore_old_replies() -> Result<(), TableError> {
+        let mut sessions = sample(TablePreset::default());
+        let mut grid = grid(&mut sessions).expect("grid");
+        let mut choices = Choices::new(&grid);
+        grid.set_selected(Some((1, 2)));
+        choices.open(&grid, Sort);
+        assert!(change(&mut grid, &mut choices, Target::Order(1)));
+        let old = choices.submit(&mut grid)?.run(|| false)?;
+        grid.set_selected(Some((2, 1)));
+        choices.open(&grid, Filter);
+        choices.contains = "Clay".into();
+        for key in [Target::Tool(Header), Target::Tool(Compact), Target::Pin(1)] {
+            let reply = choices.submit(&mut grid)?.run(|| false)?;
+            assert!(change(&mut grid, &mut choices, key));
+            assert_eq!(grid.accept_order(reply), Err(TableError::Stale));
+        }
+        let current = choices.submit(&mut grid)?.run(|| false)?;
+        assert_eq!(grid.accept_order(old), Err(TableError::Stale));
+        assert!(grid.order_pending());
+        grid.accept_order(current)?;
+        assert_eq!(
+            grid.order().and_then(|order| order.sort),
+            Some((2, Direction::Ascending))
+        );
+        assert_eq!(grid.display_rows(), 5);
+        assert_eq!(grid.selected.map(|(_, c)| c), Some(1));
+        assert!(!change(&mut grid, &mut choices, Target::Tool(Header)));
+        choices.contains = "absent".into();
+        let reply = choices.submit(&mut grid)?.run(|| false)?;
+        grid.accept_order(reply)?;
+        assert!(grid.selected.is_none());
+        choices.contains.clear();
+        let reply = choices.submit(&mut grid)?.run(|| false)?;
+        grid.accept_order(reply)?;
+        assert_eq!(grid.selected.map(|(_, c)| c), Some(1));
+        Ok(())
+    }
+
+    #[test]
+    fn captured_row_suppresses_toolbar_hints_until_release() {
+        let mut sessions = sample(TablePreset::default());
+        let live = grid(&mut sessions).expect("sample");
+        let key = live.surface_key();
+        let renderer = crate::content::table::scrolling_renderer(&live);
+        let layout = renderer.hit_layout(&live, key).expect("painted");
+        let mut moves = MoveGuard::default();
+        assert!(moves.allows_hints(None));
+        assert_eq!(moves.press(&mut sessions, key, &layout, 35., 72.), Some(1));
+        assert!(!moves.allows_hints(None));
+        assert!(
+            moves
+                .release(&mut sessions, &renderer, &mut Motion::default(), 72., true)
+                .is_none()
+        );
+        assert!(moves.allows_hints(None));
+        assert!(!moves.allows_hints(Some(Filter)));
+    }
+
+    #[test]
+    fn held_escape_leaves_only_one_panel_level() {
+        let mut event = KeyDownEvent {
+            keystroke: Keystroke::parse("escape").expect("key"),
+            is_held: false,
+            prefer_character_input: false,
+        };
+        assert_eq!(leaving(&event, true), Some(Level::Columns));
+        event.is_held = true;
+        assert_eq!(leaving(&event, false), None);
+        assert_eq!(leaving(&event, true), None);
+        event.is_held = false;
+        assert_eq!(leaving(&event, false), Some(Level::Panel));
+    }
+
+    #[test]
+    fn radio_navigation_wraps() {
+        assert_eq!(adjacent(0, 3, true), 2);
+        assert_eq!(adjacent(2, 3, false), 0);
+        assert_eq!(adjacent(0, 1, true), 0);
+    }
+}

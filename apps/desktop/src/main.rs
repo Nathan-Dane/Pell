@@ -2,22 +2,24 @@ mod source;
 
 fn main() {
     let resources = pell_actions::DocumentResources::start().expect("start document disposal");
-    run();
+    pell_ui::desktop(source::files(), launch_paths(std::env::args_os().skip(1)));
     resources.shutdown().expect("drain document disposal");
 }
 
-fn run() {
-    let mut paths = std::env::args_os().skip(1);
-    let files = source::files();
-    match (paths.next(), paths.next()) {
-        (None, _) => pell_ui::desktop(files, None),
-        (Some(path), None) => pell_ui::desktop(
-            files,
-            Some(std::path::absolute(&path).unwrap_or_else(|_| path.into())),
-        ),
-        _ => {
-            eprintln!("Usage: pell-desktop [PATH]");
-            std::process::exit(2);
-        }
-    }
+fn launch_paths(
+    paths: impl Iterator<Item = std::ffi::OsString>,
+) -> impl Iterator<Item = std::path::PathBuf> {
+    paths.map(|path| std::path::absolute(&path).unwrap_or_else(|_| path.into()))
+}
+
+#[test]
+fn launch_paths_are_native_names_in_argument_order() {
+    let names = ["Blå %20", "日本", "a\u{30a}", "same", "same"];
+    let paths = launch_paths(names.into_iter().map(Into::into)).collect::<Vec<_>>();
+    assert_eq!(
+        paths,
+        names.map(|name| std::env::current_dir()
+            .expect("working directory")
+            .join(name))
+    );
 }

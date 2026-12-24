@@ -481,7 +481,68 @@ Run `cargo run --locked -p pell-gallery` with an optional argument after
 | None | Default gallery. Compare themes and check keyboard traversal past unavailable controls. |
 | `--source` | Sample editor. Try composition, selection and Undo. |
 | `--review` | Review a proposed edit and try its decisions. |
+| `--table` | Read a small table or add `--large` for a scrolling sample. Add `--header` to replace column numbers with the first record, `--pin` to pin the first column, or `--compact` for shorter rows. |
 | `--workspace` | Explore synthetic documents, library and search states. |
+
+Resize `--table` to check that the small table stays centered while it fits.
+Run `cargo run --locked -p pell-gallery -- --table --large --header --pin`.
+In Notes, compare the multiline marker in batch 0003, blank field in 0004 and
+dotted missing field in 0005. Inspect the full multiline value in the
+accessibility tree. Scroll sideways and check that the moving cells and rules
+fade at the pinned edge while the first column stays clear. Use the wheel and
+Shift-wheel to scroll without moving the selection. Wheel events over native
+window buttons should leave the table in place.
+
+Click a cell, including one in the fixed header. Check the focus ring and
+the highlighted body row. Without `--header`, check the row and column numbers.
+Move with the arrows or Page Up and Page Down. Home and End select the first
+and last cells in the row. Hold Command or Control with an arrow to jump to
+an edge, or with Home or End to reach the first or last cell in the table.
+Check that moving back toward the pinned column reveals the selected cell
+clear of the fade when space allows.
+
+Try both `--table` and `--table --large` in light and dark. Resize through
+760, 759, 631, 630 and 430 points. Check that the tools stay centered
+and keep their size. Status should drop details and then disappear when
+space runs out. Check hints and panels against their buttons at each width.
+Tab from the grid through the enabled tools. Open a panel with Space,
+use arrows to change a choice and press Escape to return to its button.
+Click outside to dismiss. Scrolling over a panel should leave the grid still.
+Save and Save As stay unavailable.
+
+Hover over batch 0002 and scroll without moving the pointer. The grip should
+follow the row under the pointer and darken in the number gutter. Drag from
+either edge of that gutter down past 0003 and back. Check that the lifted
+record shows its prospective number and stays aligned with pinned cells.
+Drop below 0003 and undo once. Drag up, reverse direction and hold near the
+bottom until the original row scrolls away. Check the first and last slots
+and repeat with compact spacing and reduced motion. Scrolling should still
+work when transitions are off.
+
+Release over the original slot, outside the window, or after Escape, resize
+or switching windows. Each should leave Undo and the order unchanged.
+Try Alt+Down while holding a row and two quick Alt+Down presses after release.
+Check that a pending move cannot be replaced. Sort or filter the sample and
+check that no grip appears until both are cleared. Repeat in the fitted
+three-column sample with and without a header.
+
+With the grid focused, select batch 0002 and press Alt+Down. Check that 0002
+moves below 0003 and stays selected in the same column. Press Alt+Up to
+move it back. Try Undo and Redo on the toolbar and with Command+Z and
+Shift+Command+Z on macOS or Ctrl+Z and Ctrl+Y elsewhere. Check that each
+step changes one move and keeps the header, spacing and pins. Try moving
+the fixed header, moving the first body row up and moving the last row down.
+All three should leave the order and history unchanged. The samples have
+no backing file. Relaunch to restore the original order.
+
+Toggle the header and compact spacing. Pin columns, narrow the window and
+widen it again to restore the requested count. In the small sample, sort by
+Count and filter Pot by Clay. Return focus to the grid and check that
+Alt+Down leaves the order unchanged while sorted or filtered. Check that
+the fitted columns stay in place.
+Turn off the header and enter a value that matches nothing. Clear the filter
+and check that the selection returns in the same column. Try composing text
+in the field and verify that its arrow keys leave the grid alone.
 
 The Controls page ends with the Markdown icons at every size, at three weights and
 on four backgrounds. They are only there to look at.

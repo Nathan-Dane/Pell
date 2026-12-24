@@ -50,3 +50,40 @@ pub(crate) fn first(opening: &Opening, formats: &[Builtin]) -> (Option<Builtin>,
         },
     )
 }
+
+use super::{
+    ContentKey, Display, DisplayReason, Shown,
+    table::{Table, TableError},
+};
+use pell_format_tabular::{Evidence, Weakness, sample};
+
+/// Only complete, safe native openings can supply a complete index.
+pub(crate) fn settle(
+    mut shown: Shown,
+    opening: &Opening,
+    pane: u64,
+    content: ContentKey,
+) -> Result<(Shown, Option<Box<Table>>), TableError> {
+    let Some(Builtin::Delimited(defaults)) = shown.recognized else {
+        return Ok((shown, None));
+    };
+    if opening.window.more {
+        return Ok((shown, None));
+    }
+    let bytes = &opening.window.bytes;
+    match sample(bytes, true, defaults) {
+        Evidence::Confident(dialect) => {
+            let table = Table::new(pane, content, bytes.clone(), dialect)?;
+            shown.display = Display::Table;
+            shown.offered = &[Display::Table];
+            Ok((shown, Some(Box::new(table))))
+        }
+        Evidence::Weak(reason) => {
+            shown.reason = Some(match reason {
+                Weakness::Ambiguous => DisplayReason::Ambiguous,
+                other => DisplayReason::Weak(other),
+            });
+            Ok((shown, None))
+        }
+    }
+}

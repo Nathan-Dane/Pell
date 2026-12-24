@@ -76,6 +76,7 @@ tools! {
     Redo => en::REDO, Redo;
     ViewSource => en::VIEW_SOURCE, Source;
     ViewNote => en::VIEW_NOTE, NoteView;
+    ViewTable => en::VIEW_TABLE, Table;
     EditCopy => en::EDIT_COPY, EditCopy;
     PreviousPage => en::PREVIOUS, ChevronLeft;
     NextPage => en::NEXT, ChevronRight;

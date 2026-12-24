@@ -12,6 +12,7 @@ workspace = true
 pell-clipboard = { path = "clipboard" }
 gpui.workspace = true
 gpui_platform.workspace = true
+url = "=2.5.9"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSWorkspace", "NSAccessibility"] }

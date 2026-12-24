@@ -6,7 +6,7 @@ use crate::surface::{Builtin, ContentReasons, Display, DisplayReason, Raw, Shown
 use crate::surface::{ByteRow, ContentKey, SurfaceKey, rows};
 use crate::surface::{
     settle,
-    table::{GridState, Table},
+    table::{GridState, Table, TablePane},
 };
 use crate::tool::Tool;
 use pell_actions::OpenId;
@@ -301,12 +301,17 @@ impl Inspection {
         self.reason
     }
 
-    pub fn table(&self, open: OpenId) -> Option<GridState<'_>> {
+    pub fn table(&self, open: OpenId) -> Option<GridState<'_, &TablePane>> {
         self.read
             .as_ref()?
             .table
             .as_ref()?
             .grid(self.surface_key(open)?)
+    }
+
+    pub fn table_mut(&mut self, open: OpenId) -> Option<GridState<'_, &mut TablePane>> {
+        let surface = self.surface_key(open)?;
+        self.read.as_mut()?.table.as_mut()?.grid_mut(surface)
     }
 
     pub(super) fn take_table(&mut self) -> Option<Box<Table>> {
@@ -324,7 +329,12 @@ impl Inspection {
             open,
             content: self.read.as_ref()?.identity?,
             display: self.shown()?.display,
-            settings: 0,
+            settings: self
+                .read
+                .as_ref()?
+                .table
+                .as_ref()
+                .map_or(0, |t| t.settings(0)),
             generation: self.ticket,
         })
     }
@@ -395,6 +405,9 @@ impl Inspection {
         } = action
             && current == self.ticket
         {
+            if let Some(table) = self.read.as_mut().and_then(|read| read.table.as_mut()) {
+                table.cancel_order();
+            }
             self.ticket = ticket();
             self.index = index;
             self.result = None;

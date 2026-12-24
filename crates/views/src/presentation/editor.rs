@@ -342,6 +342,9 @@ impl Editor {
 
     // Native handler refreshes alone do not change the displayed binding.
     fn retire_binding(&mut self) {
+        if let Some(table) = &mut self.pane.table {
+            table.cancel_order();
+        }
         self.binding = self
             .binding
             .checked_add(1)

@@ -1,8 +1,10 @@
 use super::{
-    Cell, GridState, IndexKey, SurfaceKey, TableError, TableIndex, TableState, index::Offsets,
+    Cell, GridState, IndexKey, SurfaceKey, TableError, TableIndex, TablePane, TableState,
+    index::Offsets,
 };
 use std::{
     cmp::Ordering,
+    ops::{Deref, DerefMut},
     sync::{Arc, Weak},
 };
 
@@ -42,7 +44,7 @@ pub(super) struct Projection {
     rows: Vec<Option<usize>>,
 }
 
-impl GridState<'_> {
+impl<S: DerefMut<Target = TablePane>> GridState<'_, S> {
     /// Start a replacement, retiring any previous request. Keep the current
     /// frame usable until the worker returns.
     pub fn start_order(&mut self, mut order: Order) -> Result<OrderWork, TableError> {
@@ -74,7 +76,7 @@ impl GridState<'_> {
             offsets: self.index.offsets.clone(),
             order,
         };
-        self.pending = Some(token);
+        self.state.pending = Some(token);
         Ok(work)
     }
 
@@ -82,6 +84,7 @@ impl GridState<'_> {
         if reply.surface != self.surface
             || reply.key != self.index.key
             || !self
+                .state
                 .pending
                 .as_ref()
                 .is_some_and(|token| reply.token.ptr_eq(&Arc::downgrade(token)))
@@ -89,49 +92,16 @@ impl GridState<'_> {
             return Err(TableError::Stale);
         }
         self.invalidate_frame();
-        self.projection = reply.projection;
+        self.state.projection = reply.projection;
         self.reconcile_selection();
         Ok(())
     }
 
-    pub fn order(&self) -> Option<&Order> {
-        self.projection.as_ref().map(|p| &p.order)
-    }
-
-    pub fn moves_locked(&self) -> bool {
-        self.projection.is_some()
-    }
-
-    // Keep record zero's ordinary rank so switching headers requires no scan.
-    pub fn display_rows(&self) -> usize {
-        self.projection.as_ref().map_or_else(
-            || self.index.records(),
-            |p| p.records.len() + usize::from(self.header && p.rows.first() == Some(&None)),
-        )
-    }
-
-    pub fn file_record(&self, row: usize) -> Option<usize> {
-        let Some(p) = &self.projection else {
-            return (row < self.index.records()).then_some(row);
-        };
-        if self.header && row == 0 {
-            return (!p.rows.is_empty()).then_some(0);
-        }
-        let shifted = self.header && p.rows.first()?.is_none_or(|rank| row <= rank);
-        p.records.get(row - usize::from(shifted)).copied()
-    }
-
-    pub fn display_row(&self, record: usize) -> Option<usize> {
-        let Some(p) = &self.projection else {
-            return (record < self.index.records()).then_some(record);
-        };
-        let rank = *p.rows.get(record)?;
-        if self.header && record == 0 {
-            return Some(0);
-        }
-        let row = rank?;
-        let shifted = self.header && p.rows[0].is_none_or(|first| row < first);
-        Some(row + usize::from(shifted))
+    /// Immediately retire the current request without clearing the displayed order.
+    /// For asynchronous cancellation, drop the work or reply instead so a newer
+    /// request cannot be retired by an older callback.
+    pub fn cancel_order(&mut self) {
+        self.state.pending = None;
     }
 
     pub(super) fn reconcile_selection(&mut self) {
@@ -142,14 +112,67 @@ impl GridState<'_> {
             let column = self
                 .selected
                 .map(|(_, column)| column)
-                .or(self.empty_column.take())
+                .or(self.state.empty_column.take())
                 .unwrap_or(0);
-            let first = usize::from(self.header && self.display_rows() > 1);
+            let first = usize::from(self.state.header && self.display_rows() > 1);
             self.selected = self.file_record(first).map(|id| (id, column));
             if self.selected.is_none() {
-                self.empty_column = Some(column);
+                self.state.empty_column = Some(column);
             }
         }
+    }
+}
+
+impl<S: Deref<Target = TablePane>> GridState<'_, S> {
+    pub fn order(&self) -> Option<&Order> {
+        self.state.projection.as_ref().map(|p| &p.order)
+    }
+
+    pub fn order_pending(&self) -> bool {
+        // The work moves its sole weak reference into the reply. Dropping
+        // either releases only that request, even on failure or misdelivery.
+        self.state
+            .pending
+            .as_ref()
+            .is_some_and(|token| Arc::weak_count(token) != 0)
+    }
+
+    pub fn moves_locked(&self) -> bool {
+        self.index.state() != TableState::Complete
+            || self.order_pending()
+            || self.state.projection.is_some()
+    }
+
+    // Keep record zero's ordinary rank so switching headers requires no scan.
+    pub fn display_rows(&self) -> usize {
+        self.state.projection.as_ref().map_or_else(
+            || self.index.records(),
+            |p| p.records.len() + usize::from(self.state.header && p.rows.first() == Some(&None)),
+        )
+    }
+
+    pub fn file_record(&self, row: usize) -> Option<usize> {
+        let Some(p) = &self.state.projection else {
+            return (row < self.index.records()).then_some(row);
+        };
+        if self.state.header && row == 0 {
+            return (!p.rows.is_empty()).then_some(0);
+        }
+        let shifted = self.state.header && p.rows.first()?.is_none_or(|rank| row <= rank);
+        p.records.get(row - usize::from(shifted)).copied()
+    }
+
+    pub fn display_row(&self, record: usize) -> Option<usize> {
+        let Some(p) = &self.state.projection else {
+            return (record < self.index.records()).then_some(record);
+        };
+        let rank = *p.rows.get(record)?;
+        if self.state.header && record == 0 {
+            return Some(0);
+        }
+        let row = rank?;
+        let shifted = self.state.header && p.rows[0].is_none_or(|first| row < first);
+        Some(row + usize::from(shifted))
     }
 }
 

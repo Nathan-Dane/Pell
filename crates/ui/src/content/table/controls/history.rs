@@ -138,9 +138,26 @@ pub(crate) struct Rebuild {
     requested: Option<SurfaceKey>,
     waiting: bool,
     failed: bool,
+    from_source: bool,
 }
 
 impl Rebuild {
+    // This state travels with the tab. A tab switch alone is not a request
+    // to scroll back to the selection, even if Source originally mapped it.
+    fn outside_table(sessions: &WindowSessions) -> Self {
+        let from_source = matches!(sessions.active(), Some(Screen::Example(p))
+            if p.shown().is_some_and(|shown| shown.offered.contains(&pell_views::surface::Display::Table)));
+        Self {
+            from_source,
+            ..Self::default()
+        }
+    }
+
+    fn take_reveal(&mut self, mapped: bool) -> bool {
+        let from_source = std::mem::take(&mut self.from_source);
+        self.requested.take().is_some() || (from_source && mapped)
+    }
+
     pub(crate) fn remount(&mut self) {
         if self.waiting {
             self.requested = None;
@@ -223,21 +240,19 @@ impl Host {
     pub(crate) fn prepare_table(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(key) = self.table_surface() else {
             self.table = None;
-            self.rebuild = Rebuild::default();
+            self.rebuild = Rebuild::outside_table(&self.sessions);
             return;
         };
-        let index = self
-            .sessions
-            .active()
-            .and_then(|s| s.table(key.open))
-            .map(|g| g.index_key());
+        let live = self.sessions.active().and_then(|s| s.table(key.open));
+        let index = live.as_ref().map(|g| g.index_key());
+        let mapped = live.is_some_and(|g| g.decoded_offset.is_some());
         if self.table.as_ref().map(|s| s.index) != index {
             self.table = None;
             if index.is_some() {
                 let files = self.table_files();
                 self.table = Scene::new(&mut self.sessions, files, window, cx).map(Box::new);
                 if let Some(scene) = &mut self.table {
-                    scene.reveal = self.rebuild.requested.take().is_some();
+                    scene.reveal = self.rebuild.take_reveal(mapped);
                 }
             }
         }
@@ -370,6 +385,65 @@ mod tests {
             panic!("sample")
         };
         p.draft().expect("text").text().to_owned()
+    }
+
+    #[test]
+    fn source_caret_reveals_far_column_once_and_tab_restore_keeps_scroll() {
+        use crate::content::table::{scrolling_renderer, selected};
+        use pell_views::presentation::Presenter;
+        let mut sessions = sample(TablePreset {
+            large: true,
+            ..Default::default()
+        });
+        let open = sessions.active_id().expect("table");
+        let switch = |sessions: &mut WindowSessions| {
+            let Some(Screen::Example(p)) = sessions.active_mut() else {
+                panic!("editor")
+            };
+            let item = p.present().view_destination().expect("destination");
+            p.activate(item.activation.expect("enabled"));
+        };
+        let original = grid(&mut sessions).expect("grid").index_key();
+        switch(&mut sessions);
+        let mut state = Rebuild::outside_table(&sessions);
+        let Some(Screen::Example(p)) = sessions.active_mut() else {
+            panic!("source")
+        };
+        let input = p.source_input().expect("source");
+        let caret = input.text.find("Notes").expect("last heading") + 2;
+        p.select_source_utf16(&input, caret..caret)
+            .expect("ASCII heading");
+        switch(&mut sessions);
+        let mut live = grid(&mut sessions).expect("mapped");
+        assert_eq!(live.index_key(), original);
+        assert_eq!(live.selected, Some((0, 9)));
+        let renderer = scrolling_renderer(&live);
+        let layout = renderer
+            .painted_layout(&live, live.surface_key())
+            .expect("frame");
+        assert!(!layout.columns()[1].contains(&9));
+        assert!(state.take_reveal(live.decoded_offset.is_some()));
+        let scroll = layout
+            .reveal(selected(&live).expect("mapped cell"))
+            .expect("reveal");
+        assert!(scroll.x > 0.);
+        live.set_position(crate::content::table::position(scroll));
+        let revealed = scrolling_renderer(&live);
+        let visible = revealed
+            .painted_layout(&live, live.surface_key())
+            .expect("revealed frame");
+        assert!(visible.columns()[1].contains(&9));
+        // Scroll away from the mapped selection before visiting another tab.
+        let mut parked = live.position;
+        parked.x = 12.;
+        live.set_position(parked);
+        sessions.add(Screen::Example(Presenter::untitled()));
+        assert!(sessions.activate(open));
+        state.remount();
+        let restored = grid(&mut sessions).expect("restored");
+        assert!(restored.decoded_offset.is_some());
+        assert!(!state.take_reveal(restored.decoded_offset.is_some()));
+        assert_eq!(restored.position, parked);
     }
 
     #[test]

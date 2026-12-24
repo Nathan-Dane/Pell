@@ -287,7 +287,7 @@ impl Host {
         let width = (size.width - left).as_f32();
         let mut placement = Placement::new(&live, width, height, window);
         if let (Some(placement), Some(lower)) = (&mut placement, lower) {
-            placement.desktop(lower, height);
+            placement.layout.place_in_frame(lower, height);
         }
         let usable = placement.as_ref().map_or(
             Bounds {

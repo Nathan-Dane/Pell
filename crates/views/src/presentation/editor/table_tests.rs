@@ -436,6 +436,70 @@ fn table_move_uses_one_body_edit_and_shared_history() {
 }
 
 #[test]
+fn table_move_reports_a_disappearing_final_record_only_for_a_current_drop() {
+    let _guard = TABLE_JOB_TEST.lock().expect("exclusive slots");
+    let mut window = WindowSessions::new(opened().0);
+    // The last record has no terminator, so moving an empty row there would lose it.
+    edit(&mut window, "\na");
+    rebuild(&mut window);
+    let frame = select_row(&mut window, 0);
+    let canceled = planned(&mut window, 0, 5);
+    window.cancel_table_move();
+    assert_eq!(window.deliver_table_move(canceled), Err(Rejection::Stale));
+    assert!(!presenter(&mut window).present().status_is_refusal);
+
+    let reply = planned(&mut window, 0, 5);
+    assert_eq!(
+        window.deliver_table_move(reply),
+        Err(Rejection::Unavailable)
+    );
+    let p = presenter(&mut window);
+    let view = p.present();
+    assert!(view.status_is_refusal);
+    assert!(matches!(
+        view.content,
+        super::super::Content::Source {
+            status: Some(en::EDIT_UNAVAILABLE),
+            ..
+        }
+    ));
+    assert_eq!(p.surface_key(frame.open), Some(frame));
+    assert_eq!(
+        p.draft().expect("unchanged").text(),
+        TEXT.replacen('a', "\na", 1)
+    );
+    p.activate(view.undo.activation.expect("undo setup edit"));
+    assert_eq!(p.draft().expect("original").text(), TEXT);
+}
+
+#[test]
+fn table_move_reports_busy_only_after_validating_the_drop() {
+    let _guard = TABLE_JOB_TEST.lock().expect("exclusive slots");
+    let mut window = WindowSessions::new(opened().0);
+    let frame = select_row(&mut window, 2);
+    let drag = window.capture_table_move(frame).expect("drag");
+    let pending = window.start_table_move(drag, 1).expect("pending");
+    window.cancel_table_move();
+    let drag = window.capture_table_move(frame).expect("retry");
+    assert!(!presenter(&mut window).present().status_is_refusal);
+    assert!(matches!(
+        window.start_table_move(drag, 1),
+        Err(Rejection::Busy)
+    ));
+    let view = presenter(&mut window).present();
+    assert!(view.status_is_refusal);
+    assert!(matches!(
+        view.content,
+        super::super::Content::Source {
+            status: Some(en::EDIT_BUSY),
+            ..
+        }
+    ));
+    assert!(view.undo.activation.is_none());
+    drop(pending);
+}
+
+#[test]
 fn table_move_cancellation_and_identical_records_leave_no_history() {
     let _guard = TABLE_JOB_TEST.lock().expect("exclusive slots");
     let mut window = WindowSessions::new(opened().0);
@@ -455,6 +519,7 @@ fn table_move_cancellation_and_identical_records_leave_no_history() {
         assert_eq!(window.deliver_table_move(reply), Ok(false));
     }
     let p = presenter(&mut window);
+    assert!(!p.present().status_is_refusal);
     assert_eq!(p.surface_key(frame.open), Some(frame));
     assert!(!p.file_identity().expect("clean").modified);
     assert!(p.present().undo.activation.is_none());

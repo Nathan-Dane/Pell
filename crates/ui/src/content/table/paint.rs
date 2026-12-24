@@ -19,12 +19,23 @@ pub(super) fn clips(layout: &Layout<'_>, width: f32) -> [Range<f32>; 2] {
     [layout.gutter().end.min(edge)..edge, edge..width]
 }
 
+#[derive(Clone, Copy)]
+struct Selection {
+    cell: Option<super::DisplayCell>,
+    focused: bool,
+}
+
 pub(super) fn rows(
     grid: &GridState<'_>,
     layout: &Layout<'_>,
     view: Viewport,
+    focused: bool,
     p: Palette,
 ) -> Result<Div, TableError> {
+    let selection = Selection {
+        cell: super::selected(grid),
+        focused,
+    };
     let mut plane = div().absolute().inset_0();
     let mut body = rect(0.0..view.width, layout.body_top()..view.height).overflow_hidden();
     let [pinned, moving] = layout.columns();
@@ -50,11 +61,11 @@ pub(super) fn rows(
         };
         let windows = [request(pinned.clone())?, request(moving.clone())?];
         if heading {
-            plane = plane.child(row(layout, view, &windows, None, p));
+            plane = plane.child(row(layout, view, &windows, None, selection, p));
             heading = false;
         } else {
             for index in records {
-                body = body.child(row(layout, view, &windows, Some(index), p));
+                body = body.child(row(layout, view, &windows, Some(index), selection, p));
             }
         }
     }
@@ -80,6 +91,7 @@ fn row(
     view: Viewport,
     windows: &[Cells; 2],
     index: Option<usize>,
+    selection: Selection,
     p: Palette,
 ) -> Stateful<Div> {
     let zoom = layout.zoom();
@@ -92,6 +104,15 @@ fn row(
     };
     let height = y.end - y.start;
     let number = index.map_or(0, |i| i + usize::from(!view.header));
+    let right = windows
+        .iter()
+        .rev()
+        .find_map(|data| data.columns.clone().last())
+        .and_then(|col| layout.column(col))
+        .map_or(gutter.end, |span| span.end);
+    let record_row = index.or(view.header.then_some(0));
+    let active = selection.cell.filter(|cell| Some(cell.row) == record_row);
+    let highlighted = index.is_some() && active.is_some();
     let mut line = rect(0.0..view.width, y)
         .id(("row", number))
         .role(Role::Row)
@@ -99,12 +120,23 @@ fn row(
         .overflow_hidden()
         .line_height(px(height - 1.));
     if let Some(i) = index {
+        if highlighted {
+            line = line.child(
+                rect(heading_start(layout)..right, 0.0..height - 1.)
+                    .rounded_tl(px(8. * zoom))
+                    .rounded_bl(px(8. * zoom))
+                    .bg(rgb(p.hover)),
+            );
+        }
         line = line.child(
             rect(gutter.start..gutter.end - 12. * zoom, 0.0..height)
                 .text_right()
                 .text_color(rgb(p.quiet))
                 .text_size(px(11. * zoom))
                 .font_weight(FontWeight::MEDIUM)
+                .when(highlighted, |el| {
+                    el.text_color(rgb(p.accent)).font_weight(FontWeight::BOLD)
+                })
                 .child((i + 1).to_string()),
         );
     }
@@ -115,7 +147,23 @@ fn row(
         let mut band = rect(clip.clone(), 0.0..height).overflow_hidden();
         for col in data.columns.clone() {
             let x = layout.column(col).expect("visible column");
-            let cell = rect(x.start - clip.start..x.end - clip.start, 0.0..height)
+            let span = x.start - clip.start..x.end - clip.start;
+            let selected = active.is_some_and(|cell| cell.column == col);
+            if selected {
+                let (stroke, color) = if selection.focused {
+                    (2., p.focus)
+                } else {
+                    (1., p.line)
+                };
+                band = band.child(
+                    rect(span.clone(), 0.0..height - 1.)
+                        .rounded(px(8. * zoom))
+                        .bg(rgb(p.selected))
+                        .border(px(stroke))
+                        .border_color(rgb(color)),
+                );
+            }
+            let cell = rect(span, 0.0..height)
                 .id(("column", col))
                 .aria_column_index(col)
                 .role(if index.is_some() {
@@ -130,6 +178,10 @@ fn row(
                 cell.text_size(px(11. * zoom))
                     .text_color(rgb(p.quiet))
                     .font_weight(FontWeight::MEDIUM)
+                    .when(
+                        selection.cell.is_some_and(|cell| cell.column == col),
+                        |el| el.text_color(rgb(p.accent)).font_weight(FontWeight::BOLD),
+                    )
                     .aria_label(label.accessible_name().to_owned())
                     .child(label.preview().to_owned())
             } else {
@@ -139,6 +191,7 @@ fn row(
                 let cell = cell
                     .text_size(px(13. * zoom))
                     .when(index.is_none(), |el| el.font_weight(FontWeight::SEMIBOLD))
+                    .aria_selected(selected)
                     .aria_label(name.to_string())
                     .aria_value(value.value.clone());
                 face(cell, value, p, zoom, height)
@@ -147,12 +200,6 @@ fn row(
         }
         line = line.child(band);
     }
-    let right = windows
-        .iter()
-        .rev()
-        .find_map(|data| data.columns.clone().last())
-        .and_then(|col| layout.column(col))
-        .map_or(gutter.end, |span| span.end);
     let left = if index.is_none() {
         heading_start(layout)
     } else {
@@ -167,7 +214,7 @@ fn row(
     );
     // The moving rule fades with the text. The fixed band ends at the fade origin.
     if let Some(fade) = layout.fade() {
-        let paper = rgb(p.paper);
+        let paper = rgb(if highlighted { p.hover } else { p.paper });
         line = line.child(rect(fade, 0.0..height).bg(linear_gradient(
             90.,
             linear_color_stop(paper, 0.),

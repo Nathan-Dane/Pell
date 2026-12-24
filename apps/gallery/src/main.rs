@@ -11,7 +11,9 @@ fn run() {
     if arg.as_deref().is_some_and(|arg| arg == "--table") {
         let mut preset = pell_ui::TablePreset::default();
         for flag in std::env::args_os().skip(2) {
-            if flag == "--header" {
+            if flag == "--large" {
+                preset.large = true;
+            } else if flag == "--header" {
                 preset.header = true;
             } else if flag == "--pin" {
                 preset.pin = true;

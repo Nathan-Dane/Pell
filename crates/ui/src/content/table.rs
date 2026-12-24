@@ -8,7 +8,7 @@ use gpui::{Div, Font, FontFeatures, FontWeight, Role, Stateful, Window, div, pre
 use pell_design::table::{Automatic, Bounds, Layout, Scroll, Viewport};
 use pell_views::surface::{
     SurfaceKey,
-    table::{GridState, Position, TableError, TableState, Window as Cells},
+    table::{Cell, CellKind, GridState, Position, TableError, TableState, Window as Cells},
 };
 use std::sync::{Arc, LazyLock};
 
@@ -56,6 +56,18 @@ fn complete_records(grid: &GridState<'_>, sample: &Cells) -> Option<usize> {
     .then_some(count)
 }
 
+const TURN: &str = "↵";
+const TURN_GAP: f32 = 7.;
+
+fn preview_width(cell: &Cell, measure: impl Fn(&str) -> f32) -> f32 {
+    let width = measure(cell.preview());
+    if cell.kind == CellKind::Multiline {
+        width + TURN_GAP + measure(TURN)
+    } else {
+        width
+    }
+}
+
 impl Widths {
     fn measure(grid: &GridState<'_>, window: &Window, font: Font) -> Result<Self, TableError> {
         let key = grid.surface_key();
@@ -70,25 +82,29 @@ impl Widths {
         for row in sample.records.clone() {
             for column in sample.columns.clone() {
                 let cell = sample.cell(row, column).ok_or(TableError::Incomplete)?;
-                let text = cell.preview();
-                if text.is_empty() {
+                if cell.value.is_empty() {
                     continue;
                 }
-                let mut run = window.text_style().to_run(text.len());
-                run.font = font.clone();
-                // Reserve the first record at header weight in either mode.
-                if row == 0 {
-                    run.font.weight = FontWeight::SEMIBOLD;
-                }
                 for &size in sizes {
-                    let line = window.text_system().shape_line(
-                        text.to_owned().into(),
-                        px(size),
-                        std::slice::from_ref(&run),
-                        None,
-                    );
-                    let width = (line.width.as_f32() * 13. / size).ceil() + 26.;
-                    widths[column] = widths[column].max(width);
+                    let width = preview_width(cell, |text| {
+                        if text.is_empty() {
+                            return 0.;
+                        }
+                        let mut run = window.text_style().to_run(text.len());
+                        run.font = font.clone();
+                        // Reserve the first record at header weight in either mode.
+                        if row == 0 {
+                            run.font.weight = FontWeight::SEMIBOLD;
+                        }
+                        let line = window.text_system().shape_line(
+                            text.to_owned().into(),
+                            px(size),
+                            &[run],
+                            None,
+                        );
+                        line.width.as_f32() * 13. / size
+                    });
+                    widths[column] = widths[column].max(width.ceil() + 26.);
                 }
             }
         }

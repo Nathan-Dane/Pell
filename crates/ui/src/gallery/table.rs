@@ -1,11 +1,12 @@
 //! Retain the synthetic pane across frames. No document or file actions.
-use super::{Chrome, Host, Palette, application, controls_scroll_insets};
+use super::{Chrome, Host, Palette, application, controls_scroll_insets, is_controls_caption_gap};
 use crate::content::table::Renderer;
 use gpui::{Context, Div, KeyDownEvent, ScrollEvent, Stateful, Window, prelude::*, px};
 use pell_views::{presentation::gallery_table, surface::table::GridState};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct TablePreset {
+    pub large: bool,
     pub header: bool,
     pub pin: bool,
     pub compact: bool,
@@ -18,7 +19,11 @@ pub(crate) struct Scene {
 
 impl Scene {
     pub(crate) fn new(preset: TablePreset) -> Self {
-        let mut grid = gallery_table::example();
+        let mut grid = if preset.large {
+            gallery_table::large()
+        } else {
+            gallery_table::small()
+        };
         grid.set_header(preset.header);
         grid.set_requested_pins(usize::from(preset.pin));
         grid.set_compact(preset.compact);
@@ -37,8 +42,9 @@ impl Host {
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let size = window.viewport_size();
-        let (top, _) =
-            controls_scroll_insets(self.caption, Chrome::layout(self.caption, size.width));
+        let caption = self.caption;
+        let chrome = Chrome::layout(caption, size.width);
+        let (top, _) = controls_scroll_insets(caption, chrome);
         let scene = self.table.as_mut().expect("table scene");
         let key = scene.grid.surface_key();
         let height = (size.height - top).as_f32().max(0.);
@@ -50,6 +56,11 @@ impl Host {
             .pt(top)
             .child(table)
             .on_scroll(cx.listener(move |host, event: &ScrollEvent, _, cx| {
+                if event.position.y < top
+                    && !is_controls_caption_gap(caption, chrome, size.width, top, event.position)
+                {
+                    return;
+                }
                 let Some(scene) = &mut host.table else { return };
                 let delta = event.delta.pixel_delta(px(scene.renderer.row_height()));
                 let (x, y) = if event.modifiers.shift && delta.x == px(0.) {

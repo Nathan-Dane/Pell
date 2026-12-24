@@ -144,3 +144,49 @@ fn old_scroll_events_cannot_move_a_new_frame() {
     assert!(!renderer.scroll(&mut grid, key, 0., row_height));
     assert_eq!(grid.position, before);
 }
+
+#[test]
+fn fitted_heading_keeps_its_margin_when_the_grip_is_clipped() {
+    let columns = Automatic::new(&[100., 100.], Some(10)).expect("positive widths");
+    let frame = Frame {
+        view: Viewport {
+            width: 392.,
+            height: 800.,
+            records: 10,
+            compact: false,
+            header: true,
+            pins: 1,
+        },
+        scale: 1.,
+    };
+    let layout = frame.layout(&columns, Scroll::default());
+    assert_eq!(layout.gutter(), 0.0..76.);
+    assert_eq!(paint::heading_start(&layout), 16.);
+}
+
+#[test]
+fn samples_fit_only_with_full_coverage_and_reserve_the_multiline_marker() {
+    use pell_views::presentation::gallery_table;
+    let small = gallery_table::small();
+    let sample = small
+        .width_sample(small.surface_key())
+        .expect("small table");
+    assert_eq!(
+        complete_records(&small, &sample),
+        Some(small.index().records())
+    );
+
+    let large = gallery_table::large();
+    let sample = large
+        .width_sample(large.surface_key())
+        .expect("large table");
+    assert_eq!(complete_records(&large, &sample), None);
+    let multiline = sample
+        .cells
+        .iter()
+        .find(|c| c.kind == CellKind::Multiline)
+        .expect("multiline note");
+    let measure = |s: &str| if s == TURN { 13. } else { 70. };
+    assert_eq!(preview_width(multiline, measure), 90.);
+    assert_eq!(preview_width(&sample.cells[0], measure), 70.);
+}

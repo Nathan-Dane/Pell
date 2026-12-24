@@ -147,6 +147,25 @@ fn row(
         }
         line = line.child(band);
     }
+    let right = windows
+        .iter()
+        .rev()
+        .find_map(|data| data.columns.clone().last())
+        .and_then(|col| layout.column(col))
+        .map_or(gutter.end, |span| span.end);
+    let left = if index.is_none() {
+        heading_start(layout)
+    } else {
+        gutter.end
+    };
+    line = line.child(
+        rect(left..right, height - 1.0..height).bg(rgb(p.line).opacity(if index.is_none() {
+            1.
+        } else {
+            0.55
+        })),
+    );
+    // The moving rule fades with the text. The fixed band ends at the fade origin.
     if let Some(fade) = layout.fade() {
         let paper = rgb(p.paper);
         line = line.child(rect(fade, 0.0..height).bg(linear_gradient(
@@ -155,24 +174,12 @@ fn row(
             linear_color_stop(paper.opacity(0.), 1.),
         )));
     }
-    let right = windows
-        .iter()
-        .rev()
-        .find_map(|data| data.columns.clone().last())
-        .and_then(|col| layout.column(col))
-        .map_or(gutter.end, |span| span.end);
-    let left = if index.is_none() {
-        gutter.start + 14. * zoom
-    } else {
-        gutter.end
-    };
-    line.child(
-        rect(left..right, height - 1.0..height).bg(rgb(p.line).opacity(if index.is_none() {
-            1.
-        } else {
-            0.55
-        })),
-    )
+    line
+}
+
+pub(super) fn heading_start(layout: &Layout<'_>) -> f32 {
+    // The outer grip can be clipped in a fitted pane. Anchor to the cells.
+    layout.gutter().end - (pell_design::table::GUTTER - 14.) * layout.zoom()
 }
 
 fn face(cell: Stateful<Div>, value: &Cell, p: Palette, zoom: f32, height: f32) -> Stateful<Div> {
@@ -188,9 +195,14 @@ fn face(cell: Stateful<Div>, value: &Cell, p: Palette, zoom: f32, height: f32) -
         return cell
             .flex()
             .items_center()
-            .gap(px(7. * zoom))
+            .gap(px(super::TURN_GAP * zoom))
             .child(div().min_w_0().truncate().child(value.preview().to_owned()))
-            .child(div().flex_none().text_color(rgb(p.quiet)).child("↵"));
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(rgb(p.quiet))
+                    .child(super::TURN),
+            );
     }
     if value.clipped() {
         cell.child(format!("{}…", value.preview()))

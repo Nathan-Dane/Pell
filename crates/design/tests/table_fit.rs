@@ -27,19 +27,20 @@ fn wide_pane_centers_proportional_columns_and_limits_zoom() {
     let grid = table.layout(VIEW, SCROLLED, OPEN, 1.25);
     assert!(grid.is_fitted());
     assert_eq!(grid.zoom(), 1.5);
-    assert_eq!(grid.gutter(), 229.0..310.);
-    assert_eq!(grid.column(0), Some(310.0..470.));
-    assert_eq!(grid.column(1), Some(470.0..790.));
-    assert_eq!(grid.column(2), Some(790.0..950.));
-    assert_eq!(grid.boundary(), 790.);
+    // The 150-point inset rounds from 187.5 to 188 device pixels.
+    assert_eq!(grid.gutter(), 229.4..310.4);
+    assert_eq!(grid.column(0), Some(310.4..470.4));
+    assert_eq!(grid.column(1), Some(470.4..790.4));
+    assert_eq!(grid.column(2), Some(790.4..950.4));
+    assert_eq!(grid.boundary(), 790.4);
     assert_eq!(grid.heading(), 164.4..200.4);
     assert_eq!(grid.row(0), Some(200.4..248.4));
     assert_eq!(grid.scroll(), Scroll::default());
     assert_eq!(grid.fade(), None);
-    assert_eq!(grid.hit(790., 180.), Some(Hit::Number(2)));
-    assert_eq!(grid.hit(790., 160.), None);
+    assert_eq!(grid.hit(790.4, 180.), Some(Hit::Number(2)));
+    assert_eq!(grid.hit(790.4, 160.), None);
     assert_eq!(grid.hit(228., 210.), None);
-    assert_eq!(grid.hit(950., 210.), None);
+    assert_eq!(grid.hit(950.4, 210.), None);
 }
 
 #[test]

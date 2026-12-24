@@ -101,7 +101,13 @@ impl Placement {
             let width = measure(&text).ceil();
             (text, width)
         });
-        let mut layout = tools::layout(width, height, 0., labels.each_ref().map(|(_, w)| *w))?;
+        let mut layout = tools::layout(
+            width,
+            height,
+            0.,
+            crate::BUTTON_GAP,
+            labels.each_ref().map(|(_, w)| *w),
+        )?;
         if labels[0].0.is_empty() {
             layout.status = None;
         }
@@ -192,7 +198,7 @@ impl<F: Dispatch> Toolbar<'_, F> {
         };
         self.control(Target::Tool(tool), item.name.clone(), kind, cx)
             .w(px(width))
-            .h(px(32.))
+            .h(px(pell_design::CONTROL_HEIGHT))
             .when(matches!(tool, Header | Compact), |el| {
                 el.aria_toggled(toggled(item.active))
             })
@@ -257,14 +263,13 @@ impl<F: Dispatch> Toolbar<'_, F> {
                 .role(Role::Status)
                 .overflow_hidden()
                 .flex_nowrap()
-                .gap(px(2.))
                 .text_size(px(STATUS_SIZE))
                 .font_weight(gpui::FontWeight::NORMAL)
                 .text_color(rgb(self.p.quiet))
                 .children(labels.into_iter().take(count).map(|(text, width)| {
                     div()
                         .flex_none()
-                        .px(px(6.))
+                        .px(px(tools::LABEL_PADDING))
                         .whitespace_nowrap()
                         .child(div().w(px(width)).child(text))
                 }));
@@ -289,9 +294,10 @@ mod tests {
         let place = |grid: &GridState<'_>, width| {
             Placement::measured(copy::status(grid), width, 390., |_| 71.2).expect("toolbar")
         };
-        assert!(place(&grid, 430.).layout.status.is_none());
+        assert!(place(&grid, 1080.).layout.status.is_none());
         grid.set_selected(Some((0, 0)));
-        for width in [430., 1080.] {
+        assert!(place(&grid, 430.).layout.status.is_none());
+        for width in [630., 631., 759., 760., 1080.] {
             let placement = place(&grid, width);
             let status = placement.layout.status.expect("visible position");
             assert_eq!(placement.labels[0].1, 72.);

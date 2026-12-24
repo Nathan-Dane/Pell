@@ -15,9 +15,9 @@ use std::{
 
 pub use pell_actions::OpenId;
 mod lifecycle;
-pub(crate) use lifecycle::Rechecks;
 pub use lifecycle::{FileCompletion, FileKind, FileLifecycle, FilePhase, PickerCompletion};
 pub use lifecycle::{OpenReply, OpenResult, OpenWork, RecheckReply, RecheckWork, WriteWork};
+pub(crate) use lifecycle::{Rechecks, SystemOpens};
 
 #[derive(Clone, Copy)]
 pub enum FileSource<'a> {
@@ -245,6 +245,9 @@ impl<'a> FileSource<'a> {
 }
 
 enum ReadSource {
+    // A native request owns no draft. Only the latest request needs an
+    // origin, solely to decide whether it may take focus on delivery.
+    System(Option<Box<ReadSource>>),
     Document(DraftTarget),
     Page(u64),
     Empty,
@@ -254,13 +257,16 @@ impl ReadSource {
     /// Whether the read may continue. One begun without a document captured
     /// nothing that a later arrival could make stale.
     fn matches(&self, current: FileSource<'_>) -> bool {
-        matches!(self, Self::Empty) || self.unchanged(current)
+        matches!(self, Self::Empty | Self::System(_)) || self.unchanged(current)
     }
 
     /// Whether the window still shows what the read began from. Only then can
     /// its result take focus.
     fn unchanged(&self, current: FileSource<'_>) -> bool {
         match self {
+            Self::System(origin) => origin
+                .as_ref()
+                .is_some_and(|source| source.unchanged(current)),
             Self::Document(target) => current.document().is_some_and(|p| p.accepts_target(target)),
             Self::Page(id) => matches!(current, FileSource::Inspection(i) if *id == i.page_id()),
             Self::Empty => matches!(current, FileSource::Empty),
@@ -282,6 +288,7 @@ impl Operation {
                 current.document().is_some_and(|p| p.owns_target(target))
             }
             Self::Read(ReadSource::Page(_)) => matches!(current, FileSource::Inspection(_)),
+            Self::Read(ReadSource::System(_)) => true,
             Self::Read(ReadSource::Empty) => matches!(current, FileSource::Empty),
         }
     }

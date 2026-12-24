@@ -214,6 +214,15 @@ only. Conflicting matches stop the operation. An uncertain peer
 binding blocks Save As to a new destination. A checked save to the original
 path still reaches the version check, even if a peer is offline.
 
+Platform registers for native file URLs before the application runs. The
+callback queues local paths and wakes the desktop outside the callback.
+Views admits system paths through the same workspace reservation as picker
+reads. A system path has no draft dependency. Its origin only determines
+focus, even if admission waits for Save, a close decision or a free slot.
+The host delivers system replies in request order, keeping the first launch
+handoff and each ownership retry ahead of later replies. Each waiting queue
+holds at most 1,024 paths. Overflow and invalid events raise a file notice.
+
 Actions tracks up to eight accepted Opens per workspace. Each has a separate generation. Only
 the latest request can take focus, and only while its source is still current.
 With no active item, the first result to arrive takes focus and later ones stay

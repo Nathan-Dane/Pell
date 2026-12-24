@@ -3,7 +3,9 @@
 use crate::surface::table::{Accepted, TableReply, TableWork};
 use crate::{
     CloseStep, Workspace,
-    operations::{FileError, FileKind, FileLifecycle, FilePhase, FileSource, OpenId, Rechecks},
+    operations::{
+        FileError, FileKind, FileLifecycle, FilePhase, FileSource, OpenId, Rechecks, SystemOpens,
+    },
     presentation::{
         Delivery, Inspection, Presenter,
         files::{FileDetails, Opened},
@@ -68,6 +70,7 @@ pub enum Shift {
 pub struct WindowSessions {
     pub(crate) workspace: Workspace<Screen>,
     pub(crate) parked: HashMap<OpenId, FileLifecycle>,
+    pub(crate) system: SystemOpens,
     pub(crate) rechecks: Rechecks,
     browser: Browser,
 }
@@ -85,6 +88,7 @@ impl WindowSessions {
         Self {
             workspace,
             parked: HashMap::new(),
+            system: Default::default(),
             rechecks: Rechecks::default(),
             browser: Browser::default(),
         }
@@ -133,6 +137,7 @@ impl WindowSessions {
         self.workspace.cancel_open(generation)
     }
     pub fn yield_focus(&mut self) {
+        self.system.yield_focus();
         self.workspace.yield_focus()
     }
     pub fn writer(&self) -> Option<OpenId> {

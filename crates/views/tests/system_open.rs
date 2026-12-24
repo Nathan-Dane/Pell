@@ -1,0 +1,163 @@
+use pell_views::{
+    operations::{FileCompletion, FileLifecycle, FileSource, OpenResult, OpenWork},
+    presentation::{
+        Inspection, Presenter, ReadError, SourcePage, SourceSpan,
+        files::{CheckedFiles, DiskVersion, Files},
+    },
+    window::{Screen, WindowSessions},
+};
+use std::path::Path;
+
+const FILES: Files = Files {
+    formats: &[],
+    inspect: |path| {
+        Inspection::new(move |_| {
+            if path == Path::new("missing") {
+                return Err(ReadError::Failed);
+            }
+            Ok(SourcePage {
+                offset: 0,
+                more: false,
+                spans: vec![SourceSpan::Text("note".into())],
+                editable: Some((b"", "note".into())),
+            })
+        })
+    },
+    checked: CheckedFiles::Fixture(pell_actions::files::Fixture {
+        same_destination: |a, b| Ok(a.as_os_str().eq_ignore_ascii_case(b.as_os_str())),
+        same_object: |_, _| Ok(false),
+        probe: |_| Ok(DiskVersion::fixture("note", 1)),
+        create: |_, _| panic!("unexpected create"),
+        replace: |_, _, (prefix, content)| {
+            let mut text = prefix.to_owned();
+            text.extend(content.chunks(0..content.len_bytes()).expect("draft"));
+            Ok(DiskVersion::fixture(text, 2))
+        },
+    }),
+};
+
+fn submit(sessions: &mut WindowSessions, work: OpenWork, files: Files) {
+    assert!(sessions.stage_system_reply(work.execute(files)).is_none());
+}
+
+fn next(sessions: &mut WindowSessions) -> OpenResult {
+    loop {
+        match sessions.next_system_result().expect("ready reply").1 {
+            OpenResult::Retry(work) => submit(
+                sessions,
+                work,
+                Files {
+                    inspect: |_| panic!("ownership retry reread the document"),
+                    ..FILES
+                },
+            ),
+            result => return result,
+        }
+    }
+}
+
+#[test]
+fn twelve_paths_keep_order_across_saturation_reversed_workers_failure_and_aliases() {
+    let mut sessions = WindowSessions::empty();
+    let names = [
+        "a", "missing", "b", "A", "c", "d", "e", "f", "g", "h", "i", "a",
+    ];
+    for name in names {
+        assert!(sessions.queue_system_open(name.into()));
+    }
+    for count in [8, 4] {
+        let work: Vec<_> = std::iter::from_fn(|| sessions.start_system_open()).collect();
+        assert_eq!(work.len(), count);
+        for (index, job) in work.into_iter().rev().enumerate() {
+            submit(&mut sessions, job, FILES);
+            if index + 1 < count {
+                assert!(sessions.next_system_result().is_none());
+            }
+        }
+        for _ in 0..count {
+            match next(&mut sessions) {
+                OpenResult::Failed(path, _) => assert_eq!(path, Path::new("missing")),
+                OpenResult::Opened(item, focus) => {
+                    assert_eq!(focus, sessions.active().is_none());
+                    if focus {
+                        sessions.add(item.into());
+                    } else {
+                        sessions.add_background(item.into());
+                    }
+                }
+                OpenResult::Activate(id, false) => assert_eq!(Some(id), sessions.active_id()),
+                _ => panic!("unexpected delivery"),
+            }
+        }
+    }
+    let paths = sessions
+        .items()
+        .map(|(_, screen)| screen.path().expect("file"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        paths,
+        ["a", "b", "c", "d", "e", "f", "g", "h", "i"].map(std::path::PathBuf::from)
+    );
+    assert!(!sessions.opening());
+}
+
+fn type_letter(sessions: &mut WindowSessions) {
+    let Some(Screen::Example(p)) = sessions.active_mut() else {
+        panic!("editor")
+    };
+    p.insert_source(&p.source_input().expect("input"), None, "x")
+        .expect("type");
+}
+
+#[test]
+fn only_the_latest_unchanged_source_can_take_focus() {
+    for edit in [false, true] {
+        let mut sessions = WindowSessions::new(Screen::Example(Presenter::untitled()));
+        assert!(sessions.queue_system_open("first".into()));
+        assert!(sessions.queue_system_open("second".into()));
+        let first = sessions.start_system_open().expect("first");
+        let second = sessions.start_system_open().expect("second");
+        submit(&mut sessions, second, FILES);
+        if edit {
+            type_letter(&mut sessions);
+        }
+        submit(&mut sessions, first, FILES);
+        let OpenResult::Opened(item, false) = next(&mut sessions) else {
+            panic!("background")
+        };
+        sessions.add_background(item.into());
+        assert!(matches!(next(&mut sessions), OpenResult::Opened(_, focus) if focus != edit));
+        assert_eq!(sessions.active().expect("note").dirty(), edit);
+    }
+}
+
+#[test]
+fn requests_wait_through_save_and_close_without_recapturing_focus() {
+    let item = FILES.open("note".into()).expect("note");
+    let mut sessions = WindowSessions::new(item.into());
+    type_letter(&mut sessions);
+    let mut flow = FileLifecycle::default();
+    flow.open_menu();
+    let FileSource::Document(p) = sessions.file_source() else {
+        panic!("editor")
+    };
+    let job = flow.start_save(FileSource::Document(p)).expect("save");
+    let write = sessions.start_write(&mut flow, job).expect("writer");
+    assert!(sessions.queue_system_open("during save".into()));
+    assert!(sessions.start_system_open().is_none());
+    type_letter(&mut sessions);
+    assert!(matches!(
+        sessions.deliver_write(&mut flow, write.execute(FILES)),
+        Some((_, FileCompletion::Saved))
+    ));
+    let work = sessions.start_system_open().expect("released");
+    submit(&mut sessions, work, FILES);
+    assert!(matches!(next(&mut sessions), OpenResult::Opened(_, false)));
+    sessions.begin_window_close();
+    assert!(sessions.queue_system_open("during close".into()));
+    assert!(sessions.start_system_open().is_none());
+    assert!(sessions.cancel_close().is_some());
+    let work = sessions.start_system_open().expect("cancelled close");
+    submit(&mut sessions, work, FILES);
+    assert!(matches!(next(&mut sessions), OpenResult::Opened(_, true)));
+}

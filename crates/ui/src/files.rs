@@ -1000,6 +1000,65 @@ impl Host {
         self.focus_file_review(window, cx);
     }
 
+    pub(super) fn accept_files(
+        &mut self,
+        paths: impl Iterator<Item = std::path::PathBuf>,
+        mut events: pell_platform::OpenEvents,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Save, Cancel, close decisions and abandoned reads can all free
+        // slots. Resume on state changes, without polling a busy workspace.
+        cx.observe_in(&cx.entity(), window, |host, _, window, cx| {
+            host.drain_system_opens(window, cx);
+        })
+        .detach();
+        self.queue_paths(paths, false, window, cx);
+        self.native_events = Some(cx.spawn_in(window, async move |host, cx| {
+            loop {
+                let (paths, refused) = events.receive().await;
+                if host
+                    .update_in(cx, |host, window, cx| {
+                        host.queue_paths(paths.into_iter(), refused, window, cx);
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn queue_paths(
+        &mut self,
+        mut paths: impl Iterator<Item = std::path::PathBuf>,
+        refused: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !paths.all(|path| self.sessions.queue_system_open(path)) || refused {
+            self.file_notice = Some(text::OPEN_REFUSED.into());
+        }
+        self.drain_system_opens(window, cx);
+        cx.notify();
+    }
+
+    fn drain_system_opens(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let files = self.files.expect("desktop");
+        // Never mount past a launch handoff, including a held X11 reply.
+        if self.opening.is_none() {
+            while let Some((id, result)) = self.sessions.next_system_result() {
+                self.apply_open(id, result, files, window, cx);
+                self.refresh_tab_list(window, cx);
+            }
+        }
+        if self.file_lifecycle.decision().is_none() && self.dialog.is_none() {
+            while let Some(work) = self.sessions.start_system_open() {
+                self.run_open(work, files, window, cx);
+            }
+        }
+    }
+
     fn run_open(
         &mut self,
         work: OpenWork,
@@ -1025,6 +1084,10 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(reply) = self.sessions.stage_system_reply(reply) else {
+            self.drain_system_opens(window, cx);
+            return;
+        };
         if let Some(request) = &mut self.opening
             && request.should_hold(&reply)
         {

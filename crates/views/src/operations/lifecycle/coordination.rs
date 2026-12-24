@@ -1,11 +1,12 @@
-//! One window can load several files. Only an accepted picker can detach
-//! a read. Save and close decisions still use the original lifecycle.
+//! One window can load several files. Picker and system reads share admission.
+//! Save and close decisions still use the original lifecycle.
 use super::{
     FileCompletion, FileDelivery, FileError, FileJob, FileKind, FileLifecycle, FilePhase, Opened,
 };
 use crate::operations::{Files, JobOperation, OpenId, OpenTarget, ReadOutcome, ReadSource, read};
 
 use crate::window::{Screen, WindowSessions};
+use std::{collections::VecDeque, path::PathBuf};
 
 type Targets = Vec<(OpenId, OpenTarget)>;
 
@@ -138,16 +139,25 @@ impl WindowSessions {
         if !source.matches(self.file_source()) {
             return Err(flow.refuse(FileError::Stale));
         }
-        if !self.workspace.reserve_open(job.id) {
-            return Err(flow.refuse(FileError::Busy));
-        }
+        self.system.yield_focus();
+        let request = Request {
+            id: job.id,
+            path: job.path,
+            source,
+        };
+        let work = self
+            .reserve_read(request)
+            .map_err(|_| flow.refuse(FileError::Busy))?;
         flow.phase = FilePhase::Idle;
+        Ok(work)
+    }
+
+    fn reserve_read(&mut self, request: Request) -> Result<OpenWork, Request> {
+        if !self.workspace.reserve_open(request.id) {
+            return Err(request);
+        }
         Ok(OpenWork {
-            request: Request {
-                id: job.id,
-                path: job.path,
-                source,
-            },
+            request,
             targets: self.targets(),
             loaded: None,
         })
@@ -248,5 +258,83 @@ impl FileLifecycle {
             };
         }
         error
+    }
+}
+
+/// Only admitted requests can hold a document. Keep their order through
+/// ownership retries even if the last worker finishes first.
+#[derive(Default)]
+pub(crate) struct SystemOpens {
+    waiting: VecDeque<Request>,
+    running: VecDeque<(u64, Option<OpenReply>)>,
+}
+
+impl SystemOpens {
+    pub(crate) fn yield_focus(&mut self) {
+        if let Some(last) = self.waiting.back_mut() {
+            last.source = ReadSource::System(None);
+        }
+    }
+}
+
+impl WindowSessions {
+    /// Capture focus eligibility at intake, before waiting for a write,
+    /// close decision or worker slot. No picker or save state is changed.
+    #[must_use]
+    pub fn queue_system_open(&mut self, path: PathBuf) -> bool {
+        if self.system.waiting.len() >= 1024 {
+            return false;
+        }
+        self.yield_focus();
+        let origin = match self.file_source() {
+            super::FileSource::Document(p) => p.draft_target().map(ReadSource::Document),
+            super::FileSource::Inspection(i) => Some(ReadSource::Page(i.page_id())),
+            super::FileSource::Empty => Some(ReadSource::Empty),
+        };
+        self.system.waiting.push_back(Request {
+            id: super::next_generation(),
+            path,
+            source: ReadSource::System(origin.map(Box::new)),
+        });
+        true
+    }
+
+    pub fn start_system_open(&mut self) -> Option<OpenWork> {
+        let request = self.system.waiting.pop_front()?;
+        match self.reserve_read(request) {
+            Ok(work) => {
+                self.system.running.push_back((work.request.id, None));
+                Some(work)
+            }
+            Err(request) => {
+                self.system.waiting.push_front(request);
+                None
+            }
+        }
+    }
+
+    /// Picker and first-launch replies stay on their original routes.
+    pub fn stage_system_reply(&mut self, reply: OpenReply) -> Option<OpenReply> {
+        if let Some((_, slot)) = self
+            .system
+            .running
+            .iter_mut()
+            .find(|(id, _)| *id == reply.generation())
+        {
+            *slot = Some(reply);
+            None
+        } else {
+            Some(reply)
+        }
+    }
+
+    pub fn next_system_result(&mut self) -> Option<(u64, OpenResult)> {
+        let reply = self.system.running.front_mut()?.1.take()?;
+        let generation = reply.generation();
+        let result = self.finish_open(reply);
+        if !matches!(result, OpenResult::Retry(_)) {
+            self.system.running.pop_front();
+        }
+        Some((generation, result))
     }
 }

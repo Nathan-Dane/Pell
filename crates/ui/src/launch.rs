@@ -25,6 +25,15 @@ pub(super) struct Pending {
 }
 
 impl FileLaunch {
+    pub(super) fn start(path: PathBuf, files: Files) -> Self {
+        let (launch, read) = Self::prepare(path);
+        // Dropping the worker on spawn failure reports a failed Open.
+        let _ = std::thread::Builder::new()
+            .name("pell-open".into())
+            .spawn(move || read(files));
+        launch
+    }
+
     /// Run the returned work once on a file thread before entering the platform.
     pub fn prepare(path: PathBuf) -> (Self, impl FnOnce(Files) + Send + 'static) {
         let started = Instant::now();

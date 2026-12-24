@@ -27,7 +27,15 @@ Windows, Linux and the gallery use opaque backgrounds.
 
 ## Write and navigate
 
-Start Pell without a file to type in a blank note right away. When you start
+Start Pell without a file to type in a blank note right away. You can pass
+several paths on the command line. Pell opens them in order as tabs in one
+window. On Windows and Linux another launch starts a separate process.
+On macOS, files sent to the running app open in its window. Pell accepts
+local file URLs only. A missing file leaves a message and the others still
+open. Requests wait during Save or a close question and when eight reads
+are busy. If a queue fills at 1,024 waiting paths, try smaller groups.
+
+When you start
 with a file, its name appears in the window title. The window stays blank
 until the file arrives. Pell ignores typing and paste during that wait.
 After a short delay, **Opening…** appears. Once **Cancel** appears, click it

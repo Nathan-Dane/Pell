@@ -32,9 +32,13 @@ The window keeps inactive notes alive. Returning to a tab should restore its
 history and viewport without accepting input meant for the previous tab.
 
 1. [Desktop entry](../apps/desktop/src/main.rs) starts document resources
-   and accepts zero or one path. For a path, [file launch](../crates/ui/src/launch.rs)
+   and accepts paths in argument order. For the first path, [file launch](../crates/ui/src/launch.rs)
    reserves the usual Open before platform startup. The
    [empty window](../crates/ui/src/empty/launch.rs) receives its reply.
+   [Native events](../crates/platform/src/urls.rs) buffer file URLs while
+   the window is built. Check conversion with
+   `cargo test -p pell-platform --lib launch` and ordered delivery with
+   `cargo test -p pell-views --test system_open`.
    Check delivery, delays and held keys with
    `cargo test -p pell-ui --lib launch`, late replies with
    `cargo test -p pell-views --test launch`, and reservation lifetime with

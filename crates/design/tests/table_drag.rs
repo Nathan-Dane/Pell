@@ -167,3 +167,33 @@ fn edge_velocity_is_elapsed_time_based_and_clamped_at_both_ends() {
         }
     }
 }
+
+#[test]
+fn edge_lifts_keep_the_grab_and_return_to_the_same_slot() {
+    let columns = Columns::new(&[100.; 6], 1.).expect("columns");
+    for (offset, start, from, top, direction) in [(0., 244., 26, 224., 1.), (24., 36., 20, 8., -1.)]
+    {
+        let scroll = Scroll {
+            record: 20,
+            offset,
+            x: 50.,
+        };
+        let grid = columns.layout(VIEW, scroll);
+        for reverse in [false, true] {
+            let mut drag = RowDrag::default();
+            assert_eq!(drag.press(&grid, 1., start, true, allowed), Some(from));
+            if reverse {
+                let away = drag.update(&grid, 140., true, TICK, allowed).expect("away");
+                assert_ne!(away.movement.to, from);
+            }
+            // Reversing arms scrolling. Sample the return before the next tick.
+            let elapsed = if reverse { Duration::ZERO } else { TICK };
+            let y = start + direction * 4.;
+            let p = drag.update(&grid, y, true, elapsed, allowed).expect("lift");
+            assert_eq!(p.scroll, scroll);
+            assert_eq!(p.top, top + direction * 4.);
+            assert_eq!(p.movement, RowMove { from, to: from });
+            assert_eq!(drag.release(&grid, y, true, allowed), None);
+        }
+    }
+}

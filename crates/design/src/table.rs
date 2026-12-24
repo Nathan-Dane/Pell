@@ -267,24 +267,34 @@ impl Layout<'_> {
     /// Final display index after moving a body row. Preserve the grab point
     /// inside the row and snap the lifted top to the nearest available slot.
     pub fn destination(&self, pointer_y: f32, grab_offset: f32) -> Option<usize> {
+        self.lift(pointer_y, grab_offset, self.lift_bounds())
+            .map(|(_, row)| row)
+    }
+
+    fn lift(
+        &self,
+        pointer_y: f32,
+        grab_offset: f32,
+        (min, max): (f32, f32),
+    ) -> Option<(f32, usize)> {
         if self.rows.is_empty()
             || !pointer_y.is_finite()
             || !(0.0..self.row_height).contains(&grab_offset)
         {
             return None;
         }
-        let y = self.lifted_top(pointer_y, grab_offset);
-        let delta = ((y - self.top + self.scroll.offset) / self.row_height + 0.5).floor();
-        Some(
-            self.scroll
-                .record
-                .saturating_add_signed(delta as isize)
-                .clamp(usize::from(self.view.header), self.view.records - 1),
-        )
+        let top = (pointer_y - grab_offset).clamp(min, max);
+        let delta = ((top - self.top + self.scroll.offset) / self.row_height + 0.5).floor();
+        let row = self
+            .scroll
+            .record
+            .saturating_add_signed(delta as isize)
+            .clamp(usize::from(self.view.header), self.view.records - 1);
+        Some((top, row))
     }
 
-    fn lifted_top(&self, pointer_y: f32, grab_offset: f32) -> f32 {
+    fn lift_bounds(&self) -> (f32, f32) {
         let bottom = (self.view.height - BOTTOM_CLEARANCE - self.row_height).max(self.top);
-        (pointer_y - grab_offset).min(bottom).max(self.top - 3.)
+        (self.top - 3., bottom)
     }
 }

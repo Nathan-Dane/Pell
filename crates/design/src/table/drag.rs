@@ -1,6 +1,8 @@
 use super::{BOTTOM_CLEARANCE, Hit, Layout, Scroll, Viewport};
 use std::time::Duration;
 
+const ARM_DISTANCE: f32 = 8.;
+
 /// Projected indices. The destination is the final index after removal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RowMove {
@@ -91,7 +93,7 @@ impl RowDrag {
         let travel = y - c.start;
         c.armed |= over == 0.
             || over.signum() != layout.edge_distance(c.start).signum()
-            || travel * over.signum() >= 8.;
+            || travel * over.signum() >= ARM_DISTANCE;
         c.lifted |= travel.abs() > 3.;
         let preview = if c.lifted {
             let scroll = if c.armed && over != 0. {
@@ -101,11 +103,7 @@ impl RowDrag {
                 layout.scroll()
             };
             let next = layout.columns.layout(layout.view, scroll);
-            Some(DragPreview {
-                movement: c.movement(&next, y)?,
-                top: next.lifted_top(y, c.offset),
-                scroll: next.scroll(),
-            })
+            Some(c.preview(&next, y)?)
         } else {
             None
         };
@@ -126,7 +124,7 @@ impl RowDrag {
         if !inside_window || !c.lifted || !c.valid(layout, y, allowed) {
             return None;
         }
-        let movement = c.movement(layout, y)?;
+        let movement = c.preview(layout, y)?.movement;
         (movement.from != movement.to).then_some(movement)
     }
 }
@@ -139,10 +137,24 @@ impl Capture {
             && allowed(self.from)
     }
 
-    fn movement(&self, layout: &Layout<'_>, y: f32) -> Option<RowMove> {
-        Some(RowMove {
-            from: self.from,
-            to: layout.destination(y, self.offset)?,
+    fn preview(&self, layout: &Layout<'_>, y: f32) -> Option<DragPreview> {
+        // A clipped row or one under the controls can start outside the
+        // normal lift bounds. Keep room for the initial motion on either
+        // side of that grab, even after reversing back across the edge.
+        let (min, max) = layout.lift_bounds();
+        let origin = self.start - self.offset;
+        let bounds = (
+            min.min(origin - ARM_DISTANCE),
+            max.max(origin + ARM_DISTANCE),
+        );
+        let (top, to) = layout.lift(y, self.offset, bounds)?;
+        Some(DragPreview {
+            movement: RowMove {
+                from: self.from,
+                to,
+            },
+            top,
+            scroll: layout.scroll(),
         })
     }
 }

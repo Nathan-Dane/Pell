@@ -157,6 +157,6 @@ mod tests {
         events.0.borrow_mut().push(vec![format!("{base}a%CC%8A")]);
         let (batch, refused) = gpui::block_on(events.receive());
         assert!(refused);
-        assert_eq!(batch, paths[1..]);
+        assert_eq!(batch, &paths[1..]);
     }
 }

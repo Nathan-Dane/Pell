@@ -196,7 +196,18 @@ impl WindowSessions {
                 loaded,
             });
         }
-        let focus = focus && request.source.unchanged(self.file_source());
+        let current = self.file_source();
+        let focus =
+            focus
+                && match request.source {
+                    ReadSource::System => {
+                        matches!(current, super::FileSource::Empty)
+                            || self.system.focus.as_ref().is_some_and(|(key, origin)| {
+                                *key == id && origin.unchanged(current)
+                            })
+                    }
+                    source => source.unchanged(current),
+                };
         match outcome {
             Ok(ReadOutcome::Opened(opened)) => OpenResult::Opened(opened, focus),
             Ok(ReadOutcome::Activate(target)) => OpenResult::Activate(target, focus),
@@ -266,14 +277,13 @@ impl FileLifecycle {
 #[derive(Default)]
 pub(crate) struct SystemOpens {
     waiting: VecDeque<Request>,
+    focus: Option<(u64, ReadSource)>,
     running: VecDeque<(u64, Option<OpenReply>)>,
 }
 
 impl SystemOpens {
     pub(crate) fn yield_focus(&mut self) {
-        if let Some(last) = self.waiting.back_mut() {
-            last.source = ReadSource::System(None);
-        }
+        self.focus = None;
     }
 }
 
@@ -291,10 +301,12 @@ impl WindowSessions {
             super::FileSource::Inspection(i) => Some(ReadSource::Page(i.page_id())),
             super::FileSource::Empty => Some(ReadSource::Empty),
         };
+        let id = super::next_generation();
+        self.system.focus = origin.map(|origin| (id, origin));
         self.system.waiting.push_back(Request {
-            id: super::next_generation(),
+            id,
             path,
-            source: ReadSource::System(origin.map(Box::new)),
+            source: ReadSource::System,
         });
         true
     }
@@ -334,6 +346,14 @@ impl WindowSessions {
         let result = self.finish_open(reply);
         if !matches!(result, OpenResult::Retry(_)) {
             self.system.running.pop_front();
+            if self
+                .system
+                .focus
+                .as_ref()
+                .is_some_and(|(id, _)| *id == generation)
+            {
+                self.system.yield_focus();
+            }
         }
         Some((generation, result))
     }

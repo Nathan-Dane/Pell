@@ -137,7 +137,7 @@ pub fn desktop(files: Files, mut paths: impl Iterator<Item = std::path::PathBuf>
         move |window: &mut Window, cx: &mut Context<Host>| {
             let initial = initial.or_else(|| events.first().map(start));
             let (_, sessions, pending) = desktop_start(initial);
-            let mut host = build_host(sessions, Some((files, pending)), None)(window, cx);
+            let mut host = build_host(title, sessions, Some((files, pending)), None)(window, cx);
             host.accept_files(paths, events, window, cx);
             host
         }
@@ -163,10 +163,11 @@ fn desktop_start(
 }
 
 fn launch(title: &'static str, sessions: WindowSessions, scene: Option<GalleryScene>) {
-    pell_platform::run(title, build_host(sessions, None, scene));
+    pell_platform::run(title, build_host(title, sessions, None, scene));
 }
 
 fn build_host(
+    title: &'static str,
     sessions: WindowSessions,
     desktop: Option<(Files, Option<launch::Pending>)>,
     scene: Option<GalleryScene>,

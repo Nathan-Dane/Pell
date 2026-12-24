@@ -2378,6 +2378,22 @@ mod tests {
     }
 
     #[test]
+    fn a_source_view_with_a_table_lists_the_way_back_to_it() {
+        let mut sample = pell_views::presentation::gallery_table::small_session();
+        let screen = sample.active_mut().expect("sample");
+        let Screen::Example(presenter) = screen else {
+            panic!("editor")
+        };
+        let source = presenter.present().view_destination().expect("source");
+        presenter.activate(source.activation.expect("enabled"));
+        let (_, tool, _) = actions(screen, Pending::Nothing)
+            .into_iter()
+            .find(|(_, tool, _)| tool.label() == "View Table")
+            .expect("the way back to the table");
+        assert_eq!(tool.icon(), Icon::Table);
+    }
+
+    #[test]
     fn a_shorter_window_reveals_the_focused_row_without_undoing_a_manual_scroll() {
         let menu = Menu {
             page: Page::Actions,

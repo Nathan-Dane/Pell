@@ -56,7 +56,7 @@ impl Toolbar<'_> {
         }
         let list = div()
             .id("table-columns")
-            .role(Role::RadioGroup)
+            .role(Role::ListBox)
             .aria_label(label)
             .flex()
             .flex_col()
@@ -64,8 +64,20 @@ impl Toolbar<'_> {
             .track_scroll(self.scroll)
             .w_full();
         list.children((0..self.grid.index().columns()).map(|i| {
-            self.radio(Target::Option(i), name(i), i == index, cx)
+            let value = name(i);
+            let kind = if i == index {
+                ButtonKind::Selected
+            } else {
+                ButtonKind::Quiet
+            };
+            self.control(Target::Option(i), value.clone(), kind, cx)
+                .role(Role::ListBoxOption)
+                .aria_selected(i == index)
+                .min_h(px(28.))
+                .h(px(28.))
+                .text_size(px(12.))
                 .w_full()
+                .child(value)
         }))
     }
 

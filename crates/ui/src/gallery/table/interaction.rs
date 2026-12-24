@@ -321,7 +321,10 @@ mod tests {
         assert_eq!(grid.accept_order(old), Err(TableError::Stale));
         assert!(grid.order_pending());
         grid.accept_order(current)?;
-        assert_eq!(grid.order().unwrap().sort, Some((2, Direction::Ascending)));
+        assert_eq!(
+            grid.order().and_then(|order| order.sort),
+            Some((2, Direction::Ascending))
+        );
         assert_eq!(grid.display_rows(), 5);
         assert_eq!(grid.selected.map(|(_, c)| c), Some(1));
         assert!(!change(&mut grid, &mut choices, Target::Tool(Header)));

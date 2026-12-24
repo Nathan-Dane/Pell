@@ -161,6 +161,7 @@ impl Host {
             },
             |p| p.layout.usable,
         );
+        let previous_pins = scene.renderer.pins().0;
         let table = scene
             .renderer
             .render(
@@ -203,8 +204,8 @@ impl Host {
                     cx.stop_propagation();
                 }
             }));
-        if let Some(Target::Pin(i)) = scene.focused(window)
-            && i > scene.renderer.pins().1
+        if previous_pins != scene.renderer.pins().0
+            && matches!(scene.focused(window), Some(Target::Pin(_)))
         {
             scene.focus(Target::Pin(scene.renderer.pins().0), window, cx);
         }

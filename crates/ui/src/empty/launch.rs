@@ -196,9 +196,13 @@ mod tests {
             sessions.file_source(),
             pell_views::operations::FileSource::Empty
         ));
-        let (_, sessions) = crate::desktop_start(false);
-        assert!(
-            matches!(sessions.active(), Some(crate::Screen::Example(p)) if p.is_untitled() && p.source_capture().is_some())
-        );
+        let (_, mut sessions) = crate::desktop_start(false);
+        let Some(crate::Screen::Example(note)) = sessions.active_mut() else {
+            panic!("expected a starter note");
+        };
+        assert!(note.destination().is_none());
+        let input = note.source_capture().expect("ready to type");
+        note.insert_source(&input, None, "a").expect("first key");
+        assert!(sessions.active().unwrap().dirty());
     }
 }

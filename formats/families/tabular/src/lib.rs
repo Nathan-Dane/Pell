@@ -3,11 +3,13 @@
 mod encode;
 mod evidence;
 mod fields;
+mod reorder;
 mod scanner;
 
 pub use encode::{Unrepresentable, encode, replace};
 pub use evidence::{Evidence, Weakness, sample};
 pub use fields::{Field, FieldError, Form, fields, value};
+pub use reorder::{MoveError, RecordMove, move_record};
 pub use scanner::{End, Limit, MAX_FIELDS, MAX_STEP_BYTES, Record, Scanner, Step};
 
 /// ASCII field separator and optional quote, distinct from each other and CR/LF.

@@ -1,0 +1,204 @@
+use super::{BUTTON_WIDTH, Host, Palette, button, modal};
+use crate::ButtonKind;
+use gpui::{Context, Div, Stateful, Window, prelude::*, px};
+use pell_views::{presentation::CloseRequest, window::opening_title};
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+
+const STATUS: Duration = Duration::from_millis(150);
+const CANCEL: Duration = Duration::from_millis(500);
+
+pub(crate) struct Opening {
+    pub(crate) generation: u64,
+    name: String,
+    started: Instant,
+    _wake: [gpui::Task<()>; 2],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Phase {
+    Quiet,
+    Status,
+    Cancel,
+}
+
+impl Phase {
+    fn at(elapsed: Duration) -> Self {
+        if elapsed >= CANCEL {
+            Self::Cancel
+        } else if elapsed >= STATUS {
+            Self::Status
+        } else {
+            Self::Quiet
+        }
+    }
+}
+
+impl Opening {
+    pub(super) fn phase(&self) -> Phase {
+        Phase::at(self.started.elapsed())
+    }
+
+    pub(super) fn title(&self, window: &Window) -> String {
+        let width = window.viewport_size().width;
+        let name = modal::filename::fit_middle(&self.name, "", width.as_f32(), |name| {
+            crate::desktop::title_width(window, &opening_title(name))
+        });
+        opening_title(&name)
+    }
+}
+
+/// A repeat can reach a newly focused editor before the original key goes up.
+#[derive(Default)]
+pub(crate) struct LaunchKeys(Vec<String>);
+
+impl LaunchKeys {
+    pub(crate) fn suppress(&mut self, opening: bool, key: &str, held: bool) -> bool {
+        if held {
+            return opening || self.0.iter().any(|pressed| pressed == key);
+        }
+        self.release(key);
+        if opening {
+            self.0.push(key.to_owned());
+        }
+        false
+    }
+
+    pub(crate) fn release(&mut self, key: &str) {
+        self.0.retain(|pressed| pressed != key);
+    }
+}
+
+impl Host {
+    pub(crate) fn launch_file(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let started = Instant::now();
+        let name = CloseRequest::native_label(path.file_name().unwrap_or(path.as_os_str()));
+        self.start_open(path, window, cx);
+        if !self.sessions.opening() {
+            return;
+        }
+        // The deadlines only request a frame. A late frame goes straight to
+        // the current phase, and mounting a document drops both timers.
+        let wake = [STATUS, CANCEL].map(|deadline| {
+            let timer = cx
+                .background_executor()
+                .timer(deadline.saturating_sub(started.elapsed()));
+            cx.spawn(async move |host, cx| {
+                timer.await;
+                let _ = host.update(cx, |_, cx| cx.notify());
+            })
+        });
+        self.opening = Some(Opening {
+            generation: self.file_lifecycle.generation(),
+            name,
+            started,
+            _wake: wake,
+        });
+    }
+
+    pub(crate) fn finish_launch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.opening = None;
+        self.tabs.retire_empty_controls();
+        self.modal_press = None;
+        self.focus_empty_open(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn cancel_launch(
+        &mut self,
+        generation: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .opening
+            .as_ref()
+            .is_some_and(|request| request.generation == generation)
+            && self.sessions.cancel_open(generation)
+        {
+            self.finish_launch(window, cx);
+        }
+    }
+
+    pub(super) fn launch_cancel_button(
+        &mut self,
+        generation: u64,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let id = ("cancel-launch", 0);
+        let focus = self.button_focus(id, cx).clone();
+        let face = button(
+            self.tab_navigation,
+            cx,
+            p,
+            id,
+            CloseRequest::CANCEL,
+            ButtonKind::Normal,
+        )
+        .aria_keyshortcuts("Escape")
+        .w(px(BUTTON_WIDTH))
+        .child(gpui::Text::new_inaccessible(CloseRequest::CANCEL.into()));
+        self.guarded_action(
+            face,
+            modal::Target::Desktop(self.tabs.epoch(), id.1),
+            &focus,
+            cx,
+            move |host, window, cx| host.cancel_launch(generation, window, cx),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launch_waits_for_each_deadline_even_when_frames_are_skipped() {
+        for (ms, expected) in [
+            (0, Phase::Quiet),
+            (149, Phase::Quiet),
+            (150, Phase::Status),
+            (499, Phase::Status),
+            (500, Phase::Cancel),
+            (900, Phase::Cancel),
+        ] {
+            assert_eq!(Phase::at(Duration::from_millis(ms)), expected);
+        }
+    }
+
+    #[test]
+    fn launch_repeats_cannot_type_or_cancel_across_transitions() {
+        let mut keys = LaunchKeys::default();
+        assert!(!keys.suppress(true, "a", false));
+        assert!(!keys.suppress(true, "escape", false));
+        assert!(keys.suppress(true, "escape", true));
+        assert!(keys.suppress(false, "a", true));
+        assert!(keys.suppress(false, "escape", true));
+        keys.release("a");
+        assert!(!keys.suppress(false, "a", false));
+        assert!(!keys.suppress(false, "a", true));
+        assert!(!keys.suppress(false, "escape", false));
+    }
+
+    #[test]
+    fn launch_only_mounts_an_editor_without_a_file() {
+        let (_, sessions) = crate::desktop_start(true);
+        assert!(sessions.active().is_none());
+        assert!(matches!(
+            sessions.file_source(),
+            pell_views::operations::FileSource::Empty
+        ));
+        let (_, sessions) = crate::desktop_start(false);
+        assert!(
+            matches!(sessions.active(), Some(crate::Screen::Example(p)) if p.is_untitled() && p.source_capture().is_some())
+        );
+    }
+}

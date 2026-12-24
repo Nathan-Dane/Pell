@@ -41,6 +41,13 @@ impl<T> Workspace<T> {
     pub fn new(initial: T) -> Self {
         Self {
             items: vec![(OpenId::new(), initial)],
+            ..Self::empty()
+        }
+    }
+
+    pub fn empty() -> Self {
+        Self {
+            items: Vec::new(),
             active: 0,
             closing: None,
             jobs: Jobs::default(),

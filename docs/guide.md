@@ -27,9 +27,19 @@ Windows, Linux and the gallery use opaque backgrounds.
 
 ## Write and navigate
 
-Start typing in the blank note. **Start writing…** marks the first line of any
-empty text. It is only a hint, so it is never saved, counted or selected, and
-it disappears with the first character, including one still being composed.
+Start Pell without a file to type in a blank note right away. When you start
+with a file, its name appears in the window title. The window stays blank
+until the file arrives. Pell ignores typing and paste during that wait.
+After a short delay, **Opening…** appears. Once **Cancel** appears, click it
+or press Escape to stop opening the file. You can also use the New or Open
+shortcut while you wait.
+
+If you cancel or the file fails to open, focus moves to **Open…** beside
+**New note**. Escape clears a failure message.
+
+**Start writing…** marks the first line of any empty text. It is only a hint,
+so it is never saved, counted or selected, and it disappears
+with the first character, including one still being composed.
 The note's name appears in a tab at the top of the window, even when it is the
 only one. A dot marks unsaved edits. Use **+** after the tabs to create another
 note or open a file. Choose **Files** at the left to

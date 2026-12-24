@@ -42,6 +42,12 @@ pub struct OpenReply {
     targets: Targets,
 }
 
+impl OpenReply {
+    pub fn generation(&self) -> u64 {
+        self.request.id
+    }
+}
+
 /// The flag permits foreground delivery. A native modal can still veto it.
 #[must_use]
 pub enum OpenResult {

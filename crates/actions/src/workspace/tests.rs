@@ -237,3 +237,32 @@ fn relocation_keeps_pending_jobs_with_their_owner() {
     assert_eq!(w.writer(), Some(b));
     assert_eq!(w.settle_write(2), Some(b));
 }
+
+#[test]
+fn cancel_open_preserves_another_requests_focus() {
+    let mut w = Workspace::new("active");
+    assert!(w.reserve_open(1) && w.reserve_open(2));
+    assert!(!w.cancel_open(3));
+    assert!(w.cancel_open(1));
+    assert!(!w.cancel_open(1));
+    assert!(w.opening());
+    assert_eq!(w.resolve_open(1, true), None);
+    assert_eq!(w.resolve_open(2, false), Some(true));
+    assert!(!w.cancel_open(2));
+}
+
+#[test]
+fn cancel_open_keeps_capacity_charged_until_delivery() {
+    let mut w = Workspace::<()>::empty();
+    for generation in 1..=8 {
+        assert!(w.reserve_open(generation));
+        assert!(w.cancel_open(generation));
+        assert!(!w.opening());
+    }
+    assert!(!w.reserve_open(9));
+    assert_eq!(w.resolve_open(4, false), None);
+    assert!(w.reserve_open(9));
+    assert_eq!(w.resolve_open(4, false), None);
+    assert!(!w.reserve_open(10));
+    assert_eq!(w.resolve_open(9, false), Some(true));
+}

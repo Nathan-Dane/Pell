@@ -609,8 +609,12 @@ miss composed text.
 
 ## Native presentation
 
-Desktop launches with an untitled note or a path to open. Gallery supplies
-isolated example state and uses production controls. Views owns
+Desktop launches with an untitled note or an empty workspace awaiting a file.
+The host times the opening notice and Cancel. Window sessions route cancellation
+to the workspace by request generation. The workspace keeps that worker slot
+occupied until the reply arrives and leaves other requests alone.
+
+Gallery supplies isolated example state and uses production controls. Views owns
 portable content and intent routing. Its `presentation` module supplies stable IDs,
 localized labels, selection and check state, and optional typed activations.
 An unavailable control has no activation. Preserve the activation from the

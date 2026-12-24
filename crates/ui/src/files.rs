@@ -1017,6 +1017,7 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let generation = reply.generation();
         let result = self.sessions.finish_open(reply);
         cx.notify();
         // Automatic activation must not clear a sibling Open's failure.
@@ -1025,6 +1026,13 @@ impl Host {
             OpenResult::Retry(work) => self.run_open(work, files, window, cx),
             OpenResult::Ignore => {}
             OpenResult::Failed(path, error) => {
+                if self
+                    .opening
+                    .as_ref()
+                    .is_some_and(|request| request.generation == generation)
+                {
+                    self.finish_launch(window, cx);
+                }
                 let name = CloseRequest::native_label(path.file_name().unwrap_or(path.as_os_str()));
                 let message = failure(FileKind::Open, error);
                 self.file_notice = Some(frame::FileNotice::named(name, message));

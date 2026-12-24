@@ -133,29 +133,38 @@ impl ByteMetrics {
             let rows = session.byte_rows(key.surface.open, key.surface, columns, 0..usize::MAX)?;
             Some((rows.len(), rows.last()?.offset))
         };
+        // The last offset has the most digits, but a proportional fallback
+        // can make an earlier offset wider. Sample the digits once per layout.
+        let sample = measure(HEX_SAMPLE);
+        let advance = |i| sample.x_for_index(i + 1) - sample.x_for_index(i);
+        let widest = HEX_SAMPLE
+            .bytes()
+            .enumerate()
+            .filter(|(_, b)| b.is_ascii_digit())
+            .map(|(i, _)| advance(i))
+            .max()
+            .expect("decimal digits in hex sample");
+        let offset_gutter = |last: u64| widest * last.to_string().len() as f32 + GAP;
+        let advances = HEX_SAMPLE
+            .bytes()
+            .enumerate()
+            .filter(|(_, b)| *b != b' ')
+            .map(|(i, _)| advance(i));
         let mut columns = 8;
         let mut dimensions = None;
-        if key.pane > px(COMPACT_WIDTH) {
-            let sample = measure(HEX_SAMPLE);
-            let advances = HEX_SAMPLE
-                .bytes()
-                .enumerate()
-                .filter(|(_, b)| *b != b' ')
-                .map(|(i, _)| sample.x_for_index(i + 1) - sample.x_for_index(i));
-            if equal_hex_advances(advances) {
-                let (len, last) = count(16)?;
-                let gutter = measure(&last.to_string()).width + GAP;
-                columns = hex_columns(key.pane, sample.width + gutter);
-                if columns == 16 {
-                    dimensions = Some((len, gutter));
-                }
+        if key.pane > px(COMPACT_WIDTH) && equal_hex_advances(advances) {
+            let (len, last) = count(16)?;
+            let gutter = offset_gutter(last);
+            columns = hex_columns(key.pane, sample.width + gutter);
+            if columns == 16 {
+                dimensions = Some((len, gutter));
             }
         }
         let (count, gutter) = match dimensions {
             Some(pair) => pair,
             None => {
                 let (len, last) = count(8)?;
-                (len, measure(&last.to_string()).width + GAP)
+                (len, offset_gutter(last))
             }
         };
         // Resizing within the same column layout keeps all known reach.

@@ -133,3 +133,64 @@ fn jumps_only_measure_the_visible_window_and_keep_the_widest_row() {
     metrics.clear();
     assert!(!metrics.grow(scaled, px(1200.)));
 }
+
+#[test]
+fn compact_gutter_fits_a_wide_earlier_offset_before_a_narrow_last_offset() {
+    use gpui::{FontId, GlyphId, ShapedGlyph, ShapedRun};
+    use pell_views::{
+        operations::OpenId,
+        presentation::{SourcePage, SourceSpan},
+    };
+
+    // At eight bytes per row these offsets run from 888 through 1112.
+    let mut session = Inspection::new(|_| {
+        Ok(SourcePage {
+            offset: 888,
+            spans: vec![SourceSpan::Raw(vec![255; 225])],
+            editable: None,
+            more: false,
+        })
+    });
+    let response = session.take_read().expect("page").execute();
+    assert!(session.deliver(response));
+    let key = LayoutKey {
+        surface: session.surface_key(OpenId::new()).expect("key"),
+        pane: px(420.),
+        scale: 1.25,
+    };
+    for wide in [5., 12.] {
+        let measure = |text: &str| {
+            let mut width = px(0.);
+            let glyphs = text
+                .bytes()
+                .enumerate()
+                .map(|(index, byte)| {
+                    let position = point(width, px(0.));
+                    width += px(if byte == b'8' { wide } else { 5. });
+                    ShapedGlyph {
+                        id: GlyphId(byte.into()),
+                        position,
+                        index,
+                        is_emoji: false,
+                    }
+                })
+                .collect();
+            Arc::new(LineLayout {
+                len: text.len(),
+                width,
+                runs: vec![ShapedRun {
+                    font_id: FontId(0),
+                    glyphs,
+                }],
+                ..Default::default()
+            })
+        };
+        let layout = ByteMetrics::default()
+            .layout(&session, key, measure)
+            .expect("layout");
+        assert_eq!((layout.columns, layout.count), (8, 29));
+        assert_eq!(layout.gutter, GAP + px(4. * wide));
+        assert!(layout.gutter - GAP >= measure("888").width);
+        assert!(layout.gutter - GAP >= measure("1112").width);
+    }
+}

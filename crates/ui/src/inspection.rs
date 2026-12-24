@@ -35,6 +35,7 @@ impl Host {
                 };
                 if Some(id) == host.sessions.active_id() {
                     host.scroll.set_offset(Default::default());
+                    host.tabs.byte_metrics.clear();
                     cx.notify();
                 } else {
                     host.tabs.reset_scroll(id);
@@ -79,7 +80,7 @@ impl Host {
                             .track_focus(handle)
                     })
             };
-        let listing = self.prepare_listing(session, &view, p, window);
+        let listing = self.prepare_listing(session, &view, window);
         let actions = if let Some((edit, description)) = view.edit_copy {
             vec![(edit, Some(description))]
         } else {

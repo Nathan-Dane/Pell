@@ -1,15 +1,15 @@
-//! A bounded inspection page. Measure the widest row for horizontal scroll,
-//! then paint and expose only the rows intersecting the viewport.
+//! Count rows once per page layout. Prepaint shapes the visible window and
+//! grows the horizontal scroll extent as wider rows come into view.
 use super::{
     LISTING_SIDE,
     line::{paint_line, shape},
 };
 use crate::{
-    Palette,
+    Host, Palette, Screen,
     viewport::{self, ButtonFade},
 };
 use gpui::{
-    Bounds, ContentMask, Div, LineLayout, Pixels, Role, ScrollHandle, Stateful, Window,
+    Bounds, ContentMask, Div, Entity, LineLayout, Pixels, Role, ScrollHandle, Stateful, Window,
     accesskit::{Node, Rect},
     canvas, point,
     prelude::*,
@@ -18,7 +18,14 @@ use gpui::{
 use pell_design::{BODY_SIZE, SOURCE_LINE_HEIGHT, placement::COMPACT_WIDTH};
 use pell_views::presentation::{Inspection, InspectionView};
 use pell_views::surface::{ByteRow, ByteRun, SurfaceKey};
-use std::{cell::Cell, fmt::Write, rc::Rc, sync::Arc};
+use pell_views::window::WindowSessions;
+use std::{
+    cell::{Cell, RefCell},
+    fmt::Write,
+    ops::Range,
+    rc::Rc,
+    sync::Arc,
+};
 
 const HEIGHT: Pixels = px(SOURCE_LINE_HEIGHT);
 const GAP: Pixels = px(16.);
@@ -79,87 +86,266 @@ struct Row {
     line: Arc<LineLayout>,
 }
 
-pub(crate) struct Page {
-    ticket: u64,
-    frame: Rc<Cell<Option<Frame>>>,
-    rows: Rc<[Row]>,
+#[derive(Clone, Copy, PartialEq)]
+struct LayoutKey {
+    surface: SurfaceKey,
+    pane: Pixels,
+    scale: f32,
+}
+
+#[derive(Clone, Copy)]
+struct Layout {
+    key: LayoutKey,
+    columns: usize,
+    count: usize,
     gutter: Pixels,
     width: Pixels,
 }
 
-impl Page {
-    pub(super) fn measure(
+// Only geometry follows a parked tab. No borrowed runs, page copies or
+// shaped text survive the frame.
+#[derive(Default)]
+pub(crate) struct ByteMetrics(Cell<Option<Layout>>);
+
+impl ByteMetrics {
+    pub(crate) fn clear(&self) {
+        self.0.set(None);
+    }
+
+    fn layout(
+        &self,
         session: &Inspection,
-        key: SurfaceKey,
+        key: LayoutKey,
+        measure: impl Fn(&str) -> Arc<LineLayout>,
+    ) -> Option<Layout> {
+        if session.surface_key(key.surface.open)? != key.surface {
+            return None;
+        }
+        let previous = self.0.get();
+        if let Some(layout) = previous
+            && layout.key == key
+        {
+            return Some(layout);
+        }
+        // Views validates the 8 KiB bound and owns scalar-safe row breaks.
+        // Count the borrowed rows without formatting or shaping their contents.
+        let count = |columns| {
+            let rows = session.byte_rows(key.surface.open, key.surface, columns, 0..usize::MAX)?;
+            Some((rows.len(), rows.last()?.offset))
+        };
+        let mut columns = 8;
+        let mut dimensions = None;
+        if key.pane > px(COMPACT_WIDTH) {
+            let sample = measure(HEX_SAMPLE);
+            let advances = HEX_SAMPLE
+                .bytes()
+                .enumerate()
+                .filter(|(_, b)| *b != b' ')
+                .map(|(i, _)| sample.x_for_index(i + 1) - sample.x_for_index(i));
+            if equal_hex_advances(advances) {
+                let (len, last) = count(16)?;
+                let gutter = measure(&last.to_string()).width + GAP;
+                columns = hex_columns(key.pane, sample.width + gutter);
+                if columns == 16 {
+                    dimensions = Some((len, gutter));
+                }
+            }
+        }
+        let (count, gutter) = match dimensions {
+            Some(pair) => pair,
+            None => {
+                let (len, last) = count(8)?;
+                (len, measure(&last.to_string()).width + GAP)
+            }
+        };
+        // Resizing within the same column layout keeps all known reach.
+        let width = previous
+            .filter(|old| {
+                old.key.surface == key.surface
+                    && old.key.scale == key.scale
+                    && old.columns == columns
+            })
+            .map_or(gutter, |old| old.width);
+        let layout = Layout {
+            key,
+            columns,
+            count,
+            gutter,
+            width,
+        };
+        self.0.set(Some(layout));
+        Some(layout)
+    }
+
+    fn grow(&self, key: LayoutKey, width: Pixels) -> bool {
+        let Some(mut layout) = self.0.get() else {
+            return false;
+        };
+        if layout.key != key || width <= layout.width {
+            return false;
+        }
+        layout.width = width;
+        self.0.set(Some(layout));
+        true
+    }
+
+    pub(super) fn page(
+        &self,
+        session: &Inspection,
+        surface: SurfaceKey,
         view: &InspectionView<'_>,
         mixed: bool,
-        width: Pixels,
-        p: Palette,
+        pane: Pixels,
         window: &Window,
-    ) -> Option<Self> {
-        let measure = |text: &str| shape(text, px(BODY_SIZE), p.ink, window);
-        let sample = measure(HEX_SAMPLE);
-        let advances = HEX_SAMPLE
-            .bytes()
-            .enumerate()
-            .filter(|(_, b)| *b != b' ')
-            .map(|(i, _)| sample.x_for_index(i + 1) - sample.x_for_index(i));
-        // The reader validates the complete 8 KiB page before returning a row.
-        let read = |columns| session.byte_rows(key.open, key, columns, 0..usize::MAX);
-        let mut rows = read(16)?;
-        let last = rows.last()?.offset;
-        let wide = sample.width + GAP + measure(&last.to_string()).width;
-        if hex_columns(width, wide) == 8 || !equal_hex_advances(advances) {
-            rows = read(8)?;
+    ) -> Option<Page> {
+        let key = LayoutKey {
+            surface,
+            pane,
+            scale: window.scale_factor(),
+        };
+        let layout = self.layout(session, key, |text| shape(text, px(BODY_SIZE), 0, window))?;
+        Some(Page {
+            ticket: session.page_id(),
+            text: view.text_label,
+            raw: mixed.then_some(view.raw_label),
+            layout,
+            prepared: Rc::default(),
+        })
+    }
+}
+
+pub(crate) struct Page {
+    ticket: u64,
+    text: &'static str,
+    raw: Option<&'static str>,
+    layout: Layout,
+    prepared: Rc<RefCell<Option<Prepared>>>,
+}
+
+struct Prepared {
+    grew: bool,
+    frame: Frame,
+    visible: Range<usize>,
+    start: usize,
+    rows: Vec<Row>,
+}
+
+impl Prepared {
+    fn row(&self, index: usize) -> &Row {
+        &self.rows[index - self.start]
+    }
+}
+
+fn request(visible: Range<usize>, count: usize) -> Range<usize> {
+    if visible.is_empty() {
+        return visible;
+    }
+    visible.start.saturating_sub(1)..(visible.end + 1).min(count)
+}
+
+impl Page {
+    fn prepare(
+        &self,
+        sessions: &WindowSessions,
+        metrics: &ByteMetrics,
+        mut frame: Frame,
+        scale: f32,
+        measure: impl Fn(&str) -> Arc<LineLayout>,
+    ) -> Option<Prepared> {
+        let Layout {
+            key,
+            columns,
+            count,
+            gutter,
+            width,
+        } = self.layout;
+        let Screen::Inspection(session) = sessions.active()? else {
+            return None;
+        };
+        let open = sessions.active_id()?;
+        if metrics.0.get()?.key != key || key.scale != scale {
+            return None;
         }
-        let rows: Rc<[Row]> = rows
+        let visible = frame.visible(count);
+        let range = request(visible.clone(), count);
+        let start = range.start;
+        let rows = session.byte_rows(open, key.surface, columns, range)?;
+        let mut widest = width;
+        let rows = rows
             .into_iter()
             .map(|ByteRow { offset, runs }| {
-                let body = format_runs(&runs, view.text_label, mixed.then_some(view.raw_label));
+                let body = format_runs(&runs, self.text, self.raw);
+                let line = measure(&body);
+                widest = widest.max(gutter + line.width);
                 Row {
                     offset,
                     number: measure(&offset.to_string()),
-                    line: measure(&body),
+                    line,
                     body,
                 }
             })
             .collect();
-        let gutter = rows.iter().map(|row| row.number.width).max()? + GAP;
-        let width = gutter + rows.iter().map(|row| row.line.width).max()?;
-        Some(Self {
-            ticket: session.page_id(),
-            frame: Rc::default(),
+        let grew = metrics.grow(key, widest);
+        if grew {
+            frame.canvas.size.width = frame.canvas.size.width.max(widest);
+        }
+        Some(Prepared {
+            frame,
+            visible,
+            start,
             rows,
-            gutter,
-            width,
+            grew,
         })
     }
 
-    pub(super) fn canvas(self, p: Palette, scroll: &ScrollHandle) -> impl IntoElement + use<> {
+    pub(super) fn canvas(
+        self,
+        p: Palette,
+        scroll: &ScrollHandle,
+        host: Entity<Host>,
+    ) -> impl IntoElement + use<> {
         let scroll = scroll.clone();
-        let height = HEIGHT * self.rows.len() as f32;
-        let frame = self.frame;
+        let Layout {
+            count,
+            width,
+            gutter,
+            ..
+        } = self.layout;
+        let prepared = self.prepared.clone();
         canvas(
-            move |bounds, window, _| {
-                // GPUI snaps the accumulated translation on both axes before
-                // prepainting this canvas. The handle still has the layout
-                // before scrolling (child zero is the heading).
+            move |bounds, window, cx| {
+                // Use GPUI's snapped translation and the unscrolled gutter.
                 let layout = scroll.bounds_for_item(1).expect("tracked byte canvas");
-                let geometry = Frame::new(layout, bounds, window.content_mask().bounds);
-                frame.set(Some(geometry));
-                geometry
+                let frame = Frame::new(layout, bounds, window.content_mask().bounds);
+                let host = host.read(cx);
+                let page = self.prepare(
+                    &host.sessions,
+                    &host.tabs.byte_metrics,
+                    frame,
+                    window.scale_factor(),
+                    |text| shape(text, px(BODY_SIZE), p.ink, window),
+                );
+                // Paint the wider row now. Only the scroll limit needs
+                // another layout, and only on a strict increase.
+                if page.as_ref().is_some_and(|page| page.grew) {
+                    window.request_animation_frame();
+                }
+                *self.prepared.borrow_mut() = page;
             },
-            move |_, frame, window, cx| {
-                let visible = frame.visible(self.rows.len());
+            move |_, (), window, cx| {
+                let prepared = prepared.borrow();
+                let Some(page) = prepared.as_ref() else {
+                    return;
+                };
+                let frame = page.frame;
                 let fade = ButtonFade::current(window);
-                let edge = frame.left + self.gutter;
-                for i in visible.clone() {
-                    let number = &self.rows[i].number;
+                let edge = frame.left + gutter;
+                for i in page.visible.clone() {
+                    let number = &page.row(i).number;
                     let origin = point(edge - GAP - number.width, frame.top(i));
                     paint_line(number, origin, HEIGHT, p.quiet, fade, window, cx)
                         .expect("paint offset");
                 }
-                // Only the body moves horizontally. Keep ink out of the gutter.
                 let clip = frame.clip;
                 let mask = ContentMask {
                     bounds: Bounds::from_corners(
@@ -168,17 +354,17 @@ impl Page {
                     ),
                 };
                 window.with_content_mask(Some(mask), |window| {
-                    for i in visible {
-                        let origin = point(frame.canvas.left() + self.gutter, frame.top(i));
-                        paint_line(&self.rows[i].line, origin, HEIGHT, p.ink, fade, window, cx)
+                    for i in page.visible.clone() {
+                        let origin = point(frame.canvas.left() + gutter, frame.top(i));
+                        paint_line(&page.row(i).line, origin, HEIGHT, p.ink, fade, window, cx)
                             .expect("paint byte row");
                     }
                 });
             },
         )
         .flex_none()
-        .w(self.width)
-        .h(height)
+        .w(width)
+        .h(HEIGHT * count as f32)
     }
 
     pub(super) fn document(
@@ -188,16 +374,18 @@ impl Page {
         scale: f32,
     ) -> Stateful<Div> {
         let ticket = self.ticket;
-        let rows = self.rows.clone();
-        let frame = self.frame.clone();
+        let prepared = self.prepared.clone();
         listing
             .role(Role::Document)
             .a11y_synthetic_children(move |builder| {
                 viewport::report_beside_dock(builder.parent_node(), leading, scale);
-                let Some(frame) = frame.get() else { return };
-                for i in frame.visible(rows.len()) {
-                    let bounds = frame.row_bounds(i);
-                    let row = &rows[i];
+                let prepared = prepared.borrow();
+                let Some(page) = prepared.as_ref() else {
+                    return;
+                };
+                for i in page.visible.clone() {
+                    let bounds = page.frame.row_bounds(i);
+                    let row = page.row(i);
                     let id = builder.synthetic_node_id((ticket, row.offset));
                     builder.push_child(id, accessible_row(row.offset, &row.body, bounds, scale));
                 }
@@ -418,3 +606,6 @@ fn snapped_canvas_keeps_the_gutter_fixed_and_excludes_rows_touching_the_edge() {
         assert_eq!((bounds.y0, bounds.y1), (0., f64::from(24. * scale)));
     }
 }
+
+#[cfg(test)]
+mod metrics_tests;

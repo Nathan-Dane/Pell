@@ -1,5 +1,6 @@
 //! The scrolling content plane and its stationary controls.
 mod bytes;
+pub(super) use bytes::ByteMetrics;
 pub(super) mod line;
 
 use super::{Host, Palette, Screen, inspection::LISTING, surfaces, viewport};
@@ -55,7 +56,6 @@ impl Host {
         &self,
         session: &Inspection,
         view: &InspectionView<'a>,
-        p: Palette,
         window: &Window,
     ) -> Listing<'a> {
         match view.spans {
@@ -70,7 +70,9 @@ impl Host {
                 };
                 let width = px(self.document_pane(window).width());
                 let page = active_key(&self.sessions).and_then(|key| {
-                    bytes::Page::measure(session, key, view, mixed, width, p, window)
+                    self.tabs
+                        .byte_metrics
+                        .page(session, key, view, mixed, width, window)
                 });
                 match page {
                     Some(page) => Listing::Bytes(label, page),
@@ -163,7 +165,7 @@ impl Host {
                     listing,
                     scroll
                         .child(heading(label))
-                        .child(page.canvas(p, &self.scroll)),
+                        .child(page.canvas(p, &self.scroll, cx.entity())),
                 )
             }
             Listing::Text(label, text) => {

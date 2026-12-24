@@ -16,12 +16,12 @@ use pell_design::{
     appearance::{ICON_SIZES, SurfaceRole},
     placement::{COMPACT_WIDTH, panels::Bounds, shell as header_layout, tabs::Fit},
 };
+#[cfg(test)]
+use pell_views::operations::{FileKind, PickerCompletion};
 use pell_views::{
     CloseStep,
     file_type::FileType,
-    operations::{
-        Continuation, FileCommand, FileCompletion, FileKind, FileMenu, OpenId, PickerCompletion,
-    },
+    operations::{Continuation, FileCommand, FileCompletion, FileMenu, OpenId},
     presentation::{
         CloseRequest, Content, Intent,
         files::{FileDetails, Opened, labels as text},
@@ -753,11 +753,9 @@ impl Host {
             );
         }
         if let Some(files) = self.files
-            && let source = self.sessions.file_source()
-            && let Some(picker) = self.file_lifecycle.start_picker(FileKind::Open, source)
-            && let Some(PickerCompletion::Job(job)) =
-                self.file_lifecycle
-                    .picked(picker, source, Ok::<_, ()>(Some(path)))
+            && let Some(job) = self
+                .file_lifecycle
+                .open_path(self.sessions.file_source(), path)
         {
             if let Some(panel) = &self.panel {
                 window.focus(&panel.focus, cx);

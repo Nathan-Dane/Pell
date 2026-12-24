@@ -59,6 +59,22 @@ mod tests {
 
     const NOTE: &str = "\u{feff}港\r\n🌱\re\u{301}\n";
 
+    #[test]
+    fn launch_window_failure_releases_a_queued_document_before_shutdown() -> io::Result<()> {
+        let folder = Folder::new("launch")?;
+        let path = folder.0.join("note.txt");
+        fs::write(&path, NOTE)?;
+        let resources = pell_actions::DocumentResources::start()?;
+        let (launch, read) = pell_ui::FileLaunch::prepare(path.clone());
+        std::thread::spawn(move || read(files()))
+            .join()
+            .expect("read");
+        drop(launch);
+        resources.shutdown()?;
+        assert_eq!(fs::read(path)?, NOTE.as_bytes());
+        pell_actions::DocumentResources::start()?.shutdown()
+    }
+
     fn edit(p: &mut Presenter, command: SourceCommand) {
         p.source_command(&p.source_input().expect("source"), command)
             .expect("edit");

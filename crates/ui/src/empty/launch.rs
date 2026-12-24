@@ -6,10 +6,7 @@ use pell_views::{
     presentation::{CloseRequest, files::labels},
     window::opening_title,
 };
-use std::{
-    path::PathBuf,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 const STATUS: Duration = Duration::from_millis(150);
 const CANCEL: Duration = Duration::from_millis(500);
@@ -167,16 +164,34 @@ impl LaunchKeys {
 impl Host {
     pub(crate) fn launch_file(
         &mut self,
-        path: PathBuf,
+        pending: crate::launch::Pending,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let started = Instant::now();
+        let crate::launch::Pending {
+            path,
+            started,
+            flow,
+            delivery,
+        } = pending;
         let name = CloseRequest::native_label(path.file_name().unwrap_or(path.as_os_str()));
-        self.start_open(path, window, cx);
-        if !self.sessions.opening() {
-            return;
-        }
+        self.file_lifecycle = flow;
+        let generation = self.file_lifecycle.generation();
+        // Cancel retires the request, but the worker still owes its slot.
+        // Only closing the window can drop the receiver early.
+        self.launch_delivery = Some(cx.spawn_in(window, async move |host, cx| {
+            let reply = delivery.receive().await;
+            let _ = host.update_in(cx, |host, window, cx| {
+                let files = host.files.expect("desktop launch");
+                if let Some(reply) = reply {
+                    host.open_result(reply, files, window, cx);
+                } else {
+                    let result = host.sessions.fail_open(generation, path);
+                    host.apply_open(generation, result, files, window, cx);
+                }
+                host.refresh_tab_list(window, cx);
+            });
+        }));
         // The deadlines only request a frame. A late frame goes straight to
         // the current phase, and mounting a document drops both timers.
         let wake = [STATUS, CANCEL].map(|deadline| {
@@ -189,7 +204,7 @@ impl Host {
             })
         });
         self.opening = Some(Opening {
-            generation: self.file_lifecycle.generation(),
+            generation,
             handoff: Handoff::new(cx.compositor_name()),
             name,
             started,
@@ -491,13 +506,15 @@ mod tests {
 
     #[test]
     fn launch_only_mounts_an_editor_without_a_file() {
-        let (_, sessions) = crate::desktop_start(true);
+        let (launch, _read) = crate::FileLaunch::prepare("note".into());
+        let (_, sessions, _) = crate::desktop_start(Some(launch));
+        assert!(sessions.opening());
         assert!(sessions.active().is_none());
         assert!(matches!(
             sessions.file_source(),
             pell_views::operations::FileSource::Empty
         ));
-        let (_, mut sessions) = crate::desktop_start(false);
+        let (_, mut sessions, _) = crate::desktop_start(None);
         let Some(crate::Screen::Example(note)) = sessions.active_mut() else {
             panic!("expected a starter note");
         };

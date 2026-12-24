@@ -153,6 +153,14 @@ impl WindowSessions {
         })
     }
 
+    /// The worker stopped without a reply, including a failed thread start.
+    pub fn fail_open(&mut self, generation: u64, path: std::path::PathBuf) -> OpenResult {
+        match self.workspace.resolve_open(generation, false) {
+            Some(_) => OpenResult::Failed(path, FileError::Read),
+            None => OpenResult::Ignore,
+        }
+    }
+
     pub fn finish_open(&mut self, reply: OpenReply) -> OpenResult {
         let targets = self.targets();
         let OpenReply {
@@ -213,6 +221,19 @@ impl OpenWork {
 }
 
 impl FileLifecycle {
+    /// A supplied path goes through the same checks as a picker selection.
+    pub fn open_path(
+        &mut self,
+        source: super::FileSource<'_>,
+        path: std::path::PathBuf,
+    ) -> Option<FileJob> {
+        let picker = self.start_picker(FileKind::Open, source)?;
+        match self.picked(picker, source, Ok::<_, ()>(Some(path)))? {
+            super::PickerCompletion::Job(job) => Some(job),
+            _ => None,
+        }
+    }
+
     fn working_on(&self, job: &FileJob, expected: FileKind) -> bool {
         self.generation == job.id
             && matches!(&self.phase, FilePhase::Working { kind, path } if *kind == expected && path == job.path())

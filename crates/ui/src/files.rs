@@ -1037,6 +1037,17 @@ impl Host {
         }
         let generation = reply.generation();
         let result = self.sessions.finish_open(reply);
+        self.apply_open(generation, result, files, window, cx);
+    }
+
+    pub(super) fn apply_open(
+        &mut self,
+        generation: u64,
+        result: OpenResult,
+        files: pell_views::presentation::files::Files,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         cx.notify();
         // Automatic activation must not clear a sibling Open's failure.
         let notice = self.file_notice.take();

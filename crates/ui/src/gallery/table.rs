@@ -58,6 +58,20 @@ fn sample(preset: TablePreset) -> GridState<'static> {
     grid
 }
 
+// The field consumes Escape and Enter before the table's key handler can
+// restore keyboard cues. Only its committed dismissal events return focus.
+fn dismiss_filter(
+    event: &field::Event,
+    open: Option<TableTool>,
+    tab_navigation: &mut bool,
+) -> bool {
+    if open == Some(Filter) && matches!(event, field::Event::Escape | field::Event::Submit(_)) {
+        *tab_navigation = true;
+        return true;
+    }
+    false
+}
+
 impl Scene {
     pub(crate) fn new(preset: TablePreset, window: &mut Window, cx: &mut Context<Host>) -> Self {
         let grid = sample(preset);
@@ -70,17 +84,13 @@ impl Scene {
         });
         cx.subscribe_in(&input, window, |host, _, event, window, cx| {
             let Some(scene) = &mut host.table else { return };
-            match event {
-                field::Event::Change(value) => {
-                    scene.choices.contains.clone_from(value);
-                    scene.submit(cx);
-                    cx.notify();
-                }
-                field::Event::Escape | field::Event::Submit(_) if scene.open == Some(Filter) => {
-                    scene.close(window, cx);
-                    cx.notify();
-                }
-                _ => {}
+            if let field::Event::Change(value) = event {
+                scene.choices.contains.clone_from(value);
+                scene.submit(cx);
+                cx.notify();
+            } else if dismiss_filter(event, scene.open, &mut host.tab_navigation) {
+                scene.close(window, cx);
+                cx.notify();
             }
         })
         .detach();
@@ -268,6 +278,21 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pointer_opened_filter_restores_keyboard_cues_on_escape_and_enter() {
+        for event in [field::Event::Escape, field::Event::Submit("Clay".into())] {
+            let mut keyboard = false;
+            assert!(!dismiss_filter(&event, Some(Sort), &mut keyboard));
+            assert!(!keyboard);
+            assert!(dismiss_filter(&event, Some(Filter), &mut keyboard));
+            assert!(keyboard);
+        }
+        let mut keyboard = false;
+        let edit = field::Event::Change("Clay".into());
+        assert!(!dismiss_filter(&edit, Some(Filter), &mut keyboard));
+        assert!(!keyboard);
+    }
 
     #[test]
     fn selection_starts_at_the_first_cell_and_only_grid_keys_move_it() {

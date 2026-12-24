@@ -35,6 +35,12 @@ local file URLs only. A missing file leaves a message and the others still
 open. Requests wait during Save or a close question and when eight reads
 are busy. If a queue fills at 1,024 waiting paths, try smaller groups.
 
+If your desktop lists Pell under **Open With**, choose it for local
+`.txt`, `.csv` or `.tsv` files. Double-click follows your desktop's default.
+The [local staging script](../CONTRIBUTING.md#stage-a-local-desktop-package)
+does not set that default or add menu entries itself. The desktop may group
+other plain text files with these types or launch each file separately.
+
 When you start with a file, its name appears in the window title. The
 window stays blank until the file arrives. Pell ignores typing and paste during that wait.
 After a short delay, **Opening…** appears. Once **Cancel** appears, click it

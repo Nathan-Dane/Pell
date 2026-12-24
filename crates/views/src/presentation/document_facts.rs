@@ -35,7 +35,7 @@ impl Presenter {
     /// save state and how writing works.
     pub fn document_facts(&self) -> Option<Vec<FactGroup>> {
         let metrics = self.status_metrics()?;
-        let [format, encoding, size, limit, _] = self.file_facts()?;
+        let [format, encoding, size, limit, _] = self.source_facts(false)?;
         let mut document = counts(["document-words", "document-characters"], metrics.document);
         document.extend(
             reading_minutes(metrics.document.words).map(|minutes| FileFact {

@@ -306,7 +306,7 @@ appears here too. A file that changed or went missing opens the comparison inste
 
 | Detail | What it reports |
 | --- | --- |
-| Format | Plain text for anything you can edit. A CSV or TSV hint comes from the extension only. After Save As with a different extension, close the tab and open the file again to refresh the hint. |
+| Format | New notes and safe `.txt` files show Plain text. Other safe text files show Unknown file type unless the name suggests CSV or TSV. Those hints come from the final extension only. All open in Source. Save As updates the format when the save succeeds. |
 | Encoding | UTF-8, and whether the text starts with a BOM. Shows Not determined unless the whole file was read as text. |
 | Size | UTF-8 bytes in the open text, including any BOM and unsaved edits. A read-only file shows More than until you reach its last page. |
 | Edit limit | The most bytes the editor accepts. |

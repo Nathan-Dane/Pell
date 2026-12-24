@@ -6,6 +6,7 @@ use crate::presentation::{
         WriteLease, labels,
     },
 };
+use crate::surface::Builtin;
 use crate::tool::Tool;
 use std::{
     io::ErrorKind,
@@ -298,6 +299,7 @@ pub struct FileJob {
 }
 
 pub struct FileDelivery {
+    formats: &'static [Builtin],
     id: u64,
     path: PathBuf,
     result: Completed,
@@ -450,6 +452,7 @@ impl WriteResult {
 
 /// Single-use proof of the bytes saved for a captured session and baseline.
 pub struct CreateReceipt {
+    formats: &'static [Builtin],
     draft: Draft,
     path: PathBuf,
     version: Option<DiskVersion>,
@@ -464,7 +467,7 @@ impl CreateReceipt {
     }
 
     fn record_for_decision(self, presenter: &mut Presenter, exact: bool) -> bool {
-        presenter.record_save(self.draft, self.path, self.version, exact)
+        presenter.record_save(self.draft, self.path, self.version, self.formats, exact)
     }
 }
 
@@ -620,6 +623,7 @@ fn canceled_save_as_picker_errors_and_open_never_capture_a_draft() {
     }
 
     let files = Files {
+        formats: &[],
         inspect: |_| Inspection::new(|_| Err(ReadError::Failed)),
         checked: pell_actions::files::CheckedFiles::CreateOnly(|_, _| unreachable!()),
     };
@@ -660,6 +664,7 @@ fn composition_started_after_picker_creation_blocks_save_as_and_open_delivery() 
         .expect("current picker")
         .expect("open job")
         .execute(Files {
+            formats: &[],
             inspect: |_| Inspection::new(|_| Err(ReadError::Failed)),
             checked: pell_actions::files::CheckedFiles::CreateOnly(|_, _| unreachable!()),
         });
@@ -686,6 +691,7 @@ fn checked_writes_only_materialize_the_draft_for_review() {
     p.insert_source(&p.source_input().expect("source"), None, "draft")
         .expect("insert");
     let mut files = Files {
+        formats: &[],
         inspect: |_| unreachable!(),
         checked: CheckedFiles::Fixture(pell_actions::files::Fixture {
             same_object: |_, _| Ok(false),
@@ -782,6 +788,7 @@ fn receipt_for_an_unread_draft_cannot_bind_a_destination() {
     for version in [None, Some(DiskVersion::fixture(String::new(), 0))] {
         let draft = p.draft().expect("draft");
         let receipt = CreateReceipt {
+            formats: &[],
             _lease: draft.try_write().expect("available gate"),
             draft,
             path: "unwritten".into(),
@@ -799,6 +806,7 @@ fn review_text_and_a_different_capture_cannot_prove_a_checked_write() {
     assert_eq!(draft.text(), "");
     assert!(draft.verify_write(&DiskVersion::fixture(String::new(), 0)));
     let receipt = CreateReceipt {
+        formats: &[],
         _lease: draft.try_write().expect("available gate"),
         draft,
         path: "unwritten".into(),
@@ -915,6 +923,7 @@ impl FileJob {
             }
         };
         FileDelivery {
+            formats: files.formats,
             id: self.id,
             path: self.path,
             result,
@@ -1083,6 +1092,7 @@ impl FileDelivery {
             Completed::Write(job, result, lease) => match result {
                 WriteResult::Saved(version) if current.owns(&job.draft) => Ok(
                     DeliveryOutcome::Finished(FileOutcome::Written(CreateReceipt {
+                        formats: self.formats,
                         draft: job.draft,
                         path: self.path,
                         version,

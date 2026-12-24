@@ -2583,10 +2583,7 @@ mod tests {
 
     #[test]
     fn a_retained_tab_hint_follows_edits_save_as_and_close() {
-        use pell_views::{
-            operations::FileLifecycle,
-            presentation::{Inspection, files::Files},
-        };
+        use pell_views::{operations::FileLifecycle, presentation::files::Files};
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("clock")
@@ -2627,7 +2624,7 @@ mod tests {
         let Ok(work) = sessions.start_write(&mut flow, job) else {
             panic!("write")
         };
-        let delivery = work.execute(Files::native(Inspection::from_path));
+        let delivery = work.execute(Files::native(&[]));
         let settled = sessions.deliver_write(&mut flow, delivery);
         assert!(matches!(settled, Some((owner, FileCompletion::Saved)) if owner == id));
 

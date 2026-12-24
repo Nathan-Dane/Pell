@@ -140,6 +140,7 @@ pub(super) mod status {
 
 pub(super) mod facts {
     pub const FORMAT: &str = "Format";
+    pub const UNKNOWN_TYPE: &str = "Unknown file type";
     pub const ENCODING: &str = "Encoding";
     pub const SIZE: &str = "Size";
     pub const LIMIT: &str = "Edit limit";

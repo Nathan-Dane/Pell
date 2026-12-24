@@ -573,6 +573,11 @@ you test states such as replacement confirmation without risking a document.
   [Navigation](../crates/design/src/table/navigation.rs) moves through display
   rows. The renderer maps them to [file records](../crates/views/src/surface/table/order.rs)
   for selection and caches column widths by index and font.
+  The [toolbar](../crates/ui/src/content/table/tools.rs) uses
+  [placement](../crates/design/src/table/tools.rs) and
+  [read-only choices](../crates/views/src/presentation/table_tools.rs).
+  [Gallery interaction](../crates/ui/src/gallery/table/interaction.rs)
+  routes focus and delivers background sort and filter results to the pane.
   Run `cargo test --locked -p pell-ui --lib content::table` and
   `cargo test --locked -p pell-ui --lib gallery::table`.
 - Follow [gallery startup](../apps/gallery/src/main.rs) to

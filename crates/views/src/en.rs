@@ -517,6 +517,45 @@ pub(crate) mod table_tools {
     use crate::surface::table::Direction;
 
     pub const GROUP: &str = "Table tools";
+    pub const PIN: &str = "Pin first columns";
+    pub const COLUMNS: &str = "Columns to pin";
+    pub const NONE: &str = "None";
+    pub const SORT_BY: &str = "Sort by column";
+    pub const FILTER_BY: &str = "Filter by column";
+    pub const ORDER: &str = "Order";
+    pub const ORDERS: [&str; 3] = ["File order", "Ascending", "Descending"];
+    pub const CONTAINS: &str = "Contains";
+    pub const HINT: &str = "Contains…";
+    pub const CLEAR: &str = "Clear";
+    pub const CSV: &str = "CSV";
+
+    pub fn first(count: usize) -> String {
+        if count == 0 {
+            NONE.into()
+        } else {
+            format!("First {count}")
+        }
+    }
+
+    pub fn pin_note(names: &[String], count: usize) -> String {
+        if count == 0 {
+            return "Pinned columns stay in view as you scroll sideways.".into();
+        }
+        let mut text = names.join(", ");
+        if count > names.len() {
+            text.push_str(&format!(" and {} more", count - names.len()));
+        }
+        let verb = if count == 1 { "stays" } else { "stay" };
+        format!("{text} {verb} in view as you scroll.")
+    }
+
+    pub fn found(rows: usize, total: usize, filtered: bool) -> String {
+        if filtered {
+            format!("{rows} of {total} rows")
+        } else {
+            format!("{total} rows")
+        }
+    }
     pub const HEADER: &str = "First row as header";
     pub const COMPACT: &str = "Compact spacing";
     pub const SORT: &str = "Sort";
@@ -525,7 +564,7 @@ pub(crate) mod table_tools {
 
     pub fn pins(count: usize) -> String {
         match count {
-            0 => "Pin first columns".into(),
+            0 => PIN.into(),
             1 => "Pinned first column".into(),
             _ => format!("Pinned first {count} columns"),
         }

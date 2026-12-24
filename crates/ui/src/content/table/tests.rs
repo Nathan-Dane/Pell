@@ -77,6 +77,12 @@ fn moving_cells_clip_at_the_pin_and_body_edges() {
             pins: 1,
         },
         scale: 1.,
+        usable: Bounds {
+            left: 0.,
+            top: 0.,
+            right: 400.,
+            bottom: 280.,
+        },
     };
     let layout = frame.layout(
         &columns,
@@ -122,6 +128,12 @@ fn scrolling_renderer(grid: &GridState<'_>) -> Renderer {
             pins: 0,
         },
         scale: 1.,
+        usable: Bounds {
+            left: 0.,
+            top: 0.,
+            right: 400.,
+            bottom: 280.,
+        },
     };
     let columns =
         Automatic::new(&vec![100.; grid.index().columns()], None).expect("positive widths");
@@ -137,6 +149,7 @@ fn scrolling_renderer(grid: &GridState<'_>) -> Renderer {
             geometry: frame,
             position: grid.position,
             row_height,
+            pins: (0, 0),
         }),
     }
 }
@@ -180,6 +193,12 @@ fn fitted_heading_keeps_its_margin_when_the_grip_is_clipped() {
             pins: 1,
         },
         scale: 1.,
+        usable: Bounds {
+            left: 0.,
+            top: 0.,
+            right: 392.,
+            bottom: 800.,
+        },
     };
     let layout = frame.layout(&columns, Scroll::default());
     assert_eq!(layout.gutter(), 0.0..76.);
@@ -246,6 +265,12 @@ fn selection_uses_projected_rows_and_reveals_cells_across_pins() {
             pins: 1,
         },
         scale: 1.,
+        usable: Bounds {
+            left: 0.,
+            top: 0.,
+            right: 400.,
+            bottom: 190.,
+        },
     };
     let mut renderer = Renderer {
         widths: Some(widths),
@@ -254,6 +279,7 @@ fn selection_uses_projected_rows_and_reveals_cells_across_pins() {
             geometry: frame,
             position: grid.position,
             row_height: 32.,
+            pins: (1, 1),
         }),
     };
     assert!(!renderer.pick(&mut grid, key, 10., 40.));
@@ -308,5 +334,37 @@ fn clicks_wait_for_redraw_while_wheel_deltas_accumulate_on_each_axis() {
         redraw(&mut renderer, &grid);
         assert!(renderer.pick(&mut grid, key, 80., 40.));
         assert_eq!(grid.selected, Some(target));
+    }
+}
+
+#[test]
+fn toolbar_clearance_and_projection_keep_fitted_columns_stable() {
+    let columns = Automatic::new(&[78., 72., 64.], Some(11)).expect("whole sample");
+    for width in [631., 630., 430.] {
+        let tools = pell_design::table::tools::layout(width, 700., 0., [80., 36., 24.])
+            .expect("toolbar fits");
+        for compact in [false, true] {
+            let mut frame = Frame {
+                view: Viewport {
+                    width,
+                    height: 700.,
+                    records: 11,
+                    compact,
+                    header: false,
+                    pins: 1,
+                },
+                usable: tools.usable,
+                scale: 2.,
+            };
+            let full = frame.layout(&columns, Scroll::default());
+            assert!(full.is_fitted());
+            assert!(full.row(10).expect("last record visible").end <= tools.bar.top);
+            frame.view.header = true;
+            frame.view.records = 5;
+            let filtered = frame.layout(&columns, Scroll::default());
+            assert_eq!(filtered.column(2), full.column(2));
+            assert_eq!(filtered.row_height(), full.row_height());
+            assert_eq!(filtered.columns()[0], 0..1);
+        }
     }
 }

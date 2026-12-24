@@ -501,6 +501,20 @@ an edge, or with Home or End to reach the first or last cell in the table.
 Check that moving back toward the pinned column reveals the selected cell
 clear of the fade when space allows.
 
+Try both `--table` and `--table --large` in light and dark. Resize through
+631, 630 and 430 points. Check the smaller buttons, status, hints and panels.
+Tab from the grid through the five available tools. Open a panel with Space,
+use arrows to change a choice and press Escape to return to its button.
+Click outside to dismiss. Scrolling over a panel should leave the grid still.
+Undo, Redo, Save and Save As stay unavailable.
+
+Toggle the header and compact spacing. Pin columns, narrow the window and
+widen it again to restore the requested count. In the small sample, sort by
+Count and filter Pot by Clay. Check that the fitted columns stay in place.
+Turn off the header and enter a value that matches nothing. Clear the filter
+and check that the selection returns in the same column. Try composing text
+in the field and verify that its arrow keys leave the grid alone.
+
 The Controls page ends with the Markdown icons at every size, at three weights and
 on four backgrounds. They are only there to look at.
 

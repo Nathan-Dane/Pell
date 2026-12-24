@@ -3,6 +3,9 @@
 //! The caller owns ordering, drag permissions and the mapping to source records.
 use std::ops::Range;
 
+mod navigation;
+pub use navigation::{Cell, Movement};
+
 pub const GUTTER: f32 = 54.;
 const STRIP: f32 = 24.;
 const MIN_SCROLLING: f32 = 110.;
@@ -59,6 +62,17 @@ fn placed(edge: f64, shift: f32) -> f32 {
     GUTTER + (edge - f64::from(shift)) as f32
 }
 
+// Work back from an exclusive end in local units. Never convert an
+// absolute record index into a floating-point pixel position.
+fn bottom_scroll(end: usize, base: usize, body: f32, row_height: f32) -> (usize, f32) {
+    let visible = (body - BOTTOM_CLEARANCE).max(row_height);
+    let needed = (visible / row_height).ceil() as usize;
+    if needed > end - base {
+        return (base, 0.);
+    }
+    (end - needed, (needed as f32 * row_height - visible).max(0.))
+}
+
 impl Columns {
     /// Unzoomed measurements must be positive and finite, as must zoom.
     pub fn new(widths: &[f32], zoom: f32) -> Option<Self> {
@@ -103,16 +117,7 @@ impl Columns {
             first..first
         };
 
-        // Work back from the end in local units. Never convert an absolute
-        // record index into a floating-point pixel position.
-        let visible = (body - BOTTOM_CLEARANCE).max(row_height);
-        let needed = (visible / row_height).ceil() as usize;
-        let last = view.records.saturating_sub(needed).max(base);
-        let limit = if needed > view.records - base {
-            0.
-        } else {
-            (needed as f32 * row_height - visible).max(0.)
-        };
+        let (last, limit) = bottom_scroll(view.records, base, body, row_height);
         // A placed edge can round to an exact pixel (5 * 35.2 becomes
         // 176). Snap that pixel to the edge before splitting the row count.
         let offset = if scroll.offset.is_finite() {

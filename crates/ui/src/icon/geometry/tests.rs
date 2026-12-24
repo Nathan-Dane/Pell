@@ -284,6 +284,24 @@ fn icons_differ_and_change_evenly_with_weight() {
     }
 }
 
+#[test]
+fn table_tools_keep_their_open_cells_and_separate_marks() {
+    for (icon, expected) in [
+        (Icon::HeaderRow, (1, 2)),
+        (Icon::PinColumns, (1, 2)),
+        (Icon::CompactSpacing, (4, 0)),
+        (Icon::SortRows, (2, 0)),
+        (Icon::SortAscending, (4, 0)),
+        (Icon::SortDescending, (4, 0)),
+        (Icon::Filter, (1, 1)),
+    ] {
+        for size in IconSize::ALL {
+            let painted = Coverage::of(icon, size, 600., 0.);
+            assert_eq!(painted.parts_and_holes(), expected, "{icon:?} {size:?}");
+        }
+    }
+}
+
 /// Lines get heavier while every gap stays open, with some to spare.
 #[test]
 fn gaps_stay_open_at_every_weight() {

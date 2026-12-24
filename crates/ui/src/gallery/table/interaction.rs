@@ -153,7 +153,13 @@ impl Scene {
         self.focus(next, window, cx);
     }
 
-    fn tab(&mut self, grid: &FocusHandle, back: bool, window: &mut Window, cx: &mut Context<Host>) {
+    fn tab(
+        &mut self,
+        grid_focus: &FocusHandle,
+        back: bool,
+        window: &mut Window,
+        cx: &mut Context<Host>,
+    ) {
         let current = self.focused(window);
         let mut stops = vec![None];
         let Some(view) = presentation(&self.sessions) else {
@@ -199,7 +205,7 @@ impl Scene {
         if let Some(target) = next {
             self.focus(target, window, cx)
         } else {
-            window.focus(grid, cx)
+            window.focus(grid_focus, cx)
         }
     }
 }

@@ -300,9 +300,11 @@ impl Host {
                 }
             }));
         let tools = placement.map(|placement| {
-            let (hint, tooltips) = scene
-                .moves
-                .hints(scene.open, focused.filter(|_| self.tab_navigation));
+            let (hint, tooltips) = scene.moves.hints(
+                scene.open,
+                focused.filter(|_| self.tab_navigation),
+                window.last_input_was_keyboard(),
+            );
             Toolbar {
                 grid: &live,
                 history: &history,

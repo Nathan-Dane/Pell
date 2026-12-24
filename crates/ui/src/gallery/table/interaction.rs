@@ -68,16 +68,19 @@ impl MoveGuard {
     }
 
     /// The button whose hint keyboard focus shows, and whether buttons offer
-    /// their tooltips. The focus hint comes first, so no button has both.
+    /// their tooltips. A tooltip stays hidden after keyboard input and the focus
+    /// hint needs it, so the two never show together.
     pub(super) fn hints(
         &self,
         open: Option<TableTool>,
         focus: Option<Target>,
+        keyboard_input: bool,
     ) -> (Option<Target>, bool) {
         let allowed = self.allows_hints(open);
-        let focus = focus
-            .filter(|target| allowed && matches!(target, Target::Tool(_) | Target::Command(_)));
-        (focus, allowed && focus.is_none())
+        let focus = focus.filter(|target| {
+            allowed && keyboard_input && matches!(target, Target::Tool(_) | Target::Command(_))
+        });
+        (focus, allowed)
     }
 }
 
@@ -399,7 +402,7 @@ mod tests {
         assert_eq!(moves.press(&mut sessions, key, &layout, 35., 72.), Some(1));
         assert!(!moves.allows_hints(None));
         let focus = Some(Target::Command(Tool::Undo));
-        assert_eq!(moves.hints(None, focus), (None, false));
+        assert_eq!(moves.hints(None, focus, true), (None, false));
         assert!(
             moves
                 .release(&mut sessions, &renderer, &mut Motion::default(), 72., true)
@@ -410,19 +413,24 @@ mod tests {
     }
 
     #[test]
-    fn panels_and_focus_hints_withdraw_tooltips() {
+    fn focus_hints_follow_the_last_input_and_panels_withdraw_all_hints() {
         let moves = MoveGuard::default();
-        let button = Some(Target::Tool(Sort));
-        // Withdrawing a tooltip also drops it while pending or showing.
-        for open in [Pins, Sort, Filter] {
-            assert_eq!(moves.hints(Some(open), None), (None, false));
-            assert_eq!(moves.hints(Some(open), button), (None, false));
+        for button in [Target::Tool(Header), Target::Command(Tool::Undo)] {
+            let focus = Some(button);
+            // Keyboard, then pointer, then keyboard again. Focus stays put.
+            assert_eq!(moves.hints(None, focus, true), (focus, true));
+            assert_eq!(moves.hints(None, focus, false), (None, true));
+            assert_eq!(moves.hints(None, focus, true), (focus, true));
         }
-        assert_eq!(moves.hints(None, button), (button, false));
-        let undo = Some(Target::Command(Tool::Undo));
-        assert_eq!(moves.hints(None, undo), (undo, false));
-        assert_eq!(moves.hints(None, Some(Target::Input)), (None, true));
-        assert_eq!(moves.hints(None, None), (None, true));
+        assert_eq!(moves.hints(None, Some(Target::Input), true), (None, true));
+        assert_eq!(moves.hints(None, None, false), (None, true));
+        // GPUI drops a pending or visible tooltip once its button stops offering one.
+        for open in [Pins, Sort, Filter] {
+            for keyboard in [true, false] {
+                let focus = Some(Target::Tool(open));
+                assert_eq!(moves.hints(Some(open), focus, keyboard), (None, false));
+            }
+        }
     }
 
     #[test]

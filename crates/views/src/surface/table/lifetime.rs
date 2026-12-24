@@ -125,7 +125,7 @@ impl Table {
             .field_range(&ready.bytes, self.dialect, record, column)
     }
 
-    pub(crate) fn remember_unmapped(&mut self, endpoints: (u64, u64)) {
+    pub(crate) fn remember_source(&mut self, endpoints: (u64, u64)) {
         self.state.source = Some(endpoints);
     }
 

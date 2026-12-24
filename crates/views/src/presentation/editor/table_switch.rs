@@ -56,8 +56,9 @@ impl Editor {
             source
                 .select(actions, Selection::caret(source.selection().head))
                 .expect("current caret");
-            table.remember_unmapped(file_selection(source.selection(), prefix));
         }
+        // Only a change from these generated endpoints transfers selection to Source.
+        table.remember_source(file_selection(source.selection(), prefix));
     }
 
     pub(in crate::presentation) fn follow_source(&mut self) {

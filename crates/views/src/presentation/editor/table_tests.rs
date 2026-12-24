@@ -781,7 +781,7 @@ fn table_switch_grid_history_keeps_selection_and_scroll_without_source() {
 }
 
 #[test]
-fn table_switch_clamps_grid_history_and_discards_the_old_decoded_offset() {
+fn table_switch_clamps_grid_history_and_recomputes_the_source_offset() {
     let _guard = TABLE_JOB_TEST.lock().expect("exclusive slots");
     let mut window = WindowSessions::new(opened().0);
     let id = window.active_id().expect("tab");
@@ -807,7 +807,7 @@ fn table_switch_clamps_grid_history_and_discards_the_old_decoded_offset() {
     let grid = presenter(&mut window).table(id).expect("shorter");
     assert_eq!(grid.selected, Some((4, 1)));
     assert_eq!(grid.position.record, 4);
-    assert_eq!(grid.decoded_offset, None);
+    assert_eq!(grid.decoded_offset, Some(1));
 }
 
 #[test]
@@ -924,4 +924,99 @@ fn table_switch_undo_recovers_a_backwards_selection_in_an_unfinished_record() {
     let restored = p.source_input().expect("source");
     assert_eq!(restored.text, input.text);
     assert_eq!(restored.selection(), backwards(end - 1));
+}
+
+#[test]
+fn table_switch_scroll_preserves_source_ownership_through_undo() {
+    let _guard = TABLE_JOB_TEST.lock().expect("exclusive slots");
+    for scroll in [false, true] {
+        let mut window = WindowSessions::new(opened().0);
+        let id = window.active_id().expect("tab");
+        let p = presenter(&mut window);
+        switch(p);
+        let row = "a,b\n";
+        for count in [510, 10] {
+            p.insert_source(
+                &p.source_capture().expect("source"),
+                Some(0..0),
+                &row.repeat(count),
+            )
+            .expect("paste rows");
+        }
+        let input = p.source_capture().expect("source");
+        let caret = |record: usize| {
+            Selection::caret(crate::presentation::Anchor {
+                byte: record * row.len() + 3,
+                ..input.selection().head
+            })
+        };
+        p.select_source(&input, caret(500)).expect("select after b");
+        switch(p);
+        rebuild(&mut window);
+        let p = presenter(&mut window);
+        let mut grid = p.table_mut(id).expect("extended");
+        assert_eq!(grid.selected, Some((500, 1)));
+        if scroll {
+            grid.set_position(Position {
+                record: 300,
+                offset: 2.5,
+                x: 42.0,
+            });
+        }
+        p.activate(p.present().undo.activation.expect("undo ten rows"));
+        rebuild(&mut window);
+        let p = presenter(&mut window);
+        let grid = p.table(id).expect("shorter");
+        assert_eq!(grid.selected, Some((490, 1)));
+        assert_eq!(grid.decoded_offset, Some(1));
+        switch(p);
+        assert_eq!(
+            p.source_capture().expect("restored").selection(),
+            caret(490)
+        );
+    }
+}
+
+#[test]
+fn table_switch_unchanged_source_visit_keeps_grid_ownership_on_either_side_of_delivery() {
+    let _guard = TABLE_JOB_TEST.lock().expect("exclusive slots");
+    for deliver_first in [false, true] {
+        let mut window = WindowSessions::new(opened().0);
+        let id = window.active_id().expect("tab");
+        let position = Position {
+            record: 1,
+            offset: 3.5,
+            x: 42.0,
+        };
+        presenter(&mut window)
+            .table_mut(id)
+            .expect("grid")
+            .set_position(position);
+        let moved = planned(&mut window, 2, 0);
+        assert_eq!(window.deliver_table_move(moved), Ok(true));
+        if deliver_first {
+            rebuild(&mut window);
+        }
+        let p = presenter(&mut window);
+        switch(p);
+        if deliver_first {
+            let input = p.source_input().expect("mapped");
+            assert_eq!(&input.text[input.selected()], "3");
+        }
+        switch(p);
+        if !deliver_first {
+            rebuild(&mut window);
+        }
+        let p = presenter(&mut window);
+        p.activate(p.present().undo.activation.expect("undo move"));
+        rebuild(&mut window);
+        let p = presenter(&mut window);
+        let grid = p.table(id).expect("restored");
+        assert_eq!(grid.selected, Some((0, 1)));
+        assert_eq!(grid.position, position);
+        assert_eq!(grid.decoded_offset, None);
+        switch(p);
+        let input = p.source_input().expect("mapped");
+        assert_eq!(&input.text[input.selected()], "b");
+    }
 }

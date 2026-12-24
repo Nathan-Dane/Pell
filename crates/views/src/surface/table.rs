@@ -397,10 +397,6 @@ impl<S: DerefMut<Target = TablePane>> GridState<'_, S> {
 
     /// Drag autoscroll changes only the viewport.
     pub fn set_position(&mut self, position: Position) {
-        if self.selected.is_some() && self.position != position {
-            // Preserve the grid viewport on subsequent history changes.
-            self.state.follow_source = false;
-        }
         self.state.cursor.position = position;
     }
 

@@ -740,3 +740,105 @@ fn table_switch_before_rebuild_only_overrides_a_move_for_new_source_endpoints() 
         }
     }
 }
+
+fn rebuild(window: &mut WindowSessions) {
+    let reply = work(window).execute();
+    assert_eq!(window.deliver_table(reply), Accepted::Visible);
+}
+
+#[test]
+fn table_switch_grid_history_keeps_selection_and_scroll_without_source() {
+    let _guard = TABLE_JOB_TEST.lock().expect("exclusive slots");
+    let mut window = WindowSessions::new(opened().0);
+    let id = window.active_id().expect("tab");
+    let position = Position {
+        record: 3,
+        offset: 2.5,
+        x: 100.0,
+    };
+    presenter(&mut window)
+        .table_mut(id)
+        .expect("table")
+        .set_position(position);
+    let moved = planned(&mut window, 2, 4);
+    assert_eq!(window.deliver_table_move(moved), Ok(true));
+    for step in 0..3 {
+        rebuild(&mut window);
+        let p = presenter(&mut window);
+        let grid = p.table(id).expect("rebuilt");
+        assert_eq!(grid.selected, Some((4, 1)));
+        assert_eq!(grid.position, position);
+        assert_eq!(grid.decoded_offset, None);
+        if step == 0 {
+            p.activate(p.present().undo.activation.expect("undo"));
+        } else if step == 1 {
+            let super::super::Content::Source { redo, .. } = p.present().content else {
+                unreachable!()
+            };
+            p.activate(redo.activation.expect("redo"));
+        }
+    }
+}
+
+#[test]
+fn table_switch_clamps_grid_history_and_discards_the_old_decoded_offset() {
+    let _guard = TABLE_JOB_TEST.lock().expect("exclusive slots");
+    let mut window = WindowSessions::new(opened().0);
+    let id = window.active_id().expect("tab");
+    let p = presenter(&mut window);
+    switch(p);
+    let input = p.source_input().expect("source");
+    let end = input.text.len();
+    p.insert_source(&input, Some(end..end), "\nnew,row,last")
+        .expect("extend");
+    switch(p);
+    rebuild(&mut window);
+    let p = presenter(&mut window);
+    let mut grid = p.table_mut(id).expect("extended");
+    assert_eq!(grid.selected, Some((5, 2)));
+    assert_eq!(grid.decoded_offset, Some(4));
+    grid.set_position(Position {
+        record: 5,
+        offset: 1.0,
+        x: 42.0,
+    });
+    p.activate(p.present().undo.activation.expect("undo"));
+    rebuild(&mut window);
+    let grid = presenter(&mut window).table(id).expect("shorter");
+    assert_eq!(grid.selected, Some((4, 1)));
+    assert_eq!(grid.position.record, 4);
+    assert_eq!(grid.decoded_offset, None);
+}
+
+#[test]
+fn table_switch_unclosed_tail_keeps_both_source_endpoints() {
+    let _guard = TABLE_JOB_TEST.lock().expect("exclusive slots");
+    let mut window = WindowSessions::new(opened().0);
+    let id = window.active_id().expect("tab");
+    let p = presenter(&mut window);
+    p.table_mut(id).expect("table").set_selected(Some((1, 1)));
+    switch(p);
+    let input = p.source_input().expect("source");
+    let end = input.text.len();
+    p.insert_source(&input, Some(end..end), "\n\"unfinished")
+        .expect("append");
+    let input = p.source_capture().expect("updated");
+    let at = |byte| crate::presentation::Anchor {
+        byte,
+        ..input.selection().head
+    };
+    let backwards = Selection {
+        anchor: at(end + 8),
+        head: at(end + 3),
+    };
+    p.select_source(&input, backwards).expect("backwards");
+    switch(p);
+    rebuild(&mut window);
+    let p = presenter(&mut window);
+    let grid = p.table(id).expect("stopped");
+    assert_eq!(grid.index().records(), 5);
+    assert_eq!(grid.selected, None);
+    assert_eq!(grid.decoded_offset, None);
+    switch(p);
+    assert_eq!(p.source_capture().expect("restored").selection(), backwards);
+}

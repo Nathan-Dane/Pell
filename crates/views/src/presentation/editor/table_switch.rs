@@ -16,7 +16,6 @@ impl Editor {
     pub(super) fn switch_table(&mut self, view: PaneView) {
         self.retire_binding();
         self.pane.message = None;
-        self.pane.order_cleared = false;
         self.pane.view = view;
         if view == PaneView::SOURCE {
             self.show_source();
@@ -64,7 +63,7 @@ impl Editor {
     pub(in crate::presentation) fn follow_source(&mut self) {
         let endpoints = file_selection(self.pane.source.selection(), self.session.prefix().len());
         let table = self.pane.table.as_mut().expect("table pane");
-        self.pane.order_cleared = table.follow_source(endpoints).expect("indexed record");
+        table.follow_source(endpoints).expect("indexed record");
     }
 }
 

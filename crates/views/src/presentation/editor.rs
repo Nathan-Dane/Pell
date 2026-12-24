@@ -54,7 +54,6 @@ pub(super) struct PaneState {
     // A queued selection needs the same freshness check as a replacement.
     // Leaving Source retires the handle even if nothing else changed.
     pub(super) active: Option<Arc<Target>>,
-    order_cleared: bool,
     pub(super) message: Option<&'static str>,
 }
 
@@ -284,7 +283,6 @@ impl PaneState {
             source: Pane::new(&session.actions),
             active: None,
             composition: None,
-            order_cleared: false,
             message: None,
         };
         if pane.view == PaneView::SOURCE {
@@ -307,7 +305,6 @@ impl PaneState {
             table.edited(outcome.snapshot());
         }
         if outcome.delta().is_some() {
-            self.order_cleared = false;
             self.composition = None;
             if self.active.is_some() {
                 self.refresh_target();
@@ -437,7 +434,12 @@ impl Editor {
     pub fn status(&self, available: bool) -> Option<&'static str> {
         let near = self.session.near_limit();
         self.pane.message.or_else(|| {
-            if self.pane.order_cleared {
+            if self
+                .pane
+                .table
+                .as_ref()
+                .is_some_and(|table| table.order_cleared())
+            {
                 Some(en::ORDER_CLEARED)
             } else if self.session.saved.is_some() || self.session.is_untitled() {
                 near.then_some(en::NEAR_LIMIT)

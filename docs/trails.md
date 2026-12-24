@@ -187,6 +187,13 @@ through promotion into the [pane index](../crates/views/src/surface/table/lifeti
 Check both access paths with `cargo test --locked -p pell-views --test table_open`
 and late replies with `cargo test --locked -p pell-views --lib table`.
 
+For editable Table and Source switches follow the [presenter](../crates/views/src/presentation/editor/table_switch.rs)
+through the [record index](../crates/views/src/surface/table/index.rs) to
+[decoded field offsets](../formats/families/tabular/src/fields.rs). Check raw selections and
+caret boundaries with `cargo test --locked -p pell-views --test table_switch` and
+`cargo test --locked -p pell-format-tabular --test fields`. For selection and scrolling
+across asynchronous rebuilds run `cargo test --locked -p pell-views --lib table_switch`.
+
 For untrimmed bytes trace [byte sources](../crates/actions/src/files/source.rs)
 and [streaming safety](../crates/storage/src/inspection/safety.rs). Run
 `cargo test --locked -p pell-storage --test windows` for file changes and split

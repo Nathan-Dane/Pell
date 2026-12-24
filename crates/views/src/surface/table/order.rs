@@ -92,6 +92,7 @@ impl<S: DerefMut<Target = TablePane>> GridState<'_, S> {
             return Err(TableError::Stale);
         }
         self.invalidate_frame();
+        self.state.order_cleared = false;
         self.state.projection = reply.projection;
         self.reconcile_selection();
         Ok(())

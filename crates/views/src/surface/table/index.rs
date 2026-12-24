@@ -154,6 +154,20 @@ impl TableIndex<'_> {
 }
 
 impl Offsets {
+    pub(super) fn clamp_cursor(&self, cursor: &mut super::GridCursor) {
+        let (Some(last_row), Some(last_column)) = (
+            self.starts.len().checked_sub(1),
+            self.columns.checked_sub(1),
+        ) else {
+            *cursor = Default::default();
+            return;
+        };
+        cursor.position.record = cursor.position.record.min(last_row as u64);
+        if let Some((row, column)) = cursor.selected {
+            cursor.selected = Some((row.min(last_row), column.min(last_column)));
+        }
+    }
+
     fn record_at(&self, offset: u64) -> Option<usize> {
         self.starts
             .partition_point(|&start| u64::from(start) <= offset)

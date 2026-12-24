@@ -13,22 +13,40 @@ use pell_views::{
 };
 
 const TEXT: &str = "\u{feff}a,b,c\r\n\"港,\"\"x\"\"\r\n船\",,3\r\nx,y\r\n";
-const TYPES: &[Builtin] = &[Builtin::Delimited(&Delimited {
-    format: Format {
-        id: "csv",
-        extensions: &["csv"],
-    },
-    delimiter: b',',
-    quote: Some(b'"'),
-    alternates: b";",
-})];
+const TYPES: &[Builtin] = &[
+    Builtin::Delimited(&Delimited {
+        format: Format {
+            id: "csv",
+            extensions: &["csv"],
+        },
+        delimiter: b',',
+        quote: Some(b'"'),
+        alternates: b";",
+    }),
+    Builtin::Delimited(&Delimited {
+        format: Format {
+            id: "tsv",
+            extensions: &["tsv"],
+        },
+        delimiter: b'\t',
+        quote: Some(b'"'),
+        alternates: b"",
+    }),
+];
 
 fn open(name: &str) -> (Presenter, OpenId) {
+    open_text(name, "csv", TEXT)
+}
+
+fn open_text(name: &str, extension: &str, text: &str) -> (Presenter, OpenId) {
     let path = std::env::temp_dir()
         .canonicalize()
         .expect("folder")
-        .join(format!("pell-switch-{name}-{}.csv", std::process::id()));
-    std::fs::write(&path, TEXT).expect("fixture");
+        .join(format!(
+            "pell-switch-{name}-{}.{extension}",
+            std::process::id()
+        ));
+    std::fs::write(&path, text).expect("fixture");
     let opened = Files::native(TYPES).open(path.clone()).expect("read");
     std::fs::remove_file(path).expect("cleanup");
     let Opened::Editable(p) = opened else {
@@ -241,4 +259,34 @@ fn returning_follows_display_order_and_clears_only_a_hiding_projection() {
         Some("Sort and filter cleared to reveal the selected record")
     );
     assert!(!p.file_identity().expect("clean").modified);
+    let mut grid = p.table_mut(id).expect("table");
+    let order = grid
+        .start_order(Order {
+            sort: Some((0, Direction::Ascending)),
+            filter: None,
+        })
+        .expect("order")
+        .run(|| false)
+        .expect("reply");
+    grid.accept_order(order).expect("current");
+    assert!(matches!(
+        p.present().content,
+        Content::Source { status: None, .. }
+    ));
+}
+
+#[test]
+fn tsv_switch_preserves_a_quoted_tab_and_follows_the_next_record() {
+    let text = "\u{feff}a\t\"b\tc\"\r\nd\te\r\n";
+    let (mut p, id) = open_text("tabs", "tsv", text);
+    p.table_mut(id).expect("table").set_selected(Some((0, 1)));
+    switch(&mut p);
+    let input = p.source_input().expect("source");
+    assert_eq!(&input.text[input.selected()], "\"b\tc\"");
+    caret(&mut p, input.text.find('e').expect("last field"));
+    switch(&mut p);
+    let grid = p.table(id).expect("table");
+    assert_eq!(grid.selected, Some((1, 1)));
+    assert_eq!(grid.decoded_offset, Some(0));
+    assert_eq!(p.draft().expect("draft").text(), text);
 }

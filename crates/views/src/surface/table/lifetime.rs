@@ -19,6 +19,7 @@ pub(crate) struct Table {
     dialect: Dialect,
     ready: Option<Ready>,
     state: TablePane,
+    map_on_delivery: bool,
     current: Option<Request>,
     running: Arc<()>,
 }
@@ -36,6 +37,7 @@ impl Table {
             content,
             dialect,
             state: TablePane::default(),
+            map_on_delivery: false,
             ready: Some(Ready {
                 bytes,
                 offsets: offsets.into(),
@@ -98,11 +100,15 @@ impl Table {
     }
 
     pub(crate) fn needs_source_mapping(&self) -> bool {
-        // A record move supplies its own destination before the rebuild.
-        self.state.cursor.selected.is_none()
+        self.map_on_delivery
+    }
+
+    pub(crate) fn order_cleared(&self) -> bool {
+        self.state.order_cleared
     }
 
     pub(crate) fn retain_source(&mut self, endpoints: (u64, u64)) -> bool {
+        self.state.order_cleared = false;
         if self.ready.is_none() {
             self.state.source = Some(endpoints);
         }
@@ -125,27 +131,28 @@ impl Table {
         self.state.source = Some(endpoints);
     }
 
-    /// Returns whether revealing a newly chosen record cleared the projection.
-    pub(crate) fn follow_source(&mut self, endpoints: (u64, u64)) -> Result<bool, TableError> {
+    pub(crate) fn follow_source(&mut self, endpoints: (u64, u64)) -> Result<(), TableError> {
         let Some(ready) = &self.ready else {
-            // A move owns the destination until Source chooses another field.
-            // Delivery will resolve the live endpoints against the new index.
-            if self.state.source.take() != Some(endpoints) {
-                self.state.set_selected(None);
-            }
-            return Ok(false);
+            // A grid edit keeps its cursor unless Source chose a new target.
+            // Repeated visits before delivery must not lose that choice.
+            self.map_on_delivery |= self.state.source.take() != Some(endpoints);
+            return Ok(());
         };
+        self.map_on_delivery = false;
         if self.state.source == Some(endpoints) {
-            return Ok(false);
+            return Ok(());
         }
         let Some(caret) = ready
             .offsets
             .caret(&ready.bytes, self.dialect, endpoints.1)?
         else {
-            return Ok(false);
+            // The head may be in an unfinished record beyond the index.
+            // Keep the directed selection until a real grid choice replaces it.
+            self.state.set_selected(None);
+            self.state.source = Some(endpoints);
+            return Ok(());
         };
         let cell = caret.cell;
-        let mut cleared = false;
         if self.state.cursor.selected != Some(cell) {
             let mut row = cell.0;
             if let Some(order) = &self.state.projection {
@@ -154,7 +161,7 @@ impl Table {
                 } else {
                     self.state.projection = None;
                     self.state.empty_column = None;
-                    cleared = true;
+                    self.state.order_cleared = true;
                 }
             }
             self.state.set_selected(Some(cell));
@@ -165,7 +172,7 @@ impl Table {
         }
         self.state.cursor.decoded_offset = Some(caret.decoded_offset);
         self.state.source = Some(endpoints);
-        Ok(cleared)
+        Ok(())
     }
 
     pub(crate) fn capture_move(&mut self) -> std::sync::Weak<()> {
@@ -204,7 +211,13 @@ impl Table {
             self.cancel_move();
             self.state.projection = None;
             self.state.empty_column = None;
-            self.state.cursor = Default::default();
+            self.state.order_cleared = false;
+            self.map_on_delivery = false;
+            if self.dialect != dialect {
+                self.state.cursor = Default::default();
+            } else {
+                self.state.cursor.decoded_offset = None;
+            }
             self.content = content;
             self.dialect = dialect;
         }
@@ -273,7 +286,10 @@ impl Table {
         }
         self.current = None;
         match reply.result {
-            Ok(ready) => self.ready = Some(ready),
+            Ok(ready) => {
+                ready.offsets.clamp_cursor(&mut self.state.cursor);
+                self.ready = Some(ready);
+            }
             Err(error) => return Accepted::Failed(error),
         }
         if visible && surface.display == Display::Table {
@@ -400,6 +416,25 @@ mod tests {
     use super::*;
     use crate::presentation::gallery_table::COMMA;
     use pell_actions::Session;
+
+    #[test]
+    fn table_switch_dialect_change_resets_grid_coordinates() {
+        let content = ContentKey::Custom(1);
+        let mut table = Table::new(1, content, Arc::from(&b"a,b"[..]), COMMA).expect("table");
+        table.state.set_selected(Some((0, 1)));
+        table.state.cursor.position.x = 40.0;
+        table.state.cursor.decoded_offset = Some(1);
+        table.invalidate(
+            content,
+            Dialect {
+                delimiter: b';',
+                ..COMMA
+            },
+        );
+        assert_eq!(table.state.cursor.selected, None);
+        assert_eq!(table.state.cursor.position, Default::default());
+        assert_eq!(table.state.cursor.decoded_offset, None);
+    }
 
     #[test]
     fn dropping_unexecuted_work_releases_application_and_pane_slots() {

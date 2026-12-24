@@ -214,6 +214,7 @@ pub struct TablePane {
     source: Option<(u64, u64)>,
     movement: Option<std::sync::Arc<()>>,
     projection: Option<order::Projection>,
+    order_cleared: bool,
     pending: Option<std::sync::Arc<()>>,
     /// Retained only while the projection has no visible rows.
     empty_column: Option<usize>,

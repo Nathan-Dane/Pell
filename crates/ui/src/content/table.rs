@@ -333,8 +333,7 @@ impl Renderer {
             .overflow_hidden()
             .w(px(width))
             .h(px(height))
-            .font(font.clone())
-            .bg(gpui::rgb(p.paper));
+            .font(font.clone());
         self.frame = None;
         if self.widths.as_ref().is_none_or(|w| !w.matches(grid, &font)) {
             self.widths = Widths::measure(grid, window, font).ok();
@@ -359,7 +358,8 @@ impl Renderer {
             layout = frame.layout(&widths.columns, scroll);
         }
         let drawing = motion.sample(&layout, frame.view, grid.moves_locked());
-        let Ok(rows) = paint::rows(grid, &layout, frame.view, focused, p, &drawing) else {
+        let Ok(rows) = paint::rows(grid, &layout, frame.view, focused, p, &drawing, frame.scale)
+        else {
             return root;
         };
         grid.set_position(position(layout.scroll()));

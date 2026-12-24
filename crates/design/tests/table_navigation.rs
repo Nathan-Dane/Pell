@@ -131,6 +131,7 @@ fn distant_jumps_place_the_last_cell_above_the_toolbar_and_return_to_row_zero() 
     let columns = Columns::new(&[80.25; 4096], 1.1).expect("columns");
     let view = Viewport {
         records: 1_000_000,
+        pins: 0,
         header: false,
         ..VIEW
     };

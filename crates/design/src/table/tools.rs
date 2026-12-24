@@ -1,5 +1,5 @@
-//! Stationary table controls in client coordinates. The grid occupies the
-//! full height below its header, including the area behind the toolbar.
+//! For controls and overlays, x starts at the client's left edge and y
+//! starts just below the header. The grid extends behind the toolbar.
 use super::Bounds;
 use crate::placement::{COMPACT_WIDTH, EDGE, GROUP};
 use crate::{CONTROL_HEIGHT, ISLAND_INSET};
@@ -14,7 +14,8 @@ pub struct Layout {
     pub targets: [Bounds; COUNT],
     pub divider: Bounds,
     pub status: Option<Status>,
-    /// Viewport-local bounds for Automatic::layout. Keep Viewport unchanged.
+    /// Pane-local bounds for Automatic::layout, measured from the pane's
+    /// left edge below the header. Keep the full Viewport unchanged.
     pub usable: Bounds,
     width: f32,
 }

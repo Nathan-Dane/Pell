@@ -29,6 +29,8 @@ mod frame;
 mod gallery;
 mod icon;
 mod inspection;
+mod launch;
+pub use launch::FileLaunch;
 mod modal;
 mod new_note;
 mod sidebar;
@@ -127,32 +129,36 @@ pub fn inspect(session: Inspection) {
 
 use pell_views::presentation::files::Files;
 
-pub fn desktop(files: Files, initial: Option<std::path::PathBuf>) {
-    let (title, sessions) = desktop_start(initial.is_some());
-    launch(title, sessions, Some((files, initial)), None);
+pub fn desktop(files: Files, initial: Option<FileLaunch>) {
+    let (title, sessions, pending) = desktop_start(initial);
+    launch(title, sessions, Some((files, pending)), None);
 }
 
-fn desktop_start(with_file: bool) -> (&'static str, WindowSessions) {
-    if with_file {
+fn desktop_start(
+    initial: Option<FileLaunch>,
+) -> (&'static str, WindowSessions, Option<launch::Pending>) {
+    if let Some(initial) = initial {
         return (
             pell_views::presentation::files::labels::EMPTY_WINDOW,
-            WindowSessions::empty(),
+            initial.sessions,
+            Some(initial.pending),
         );
     }
     let presenter = Presenter::untitled();
     (
         presenter.title(),
         WindowSessions::new(Screen::Example(presenter)),
+        None,
     )
 }
 
 fn launch(
     title: &'static str,
     sessions: WindowSessions,
-    desktop: Option<(Files, Option<std::path::PathBuf>)>,
+    desktop: Option<(Files, Option<launch::Pending>)>,
     scene: Option<GalleryScene>,
 ) {
-    let (files, initial) = desktop.map_or((None, None), |(files, path)| (Some(files), path));
+    let (files, initial) = desktop.map_or((None, None), |(files, pending)| (Some(files), pending));
     pell_platform::run(title, move |window, cx: &mut Context<Host>| {
         if files.is_some()
             || matches!(sessions.active(), Some(Screen::Example(presenter)) if presenter.is_editable())
@@ -221,6 +227,7 @@ fn launch(
             focus,
             sessions,
             opening: None,
+            launch_delivery: None,
             launch_keys: Default::default(),
             editor: editor::Editor::new(window, cx),
             scroll: gpui::ScrollHandle::new(),
@@ -238,8 +245,8 @@ fn launch(
         host.tabs.pristine =
             matches!(host.sessions.active(), Some(Screen::Example(p)) if p.destination().is_none());
         host.remember_current();
-        if let Some(path) = initial {
-            host.launch_file(path, window, cx);
+        if let Some(pending) = initial {
+            host.launch_file(pending, window, cx);
         } else {
             host.schedule_read(cx);
         }
@@ -258,6 +265,7 @@ struct HeaderControls {
 
 struct Host {
     opening: Option<empty::Opening>,
+    launch_delivery: Option<gpui::Task<()>>,
     launch_keys: empty::LaunchKeys,
     materials: Option<pell_platform::WindowMaterials>,
     local: surfaces::Local,

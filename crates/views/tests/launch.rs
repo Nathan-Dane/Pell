@@ -1,6 +1,6 @@
 use pell_views::{
     CloseStep,
-    operations::{FileKind, FileLifecycle, OpenResult, OpenWork, PickerCompletion},
+    operations::{FileLifecycle, OpenResult, OpenWork},
     presentation::{
         Inspection, ReadError, SourcePage, SourceSpan,
         files::{CheckedFiles, Files},
@@ -30,15 +30,9 @@ const FILES: Files = Files {
 fn start(sessions: &mut WindowSessions, path: &str) -> (u64, OpenWork) {
     let mut flow = FileLifecycle::default();
     flow.open_menu();
-    let source = sessions.file_source();
-    let picker = flow
-        .start_picker(FileKind::Open, source)
-        .expect("open picker");
-    let Some(PickerCompletion::Job(job)) =
-        flow.picked(picker, source, Ok::<_, ()>(Some(path.into())))
-    else {
-        panic!("expected an open job");
-    };
+    let job = flow
+        .open_path(sessions.file_source(), path.into())
+        .expect("open job");
     (
         flow.generation(),
         sessions.start_open(&mut flow, job).expect("admitted read"),
@@ -114,4 +108,19 @@ fn a_held_reply_still_checks_for_a_competing_open_before_installing() {
         assert_eq!(sessions.active_id(), Some(active));
         assert_eq!(sessions.count(), if name == "note" { 1 } else { 2 });
     }
+}
+
+#[test]
+fn losing_cancelled_workers_returns_each_slot_without_reporting_failure() {
+    let mut sessions = WindowSessions::empty();
+    for _ in 0..10 {
+        let (generation, work) = start(&mut sessions, "note");
+        assert!(sessions.cancel_open(generation));
+        drop(work);
+        assert!(matches!(
+            sessions.fail_open(generation, "note".into()),
+            OpenResult::Ignore
+        ));
+    }
+    assert!(!sessions.opening());
 }

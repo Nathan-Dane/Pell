@@ -14,6 +14,7 @@ use std::path::Path;
 use support::{job, receipt};
 
 const FILES: Files = Files {
+    formats: &[],
     inspect: |_| panic!("Save As should not inspect"),
     checked: pell_actions::files::CheckedFiles::CreateOnly(|_, _| Ok(())),
 };

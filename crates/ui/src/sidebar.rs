@@ -998,7 +998,7 @@ mod tests {
     use pell_views::{
         operations::{FileCompletion, FileKind, FileLifecycle, PickerCompletion},
         presentation::{
-            Affinity, Anchor, Inspection, Presenter, Selection,
+            Affinity, Anchor, Presenter, Selection,
             files::{Files, Opened},
         },
         window::{Screen, WindowSessions},
@@ -1411,7 +1411,7 @@ mod tests {
     }
 
     fn native() -> Files {
-        Files::native(Inspection::from_path)
+        Files::native(&[])
     }
 
     fn editor(w: &mut WindowSessions) -> &mut Presenter {

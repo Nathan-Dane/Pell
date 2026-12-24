@@ -121,6 +121,7 @@ fn inspection() -> Inspection {
 }
 
 const FILES: Files = Files {
+    formats: &[],
     inspect: |_| inspection(),
     checked: CheckedFiles::Fixture(pell_actions::files::Fixture {
         same_object: |_, _| Ok(false),

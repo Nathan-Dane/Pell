@@ -22,7 +22,15 @@ use std::{
 };
 use support::{job, receipt};
 
+const CSV: &[pell_views::surface::Builtin] = &[pell_views::surface::Builtin::Plain(
+    &pell_format_core::Format {
+        id: "csv",
+        extensions: &["csv"],
+    },
+)];
+
 const FILES: Files = Files {
+    formats: &[],
     inspect: |path| {
         Inspection::new(move |_| {
             if path == Path::new("directory") {
@@ -294,7 +302,8 @@ fn page_facts(index: u64, spans: Vec<SourceSpan>, more: bool) -> [String; 5] {
             editable: None,
         })
     })
-    .with_extension_hint(Some("csv"));
+    .with_path("table.csv".into())
+    .with_formats(CSV);
     for page in 0..=index {
         let read = i.take_read().expect("page").execute();
         assert!(i.deliver(read));
@@ -337,6 +346,7 @@ fn file_facts_follow_committed_bytes_and_a_typed_bom() {
 #[test]
 fn opened_file_facts_count_the_hidden_bom_and_keep_the_extension_hint() {
     let files = Files {
+        formats: CSV,
         inspect: |_| {
             Inspection::new(|_| {
                 Ok(SourcePage {
@@ -346,7 +356,6 @@ fn opened_file_facts_count_the_hidden_bom_and_keep_the_extension_hint() {
                     editable: Some(("\u{feff}".as_bytes(), "a,é".into())),
                 })
             })
-            .with_extension_hint(Some("csv"))
         },
         checked: CheckedFiles::Fixture(pell_actions::files::Fixture {
             same_object: |_, _| Ok(false),
@@ -805,6 +814,7 @@ fn replaced_open_at_the_same_revision_keeps_the_write_but_requires_a_new_answer(
 #[test]
 fn revision_twelve_written_before_edit_thirteen_sets_only_the_body_baseline() {
     let files = Files {
+        formats: &[],
         inspect: |_| {
             Inspection::new(|_| {
                 Ok(SourcePage {
@@ -1068,6 +1078,7 @@ mod lifecycle {
     #[test]
     fn opposite_kind_delivery_cannot_consume_the_same_generation_and_path() {
         let failures = Files {
+            formats: &[],
             inspect: |_| (FILES.inspect)("missing".into()),
             checked: pell_actions::files::CheckedFiles::CreateOnly(|_, _| {
                 Err(ErrorKind::AlreadyExists.into())

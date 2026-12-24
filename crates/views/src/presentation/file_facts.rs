@@ -1,7 +1,15 @@
 //! Facts for File details. Build them only while the details are open.
 //! Reported values come from committed text or the inspected page alone.
 use super::{Model, Presenter, en::facts as labels};
+use crate::surface::Builtin;
 use pell_actions::EDITABLE_LIMIT;
+
+pub(super) fn format(recognized: Option<Builtin>) -> String {
+    match recognized {
+        Some(entry) => labels::text_format(entry.extension_label()),
+        None => labels::UNKNOWN_TYPE.into(),
+    }
+}
 
 /// One labelled line, in display order.
 pub struct FileFact {
@@ -36,6 +44,10 @@ pub(super) fn utf8(bom: bool) -> &'static str {
 impl Presenter {
     /// The size comes from the text tree. At most the first scalar is read.
     pub fn file_facts(&self) -> Option<FileFacts> {
+        self.source_facts(true)
+    }
+
+    pub(super) fn source_facts(&self, file_details: bool) -> Option<FileFacts> {
         let Model::Editor(e) = &self.0 else {
             return None;
         };
@@ -54,7 +66,10 @@ impl Presenter {
                 == Some('\u{feff}');
         let saved = e.session.saved.as_deref();
         Some(facts(
-            labels::text_format(saved.and_then(|saved| saved.extension_hint)),
+            match saved {
+                Some(saved) if file_details => format(saved.recognized),
+                _ => labels::text_format(saved.and_then(|s| s.recognized?.extension_label())),
+            },
             utf8(bom),
             labels::size((prefix.len() + body) as u64, e.modified()),
             if self.can_save() {

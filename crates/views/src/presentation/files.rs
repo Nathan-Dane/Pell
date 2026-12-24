@@ -6,6 +6,7 @@ use super::{
 };
 pub use crate::en::file as labels;
 use crate::icon::Icon;
+use crate::surface::{Builtin, Shown, resolve};
 pub use compare::{Comparison, Side};
 use pell_actions::{Rejection, SavedText, TextSnapshot};
 use std::{
@@ -19,14 +20,16 @@ use std::{
 
 #[derive(Clone, Copy)]
 pub struct Files {
+    pub formats: &'static [Builtin],
     pub inspect: fn(PathBuf) -> Inspection,
     pub checked: CheckedFiles,
 }
 
 impl Files {
-    pub fn native(inspect: fn(PathBuf) -> Inspection) -> Self {
+    pub fn native(formats: &'static [Builtin]) -> Self {
         Self {
-            inspect,
+            formats,
+            inspect: Inspection::from_path,
             checked: CheckedFiles::Native,
         }
     }
@@ -135,8 +138,7 @@ impl FileDetails<'_> {
 pub(super) struct Saved {
     path: PathBuf,
     pub(super) snapshot: Snapshot,
-    /// Describes the extension of `path`, never its content.
-    pub(super) extension_hint: Option<&'static str>,
+    pub(super) recognized: Option<Builtin>,
     content: SavedContent,
 }
 
@@ -404,7 +406,7 @@ impl Presenter {
         &mut self,
         path: PathBuf,
         version: DiskVersion,
-        extension_hint: Option<&'static str>,
+        recognized: Option<Builtin>,
     ) {
         let Model::Editor(e) = &mut self.0 else {
             unreachable!("inspection promotion creates an editor");
@@ -412,7 +414,7 @@ impl Presenter {
         e.session.set_saved(Saved {
             path,
             snapshot: e.session.actions.snapshot(),
-            extension_hint,
+            recognized,
             content: SavedContent::Checked(version),
         });
     }
@@ -422,6 +424,7 @@ impl Presenter {
         draft: Draft,
         path: PathBuf,
         version: Option<DiskVersion>,
+        formats: &[Builtin],
         complete_decision: bool,
     ) -> bool {
         if !self.owns_baseline(&draft) {
@@ -443,17 +446,11 @@ impl Presenter {
             }
             _ => return false,
         };
-        // Only the host can match an extension to a format.
-        let extension_hint = e
-            .session
-            .saved
-            .as_ref()
-            .filter(|saved| saved.path.extension() == path.extension())
-            .and_then(|saved| saved.extension_hint);
+        let recognized = resolve(&path, formats);
         e.session.set_saved(Saved {
             path,
             snapshot: draft.target.snapshot,
-            extension_hint,
+            recognized,
             content,
         });
         e.session.write_gate.retire();
@@ -640,14 +637,16 @@ impl Files {
     }
 
     pub(crate) fn open_checked(self, path: PathBuf) -> Result<Opened, ReadError> {
-        let mut i = (self.inspect)(path.clone());
+        let mut i = (self.inspect)(path.clone())
+            .with_path(path.clone())
+            .with_formats(self.formats);
         let read = i.take_read().ok_or(ReadError::Failed)?;
         if !i.deliver(read.execute()) {
             return Err(ReadError::Failed);
         }
         i.load_result()?;
         let Some((control, _)) = i.present().edit_copy else {
-            return Ok(Opened::ReadOnly(i.with_path(path)));
+            return Ok(Opened::ReadOnly(i));
         };
         let version = match self.checked.probe(&path) {
             Ok(version) if i.editable_matches(version.text()) => version,
@@ -656,14 +655,14 @@ impl Files {
                     |error| ReadOnlyReason::from_probe(&error),
                     |_| ReadOnlyReason::Changed,
                 );
-                return Ok(Opened::ReadOnly(i.with_path(path).with_reason(reason)));
+                return Ok(Opened::ReadOnly(i.with_reason(reason)));
             }
         };
-        let hint = i.extension_hint();
+        let Shown { recognized, .. } = i.shown().ok_or(ReadError::Failed)?;
         let mut p = i
             .promote(control.activation.ok_or(ReadError::Failed)?)
             .ok_or(ReadError::Failed)?;
-        p.initialize_opened_baseline(path, version, hint);
+        p.initialize_opened_baseline(path, version, recognized);
         Ok(Opened::Editable(p))
     }
 }

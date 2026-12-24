@@ -129,6 +129,7 @@ fn canceling_a_picker_preserves_the_decision_and_undo_invalidates_it() -> Result
         .expect("current picker")
         .expect("write selected")
         .execute(Files {
+            formats: &[],
             inspect: |_| panic!("Save As should not inspect"),
             checked: pell_actions::files::CheckedFiles::CreateOnly(|_, text| {
                 assert_eq!(text, "ab");

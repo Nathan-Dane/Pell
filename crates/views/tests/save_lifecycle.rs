@@ -66,6 +66,7 @@ fn proposed_text((prefix, content): (&str, &pell_actions::TextSnapshot)) -> Stri
 }
 
 const FILES: Files = Files {
+    formats: &[],
     inspect: |_| {
         Inspection::new(|_| {
             Ok(SourcePage {

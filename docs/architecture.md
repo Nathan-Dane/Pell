@@ -154,7 +154,7 @@ enrollment before its first edit.
 Views owns the portable `FileLifecycle`, including the operation generation,
 kind, selected path and retry state. Its pending Close, New or staged Open
 decision survives cancellation or failure of a child Save As. The kit owns
-focus, press guards and scheduling. Desktop supplies format hints. The kit schedules
+focus, press guards and scheduling. Desktop supplies the built-in formats. The kit schedules
 file work off the input thread. Actions resolves open targets, converts
 inspection pages and submits checked snapshot writes to Storage. Views checks picker and worker
 replies against the current operation and source.
@@ -826,11 +826,14 @@ Reject incremental transfers, invalid UTF-8 and timeouts. Wayland windows never 
 
 ## Extend a format
 
-Desktop passes the final path extension and the CSV and TSV defaults to
-format core. Only a unique ASCII case-insensitive match supplies a hint.
-Views labels it as extension-only alongside byte offsets on nonempty text
-pages. A page with raw bytes omits the hint. The reader always provides
-source, even for misleading names. Hinting never parses or validates content.
+Desktop supplies one static list with the plain text descriptor from Views
+and the CSV and TSV defaults. Views uses format core in the open job and
+again when recording an accepted save. Only a unique ASCII case-insensitive
+match on the final extension counts. Safe text with an unknown name and
+recognized plain text both use Source. Raw bytes have no recognized format.
+CSV and TSV remain filename hints. Nonempty text pages include the hint
+beside byte offsets, and raw pages omit it there. Recognition never grants
+write access or changes the document, history or icon.
 
 Use one adapter package per format and group equivalent extensions together.
 Start from CSV or TSV. Supply Cargo.toml, format.toml, README.md, src/lib.rs,

@@ -2,6 +2,7 @@ use super::{
     Action, Control, FileFacts, Intent, Presenter, en, file_facts,
     files::{FileDetails, ReadOnlyReason},
 };
+use crate::surface::{Builtin, Shown, resolve};
 use crate::tool::Tool;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -9,7 +10,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub use pell_actions::files::{ReadError, SourcePage, SourceSpan};
 
 type ResultPage = Result<SourcePage, ReadError>;
-type Read = Box<dyn FnMut(u64) -> ResultPage + Send>;
+enum Read {
+    Native(Box<pell_actions::files::PageReader>),
+    Custom(Box<dyn FnMut(u64) -> ResultPage + Send>),
+}
 
 /// Move the dedicated reader to the executor and back. No shared cursor,
 /// blocking lock, or native callback in the presentation.
@@ -21,11 +25,31 @@ pub struct ReadEffect {
 
 type InspectedPage = (SourcePage, Option<Presenter>);
 
-pub struct Delivery(ReadEffect, Result<InspectedPage, ReadError>);
+pub struct Delivery(ReadEffect, Result<InspectedPage, ReadError>, bool);
 
 impl ReadEffect {
     pub fn execute(mut self) -> Delivery {
-        let result = (self.read)(self.index).map(|mut page| {
+        let mut raw = false;
+        let result = match &mut self.read {
+            Read::Native(reader) if self.index == 0 => reader.opening().and_then(|opening| {
+                // page(0) consumes the cached opening. It can hide unsafe bytes
+                // beyond the first displayed page of a complete read.
+                let page = reader.page(0)?;
+                if page.more {
+                    let mut check = pell_actions::files::TextCheck::default();
+                    raw = check.push(&opening.window.bytes).is_err()
+                        || (!opening.window.more && check.finish().is_err());
+                }
+                Ok(page)
+            }),
+            Read::Native(reader) => reader.page(self.index),
+            Read::Custom(read) => read(self.index),
+        }
+        .map(|mut page| {
+            raw |= page
+                .spans
+                .iter()
+                .any(|span| matches!(span, SourceSpan::Raw(_)));
             let copy = page.editable.take().and_then(|(prefix, body)| {
                 if self.index != 0 {
                     return None;
@@ -35,7 +59,7 @@ impl ReadEffect {
             });
             (page, copy)
         });
-        Delivery(self, result)
+        Delivery(self, result, raw)
     }
 }
 
@@ -44,6 +68,8 @@ pub struct Inspection {
     index: u64,
     read: Option<Read>,
     result: Option<Result<InspectedPage, ReadError>>,
+    formats: &'static [Builtin],
+    shown: Option<Shown>,
     extension_hint: Option<&'static str>,
     path: Option<PathBuf>,
     /// Set only when complete text could not open for editing.
@@ -85,8 +111,8 @@ fn page_end(page: &SourcePage) -> u64 {
 impl Inspection {
     pub fn from_path(path: PathBuf) -> Self {
         let source_path = std::path::absolute(&path).unwrap_or_else(|_| path.clone());
-        let mut reader = pell_actions::files::PageReader::new(path);
-        Self::new(move |index| reader.page(index)).with_path(source_path)
+        let reader = pell_actions::files::PageReader::new(path);
+        Self::with_reader(Read::Native(Box::new(reader))).with_path(source_path)
     }
 
     /// Scope retained control state to the page that received the press.
@@ -105,11 +131,17 @@ impl Inspection {
         matches!(action,Action::NewInspection(ticket) if ticket==self.ticket)
     }
     pub fn new(read: impl FnMut(u64) -> ResultPage + Send + 'static) -> Self {
+        Self::with_reader(Read::Custom(Box::new(read)))
+    }
+
+    fn with_reader(read: Read) -> Self {
         Self {
             ticket: ticket(),
             index: 0,
-            read: Some(Box::new(read)),
+            read: Some(read),
             result: None,
+            formats: &[],
+            shown: None,
             extension_hint: None,
             path: None,
             reason: None,
@@ -133,9 +165,13 @@ impl Inspection {
     /// Describe the file from the current page. A partial read stays partial.
     pub fn file_facts(&self) -> FileFacts {
         use en::facts as labels;
-        let format = self
-            .extension_hint
-            .map_or_else(|| labels::UNKNOWN.into(), labels::extension_only);
+        let format = match (self.extension_hint, self.shown()) {
+            (Some(id), _) => labels::extension_only(id),
+            (_, Some(shown)) if shown.display == crate::surface::Display::Text => {
+                file_facts::format(shown.recognized)
+            }
+            _ => labels::UNKNOWN.into(),
+        };
         let Some(Ok((page, copy))) = &self.result else {
             return file_facts::facts(
                 format,
@@ -175,12 +211,13 @@ impl Inspection {
         file_facts::facts(format, encoding, size, writing)
     }
 
-    pub(super) fn extension_hint(&self) -> Option<&'static str> {
-        self.extension_hint
+    pub fn shown(&self) -> Option<Shown> {
+        self.load_result().ok()?;
+        self.shown
     }
 
-    pub fn with_extension_hint(mut self, hint: Option<&'static str>) -> Self {
-        self.extension_hint = hint;
+    pub fn with_formats(mut self, formats: &'static [Builtin]) -> Self {
+        self.formats = formats;
         self
     }
 
@@ -195,9 +232,21 @@ impl Inspection {
         })
     }
 
-    pub fn deliver(&mut self, Delivery(effect, result): Delivery) -> bool {
+    pub fn deliver(&mut self, Delivery(effect, result, raw): Delivery) -> bool {
         if effect.ticket != self.ticket {
             return false;
+        }
+        if result.is_ok() && self.shown.is_none() {
+            let name = self
+                .path
+                .as_deref()
+                .and_then(|path| resolve(path, self.formats));
+            // An extension-only label can describe the name even on a raw page.
+            self.extension_hint = name.and_then(Builtin::extension_label);
+            self.shown = Some(Shown::text(name));
+        }
+        if raw {
+            self.shown = Some(Shown::BYTES);
         }
         self.read = Some(effect.read);
         self.result = Some(result);

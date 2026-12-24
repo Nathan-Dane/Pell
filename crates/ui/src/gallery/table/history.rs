@@ -235,7 +235,6 @@ impl Scene {
         self.renderer = Renderer::default();
         self.open = None;
         self.choosing = false;
-        self.clear_hint();
         self.input.update(cx, |field, cx| field.retire(window, cx));
         self.rebuild.waiting = true;
         self.pump(window, cx);

@@ -17,7 +17,7 @@ use gpui::{
     Context, Div, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, ScrollEvent, Stateful,
     Window, prelude::*, px,
 };
-use gpui::{Entity, FocusHandle, ScrollHandle, Task, div};
+use gpui::{Entity, FocusHandle, ScrollHandle, div};
 use pell_design::table::Bounds;
 use pell_design::table::Movement;
 use pell_views::presentation::{
@@ -55,8 +55,6 @@ pub(crate) struct Scene {
     scroll: ScrollHandle,
     focus: Vec<(Target, FocusHandle)>,
     input: Entity<TextField>,
-    hint: Option<Target>,
-    delay: Option<Task<()>>,
 }
 
 fn grid(sessions: &mut WindowSessions) -> Option<GridState<'_, &mut TablePane>> {
@@ -159,8 +157,6 @@ impl Scene {
             scroll: ScrollHandle::new(),
             focus,
             input,
-            hint: None,
-            delay: None,
             sessions,
             moves: MoveGuard::default(),
             motion: Motion::default(),
@@ -304,15 +300,9 @@ impl Host {
                 }
             }));
         let tools = placement.map(|placement| {
-            let hint = if !scene.moves.allows_hints(scene.open) {
-                None
-            } else if self.tab_navigation
-                && matches!(focused, Some(Target::Tool(_) | Target::Command(_)))
-            {
-                focused
-            } else {
-                scene.hint
-            };
+            let (hint, tooltips) = scene
+                .moves
+                .hints(scene.open, focused.filter(|_| self.tab_navigation));
             Toolbar {
                 grid: &live,
                 history: &history,
@@ -321,6 +311,7 @@ impl Host {
                 open: scene.open,
                 choosing: scene.choosing,
                 hint,
+                tooltips,
                 input: &scene.input,
                 scroll: &scene.scroll,
                 focus: &scene.focus,

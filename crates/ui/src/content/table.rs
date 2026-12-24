@@ -33,6 +33,7 @@ pub(crate) struct Renderer {
 }
 
 struct PaintedFrame {
+    displaced: bool,
     key: SurfaceKey,
     geometry: Frame,
     position: Position,
@@ -220,6 +221,19 @@ impl Renderer {
         (frame.position == grid.position).then(|| frame.geometry.layout(columns, current(grid)))
     }
 
+    // A held drag tracks layout slots, but new presses must match the
+    // displayed records. Wait for the first paint after they settle.
+    pub(crate) fn hit_layout(
+        &self,
+        grid: &GridState<'_, impl Deref<Target = TablePane>>,
+        key: SurfaceKey,
+    ) -> Option<Layout<'_>> {
+        if self.frame.as_ref()?.displaced {
+            return None;
+        }
+        self.painted_layout(grid, key)
+    }
+
     pub(crate) fn pick(
         &self,
         grid: &mut GridState<'_, impl DerefMut<Target = TablePane>>,
@@ -227,7 +241,7 @@ impl Renderer {
         x: f32,
         y: f32,
     ) -> bool {
-        let Some(layout) = self.painted_layout(grid, key) else {
+        let Some(layout) = self.hit_layout(grid, key) else {
             return false;
         };
         let Some(Hit::Cell { row, column }) = layout.hit(x, y) else {
@@ -350,6 +364,7 @@ impl Renderer {
         };
         grid.set_position(position(layout.scroll()));
         self.frame = Some(PaintedFrame {
+            displaced: drawing.displaced(),
             key: grid.surface_key(),
             geometry: frame,
             position: grid.position,

@@ -138,6 +138,10 @@ impl Scene {
     }
 
     pub(super) fn press(&mut self, key: SurfaceKey, x: f32, y: f32) -> bool {
+        // A drop can be waiting for delivery before its preview was painted.
+        if self.motion.preview.is_some() {
+            return false;
+        }
         let Some(mut live) = grid(&mut self.sessions) else {
             return false;
         };
@@ -146,12 +150,13 @@ impl Scene {
             self.motion.reset();
             return true;
         }
-        let Some(layout) = self.renderer.painted_layout(&live, key) else {
+        let Some(layout) = self.renderer.hit_layout(&live, key) else {
             return false;
         };
         let Some(row) = self.moves.press(&mut self.sessions, key, &layout, x, y) else {
             return false;
         };
+        self.clear_hint();
         self.motion.reset();
         self.motion.held = Some(row);
         self.motion.pointer = Some((x, y));

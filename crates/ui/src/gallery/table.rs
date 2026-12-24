@@ -298,7 +298,9 @@ impl Host {
                 }
             }));
         let tools = placement.map(|placement| {
-            let hint = if self.tab_navigation
+            let hint = if !scene.moves.allows_hints(scene.open) {
+                None
+            } else if self.tab_navigation
                 && let Some(Target::Tool(tool)) = focused
             {
                 Some(tool)

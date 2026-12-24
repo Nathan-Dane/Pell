@@ -25,6 +25,12 @@ pub(super) struct Drawing {
     pub animate: bool,
 }
 
+impl Drawing {
+    pub(super) fn displaced(&self) -> bool {
+        self.lift.is_some() || self.rows.iter().any(|row| row.offset != 0.)
+    }
+}
+
 pub(super) struct Row {
     pub opacity: Opacity,
     pub offset: f32,
@@ -62,6 +68,16 @@ impl Motion {
         } else {
             Time::At(START.elapsed())
         };
+        self.sample_at(layout, view, locked, time)
+    }
+
+    pub(super) fn sample_at(
+        &mut self,
+        layout: &Layout<'_>,
+        view: Viewport,
+        locked: bool,
+        time: Time,
+    ) -> Drawing {
         let mut animate = false;
         let mut slot = None;
         let mut lift = None;

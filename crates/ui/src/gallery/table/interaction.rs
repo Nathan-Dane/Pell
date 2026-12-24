@@ -47,7 +47,18 @@ fn adjacent(i: usize, len: usize, back: bool) -> usize {
     }
 }
 
+impl MoveGuard {
+    pub(super) fn allows_hints(&self, open: Option<TableTool>) -> bool {
+        self.held.is_none() && open.is_none()
+    }
+}
+
 impl Scene {
+    pub(super) fn clear_hint(&mut self) {
+        self.delay = None;
+        self.hint = None;
+    }
+
     pub(super) fn submit(&mut self, cx: &mut Context<Host>) {
         if let Some(mut grid) = grid(&mut self.sessions)
             && let Ok(work) = self.choices.submit(&mut grid)
@@ -97,8 +108,7 @@ impl Scene {
     }
 
     fn activate(&mut self, key: Target, window: &mut Window, cx: &mut Context<Host>) {
-        self.delay = None;
-        self.hint = None;
+        self.clear_hint();
         let mut next = key;
         match key {
             Target::Tool(tool @ (Pins | Sort | Filter)) => {
@@ -200,8 +210,7 @@ impl Scene {
             self.open = None;
             self.choosing = false;
         }
-        self.delay = None;
-        self.hint = None;
+        self.clear_hint();
         if let Some(target) = next {
             self.focus(target, window, cx)
         } else {
@@ -234,14 +243,15 @@ impl Host {
             }
             Event::Dismiss => scene.close(window, cx),
             Event::Hover(tool, over) => {
-                scene.delay = None;
-                scene.hint = None;
-                if over && scene.open.is_none() {
+                scene.clear_hint();
+                if over && scene.moves.allows_hints(scene.open) {
                     let timer = cx.background_executor().timer(Duration::from_millis(380));
                     scene.delay = Some(cx.spawn(async move |host, cx| {
                         timer.await;
                         let _ = host.update(cx, |host, cx| {
-                            if let Some(scene) = &mut host.table {
+                            if let Some(scene) = &mut host.table
+                                && scene.moves.allows_hints(scene.open)
+                            {
                                 scene.hint = Some(tool);
                                 cx.notify();
                             }
@@ -370,6 +380,26 @@ mod tests {
         grid.accept_order(reply)?;
         assert_eq!(grid.selected.map(|(_, c)| c), Some(1));
         Ok(())
+    }
+
+    #[test]
+    fn captured_row_suppresses_toolbar_hints_until_release() {
+        let mut sessions = sample(TablePreset::default());
+        let live = grid(&mut sessions).expect("sample");
+        let key = live.surface_key();
+        let renderer = crate::content::table::scrolling_renderer(&live);
+        let layout = renderer.hit_layout(&live, key).expect("painted");
+        let mut moves = MoveGuard::default();
+        assert!(moves.allows_hints(None));
+        assert_eq!(moves.press(&mut sessions, key, &layout, 35., 72.), Some(1));
+        assert!(!moves.allows_hints(None));
+        assert!(
+            moves
+                .release(&mut sessions, &renderer, &mut Motion::default(), 72., true)
+                .is_none()
+        );
+        assert!(moves.allows_hints(None));
+        assert!(!moves.allows_hints(Some(Filter)));
     }
 
     #[test]

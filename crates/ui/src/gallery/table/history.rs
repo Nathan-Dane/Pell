@@ -235,8 +235,7 @@ impl Scene {
         self.renderer = Renderer::default();
         self.open = None;
         self.choosing = false;
-        self.delay = None;
-        self.hint = None;
+        self.clear_hint();
         self.input.update(cx, |field, cx| field.retire(window, cx));
         self.rebuild.waiting = true;
         self.pump(window, cx);
@@ -440,7 +439,7 @@ mod tests {
     ) -> Option<usize> {
         let live = grid(s)?;
         let key = live.surface_key();
-        let layout = renderer.painted_layout(&live, key)?;
+        let layout = renderer.hit_layout(&live, key)?;
         moves.press(s, key, &layout, 53., y)
     }
 

@@ -5,6 +5,7 @@ use std::ops::Range;
 
 mod drag;
 mod fit;
+pub mod motion;
 mod navigation;
 pub mod tools;
 pub use drag::{DragPreview, RowDrag, RowMove};

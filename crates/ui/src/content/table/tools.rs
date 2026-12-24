@@ -20,7 +20,6 @@ use pell_design::table::{
     tools::{self, Layout},
 };
 use pell_views::{
-    operations::FileCommand,
     presentation::{
         Control,
         table_tools::{self as copy, Choices, TableTool},
@@ -55,6 +54,7 @@ impl<F: Fn(&mut Host, Event, &mut Window, &mut Context<Host>) + Copy + 'static> 
 
 pub(crate) struct Toolbar<'a, F> {
     pub grid: &'a GridState<'a, &'a mut TablePane>,
+    pub files: FileAvailability,
     pub history: &'a [Control; 2],
     pub top: f32,
     pub scroll: &'a gpui::ScrollHandle,
@@ -133,18 +133,10 @@ fn shield(element: Stateful<Div>) -> Stateful<Div> {
         .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
 }
 
-fn symbol(tool: TableTool, sort: Option<Direction>) -> Icon {
-    match tool {
-        Header => Icon::HeaderRow,
-        Pins => Icon::PinColumns,
-        Compact => Icon::CompactSpacing,
-        Sort => match sort {
-            None => Icon::SortRows,
-            Some(Direction::Ascending) => Icon::SortAscending,
-            Some(Direction::Descending) => Icon::SortDescending,
-        },
-        Filter => Icon::Filter,
-    }
+#[derive(Clone, Copy)]
+pub(crate) struct FileAvailability {
+    pub save: bool,
+    pub save_as: bool,
 }
 
 pub(crate) struct Item {
@@ -155,13 +147,13 @@ pub(crate) struct Item {
     pub enabled: bool,
 }
 
-/// In layout order. The sample has no file, so file commands stay disabled.
+/// In layout order, with file availability supplied by the host.
 pub(crate) fn items(
     grid: &GridState<'_, impl std::ops::Deref<Target = TablePane>>,
     pins: usize,
     history: &[Control; 2],
+    files: FileAvailability,
 ) -> Result<Vec<Item>, TableError> {
-    let sort = grid.order().and_then(|o| o.sort.map(|(_, d)| d));
     let shared = |tool: Tool, enabled| Item {
         target: Target::Command(tool),
         name: tool.label().into(),
@@ -172,14 +164,17 @@ pub(crate) fn items(
     let tools = copy::read_only(grid, pins)?.map(|button| Item {
         target: Target::Tool(button.tool),
         name: button.name,
-        icon: symbol(button.tool, sort),
+        icon: button.icon,
         active: button.active,
         enabled: button.enabled,
     });
     let history = history
         .each_ref()
         .map(|c| shared(c.tool.expect("history tool"), c.activation.is_some()));
-    let files = [FileCommand::Save, FileCommand::SaveAs].map(|c| shared(c.tool(), false));
+    let files = [
+        shared(Tool::Save, files.save),
+        shared(Tool::SaveAs, files.save_as),
+    ];
     Ok(tools.into_iter().chain(history).chain(files).collect())
 }
 
@@ -244,7 +239,7 @@ impl<F: Dispatch> Toolbar<'_, F> {
 
     pub fn render(&self, placement: Placement, window: &Window, cx: &Context<Host>) -> Div {
         let Placement { layout, labels } = placement;
-        let Ok(items) = items(self.grid, self.pins.0, self.history) else {
+        let Ok(items) = items(self.grid, self.pins.0, self.history, self.files) else {
             return div();
         };
         // GPUI retains pending presses by element ID. The filter entity lives

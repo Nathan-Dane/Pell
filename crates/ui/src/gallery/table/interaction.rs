@@ -2,24 +2,26 @@ use super::*;
 use crate::modal::Escape;
 use pell_views::surface::table::OrderWork;
 
-fn change(grid: &mut GridState<'_, &mut TablePane>, choices: &mut Choices, target: Target) -> bool {
-    let pending = grid.order_pending();
-    match target {
-        Target::Tool(Header) => grid.set_header(!grid.header()),
-        Target::Tool(Compact) => {
-            let mut position = grid.position;
-            position.offset *= if grid.compact() { 32. / 24. } else { 24. / 32. };
-            grid.set_position(position);
-            grid.set_compact(!grid.compact());
-        }
-        Target::Pin(n) => table_tools::pin(grid, n),
-        Target::Order(i) => {
-            choices.direction = DIRECTIONS[i];
-            return true;
-        }
-        _ => return false,
+fn change(
+    grid: &mut GridState<'_, &mut TablePane>,
+    choices: &mut Choices,
+    target: Target,
+) -> Result<Option<OrderWork>, pell_views::surface::table::TableError> {
+    let command = match target {
+        Target::Tool(Header) => Change::ToggleHeader,
+        Target::Tool(Compact) => Change::ToggleCompact,
+        Target::Pin(n) => Change::Pin(n),
+        Target::Order(i) => Change::Sort(DIRECTIONS[i]),
+        _ => return Ok(None),
+    };
+    let compact = grid.compact();
+    let work = choices.apply(grid, command)?;
+    if compact != grid.compact() {
+        let mut position = grid.position;
+        position.offset *= if compact { 32. / 24. } else { 24. / 32. };
+        grid.set_position(position);
     }
-    pending && !grid.order_pending()
+    Ok(work)
 }
 
 fn run(work: OrderWork, cx: &mut Context<Host>) {
@@ -178,9 +180,9 @@ impl Scene {
                 }
                 self.reveal |= key == Target::Tool(Header);
                 if let Some(mut grid) = grid(&mut self.sessions)
-                    && change(&mut grid, &mut self.choices, key)
+                    && let Ok(Some(work)) = change(&mut grid, &mut self.choices, key)
                 {
-                    self.submit(cx);
+                    run(work, cx);
                 }
             }
             _ => return,
@@ -203,7 +205,7 @@ impl Scene {
         let Some(grid) = grid(&mut self.sessions) else {
             return;
         };
-        let Ok(items) = items(&grid, self.renderer.pins().0, &history) else {
+        let Ok(items) = items(&grid, self.renderer.pins().0, &history, SAMPLE_FILES) else {
             return;
         };
         for item in items.into_iter().filter(|item| item.enabled) {
@@ -358,17 +360,20 @@ mod tests {
         let mut choices = Choices::new(&grid);
         grid.set_selected(Some((1, 2)));
         choices.open(&grid, Sort);
-        assert!(change(&mut grid, &mut choices, Target::Order(1)));
-        let old = choices.submit(&mut grid)?.run(|| false)?;
+        let old = change(&mut grid, &mut choices, Target::Order(1))?
+            .expect("sort")
+            .run(|| false)?;
         grid.set_selected(Some((2, 1)));
         choices.open(&grid, Filter);
         choices.contains = "Clay".into();
+        let mut current = choices.submit(&mut grid)?.run(|| false)?;
         for key in [Target::Tool(Header), Target::Tool(Compact), Target::Pin(1)] {
-            let reply = choices.submit(&mut grid)?.run(|| false)?;
-            assert!(change(&mut grid, &mut choices, key));
+            let reply = current;
+            current = change(&mut grid, &mut choices, key)?
+                .expect("replacement")
+                .run(|| false)?;
             assert_eq!(grid.accept_order(reply), Err(TableError::Stale));
         }
-        let current = choices.submit(&mut grid)?.run(|| false)?;
         assert_eq!(grid.accept_order(old), Err(TableError::Stale));
         assert!(grid.order_pending());
         grid.accept_order(current)?;
@@ -378,7 +383,7 @@ mod tests {
         );
         assert_eq!(grid.display_rows(), 5);
         assert_eq!(grid.selected.map(|(_, c)| c), Some(1));
-        assert!(!change(&mut grid, &mut choices, Target::Tool(Header)));
+        assert!(change(&mut grid, &mut choices, Target::Tool(Header))?.is_none());
         choices.contains = "absent".into();
         let reply = choices.submit(&mut grid)?.run(|| false)?;
         grid.accept_order(reply)?;

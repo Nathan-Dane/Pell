@@ -578,7 +578,11 @@ you test states such as replacement confirmation without risking a document.
   for selection and caches column widths by index and font.
   The [toolbar](../crates/ui/src/content/table/tools.rs) uses
   [placement](../crates/design/src/table/tools.rs) and
-  [pane choices](../crates/views/src/presentation/table_tools.rs). Undo and
+  [shared tools](../crates/views/src/tool.rs). Follow settings and pending
+  order replacement through [pane choices](../crates/views/src/presentation/table_tools.rs).
+  Run `cargo test --locked -p pell-views table_tools`. The
+  [gallery host](../crates/ui/src/gallery/table.rs) supplies file command availability.
+  Undo and
   Redo follow the history controls from [the presenter](../crates/views/src/presentation.rs).
   [Gallery interaction](../crates/ui/src/gallery/table/interaction.rs)
   routes focus and delivers background sort and filter results to the pane.

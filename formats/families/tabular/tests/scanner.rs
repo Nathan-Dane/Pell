@@ -335,7 +335,7 @@ fn callbacks_count_only_complete_records() {
             vec![1, 3],
         ),
     ] {
-        let mut scanner = Scanner::new(COMMA);
+        let mut scanner = Scanner::new(COMMA, 0);
         let mut actual = Vec::new();
         let mut emit = |_: Record, count| actual.push(count);
         for bytes in [&b"\n\"a,b\",,\r\n"[..], tail.as_bytes()] {

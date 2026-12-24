@@ -1,4 +1,5 @@
 use super::*;
+use crate::modal::Escape;
 use pell_views::surface::table::OrderWork;
 use std::time::Duration;
 
@@ -45,6 +46,21 @@ fn adjacent(i: usize, len: usize, back: bool) -> usize {
     } else {
         (i + 1) % len
     }
+}
+
+#[derive(Debug, PartialEq)]
+enum Level {
+    Columns,
+    Panel,
+}
+
+// One press leaves one level, so a held Escape leaves no more.
+fn leaving(event: &KeyDownEvent, choosing: bool) -> Option<Level> {
+    (Escape::from_event(event) == Some(Escape::Fresh)).then_some(if choosing {
+        Level::Columns
+    } else {
+        Level::Panel
+    })
 }
 
 impl MoveGuard {
@@ -295,11 +311,13 @@ impl Host {
         if crate::is_traversal(stroke) {
             scene.tab(&self.focus, stroke.modifiers.shift, window, cx);
         } else if key == "escape" && scene.open.is_some() {
-            if scene.choosing {
-                scene.choosing = false;
-                scene.focus(Target::Column, window, cx);
-            } else {
-                scene.close(window, cx);
+            match leaving(event, scene.choosing) {
+                Some(Level::Columns) => {
+                    scene.choosing = false;
+                    scene.focus(Target::Column, window, cx);
+                }
+                Some(Level::Panel) => scene.close(window, cx),
+                None => {}
             }
         } else if matches!(key, "left" | "right" | "up" | "down") && !stroke.modifiers.modified() {
             let back = matches!(key, "left" | "up");
@@ -400,6 +418,21 @@ mod tests {
         );
         assert!(moves.allows_hints(None));
         assert!(!moves.allows_hints(Some(Filter)));
+    }
+
+    #[test]
+    fn held_escape_leaves_only_one_panel_level() {
+        let mut event = KeyDownEvent {
+            keystroke: Keystroke::parse("escape").expect("key"),
+            is_held: false,
+            prefer_character_input: false,
+        };
+        assert_eq!(leaving(&event, true), Some(Level::Columns));
+        event.is_held = true;
+        assert_eq!(leaving(&event, false), None);
+        assert_eq!(leaving(&event, true), None);
+        event.is_held = false;
+        assert_eq!(leaving(&event, false), Some(Level::Panel));
     }
 
     #[test]

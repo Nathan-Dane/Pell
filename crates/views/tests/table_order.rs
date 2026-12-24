@@ -336,8 +336,12 @@ fn closed_replaced_and_source_round_trip_reject_late_replies() {
             .expect("ready");
         match action {
             "close" => {
+                let table = sessions.active_id().expect("table");
                 sessions.begin_tab_close();
-                sessions.finish_close();
+                assert_eq!(
+                    sessions.finish_close(),
+                    pell_views::CloseStep::Removed(table)
+                );
             }
             "replace" => {
                 sessions.replace_active(Screen::Example(Presenter::untitled()));

@@ -44,6 +44,33 @@ fn wide_pane_centers_proportional_columns_and_limits_zoom() {
 }
 
 #[test]
+fn narrow_pane_clips_the_outer_grip_without_shifting_the_table() {
+    let table = Automatic::new(&[100., 100.], Some(10)).expect("widths");
+    for left in [0., 100.] {
+        let pane = Bounds {
+            left,
+            right: left + 392.,
+            ..OPEN
+        };
+        let grid = table.layout(VIEW, SCROLLED, pane, 1.);
+        assert_eq!(grid.zoom(), 1.5);
+        // The visible gutter spans 60 points after the 16-point margin.
+        assert_eq!(grid.gutter(), left..left + 76.);
+        assert_eq!(grid.column(0), Some(left + 76.0..left + 226.));
+        assert_eq!(grid.column(1), Some(left + 226.0..pane.right - 16.));
+        let y = grid.body_top();
+        assert_eq!(grid.hit(left - 1., y), None);
+        assert_eq!(grid.hit(left, y), Some(Hit::Grip(0)));
+        assert_eq!(grid.hit(left + 75., y), Some(Hit::Grip(0)));
+        assert_eq!(
+            grid.hit(left + 76., y),
+            Some(Hit::Cell { row: 0, column: 0 })
+        );
+        assert_eq!(grid.hit(pane.right - 16., y), None);
+    }
+}
+
+#[test]
 fn narrow_pane_crosses_minimum_and_restores_full_viewport() {
     let table = Automatic::new(&[100., 200., 60.], Some(10)).expect("widths");
     let narrow = Bounds {

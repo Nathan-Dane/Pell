@@ -103,12 +103,13 @@ impl Automatic {
         }
         let wide = (width * 0.7).min(600. * zoom).max(least * zoom).round();
         let lead = (GUTTER - SIDE) * zoom;
-        let origin = pane.left + snap((width - wide) / 2.).max(SIDE * zoom);
+        let origin = pane.left + snap((width - wide) / 2.);
         let base = usize::from(view.header && view.records > 0);
         let fit = Fit {
             zoom,
             records,
-            left: origin - SIDE * zoom,
+            // Clip only the outer grip area, keeping the visible table centered.
+            left: (origin - SIDE * zoom).max(pane.left),
             cells: origin + lead,
             first,
             stretch: f64::from(wide - lead) / cells,

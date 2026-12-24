@@ -31,7 +31,9 @@ fn start(sessions: &mut WindowSessions, path: &str) -> (u64, OpenWork) {
     let mut flow = FileLifecycle::default();
     flow.open_menu();
     let source = sessions.file_source();
-    let picker = flow.start_picker(FileKind::Open, source).unwrap();
+    let picker = flow
+        .start_picker(FileKind::Open, source)
+        .expect("open picker");
     let Some(PickerCompletion::Job(job)) =
         flow.picked(picker, source, Ok::<_, ()>(Some(path.into())))
     else {
@@ -39,7 +41,7 @@ fn start(sessions: &mut WindowSessions, path: &str) -> (u64, OpenWork) {
     };
     (
         flow.generation(),
-        sessions.start_open(&mut flow, job).unwrap(),
+        sessions.start_open(&mut flow, job).expect("admitted read"),
     )
 }
 

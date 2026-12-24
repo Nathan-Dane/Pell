@@ -301,6 +301,7 @@ impl Host {
 
     fn restore_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !window.is_window_active() {
+            self.launch_keys.deactivate();
             self.press = None;
             self.modal_press = None;
             self.disarm_tab_filter();
@@ -529,11 +530,9 @@ impl Render for Host {
         };
         let content = pointer_focus(interactive, cx)
             .capture_key_down(cx.listener(|host, event: &gpui::KeyDownEvent, window, cx| {
-                if host.launch_keys.suppress(
-                    host.opening.is_some(),
-                    &event.keystroke.key,
-                    event.is_held,
-                ) {
+                if host.launch_keys.suppress(host.opening.is_some(), event) {
+                    // X11 checks propagation before forwarding key_char to
+                    // the text handler, independently of the default action.
                     window.prevent_default();
                     cx.stop_propagation();
                 }

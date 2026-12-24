@@ -55,15 +55,22 @@ impl Opening {
 pub(crate) struct LaunchKeys(Vec<String>);
 
 impl LaunchKeys {
-    pub(crate) fn suppress(&mut self, opening: bool, key: &str, held: bool) -> bool {
-        if held {
-            return opening || self.0.iter().any(|pressed| pressed == key);
+    pub(crate) fn suppress(&mut self, opening: bool, event: &gpui::KeyDownEvent) -> bool {
+        // X11 drops the synthetic key-up between repeats but reports each
+        // down as fresh. Only an actual release ends a launch press.
+        let key = &event.keystroke.key;
+        if self.0.contains(key) {
+            return true;
         }
-        self.release(key);
         if opening {
-            self.0.push(key.to_owned());
+            self.0.push(key.clone());
         }
-        false
+        opening && event.is_held
+    }
+
+    pub(crate) fn deactivate(&mut self) {
+        // The release may go to another window.
+        self.0.clear();
     }
 
     pub(crate) fn release(&mut self, key: &str) {
@@ -174,18 +181,51 @@ mod tests {
         }
     }
 
+    fn down(key: &str, is_held: bool) -> gpui::KeyDownEvent {
+        gpui::KeyDownEvent {
+            keystroke: gpui::Keystroke::parse(key).expect("valid key"),
+            is_held,
+            prefer_character_input: false,
+        }
+    }
+
     #[test]
-    fn launch_repeats_cannot_type_or_cancel_across_transitions() {
+    fn escape_needs_a_release_before_it_can_cancel_after_reveal() {
         let mut keys = LaunchKeys::default();
-        assert!(!keys.suppress(true, "a", false));
-        assert!(!keys.suppress(true, "escape", false));
-        assert!(keys.suppress(true, "escape", true));
-        assert!(keys.suppress(false, "a", true));
-        assert!(keys.suppress(false, "escape", true));
+        let escape = down("escape", false);
+        assert!(!keys.suppress(true, &escape));
+        assert!(keys.suppress(true, &escape));
+        assert!(keys.suppress(true, &down("escape", true)));
+        keys.release("escape");
+        assert!(!keys.suppress(true, &escape));
+        assert!(keys.suppress(false, &escape));
+    }
+
+    #[test]
+    fn a_launch_press_cannot_deliver_characters_to_the_arriving_editor() {
+        let mut keys = LaunchKeys::default();
+        let mut letter = down("a", false);
+        letter.keystroke.key_char = Some("a".into());
+        assert!(!keys.suppress(true, &letter));
+        assert!(!keys.suppress(true, &down("tab", false)));
+        keys.release("tab");
+        assert!(keys.suppress(false, &letter));
+        assert!(keys.suppress(false, &down("a", true)));
+        assert!(!keys.suppress(false, &down("b", false)));
         keys.release("a");
-        assert!(!keys.suppress(false, "a", false));
-        assert!(!keys.suppress(false, "a", true));
-        assert!(!keys.suppress(false, "escape", false));
+        assert!(!keys.suppress(false, &letter));
+        assert!(!keys.suppress(false, &letter));
+        assert!(!keys.suppress(false, &down("a", true)));
+    }
+
+    #[test]
+    fn losing_window_focus_retires_launch_presses_even_without_key_up() {
+        let mut keys = LaunchKeys::default();
+        assert!(keys.suppress(true, &down("a", true)));
+        assert!(!keys.suppress(true, &down("escape", false)));
+        keys.deactivate();
+        assert!(!keys.suppress(true, &down("escape", false)));
+        assert!(!keys.suppress(false, &down("a", false)));
     }
 
     #[test]
@@ -203,6 +243,6 @@ mod tests {
         assert!(note.destination().is_none());
         let input = note.source_capture().expect("ready to type");
         note.insert_source(&input, None, "a").expect("first key");
-        assert!(sessions.active().unwrap().dirty());
+        assert!(sessions.active().expect("starter note").dirty());
     }
 }

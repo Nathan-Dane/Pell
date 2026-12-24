@@ -210,7 +210,10 @@ impl<F: Dispatch> Toolbar<'_, F> {
         let Ok(items) = copy::with_history(self.grid, self.pins.0, self.presentation) else {
             return div();
         };
-        let mut bar = shield(place(island(self.p).id("table-tools"), layout.bar))
+        // GPUI retains pending presses by element ID. The filter entity lives
+        // for exactly one index, so a held Undo cannot cross a rebuild.
+        let bar_id = ("table-tools", self.input.entity_id());
+        let mut bar = shield(place(island(self.p).id(bar_id), layout.bar))
             .role(Role::Group)
             .aria_label(copy::GROUP)
             .flex_nowrap()

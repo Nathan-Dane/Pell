@@ -305,6 +305,23 @@ mod tests {
         assert_eq!(grid(&mut s).expect("visible sample").display_rows(), 5);
         assert!(frame(&mut s).start(&mut s, true).is_none());
         assert_eq!(text(&s), moved);
+
+        // A history change clears the projection and any in-flight draft.
+        choices.direction = Some(pell_views::surface::table::Direction::Ascending);
+        let work = choices
+            .submit(&mut grid(&mut s).expect("filtered"))
+            .expect("sort");
+        let stale = work.run(|| false).expect("sort reply");
+        assert!(frame(&mut s).activate(&mut s, Undo));
+        rebuild.waiting = true;
+        let reply = rebuild.next(&mut s).expect("rebuild").execute();
+        let fresh = rebuild.deliver(&mut s, reply).expect("fresh choices");
+        assert!(fresh.contains.is_empty() && fresh.direction.is_none());
+        let mut live = grid(&mut s).expect("rebuilt");
+        assert!(live.accept_order(stale).is_err());
+        assert!(choices.submit(&mut live).is_err());
+        assert!(!live.moves_locked());
+        assert_eq!(text(&s), original);
     }
 
     #[test]

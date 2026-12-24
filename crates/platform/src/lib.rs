@@ -1,7 +1,7 @@
 //! Shared native window lifecycle for the desktop and component gallery.
 mod materials;
 mod urls;
-pub use materials::{MaterialCapabilities, WindowMaterials, increased_contrast};
+pub use materials::{MaterialCapabilities, WindowMaterials, increased_contrast, reduced_motion};
 pub use urls::OpenEvents;
 
 use gpui::{

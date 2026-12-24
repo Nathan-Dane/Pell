@@ -24,17 +24,9 @@ impl Notices {
     }
 
     pub(super) fn start_job(&mut self, flow: &FileLifecycle) {
-        // Save and Save As inside Close continue the same decision.
-        if flow.decision().is_none_or(|d| d.is_replacement()) {
+        // A child save continues the decision that covered the notice.
+        if flow.decision().is_none() {
             self.replace(None);
-        }
-    }
-
-    /// Automatic tab changes keep pending messages unless mounting the
-    /// tab itself raised a new one.
-    pub(crate) fn restore_after_mount(&mut self, previous: Self) {
-        if self.card.is_none() {
-            *self = previous;
         }
     }
 
@@ -107,22 +99,23 @@ fn notice_retains_names_and_refusals_in_either_order_until_dismissed() {
 }
 
 #[test]
-fn cancel_close_restores_a_refusal_before_paint_and_keeps_other_failures() {
+fn automatic_mount_keeps_a_refusal_before_paint_and_independent_failures() {
+    use crate::desktop::Mount;
     let mut notices = Notices::default();
     notices.refuse();
-    let pending = std::mem::take(&mut notices);
-    notices.replace(None);
-    notices.restore_after_mount(pending);
-    assert!(notices.as_ref().is_some());
-    assert!(notices.refused);
-
+    for reason in [Mount::Automatic, Mount::CancelClose] {
+        reason.finish(&mut notices);
+        assert!(notices.as_ref().is_some());
+        assert!(notices.refused);
+    }
     notices.failed("missing".into(), labels::OPEN_FAILED);
     assert_eq!(notices.names, ["missing"]);
     assert_eq!(
         notices.reason(labels::OPEN_FAILED),
         labels::OPEN_FAILED_AND_REFUSED
     );
-    notices.replace(None);
+    Mount::Choose.finish(&mut notices);
+    Mount::Automatic.finish(&mut notices);
     assert!(notices.as_ref().is_none());
     assert!(!notices.refused);
 }

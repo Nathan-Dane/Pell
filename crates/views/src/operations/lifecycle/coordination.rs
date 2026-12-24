@@ -3,7 +3,10 @@
 use super::{
     FileCompletion, FileDelivery, FileError, FileJob, FileKind, FileLifecycle, FilePhase, Opened,
 };
-use crate::operations::{Files, JobOperation, OpenId, OpenTarget, ReadOutcome, ReadSource, read};
+use crate::operations::{
+    Decision, Files, JobOperation, OpenId, OpenTarget, ReadOutcome, ReadSource, Transition, read,
+};
+use crate::presentation::{CloseAnswer, CloseRequest};
 
 use crate::window::{Screen, WindowSessions};
 use std::{collections::VecDeque, path::PathBuf};
@@ -307,18 +310,33 @@ impl SystemOpens {
         }
     }
 
-    pub(crate) fn cancel_window_prompt(&mut self) {
-        if let Some((_, ReadSource::Document(target))) = &mut self.focus {
-            target.cancel_focus_prompt();
-        }
-    }
-
     pub(crate) fn yield_focus(&mut self) {
         self.focus = None;
     }
 }
 
 impl WindowSessions {
+    /// Only a confirmed Cancel retires the captured prompt. Tab close has
+    /// no window origin to restore, and a stale answer keeps the decision.
+    pub fn answer_decision(
+        &mut self,
+        decision: Decision,
+        request: CloseRequest,
+        answer: CloseAnswer,
+    ) -> Transition {
+        let Some(Screen::Example(presenter)) = self.active_mut() else {
+            return Transition::Confirm(decision);
+        };
+        let transition = decision.answer(presenter, request, answer);
+        if matches!(transition, Transition::Stay)
+            && matches!(answer, CloseAnswer::Cancel)
+            && let Some((_, ReadSource::Document(target))) = &mut self.system.focus
+        {
+            target.cancel_focus_prompt(request);
+        }
+        transition
+    }
+
     /// Capture focus eligibility at intake, before waiting for a write,
     /// close decision or worker slot. No picker or save state is changed.
     #[must_use]

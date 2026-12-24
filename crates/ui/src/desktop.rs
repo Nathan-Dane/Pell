@@ -133,27 +133,25 @@ impl Tabs {
     }
 }
 
-pub(super) enum TabSwitch {
+#[derive(Clone, Copy)]
+pub(super) enum Mount {
     Choose,
-    ReviewClose,
+    Automatic,
     CancelClose,
 }
 
-impl TabSwitch {
-    /// A close sequence can mount several tabs before messages become visible.
-    /// Only restoring the same tab leaves a new Open's focus claim untouched.
-    pub(super) fn prepare(
-        self,
-        sessions: &mut WindowSessions,
-        id: OpenId,
-        notices: &mut Notices,
-    ) -> Notices {
+impl Mount {
+    /// Restoring the same tab after Cancel leaves the pending Open's focus claim intact.
+    pub(super) fn before_switch(self, sessions: &mut WindowSessions, id: OpenId) {
         if !matches!(self, Self::CancelClose) || sessions.active_id() != Some(id) {
             sessions.yield_focus();
         }
-        match self {
-            Self::Choose => Notices::default(),
-            Self::ReviewClose | Self::CancelClose => std::mem::take(notices),
+    }
+
+    /// An automatic successor, even the empty window, is not a dismissal.
+    pub(super) fn finish(self, notices: &mut Notices) {
+        if matches!(self, Self::Choose) {
+            notices.replace(None);
         }
     }
 }
@@ -178,7 +176,7 @@ impl Host {
         }
     }
 
-    fn mounted(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn mounted(&mut self, reason: Mount, window: &mut Window, cx: &mut Context<Self>) {
         self.opening = None;
         self.end_drag(window, cx);
         self.tabs.epoch += 1;
@@ -195,7 +193,7 @@ impl Host {
         if !self.file_in_flight() {
             self.file_lifecycle.dismiss();
         }
-        self.file_notice.replace(None);
+        reason.finish(&mut self.file_notice);
         self.remember_current();
         self.recheck_file(cx);
         self.focus_screen(window, cx);
@@ -203,13 +201,13 @@ impl Host {
     }
 
     pub(super) fn switch_tab(&mut self, id: OpenId, window: &mut Window, cx: &mut Context<Self>) {
-        self.mount_tab(id, TabSwitch::Choose, window, cx);
+        self.mount_tab(id, Mount::Choose, window, cx);
     }
 
-    fn mount_tab(
+    pub(super) fn mount_tab(
         &mut self,
         id: OpenId,
-        reason: TabSwitch,
+        reason: Mount,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -221,7 +219,7 @@ impl Host {
             self.hold_file_work(cx);
             return;
         }
-        let notice = reason.prepare(&mut self.sessions, id, &mut self.file_notice);
+        reason.before_switch(&mut self.sessions, id);
         // Retire input against the outgoing document before it is parked.
         self.end_input(window, cx);
         let previous = self.sessions.active_id();
@@ -236,8 +234,7 @@ impl Host {
                 self.tabs.parked.insert(previous, outgoing);
             }
         }
-        self.mounted(window, cx);
-        self.file_notice.restore_after_mount(notice);
+        self.mounted(reason, window, cx);
         self.tabs.pristine = pristine;
         if let Some(review) = review {
             self.restore_file_review(review, window, cx);
@@ -258,6 +255,7 @@ impl Host {
     pub(super) fn add_document(
         &mut self,
         opened: Opened,
+        reason: Mount,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -281,7 +279,7 @@ impl Host {
             }
         }
         self.editor.reset_viewport();
-        self.mounted(window, cx);
+        self.mounted(reason, window, cx);
     }
 
     /// Add a finished read without moving focus, selection or the viewport.
@@ -342,7 +340,7 @@ impl Host {
         match self.sessions.finish_close() {
             CloseStep::Window => pell_platform::close(window),
             CloseStep::Review(id) => {
-                self.mount_tab(id, TabSwitch::ReviewClose, window, cx);
+                self.mount_tab(id, Mount::Automatic, window, cx);
                 self.request_leave(Continuation::Close, None, window, cx);
             }
             CloseStep::Removed(_) => {
@@ -354,7 +352,7 @@ impl Host {
                 let review = self.sessions.take_review(id);
                 let native = self.tabs.unpark(id);
                 drop(self.exchange(native));
-                self.mounted(window, cx);
+                self.mounted(Mount::Automatic, window, cx);
                 if let Some(review) = review {
                     self.restore_file_review(review, window, cx);
                 }
@@ -380,12 +378,12 @@ impl Host {
         self.cancel_key_hints(cx);
         self.end_sidebar_drag(cx);
         self.tab_navigation = window.last_input_was_keyboard();
-        self.mounted(window, cx);
+        self.mounted(Mount::Automatic, window, cx);
     }
 
     pub(super) fn cancel_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self.sessions.cancel_close() {
-            self.mount_tab(id, TabSwitch::CancelClose, window, cx);
+            self.mount_tab(id, Mount::CancelClose, window, cx);
         } else {
             self.focus_screen(window, cx);
         }

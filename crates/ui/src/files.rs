@@ -8,6 +8,7 @@ mod review;
 
 use super::{
     ButtonKind, Host, Palette, Screen, controls,
+    desktop::Mount,
     empty::PickerReturn,
     frame,
     icon::{Icon, IconSize, icon, lead, text_lead},
@@ -804,6 +805,7 @@ impl Host {
                     let launch = self.acknowledge_launch(Some(command));
                     self.add_document(
                         Opened::Editable(pell_views::presentation::Presenter::untitled()),
+                        Mount::Choose,
                         window,
                         cx,
                     );
@@ -1114,8 +1116,6 @@ impl Host {
         cx: &mut Context<Self>,
     ) {
         cx.notify();
-        // Automatic activation must not clear a sibling Open's failure.
-        let mut notice = std::mem::take(&mut self.file_notice);
         match result {
             OpenResult::Retry(work) => self.run_open(work, files, window, cx),
             OpenResult::Ignore => {}
@@ -1129,24 +1129,23 @@ impl Host {
                 }
                 let name = CloseRequest::native_label(path.file_name().unwrap_or(path.as_os_str()));
                 let message = failure(FileKind::Open, error);
-                notice.failed(name, message);
+                self.file_notice.failed(name, message);
             }
             OpenResult::Opened(opened, focus) => {
                 // The first document has nothing to interrupt, even while a
                 // picker is open.
                 if self.window_empty() || (focus && self.open_can_focus(window, cx)) {
-                    self.add_document(opened, window, cx);
+                    self.add_document(opened, Mount::Automatic, window, cx);
                 } else {
                     self.add_background_document(opened);
                 }
             }
             OpenResult::Activate(id, focus) => {
                 if focus && self.open_can_focus(window, cx) {
-                    self.switch_tab(id, window, cx);
+                    self.mount_tab(id, Mount::Automatic, window, cx);
                 }
             }
         }
-        self.file_notice.restore_after_mount(notice);
     }
 
     /// The source is unchanged. Native modality, preedit and work in the

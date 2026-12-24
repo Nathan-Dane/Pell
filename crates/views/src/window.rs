@@ -265,11 +265,7 @@ impl WindowSessions {
         }
     }
     pub fn cancel_close(&mut self) -> Option<OpenId> {
-        let origin = self.workspace.cancel_close()?;
-        if self.active_id() == Some(origin) {
-            self.system.cancel_window_prompt();
-        }
-        Some(origin)
+        self.workspace.cancel_close()
     }
     pub fn finish_close(&mut self) -> CloseStep {
         let step = self.workspace.finish_close();

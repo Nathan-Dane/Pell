@@ -1,6 +1,8 @@
-//! Retain the synthetic pane across frames. No document or file actions.
+//! Pathless table samples keep their own history behind inert gallery chrome.
 use super::{Chrome, Host, Palette, application, controls_scroll_insets, is_controls_caption_gap};
+mod history;
 mod interaction;
+use history::{Command, Frame, Rebuild};
 
 use crate::{
     content::table::{
@@ -21,7 +23,14 @@ use pell_views::presentation::{
     field::Field,
     table_tools::{self, Choices, TableTool},
 };
-use pell_views::{presentation::gallery_table, surface::table::GridState};
+use pell_views::{
+    presentation::{Presentation, gallery_table},
+    surface::{
+        SurfaceKey,
+        table::{GridState, TablePane},
+    },
+    window::{Screen, WindowSessions},
+};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct TablePreset {
@@ -32,7 +41,8 @@ pub struct TablePreset {
 }
 
 pub(crate) struct Scene {
-    grid: GridState<'static>,
+    sessions: WindowSessions,
+    rebuild: Rebuild,
     renderer: Renderer,
     choices: Choices,
     reveal: bool,
@@ -45,17 +55,33 @@ pub(crate) struct Scene {
     delay: Option<Task<()>>,
 }
 
-fn sample(preset: TablePreset) -> GridState<'static> {
-    let mut grid = if preset.large {
-        gallery_table::large()
-    } else {
-        gallery_table::small()
+fn grid(sessions: &mut WindowSessions) -> Option<GridState<'_, &mut TablePane>> {
+    let open = sessions.active_id()?;
+    let Screen::Example(p) = sessions.active_mut()? else {
+        return None;
     };
+    p.table_mut(open)
+}
+
+fn presentation(sessions: &WindowSessions) -> Option<Presentation> {
+    let Screen::Example(p) = sessions.active()? else {
+        return None;
+    };
+    Some(p.present())
+}
+
+fn sample(preset: TablePreset) -> WindowSessions {
+    let mut sessions = if preset.large {
+        gallery_table::large_session()
+    } else {
+        gallery_table::small_session()
+    };
+    let mut grid = grid(&mut sessions).expect("built-in sample");
     grid.set_header(preset.header);
     grid.set_requested_pins(usize::from(preset.pin));
     grid.set_compact(preset.compact);
     grid.set_selected(grid.file_record(0).map(|record| (record, 0)));
-    grid
+    sessions
 }
 
 // The field consumes Escape and Enter before the table's key handler can
@@ -73,8 +99,7 @@ fn dismiss_filter(
 }
 
 impl Scene {
-    pub(crate) fn new(preset: TablePreset, window: &mut Window, cx: &mut Context<Host>) -> Self {
-        let grid = sample(preset);
+    fn filter(window: &mut Window, cx: &mut Context<Host>) -> Entity<TextField> {
         let input = cx.new(|cx| {
             search::input(
                 Field::new("", pell_views::presentation::field::MAX_BYTES).expect("empty filter"),
@@ -82,8 +107,10 @@ impl Scene {
                 cx,
             )
         });
-        cx.subscribe_in(&input, window, |host, _, event, window, cx| {
-            let Some(scene) = &mut host.table else { return };
+        cx.subscribe_in(&input, window, |host, emitter, event, window, cx| {
+            let Some(scene) = host.table.as_mut().filter(|scene| &scene.input == emitter) else {
+                return;
+            };
             if let field::Event::Change(value) = event {
                 scene.choices.contains.clone_from(value);
                 scene.submit(cx);
@@ -94,6 +121,13 @@ impl Scene {
             }
         })
         .detach();
+        input
+    }
+
+    pub(crate) fn new(preset: TablePreset, window: &mut Window, cx: &mut Context<Host>) -> Self {
+        let mut sessions = sample(preset);
+        let grid = grid(&mut sessions).expect("initial index");
+        let input = Self::filter(window, cx);
         let mut focus = Vec::new();
         for button in table_tools::read_only(&grid, 0).expect("complete table") {
             focus.push((Target::Tool(button.tool), cx.focus_handle()));
@@ -118,7 +152,8 @@ impl Scene {
             input,
             hint: None,
             delay: None,
-            grid,
+            sessions,
+            rebuild: Rebuild::default(),
             renderer: Renderer::default(),
         }
     }
@@ -158,10 +193,19 @@ impl Host {
         let chrome = Chrome::layout(caption, size.width);
         let (top, _) = controls_scroll_insets(caption, chrome);
         let scene = self.table.as_mut().expect("table scene");
-        let key = scene.grid.surface_key();
+        let focused = scene.focused(window);
+        let root = application("table-gallery", p).pt(top);
+        let Some(view) = presentation(&scene.sessions) else {
+            return root;
+        };
+        let Some(mut live) = grid(&mut scene.sessions) else {
+            return root.track_focus(&self.focus);
+        };
+        let frame = Frame::new(&live, &view);
+        let key = frame.key;
         let height = (size.height - top).as_f32().max(0.);
         let width = size.width.as_f32();
-        let placement = Placement::new(&scene.grid, width, height, window);
+        let placement = Placement::new(&live, width, height, window);
         let usable = placement.as_ref().map_or(
             Bounds {
                 left: 0.,
@@ -175,7 +219,7 @@ impl Host {
         let table = scene
             .renderer
             .render(
-                &mut scene.grid,
+                &mut live,
                 Area {
                     width,
                     height,
@@ -191,8 +235,11 @@ impl Host {
                 MouseButton::Left,
                 cx.listener(move |host, event: &MouseDownEvent, window, cx| {
                     let Some(scene) = &mut host.table else { return };
+                    let Some(mut grid) = grid(&mut scene.sessions) else {
+                        return;
+                    };
                     if scene.renderer.pick(
-                        &mut scene.grid,
+                        &mut grid,
                         key,
                         event.position.x.as_f32(),
                         (event.position.y - top).as_f32(),
@@ -204,31 +251,36 @@ impl Host {
                 }),
             )
             .on_key_down(cx.listener(move |host, event: &KeyDownEvent, window, cx| {
-                let Some(direction) = movement(&event.keystroke, host.focus.is_focused(window))
-                else {
+                let focused = host.focus.is_focused(window);
+                if focused && let Some(command) = history::command(&event.keystroke) {
+                    host.table_command(frame, command, window, cx);
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
+                let Some(direction) = movement(&event.keystroke, focused) else {
                     return;
                 };
                 let Some(scene) = &mut host.table else { return };
-                if scene.renderer.navigate(&mut scene.grid, key, direction) {
+                let Some(mut grid) = grid(&mut scene.sessions) else {
+                    return;
+                };
+                if scene.renderer.navigate(&mut grid, key, direction) {
                     cx.notify();
                     cx.stop_propagation();
                 }
             }));
-        if previous_pins != scene.renderer.pins().0
-            && matches!(scene.focused(window), Some(Target::Pin(_)))
-        {
-            scene.focus(Target::Pin(scene.renderer.pins().0), window, cx);
-        }
         let tools = placement.map(|placement| {
             let hint = if self.tab_navigation
-                && let Some(Target::Tool(tool)) = scene.focused(window)
+                && let Some(Target::Tool(tool)) = focused
             {
                 Some(tool)
             } else {
                 scene.hint
             };
             Toolbar {
-                grid: &scene.grid,
+                grid: &live,
+                presentation: &view,
                 choices: &scene.choices,
                 pins: scene.renderer.pins(),
                 open: scene.open,
@@ -239,39 +291,50 @@ impl Host {
                 focus: &scene.focus,
                 keyboard: self.tab_navigation,
                 p,
-                dispatch: Host::table_event,
+                dispatch: move |host: &mut Host,
+                                event,
+                                window: &mut Window,
+                                cx: &mut Context<Host>| {
+                    host.table_event(frame, event, window, cx)
+                },
                 top: top.as_f32(),
             }
             .render(placement, window, cx)
         });
-        application("table-gallery", p)
-            .pt(top)
-            .child(
-                div()
-                    .relative()
-                    .w_full()
-                    .h(px(height))
-                    .child(table)
-                    .children(tools)
-                    .on_key_down(cx.listener(Host::table_key)),
-            )
-            .on_scroll(cx.listener(move |host, event: &ScrollEvent, _, cx| {
-                if event.position.y < top
-                    && !is_controls_caption_gap(caption, chrome, size.width, top, event.position)
-                {
-                    return;
-                }
-                let Some(scene) = &mut host.table else { return };
-                let delta = event.delta.pixel_delta(px(scene.renderer.row_height()));
-                let (x, y) = if event.modifiers.shift && delta.x == px(0.) {
-                    (-delta.y.as_f32(), 0.)
-                } else {
-                    (-delta.x.as_f32(), -delta.y.as_f32())
-                };
-                if scene.renderer.scroll(&mut scene.grid, key, x, y) {
-                    cx.notify();
-                }
-            }))
+        if previous_pins != scene.renderer.pins().0 && matches!(focused, Some(Target::Pin(_))) {
+            scene.focus(Target::Pin(scene.renderer.pins().0), window, cx);
+        }
+        root.child(
+            div()
+                .relative()
+                .w_full()
+                .h(px(height))
+                .child(table)
+                .children(tools)
+                .on_key_down(cx.listener(move |host, event, window, cx| {
+                    host.table_key(frame, event, window, cx)
+                })),
+        )
+        .on_scroll(cx.listener(move |host, event: &ScrollEvent, _, cx| {
+            if event.position.y < top
+                && !is_controls_caption_gap(caption, chrome, size.width, top, event.position)
+            {
+                return;
+            }
+            let Some(scene) = &mut host.table else { return };
+            let delta = event.delta.pixel_delta(px(scene.renderer.row_height()));
+            let (x, y) = if event.modifiers.shift && delta.x == px(0.) {
+                (-delta.y.as_f32(), 0.)
+            } else {
+                (-delta.x.as_f32(), -delta.y.as_f32())
+            };
+            let Some(mut grid) = grid(&mut scene.sessions) else {
+                return;
+            };
+            if scene.renderer.scroll(&mut grid, key, x, y) {
+                cx.notify();
+            }
+        }))
     }
 }
 
@@ -296,7 +359,8 @@ mod tests {
 
     #[test]
     fn selection_starts_at_the_first_cell_and_only_grid_keys_move_it() {
-        let grid = sample(TablePreset::default());
+        let mut sessions = sample(TablePreset::default());
+        let grid = grid(&mut sessions).expect("grid");
         assert_eq!(grid.selected, Some((0, 0)));
         for (name, plain, far) in [
             ("left", Movement::Left, Movement::FirstColumn),

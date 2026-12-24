@@ -12,9 +12,11 @@ use pell_design::table::{
 use pell_views::surface::{
     SurfaceKey,
     table::{
-        Cell, CellKind, GridState, IndexKey, Position, TableError, TableState, Window as Cells,
+        Cell, CellKind, GridState, IndexKey, Position, TableError, TablePane, TableState,
+        Window as Cells,
     },
 };
+use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, LazyLock};
 
 static TABULAR: LazyLock<FontFeatures> =
@@ -58,7 +60,10 @@ impl Frame {
     }
 }
 
-fn complete_records(grid: &GridState<'_>, sample: &Cells) -> Option<usize> {
+fn complete_records(
+    grid: &GridState<'_, impl Deref<Target = TablePane>>,
+    sample: &Cells,
+) -> Option<usize> {
     let count = grid.index().records();
     (sample.key == grid.surface_key()
         && grid.index().state() == TableState::Complete
@@ -83,11 +88,15 @@ fn preview_width(cell: &Cell, measure: impl Fn(&str) -> f32) -> f32 {
 }
 
 impl Widths {
-    fn matches(&self, grid: &GridState<'_>, font: &Font) -> bool {
+    fn matches(&self, grid: &GridState<'_, impl Deref<Target = TablePane>>, font: &Font) -> bool {
         self.key == grid.index_key() && &self.font == font
     }
 
-    fn measure(grid: &GridState<'_>, window: &Window, font: Font) -> Result<Self, TableError> {
+    fn measure(
+        grid: &GridState<'_, impl Deref<Target = TablePane>>,
+        window: &Window,
+        font: Font,
+    ) -> Result<Self, TableError> {
         let key = grid.index_key();
         let sample = grid.width_sample(grid.surface_key())?;
         let records = complete_records(grid, &sample);
@@ -139,7 +148,7 @@ fn position(scroll: Scroll) -> Position {
     }
 }
 
-fn current(grid: &GridState<'_>) -> Scroll {
+fn current(grid: &GridState<'_, impl Deref<Target = TablePane>>) -> Scroll {
     Scroll {
         record: grid.position.record as usize,
         offset: grid.position.offset,
@@ -159,7 +168,7 @@ fn shifted(mut scroll: Scroll, base: usize, row: f32, x: f32, y: f32) -> Scroll 
     scroll
 }
 
-fn selected(grid: &GridState<'_>) -> Option<DisplayCell> {
+fn selected(grid: &GridState<'_, impl Deref<Target = TablePane>>) -> Option<DisplayCell> {
     let (record, column) = grid.selected?;
     Some(DisplayCell {
         row: grid.display_row(record)?,
@@ -167,7 +176,11 @@ fn selected(grid: &GridState<'_>) -> Option<DisplayCell> {
     })
 }
 
-fn select(grid: &mut GridState<'_>, cell: DisplayCell, scroll: Scroll) -> bool {
+fn select(
+    grid: &mut GridState<'_, impl DerefMut<Target = TablePane>>,
+    cell: DisplayCell,
+    scroll: Scroll,
+) -> bool {
     let Some(record) = grid.file_record(cell.row) else {
         return false;
     };
@@ -179,7 +192,7 @@ fn select(grid: &mut GridState<'_>, cell: DisplayCell, scroll: Scroll) -> bool {
 impl Renderer {
     fn current_frame(
         &self,
-        grid: &GridState<'_>,
+        grid: &GridState<'_, impl Deref<Target = TablePane>>,
         key: SurfaceKey,
     ) -> Option<(&PaintedFrame, &Automatic)> {
         let frame = self.frame.as_ref()?;
@@ -188,7 +201,17 @@ impl Renderer {
             .then_some((frame, &widths.columns))
     }
 
-    pub(crate) fn pick(&self, grid: &mut GridState<'_>, key: SurfaceKey, x: f32, y: f32) -> bool {
+    pub(crate) fn painted(&self, key: SurfaceKey) -> bool {
+        self.frame.as_ref().is_some_and(|frame| frame.key == key)
+    }
+
+    pub(crate) fn pick(
+        &self,
+        grid: &mut GridState<'_, impl DerefMut<Target = TablePane>>,
+        key: SurfaceKey,
+        x: f32,
+        y: f32,
+    ) -> bool {
         let Some((frame, columns)) = self.current_frame(grid, key) else {
             return false;
         };
@@ -210,7 +233,7 @@ impl Renderer {
 
     pub(crate) fn navigate(
         &self,
-        grid: &mut GridState<'_>,
+        grid: &mut GridState<'_, impl DerefMut<Target = TablePane>>,
         key: SurfaceKey,
         movement: Movement,
     ) -> bool {
@@ -231,7 +254,13 @@ impl Renderer {
         self.frame.as_ref().map_or(0., |frame| frame.row_height)
     }
 
-    pub(crate) fn scroll(&self, grid: &mut GridState<'_>, key: SurfaceKey, x: f32, y: f32) -> bool {
+    pub(crate) fn scroll(
+        &self,
+        grid: &mut GridState<'_, impl DerefMut<Target = TablePane>>,
+        key: SurfaceKey,
+        x: f32,
+        y: f32,
+    ) -> bool {
         let Some((frame, columns)) = self.current_frame(grid, key) else {
             return false;
         };
@@ -256,7 +285,7 @@ impl Renderer {
 
     pub(crate) fn render(
         &mut self,
-        grid: &mut GridState<'_>,
+        grid: &mut GridState<'_, impl DerefMut<Target = TablePane>>,
         area: Area,
         reveal: bool,
         focused: bool,

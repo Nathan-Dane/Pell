@@ -1,5 +1,6 @@
-//! Table controls for a read-only pane. The grid owns the displayed projection.
+//! Table controls. The grid owns the displayed projection.
 //! Keep a draft across popover changes while a replacement is in flight.
+use super::{Content, Intent, Presentation};
 use crate::{
     en::table_tools as en,
     surface::table::{
@@ -10,7 +11,10 @@ use crate::{
 };
 use std::ops::{Deref, DerefMut};
 
-pub use en::GROUP;
+pub use en::{
+    CLEAR, COLUMNS, CONTAINS, CSV, FILTER, FILTER_BY, GROUP, HINT, NONE, ORDER, ORDERS, PIN, SORT,
+    SORT_BY, first, found, pin_note,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TableTool {
@@ -23,6 +27,20 @@ pub enum TableTool {
     Redo,
     Save,
     SaveAs,
+}
+
+impl TableTool {
+    /// Send the displayed intent to Presenter::activate for revalidation.
+    pub fn history_intent(self, presentation: &Presentation) -> Option<Intent> {
+        let Content::Source { redo, .. } = &presentation.content else {
+            return None;
+        };
+        match self {
+            Self::Undo => presentation.undo.activation,
+            Self::Redo => redo.activation,
+            _ => None,
+        }
+    }
 }
 
 pub struct Button {
@@ -82,6 +100,21 @@ pub fn read_only<S: Deref<Target = TablePane>>(
         Button::new(Save, Tool::Save.label(), false, false),
         Button::new(SaveAs, Tool::SaveAs.label(), false, false),
     ])
+}
+
+/// Use the presentation from the same frame as the grid. File controls stay disabled.
+pub fn with_history<S: Deref<Target = TablePane>>(
+    grid: &GridState<'_, S>,
+    effective_pins: usize,
+    presentation: &Presentation,
+) -> Result<[Button; 9], TableError> {
+    let mut buttons = read_only(grid, effective_pins)?;
+    for button in &mut buttons {
+        if matches!(button.tool, TableTool::Undo | TableTool::Redo) {
+            button.enabled = button.tool.history_intent(presentation).is_some();
+        }
+    }
+    Ok(buttons)
 }
 
 pub fn column_name<S: Deref<Target = TablePane>>(

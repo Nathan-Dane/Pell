@@ -1,8 +1,10 @@
-//! Synthetic table model. No file recognition, session or write access.
+//! Built-in table samples with no file recognition or disk access.
+use crate::presentation::{Model, PaneView, Presenter};
 use crate::surface::{
-    ContentKey, Display, SurfaceKey,
-    table::{Dialect, GridState, TableError},
+    ContentKey, Display, Shown, SurfaceKey,
+    table::{Dialect, GridState, Table, TableError},
 };
+use crate::window::{Screen, WindowSessions};
 use pell_actions::OpenId;
 
 pub const COMMA: Dialect = Dialect {
@@ -29,9 +31,7 @@ pub fn synthetic(bytes: &[u8], dialect: Dialect) -> Result<GridState<'_>, TableE
     GridState::new(key, 0, dialect, bytes)
 }
 
-pub fn small() -> GridState<'static> {
-    synthetic(
-        b"Plant,Pot,Count
+const SMALL: &str = "Plant,Pot,Count
 Basil,Clay,8
 Mint,Stone,3
 Thyme,Clay,5
@@ -41,15 +41,9 @@ Parsley,Clay,6
 Chives,Steel,2
 Fennel,Clay,9
 Oregano,Stone,4
-Rosemary,Steel,1",
-        COMMA,
-    )
-    .expect("valid potted herb sample")
-}
+Rosemary,Steel,1";
 
-pub fn large() -> GridState<'static> {
-    synthetic(
-        br#"Batch,Plant,Variety,Greenhouse,Bench,Containers,Potting mix,Light exposure,Watering schedule,Notes
+const LARGE: &str = r#"Batch,Plant,Variety,Greenhouse,Bench,Containers,Potting mix,Light exposure,Watering schedule,Notes
 0001,Basil,Sweet,East wing,A1,24,Compost,Full sun,Every morning,"Thin, then repot"
 0002,Mint,Apple,East wing,A2,12,Loam,Partial shade,Every morning,"Label ""Apple"""
 0003,Thyme,Lemon,East wing,A3,18,Sandy loam,Full sun,Weekly,"Trim tips
@@ -98,16 +92,122 @@ Keep cuttings"
 0045,Poppy,Shirley,West pavilion,B3,20,Sandy loam,Full sun,Weekly,Save seed heads
 0046,Daisy,Shasta,West pavilion,B4,14,Loam,Full sun,Alternate days,Divide in autumn
 0047,Sunflower,Dwarf,West pavilion,B5,12,Compost,Full sun,Every morning,Rotate pots
-0048,Snapdragon,Peach,West pavilion,B6,18,Loam,Full sun,Every morning,Last tray"#,
-        COMMA,
-    )
-    .expect("valid greenhouse sample")
+0048,Snapdragon,Peach,West pavilion,B6,18,Loam,Full sun,Every morning,Last tray"#;
+
+pub fn small() -> GridState<'static> {
+    synthetic(SMALL.as_bytes(), COMMA).expect("valid potted herb sample")
+}
+
+pub fn large() -> GridState<'static> {
+    synthetic(LARGE.as_bytes(), COMMA).expect("valid greenhouse sample")
+}
+
+pub fn small_session() -> WindowSessions {
+    sample_session(SMALL)
+}
+
+pub fn large_session() -> WindowSessions {
+    sample_session(LARGE)
+}
+
+fn sample_session(text: &'static str) -> WindowSessions {
+    let body = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let prefix = &text.as_bytes()[..text.len() - body.len()];
+    let mut presenter = Presenter::admit_copy(prefix, body.to_owned(), body)
+        .expect("built-in sample fits the editing limit");
+    let Model::Editor(editor) = &mut presenter.0 else {
+        unreachable!("admitted copy is an editor")
+    };
+    // Each sample has one pane. The window supplies its OpenId on projection.
+    let content = ContentKey::Session(editor.session.actions.snapshot());
+    let table = Table::new(0, content, text.as_bytes().into(), COMMA).expect("valid table sample");
+    editor.pane.table = Some(Box::new(table));
+    editor.pane.opened = Some(Shown {
+        display: Display::Table,
+        offered: &[Display::Table, Display::Text],
+        ..Shown::text(None)
+    });
+    editor.pane.active = None;
+    editor.pane.view = PaneView::TABLE;
+    WindowSessions::new(Screen::Example(presenter))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::surface::table::CellKind;
+    use crate::presentation::table_tools::{TableTool, with_history};
+    use crate::surface::table::{Accepted, CellKind, TABLE_JOB_TEST};
+
+    #[test]
+    fn sample_windows_open_the_same_bytes_without_a_path() {
+        for (window, text) in [(small_session(), SMALL), (large_session(), LARGE)] {
+            let id = window.active_id().expect("sample tab");
+            let screen = window.active().expect("sample");
+            assert!(screen.path().is_none());
+            let Screen::Example(p) = screen else {
+                panic!("editor")
+            };
+            assert_eq!(p.draft().expect("sample bytes").text(), text);
+            let grid = p.table(id).expect("initial index");
+            assert_eq!(grid.index_key().open, id);
+            let tools = with_history(&grid, 0, &p.present()).expect("tools");
+            assert!(tools[5..].iter().all(|button| !button.enabled));
+        }
+    }
+
+    #[test]
+    fn sample_move_and_toolbar_history_rebuild_the_same_tab() {
+        let _guard = TABLE_JOB_TEST.lock().expect("exclusive slots");
+        let original = "\u{feff}a,b\r\n1,2\n3,4";
+        let moved = "\u{feff}3,4\r\na,b\n1,2";
+        let mut window = sample_session(original);
+        let id = window.active_id().expect("sample tab");
+        let Some(Screen::Example(p)) = window.active_mut() else {
+            panic!("editor")
+        };
+        let mut grid = p.table_mut(id).expect("initial index");
+        grid.set_selected(Some((2, 0)));
+        let key = grid.surface_key();
+        let target = window.capture_table_move(key).expect("capture");
+        let work = window.start_table_move(target, 0).expect("move");
+        assert_eq!(
+            window.deliver_table_move(work.run(|| false).expect("plan")),
+            Ok(true)
+        );
+
+        for (step, (expected, enabled)) in [
+            (moved, TableTool::Undo),
+            (original, TableTool::Redo),
+            (moved, TableTool::Undo),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let reply = window
+                .table_work()
+                .expect("capture")
+                .expect("rebuild")
+                .execute();
+            assert_eq!(window.deliver_table(reply), Accepted::Visible);
+            let Some(Screen::Example(p)) = window.active_mut() else {
+                panic!("editor")
+            };
+            assert_eq!(p.draft().expect("sample bytes").text(), expected);
+            let grid = p.table(id).expect("rebuilt index");
+            let presentation = p.present();
+            let tools = with_history(&grid, 0, &presentation).expect("tools");
+            for button in &tools[5..] {
+                assert_eq!(button.enabled, button.tool == enabled);
+            }
+            if step < 2 {
+                p.activate(
+                    enabled
+                        .history_intent(&presentation)
+                        .expect("available history"),
+                );
+            }
+        }
+    }
 
     #[test]
     fn small_has_ten_rows_below_the_header() {

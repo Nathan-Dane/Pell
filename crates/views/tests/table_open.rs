@@ -73,7 +73,9 @@ fn the_same_complete_index_opens_with_and_without_write_access() {
         ("b.csv", CSV, ';'),
         ("c.tsv", TSV, '\t'),
     ] {
-        let text = format!("\u{feff}港{separator}0042\r\n\"a\nb\"{separator}3\r\nx\n");
+        // Only the alternate delimiter needs consistent widths throughout.
+        let last = if separator == ';' { "x;y" } else { "x" };
+        let text = format!("\u{feff}港{separator}0042\r\n\"a\nb\"{separator}3\r\n{last}\n");
         for writable in [false, true] {
             let opened = dir.open(name, text.as_bytes(), writable);
             let (shown, grid) = match &opened {
@@ -124,6 +126,11 @@ fn weak_evidence_keeps_its_reason_through_both_probe_results() {
     let dir = Folder::new("weak");
     for (name, text, reason) in [
         ("one.csv", "one", DisplayReason::Weak(Weakness::OneField)),
+        (
+            "uneven.csv",
+            "a;b\n1;2\nx\n",
+            DisplayReason::Weak(Weakness::OneField),
+        ),
         ("empty.tsv", "", DisplayReason::Weak(Weakness::Empty)),
         ("decimal.csv", "a;b\n1,5;2,5", DisplayReason::Ambiguous),
         (

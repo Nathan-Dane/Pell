@@ -110,7 +110,7 @@ impl Held {
 }
 
 impl Scene {
-    pub(super) fn tick(&mut self) {
+    pub(super) fn tick(&mut self, sessions: &mut WindowSessions) {
         self.motion.scrolling = false;
         let Some(held) = &mut self.moves.held else {
             return;
@@ -119,41 +119,42 @@ impl Scene {
         let elapsed = held
             .tick
             .map_or(Duration::ZERO, |last| now.duration_since(last));
-        match held.update(
-            &self.renderer,
-            &mut self.sessions,
-            &mut self.motion,
-            elapsed,
-        ) {
+        match held.update(&self.renderer, sessions, &mut self.motion, elapsed) {
             Some(true) => {
                 held.tick = Some(now);
                 self.motion.scrolling = true;
             }
             Some(false) => held.tick = None,
             None => {
-                self.moves.cancel(&mut self.sessions);
+                self.moves.cancel(sessions);
                 self.motion.reset();
             }
         }
     }
 
-    pub(super) fn press(&mut self, key: SurfaceKey, x: f32, y: f32) -> bool {
+    pub(super) fn press(
+        &mut self,
+        sessions: &mut WindowSessions,
+        key: SurfaceKey,
+        x: f32,
+        y: f32,
+    ) -> bool {
         // A drop can be waiting for delivery before its preview was painted.
         if self.motion.preview.is_some() {
             return false;
         }
-        let Some(mut live) = grid(&mut self.sessions) else {
+        let Some(mut live) = grid(sessions) else {
             return false;
         };
         if self.renderer.pick(&mut live, key, x, y) {
-            self.moves.cancel(&mut self.sessions);
+            self.moves.cancel(sessions);
             self.motion.reset();
             return true;
         }
         let Some(layout) = self.renderer.hit_layout(&live, key) else {
             return false;
         };
-        let Some(row) = self.moves.press(&mut self.sessions, key, &layout, x, y) else {
+        let Some(row) = self.moves.press(sessions, key, &layout, x, y) else {
             return false;
         };
         self.motion.reset();
@@ -195,7 +196,7 @@ pub(super) fn listen(top: Pixels, cx: &Context<Host>) -> gpui::Canvas<()> {
                         || held
                             .update(
                                 &scene.renderer,
-                                &mut scene.sessions,
+                                &mut host.sessions,
                                 &mut scene.motion,
                                 Duration::ZERO,
                             )
@@ -226,7 +227,7 @@ pub(super) fn listen(top: Pixels, cx: &Context<Host>) -> gpui::Canvas<()> {
                         && (px(0.)..size.height).contains(&event.position.y);
                     let y = (event.position.y - top).as_f32();
                     if let Some(work) = scene.moves.release(
-                        &mut scene.sessions,
+                        &mut host.sessions,
                         &scene.renderer,
                         &mut scene.motion,
                         y,
@@ -234,7 +235,7 @@ pub(super) fn listen(top: Pixels, cx: &Context<Host>) -> gpui::Canvas<()> {
                     ) {
                         host.run_table_move(work, window, cx);
                     } else {
-                        scene.moves.cancel(&mut scene.sessions);
+                        scene.moves.cancel(&mut host.sessions);
                         scene.motion.land(false);
                     }
                     cx.notify();

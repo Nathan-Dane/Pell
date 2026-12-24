@@ -30,7 +30,7 @@ fn run(work: OrderWork, cx: &mut Context<Host>) {
         let Ok(reply) = job.await else { return };
         let _ = host.update(cx, |host, cx| {
             if let Some(scene) = &mut host.table
-                && let Some(mut grid) = grid(&mut scene.sessions)
+                && let Some(mut grid) = grid(&mut host.sessions)
                 && grid.accept_order(reply).is_ok()
             {
                 scene.reveal = true;
@@ -87,8 +87,8 @@ impl MoveGuard {
 }
 
 impl Scene {
-    pub(super) fn submit(&mut self, cx: &mut Context<Host>) {
-        if let Some(mut grid) = grid(&mut self.sessions)
+    pub(super) fn submit(&mut self, sessions: &mut WindowSessions, cx: &mut Context<Host>) {
+        if let Some(mut grid) = grid(sessions)
             && let Ok(work) = self.choices.submit(&mut grid)
         {
             run(work, cx);
@@ -135,7 +135,13 @@ impl Scene {
         }
     }
 
-    fn activate(&mut self, key: Target, window: &mut Window, cx: &mut Context<Host>) {
+    fn activate(
+        &mut self,
+        sessions: &mut WindowSessions,
+        key: Target,
+        window: &mut Window,
+        cx: &mut Context<Host>,
+    ) {
         let mut next = key;
         match key {
             Target::Tool(tool @ (Pins | Sort | Filter)) => {
@@ -145,7 +151,7 @@ impl Scene {
                     return;
                 }
                 self.open = Some(tool);
-                let Some(grid) = grid(&mut self.sessions) else {
+                let Some(grid) = grid(sessions) else {
                     return;
                 };
                 self.choices.open(&grid, tool);
@@ -167,7 +173,7 @@ impl Scene {
                     Some(Filter) => self.choices.filter_column = i,
                     _ => return,
                 }
-                self.submit(cx);
+                self.submit(sessions, cx);
             }
             Target::Clear => {
                 self.input.update(cx, |field, cx| field.clear(window, cx));
@@ -179,7 +185,7 @@ impl Scene {
                     self.choosing = false;
                 }
                 self.reveal |= key == Target::Tool(Header);
-                if let Some(mut grid) = grid(&mut self.sessions)
+                if let Some(mut grid) = grid(sessions)
                     && let Ok(Some(work)) = change(&mut grid, &mut self.choices, key)
                 {
                     run(work, cx);
@@ -192,6 +198,8 @@ impl Scene {
 
     fn tab(
         &mut self,
+        sessions: &mut WindowSessions,
+        files: FileAvailability,
         grid_focus: &FocusHandle,
         back: bool,
         window: &mut Window,
@@ -199,13 +207,13 @@ impl Scene {
     ) {
         let current = self.focused(window);
         let mut stops = vec![None];
-        let Some(history) = history(&self.sessions) else {
+        let Some(history) = history(sessions) else {
             return;
         };
-        let Some(grid) = grid(&mut self.sessions) else {
+        let Some(grid) = grid(sessions) else {
             return;
         };
-        let Ok(items) = items(&grid, self.renderer.pins().0, &history, SAMPLE_FILES) else {
+        let Ok(items) = items(&grid, self.renderer.pins().0, &history, files) else {
             return;
         };
         for item in items.into_iter().filter(|item| item.enabled) {
@@ -253,7 +261,7 @@ impl Host {
         cx: &mut Context<Self>,
     ) {
         let Some(scene) = &mut self.table else { return };
-        if !frame.current(&scene.sessions) {
+        if !frame.current(&self.sessions) {
             return;
         }
         match event {
@@ -261,7 +269,7 @@ impl Host {
                 self.table_command(frame, Command::History(tool), window, cx);
             }
             Event::Activate(key) => {
-                scene.activate(key, window, cx);
+                scene.activate(&mut self.sessions, key, window, cx);
                 if matches!(key, Target::Tool(Header | Compact)) && !self.tab_navigation {
                     window.focus(&self.focus, cx);
                 }
@@ -274,12 +282,13 @@ impl Host {
     pub(super) fn table_key(
         &mut self,
         frame: Frame,
+        files: FileAvailability,
         event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(scene) = &mut self.table else { return };
-        if !frame.current(&scene.sessions) {
+        if !frame.current(&self.sessions) {
             return;
         }
         let stroke = &event.keystroke;
@@ -301,7 +310,14 @@ impl Host {
         }
         let key = stroke.key.as_str();
         if crate::is_traversal(stroke) {
-            scene.tab(&self.focus, stroke.modifiers.shift, window, cx);
+            scene.tab(
+                &mut self.sessions,
+                files,
+                &self.focus,
+                stroke.modifiers.shift,
+                window,
+                cx,
+            );
         } else if key == "escape" && scene.open.is_some() {
             match leaving(event, scene.choosing) {
                 Some(Level::Columns) => {
@@ -313,17 +329,19 @@ impl Host {
             }
         } else if matches!(key, "left" | "right" | "up" | "down") && !stroke.modifiers.modified() {
             let back = matches!(key, "left" | "up");
-            let Some(grid) = grid(&mut scene.sessions) else {
+            let Some(grid) = grid(&mut self.sessions) else {
                 return;
             };
             let columns = grid.index().columns();
             match focused {
                 Some(Target::Pin(i)) => scene.activate(
+                    &mut self.sessions,
                     Target::Pin(adjacent(i, scene.renderer.pins().1 + 1, back)),
                     window,
                     cx,
                 ),
                 Some(Target::Order(i)) => scene.activate(
+                    &mut self.sessions,
                     Target::Order(adjacent(i, DIRECTIONS.len(), back)),
                     window,
                     cx,
@@ -332,6 +350,7 @@ impl Host {
                     scene.focus(Target::Option(adjacent(i, columns, back)), window, cx)
                 }
                 Some(Target::Column) => scene.activate(
+                    &mut self.sessions,
                     Target::Option(adjacent(scene.column(), columns, back)),
                     window,
                     cx,
@@ -351,6 +370,7 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gallery::table::{TablePreset, sample};
     use pell_views::surface::table::{Direction, TableError};
 
     #[test]

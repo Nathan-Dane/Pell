@@ -1,4 +1,6 @@
 //! Native measurement and rendering for a retained grid.
+mod controls;
+pub(crate) use controls::{Scene, grid};
 mod motion;
 mod paint;
 pub(crate) use motion::Motion;

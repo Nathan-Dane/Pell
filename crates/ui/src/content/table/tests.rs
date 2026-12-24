@@ -182,6 +182,8 @@ pub(crate) fn scrolling_renderer(grid: &GridState<'_, impl Deref<Target = TableP
 fn passive_resize_updates_pins_without_restoring_hit_targets() {
     let mut grid = pell_views::presentation::gallery_table::small();
     grid.set_requested_pins(2);
+    grid.set_header(true);
+    grid.set_selected(Some((10, 0)));
     let key = grid.surface_key();
     let mut renderer = scrolling_renderer(&grid);
     let mut motion = Motion::default();
@@ -204,12 +206,12 @@ fn passive_resize_updates_pins_without_restoring_hit_targets() {
             &mut grid,
             area,
             false,
-            false,
             Palette::new(Default::default()),
             frame,
         )
     };
     for (width, passive, pins) in [
+        (400., true, 2),
         (400., false, 2),
         (400., true, 2),
         (300., true, 1),
@@ -222,10 +224,12 @@ fn passive_resize_updates_pins_without_restoring_hit_targets() {
         assert_eq!(renderer.painted(key), !passive);
         assert!(!animate);
     }
+    assert!(renderer.frame.as_ref().expect("active").position.record > 0);
     renderer.widths = None;
     assert!(draw(&mut renderer, 400., false).is_none());
     assert_eq!(renderer.pins(), (0, 0));
     assert!(!renderer.painted(key));
+    assert!(!grid.take_reveal());
 }
 
 #[test]
@@ -255,6 +259,7 @@ fn old_scroll_events_cannot_move_a_new_frame() {
     let fresh = grid.surface_key();
     assert!(!renderer.pick(&mut grid, fresh, 60., 40.));
     assert_eq!(grid.selected, None);
+    assert!(grid.take_reveal());
     let widths = renderer.widths.as_ref().expect("cached widths");
     assert!(widths.matches(&grid, &widths.font));
     assert!(!widths.matches(&grid, &gpui::font("another")));

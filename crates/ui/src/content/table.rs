@@ -99,7 +99,6 @@ fn complete_records(
     let count = grid.index().records();
     (sample.key == grid.surface_key()
         && grid.index().state() == TableState::Complete
-        && (0..count).all(|row| sample.file_record(row) == Some(row))
         && sample.records == (0..count)
         && sample.columns == (0..grid.index().columns())
         && sample.cells.len() == count * sample.columns.len()
@@ -194,7 +193,7 @@ impl Widths {
             Some(w) if w.matches(grid, font) => w,
             old => {
                 let mut previews = old
-                    .filter(|w| same_pane(w.key, key) && &w.font == font)
+                    .filter(|w| &w.font == font)
                     .map(|w| w.previews)
                     .unwrap_or_default();
                 let cells = grid.width_sample(grid.surface_key())?;
@@ -395,7 +394,6 @@ impl Renderer {
         &mut self,
         grid: &mut GridState<'_, impl DerefMut<Target = TablePane>>,
         area: Area<'_>,
-        reveal: bool,
         focused: bool,
         p: Palette,
         window: &Window,
@@ -433,7 +431,7 @@ impl Renderer {
             },
         )
         .ok();
-        let Some((rows, animate)) = self.draw(grid, area, reveal, focused, p, frame) else {
+        let Some((rows, animate)) = self.draw(grid, area, focused, p, frame) else {
             return root;
         };
         root.child(rows).when(animate, |table| {
@@ -452,7 +450,6 @@ impl Renderer {
         &mut self,
         grid: &mut GridState<'_, impl DerefMut<Target = TablePane>>,
         area: Area<'_>,
-        reveal: bool,
         focused: bool,
         p: Palette,
         frame: Frame,
@@ -467,7 +464,10 @@ impl Renderer {
         self.pins = (0, 0);
         let widths = self.widths.as_ref()?;
         let mut layout = frame.layout(&widths.columns, current(grid));
-        if reveal && let Some(scroll) = selected(grid).and_then(|cell| layout.reveal(cell)) {
+        if !passive
+            && grid.take_reveal()
+            && let Some(scroll) = selected(grid).and_then(|cell| layout.reveal(cell))
+        {
             layout = frame.layout(&widths.columns, scroll);
         }
         let drawing = motion.sample(&layout, frame.view, !movable || grid.moves_locked());

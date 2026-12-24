@@ -6,4 +6,6 @@ pub const DEFAULT: pell_format_tabular::Delimited = pell_format_tabular::Delimit
         extensions: &["tsv"],
     },
     delimiter: b'\t',
+    quote: Some(b'"'),
+    alternates: &[],
 };

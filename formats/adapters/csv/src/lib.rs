@@ -6,4 +6,6 @@ pub const DEFAULT: pell_format_tabular::Delimited = pell_format_tabular::Delimit
         extensions: &["csv"],
     },
     delimiter: b',',
+    quote: Some(b'"'),
+    alternates: b";",
 };

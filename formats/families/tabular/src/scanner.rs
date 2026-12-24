@@ -93,6 +93,10 @@ impl Scanner {
     /// cancellation before feeding the remainder. A limit is terminal and
     /// leaves the offending byte unconsumed.
     pub fn push(&mut self, bytes: &[u8], out: &mut Vec<Record>) -> Step {
+        self.push_with(bytes, &mut |record, _| out.push(record))
+    }
+
+    pub(crate) fn push_with(&mut self, bytes: &[u8], out: &mut impl FnMut(Record, usize)) -> Step {
         let before = self.offset;
         if self.limit.is_none() {
             for &byte in bytes.iter().take(MAX_STEP_BYTES) {
@@ -108,7 +112,7 @@ impl Scanner {
         }
     }
 
-    fn advance(&mut self, byte: u8, out: &mut Vec<Record>) -> Result<(), Limit> {
+    fn advance(&mut self, byte: u8, out: &mut impl FnMut(Record, usize)) -> Result<(), Limit> {
         if self.state == State::AfterCr && byte != b'\n' {
             self.publish(1, out);
         }
@@ -154,7 +158,11 @@ impl Scanner {
     }
 
     /// Only call at verified EOF after feeding all input.
-    pub fn finish(mut self, out: &mut Vec<Record>) -> End {
+    pub fn finish(self, out: &mut Vec<Record>) -> End {
+        self.finish_with(&mut |record, _| out.push(record))
+    }
+
+    pub(crate) fn finish_with(mut self, out: &mut impl FnMut(Record, usize)) -> End {
         if let Some(limit) = self.limit {
             return End::Limit(limit);
         }
@@ -167,12 +175,15 @@ impl Scanner {
         End::Complete
     }
 
-    fn publish(&mut self, ending: u64, out: &mut Vec<Record>) {
-        out.push(Record {
-            start: self.start,
-            end: self.offset - ending,
-            next: self.offset,
-        });
+    fn publish(&mut self, ending: u64, out: &mut impl FnMut(Record, usize)) {
+        out(
+            Record {
+                start: self.start,
+                end: self.offset - ending,
+                next: self.offset,
+            },
+            self.fields,
+        );
         self.start = self.offset;
         self.fields = 1;
         self.state = State::FieldStart;

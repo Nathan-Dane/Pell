@@ -1,7 +1,7 @@
 use pell_format_tabular::{
     Dialect, End, Field,
     Form::{Bare, Malformed, Quoted},
-    MAX_FIELDS, MAX_STEP_BYTES, Scanner, Unrepresentable, encode, fields, replace, value,
+    MAX_FIELDS, MAX_STEP_BYTES, Record, Scanner, Unrepresentable, encode, fields, replace, value,
 };
 
 const CSV: Dialect = Dialect {
@@ -40,28 +40,99 @@ fn quote_any_position_or_write_literally() {
     assert_eq!(encode("x", Malformed, CSV), Err(Unrepresentable));
 }
 
+fn scan(file: &str, d: Dialect) -> Vec<Record> {
+    let mut scanner = Scanner::new(d, 0);
+    let mut records = Vec::new();
+    for chunk in file.as_bytes().chunks(MAX_STEP_BYTES) {
+        assert_eq!(scanner.push(chunk, &mut records).consumed, chunk.len());
+    }
+    assert_eq!(scanner.finish(&mut records), End::Complete);
+    records
+}
+
 #[test]
 fn unchanged_source_and_boundary_sensitive_values() {
-    for (body, at, d, text, expected) in [
-        ("a\"b", 0, CSV, "a\"b", "a\"b"),
-        ("\"a\"\"b\"", 7, CSV, "a\"b", "\"a\"\"b\""),
-        ("", 0, LITERAL, "", ""),
-        ("", 3, CSV, "new", "new"),
-        ("x", 0, CSV, "", "\"\""),
-        ("x", 3, CSV, "", "\"\""),
-        ("x,", 0, LITERAL, "", ""),
-        ("x", 0, CSV, "\u{feff}x", "\"\u{feff}x\""),
-        ("x", 3, LITERAL, "\u{feff}x", "\u{feff}x"),
+    for (file, d, text, expected) in [
+        ("a\"b", CSV, "a\"b", "a\"b"),
+        ("\"a\"\"b\"", CSV, "a\"b", "\"a\"\"b\""),
+        ("\n", LITERAL, "", ""),
+        ("\u{feff}\r", CSV, "new", "new"),
+        ("x,", LITERAL, "", ""),
+        ("x", CSV, "\u{feff}x", "\"\u{feff}x\""),
+        ("\u{feff}x", LITERAL, "\u{feff}x", "\u{feff}x"),
     ] {
-        let field = &row(body.as_bytes(), at, d)[0];
+        let r = scan(file, d)[0];
+        let field = &row(
+            &file.as_bytes()[r.start as usize..r.end as usize],
+            r.start,
+            d,
+        )[0];
         assert_eq!(
-            replace(body.as_bytes(), at, field, text, d).expect("valid"),
+            replace(file.as_bytes(), r, field, text, d).expect("valid"),
             expected
         );
     }
     for text in ["", "\u{feff}", "\u{feff}x"] {
         assert_eq!(
-            replace(b"x", 0, &row(b"x", 0, LITERAL)[0], text, LITERAL),
+            replace(
+                b"x",
+                scan("x", LITERAL)[0],
+                &row(b"x", 0, LITERAL)[0],
+                text,
+                LITERAL
+            ),
+            Err(Unrepresentable)
+        );
+    }
+}
+
+#[test]
+fn clear_sole_field_preserves_every_record_and_ending() {
+    for prefix in ["", "\u{feff}", "a\n", "a\r", "a\r\n"] {
+        for suffix in ["", "\n", "\r", "\r\n", "\nb", "\rb", "\r\nb"] {
+            for (body, d) in [("x", CSV), ("x", LITERAL), ("\"x\"", CSV)] {
+                check(body, prefix, suffix, 0, "", d);
+            }
+        }
+    }
+}
+
+fn whole(body: &[u8], field: &Field, text: &str, d: Dialect) -> Result<String, Unrepresentable> {
+    let end = body.len() as u64;
+    replace(
+        body,
+        Record {
+            start: 0,
+            end,
+            next: end,
+        },
+        field,
+        text,
+        d,
+    )
+}
+
+#[test]
+fn invalid_record_boundaries_are_rejected() {
+    let file = b"ax\r\ny";
+    for (start, end, next) in [
+        (1, 2, 4),
+        (0, 2, 2),
+        (0, 2, 3),
+        (0, 2, 5),
+        (3, 3, 4),
+        (5, 5, 5),
+        (4, 3, 4),
+        (4, 5, 4),
+        (4, 5, u64::MAX),
+        (u64::MAX, 5, 5),
+    ] {
+        let field = Field {
+            range: start..end,
+            form: Bare,
+        };
+        assert_eq!(
+            replace(file, Record { start, end, next }, &field, "", CSV),
             Err(Unrepresentable)
         );
     }
@@ -70,37 +141,33 @@ fn unchanged_source_and_boundary_sensitive_values() {
 #[test]
 fn invalid_targets_fail_even_for_apparent_no_ops() {
     let first = Field {
-        range: 8..9,
+        range: 0..1,
         form: Bare,
     };
     for range in [
-        7..9,
-        8..8,
-        8..10,
-        8..11,
-        9..10,
-        std::ops::Range { start: 9, end: 8 },
-        12..12,
-        8..u64::MAX,
+        1..3,
+        0..0,
+        0..2,
+        0..3,
+        1..2,
+        std::ops::Range { start: 1, end: 0 },
+        4..4,
+        0..u64::MAX,
     ] {
         assert_eq!(
-            replace(b"x,y", 8, &Field { range, form: Bare }, "x", CSV),
+            whole(b"x,y", &Field { range, form: Bare }, "x", CSV),
             Err(Unrepresentable)
         );
     }
     for body in [b"x,\"".as_slice(), b"x\r", b"x\ny", b"\xff", b"\"x\""] {
-        assert_eq!(replace(body, 8, &first, "x", CSV), Err(Unrepresentable));
+        assert_eq!(whole(body, &first, "x", CSV), Err(Unrepresentable));
     }
     let body = b"\"x\"z,y";
-    let malformed = &row(body, 8, CSV)[0];
+    let malformed = &row(body, 0, CSV)[0];
+    assert_eq!(whole(body, malformed, "\"x\"z", CSV), Err(Unrepresentable));
     assert_eq!(
-        replace(body, 8, malformed, "\"x\"z", CSV),
-        Err(Unrepresentable)
-    );
-    assert_eq!(
-        replace(
+        whole(
             body,
-            8,
             &Field {
                 form: Bare,
                 ..malformed.clone()
@@ -112,7 +179,7 @@ fn invalid_targets_fail_even_for_apparent_no_ops() {
     );
     let bom = b"\xef\xbb\xbfx";
     assert_eq!(
-        replace(bom, 0, &row(bom, 0, CSV)[0], "x", CSV),
+        whole(bom, &row(bom, 0, CSV)[0], "x", CSV),
         Err(Unrepresentable)
     );
     for (delimiter, quote) in [
@@ -123,54 +190,61 @@ fn invalid_targets_fail_even_for_apparent_no_ops() {
         (b',', Some(b'\r')),
     ] {
         let d = Dialect { delimiter, quote };
-        assert_eq!(replace(b"x", 8, &first, "x", d), Err(Unrepresentable));
+        assert_eq!(whole(b"x", &first, "x", d), Err(Unrepresentable));
         assert_eq!(encode("x", Bare, d), Err(Unrepresentable));
     }
-    let at = u64::MAX - 1;
-    let last = &row(b"x", at, CSV)[0];
-    assert_eq!(replace(b"x", at, last, "xx", CSV), Err(Unrepresentable));
-    assert_eq!(replace(b"x,", at, last, "x", CSV), Err(Unrepresentable));
     let mut too_many = vec![b','; MAX_FIELDS + 1];
     too_many[0] = b'x';
-    assert_eq!(
-        replace(&too_many, 8, &first, "x", CSV),
-        Err(Unrepresentable)
-    );
+    assert_eq!(whole(&too_many, &first, "x", CSV), Err(Unrepresentable));
     too_many.pop();
-    assert_eq!(replace(&too_many, 8, &first, "xx", CSV), Ok("xx".into()));
+    assert_eq!(whole(&too_many, &first, "xx", CSV), Ok("xx".into()));
 }
 
 // Apply only the returned field and independently rediscover the row from file bytes.
-fn check(body: &str, prefix: &str, ending: &str, index: usize, text: &str, d: Dialect) {
+fn check(body: &str, prefix: &str, suffix: &str, index: usize, text: &str, d: Dialect) {
     let at = prefix.len() as u64;
     let original = row(body.as_bytes(), at, d);
     let field = &original[index];
-    let result = replace(body.as_bytes(), at, field, text, d);
+    let before = format!("{prefix}{body}{suffix}");
+    let records = scan(&before, d);
+    let position = records
+        .iter()
+        .position(|r| r.start == at)
+        .expect("target row");
+    let result = replace(before.as_bytes(), records[position], field, text, d);
     let needs_quotes = text
         .bytes()
         .any(|b| b == d.delimiter || matches!(b, b'\r' | b'\n'))
-        || (original.len() == 1 && text.is_empty() && !body.is_empty())
+        || (original.len() == 1
+            && text.is_empty()
+            && scan(&format!("{prefix}{suffix}"), d).len() != records.len())
         || (field.range.start == 0 && text.starts_with('\u{feff}'));
     if field.form == Malformed || (d.quote.is_none() && needs_quotes) {
         assert_eq!(result, Err(Unrepresentable));
         return;
     }
     let encoded = result.expect("representable");
-    let before = format!("{prefix}{body}{ending}");
     let start = field.range.start as usize;
     let end = field.range.end as usize;
     let mut after = before.clone();
     after.replace_range(start..end, &encoded);
-    let mut scanner = Scanner::new(d, 0);
-    let mut records = Vec::new();
-    for chunk in after.as_bytes().chunks(MAX_STEP_BYTES) {
-        assert_eq!(scanner.push(chunk, &mut records).consumed, chunk.len());
+    let updated = scan(&after, d);
+    assert_eq!(updated.len(), records.len());
+    for (old, new) in records.iter().zip(&updated) {
+        assert_eq!(
+            &before[old.end as usize..old.next as usize],
+            &after[new.end as usize..new.next as usize]
+        );
+        if old.start != at {
+            assert_eq!(
+                &before[old.start as usize..old.end as usize],
+                &after[new.start as usize..new.end as usize]
+            );
+        }
     }
-    assert_eq!(scanner.finish(&mut records), End::Complete);
-    assert_eq!(records.len(), 1);
-    let record = records[0];
+    let record = updated[position];
     assert_eq!(record.start, at);
-    assert_eq!(&after[record.end as usize..], ending);
+    assert_eq!(&after[record.end as usize..], suffix);
     let bytes = &after.as_bytes()[prefix.len()..record.end as usize];
     let parsed = row(bytes, at, d);
     assert_eq!(parsed.len(), original.len());
@@ -214,7 +288,9 @@ fn short_combinations_and_seeded_values_round_trip_across_dialects() {
                 })
                 .collect();
             let mut exercise = |text: &str| {
-                check("x", "", "", 0, text, d);
+                let prefix = ["", "\u{feff}", "a\r", "a\n"][next() % 4];
+                let suffix = ["", "\r", "\nb", "\r\nb"][next() % 4];
+                check("x", prefix, suffix, 0, text, d);
                 for index in 0..4 {
                     let prefix = ["", "\u{feff}"][next() % 2];
                     let ending = ["", "\r", "\n", "\r\n"][next() % 4];

@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use crate::{Dialect, Field, Form, fields, scanner::BOM, value};
+use crate::{Dialect, Field, Form, Record, fields, scanner::BOM, value};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Unrepresentable;
@@ -44,28 +44,46 @@ pub fn encode(text: &str, was: Form, dialect: Dialect) -> Result<Cow<'_, str>, U
     Ok(Cow::Owned(encoded))
 }
 
-/// Return just the replacement field text for a complete record body at
-/// absolute byte offset `at`, excluding its ending and any initial BOM.
-/// Without an ending, a sole empty field must survive even at EOF.
+/// Return just the replacement field text. Supply the scanner record and
+/// field from the same file snapshot and dialect. Only the target record
+/// and its immediate boundaries are inspected.
 pub fn replace(
-    record: &[u8],
-    at: u64,
+    file: &[u8],
+    record: Record,
     field: &Field,
     text: &str,
     dialect: Dialect,
 ) -> Result<String, Unrepresentable> {
     validate(field.form, dialect)?;
-    if at == 0 && record.starts_with(BOM) {
+    let at = record.start;
+    let offset = |n| usize::try_from(n).map_err(|_| Unrepresentable);
+    let start = offset(at)?;
+    let end = offset(record.end)?;
+    let next = offset(record.next)?;
+    let body = file.get(start..end).ok_or(Unrepresentable)?;
+    let ending = file.get(end..next).ok_or(Unrepresentable)?;
+    let preceding = &file[..start];
+    let after_cr = preceding.ends_with(b"\r");
+    let first = if file.starts_with(BOM) { BOM.len() } else { 0 };
+    if start != first && !after_cr && !preceding.ends_with(b"\n")
+        || after_cr && file.get(start) == Some(&b'\n')
+    {
         return Err(Unrepresentable);
     }
+    match ending {
+        b"" if next == file.len() && !body.is_empty() => {}
+        b"\r" if file.get(next) != Some(&b'\n') => {}
+        b"\n" | b"\r\n" => {}
+        _ => return Err(Unrepresentable),
+    }
     let mut row = Vec::new();
-    fields(record, at, dialect, &mut row).map_err(|_| Unrepresentable)?;
+    fields(body, at, dialect, &mut row).map_err(|_| Unrepresentable)?;
     let index = row.iter().position(|f| f == field).ok_or(Unrepresentable)?;
     let start = (field.range.start - at) as usize;
     let end = (field.range.end - at) as usize;
 
-    let source = str::from_utf8(&record[start..end]).map_err(|_| Unrepresentable)?;
-    if value(record, at, field, dialect)
+    let source = str::from_utf8(&body[start..end]).map_err(|_| Unrepresentable)?;
+    if value(body, at, field, dialect)
         .map_err(|_| Unrepresentable)?
         .as_ref()
         == text.as_bytes()
@@ -73,18 +91,20 @@ pub fn replace(
         return Ok(source.to_owned());
     }
 
+    // Clearing the body can erase an unterminated row or merge two endings.
+    let loses_row =
+        row.len() == 1 && text.is_empty() && (ending.is_empty() || (after_cr && ending == b"\n"));
     // A leading U+FEFF would be consumed by the scanner at file offset zero.
     let form = if field.form == Form::Bare
-        && ((row.len() == 1 && text.is_empty())
-            || (field.range.start == 0 && text.as_bytes().starts_with(BOM)))
+        && (loses_row || (field.range.start == 0 && text.as_bytes().starts_with(BOM)))
     {
         Form::Quoted
     } else {
         field.form
     };
     let encoded = encode(text, form, dialect)?;
-    let prefix = &record[..start];
-    let suffix = &record[end..];
+    let prefix = &body[..start];
+    let suffix = &body[end..];
     let candidate = [prefix, encoded.as_bytes(), suffix].concat();
     let count = row.len();
     row.clear();

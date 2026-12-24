@@ -18,6 +18,7 @@ enum Read {
 struct Reader {
     source: Read,
     formats: &'static [Builtin],
+    shown: Option<Shown>,
 }
 
 /// Move the dedicated reader to the executor and back. No shared cursor,
@@ -85,7 +86,6 @@ pub struct Inspection {
     index: u64,
     read: Option<Box<Reader>>,
     result: Option<Result<InspectedPage, ReadError>>,
-    shown: Option<Shown>,
     content: ContentReasons,
     path: Option<PathBuf>,
     /// Set only when complete text could not open for editing.
@@ -133,7 +133,13 @@ impl Inspection {
 
     #[cfg(test)]
     pub(crate) fn with_display_reason(mut self, reason: DisplayReason) -> Self {
-        self.shown.as_mut().expect("loaded").reason = Some(reason);
+        self.read
+            .as_mut()
+            .expect("reader")
+            .shown
+            .as_mut()
+            .expect("loaded")
+            .reason = Some(reason);
         self
     }
 
@@ -170,9 +176,9 @@ impl Inspection {
             read: Some(Box::new(Reader {
                 source: read,
                 formats: &[],
+                shown: None,
             })),
             result: None,
-            shown: None,
             content: ContentReasons::default(),
             path: None,
             reason: None,
@@ -256,7 +262,7 @@ impl Inspection {
 
     pub fn shown(&self) -> Option<Shown> {
         self.load_result().ok()?;
-        self.shown
+        self.read.as_ref()?.shown
     }
 
     pub fn content_reasons(&self) -> ContentReasons {
@@ -281,7 +287,7 @@ impl Inspection {
         })
     }
 
-    pub fn deliver(&mut self, Delivery(effect, result, content, signature): Delivery) -> bool {
+    pub fn deliver(&mut self, Delivery(mut effect, result, content, signature): Delivery) -> bool {
         if effect.ticket != self.ticket {
             return false;
         }
@@ -289,20 +295,20 @@ impl Inspection {
             self.content.raw = self.content.raw.or(content.raw);
             self.content.oversized |= content.oversized;
             if let Some(binary) = signature {
-                self.shown = Some(Shown {
+                effect.read.shown = Some(Shown {
                     display: Display::Table,
                     recognized: Some(binary),
                     offered: &[Display::Table, Display::Bytes],
                     reason: None,
                 });
             } else if self.content.raw.is_some() {
-                self.shown = Some(Shown::BYTES);
+                effect.read.shown = Some(Shown::BYTES);
             } else if self.index == 0 {
                 let name = self
                     .path
                     .as_deref()
                     .and_then(|path| resolve(path, effect.read.formats));
-                self.shown = Some(Shown::text(name));
+                effect.read.shown = Some(Shown::text(name));
             }
         }
         self.read = Some(effect.read);
@@ -387,7 +393,7 @@ impl Inspection {
                 }),
             )
         };
-        let display_reason = self.shown.and_then(|shown| shown.reason);
+        let display_reason = self.shown().and_then(|shown| shown.reason);
         let reason = match &self.result {
             Some(Err(_)) => None,
             Some(Ok(_)) if display_reason == Some(DisplayReason::Ambiguous) => {

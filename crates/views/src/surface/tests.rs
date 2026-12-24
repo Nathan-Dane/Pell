@@ -24,7 +24,9 @@ impl TestBinary {
     fn rows(&self, bytes: &[u8]) -> Vec<(std::ops::Range<usize>, String)> {
         let start = self.magic.len() + 8;
         bytes[start..]
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .enumerate()
             .map(|(index, record)| {
                 let at = start + index * 4;

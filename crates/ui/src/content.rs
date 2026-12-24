@@ -158,7 +158,7 @@ impl Host {
             Listing::Bytes(label, page) => {
                 let listing = listing
                     .aria_label(label)
-                    .when(!sheet, |el| page.document(el, &self.scroll, leading, scale));
+                    .when(!sheet, |el| page.document(el, leading, scale));
                 (
                     listing,
                     scroll

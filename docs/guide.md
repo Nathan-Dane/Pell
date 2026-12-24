@@ -288,9 +288,10 @@ Enter restores the original width.
 
 The editor accepts up to **131,072 UTF-8 bytes**. A leading byte order mark
 (BOM) uses three of them. Tabs, carriage returns and line feeds are allowed.
-Other control characters or invalid UTF-8 can lead to inspection. On mixed pages, quoted
-text and hexadecimal rows distinguish literal text from raw bytes. An
-extension hint such as CSV describes the filename only.
+Other control characters or invalid UTF-8 can lead to inspection. On pages
+with raw bytes, each row starts with its byte offset in the file. Quoted
+text and hexadecimal bytes appear in file order. The offsets stay visible
+as you scroll sideways. An extension hint such as CSV describes the filename only.
 
 If another program changes the file during inspection, **close the
 read-only tab first**, then open the file again. Choosing Open while the

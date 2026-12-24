@@ -18,7 +18,7 @@ use gpui::{
 use pell_design::{BODY_SIZE, SOURCE_LINE_HEIGHT, placement::COMPACT_WIDTH};
 use pell_views::presentation::{Inspection, InspectionView};
 use pell_views::surface::{ByteRow, ByteRun, SurfaceKey};
-use std::{fmt::Write, rc::Rc, sync::Arc};
+use std::{cell::Cell, fmt::Write, rc::Rc, sync::Arc};
 
 const HEIGHT: Pixels = px(SOURCE_LINE_HEIGHT);
 const GAP: Pixels = px(16.);
@@ -81,6 +81,7 @@ struct Row {
 
 pub(crate) struct Page {
     ticket: u64,
+    frame: Rc<Cell<Option<Frame>>>,
     rows: Rc<[Row]>,
     gutter: Pixels,
     width: Pixels,
@@ -127,6 +128,7 @@ impl Page {
         let width = gutter + rows.iter().map(|row| row.line.width).max()?;
         Some(Self {
             ticket: session.page_id(),
+            frame: Rc::default(),
             rows,
             gutter,
             width,
@@ -136,21 +138,29 @@ impl Page {
     pub(super) fn canvas(self, p: Palette, scroll: &ScrollHandle) -> impl IntoElement + use<> {
         let scroll = scroll.clone();
         let height = HEIGHT * self.rows.len() as f32;
+        let frame = self.frame;
         canvas(
-            |_, _, _| (),
-            move |bounds, (), window, cx| {
-                let clip = window.content_mask().bounds;
-                let visible = viewport::visible_rows(clip, bounds.top(), HEIGHT, self.rows.len());
+            move |bounds, window, _| {
+                // GPUI snaps the accumulated translation on both axes before
+                // prepainting this canvas. The handle still has the layout
+                // before scrolling (child zero is the heading).
+                let layout = scroll.bounds_for_item(1).expect("tracked byte canvas");
+                let geometry = Frame::new(layout, bounds, window.content_mask().bounds);
+                frame.set(Some(geometry));
+                geometry
+            },
+            move |_, frame, window, cx| {
+                let visible = frame.visible(self.rows.len());
                 let fade = ButtonFade::current(window);
-                let edge = bounds.left() - scroll.offset().x + self.gutter;
-                let top = |i: usize| bounds.top() + HEIGHT * i as f32;
+                let edge = frame.left + self.gutter;
                 for i in visible.clone() {
                     let number = &self.rows[i].number;
-                    let origin = point(edge - GAP - number.width, top(i));
+                    let origin = point(edge - GAP - number.width, frame.top(i));
                     paint_line(number, origin, HEIGHT, p.quiet, fade, window, cx)
                         .expect("paint offset");
                 }
                 // Only the body moves horizontally. Keep ink out of the gutter.
+                let clip = frame.clip;
                 let mask = ContentMask {
                     bounds: Bounds::from_corners(
                         point(edge.min(clip.right()), clip.top()),
@@ -159,7 +169,7 @@ impl Page {
                 };
                 window.with_content_mask(Some(mask), |window| {
                     for i in visible {
-                        let origin = point(bounds.left() + self.gutter, top(i));
+                        let origin = point(frame.canvas.left() + self.gutter, frame.top(i));
                         paint_line(&self.rows[i].line, origin, HEIGHT, p.ink, fade, window, cx)
                             .expect("paint byte row");
                     }
@@ -174,49 +184,63 @@ impl Page {
     pub(super) fn document(
         &self,
         listing: Stateful<Div>,
-        scroll: &ScrollHandle,
         leading: Pixels,
         scale: f32,
     ) -> Stateful<Div> {
         let ticket = self.ticket;
         let rows = self.rows.clone();
-        let scroll = scroll.clone();
+        let frame = self.frame.clone();
         listing
             .role(Role::Document)
             .a11y_synthetic_children(move |builder| {
                 viewport::report_beside_dock(builder.parent_node(), leading, scale);
-                // The heading precedes the canvas. ScrollHandle reports unscrolled bounds.
-                let Some(canvas) = scroll.bounds_for_item(1) else {
-                    return;
-                };
-                let clip = scroll.bounds();
-                let top = canvas.top() + scroll.offset().y;
-                for (i, frame) in row_frames(clip, canvas, top, rows.len()) {
+                let Some(frame) = frame.get() else { return };
+                for i in frame.visible(rows.len()) {
+                    let bounds = frame.row_bounds(i);
                     let row = &rows[i];
                     let id = builder.synthetic_node_id((ticket, row.offset));
-                    builder.push_child(id, accessible_row(row.offset, &row.body, frame, scale));
+                    builder.push_child(id, accessible_row(row.offset, &row.body, bounds, scale));
                 }
             })
     }
 }
 
-fn row_frames(
-    clip: Bounds<Pixels>,
+// A single prepaint snapshot serves both the parent accessibility callback
+// and the canvas paint pass. Only the offset column stays fixed horizontally.
+#[derive(Clone, Copy)]
+struct Frame {
     canvas: Bounds<Pixels>,
-    top: Pixels,
-    count: usize,
-) -> impl Iterator<Item = (usize, Bounds<Pixels>)> {
-    viewport::visible_rows(clip, top, HEIGHT, count).map(move |i| {
-        let y = top + HEIGHT * i as f32;
-        let frame =
-            Bounds::from_corners(point(canvas.left(), y), point(canvas.right(), y + HEIGHT))
-                .intersect(&clip);
-        (i, frame)
-    })
+    left: Pixels,
+    clip: Bounds<Pixels>,
+}
+
+impl Frame {
+    fn new(layout: Bounds<Pixels>, canvas: Bounds<Pixels>, clip: Bounds<Pixels>) -> Self {
+        Self {
+            canvas,
+            left: layout.left(),
+            clip,
+        }
+    }
+
+    fn visible(self, count: usize) -> std::ops::Range<usize> {
+        viewport::visible_rows(self.clip, self.canvas.top(), HEIGHT, count)
+    }
+
+    fn top(self, i: usize) -> Pixels {
+        self.canvas.top() + HEIGHT * i as f32
+    }
+
+    fn row_bounds(self, i: usize) -> Bounds<Pixels> {
+        let y = self.top(i);
+        Bounds::from_corners(point(self.left, y), point(self.canvas.right(), y + HEIGHT))
+            .intersect(&self.clip)
+    }
 }
 
 fn accessible_row(offset: u64, body: &str, frame: Bounds<Pixels>, scale: f32) -> Node {
-    let value = format!("{offset} {body}");
+    // AccessKit concatenates adjacent runs verbatim.
+    let value = format!("{offset} {body}\n");
     let mut node = Node::new(Role::TextRun);
     node.set_character_lengths(
         value
@@ -326,14 +350,32 @@ fn one_accessible_run_per_visible_row_with_clipped_physical_bounds() {
     let bounds = |left, right, bottom| {
         Bounds::from_corners(point(px(left), px(0.)), point(px(right), px(bottom)))
     };
-    let nodes: Vec<_> = row_frames(
-        bounds(0., 400., 48.),
-        bounds(146., 800., 240.),
-        px(-30.),
-        10,
-    )
-    .map(|(i, frame)| accessible_row(8192 + 8 * i as u64, "Text \"🌱\" Raw FF", frame, 2.))
-    .collect();
+    let mut canvas = bounds(146., 800., 240.);
+    canvas.origin.y = px(-30.);
+    let frame = Frame {
+        canvas,
+        left: px(146.),
+        clip: bounds(0., 400., 48.),
+    };
+    let nodes: Vec<_> = frame
+        .visible(10)
+        .map(|i| {
+            accessible_row(
+                8192 + 8 * i as u64,
+                "Text \"🌱\" Raw FF",
+                frame.row_bounds(i),
+                2.,
+            )
+        })
+        .collect();
+    let joined: String = nodes
+        .iter()
+        .map(|node| node.value().expect("text run"))
+        .collect();
+    assert_eq!(
+        joined,
+        "8200 Text \"🌱\" Raw FF\n8208 Text \"🌱\" Raw FF\n8216 Text \"🌱\" Raw FF\n"
+    );
     assert_eq!(nodes.len(), 3);
     for (node, (offset, top, bottom)) in
         nodes
@@ -341,8 +383,9 @@ fn one_accessible_run_per_visible_row_with_clipped_physical_bounds() {
             .zip([(8200, 0., 36.), (8208, 36., 84.), (8216, 84., 96.)])
     {
         assert_eq!(node.role(), Role::TextRun);
-        let value = format!("{offset} Text \"🌱\" Raw FF");
+        let value = format!("{offset} Text \"🌱\" Raw FF\n");
         assert_eq!(node.value(), Some(value.as_str()));
+        assert_eq!(node.character_lengths().last(), Some(&1));
         assert_eq!(
             node.character_lengths()
                 .iter()
@@ -351,5 +394,27 @@ fn one_accessible_run_per_visible_row_with_clipped_physical_bounds() {
             value.len()
         );
         assert_eq!(node.bounds(), Some(Rect::new(292., top, 800., bottom)));
+    }
+}
+
+#[test]
+fn snapped_canvas_keeps_the_gutter_fixed_and_excludes_rows_touching_the_edge() {
+    // GPUI prepaint positions for a scroll of (-12.7, -48.2) at 125% and 150%.
+    // The first row ends at the top and the fourth begins at the bottom.
+    for (scale, dx) in [(1.25, -16.), (1.5, -19.)] {
+        let layout = Bounds::from_corners(point(px(40.), px(24.)), point(px(240.), px(264.)));
+        let mut canvas = layout;
+        canvas.origin += point(px(dx / scale), px(-48.));
+        let clip = Bounds::from_corners(point(px(0.), px(0.)), point(px(300.), px(48.)));
+        let frame = Frame::new(layout, canvas, clip);
+        assert_eq!(frame.visible(10), 1..3);
+        assert_eq!(frame.top(1), px(0.));
+        assert_eq!(frame.left, px(40.));
+        assert_eq!(frame.canvas.left(), px(40. + dx / scale));
+        let node = accessible_row(8, "FF", frame.row_bounds(1), scale);
+        let bounds = node.bounds().expect("visible row");
+        assert_eq!(bounds.x0, f64::from(40. * scale));
+        assert!((bounds.x1 - f64::from(240. * scale + dx)).abs() < 0.001);
+        assert_eq!((bounds.y0, bounds.y1), (0., f64::from(24. * scale)));
     }
 }

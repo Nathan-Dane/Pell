@@ -29,7 +29,7 @@ pub struct TableMoveWork {
 pub struct TableMoveReply {
     target: TableMove,
     destination: usize,
-    plan: Option<RecordMove>,
+    plan: Result<Option<RecordMove>, Rejection>,
 }
 
 impl TableMove {
@@ -46,13 +46,20 @@ impl TableMoveReply {
 impl TableMoveWork {
     /// Run off the input thread. A replacement gesture or retired pane also cancels work.
     pub fn run(self, mut canceled: impl FnMut() -> bool) -> Result<TableMoveReply, MoveError> {
-        let plan = move_record(
+        let plan = match move_record(
             &self.input.bytes,
             self.target.index.dialect,
             self.target.selected.0,
             self.destination,
             || self.target.token.strong_count() == 0 || canceled(),
-        )?;
+        ) {
+            Ok(plan) => Ok(plan),
+            // Deliver a refused replacement through the same freshness checks as an edit.
+            Err(MoveError::ChangedBoundaries | MoveError::Incomplete(_)) => {
+                Err(Rejection::Unavailable)
+            }
+            Err(error) => return Err(error),
+        };
         Ok(TableMoveReply {
             target: self.target,
             destination: self.destination,
@@ -130,15 +137,21 @@ impl Presenter {
     }
 
     pub(crate) fn plan_move(
-        &self,
+        &mut self,
         target: TableMove,
         destination: usize,
+        busy: bool,
     ) -> Result<TableMoveWork, Rejection> {
         self.check_move(&target, destination)?;
-        let Model::Editor(e) = &self.0 else {
+        let Model::Editor(e) = &mut self.0 else {
             unreachable!()
         };
-        let input = e.pane.table.as_ref().expect("checked grid").move_input()?;
+        let input = if busy {
+            Err(Rejection::Busy)
+        } else {
+            e.pane.table.as_ref().expect("checked grid").move_input()
+        }
+        .inspect_err(|&error| e.report_edit_failure(error))?;
         Ok(TableMoveWork {
             target,
             input,
@@ -146,19 +159,27 @@ impl Presenter {
         })
     }
 
-    pub(crate) fn apply_move(&mut self, reply: TableMoveReply) -> Result<bool, Rejection> {
+    pub(crate) fn apply_move(
+        &mut self,
+        reply: TableMoveReply,
+        busy: bool,
+    ) -> Result<bool, Rejection> {
         let TableMoveReply {
             target,
             destination,
             plan,
         } = reply;
         self.check_move(&target, destination)?;
-        let Some(plan) = plan else {
-            return Ok(false);
-        };
         let Model::Editor(e) = &mut self.0 else {
             unreachable!()
         };
+        let Some(plan) = plan.inspect_err(|&error| e.report_edit_failure(error))? else {
+            return Ok(false);
+        };
+        if busy {
+            e.report_edit_failure(Rejection::Busy);
+            return Err(Rejection::Busy);
+        }
         // The index includes the immutable BOM. Session coordinates never do.
         let prefix = e.session.prefix().len();
         let body = |offset: usize| offset.checked_sub(prefix).ok_or(Rejection::InvalidRange);
@@ -168,7 +189,8 @@ impl Presenter {
         let outcome = e
             .session
             .actions
-            .apply(target.edit.snapshot, Edit::Replace { range, value })?;
+            .apply(target.edit.snapshot, Edit::Replace { range, value })
+            .inspect_err(|&error| e.report_edit_failure(error))?;
         e.pane
             .observe(&outcome)
             .expect("checked pane observes its own move");

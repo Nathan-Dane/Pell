@@ -1,10 +1,16 @@
 //! Facts for File details. Build them only while the details are open.
 //! Reported values come from committed text or the inspected page alone.
 use super::{Model, Presenter, en::facts as labels};
-use crate::surface::Builtin;
+use crate::surface::{Builtin, Display, Shown};
 use pell_actions::EDITABLE_LIMIT;
 
-pub(super) fn format(recognized: Option<Builtin>) -> String {
+pub(super) fn format(recognized: Option<Builtin>, opened: Option<Shown>) -> String {
+    // Switching views retains the opening evidence. Save As can change the descriptor.
+    if let Some(Builtin::Delimited(entry)) = recognized
+        && opened.is_some_and(|o| o.display == Display::Table && o.recognized == recognized)
+    {
+        return labels::table_format(entry.format.id);
+    }
     match recognized {
         Some(entry) => labels::text_format(entry.extension_label()),
         None => labels::UNKNOWN_TYPE.into(),
@@ -67,8 +73,10 @@ impl Presenter {
         let saved = e.session.saved.as_deref();
         Some(facts(
             match saved {
-                Some(saved) if file_details => format(saved.recognized),
-                _ => labels::text_format(saved.and_then(|s| s.recognized?.extension_label())),
+                Some(saved) if file_details || saved.recognized.is_some() => {
+                    format(saved.recognized, e.pane.opened)
+                }
+                _ => labels::text_format(None),
             },
             utf8(bom),
             labels::size((prefix.len() + body) as u64, e.modified()),

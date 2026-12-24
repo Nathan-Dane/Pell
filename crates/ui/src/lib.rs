@@ -842,15 +842,11 @@ impl Host {
                         window,
                         |bottom| top = bottom + px(frame::CLEAR),
                     );
+                    let root = application("inspection-window", p).aria_label(view.title);
                     let body = self.desktop_grid(p, top, lower, window, cx);
                     let controls = (!self.sheet_open())
                         .then(|| viewport::in_pane(pane).child(notice).children(notices));
-                    content::mount(
-                        application("inspection-window", p).aria_label(view.title),
-                        pane,
-                        body,
-                        controls,
-                    )
+                    content::mount(root, pane, body, controls)
                 } else {
                     self.inspection(p, view, session, window, cx)
                 };

@@ -77,6 +77,12 @@ fn moving_cells_clip_at_the_pin_and_body_edges() {
             pins: 1,
         },
         scale: 1.,
+        usable: Bounds {
+            left: 0.,
+            top: 0.,
+            right: 400.,
+            bottom: 280.,
+        },
     };
     let layout = frame.layout(
         &columns,
@@ -122,6 +128,12 @@ fn scrolling_renderer(grid: &GridState<'_>) -> Renderer {
             pins: 0,
         },
         scale: 1.,
+        usable: Bounds {
+            left: 0.,
+            top: 0.,
+            right: 400.,
+            bottom: 280.,
+        },
     };
     let columns =
         Automatic::new(&vec![100.; grid.index().columns()], None).expect("positive widths");
@@ -137,6 +149,7 @@ fn scrolling_renderer(grid: &GridState<'_>) -> Renderer {
             geometry: frame,
             position: grid.position,
             row_height,
+            pins: (0, 0),
         }),
     }
 }
@@ -180,6 +193,12 @@ fn fitted_heading_keeps_its_margin_when_the_grip_is_clipped() {
             pins: 1,
         },
         scale: 1.,
+        usable: Bounds {
+            left: 0.,
+            top: 0.,
+            right: 392.,
+            bottom: 800.,
+        },
     };
     let layout = frame.layout(&columns, Scroll::default());
     assert_eq!(layout.gutter(), 0.0..76.);
@@ -246,6 +265,12 @@ fn selection_uses_projected_rows_and_reveals_cells_across_pins() {
             pins: 1,
         },
         scale: 1.,
+        usable: Bounds {
+            left: 0.,
+            top: 0.,
+            right: 400.,
+            bottom: 190.,
+        },
     };
     let mut renderer = Renderer {
         widths: Some(widths),
@@ -254,6 +279,7 @@ fn selection_uses_projected_rows_and_reveals_cells_across_pins() {
             geometry: frame,
             position: grid.position,
             row_height: 32.,
+            pins: (1, 1),
         }),
     };
     assert!(!renderer.pick(&mut grid, key, 10., 40.));

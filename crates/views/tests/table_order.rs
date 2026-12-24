@@ -130,7 +130,7 @@ fn missing_and_empty_tie_without_losing_cell_kind() {
 
 #[test]
 fn identity_and_empty_results_lock_moves_until_cleared() {
-    let mut grid = synthetic(b"a\nab\nac", COMMA).expect("safe");
+    let mut grid = synthetic(b"a,x\nab,y\nac,z", COMMA).expect("safe");
     for order in [
         Order {
             sort: Some((0, Ascending)),
@@ -145,7 +145,7 @@ fn identity_and_empty_results_lock_moves_until_cleared() {
         assert!(grid.moves_locked());
         mapping(&grid, &[0, 1, 2]);
     }
-    grid.selected = Some((2, 0));
+    grid.selected = Some((2, 1));
     grid.set_header(true);
     apply(
         &mut grid,
@@ -155,9 +155,13 @@ fn identity_and_empty_results_lock_moves_until_cleared() {
         },
     );
     mapping(&grid, &[0]);
-    assert_eq!(grid.selected, None);
+    assert_eq!(grid.selected, Some((0, 1)));
     grid.set_header(false);
     mapping(&grid, &[]);
+    assert_eq!(grid.selected, None);
+    grid.set_header(true);
+    assert_eq!(grid.selected, Some((0, 1)));
+    grid.set_header(false);
     assert_eq!(grid.selected, None);
     assert!(grid.moves_locked());
     apply(
@@ -170,7 +174,7 @@ fn identity_and_empty_results_lock_moves_until_cleared() {
     assert!(!grid.moves_locked());
     assert_eq!(grid.order(), None);
     mapping(&grid, &[0, 1, 2]);
-    assert_eq!(grid.selected, Some((0, 0)));
+    assert_eq!(grid.selected, Some((0, 1)));
 }
 
 #[test]

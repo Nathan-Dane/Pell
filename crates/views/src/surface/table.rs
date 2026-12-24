@@ -202,6 +202,8 @@ pub struct GridState<'a> {
     pub position: Position,
     projection: Option<order::Projection>,
     pending: Option<std::sync::Arc<()>>,
+    /// Retained only while the projection has no visible rows.
+    empty_column: Option<usize>,
     /// File record and column, independent of display order.
     pub selected: Option<(usize, usize)>,
 }
@@ -237,6 +239,7 @@ impl<'a> GridState<'a> {
             header: false,
             position: Position::default(),
             selected: None,
+            empty_column: None,
             projection: None,
             pending: None,
         }

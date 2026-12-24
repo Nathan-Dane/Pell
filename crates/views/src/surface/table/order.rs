@@ -139,10 +139,16 @@ impl GridState<'_> {
             .selected
             .is_none_or(|(record, _)| self.display_row(record).is_none())
         {
-            let column = self.selected.map_or(0, |(_, column)| column);
-            self.selected = self
-                .file_record(usize::from(self.header))
-                .map(|id| (id, column));
+            let column = self
+                .selected
+                .map(|(_, column)| column)
+                .or(self.empty_column.take())
+                .unwrap_or(0);
+            let first = usize::from(self.header && self.display_rows() > 1);
+            self.selected = self.file_record(first).map(|id| (id, column));
+            if self.selected.is_none() {
+                self.empty_column = Some(column);
+            }
         }
     }
 }

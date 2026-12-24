@@ -8,7 +8,7 @@ pub(crate) const DIRECTIONS: [Option<Direction>; 3] = [
     Some(Direction::Descending),
 ];
 
-impl Toolbar<'_> {
+impl<F: Dispatch> Toolbar<'_, F> {
     fn radio(
         &self,
         target: Target,

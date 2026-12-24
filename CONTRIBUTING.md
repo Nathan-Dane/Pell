@@ -503,14 +503,25 @@ clear of the fade when space allows.
 
 Try both `--table` and `--table --large` in light and dark. Resize through
 631, 630 and 430 points. Check the smaller buttons, status, hints and panels.
-Tab from the grid through the five available tools. Open a panel with Space,
+Tab from the grid through the enabled tools. Open a panel with Space,
 use arrows to change a choice and press Escape to return to its button.
 Click outside to dismiss. Scrolling over a panel should leave the grid still.
-Undo, Redo, Save and Save As stay unavailable.
+Save and Save As stay unavailable.
+
+With the grid focused, select batch 0002 and press Alt+Down. Check that 0002
+moves below 0003 and stays selected in the same column. Press Alt+Up to
+move it back. Try Undo and Redo on the toolbar and with Command+Z and
+Shift+Command+Z on macOS or Ctrl+Z and Ctrl+Y elsewhere. Check that each
+step changes one move and keeps the header, spacing and pins. Try moving
+the fixed header, moving the first body row up and moving the last row down.
+All three should leave the order and history unchanged. The samples have
+no backing file. Relaunch to restore the original order.
 
 Toggle the header and compact spacing. Pin columns, narrow the window and
 widen it again to restore the requested count. In the small sample, sort by
-Count and filter Pot by Clay. Check that the fitted columns stay in place.
+Count and filter Pot by Clay. Return focus to the grid and check that
+Alt+Down leaves the order unchanged while sorted or filtered. Check that
+the fitted columns stay in place.
 Turn off the header and enter a value that matches nothing. Clear the filter
 and check that the selection returns in the same column. Try composing text
 in the field and verify that its arrow keys leave the grid alone.

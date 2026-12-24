@@ -1,4 +1,4 @@
-//! Native controls for a read-only table. The host owns focus, draft and dispatch.
+//! Native controls for a table. The host owns focus, draft and dispatch.
 mod panel;
 pub(crate) use panel::DIRECTIONS;
 
@@ -19,8 +19,9 @@ use pell_design::table::{
     tools::{self, Layout},
 };
 use pell_views::{
+    presentation::Presentation,
     presentation::table_tools::{self as copy, Button, Choices, TableTool},
-    surface::table::{Direction, GridState},
+    surface::table::{Direction, GridState, TablePane},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,10 +42,15 @@ pub(crate) enum Event {
     Dismiss,
 }
 
-pub(crate) type Dispatch = fn(&mut Host, Event, &mut Window, &mut Context<Host>);
+pub(crate) trait Dispatch:
+    Fn(&mut Host, Event, &mut Window, &mut Context<Host>) + Copy + 'static
+{
+}
+impl<F: Fn(&mut Host, Event, &mut Window, &mut Context<Host>) + Copy + 'static> Dispatch for F {}
 
-pub(crate) struct Toolbar<'a> {
-    pub grid: &'a GridState<'a>,
+pub(crate) struct Toolbar<'a, F> {
+    pub grid: &'a GridState<'a, &'a mut TablePane>,
+    pub presentation: &'a Presentation,
     pub top: f32,
     pub scroll: &'a gpui::ScrollHandle,
     pub choices: &'a Choices,
@@ -56,7 +62,7 @@ pub(crate) struct Toolbar<'a> {
     pub focus: &'a [(Target, FocusHandle)],
     pub keyboard: bool,
     pub p: Palette,
-    pub dispatch: Dispatch,
+    pub dispatch: F,
 }
 
 const STATUS_SIZE: f32 = 12.;
@@ -67,7 +73,12 @@ pub(crate) struct Placement {
 }
 
 impl Placement {
-    pub fn new(grid: &GridState<'_>, width: f32, height: f32, window: &Window) -> Option<Self> {
+    pub fn new(
+        grid: &GridState<'_, impl std::ops::Deref<Target = TablePane>>,
+        width: f32,
+        height: f32,
+        window: &Window,
+    ) -> Option<Self> {
         Self::measured(copy::status(grid), width, height, |text| {
             measure_at(window, text, STATUS_SIZE, false)
         })
@@ -132,7 +143,7 @@ fn symbol(tool: TableTool, sort: Option<Direction>) -> Icon {
     }
 }
 
-impl Toolbar<'_> {
+impl<F: Dispatch> Toolbar<'_, F> {
     fn control(
         &self,
         target: Target,
@@ -196,10 +207,13 @@ impl Toolbar<'_> {
 
     pub fn render(&self, placement: Placement, window: &Window, cx: &Context<Host>) -> Div {
         let Placement { layout, labels } = placement;
-        let Ok(items) = copy::read_only(self.grid, self.pins.0) else {
+        let Ok(items) = copy::with_history(self.grid, self.pins.0, self.presentation) else {
             return div();
         };
-        let mut bar = shield(place(island(self.p).id("table-tools"), layout.bar))
+        // GPUI retains pending presses by element ID. The filter entity lives
+        // for exactly one index, so a held Undo cannot cross a rebuild.
+        let bar_id = ("table-tools", self.input.entity_id());
+        let mut bar = shield(place(island(self.p).id(bar_id), layout.bar))
             .role(Role::Group)
             .aria_label(copy::GROUP)
             .flex_nowrap()

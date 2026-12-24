@@ -26,7 +26,7 @@ struct Selection {
 }
 
 pub(super) fn rows(
-    grid: &GridState<'_>,
+    grid: &GridState<'_, impl super::Deref<Target = super::TablePane>>,
     layout: &Layout<'_>,
     view: Viewport,
     focused: bool,

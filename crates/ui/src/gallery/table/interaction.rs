@@ -2,7 +2,7 @@ use super::*;
 use pell_views::surface::table::OrderWork;
 use std::time::Duration;
 
-fn change(grid: &mut GridState<'_>, choices: &mut Choices, target: Target) -> bool {
+fn change(grid: &mut GridState<'_, &mut TablePane>, choices: &mut Choices, target: Target) -> bool {
     let pending = grid.order_pending();
     match target {
         Target::Tool(Header) => grid.set_header(!grid.header()),
@@ -28,7 +28,8 @@ fn run(work: OrderWork, cx: &mut Context<Host>) {
         let Ok(reply) = job.await else { return };
         let _ = host.update(cx, |host, cx| {
             if let Some(scene) = &mut host.table
-                && scene.grid.accept_order(reply).is_ok()
+                && let Some(mut grid) = grid(&mut scene.sessions)
+                && grid.accept_order(reply).is_ok()
             {
                 scene.reveal = true;
                 cx.notify();
@@ -48,12 +49,11 @@ fn adjacent(i: usize, len: usize, back: bool) -> usize {
 
 impl Scene {
     pub(super) fn submit(&mut self, cx: &mut Context<Host>) {
-        run(
-            self.choices
-                .submit(&mut self.grid)
-                .expect("bounded sample choices"),
-            cx,
-        );
+        if let Some(mut grid) = grid(&mut self.sessions)
+            && let Ok(work) = self.choices.submit(&mut grid)
+        {
+            run(work, cx);
+        }
     }
 
     pub(super) fn focused(&self, window: &Window) -> Option<Target> {
@@ -108,7 +108,10 @@ impl Scene {
                     return;
                 }
                 self.open = Some(tool);
-                self.choices.open(&self.grid, tool);
+                let Some(grid) = grid(&mut self.sessions) else {
+                    return;
+                };
+                self.choices.open(&grid, tool);
                 next = match tool {
                     Pins => Target::Pin(self.renderer.pins().0),
                     Sort => self.order(),
@@ -139,7 +142,9 @@ impl Scene {
                     self.choosing = false;
                 }
                 self.reveal |= key == Target::Tool(Header);
-                if change(&mut self.grid, &mut self.choices, key) {
+                if let Some(mut grid) = grid(&mut self.sessions)
+                    && change(&mut grid, &mut self.choices, key)
+                {
                     self.submit(cx);
                 }
             }
@@ -148,12 +153,25 @@ impl Scene {
         self.focus(next, window, cx);
     }
 
-    fn tab(&mut self, grid: &FocusHandle, back: bool, window: &mut Window, cx: &mut Context<Host>) {
+    fn tab(
+        &mut self,
+        grid_focus: &FocusHandle,
+        back: bool,
+        window: &mut Window,
+        cx: &mut Context<Host>,
+    ) {
         let current = self.focused(window);
         let mut stops = vec![None];
-        for button in
-            table_tools::read_only(&self.grid, self.renderer.pins().0).expect("sample controls")
-        {
+        let Some(view) = presentation(&self.sessions) else {
+            return;
+        };
+        let Some(grid) = grid(&mut self.sessions) else {
+            return;
+        };
+        let Ok(buttons) = table_tools::with_history(&grid, self.renderer.pins().0, &view) else {
+            return;
+        };
+        for button in buttons {
             if !button.enabled {
                 continue;
             }
@@ -187,7 +205,7 @@ impl Scene {
         if let Some(target) = next {
             self.focus(target, window, cx)
         } else {
-            window.focus(grid, cx)
+            window.focus(grid_focus, cx)
         }
     }
 }
@@ -195,12 +213,19 @@ impl Scene {
 impl Host {
     pub(super) fn table_event(
         &mut self,
+        frame: Frame,
         event: Event,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(scene) = &mut self.table else { return };
+        if !frame.current(&scene.sessions) {
+            return;
+        }
         match event {
+            Event::Activate(Target::Tool(tool @ (Undo | Redo))) => {
+                self.table_command(frame, Command::History(tool), window, cx);
+            }
             Event::Activate(key) => {
                 scene.activate(key, window, cx);
                 if matches!(key, Target::Tool(Header | Compact)) && !self.tab_navigation {
@@ -230,11 +255,15 @@ impl Host {
 
     pub(super) fn table_key(
         &mut self,
+        frame: Frame,
         event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(scene) = &mut self.table else { return };
+        if !frame.current(&scene.sessions) {
+            return;
+        }
         let stroke = &event.keystroke;
         let focused = scene.focused(window);
         // Let the button arm on key down, then keep Windows from queuing
@@ -264,7 +293,10 @@ impl Host {
             }
         } else if matches!(key, "left" | "right" | "up" | "down") && !stroke.modifiers.modified() {
             let back = matches!(key, "left" | "up");
-            let columns = scene.grid.index().columns();
+            let Some(grid) = grid(&mut scene.sessions) else {
+                return;
+            };
+            let columns = grid.index().columns();
             match focused {
                 Some(Target::Pin(i)) => scene.activate(
                     Target::Pin(adjacent(i, scene.renderer.pins().1 + 1, back)),
@@ -303,7 +335,8 @@ mod tests {
 
     #[test]
     fn settings_resubmit_the_combined_draft_and_ignore_old_replies() -> Result<(), TableError> {
-        let mut grid = sample(TablePreset::default());
+        let mut sessions = sample(TablePreset::default());
+        let mut grid = grid(&mut sessions).expect("grid");
         let mut choices = Choices::new(&grid);
         grid.set_selected(Some((1, 2)));
         choices.open(&grid, Sort);

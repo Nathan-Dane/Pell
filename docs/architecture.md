@@ -846,10 +846,18 @@ CSV and TSV remain filename hints. Nonempty text pages include the hint
 beside byte offsets, and raw pages omit it there. Recognition never grants
 write access or changes the document, history or icon.
 
-Only the synthetic gallery model uses the table view. Views uses the
-tabular family's shared scanner and decoder to index complete input and
-prepare bounded windows of visible cells. The index stores one byte offset
-per complete record. Only Desktop depends on the CSV and TSV adapters.
+Desktop registers both extensions as plain hints. With a delimited descriptor,
+Views uses the tabular family's evidence and scanner inside the open job.
+Complete safe input with confident evidence gets a table index before the
+write probe. Inspection keeps the held file generation. Exact promotion
+binds the same index to the session snapshot. Weak evidence keeps Source
+and its display reason. Larger files stay paged.
+
+The pane retains one byte offset per complete record and prepares bounded
+windows of cells from the matching bytes. After edits, Undo or Redo, only
+the front table can request a rebuild. A reply must match the open item,
+pane, snapshot, dialect and current request. A hidden tab can accept its
+own result without taking focus. Only Desktop depends on the adapters.
 
 Use one adapter package per format and group equivalent extensions together.
 Start from CSV or TSV. Supply Cargo.toml, format.toml, README.md, src/lib.rs,

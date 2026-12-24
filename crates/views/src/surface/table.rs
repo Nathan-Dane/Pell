@@ -1,8 +1,11 @@
 //! Portable projection of complete delimited input. All ranges are zero-based.
 mod index;
+mod lifetime;
 use super::{ContentKey, Display, SurfaceKey};
 use crate::en;
 pub use index::TableIndex;
+pub(crate) use lifetime::Table;
+pub use lifetime::{Accepted, TableReply, TableWork};
 use pell_actions::{OpenId, files::Unsafe};
 pub use pell_format_tabular::{Dialect, Limit};
 use pell_format_tabular::{Field, FieldError, Form, value};
@@ -191,14 +194,25 @@ impl<'a> GridState<'a> {
             content: surface.content,
             dialect,
         };
-        let index = TableIndex::build(key, bytes)?;
-        Ok(Self {
+        let offsets = index::Offsets::build(dialect, bytes, || false)?;
+        Ok(Self::project(
+            surface,
+            TableIndex {
+                key,
+                bytes,
+                offsets: offsets.into(),
+            },
+        ))
+    }
+
+    fn project(surface: SurfaceKey, index: TableIndex<'a>) -> Self {
+        Self {
             index,
             surface,
             header: false,
             position: Position::default(),
             selected: None,
-        })
+        }
     }
 
     pub fn index(&self) -> &TableIndex<'a> {

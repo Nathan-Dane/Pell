@@ -4,6 +4,10 @@ use super::{
 };
 use crate::surface::{Builtin, ContentReasons, Display, DisplayReason, Raw, Shown, first, resolve};
 use crate::surface::{ByteRow, ContentKey, SurfaceKey, rows};
+use crate::surface::{
+    settle,
+    table::{GridState, Table},
+};
 use crate::tool::Tool;
 use pell_actions::OpenId;
 use std::path::PathBuf;
@@ -21,6 +25,7 @@ struct Reader {
     source: Read,
     formats: &'static [Builtin],
     shown: Option<Shown>,
+    table: Option<Box<Table>>,
     identity: Option<ContentKey>,
 }
 
@@ -55,7 +60,8 @@ impl ReadEffect {
         };
         let result = match &mut self.read.source {
             Read::Native(reader) if initial => reader.held().and_then(|held| {
-                self.read.identity = Some(ContentKey::File(held.generation()));
+                let identity = ContentKey::File(held.generation());
+                self.read.identity = Some(identity);
                 let opening = held.opening()?;
                 let (signature, reasons) = first(&opening, formats);
                 content = reasons;
@@ -75,7 +81,10 @@ impl ReadEffect {
                 }
                 // Page zero can see beyond the logical window to resolve a split
                 // character. Only the opening itself decides the display.
-                self.read.shown = Some(fallback(content));
+                let (shown, table) = settle(fallback(content), &opening, self.ticket, identity)
+                    .map_err(|_| ReadError::Failed)?;
+                self.read.shown = Some(shown);
+                self.read.table = table;
                 reader.page(0)
             }),
             Read::Native(reader) => reader.page(self.index),
@@ -202,6 +211,7 @@ impl Inspection {
             read: Some(Box::new(Reader {
                 formats: &[],
                 shown: None,
+                table: None,
                 identity: matches!(read, Read::Custom(_)).then_some(ContentKey::Custom(ticket)),
                 source: read,
             })),
@@ -285,6 +295,22 @@ impl Inspection {
             labels::SOURCE_INCOMPLETE.to_owned()
         };
         file_facts::facts(format, encoding, size, writing)
+    }
+
+    pub fn access_reason(&self) -> Option<ReadOnlyReason> {
+        self.reason
+    }
+
+    pub fn table(&self, open: OpenId) -> Option<GridState<'_>> {
+        self.read
+            .as_ref()?
+            .table
+            .as_ref()?
+            .grid(self.surface_key(open)?)
+    }
+
+    pub(super) fn take_table(&mut self) -> Option<Box<Table>> {
+        self.read.as_mut()?.table.take()
     }
 
     pub fn shown(&self) -> Option<Shown> {

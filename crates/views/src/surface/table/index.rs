@@ -1,33 +1,45 @@
 use super::{Dialect, IndexKey, Stop, TableError, TableState};
 use pell_actions::{EDITABLE_LIMIT, files::TextCheck};
 use pell_format_tabular::{End, Field, Record, Scanner, fields};
+use std::sync::Arc;
 
 /// One offset per complete record. The borrowed input is the source of truth
 /// for both the scanner and the decoder, including on a stopped table.
 pub struct TableIndex<'a> {
     pub(super) key: IndexKey,
-    bytes: &'a [u8],
+    pub(super) bytes: &'a [u8],
+    pub(super) offsets: Arc<Offsets>,
+}
+
+pub(super) struct Offsets {
     starts: Vec<u32>,
     scanned: usize,
     columns: usize,
     state: TableState,
 }
 
-impl<'a> TableIndex<'a> {
-    pub(super) fn build(key: IndexKey, bytes: &'a [u8]) -> Result<Self, TableError> {
+impl Offsets {
+    pub(super) fn build(
+        dialect: Dialect,
+        bytes: &[u8],
+        canceled: impl Fn() -> bool,
+    ) -> Result<Self, TableError> {
         if bytes.len() > EDITABLE_LIMIT {
             return Err(TableError::TooLarge);
         }
-        let Dialect { delimiter, quote } = key.dialect;
+        let Dialect { delimiter, quote } = dialect;
         let allowed = |b: u8| b.is_ascii() && !matches!(b, b'\r' | b'\n');
         if !allowed(delimiter) || quote == Some(delimiter) || !quote.into_iter().all(allowed) {
             return Err(TableError::InvalidDialect);
         }
         let mut check = TextCheck::default();
-        check
-            .push(bytes)
-            .and_then(|()| check.finish())
-            .map_err(TableError::Unsafe)?;
+        for part in bytes.chunks(pell_format_tabular::MAX_STEP_BYTES) {
+            if canceled() {
+                return Err(TableError::Stale);
+            }
+            check.push(part).map_err(TableError::Unsafe)?;
+        }
+        check.finish().map_err(TableError::Unsafe)?;
 
         let mut starts = Vec::new();
         let mut columns = 0;
@@ -38,9 +50,12 @@ impl<'a> TableIndex<'a> {
             columns = columns.max(count);
             scanned = record.next as usize;
         };
-        let mut scanner = Scanner::new(key.dialect, 0);
+        let mut scanner = Scanner::new(dialect, 0);
         let mut remaining = bytes;
         while !remaining.is_empty() {
+            if canceled() {
+                return Err(TableError::Stale);
+            }
             let step = scanner.push_with(remaining, &mut append);
             if step.limit.is_some() {
                 break;
@@ -63,25 +78,25 @@ impl<'a> TableIndex<'a> {
             }
         };
         Ok(Self {
-            key,
-            bytes,
             starts,
             scanned,
             columns,
             state,
         })
     }
+}
 
+impl TableIndex<'_> {
     pub fn records(&self) -> usize {
-        self.starts.len()
+        self.offsets.starts.len()
     }
 
     pub fn columns(&self) -> usize {
-        self.columns
+        self.offsets.columns
     }
 
     pub fn state(&self) -> TableState {
-        self.state
+        self.offsets.state
     }
 
     pub(super) fn record(
@@ -89,11 +104,12 @@ impl<'a> TableIndex<'a> {
         row: usize,
         scratch: &mut Vec<Field>,
     ) -> Result<(&[u8], u64), TableError> {
-        let start = self.starts[row] as usize;
+        let start = self.offsets.starts[row] as usize;
         let next = self
+            .offsets
             .starts
             .get(row + 1)
-            .map_or(self.scanned, |n| *n as usize);
+            .map_or(self.offsets.scanned, |n| *n as usize);
         let raw = &self.bytes[start..next];
         // The scanner already established this boundary, so only the final
         // terminator can be outside quotes.

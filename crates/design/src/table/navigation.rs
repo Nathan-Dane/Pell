@@ -36,6 +36,12 @@ impl Layout<'_> {
         let last_row = self.view.records - 1;
         let last_column = self.columns.edges.len() - 2;
         let page = || {
+            if let Some(fit) = self.fit {
+                return fit
+                    .records
+                    .saturating_sub(usize::from(self.view.header) + 1)
+                    .max(1);
+            }
             let bottom = self.view.height - BOTTOM_CLEARANCE;
             // Division can round an exact fit down. Check the nearest row
             // boundary using the same pixel placement as row_top.
@@ -78,6 +84,9 @@ impl Layout<'_> {
     pub fn reveal(&self, cell: Cell) -> Option<Scroll> {
         if !self.contains_cell(cell) {
             return None;
+        }
+        if self.is_fitted() {
+            return Some(self.scroll);
         }
         let mut scroll = self.scroll;
         let base = usize::from(self.view.header);

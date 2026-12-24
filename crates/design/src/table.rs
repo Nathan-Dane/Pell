@@ -4,8 +4,11 @@
 use std::ops::Range;
 
 mod drag;
+mod fit;
 mod navigation;
 pub use drag::{DragPreview, RowDrag, RowMove};
+use fit::Fit;
+pub use fit::{Automatic, Bounds};
 pub use navigation::{Cell, Movement};
 
 pub const GUTTER: f32 = 54.;
@@ -50,6 +53,7 @@ pub enum Hit {
 
 pub struct Layout<'a> {
     columns: &'a Columns,
+    fit: Option<Fit>,
     view: Viewport,
     scroll: Scroll,
     row_height: f32,
@@ -78,13 +82,17 @@ fn bottom_scroll(end: usize, base: usize, body: f32, row_height: f32) -> (usize,
 impl Columns {
     /// Unzoomed measurements must be positive and finite, as must zoom.
     pub fn new(widths: &[f32], zoom: f32) -> Option<Self> {
+        Self::measure(widths.iter().copied(), zoom)
+    }
+
+    fn measure(widths: impl ExactSizeIterator<Item = f32>, zoom: f32) -> Option<Self> {
         if !zoom.is_finite() || zoom <= 0. || !(32. * zoom).is_finite() {
             return None;
         }
         let mut edges = Vec::with_capacity(widths.len() + 1);
         let mut end = 0.;
         edges.push(end);
-        for &width in widths {
+        for width in widths {
             let next = end + f64::from(width) * f64::from(zoom);
             if !next.is_finite() || next <= end || next > f64::from(f32::MAX) {
                 return None;
@@ -145,6 +153,7 @@ impl Columns {
         let rows = scroll.record..scroll.record.saturating_add(count).min(view.records);
         Layout {
             columns: self,
+            fit: None,
             view,
             scroll,
             row_height,
@@ -171,7 +180,40 @@ impl Layout<'_> {
         [0..self.pins, self.moving.clone()]
     }
 
-    /// Visible body only. The strip or pinned header occupies 0..body_top().
+    pub fn is_fitted(&self) -> bool {
+        self.fit.is_some()
+    }
+
+    pub fn zoom(&self) -> f32 {
+        self.fit.map_or(self.columns.zoom, |fit| fit.zoom)
+    }
+
+    pub fn row_height(&self) -> f32 {
+        self.row_height
+    }
+
+    /// The number strip or pinned header, in viewport coordinates.
+    pub fn heading(&self) -> Range<f32> {
+        let start = match self.fit {
+            Some(fit) if self.scroll.record == 0 => fit.first - (STRIP * fit.zoom).round(),
+            Some(fit) => fit.first,
+            None => 0.,
+        };
+        start..self.top
+    }
+
+    pub fn gutter(&self) -> Range<f32> {
+        self.fit.map_or(0.0..GUTTER, |fit| fit.left..fit.cells)
+    }
+
+    fn edge(&self, edge: f64, shift: f32) -> f32 {
+        match self.fit {
+            Some(fit) => fit.edge(edge),
+            None => placed(edge, shift),
+        }
+    }
+
+    /// Visible body only.
     pub fn rows(&self) -> Range<usize> {
         self.rows.clone()
     }
@@ -181,7 +223,7 @@ impl Layout<'_> {
     }
 
     pub fn boundary(&self) -> f32 {
-        placed(self.columns.edges[self.pins], 0.)
+        self.edge(self.columns.edges[self.pins], 0.)
     }
 
     /// Apply to scrolling content in both the top strip and body.
@@ -200,14 +242,14 @@ impl Layout<'_> {
         } else {
             self.scroll.x
         };
-        let left = |i: usize| placed(self.columns.edges[i], shift);
+        let left = |i: usize| self.edge(self.columns.edges[i], shift);
         Some(left(column)..left(column + 1))
     }
 
     /// Full span including partially visible rows. Clip body rows at body_top().
     pub fn row(&self, row: usize) -> Option<Range<f32>> {
         if row == 0 && self.view.header && self.view.records > 0 && self.view.height > 0. {
-            return Some(0.0..self.top);
+            return Some(self.heading());
         }
         if !self.rows.contains(&row) {
             return None;
@@ -216,6 +258,9 @@ impl Layout<'_> {
     }
 
     fn row_top(&self, row: usize) -> f32 {
+        if let Some(fit) = self.fit {
+            return fit.first + row as f32 * self.row_height;
+        }
         self.top + (row - self.scroll.record) as f32 * self.row_height - self.scroll.offset
     }
 
@@ -239,10 +284,12 @@ impl Layout<'_> {
     }
 
     pub fn hit(&self, x: f32, y: f32) -> Option<Hit> {
-        if !(0.0..self.view.width).contains(&x) || !(0.0..self.view.height).contains(&y) {
+        if !(self.gutter().start..self.view.width).contains(&x)
+            || !(self.heading().start..self.view.height).contains(&y)
+        {
             return None;
         }
-        if x < GUTTER {
+        if x < self.gutter().end {
             return self.hover(y).map(Hit::Grip);
         }
         let shift = if x < self.boundary() {
@@ -250,7 +297,7 @@ impl Layout<'_> {
         } else {
             self.scroll.x
         };
-        let column = self.columns.edges[1..].partition_point(|&end| placed(end, shift) <= x);
+        let column = self.columns.edges[1..].partition_point(|&end| self.edge(end, shift) <= x);
         self.column(column)?;
         if y < self.top {
             if !self.view.header || self.view.records == 0 {
@@ -294,7 +341,11 @@ impl Layout<'_> {
     }
 
     fn lift_bounds(&self) -> (f32, f32) {
-        let bottom = (self.view.height - BOTTOM_CLEARANCE - self.row_height).max(self.top);
+        let bottom = if self.is_fitted() {
+            self.row_top(self.rows.end.saturating_sub(1).max(self.rows.start))
+        } else {
+            (self.view.height - BOTTOM_CLEARANCE - self.row_height).max(self.top)
+        };
         (self.top - 3., bottom)
     }
 }

@@ -1,6 +1,6 @@
 use super::*;
 use crate::modal::Escape;
-use pell_views::surface::table::OrderWork;
+use pell_views::surface::table::{Accepted, OrderWork};
 
 fn change(
     grid: &mut GridState<'_, &mut TablePane>,
@@ -24,40 +24,24 @@ fn change(
     Ok(work)
 }
 
-impl Scene {
-    // At most one running order and one replacement per mounted index.
-    // Creating the replacement already retired the worker's pane token.
-    fn run(&mut self, work: OrderWork, cx: &mut Context<Host>) {
-        if self.ordering {
-            self.queued = Some(work);
-            return;
-        }
-        self.ordering = true;
-        let owner = self.input.entity_id();
-        let job = cx.background_spawn(async move { work.run(|| false) });
-        cx.spawn(async move |host, cx| {
-            let result = job.await;
+fn run(grid: &mut GridState<'_, &mut TablePane>, work: OrderWork, cx: &mut Context<Host>) {
+    let Some(runner) = grid.queue_order(work) else {
+        return;
+    };
+    let job = cx.background_spawn(async move { runner.run() });
+    cx.spawn(async move |host, cx| {
+        if let Ok(reply) = job.await {
             let _ = host.update(cx, |host, cx| {
-                let Some(scene) = host.table.as_mut().filter(|s| s.input.entity_id() == owner)
-                else {
-                    return;
-                };
-                scene.ordering = false;
-                if let Some(next) = scene.queued.take() {
-                    scene.run(next, cx);
-                    return;
+                if host.sessions.deliver_order(reply) == Accepted::Visible {
+                    if let Some(scene) = &mut host.table {
+                        scene.reveal = true;
+                    }
+                    cx.notify();
                 }
-                if let Ok(reply) = result
-                    && let Some(mut grid) = grid(&mut host.sessions)
-                    && grid.accept_order(reply).is_ok()
-                {
-                    scene.reveal = true;
-                }
-                cx.notify();
             });
-        })
-        .detach();
-    }
+        }
+    })
+    .detach();
 }
 
 fn adjacent(i: usize, len: usize, back: bool) -> usize {
@@ -110,7 +94,7 @@ impl Scene {
         if let Some(mut grid) = grid(sessions)
             && let Ok(work) = self.choices.submit(&mut grid)
         {
-            self.run(work, cx);
+            run(&mut grid, work, cx);
         }
     }
 
@@ -207,7 +191,7 @@ impl Scene {
                 if let Some(mut grid) = grid(sessions)
                     && let Ok(Some(work)) = change(&mut grid, &mut self.choices, key)
                 {
-                    self.run(work, cx);
+                    run(&mut grid, work, cx);
                 }
             }
             _ => return,

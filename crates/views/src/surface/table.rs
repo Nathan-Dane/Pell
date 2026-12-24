@@ -7,7 +7,7 @@ use crate::en;
 pub use index::TableIndex;
 pub use lifetime::{Accepted, TableReply, TableWork};
 pub(crate) use lifetime::{MoveInput, Table};
-pub use order::{Direction, Order, OrderReply, OrderWork};
+pub use order::{Direction, Order, OrderReply, OrderRunner, OrderWork};
 use pell_actions::{OpenId, files::Unsafe};
 pub use pell_format_tabular::{Dialect, Limit};
 use pell_format_tabular::{Field, FieldError, Form, value};
@@ -218,7 +218,8 @@ pub struct TablePane {
     movement: Option<std::sync::Arc<()>>,
     projection: Option<order::Projection>,
     order_cleared: bool,
-    pending: Option<std::sync::Arc<()>>,
+    pending: Option<order::Pending>,
+    runner: std::sync::Weak<std::sync::Mutex<order::Slot>>,
     /// Retained only while the projection has no visible rows.
     empty_column: Option<usize>,
 }

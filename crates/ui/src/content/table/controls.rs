@@ -39,8 +39,6 @@ pub(crate) struct Scene {
     moves: MoveGuard,
     motion: Motion,
     index: pell_views::surface::table::IndexKey,
-    ordering: bool,
-    queued: Option<pell_views::surface::table::OrderWork>,
     renderer: Renderer,
     choices: Choices,
     reveal: bool,
@@ -52,11 +50,7 @@ pub(crate) struct Scene {
 }
 
 pub(crate) fn grid(sessions: &mut WindowSessions) -> Option<GridState<'_, &mut TablePane>> {
-    let open = sessions.active_id()?;
-    match sessions.active_mut()? {
-        Screen::Example(p) => p.table_mut(open),
-        Screen::Inspection(i) => i.table_mut(open),
-    }
+    sessions.active_table_mut()
 }
 
 fn history(sessions: &WindowSessions) -> Option<[Control; 2]> {
@@ -158,8 +152,6 @@ impl Scene {
             moves: MoveGuard::default(),
             motion: Motion::default(),
             index: grid.index_key(),
-            ordering: false,
-            queued: None,
             renderer: Renderer::default(),
         })
     }

@@ -602,7 +602,10 @@ you test states such as replacement confirmation without risking a document.
   Undo and
   Redo follow the history controls from [the presenter](../crates/views/src/presentation.rs).
   [Table interaction](../crates/ui/src/content/table/controls/interaction.rs)
-  routes focus and delivers background sort and filter results to the pane.
+  routes focus and schedules [sort and filter work](../crates/views/src/surface/table/order.rs).
+  Follow replies through [window sessions](../crates/views/src/window.rs).
+  Run `cargo test --locked -p pell-views --test table_order` for tab switches
+  before and after delivery, superseded requests and closed tabs.
   [Gutter presses and drops](../crates/ui/src/content/table/controls/pointer.rs)
   use [row drag geometry](../crates/design/src/table/drag.rs) and share the
   keyboard move guard through delivery. [Visible row motion](../crates/ui/src/content/table/motion.rs)

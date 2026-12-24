@@ -197,3 +197,49 @@ fn edge_lifts_keep_the_grab_and_return_to_the_same_slot() {
         }
     }
 }
+
+#[test]
+fn scrolling_from_a_clipped_grab_keeps_the_drop_in_the_painted_rows() {
+    let columns = Columns::new(&[100.; 6], 1.).expect("columns");
+    for (offset, start, y, elapsed, top, to) in [
+        (24., 36., 28., TICK, 29., 19),
+        (0., 244., 252., TICK, 192., 26),
+        // A short tick keeps the source below the ordinary lift limit.
+        (8., 314., 322., Duration::from_secs_f64(1. / 120.), 305., 29),
+    ] {
+        let grid = columns.layout(
+            VIEW,
+            Scroll {
+                record: 20,
+                offset,
+                x: 50.,
+            },
+        );
+        for reverse in [false, true] {
+            let mut drag = RowDrag::default();
+            let from = drag.press(&grid, 1., start, true, allowed).expect("grip");
+            let p = drag.update(&grid, y, true, elapsed, allowed).expect("edge");
+            let scrolled = columns.layout(VIEW, p.scroll);
+            assert_ne!(p.scroll, grid.scroll());
+            assert_eq!(p.top, top);
+            assert_eq!(p.movement.to, to);
+            assert!(scrolled.rows().contains(&to));
+            let (y, p) = if reverse {
+                let back = if y < start { 300. } else { 10. };
+                (
+                    back,
+                    drag.update(&scrolled, back, true, TICK, allowed)
+                        .expect("reverse"),
+                )
+            } else {
+                (y, p)
+            };
+            let painted = columns.layout(VIEW, p.scroll);
+            assert!(painted.rows().contains(&p.movement.to));
+            assert_eq!(
+                drag.release(&painted, y, true, allowed),
+                (from != p.movement.to).then_some(p.movement)
+            );
+        }
+    }
+}

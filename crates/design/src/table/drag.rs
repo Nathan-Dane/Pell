@@ -30,7 +30,7 @@ struct Capture {
     height: f32,
     from: usize,
     start: f32,
-    offset: f32,
+    start_top: f32,
     lifted: bool,
     armed: bool,
 }
@@ -59,7 +59,7 @@ impl RowDrag {
             height: layout.row_height,
             from,
             start: y,
-            offset: y - layout.row(from)?.start,
+            start_top: layout.row(from)?.start,
             lifted: false,
             armed: layout.edge_distance(y) == 0.,
         });
@@ -138,16 +138,19 @@ impl Capture {
     }
 
     fn preview(&self, layout: &Layout<'_>, y: f32) -> Option<DragPreview> {
-        // A clipped row or one under the controls can start outside the
-        // normal lift bounds. Keep room for the initial motion on either
-        // side of that grab, even after reversing back across the edge.
-        let (min, max) = layout.lift_bounds();
-        let origin = self.start - self.offset;
-        let bounds = (
-            min.min(origin - ARM_DISTANCE),
-            max.max(origin + ARM_DISTANCE),
-        );
-        let (top, to) = layout.lift(y, self.offset, bounds)?;
+        // Allow initial travel around a clipped grab. Once the sheet moves,
+        // extend the bounds only as far as the source slot is still visible.
+        let (mut min, mut max) = layout.lift_bounds();
+        if let Some(row) = layout.row(self.from) {
+            if row.start == self.start_top {
+                min = min.min(row.start - ARM_DISTANCE);
+                max = max.max(row.start + ARM_DISTANCE);
+            } else {
+                min = min.min(row.start.max(self.start_top));
+                max = max.max(row.start.min(self.start_top));
+            }
+        }
+        let (top, to) = layout.lift(y, self.start - self.start_top, (min, max))?;
         Some(DragPreview {
             movement: RowMove {
                 from: self.from,

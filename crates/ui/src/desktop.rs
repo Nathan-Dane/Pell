@@ -2,7 +2,7 @@
 //! Only the mounted document receives native input. Saves follow their owner.
 use super::{
     ButtonKind, ControlId, HeaderControls, Host, Palette, Screen, button, editor,
-    files::{ActionReveal, retire_press, reveal_action},
+    files::{ActionReveal, Notices, retire_press, reveal_action},
     frame,
     icon::{Icon, IconSize, icon, lead, pointer_hint, side, text_icon},
     modal::{self, filename::fit_middle},
@@ -133,6 +133,31 @@ impl Tabs {
     }
 }
 
+pub(super) enum TabSwitch {
+    Choose,
+    ReviewClose,
+    CancelClose,
+}
+
+impl TabSwitch {
+    /// A close sequence can mount several tabs before messages become visible.
+    /// Only restoring the same tab leaves a new Open's focus claim untouched.
+    pub(super) fn prepare(
+        self,
+        sessions: &mut WindowSessions,
+        id: OpenId,
+        notices: &mut Notices,
+    ) -> Notices {
+        if !matches!(self, Self::CancelClose) || sessions.active_id() != Some(id) {
+            sessions.yield_focus();
+        }
+        match self {
+            Self::Choose => Notices::default(),
+            Self::ReviewClose | Self::CancelClose => std::mem::take(notices),
+        }
+    }
+}
+
 impl Host {
     fn shell_tabs(&mut self) -> Rc<[TabFace]> {
         let Some(active) = self.sessions.active_id() else {
@@ -178,6 +203,16 @@ impl Host {
     }
 
     pub(super) fn switch_tab(&mut self, id: OpenId, window: &mut Window, cx: &mut Context<Self>) {
+        self.mount_tab(id, TabSwitch::Choose, window, cx);
+    }
+
+    fn mount_tab(
+        &mut self,
+        id: OpenId,
+        reason: TabSwitch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.sessions.position(id).is_none() || self.file_locked() || self.dialog.is_some() {
             return;
         }
@@ -186,7 +221,7 @@ impl Host {
             self.hold_file_work(cx);
             return;
         }
-        self.sessions.yield_focus();
+        let notice = reason.prepare(&mut self.sessions, id, &mut self.file_notice);
         // Retire input against the outgoing document before it is parked.
         self.end_input(window, cx);
         let previous = self.sessions.active_id();
@@ -202,6 +237,7 @@ impl Host {
             }
         }
         self.mounted(window, cx);
+        self.file_notice.restore_after_mount(notice);
         self.tabs.pristine = pristine;
         if let Some(review) = review {
             self.restore_file_review(review, window, cx);
@@ -306,7 +342,7 @@ impl Host {
         match self.sessions.finish_close() {
             CloseStep::Window => pell_platform::close(window),
             CloseStep::Review(id) => {
-                self.switch_tab(id, window, cx);
+                self.mount_tab(id, TabSwitch::ReviewClose, window, cx);
                 self.request_leave(Continuation::Close, None, window, cx);
             }
             CloseStep::Removed(_) => {
@@ -349,11 +385,7 @@ impl Host {
 
     pub(super) fn cancel_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self.sessions.cancel_close() {
-            // Restoring the original tab is not a dismissal of messages
-            // received while the close question was on screen.
-            let notice = std::mem::take(&mut self.file_notice);
-            self.switch_tab(id, window, cx);
-            self.file_notice.restore_after_mount(notice);
+            self.mount_tab(id, TabSwitch::CancelClose, window, cx);
         } else {
             self.focus_screen(window, cx);
         }

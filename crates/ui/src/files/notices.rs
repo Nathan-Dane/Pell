@@ -1,7 +1,7 @@
 //! Several deliveries can finish before the next paint. Keep one card and
 //! bound the number of names retained for its accessible description.
 use crate::frame::FileNotice;
-use pell_views::presentation::files::labels;
+use pell_views::{operations::FileLifecycle, presentation::files::labels};
 
 #[derive(Default)]
 pub(crate) struct Notices {
@@ -21,6 +21,13 @@ impl Notices {
             card,
             ..Default::default()
         };
+    }
+
+    pub(super) fn start_job(&mut self, flow: &FileLifecycle) {
+        // Save and Save As inside Close continue the same decision.
+        if flow.decision().is_none_or(|d| d.is_replacement()) {
+            self.replace(None);
+        }
     }
 
     /// Automatic tab changes keep pending messages unless mounting the

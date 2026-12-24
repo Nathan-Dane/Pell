@@ -307,6 +307,12 @@ impl SystemOpens {
         }
     }
 
+    pub(crate) fn cancel_window_prompt(&mut self) {
+        if let Some((_, ReadSource::Document(target))) = &mut self.focus {
+            target.cancel_focus_prompt();
+        }
+    }
+
     pub(crate) fn yield_focus(&mut self) {
         self.focus = None;
     }

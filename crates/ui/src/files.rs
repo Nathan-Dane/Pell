@@ -1,4 +1,6 @@
 //! Writes run one at a time. Reads continue in the background.
+#[cfg(test)]
+mod close;
 mod notices;
 pub(crate) use notices::Notices;
 mod placement;
@@ -1169,7 +1171,7 @@ impl Host {
     ) {
         self.file_failure = None;
         if !self.sessions.opening() {
-            self.file_notice.replace(None);
+            self.file_notice.start_job(&self.file_lifecycle);
         }
         self.file_hold = false;
         cx.notify();

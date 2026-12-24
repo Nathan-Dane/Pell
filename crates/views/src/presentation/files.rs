@@ -228,6 +228,14 @@ impl DraftTarget {
         }
     }
 
+    /// Only the system Open focus origin follows a canceled window prompt.
+    /// Keep the original session, revision and write gate for delivery.
+    pub(crate) fn cancel_focus_prompt(&mut self) {
+        if self.decision.is_some_and(|d| !d.is_new() && !d.is_open()) {
+            self.decision = None;
+        }
+    }
+
     fn owns_session(&self, e: &super::Editor) -> bool {
         self.snapshot.same_session(e.session.actions.snapshot())
     }

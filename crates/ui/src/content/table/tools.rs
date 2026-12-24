@@ -59,26 +59,42 @@ pub(crate) struct Toolbar<'a> {
     pub dispatch: Dispatch,
 }
 
+const STATUS_SIZE: f32 = 12.;
+
 pub(crate) struct Placement {
     pub layout: Layout,
-    labels: [String; 3],
+    labels: [(String, f32); 3],
 }
 
 impl Placement {
     pub fn new(grid: &GridState<'_>, width: f32, height: f32, window: &Window) -> Option<Self> {
-        let status = copy::status(grid);
+        Self::measured(copy::status(grid), width, height, |text| {
+            measure_at(window, text, STATUS_SIZE, false)
+        })
+    }
+
+    fn measured(
+        status: copy::Status,
+        width: f32,
+        height: f32,
+        measure: impl Fn(&str) -> f32,
+    ) -> Option<Self> {
         let labels = [
             status.location.unwrap_or_default(),
             status.size,
             copy::CSV.into(),
-        ];
-        let widths = labels
-            .each_ref()
-            .map(|text| measure_at(window, text, 12., false));
-        Some(Self {
-            layout: tools::layout(width, height, 0., widths)?,
-            labels,
-        })
+        ]
+        .map(|text| {
+            // GPUI snaps the label edges independently. Reserve whole points
+            // before Design adds the island inset and each label's padding.
+            let width = measure(&text).ceil();
+            (text, width)
+        });
+        let mut layout = tools::layout(width, height, 0., labels.each_ref().map(|(_, w)| *w))?;
+        if labels[0].0.is_empty() {
+            layout.status = None;
+        }
+        Some(Self { layout, labels })
     }
 }
 
@@ -225,16 +241,19 @@ impl Toolbar<'_> {
             let count = if status.show_details { 3 } else { 1 };
             let face = shield(place(island(self.p).id("table-status"), status.bounds))
                 .role(Role::Status)
+                .overflow_hidden()
                 .flex_nowrap()
                 .gap(px(2.))
-                .text_size(px(12.))
+                .text_size(px(STATUS_SIZE))
+                .font_weight(gpui::FontWeight::NORMAL)
                 .text_color(rgb(self.p.quiet))
-                .children(
-                    labels
-                        .into_iter()
-                        .take(count)
-                        .map(|s| div().min_w_0().px(px(6.)).truncate().child(s)),
-                );
+                .children(labels.into_iter().take(count).map(|(text, width)| {
+                    div()
+                        .flex_none()
+                        .px(px(6.))
+                        .whitespace_nowrap()
+                        .child(div().w(px(width)).child(text))
+                }));
             layer = layer.child(face);
         }
         layer
@@ -243,4 +262,31 @@ impl Toolbar<'_> {
 
 fn toggled(value: bool) -> Toggled {
     if value { Toggled::True } else { Toggled::False }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pell_views::presentation::gallery_table;
+
+    #[test]
+    fn status_reserves_whole_labels_and_omits_an_absent_location() {
+        let mut grid = gallery_table::small();
+        let place = |grid: &GridState<'_>, width| {
+            Placement::measured(copy::status(grid), width, 390., |_| 71.2).expect("toolbar")
+        };
+        assert!(place(&grid, 430.).layout.status.is_none());
+        grid.set_selected(Some((0, 0)));
+        for width in [430., 1080.] {
+            let placement = place(&grid, width);
+            let status = placement.layout.status.expect("visible position");
+            assert_eq!(placement.labels[0].1, 72.);
+            assert_eq!(status.show_details, width == 1080.);
+            let count = if status.show_details { 3. } else { 1. };
+            assert_eq!(
+                status.bounds.right - status.bounds.left,
+                8. + count * (72. + 12.) + (count - 1.) * 2.
+            );
+        }
+    }
 }

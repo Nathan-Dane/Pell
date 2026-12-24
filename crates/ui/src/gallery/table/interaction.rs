@@ -247,7 +247,7 @@ impl Host {
             return;
         }
         match event {
-            Event::Activate(Target::Command(tool)) => {
+            Event::Activate(Target::Command(tool @ (Tool::Undo | Tool::Redo))) => {
                 self.table_command(frame, Command::History(tool), window, cx);
             }
             Event::Activate(key) => {

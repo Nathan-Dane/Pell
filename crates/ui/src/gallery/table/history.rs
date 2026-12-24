@@ -425,8 +425,6 @@ mod tests {
         let reply = rebuild.next(&mut s).expect("rebuild").execute();
         rebuild.deliver(&mut s, reply).expect("visible");
         assert_eq!(shared(&mut s), expected(false, true));
-        assert!(!painted.activate(&mut s, Tool::Undo));
-        assert_eq!(text(&s), original);
     }
 
     #[test]

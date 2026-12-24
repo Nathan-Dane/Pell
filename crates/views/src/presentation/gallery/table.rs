@@ -202,7 +202,7 @@ mod tests {
                 panic!("editor")
             };
             assert_eq!(p.draft().expect("sample bytes").text(), expected);
-            // An intent painted before the rebuild must not edit again.
+            // Replay the first Undo, even once a fresh Undo is available.
             if let Some(intent) = outdated {
                 p.activate(intent);
                 assert_eq!(p.draft().expect("sample bytes").text(), expected);
@@ -219,7 +219,7 @@ mod tests {
                     && let Some(intent) = control.activation
                 {
                     p.activate(intent);
-                    outdated = Some(intent);
+                    outdated.get_or_insert(intent);
                 }
             }
         }

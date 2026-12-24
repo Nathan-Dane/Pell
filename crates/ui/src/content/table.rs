@@ -22,7 +22,14 @@ static TABULAR: LazyLock<FontFeatures> =
 #[derive(Default)]
 pub(crate) struct Renderer {
     widths: Option<Widths>,
-    frame: Option<(SurfaceKey, Frame, f32)>,
+    frame: Option<PaintedFrame>,
+}
+
+struct PaintedFrame {
+    key: SurfaceKey,
+    geometry: Frame,
+    position: Position,
+    row_height: f32,
 }
 
 struct Widths {
@@ -167,10 +174,14 @@ fn select(grid: &mut GridState<'_>, cell: DisplayCell, scroll: Scroll) -> bool {
 }
 
 impl Renderer {
-    fn current_frame(&self, grid: &GridState<'_>, key: SurfaceKey) -> Option<(&Frame, &Automatic)> {
-        let (painted, frame, _) = self.frame.as_ref()?;
+    fn current_frame(
+        &self,
+        grid: &GridState<'_>,
+        key: SurfaceKey,
+    ) -> Option<(&PaintedFrame, &Automatic)> {
+        let frame = self.frame.as_ref()?;
         let widths = self.widths.as_ref()?;
-        (*painted == key && key == grid.surface_key() && widths.key == grid.index_key())
+        (frame.key == key && key == grid.surface_key() && widths.key == grid.index_key())
             .then_some((frame, &widths.columns))
     }
 
@@ -178,7 +189,12 @@ impl Renderer {
         let Some((frame, columns)) = self.current_frame(grid, key) else {
             return false;
         };
-        let layout = frame.layout(columns, current(grid));
+        // Wheel and keyboard events can move the viewport before GPUI redraws.
+        // Never hit-test a cell that has not been painted at this point.
+        if frame.position != grid.position {
+            return false;
+        }
+        let layout = frame.geometry.layout(columns, current(grid));
         let Some(Hit::Cell { row, column }) = layout.hit(x, y) else {
             return false;
         };
@@ -201,7 +217,7 @@ impl Renderer {
         let Some(from) = selected(grid) else {
             return false;
         };
-        let layout = frame.layout(columns, current(grid));
+        let layout = frame.geometry.layout(columns, current(grid));
         let Some((cell, scroll)) = layout.navigate(from, movement) else {
             return false;
         };
@@ -209,7 +225,7 @@ impl Renderer {
     }
 
     pub(crate) fn row_height(&self) -> f32 {
-        self.frame.as_ref().map_or(0., |(_, _, height)| *height)
+        self.frame.as_ref().map_or(0., |frame| frame.row_height)
     }
 
     pub(crate) fn scroll(&self, grid: &mut GridState<'_>, key: SurfaceKey, x: f32, y: f32) -> bool {
@@ -218,12 +234,12 @@ impl Renderer {
         };
         let next = shifted(
             current(grid),
-            usize::from(frame.view.header),
-            self.row_height(),
+            usize::from(frame.geometry.view.header),
+            frame.row_height,
             x,
             y,
         );
-        let next = position(frame.layout(columns, next).scroll());
+        let next = position(frame.geometry.layout(columns, next).scroll());
         if next == grid.position {
             return false;
         }
@@ -277,7 +293,12 @@ impl Renderer {
             return root;
         };
         grid.set_position(position(layout.scroll()));
-        self.frame = Some((grid.surface_key(), frame, layout.row_height()));
+        self.frame = Some(PaintedFrame {
+            key: grid.surface_key(),
+            geometry: frame,
+            position: grid.position,
+            row_height: layout.row_height(),
+        });
         root.child(rows)
     }
 }

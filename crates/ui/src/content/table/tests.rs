@@ -111,11 +111,7 @@ fn moving_cells_clip_at_the_pin_and_body_edges() {
     );
 }
 
-#[test]
-fn old_scroll_events_cannot_move_a_new_frame() {
-    let input = "x,y\n".repeat(50);
-    let mut grid = synthetic(input.as_bytes(), COMMA).expect("safe sample");
-    let key = grid.surface_key();
+fn scrolling_renderer(grid: &GridState<'_>) -> Renderer {
     let frame = Frame {
         view: Viewport {
             width: 400.,
@@ -127,16 +123,31 @@ fn old_scroll_events_cannot_move_a_new_frame() {
         },
         scale: 1.,
     };
-    let columns = Automatic::new(&[100.; 2], None).expect("positive widths");
+    let columns =
+        Automatic::new(&vec![100.; grid.index().columns()], None).expect("positive widths");
     let row_height = frame.layout(&columns, Scroll::default()).row_height();
-    let renderer = Renderer {
+    Renderer {
         widths: Some(Widths {
             key: grid.index_key(),
             font: gpui::font("system-ui"),
             columns,
         }),
-        frame: Some((key, frame, row_height)),
-    };
+        frame: Some(PaintedFrame {
+            key: grid.surface_key(),
+            geometry: frame,
+            position: grid.position,
+            row_height,
+        }),
+    }
+}
+
+#[test]
+fn old_scroll_events_cannot_move_a_new_frame() {
+    let input = "x,y\n".repeat(50);
+    let mut grid = synthetic(input.as_bytes(), COMMA).expect("safe sample");
+    let key = grid.surface_key();
+    let renderer = scrolling_renderer(&grid);
+    let row_height = renderer.row_height();
     assert!(renderer.scroll(&mut grid, key, 0., row_height));
     assert_eq!(grid.position.record, 1);
     grid.set_header(true);
@@ -236,9 +247,14 @@ fn selection_uses_projected_rows_and_reveals_cells_across_pins() {
         },
         scale: 1.,
     };
-    let renderer = Renderer {
+    let mut renderer = Renderer {
         widths: Some(widths),
-        frame: Some((key, frame, 32.)),
+        frame: Some(PaintedFrame {
+            key,
+            geometry: frame,
+            position: grid.position,
+            row_height: 32.,
+        }),
     };
     assert!(!renderer.pick(&mut grid, key, 10., 40.));
     assert!(renderer.pick(&mut grid, key, 60., 40.));
@@ -250,6 +266,7 @@ fn selection_uses_projected_rows_and_reveals_cells_across_pins() {
     assert!(grid.position.x > 0.);
     let scrolled = grid.position;
     assert_eq!(scrolled.record, 2);
+    redraw(&mut renderer, &grid);
     assert!(renderer.pick(&mut grid, key, 60., 10.));
     assert_eq!(grid.selected, Some((0, 0)));
     assert_eq!(grid.position, scrolled);
@@ -257,10 +274,39 @@ fn selection_uses_projected_rows_and_reveals_cells_across_pins() {
     assert_eq!(grid.position.x, 0.);
     assert!(renderer.scroll(&mut grid, key, 200., 0.));
     assert_eq!(grid.selected, Some((0, 1)));
+    redraw(&mut renderer, &grid);
     assert!(renderer.pick(&mut grid, key, 180., 40.));
     assert_eq!(grid.selected, Some((4, 3)));
     assert!(grid.position.x <= 184.);
     grid.set_compact(true);
     assert!(!renderer.navigate(&mut grid, key, Movement::Up));
     assert_eq!(grid.selected, Some((4, 3)));
+}
+
+fn redraw(renderer: &mut Renderer, grid: &GridState<'_>) {
+    renderer.frame.as_mut().expect("painted frame").position = grid.position;
+}
+
+#[test]
+fn clicks_wait_for_redraw_while_wheel_deltas_accumulate_on_each_axis() {
+    let input = "a,b,c,d,e,f\n".repeat(20);
+    for (dx, dy, target) in [(0., 32., (2, 0)), (100., 0., (0, 2))] {
+        let mut grid = synthetic(input.as_bytes(), COMMA).expect("safe table");
+        let key = grid.surface_key();
+        let mut renderer = scrolling_renderer(&grid);
+        assert!(renderer.pick(&mut grid, key, 80., 40.));
+        assert_eq!(grid.selected, Some((0, 0)));
+        for _ in 0..2 {
+            assert!(renderer.scroll(&mut grid, key, dx, dy));
+            let pending = grid.position;
+            assert!(!renderer.pick(&mut grid, key, 80., 40.));
+            assert_eq!(grid.selected, Some((0, 0)));
+            assert_eq!(grid.position, pending);
+        }
+        assert_eq!(grid.position.record, target.0 as u64);
+        assert_eq!(grid.position.x, 2. * dx);
+        redraw(&mut renderer, &grid);
+        assert!(renderer.pick(&mut grid, key, 80., 40.));
+        assert_eq!(grid.selected, Some(target));
+    }
 }

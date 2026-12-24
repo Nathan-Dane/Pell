@@ -604,3 +604,419 @@ fn table_move_rejects_composition_and_read_only_inspection() {
     let frame = grid.surface_key();
     assert!(window.capture_table_move(frame).is_err());
 }
+
+fn switch(p: &mut Presenter) {
+    let intent = p
+        .present()
+        .view_destination()
+        .expect("view")
+        .activation
+        .expect("switch");
+    assert!(p.accepts_document_intent(intent));
+    p.activate(intent);
+}
+
+#[test]
+fn table_switch_rejects_retired_jobs_and_maps_after_source_edits_and_history() {
+    let _guard = TABLE_JOB_TEST.lock().expect("exclusive slots");
+    let (screen, script) = opened();
+    let mut window = WindowSessions::new(screen);
+    let id = window.active_id().expect("tab");
+    let moved = planned(&mut window, 2, 0);
+    let order = presenter(&mut window)
+        .table_mut(id)
+        .expect("live")
+        .start_order(sorted())
+        .expect("sort")
+        .run(|| false)
+        .expect("reply");
+    switch(presenter(&mut window));
+    assert!(window.table_work().expect("source").is_none());
+    switch(presenter(&mut window));
+    assert_eq!(window.deliver_table_move(moved), Err(Rejection::Stale));
+    let p = presenter(&mut window);
+    assert_eq!(
+        p.table_mut(id).expect("live").accept_order(order),
+        Err(TableError::Stale)
+    );
+    switch(p);
+    let input = p.source_input().expect("source");
+    assert_eq!(&input.text[input.selected()], "3");
+    let old = p
+        .present()
+        .view_destination()
+        .expect("table")
+        .activation
+        .expect("intent");
+    p.replace_source(&input, "30").expect("edit");
+    assert!(!p.accepts_document_intent(old));
+    let changed = TEXT.replace(",3", ",30");
+    assert_eq!(p.draft().expect("changed").text(), changed);
+    assert!(p.file_identity().expect("dirty").modified);
+    assert!(window.table_work().expect("source").is_none());
+    switch(presenter(&mut window));
+    assert!(presenter(&mut window).table(id).is_none());
+    let late = work(&mut window).execute();
+    switch(presenter(&mut window));
+    switch(presenter(&mut window));
+    let current = work(&mut window).execute();
+    assert_eq!(window.deliver_table(late), Accepted::Dropped);
+    assert_eq!(window.deliver_table(current), Accepted::Visible);
+    let p = presenter(&mut window);
+    let grid = p.table(id).expect("fresh");
+    assert_eq!(grid.selected, Some((2, 1)));
+    assert_eq!(
+        grid.visible(grid.surface_key(), 2..3, 1..2)
+            .expect("row")
+            .cells[0]
+            .value,
+        "30"
+    );
+    p.activate(p.present().undo.activation.expect("undo"));
+    assert_eq!(p.draft().expect("original").text(), TEXT);
+    assert!(!p.file_identity().expect("clean").modified);
+    switch(p);
+    let super::super::Content::Source { redo, .. } = p.present().content else {
+        unreachable!()
+    };
+    p.activate(redo.activation.expect("redo"));
+    assert_eq!(p.draft().expect("redone").text(), changed);
+    let intent = p
+        .present()
+        .view_destination()
+        .expect("table")
+        .activation
+        .expect("intent");
+    p.request_close().expect("pending");
+    assert!(!p.accepts_document_intent(intent));
+    p.activate(intent);
+    assert!(p.source_capture().is_some());
+    assert_eq!(script.requests(), [(0, TEXT.len() + 1)]);
+}
+
+#[test]
+fn table_switch_before_rebuild_only_overrides_a_move_for_new_source_endpoints() {
+    let _guard = TABLE_JOB_TEST.lock().expect("exclusive slots");
+    for choose in [false, true] {
+        let mut window = WindowSessions::new(opened().0);
+        let id = window.active_id().expect("tab");
+        let moved = planned(&mut window, 2, 0);
+        assert_eq!(window.deliver_table_move(moved), Ok(true));
+        let late = work(&mut window).execute();
+        let p = presenter(&mut window);
+        switch(p);
+        let input = p.source_input().expect("source");
+        let start = input.text.find("a,b").expect("second record");
+        if choose {
+            let at = |byte| crate::presentation::Anchor {
+                byte,
+                affinity: crate::presentation::Affinity::After,
+            };
+            p.select_source(
+                &input,
+                Selection {
+                    anchor: at(start + 1),
+                    head: at(start),
+                },
+            )
+            .expect("select a backwards");
+        }
+        let selection = p.source_capture().expect("live").selection();
+        switch(p);
+        assert!(p.table(id).is_none());
+        assert_eq!(window.deliver_table(late), Accepted::Dropped);
+        let current = work(&mut window).execute();
+        assert_eq!(window.deliver_table(current), Accepted::Visible);
+        let p = presenter(&mut window);
+        let grid = p.table(id).expect("rebuilt");
+        assert_eq!(grid.selected, Some(if choose { (1, 0) } else { (0, 1) }));
+        assert_eq!(grid.decoded_offset, choose.then_some(0));
+        switch(p);
+        let restored = p.source_input().expect("source");
+        if choose {
+            assert_eq!(restored.selection(), selection);
+        } else {
+            assert_eq!(&restored.text[restored.selected()], "3");
+        }
+    }
+}
+
+fn rebuild(window: &mut WindowSessions) {
+    let reply = work(window).execute();
+    assert_eq!(window.deliver_table(reply), Accepted::Visible);
+}
+
+#[test]
+fn table_switch_grid_history_keeps_selection_and_scroll_without_source() {
+    let _guard = TABLE_JOB_TEST.lock().expect("exclusive slots");
+    let mut window = WindowSessions::new(opened().0);
+    let id = window.active_id().expect("tab");
+    let position = Position {
+        record: 3,
+        offset: 2.5,
+        x: 100.0,
+    };
+    presenter(&mut window)
+        .table_mut(id)
+        .expect("table")
+        .set_position(position);
+    let moved = planned(&mut window, 2, 4);
+    assert_eq!(window.deliver_table_move(moved), Ok(true));
+    for step in 0..3 {
+        rebuild(&mut window);
+        let p = presenter(&mut window);
+        let grid = p.table(id).expect("rebuilt");
+        assert_eq!(grid.selected, Some((4, 1)));
+        assert_eq!(grid.position, position);
+        assert_eq!(grid.decoded_offset, None);
+        if step == 0 {
+            p.activate(p.present().undo.activation.expect("undo"));
+        } else if step == 1 {
+            let super::super::Content::Source { redo, .. } = p.present().content else {
+                unreachable!()
+            };
+            p.activate(redo.activation.expect("redo"));
+        }
+    }
+}
+
+#[test]
+fn table_switch_clamps_grid_history_and_recomputes_the_source_offset() {
+    let _guard = TABLE_JOB_TEST.lock().expect("exclusive slots");
+    let mut window = WindowSessions::new(opened().0);
+    let id = window.active_id().expect("tab");
+    let p = presenter(&mut window);
+    switch(p);
+    let input = p.source_input().expect("source");
+    let utf16 = input.text.encode_utf16().count();
+    p.insert_source(&input, Some(utf16..utf16), "\nnew,row,last")
+        .expect("extend");
+    switch(p);
+    rebuild(&mut window);
+    let p = presenter(&mut window);
+    let mut grid = p.table_mut(id).expect("extended");
+    assert_eq!(grid.selected, Some((5, 2)));
+    assert_eq!(grid.decoded_offset, Some(4));
+    grid.set_position(Position {
+        record: 5,
+        offset: 1.0,
+        x: 42.0,
+    });
+    p.activate(p.present().undo.activation.expect("undo"));
+    rebuild(&mut window);
+    let grid = presenter(&mut window).table(id).expect("shorter");
+    assert_eq!(grid.selected, Some((4, 1)));
+    assert_eq!(grid.position.record, 4);
+    assert_eq!(grid.decoded_offset, Some(1));
+}
+
+#[test]
+fn table_switch_unclosed_tail_keeps_both_source_endpoints() {
+    let _guard = TABLE_JOB_TEST.lock().expect("exclusive slots");
+    let mut window = WindowSessions::new(opened().0);
+    let id = window.active_id().expect("tab");
+    let p = presenter(&mut window);
+    p.table_mut(id).expect("table").set_selected(Some((1, 1)));
+    switch(p);
+    let input = p.source_input().expect("source");
+    let utf16 = input.text.encode_utf16().count();
+    p.insert_source(&input, Some(utf16..utf16), "\n\"unfinished")
+        .expect("append");
+    let end = input.text.len();
+    let input = p.source_capture().expect("updated");
+    let at = |byte| crate::presentation::Anchor {
+        byte,
+        ..input.selection().head
+    };
+    let backwards = Selection {
+        anchor: at(end + 8),
+        head: at(end + 3),
+    };
+    p.select_source(&input, backwards).expect("backwards");
+    switch(p);
+    rebuild(&mut window);
+    let p = presenter(&mut window);
+    let grid = p.table(id).expect("stopped");
+    assert_eq!(grid.index().records(), 5);
+    assert_eq!(grid.selected, None);
+    assert_eq!(grid.decoded_offset, None);
+    switch(p);
+    assert_eq!(p.source_capture().expect("restored").selection(), backwards);
+}
+
+#[test]
+fn table_switch_undo_follows_the_live_source_caret_regardless_of_delivery_order() {
+    let _guard = TABLE_JOB_TEST.lock().expect("exclusive slots");
+    for deliver_first in [false, true] {
+        let mut window = WindowSessions::new(opened().0);
+        let id = window.active_id().expect("tab");
+        let p = presenter(&mut window);
+        p.table_mut(id).expect("table").set_selected(Some((1, 0)));
+        switch(p);
+        let input = p.source_input().expect("source");
+        let end = input.text.encode_utf16().count();
+        let original_end = input.text.len();
+        p.insert_source(&input, Some(end - 1..end), "longer")
+            .expect("replace last field");
+        switch(p);
+        let reply = work(&mut window).execute();
+        let late = if deliver_first {
+            assert_eq!(window.deliver_table(reply), Accepted::Visible);
+            None
+        } else {
+            Some(reply)
+        };
+        let p = presenter(&mut window);
+        p.activate(p.present().undo.activation.expect("undo"));
+        if let Some(reply) = late {
+            assert_eq!(window.deliver_table(reply), Accepted::Dropped);
+        }
+        rebuild(&mut window);
+        let p = presenter(&mut window);
+        let grid = p.table(id).expect("restored table");
+        assert_eq!(grid.selected, Some((4, 1)));
+        assert_eq!(grid.decoded_offset, Some(1));
+        switch(p);
+        let restored = p.source_input().expect("restored source");
+        assert_eq!(restored.text, input.text);
+        assert_eq!(restored.selected(), original_end..original_end);
+    }
+}
+
+#[test]
+fn table_switch_undo_recovers_a_backwards_selection_in_an_unfinished_record() {
+    let _guard = TABLE_JOB_TEST.lock().expect("exclusive slots");
+    let mut window = WindowSessions::new(opened().0);
+    let id = window.active_id().expect("tab");
+    let p = presenter(&mut window);
+    p.table_mut(id).expect("table").set_selected(Some((1, 0)));
+    switch(p);
+    let input = p.source_input().expect("source");
+    let start = input.text.find("1,2\n1,2").expect("last two rows");
+    let at = input.text[..start].encode_utf16().count();
+    p.insert_source(&input, Some(at..at), "\"")
+        .expect("open quote");
+    let source = p.source_input().expect("unfinished");
+    let end = source.text.len();
+    let backwards = |end: usize| Selection {
+        anchor: crate::presentation::Anchor {
+            byte: end,
+            ..source.selection().anchor
+        },
+        head: crate::presentation::Anchor {
+            byte: end - 1,
+            ..source.selection().head
+        },
+    };
+    p.select_source(&source, backwards(end))
+        .expect("select last field backwards");
+    switch(p);
+    rebuild(&mut window);
+    let p = presenter(&mut window);
+    assert_eq!(p.table(id).expect("stopped").selected, None);
+    p.activate(p.present().undo.activation.expect("undo opening quote"));
+    rebuild(&mut window);
+    let p = presenter(&mut window);
+    let grid = p.table(id).expect("complete");
+    assert_eq!(grid.selected, Some((4, 1)));
+    assert_eq!(grid.decoded_offset, Some(0));
+    switch(p);
+    let restored = p.source_input().expect("source");
+    assert_eq!(restored.text, input.text);
+    assert_eq!(restored.selection(), backwards(end - 1));
+}
+
+#[test]
+fn table_switch_scroll_preserves_source_ownership_through_undo() {
+    let _guard = TABLE_JOB_TEST.lock().expect("exclusive slots");
+    for scroll in [false, true] {
+        let mut window = WindowSessions::new(opened().0);
+        let id = window.active_id().expect("tab");
+        let p = presenter(&mut window);
+        switch(p);
+        let row = "a,b\n";
+        for count in [510, 10] {
+            p.insert_source(
+                &p.source_capture().expect("source"),
+                Some(0..0),
+                &row.repeat(count),
+            )
+            .expect("paste rows");
+        }
+        let input = p.source_capture().expect("source");
+        let caret = |record: usize| {
+            Selection::caret(crate::presentation::Anchor {
+                byte: record * row.len() + 3,
+                ..input.selection().head
+            })
+        };
+        p.select_source(&input, caret(500)).expect("select after b");
+        switch(p);
+        rebuild(&mut window);
+        let p = presenter(&mut window);
+        let mut grid = p.table_mut(id).expect("extended");
+        assert_eq!(grid.selected, Some((500, 1)));
+        if scroll {
+            grid.set_position(Position {
+                record: 300,
+                offset: 2.5,
+                x: 42.0,
+            });
+        }
+        p.activate(p.present().undo.activation.expect("undo ten rows"));
+        rebuild(&mut window);
+        let p = presenter(&mut window);
+        let grid = p.table(id).expect("shorter");
+        assert_eq!(grid.selected, Some((490, 1)));
+        assert_eq!(grid.decoded_offset, Some(1));
+        switch(p);
+        assert_eq!(
+            p.source_capture().expect("restored").selection(),
+            caret(490)
+        );
+    }
+}
+
+#[test]
+fn table_switch_unchanged_source_visit_keeps_grid_ownership_on_either_side_of_delivery() {
+    let _guard = TABLE_JOB_TEST.lock().expect("exclusive slots");
+    for deliver_first in [false, true] {
+        let mut window = WindowSessions::new(opened().0);
+        let id = window.active_id().expect("tab");
+        let position = Position {
+            record: 1,
+            offset: 3.5,
+            x: 42.0,
+        };
+        presenter(&mut window)
+            .table_mut(id)
+            .expect("grid")
+            .set_position(position);
+        let moved = planned(&mut window, 2, 0);
+        assert_eq!(window.deliver_table_move(moved), Ok(true));
+        if deliver_first {
+            rebuild(&mut window);
+        }
+        let p = presenter(&mut window);
+        switch(p);
+        if deliver_first {
+            let input = p.source_input().expect("mapped");
+            assert_eq!(&input.text[input.selected()], "3");
+        }
+        switch(p);
+        if !deliver_first {
+            rebuild(&mut window);
+        }
+        let p = presenter(&mut window);
+        p.activate(p.present().undo.activation.expect("undo move"));
+        rebuild(&mut window);
+        let p = presenter(&mut window);
+        let grid = p.table(id).expect("restored");
+        assert_eq!(grid.selected, Some((0, 1)));
+        assert_eq!(grid.position, position);
+        assert_eq!(grid.decoded_offset, None);
+        switch(p);
+        let input = p.source_input().expect("mapped");
+        assert_eq!(&input.text[input.selected()], "b");
+    }
+}

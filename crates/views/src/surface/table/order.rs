@@ -92,6 +92,7 @@ impl<S: DerefMut<Target = TablePane>> GridState<'_, S> {
             return Err(TableError::Stale);
         }
         self.invalidate_frame();
+        self.state.order_cleared = false;
         self.state.projection = reply.projection;
         self.reconcile_selection();
         Ok(())
@@ -166,12 +167,18 @@ impl<S: Deref<Target = TablePane>> GridState<'_, S> {
         let Some(p) = &self.state.projection else {
             return (record < self.index.records()).then_some(record);
         };
-        let rank = *p.rows.get(record)?;
-        if self.state.header && record == 0 {
+        p.display_row(record, self.state.header)
+    }
+}
+
+impl Projection {
+    pub(super) fn display_row(&self, record: usize, header: bool) -> Option<usize> {
+        let rank = *self.rows.get(record)?;
+        if header && record == 0 {
             return Some(0);
         }
         let row = rank?;
-        let shifted = self.state.header && p.rows[0].is_none_or(|first| row < first);
+        let shifted = header && self.rows[0].is_none_or(|first| row < first);
         Some(row + usize::from(shifted))
     }
 }

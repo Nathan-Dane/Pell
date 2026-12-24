@@ -18,7 +18,7 @@ static TABULAR: LazyLock<FontFeatures> =
 #[derive(Default)]
 pub(crate) struct Renderer {
     widths: Option<Widths>,
-    frame: Option<Frame>,
+    frame: Option<(Frame, f32)>,
 }
 
 struct Widths {
@@ -127,15 +127,11 @@ fn shifted(mut scroll: Scroll, base: usize, row: f32, x: f32, y: f32) -> Scroll 
 
 impl Renderer {
     pub(crate) fn row_height(&self) -> f32 {
-        if self.frame.as_ref().is_some_and(|f| f.view.compact) {
-            24.
-        } else {
-            32.
-        }
+        self.frame.as_ref().map_or(0., |(_, height)| *height)
     }
 
     pub(crate) fn scroll(&self, grid: &mut GridState<'_>, key: SurfaceKey, x: f32, y: f32) -> bool {
-        let (Some(widths), Some(frame)) = (&self.widths, &self.frame) else {
+        let (Some(widths), Some((frame, row_height))) = (&self.widths, &self.frame) else {
             return false;
         };
         if widths.key != key || key != grid.surface_key() {
@@ -144,7 +140,7 @@ impl Renderer {
         let next = shifted(
             current(grid),
             usize::from(frame.view.header),
-            self.row_height(),
+            *row_height,
             x,
             y,
         );
@@ -205,7 +201,7 @@ impl Renderer {
             return root;
         };
         grid.set_position(position(layout.scroll()));
-        self.frame = Some(frame);
+        self.frame = Some((frame, layout.row_height()));
         root.child(rows)
     }
 }

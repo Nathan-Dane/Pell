@@ -5,8 +5,13 @@ use pell_views::{
 };
 
 fn coverage(bytes: &[u8]) -> Option<usize> {
-    let grid = synthetic(bytes, COMMA).unwrap();
-    complete_records(&grid, &grid.width_sample(grid.surface_key()).unwrap())
+    let grid = synthetic(bytes, COMMA).expect("safe sample");
+    complete_records(
+        &grid,
+        &grid
+            .width_sample(grid.surface_key())
+            .expect("current width sample"),
+    )
 }
 
 #[test]
@@ -21,34 +26,47 @@ fn fit_requires_complete_unclipped_records_including_the_header() {
     );
 
     let input = "h".repeat(257) + "\n1";
-    let mut grid = synthetic(input.as_bytes(), COMMA).unwrap();
+    let mut grid = synthetic(input.as_bytes(), COMMA).expect("safe header");
     grid.set_header(true);
-    let sample = grid.width_sample(grid.surface_key()).unwrap();
+    let sample = grid
+        .width_sample(grid.surface_key())
+        .expect("header sample");
     assert_eq!(complete_records(&grid, &sample), None);
 }
 
 #[test]
 fn stale_and_filtered_windows_never_certify_fit() {
-    let mut grid = synthetic(b"a,b\nax,1\nay,2", COMMA).unwrap();
-    let sample = grid.width_sample(grid.surface_key()).unwrap();
+    let mut grid = synthetic(b"a,b\nax,1\nay,2", COMMA).expect("safe sample");
+    let sample = grid
+        .width_sample(grid.surface_key())
+        .expect("original sample");
     grid.set_header(true);
     assert_eq!(complete_records(&grid, &sample), None);
     let order = Order {
         filter: Some((0, "a".into())),
         sort: None,
     };
-    let reply = grid.start_order(order).unwrap().run(|| false).unwrap();
-    grid.accept_order(reply).unwrap();
+    let reply = grid
+        .start_order(order)
+        .expect("valid filter")
+        .run(|| false)
+        .expect("filter projection");
+    grid.accept_order(reply).expect("current projection");
     assert_eq!(grid.display_rows(), grid.index().records());
     assert_eq!(
-        complete_records(&grid, &grid.width_sample(grid.surface_key()).unwrap()),
+        complete_records(
+            &grid,
+            &grid
+                .width_sample(grid.surface_key())
+                .expect("filtered sample")
+        ),
         None
     );
 }
 
 #[test]
 fn moving_cells_clip_at_the_pin_and_body_edges() {
-    let columns = Automatic::new(&[100.; 10], None).unwrap();
+    let columns = Automatic::new(&[100.; 10], None).expect("positive widths");
     let frame = Frame {
         view: Viewport {
             width: 400.,
@@ -91,4 +109,38 @@ fn moving_cells_clip_at_the_pin_and_body_edges() {
             ..Scroll::default()
         }
     );
+}
+
+#[test]
+fn old_scroll_events_cannot_move_a_new_frame() {
+    let input = "x,y\n".repeat(50);
+    let mut grid = synthetic(input.as_bytes(), COMMA).expect("safe sample");
+    let key = grid.surface_key();
+    let frame = Frame {
+        view: Viewport {
+            width: 400.,
+            height: 280.,
+            records: grid.display_rows(),
+            compact: false,
+            header: false,
+            pins: 0,
+        },
+        scale: 1.,
+    };
+    let columns = Automatic::new(&[100.; 2], None).expect("positive widths");
+    let row_height = frame.layout(&columns, Scroll::default()).row_height();
+    let renderer = Renderer {
+        widths: Some(Widths {
+            key,
+            font: gpui::font("system-ui"),
+            columns,
+        }),
+        frame: Some((frame, row_height)),
+    };
+    assert!(renderer.scroll(&mut grid, key, 0., row_height));
+    assert_eq!(grid.position.record, 1);
+    grid.set_header(true);
+    let before = grid.position;
+    assert!(!renderer.scroll(&mut grid, key, 0., row_height));
+    assert_eq!(grid.position, before);
 }

@@ -147,6 +147,60 @@ fn large_text_keeps_its_page_and_status_with_or_without_recognition() {
 }
 
 #[test]
+fn save_as_refreshes_both_format_hints_only_when_the_receipt_is_accepted() {
+    use pell_format_core::Format;
+
+    const TYPES: &[Builtin] = &[
+        Builtin::Plain(&PLAIN_TEXT),
+        Builtin::Plain(&Format {
+            id: "csv",
+            extensions: &["csv"],
+        }),
+        Builtin::Plain(&Format {
+            id: "tsv",
+            extensions: &["tsv"],
+        }),
+    ];
+    const TEXT: &str = "Plain text";
+    const CSV: &str = "Plain text · CSV by extension only";
+    const TSV: &str = "Plain text · TSV by extension only";
+
+    fn check(p: &Presenter, [file, document]: [&str; 2]) {
+        assert_eq!(format(p), file);
+        let row = p
+            .document_facts()
+            .expect("document details")
+            .into_iter()
+            .flat_map(|group| group.facts)
+            .find(|fact| fact.id == "file-format")
+            .expect("format row");
+        assert_eq!(row.value, document);
+    }
+
+    let dir = Folder::new("hints");
+    let path = dir.0.join("original.xyz");
+    fs::write(&path, NOTE).expect("fixture");
+    let mut p = open(&path, TYPES);
+    let mut before = ["Unknown file type", TEXT];
+    for (name, after) in [
+        ("first.CSV", [CSV, CSV]),
+        ("second.tsv", [TSV, TSV]),
+        ("third.txt", [TEXT, TEXT]),
+        ("last.xyz", ["Unknown file type", TEXT]),
+    ] {
+        let target = dir.0.join(name);
+        let path = target.to_str().expect("test path");
+        let delivery = job(1, FileSource::Document(&p), true, path).execute(Files::native(TYPES));
+        let saved = receipt(delivery, 1, path, &p);
+        check(&p, before);
+        assert!(saved.record(&mut p));
+        check(&p, after);
+        assert_eq!(fs::read(target).expect("saved"), NOTE.as_bytes());
+        before = after;
+    }
+}
+
+#[test]
 fn only_the_accepted_save_changes_recognition_and_history_survives() {
     let dir = Folder::new("save");
     let path = dir.0.join("notes.xyz");

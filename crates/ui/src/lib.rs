@@ -81,7 +81,12 @@ impl std::ops::Deref for Palette {
 }
 
 pub fn run(presenter: Presenter) {
-    launch(presenter.title(), Screen::Example(presenter), None, None);
+    launch(
+        presenter.title(),
+        WindowSessions::new(Screen::Example(presenter)),
+        None,
+        None,
+    );
 }
 
 pub fn run_workspace() {
@@ -103,13 +108,18 @@ enum GalleryScene {
 
 fn launch_gallery(title: &'static str, scene: GalleryScene) {
     let presenter = Presenter::gallery(Default::default());
-    launch(title, Screen::Example(presenter), None, Some(scene));
+    launch(
+        title,
+        WindowSessions::new(Screen::Example(presenter)),
+        None,
+        Some(scene),
+    );
 }
 
 pub fn inspect(session: Inspection) {
     launch(
         session.present().title,
-        Screen::Inspection(session),
+        WindowSessions::new(Screen::Inspection(session)),
         None,
         None,
     );
@@ -118,25 +128,34 @@ pub fn inspect(session: Inspection) {
 use pell_views::presentation::files::Files;
 
 pub fn desktop(files: Files, initial: Option<std::path::PathBuf>) {
+    let (title, sessions) = desktop_start(initial.is_some());
+    launch(title, sessions, Some((files, initial)), None);
+}
+
+fn desktop_start(with_file: bool) -> (&'static str, WindowSessions) {
+    if with_file {
+        return (
+            pell_views::presentation::files::labels::EMPTY_WINDOW,
+            WindowSessions::empty(),
+        );
+    }
     let presenter = Presenter::untitled();
-    launch(
+    (
         presenter.title(),
-        Screen::Example(presenter),
-        Some((files, initial)),
-        None,
-    );
+        WindowSessions::new(Screen::Example(presenter)),
+    )
 }
 
 fn launch(
     title: &'static str,
-    screen: Screen,
+    sessions: WindowSessions,
     desktop: Option<(Files, Option<std::path::PathBuf>)>,
     scene: Option<GalleryScene>,
 ) {
     let (files, initial) = desktop.map_or((None, None), |(files, path)| (Some(files), path));
     pell_platform::run(title, move |window, cx: &mut Context<Host>| {
         if files.is_some()
-            || matches!(&screen, Screen::Example(presenter) if presenter.is_editable())
+            || matches!(sessions.active(), Some(Screen::Example(presenter)) if presenter.is_editable())
         {
             pell_platform::guard_close(window, cx, Host::request_close);
         }
@@ -148,6 +167,9 @@ fn launch(
         cx.observe_window_activation(window, |host, window, cx| {
             host.restore_focus(window, cx);
             if window.is_window_active() {
+                if host.opening.as_ref().is_some_and(empty::Opening::ready) {
+                    window.focus(&host.focus, cx);
+                }
                 host.sessions.window_returned();
                 host.recheck_file(cx);
             }
@@ -197,7 +219,9 @@ fn launch(
             note_focus: None,
             note_scroll: gpui::ScrollHandle::new(),
             focus,
-            sessions: WindowSessions::new(screen),
+            sessions,
+            opening: None,
+            launch_keys: Default::default(),
             editor: editor::Editor::new(window, cx),
             scroll: gpui::ScrollHandle::new(),
         };
@@ -215,7 +239,7 @@ fn launch(
             matches!(host.sessions.active(), Some(Screen::Example(p)) if p.destination().is_none());
         host.remember_current();
         if let Some(path) = initial {
-            host.start_open(path, window, cx);
+            host.launch_file(path, window, cx);
         } else {
             host.schedule_read(cx);
         }
@@ -233,6 +257,8 @@ struct HeaderControls {
 }
 
 struct Host {
+    opening: Option<empty::Opening>,
+    launch_keys: empty::LaunchKeys,
     materials: Option<pell_platform::WindowMaterials>,
     local: surfaces::Local,
     islands: chrome::Islands,
@@ -279,6 +305,7 @@ impl Host {
 
     fn restore_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !window.is_window_active() {
+            self.launch_keys.deactivate();
             self.press = None;
             self.modal_press = None;
             self.disarm_tab_filter();
@@ -506,6 +533,20 @@ impl Render for Host {
             (body, None)
         };
         let content = pointer_focus(interactive, cx)
+            .capture_key_down(cx.listener(|host, event: &gpui::KeyDownEvent, window, cx| {
+                if let Some(request) = &mut host.opening {
+                    request.key_down();
+                }
+                if host.launch_keys.suppress(host.opening.is_some(), event) {
+                    // X11 checks propagation before forwarding key_char to
+                    // the text handler, independently of the default action.
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_key_up(cx.listener(|host, event: &gpui::KeyUpEvent, _, _| {
+                host.launch_keys.release(&event.keystroke.key);
+            }))
             // Native caption presses fall outside the client hitbox.
             .on_mouse_down_out(cx.listener(clear_focus_cues))
             .on_key_down(cx.listener(|host, event: &gpui::KeyDownEvent, window, cx| {

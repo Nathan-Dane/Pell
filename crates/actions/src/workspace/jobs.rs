@@ -22,6 +22,21 @@ impl<T> Workspace<T> {
         self.jobs.focus = None;
     }
 
+    /// Retire just this request. Its worker still counts towards the limit
+    /// until resolve_open receives the late reply.
+    #[must_use]
+    pub fn cancel_open(&mut self, generation: u64) -> bool {
+        let jobs = &mut self.jobs;
+        let Some(index) = jobs.pending.iter().position(|key| *key == generation) else {
+            return false;
+        };
+        jobs.abandoned.push(jobs.pending.swap_remove(index));
+        if jobs.focus.is_some_and(|(key, _)| key == generation) {
+            jobs.focus = None;
+        }
+        true
+    }
+
     pub(super) fn abandon_opens(&mut self) {
         self.yield_focus();
         // Keep worker slots charged if quit is subsequently cancelled.

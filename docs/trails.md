@@ -33,7 +33,12 @@ history and viewport without accepting input meant for the previous tab.
 
 1. [Desktop entry](../apps/desktop/src/main.rs) starts document resources
    and accepts zero or one path. [Kit launch](../crates/ui/src/lib.rs)
-   connects the window to the supplied file operations.
+   connects the window to the supplied file operations. A path starts with
+   [an empty window](../crates/ui/src/empty/launch.rs) and the usual Open
+   request. Check the delays and held keys with
+   `cargo test -p pell-ui --lib empty::launch`, late replies with
+   `cargo test -p pell-views --test launch`, and reservation lifetime with
+   `cargo test -p pell-actions --lib workspace::tests::cancel_open`.
 2. [Workspace](../crates/actions/src/workspace.rs) owns open items and sequences
    tab and window close. Run `cargo test -p pell-actions workspace::tests`
    for switch, close and cancellation, then `cargo test -p pell-actions --test workspace`

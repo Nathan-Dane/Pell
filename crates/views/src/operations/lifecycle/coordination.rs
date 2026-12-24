@@ -42,6 +42,17 @@ pub struct OpenReply {
     targets: Targets,
 }
 
+impl OpenReply {
+    /// A successful read still needs ownership validation in finish_open.
+    pub fn succeeded(&self) -> bool {
+        self.outcome.is_ok()
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.request.id
+    }
+}
+
 /// The flag permits foreground delivery. A native modal can still veto it.
 #[must_use]
 pub enum OpenResult {

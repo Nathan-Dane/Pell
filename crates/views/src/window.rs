@@ -16,6 +16,11 @@ use std::{
 
 pub mod browser;
 
+/// The native host fits the display name to the available title width.
+pub fn opening_title(name: &str) -> String {
+    crate::en::file_title(name, false)
+}
+
 pub enum Screen {
     Example(Presenter),
     Inspection(Inspection),
@@ -68,8 +73,16 @@ pub struct WindowSessions {
 
 impl WindowSessions {
     pub fn new(screen: Screen) -> Self {
+        Self::with_workspace(Workspace::new(screen))
+    }
+
+    pub fn empty() -> Self {
+        Self::with_workspace(Workspace::empty())
+    }
+
+    fn with_workspace(workspace: Workspace<Screen>) -> Self {
         Self {
-            workspace: Workspace::new(screen),
+            workspace,
             parked: HashMap::new(),
             rechecks: Rechecks::default(),
             browser: Browser::default(),
@@ -114,6 +127,9 @@ impl WindowSessions {
     }
     pub fn opening(&self) -> bool {
         self.workspace.opening()
+    }
+    pub fn cancel_open(&mut self, generation: u64) -> bool {
+        self.workspace.cancel_open(generation)
     }
     pub fn yield_focus(&mut self) {
         self.workspace.yield_focus()

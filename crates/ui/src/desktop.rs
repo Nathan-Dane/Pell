@@ -96,6 +96,10 @@ pub(super) struct Tabs {
 }
 
 impl Tabs {
+    pub(super) fn retire_empty_controls(&mut self) {
+        self.epoch += 1;
+    }
+
     /// Changes when the mounted document or menu does, which retires presses.
     pub(super) fn epoch(&self) -> u64 {
         self.epoch
@@ -150,6 +154,7 @@ impl Host {
     }
 
     fn mounted(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.opening = None;
         self.end_drag(window, cx);
         self.tabs.epoch += 1;
         self.tabs.moved = None;
@@ -353,6 +358,10 @@ impl Host {
     /// Without a document, focus New.
     pub(super) fn focus_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(screen) = self.sessions.active() else {
+            if self.opening.is_some() {
+                window.focus(&self.focus, cx);
+                return;
+            }
             let focus = self.empty_focus(FileCommand::New, cx);
             window.focus(&focus, cx);
             return;
@@ -1846,7 +1855,7 @@ fn fit_folder(folder: &str, shared: usize, room: f32, measure: impl Fn(&str) -> 
     format!("{FOLDER_MARK}{shown}")
 }
 
-fn title_width(window: &Window, title: &str) -> f32 {
+pub(super) fn title_width(window: &Window, title: &str) -> f32 {
     if title.is_empty() {
         return 0.;
     }

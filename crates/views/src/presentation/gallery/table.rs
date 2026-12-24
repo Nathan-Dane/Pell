@@ -135,8 +135,17 @@ fn sample_session(text: &'static str) -> WindowSessions {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::presentation::table_tools::{TableTool, with_history};
+    use crate::presentation::{Content, Control};
     use crate::surface::table::{Accepted, CellKind, TABLE_JOB_TEST};
+    use crate::tool::Tool;
+
+    fn history(p: &Presenter) -> [Control; 2] {
+        let view = p.present();
+        let Content::Source { redo, .. } = view.content else {
+            panic!("table source")
+        };
+        [view.undo, redo]
+    }
 
     #[test]
     fn sample_windows_open_the_same_bytes_without_a_path() {
@@ -150,8 +159,7 @@ mod tests {
             assert_eq!(p.draft().expect("sample bytes").text(), text);
             let grid = p.table(id).expect("initial index");
             assert_eq!(grid.index_key().open, id);
-            let tools = with_history(&grid, 0, &p.present()).expect("tools");
-            assert!(tools[5..].iter().all(|button| !button.enabled));
+            assert!(history(p).iter().all(|c| c.activation.is_none()));
         }
     }
 
@@ -175,10 +183,11 @@ mod tests {
             Ok(true)
         );
 
+        let mut outdated = None;
         for (step, (expected, enabled)) in [
-            (moved, TableTool::Undo),
-            (original, TableTool::Redo),
-            (moved, TableTool::Undo),
+            (moved, Tool::Undo),
+            (original, Tool::Redo),
+            (moved, Tool::Undo),
         ]
         .into_iter()
         .enumerate()
@@ -193,18 +202,25 @@ mod tests {
                 panic!("editor")
             };
             assert_eq!(p.draft().expect("sample bytes").text(), expected);
-            let grid = p.table(id).expect("rebuilt index");
-            let presentation = p.present();
-            let tools = with_history(&grid, 0, &presentation).expect("tools");
-            for button in &tools[5..] {
-                assert_eq!(button.enabled, button.tool == enabled);
+            // Replay the first Undo, even once a fresh Undo is available.
+            if let Some(intent) = outdated {
+                p.activate(intent);
+                assert_eq!(p.draft().expect("sample bytes").text(), expected);
             }
-            if step < 2 {
-                p.activate(
-                    enabled
-                        .history_intent(&presentation)
-                        .expect("available history"),
-                );
+            assert!(p.table(id).is_some());
+            let controls = history(p);
+            assert_eq!(
+                controls.each_ref().map(|c| c.tool),
+                [Some(Tool::Undo), Some(Tool::Redo)]
+            );
+            for control in controls {
+                assert_eq!(control.activation.is_some(), control.tool == Some(enabled));
+                if step < 2
+                    && let Some(intent) = control.activation
+                {
+                    p.activate(intent);
+                    outdated.get_or_insert(intent);
+                }
             }
         }
     }

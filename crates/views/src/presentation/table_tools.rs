@@ -1,13 +1,11 @@
 //! Table controls. The grid owns the displayed projection.
 //! Keep a draft across popover changes while a replacement is in flight.
-use super::{Content, Intent, Presentation};
 use crate::{
     en::table_tools as en,
     surface::table::{
         Direction, GridState, IndexKey, Order, OrderWork, Position, TableError, TablePane,
         TableState,
     },
-    tool::Tool,
 };
 use std::ops::{Deref, DerefMut};
 
@@ -23,24 +21,6 @@ pub enum TableTool {
     Compact,
     Sort,
     Filter,
-    Undo,
-    Redo,
-    Save,
-    SaveAs,
-}
-
-impl TableTool {
-    /// Send the displayed intent to Presenter::activate for revalidation.
-    pub fn history_intent(self, presentation: &Presentation) -> Option<Intent> {
-        let Content::Source { redo, .. } = &presentation.content else {
-            return None;
-        };
-        match self {
-            Self::Undo => presentation.undo.activation,
-            Self::Redo => redo.activation,
-            _ => None,
-        }
-    }
 }
 
 pub struct Button {
@@ -66,7 +46,7 @@ impl Button {
 pub fn read_only<S: Deref<Target = TablePane>>(
     grid: &GridState<'_, S>,
     effective_pins: usize,
-) -> Result<[Button; 9], TableError> {
+) -> Result<[Button; 5], TableError> {
     use TableTool::*;
     let sort = grid.order().and_then(|order| order.sort);
     let filter = grid.order().and_then(|order| order.filter.as_ref());
@@ -95,26 +75,7 @@ pub fn read_only<S: Deref<Target = TablePane>>(
         Button::new(Compact, en::COMPACT, grid.compact(), true),
         Button::new(Sort, sort_name, sort.is_some(), sortable),
         Button::new(Filter, filter_name, filter.is_some(), sortable),
-        Button::new(Undo, Tool::Undo.label(), false, false),
-        Button::new(Redo, Tool::Redo.label(), false, false),
-        Button::new(Save, Tool::Save.label(), false, false),
-        Button::new(SaveAs, Tool::SaveAs.label(), false, false),
     ])
-}
-
-/// Use the presentation from the same frame as the grid. File controls stay disabled.
-pub fn with_history<S: Deref<Target = TablePane>>(
-    grid: &GridState<'_, S>,
-    effective_pins: usize,
-    presentation: &Presentation,
-) -> Result<[Button; 9], TableError> {
-    let mut buttons = read_only(grid, effective_pins)?;
-    for button in &mut buttons {
-        if matches!(button.tool, TableTool::Undo | TableTool::Redo) {
-            button.enabled = button.tool.history_intent(presentation).is_some();
-        }
-    }
-    Ok(buttons)
 }
 
 pub fn column_name<S: Deref<Target = TablePane>>(
@@ -258,14 +219,12 @@ mod tests {
         let tools = read_only(&grid, 1)?;
         assert_eq!(
             tools.each_ref().map(|b| b.tool),
-            [
-                Header, Pins, Compact, Sort, Filter, Undo, Redo, Save, SaveAs
-            ]
+            [Header, Pins, Compact, Sort, Filter]
         );
         assert!(tools.iter().all(|b| !b.name.is_empty()));
-        assert!(tools[..5].iter().all(|b| b.enabled));
+        assert!(tools.iter().all(|b| b.enabled));
         assert!(tools[..3].iter().all(|b| b.active));
-        assert!(tools[5..].iter().all(|b| !b.enabled && !b.active));
+        assert!(tools[3..].iter().all(|b| !b.active));
         assert_eq!(tools[1].name, "Pinned first column");
         assert!(!read_only(&grid, 0)?[1].active);
         assert_eq!(grid.requested_pins(), 2);

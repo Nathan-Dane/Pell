@@ -2,7 +2,7 @@
 //! and checked actions, never a borrowed pane or a newly resolved Undo.
 use super::*;
 use pell_views::{
-    presentation::{Intent, Presentation, Rejection, TableMoveReply, TableMoveWork},
+    presentation::{Intent, Rejection, TableMoveReply, TableMoveWork},
     surface::table::{Accepted, TableReply, TableWork},
 };
 
@@ -15,12 +15,12 @@ pub(super) struct Frame {
 }
 
 impl Frame {
-    pub fn new(grid: &GridState<'_, &mut TablePane>, presentation: &Presentation) -> Self {
+    pub fn new(grid: &GridState<'_, &mut TablePane>, [undo, redo]: &[Control; 2]) -> Self {
         Self {
             key: grid.surface_key(),
             selected: grid.selected,
-            undo: Undo.history_intent(presentation),
-            redo: Redo.history_intent(presentation),
+            undo: undo.activation,
+            redo: redo.activation,
         }
     }
 
@@ -44,10 +44,10 @@ impl Frame {
         sessions.start_table_move(target, destination).ok()
     }
 
-    fn activate(self, sessions: &mut WindowSessions, tool: TableTool) -> bool {
+    fn activate(self, sessions: &mut WindowSessions, tool: Tool) -> bool {
         let Some(intent) = (match tool {
-            Undo => self.undo,
-            Redo => self.redo,
+            Tool::Undo => self.undo,
+            Tool::Redo => self.redo,
             _ => None,
         }) else {
             return false;
@@ -66,7 +66,7 @@ impl Frame {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Command {
     Move { down: bool },
-    History(TableTool),
+    History(Tool),
     Cancel,
 }
 
@@ -92,8 +92,8 @@ pub(super) fn command(key: &Keystroke) -> Option<Command> {
         return None;
     }
     match (key.key.as_str(), m.shift) {
-        ("z", false) => Some(Command::History(Undo)),
-        ("z", true) | ("y", false) => Some(Command::History(Redo)),
+        ("z", false) => Some(Command::History(Tool::Undo)),
+        ("z", true) | ("y", false) => Some(Command::History(Tool::Redo)),
         _ => None,
     }
 }
@@ -279,8 +279,8 @@ mod tests {
     static WORK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn frame(sessions: &mut WindowSessions) -> Frame {
-        let view = presentation(sessions).expect("sample");
-        Frame::new(&grid(sessions).expect("visible"), &view)
+        let history = history(sessions).expect("sample");
+        Frame::new(&grid(sessions).expect("visible"), &history)
     }
 
     fn text(sessions: &WindowSessions) -> String {
@@ -306,7 +306,7 @@ mod tests {
             .set_selected(Some((1, 1)));
         let first = frame(&mut s);
         assert!(first.start(&mut s, false).is_none());
-        assert!(!first.activate(&mut s, Undo));
+        assert!(!first.activate(&mut s, Tool::Undo));
         let mut moves = MoveGuard::default();
         let work = moves.start(first, &mut s, true).expect("move down");
         assert!(moves.start(first, &mut s, true).is_none());
@@ -321,7 +321,7 @@ mod tests {
         assert_eq!(grid(&mut s).expect("visible sample").selected, Some((2, 1)));
         let undo = frame(&mut s);
         let held = moves.start(undo, &mut s, false).expect("reserve move slot");
-        assert!(undo.activate(&mut s, Undo));
+        assert!(undo.activate(&mut s, Tool::Undo));
         assert_eq!(text(&s), original);
         rebuild.waiting = true;
         assert!(rebuild.next(&mut s).is_none());
@@ -334,13 +334,13 @@ mod tests {
         rebuild.deliver(&mut s, reply).expect("fresh choices");
         assert!(rebuild.next(&mut s).is_none());
         let redo = frame(&mut s);
-        assert!(redo.activate(&mut s, Redo));
+        assert!(redo.activate(&mut s, Tool::Redo));
         assert_eq!(text(&s), moved);
         rebuild.waiting = true;
         let reply = rebuild.next(&mut s).expect("rebuild").execute();
         let mut choices = rebuild.deliver(&mut s, reply).expect("fresh choices");
-        assert!(!undo.activate(&mut s, Undo));
-        assert!(!redo.activate(&mut s, Redo));
+        assert!(!undo.activate(&mut s, Tool::Undo));
+        assert!(!redo.activate(&mut s, Tool::Redo));
         let mut live = grid(&mut s).expect("visible sample");
         assert!(live.header() && live.compact());
         assert_eq!(live.requested_pins(), 1);
@@ -363,7 +363,7 @@ mod tests {
             .submit(&mut grid(&mut s).expect("filtered"))
             .expect("sort");
         let stale = work.run(|| false).expect("sort reply");
-        assert!(frame(&mut s).activate(&mut s, Undo));
+        assert!(frame(&mut s).activate(&mut s, Tool::Undo));
         rebuild.waiting = true;
         let reply = rebuild.next(&mut s).expect("rebuild").execute();
         let fresh = rebuild.deliver(&mut s, reply).expect("fresh choices");
@@ -381,6 +381,50 @@ mod tests {
             .expect("later move");
         assert!(moves.finish(&mut s, later.run(|| false).ok()));
         assert_eq!(text(&s), moved);
+    }
+
+    #[test]
+    fn toolbar_follows_shared_history_and_keeps_file_commands_inert() {
+        let _slot = WORK.lock().expect("table work");
+        let mut s = sample(TablePreset::default());
+        let original = text(&s);
+        let shared = |s: &mut WindowSessions| {
+            let history = history(s).expect("sample");
+            let items = items(&grid(s).expect("visible"), 0, &history).expect("toolbar");
+            assert_eq!(items.len(), 9);
+            items[5..]
+                .iter()
+                .map(|item| (item.target, item.enabled))
+                .collect::<Vec<_>>()
+        };
+        let expected = |undo, redo| {
+            [
+                (Target::Command(Tool::Undo), undo),
+                (Target::Command(Tool::Redo), redo),
+                (Target::Command(Tool::Save), false),
+                (Target::Command(Tool::SaveAs), false),
+            ]
+        };
+        assert_eq!(shared(&mut s), expected(false, false));
+        let work = frame(&mut s).start(&mut s, true).expect("move down");
+        let reply = work.run(|| false).expect("plan");
+        assert_eq!(s.deliver_table_move(reply), Ok(true));
+        let moved = text(&s);
+        let mut rebuild = Rebuild { waiting: true };
+        let reply = rebuild.next(&mut s).expect("rebuild").execute();
+        rebuild.deliver(&mut s, reply).expect("visible");
+        assert_eq!(shared(&mut s), expected(true, false));
+        let painted = frame(&mut s);
+        for command in [Tool::Save, Tool::SaveAs] {
+            assert!(!painted.activate(&mut s, command));
+        }
+        assert_eq!(text(&s), moved);
+        assert!(painted.activate(&mut s, Tool::Undo));
+        assert_eq!(text(&s), original);
+        rebuild.waiting = true;
+        let reply = rebuild.next(&mut s).expect("rebuild").execute();
+        rebuild.deliver(&mut s, reply).expect("visible");
+        assert_eq!(shared(&mut s), expected(false, true));
     }
 
     #[test]
@@ -482,7 +526,7 @@ mod tests {
             let mut rebuild = Rebuild { waiting: true };
             let reply = rebuild.next(&mut s).expect("rebuild").execute();
             rebuild.deliver(&mut s, reply).expect("visible");
-            assert!(frame(&mut s).activate(&mut s, Undo));
+            assert!(frame(&mut s).activate(&mut s, Tool::Undo));
             assert_eq!(text(&s), original);
             rebuild.waiting = true;
             let reply = rebuild.next(&mut s).expect("rebuild").execute();
@@ -552,7 +596,11 @@ mod tests {
             key.modifiers.shift = true;
             assert_eq!(command(&key), None);
         }
-        for (name, shift, tool) in [("z", false, Undo), ("z", true, Redo), ("y", false, Redo)] {
+        for (name, shift, tool) in [
+            ("z", false, Tool::Undo),
+            ("z", true, Tool::Redo),
+            ("y", false, Tool::Redo),
+        ] {
             let mut key = Keystroke::parse(name).expect("shortcut");
             key.modifiers.platform = cfg!(target_os = "macos");
             key.modifiers.control = !key.modifiers.platform;

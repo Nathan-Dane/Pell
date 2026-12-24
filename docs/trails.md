@@ -575,7 +575,8 @@ you test states such as replacement confirmation without risking a document.
   for selection and caches column widths by index and font.
   The [toolbar](../crates/ui/src/content/table/tools.rs) uses
   [placement](../crates/design/src/table/tools.rs) and
-  [pane choices and history availability](../crates/views/src/presentation/table_tools.rs).
+  [pane choices](../crates/views/src/presentation/table_tools.rs). Undo and
+  Redo follow the history controls from [the presenter](../crates/views/src/presentation.rs).
   [Gallery interaction](../crates/ui/src/gallery/table/interaction.rs)
   routes focus and delivers background sort and filter results to the pane.
   [Gutter presses and drops](../crates/ui/src/gallery/table/pointer.rs)

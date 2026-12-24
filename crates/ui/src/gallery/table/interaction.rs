@@ -188,25 +188,24 @@ impl Scene {
     ) {
         let current = self.focused(window);
         let mut stops = vec![None];
-        let Some(view) = presentation(&self.sessions) else {
+        let Some(history) = history(&self.sessions) else {
             return;
         };
         let Some(grid) = grid(&mut self.sessions) else {
             return;
         };
-        let Ok(buttons) = table_tools::with_history(&grid, self.renderer.pins().0, &view) else {
+        let Ok(items) = items(&grid, self.renderer.pins().0, &history) else {
             return;
         };
-        for button in buttons {
-            if !button.enabled {
-                continue;
-            }
-            stops.push(Some(Target::Tool(button.tool)));
-            if self.open == Some(button.tool) {
+        for item in items.into_iter().filter(|item| item.enabled) {
+            stops.push(Some(item.target));
+            if let Some(tool) = self.open
+                && item.target == Target::Tool(tool)
+            {
                 if self.choosing {
                     stops.push(current);
                 } else {
-                    match button.tool {
+                    match tool {
                         Pins => stops.push(Some(Target::Pin(self.renderer.pins().0))),
                         Sort => stops.extend([Some(Target::Column), Some(self.order())]),
                         Filter => {
@@ -222,7 +221,7 @@ impl Scene {
         }
         let i = stops.iter().position(|&s| s == current).unwrap_or(0);
         let next = stops[adjacent(i, stops.len(), back)];
-        if matches!(next, None | Some(Target::Tool(_))) {
+        if matches!(next, None | Some(Target::Tool(_) | Target::Command(_))) {
             self.open = None;
             self.choosing = false;
         }
@@ -248,7 +247,7 @@ impl Host {
             return;
         }
         match event {
-            Event::Activate(Target::Tool(tool @ (Undo | Redo))) => {
+            Event::Activate(Target::Command(tool @ (Tool::Undo | Tool::Redo))) => {
                 self.table_command(frame, Command::History(tool), window, cx);
             }
             Event::Activate(key) => {
@@ -258,7 +257,7 @@ impl Host {
                 }
             }
             Event::Dismiss => scene.close(window, cx),
-            Event::Hover(tool, over) => {
+            Event::Hover(target, over) => {
                 scene.clear_hint();
                 if over && scene.moves.allows_hints(scene.open) {
                     let timer = cx.background_executor().timer(Duration::from_millis(380));
@@ -268,7 +267,7 @@ impl Host {
                             if let Some(scene) = &mut host.table
                                 && scene.moves.allows_hints(scene.open)
                             {
-                                scene.hint = Some(tool);
+                                scene.hint = Some(target);
                                 cx.notify();
                             }
                         });

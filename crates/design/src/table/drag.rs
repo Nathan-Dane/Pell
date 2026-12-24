@@ -28,6 +28,7 @@ pub struct RowDrag {
 struct Capture {
     view: Viewport,
     height: f32,
+    fit: Option<super::Fit>,
     from: usize,
     start: f32,
     start_top: f32,
@@ -57,6 +58,7 @@ impl RowDrag {
         self.capture = Some(Capture {
             view: layout.view,
             height: layout.row_height,
+            fit: layout.fit,
             from,
             start: y,
             start_top: layout.row(from)?.start,
@@ -96,14 +98,14 @@ impl RowDrag {
             || travel * over.signum() >= ARM_DISTANCE;
         c.lifted |= travel.abs() > 3.;
         let preview = if c.lifted {
-            let scroll = if c.armed && over != 0. {
+            if c.armed && over != 0. {
                 let speed = (120. + over.abs() * 12.).min(840.);
-                layout.shift_rows(over.signum() * speed * elapsed.as_secs_f32())
+                let scroll = layout.shift_rows(over.signum() * speed * elapsed.as_secs_f32());
+                let next = layout.columns.layout(layout.view, scroll);
+                Some(c.preview(&next, y)?)
             } else {
-                layout.scroll()
-            };
-            let next = layout.columns.layout(layout.view, scroll);
-            Some(c.preview(&next, y)?)
+                Some(c.preview(layout, y)?)
+            }
         } else {
             None
         };
@@ -134,6 +136,7 @@ impl Capture {
         y.is_finite()
             && self.view == layout.view
             && self.height == layout.row_height
+            && self.fit == layout.fit
             && allowed(self.from)
     }
 
@@ -164,6 +167,9 @@ impl Capture {
 
 impl Layout<'_> {
     fn edge_distance(&self, y: f32) -> f32 {
+        if self.is_fitted() {
+            return 0.;
+        }
         let upper = self.body_top() + self.row_height * 0.8;
         if y < upper {
             y - upper

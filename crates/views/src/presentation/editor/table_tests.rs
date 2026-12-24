@@ -6,7 +6,7 @@ use crate::{
     },
     surface::{
         Builtin,
-        table::{Accepted, TableWork},
+        table::{Accepted, TABLE_JOB_TEST, TableWork},
     },
     window::{Screen, WindowSessions},
 };
@@ -71,6 +71,7 @@ fn work(window: &mut WindowSessions) -> TableWork {
 
 #[test]
 fn table_rebuilds_follow_history_and_live_tabs_without_reading_again() {
+    let _guard = TABLE_JOB_TEST.lock().expect("exclusive slots");
     let (screen, script) = opened();
     // Storage requests one extra byte to verify EOF in the same read.
     let opening = [(0, TEXT.len() + 1)];

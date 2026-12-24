@@ -11,6 +11,10 @@ pub use pell_format_tabular::{Dialect, Limit};
 use pell_format_tabular::{Field, FieldError, Form, value};
 use std::ops::Range;
 
+// All tests that reserve the application-wide worker slots share this lock.
+#[cfg(test)]
+pub(crate) static TABLE_JOB_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub const MAX_CELLS: usize = 4096;
 pub const MAX_CELL_BYTES: usize = 256;
 

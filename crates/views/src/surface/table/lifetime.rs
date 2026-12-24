@@ -260,12 +260,54 @@ impl TableWork {
 
 #[cfg(test)]
 mod tests {
+    use super::super::TABLE_JOB_TEST;
     use super::*;
     use crate::presentation::gallery_table::COMMA;
     use pell_actions::Session;
 
     #[test]
+    fn dropping_unexecuted_work_releases_application_and_pane_slots() {
+        let _guard = TABLE_JOB_TEST.lock().expect("exclusive slots");
+        let session = Session::new("a,b".into());
+        let surface = SurfaceKey {
+            open: OpenId::new(),
+            display: Display::Table,
+            settings: 0,
+            generation: 1,
+            content: ContentKey::Session(session.snapshot()),
+        };
+        let [mut first, mut second, mut third] = [1, 2, 3].map(|pane| {
+            Table::new(
+                pane,
+                ContentKey::Custom(pane),
+                Arc::from(&b"a,b"[..]),
+                COMMA,
+            )
+            .expect("initial")
+        });
+        let start = |table: &mut Table| table.start(surface, || Ok((session.capture()?, b"")));
+        let reserve = |table: &mut Table| start(table).expect("available slot").expect("work");
+        let a = reserve(&mut first);
+        let b = reserve(&mut second);
+        assert!(matches!(
+            start(&mut third),
+            Err(pell_actions::Rejection::Busy)
+        ));
+        drop(a);
+        let c = reserve(&mut third);
+        assert!(matches!(
+            start(&mut first),
+            Err(pell_actions::Rejection::Busy)
+        ));
+        drop(b);
+        let retry = reserve(&mut first);
+        drop((c, retry));
+        assert_eq!(RUNNING.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
     fn returning_to_the_same_dialect_and_continuing_reject_retired_requests_in_any_order() {
+        let _guard = TABLE_JOB_TEST.lock().expect("exclusive slots");
         let session = Session::new("a,b\n1,2\n3,4".into());
         let mut surface = SurfaceKey {
             open: OpenId::new(),

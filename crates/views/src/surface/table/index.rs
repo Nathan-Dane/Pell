@@ -1,6 +1,6 @@
 use super::{Dialect, IndexKey, Stop, TableError, TableState};
 use pell_actions::{EDITABLE_LIMIT, files::TextCheck};
-use pell_format_tabular::{End, Field, Record, Scanner, fields};
+use pell_format_tabular::{End, Field, MAX_STEP_BYTES, Record, Scanner, fields};
 use std::sync::Arc;
 
 /// One offset per complete record. The borrowed input is the source of truth
@@ -33,7 +33,7 @@ impl Offsets {
             return Err(TableError::InvalidDialect);
         }
         let mut check = TextCheck::default();
-        for part in bytes.chunks(pell_format_tabular::MAX_STEP_BYTES) {
+        for part in bytes.chunks(MAX_STEP_BYTES) {
             if canceled() {
                 return Err(TableError::Stale);
             }
@@ -66,14 +66,7 @@ impl Offsets {
             End::Complete => TableState::Complete,
             End::Limit(limit) => TableState::Stopped(Stop::Limit(limit)),
             End::Unclosed { start } => {
-                let prefix = &bytes[..start as usize];
-                let line = 1 + prefix
-                    .iter()
-                    .enumerate()
-                    .filter(|&(i, b)| {
-                        *b == b'\n' || (*b == b'\r' && prefix.get(i + 1) != Some(&b'\n'))
-                    })
-                    .count();
+                let line = physical_line(&bytes[..start as usize], canceled)?;
                 TableState::Stopped(Stop::Unclosed { line })
             }
         };
@@ -84,6 +77,23 @@ impl Offsets {
             state,
         })
     }
+}
+
+fn physical_line(prefix: &[u8], mut canceled: impl FnMut() -> bool) -> Result<usize, TableError> {
+    let mut line = 1;
+    let mut after_cr = false;
+    for part in prefix.chunks(MAX_STEP_BYTES) {
+        if canceled() {
+            return Err(TableError::Stale);
+        }
+        for &byte in part {
+            if byte == b'\r' || (byte == b'\n' && !after_cr) {
+                line += 1;
+            }
+            after_cr = byte == b'\r';
+        }
+    }
+    Ok(line)
 }
 
 impl TableIndex<'_> {
@@ -122,4 +132,25 @@ impl TableIndex<'_> {
         fields(body, start as u64, self.key.dialect, scratch).map_err(TableError::Field)?;
         Ok((body, start as u64))
     }
+}
+
+#[test]
+fn unclosed_line_counts_split_crlf_once_and_checks_each_prefix_chunk() {
+    use crate::presentation::gallery_table::COMMA;
+
+    let mut bytes = vec![b'x'; MAX_STEP_BYTES - 1];
+    bytes.extend_from_slice(b"\r\na\rb\n");
+    let mut checks = 0;
+    let result = physical_line(&bytes, || {
+        checks += 1;
+        checks == 2
+    });
+    assert_eq!(result, Err(TableError::Stale));
+
+    bytes.extend_from_slice(b"\"unclosed");
+    let offsets = Offsets::build(COMMA, &bytes, || false).expect("safe text");
+    assert_eq!(
+        offsets.state,
+        TableState::Stopped(Stop::Unclosed { line: 4 })
+    );
 }

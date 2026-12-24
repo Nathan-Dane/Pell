@@ -1382,27 +1382,17 @@ impl Host {
                 tab_width(title, icons, face.tab.active)
             })
             .collect();
-        let destination = match self.sessions.active() {
-            Some(Screen::Example(p))
-                if p.shown().is_some_and(|shown| {
-                    shown.offered.contains(&pell_views::surface::Display::Table)
-                }) =>
-            {
-                p.present().view_destination()
-            }
-            _ => None,
-        };
-        let header = header_layout::document_header_with_view(
-            chrome.header_input(
-                client,
-                self.document_pane(window),
-                self.islands.identity,
-                &widths,
-                self.sessions.active_index(),
-                overflow_width(window, tabs.len()),
-            ),
-            destination.is_some(),
+        let destination = self.sessions.active().and_then(header_destination);
+        let mut input = chrome.header_input(
+            client,
+            self.document_pane(window),
+            self.islands.identity,
+            &widths,
+            self.sessions.active_index(),
+            overflow_width(window, tabs.len()),
         );
+        input.view = destination.is_some();
+        let header = header_layout::document_header(input);
         self.islands.workspace = Some(super::chrome::WorkspaceIslands::document(
             &header,
             self.caption,
@@ -1675,6 +1665,22 @@ impl Host {
         .child(trailing)
         .when(!passive, |root| root.child(self.move_status()))
     }
+}
+
+/// The desktop header only switches between Table and Source. The sample
+/// note also offers a destination, but uses its own controls.
+fn header_destination(screen: &Screen) -> Option<pell_views::presentation::Control> {
+    let Screen::Example(presenter) = screen else {
+        return None;
+    };
+    if !presenter
+        .shown()?
+        .offered
+        .contains(&pell_views::surface::Display::Table)
+    {
+        return None;
+    }
+    presenter.present().view_destination()
 }
 
 /// GPUI traverses the mounted faces in child order. Omit folded faces
@@ -2035,6 +2041,57 @@ mod tests {
     }
     use super::*;
     use crate::sidebar::takes_lost_focus;
+    use header_layout::document_header;
+
+    #[test]
+    fn desktop_header_only_offers_the_table_source_switch() {
+        use pell_views::presentation::{
+            Gallery, Inspection, Presenter, SourcePage, SourceSpan, gallery_table,
+        };
+
+        assert!(header_destination(&untitled()).is_none());
+        let mut reader = Inspection::new(|_| {
+            Ok(SourcePage {
+                offset: 0,
+                spans: vec![SourceSpan::Text("plain".into())],
+                editable: Some((b"", "plain".into())),
+                more: false,
+            })
+        });
+        let page = reader.take_read().expect("plain text").execute();
+        assert!(reader.deliver(page));
+        let (copy, _) = reader.present().edit_copy.expect("editable copy");
+        let plain = reader
+            .promote(copy.activation.expect("edit"))
+            .expect("plain text");
+        assert!(header_destination(&Screen::Example(plain)).is_none());
+        let reader = Inspection::new(|_| unreachable!("header reads nothing"));
+        assert!(header_destination(&Screen::Inspection(reader)).is_none());
+        let gallery = Presenter::gallery(Gallery::default());
+        assert!(header_destination(&Screen::Example(gallery)).is_none());
+
+        let mut sample = Screen::Example(Presenter::source_fixture());
+        for expected in [Tool::ViewNote, Tool::ViewSource] {
+            assert!(header_destination(&sample).is_none());
+            let Screen::Example(p) = &mut sample else {
+                unreachable!()
+            };
+            let other = p.present().view_destination().expect("sample switch");
+            assert_eq!(other.tool, Some(expected));
+            p.activate(other.activation.expect("switch sample"));
+        }
+
+        let mut sessions = gallery_table::small_session();
+        for expected in [Tool::ViewSource, Tool::ViewTable] {
+            let screen = sessions.active_mut().expect("document");
+            let other = header_destination(screen).expect("desktop switch");
+            assert_eq!(other.tool, Some(expected));
+            let Screen::Example(p) = screen else {
+                unreachable!()
+            };
+            p.activate(other.activation.expect("switch document"));
+        }
+    }
 
     #[test]
     fn desktop_table_dispatch_has_one_action_per_tool_and_a_shared_destination() {
@@ -2254,42 +2311,37 @@ mod tests {
         takes_lost_focus(true, false, stand_in(header, held).is_some(), true)
     }
 
-    fn header_at(client: f32, active: usize, overflow: f32) -> header_layout::DocumentHeader {
-        header_layout::document_header(header_layout::HeaderInput {
-            client,
-            pane: Bounds {
-                start: 0.,
-                end: client,
-            },
-            leading: 4.,
-            trailing: 141.25,
-            file: true,
-            tabs: &[180.; 12],
+    fn header_input(
+        client: f32,
+        active: usize,
+        overflow: f32,
+    ) -> header_layout::HeaderInput<'static> {
+        let caption = pell_platform::Caption::Overlay {
+            right: px(138.25),
+            height: px(32.),
+        };
+        let pane = Bounds {
+            start: 0.,
+            end: client,
+        };
+        crate::chrome::Chrome::layout(caption, px(client)).header_input(
+            px(client),
+            pane,
+            true,
+            &[180.; 12],
             active,
             overflow,
-        })
+        )
     }
 
     #[test]
     fn desktop_table_focus_order_skips_folded_controls() {
         for client in [430., 1080.] {
             for view in [true, false] {
-                let header = header_layout::document_header_with_view(
-                    header_layout::HeaderInput {
-                        client,
-                        pane: Bounds {
-                            start: 0.,
-                            end: client,
-                        },
-                        leading: 4.,
-                        trailing: 141.25,
-                        file: true,
-                        tabs: &[180.; 12],
-                        active: 0,
-                        overflow: 43.,
-                    },
+                let header = document_header(header_layout::HeaderInput {
                     view,
-                );
+                    ..header_input(client, 0, 43.)
+                });
                 let order = trailing_controls(&header, Some("file"), Some("view"), "more")
                     .collect::<Vec<_>>();
                 let expected = match (client > 430., view) {
@@ -2313,7 +2365,9 @@ mod tests {
         for _ in 1..12 {
             sessions.add_background(untitled());
         }
-        let header = |sessions: &WindowSessions| header_at(1080., sessions.active_index(), 43.);
+        let header = |sessions: &WindowSessions| {
+            document_header(header_input(1080., sessions.active_index(), 43.))
+        };
         let before = header(&sessions);
         let Fit::Visible { tabs, .. } = &before.tabs else {
             panic!("visible tabs");
@@ -2333,16 +2387,16 @@ mod tests {
 
     #[test]
     fn a_focused_file_or_plus_folded_over_files_continues_on_more() {
-        let wide = header_at(1080., 0, 43.);
+        let wide = document_header(header_input(1080., 0, 43.));
         for held in [Held::File, Held::Plus] {
             assert_eq!(stand_in(&wide, held), None);
         }
         // File folds first, and plus only when there is less room still.
-        let narrow = header_at(430., 0, 42.);
+        let narrow = document_header(header_input(430., 0, 42.));
         assert_eq!(stand_in(&narrow, Held::File), Some(MORE));
         assert!(!search_takes(&narrow, Held::File));
         assert_eq!(stand_in(&narrow, Held::Plus), None);
-        let narrowest = header_at(430., 0, 43.);
+        let narrowest = document_header(header_input(430., 0, 43.));
         for held in [Held::File, Held::Plus] {
             assert_eq!(stand_in(&narrowest, held), Some(MORE));
             assert!(!search_takes(&narrowest, held));

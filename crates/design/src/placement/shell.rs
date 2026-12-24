@@ -24,6 +24,8 @@ pub struct HeaderInput<'a> {
     pub trailing: f32,
     /// Whether File may have its own control beside More.
     pub file: bool,
+    /// Reserve a button beside More for an offered view destination.
+    pub view: bool,
     /// Full measured widths in tab order. The active one includes its close control.
     pub tabs: &'a [f32],
     pub active: usize,
@@ -79,14 +81,8 @@ impl DocumentHeader {
 /// the active one. File folds into More next, followed by plus. The overflow
 /// count goes only when both are folded and the title still has no room.
 pub fn document_header(input: HeaderInput<'_>) -> DocumentHeader {
-    document_header_with_view(input, false)
-}
-
-/// Keep an offered destination beside More. File and plus fold using the
-/// remaining room, just as they do for a document with only one view.
-pub fn document_header_with_view(input: HeaderInput<'_>, view: bool) -> DocumentHeader {
     let button = header(input.client).button;
-    let extra = if view { button + GAP } else { 0. };
+    let extra = if input.view { button + GAP } else { 0. };
     let files = Bounds {
         start: input.leading,
         end: input.leading + button + 2. * ISLAND_INSET,
@@ -190,7 +186,7 @@ pub fn document_header_with_view(input: HeaderInput<'_>, view: bool) -> Document
         }),
         trailing,
         file,
-        view: view.then_some(Bounds {
+        view: input.view.then_some(Bounds {
             start: more.start - GAP - button,
             end: more.start - GAP,
         }),
@@ -231,6 +227,7 @@ mod tests {
             leading,
             trailing,
             file: true,
+            view: false,
             tabs,
             active: 0,
             overflow,
@@ -382,6 +379,7 @@ mod tests {
                     leading: 100.,
                     trailing: header(client).edge,
                     file: true,
+                    view: false,
                     tabs: &[title],
                     active: 0,
                     overflow: 0.,
@@ -404,19 +402,20 @@ mod tests {
                 if start > 0. && client < 735. {
                     continue;
                 }
-                let input = || HeaderInput {
+                let input = |view| HeaderInput {
                     client,
                     pane: Bounds { start, end: client },
                     leading: 4.,
                     trailing: 141.25,
                     file: true,
+                    view,
                     tabs: &[180.; 12],
                     active: 1,
                     overflow: 43.,
                 };
-                let original = document_header(input());
-                assert_eq!(document_header_with_view(input(), false), original);
-                let layout = document_header_with_view(input(), true);
+                let original = document_header(input(false));
+                assert!(original.view.is_none());
+                let layout = document_header(input(true));
                 assert_eq!(layout.more, original.more);
                 let view = layout.view.expect("destination");
                 assert_eq!(view.width(), layout.more.width());
@@ -453,6 +452,7 @@ mod tests {
                 leading: 4.,
                 trailing: 141.25,
                 file: true,
+                view: false,
                 tabs: &tabs,
                 active,
                 overflow: 26.,

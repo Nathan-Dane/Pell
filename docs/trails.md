@@ -618,6 +618,12 @@ you test states such as replacement confirmation without risking a document.
   [index delivery](../crates/views/src/surface/table/lifetime.rs). Check
   that Undo during a pending move retries a busy rebuild on slot release,
   a dropped reply cannot restore old rows and filtering uses the new index.
+  Follow [file-order sampling](../crates/views/src/surface/table.rs) through
+  [preview measurement](../crates/ui/src/content/table.rs) and
+  [fit geometry](../crates/design/src/table/fit.rs). Check that filtering
+  and resizing preserve scrolling widths and that moving record zero
+  remeasures the changed weights. Run
+  `cargo test --locked -p pell-design --test table_fit` for fit geometry.
   Run `cargo test --locked -p pell-ui --lib content::table` and
   `cargo test --locked -p pell-ui --lib gallery::table`. Check the single sample
   and disabled file commands before a move, after delivery and after Undo.

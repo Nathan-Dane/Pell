@@ -119,7 +119,9 @@ fn missing_and_empty_tie_without_losing_cell_kind() {
         },
     );
     mapping(&grid, &[1, 2, 3, 4, 0]);
-    let window = grid.width_sample(grid.surface_key()).expect("sample");
+    let window = grid
+        .visible(grid.surface_key(), 0..5, 0..2)
+        .expect("projected");
     for (row, kind) in [
         CellKind::Missing,
         CellKind::Empty,
@@ -437,4 +439,37 @@ fn superseding_during_sort_stops_before_projection_delivery() {
     assert!(matches!(result, Err(TableError::Stale)));
     assert_eq!(polls.get(), 6);
     assert!(grid.get_mut().order_pending());
+}
+
+#[test]
+fn width_sample_keeps_file_order_across_projection() {
+    let mut grid = synthetic(b"z,0\nb,1\na,2", COMMA).expect("table");
+    let stale = grid.surface_key();
+    apply(
+        &mut grid,
+        Order {
+            sort: Some((0, Ascending)),
+            filter: None,
+        },
+    );
+    mapping(&grid, &[2, 1, 0]);
+    assert!(matches!(grid.width_sample(stale), Err(TableError::Stale)));
+    for filter in [None, Some((0, "b".into()))] {
+        if filter.is_some() {
+            apply(
+                &mut grid,
+                Order {
+                    sort: Some((0, Ascending)),
+                    filter,
+                },
+            );
+            mapping(&grid, &[1]);
+        }
+        let sample = grid.width_sample(grid.surface_key()).expect("file sample");
+        assert_eq!(sample.records, 0..3);
+        for (row, value) in ["z", "b", "a"].into_iter().enumerate() {
+            assert_eq!(sample.file_record(row), Some(row));
+            assert_eq!(sample.cell(row, 0).expect("cell").value, value);
+        }
+    }
 }

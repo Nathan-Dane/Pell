@@ -5,6 +5,8 @@ use pell_design::table::{
 };
 use std::{collections::BTreeMap, time::Instant};
 
+pub(super) type Landing = (usize, RowTop);
+
 #[derive(Default)]
 pub(crate) struct Motion {
     pub pointer: Option<(f32, f32)>,
@@ -14,7 +16,7 @@ pub(crate) struct Motion {
     pub scrolling: bool,
     rows: BTreeMap<usize, (GutterMotion, Neighbour)>,
     slot: Option<RowTop>,
-    landing: Option<(usize, RowTop)>,
+    pub(super) landing: Option<Landing>,
 }
 
 pub(super) struct Drawing {

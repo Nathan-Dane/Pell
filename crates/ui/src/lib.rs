@@ -185,7 +185,7 @@ fn guard_close(scene: Option<GalleryScene>, desktop: bool, sessions: &WindowSess
 
 fn build_host(
     title: &'static str,
-    mut sessions: WindowSessions,
+    sessions: WindowSessions,
     desktop: Option<(Files, Option<launch::Pending>)>,
     scene: Option<GalleryScene>,
 ) -> impl FnOnce(&mut Window, &mut Context<Host>) -> Host {
@@ -267,17 +267,7 @@ fn build_host(
             workspace_visible: workspace,
             table_gallery: scene == Some(GalleryScene::Table),
             rebuild: Default::default(),
-            table: (scene == Some(GalleryScene::Table)).then(|| {
-                Box::new(
-                    content::table::Scene::new(
-                        &mut sessions,
-                        gallery::table::SAMPLE_FILES,
-                        window,
-                        cx,
-                    )
-                    .expect("complete gallery table"),
-                )
-            }),
+            table: None,
             review: (scene == Some(GalleryScene::Review))
                 .then(|| Box::new(gallery::review::Scene::new())),
             note_focus: None,
@@ -294,7 +284,7 @@ fn build_host(
         };
         // The gallery owns an editable sample solely for table history. Skip
         // document decisions, source focus, tab bookkeeping and file startup.
-        if host.table.is_some() {
+        if host.table_gallery {
             return host;
         }
         if let Some(Screen::Example(presenter)) = host.sessions.active_mut()

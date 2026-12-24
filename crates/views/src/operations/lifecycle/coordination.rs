@@ -325,6 +325,19 @@ impl WindowSessions {
         }
     }
 
+    /// Window close has abandoned these generations. Settle replies already
+    /// here and let late ones release their own slots through finish_open.
+    /// After Cancel they must not hold up the next ordered delivery.
+    pub(crate) fn retire_system_reads(&mut self) {
+        self.system.yield_focus();
+        for (generation, reply) in self.system.running.drain(..) {
+            if reply.is_some() {
+                let retired = self.workspace.resolve_open(generation, false);
+                debug_assert!(retired.is_none());
+            }
+        }
+    }
+
     /// Picker and first-launch replies stay on their original routes.
     pub fn stage_system_reply(&mut self, reply: OpenReply) -> Option<OpenReply> {
         if let Some((_, slot)) = self

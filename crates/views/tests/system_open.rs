@@ -161,3 +161,33 @@ fn requests_wait_through_save_and_close_without_recapturing_focus() {
     submit(&mut sessions, work, FILES);
     assert!(matches!(next(&mut sessions), OpenResult::Opened(_, true)));
 }
+
+#[test]
+fn abandoned_workers_charge_capacity_without_blocking_a_new_batch_after_cancel() {
+    let mut sessions = WindowSessions::new(Screen::Example(Presenter::untitled()));
+    type_letter(&mut sessions);
+    for name in ["slow", "ready"] {
+        assert!(sessions.queue_system_open(name.into()));
+    }
+    let late = sessions.start_system_open().expect("slow");
+    let ready = sessions.start_system_open().expect("ready");
+    submit(&mut sessions, ready, FILES);
+    sessions.begin_window_close();
+    for index in 0..8 {
+        assert!(sessions.queue_system_open(index.to_string().into()));
+    }
+    assert!(sessions.start_system_open().is_none());
+    assert!(sessions.cancel_close().is_some());
+    let mut jobs = Vec::new();
+    while let Some(work) = sessions.start_system_open() {
+        jobs.push(work);
+    }
+    assert_eq!(jobs.len(), 7);
+    submit(&mut sessions, jobs.remove(0), FILES);
+    assert!(matches!(next(&mut sessions), OpenResult::Opened(_, false)));
+    let late = sessions
+        .stage_system_reply(late.execute(FILES))
+        .expect("retired generation");
+    assert!(matches!(sessions.finish_open(late), OpenResult::Ignore));
+    assert!(sessions.start_system_open().is_some());
+}

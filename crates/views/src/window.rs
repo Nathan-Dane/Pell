@@ -255,8 +255,9 @@ impl WindowSessions {
         self.workspace.begin_tab_close();
     }
     pub fn begin_window_close(&mut self) {
-        if self.pending_review().is_none() {
+        if self.pending_review().is_none() && self.writer().is_none() {
             self.workspace.begin_window_close(Screen::dirty);
+            self.retire_system_reads();
         }
     }
     pub fn cancel_close(&mut self) -> Option<OpenId> {

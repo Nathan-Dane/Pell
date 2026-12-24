@@ -78,7 +78,9 @@ fn local_path(raw: &str) -> Option<PathBuf> {
     if !scheme.eq_ignore_ascii_case("file")
         || !path.starts_with('/')
         || path.starts_with("//")
-        || raw.contains(['\\', '?', '#'])
+        || path.ends_with('/')
+        || (cfg!(windows) && !path[1..].contains('/'))
+        || raw.contains(['\\', '?', '#', '|'])
         || raw.bytes().any(|b| b <= b' ' || b == 127)
         || path.split('/').any(|s| {
             matches!(
@@ -109,12 +111,16 @@ mod tests {
 
     #[test]
     fn launch_refuses_remote_or_ambiguous_urls() {
+        #[cfg(windows)]
+        assert_eq!(local_path("file:///C:"), None);
         for raw in [
             "https://example.org/a",
             "file://host/a",
             "file://localhost/a",
             "file:relative",
             "file:////server/a",
+            "file:///C|/x",
+            "file:///a/",
             "file:///a%00",
             "file:///a%",
             "file:///a%0x",

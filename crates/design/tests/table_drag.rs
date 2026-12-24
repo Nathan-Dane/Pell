@@ -115,7 +115,7 @@ fn starting_in_either_zone_requires_exit_or_eight_points_toward_the_edge() {
     for (start, direction) in [(44., -1.), (244., 1.)] {
         let mut drag = RowDrag::default();
         drag.press(&grid, 1., start, true, allowed);
-        let mut sample = |d| {
+        let mut sample = |d: f32| {
             drag.update(&grid, start + d * direction, true, TICK, allowed)
                 .expect("lift")
                 .scroll

@@ -5,14 +5,15 @@ pub(crate) use panel::DIRECTIONS;
 use crate::{
     ButtonKind, Host, Palette, button,
     field::TextField,
-    icon::{self, Icon, IconSize},
+    icon::{self, Hint, Icon, IconSize},
     island,
     modal::filename::measure_at,
     surfaces,
 };
 use TableTool::*;
 use gpui::{
-    Context, Div, Entity, FocusHandle, Role, Stateful, Toggled, Window, div, prelude::*, px, rgb,
+    Context, Div, Entity, FocusHandle, Role, SharedString, Stateful, Toggled, Window, div,
+    prelude::*, px, rgb,
 };
 use pell_design::table::{
     Bounds,
@@ -43,7 +44,6 @@ pub(crate) enum Target {
 #[derive(Clone, Copy)]
 pub(crate) enum Event {
     Activate(Target),
-    Hover(Target, bool),
     Dismiss,
 }
 
@@ -62,7 +62,9 @@ pub(crate) struct Toolbar<'a, F> {
     pub pins: (usize, usize),
     pub open: Option<TableTool>,
     pub choosing: bool,
+    /// The button whose hint keyboard focus shows.
     pub hint: Option<Target>,
+    pub tooltips: bool,
     pub input: &'a Entity<TextField>,
     pub focus: &'a [(Target, FocusHandle)],
     pub keyboard: bool,
@@ -219,7 +221,6 @@ impl<F: Dispatch> Toolbar<'_, F> {
         } else {
             ButtonKind::Quiet
         };
-        let dispatch = self.dispatch;
         let ink = match kind {
             ButtonKind::Disabled => self.p.disabled,
             ButtonKind::Selected => self.p.accent,
@@ -234,9 +235,10 @@ impl<F: Dispatch> Toolbar<'_, F> {
             .when(matches!(target, Target::Tool(Pins | Sort | Filter)), |el| {
                 el.aria_expanded(expanded)
             })
-            .on_hover(cx.listener(move |host, over: &bool, window, cx| {
-                dispatch(host, Event::Hover(target, *over), window, cx)
-            }))
+            .when(self.tooltips, |el| {
+                let (p, name) = (self.p, SharedString::from(item.name.clone()));
+                el.tooltip(move |_, cx| cx.new(|_| Hint(p, name.clone())).into())
+            })
             .child(icon::icon(item.icon, IconSize::Medium, ink))
     }
 
@@ -266,7 +268,7 @@ impl<F: Dispatch> Toolbar<'_, F> {
                 && item.target == Target::Tool(tool)
             {
                 layer = layer.child(self.panel(&layout, i, tool, cx));
-            } else if self.open.is_none() && self.hint == Some(item.target) {
+            } else if self.hint == Some(item.target) {
                 let width =
                     measure_at(window, &item.name, pell_design::LABEL_SIZE, false).ceil() + 18.;
                 if let Some(b) = layout.tip(i, width, 30.) {

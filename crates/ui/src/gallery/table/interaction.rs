@@ -1,7 +1,6 @@
 use super::*;
 use crate::modal::Escape;
 use pell_views::surface::table::OrderWork;
-use std::time::Duration;
 
 fn change(grid: &mut GridState<'_, &mut TablePane>, choices: &mut Choices, target: Target) -> bool {
     let pending = grid.order_pending();
@@ -67,14 +66,25 @@ impl MoveGuard {
     pub(super) fn allows_hints(&self, open: Option<TableTool>) -> bool {
         self.held.is_none() && open.is_none()
     }
+
+    /// The button whose hint keyboard focus shows, and whether buttons offer
+    /// their tooltips. A tooltip stays hidden after keyboard input and the focus
+    /// hint needs it, so the two never show together.
+    pub(super) fn hints(
+        &self,
+        open: Option<TableTool>,
+        focus: Option<Target>,
+        keyboard_input: bool,
+    ) -> (Option<Target>, bool) {
+        let allowed = self.allows_hints(open);
+        let focus = focus.filter(|target| {
+            allowed && keyboard_input && matches!(target, Target::Tool(_) | Target::Command(_))
+        });
+        (focus, allowed)
+    }
 }
 
 impl Scene {
-    pub(super) fn clear_hint(&mut self) {
-        self.delay = None;
-        self.hint = None;
-    }
-
     pub(super) fn submit(&mut self, cx: &mut Context<Host>) {
         if let Some(mut grid) = grid(&mut self.sessions)
             && let Ok(work) = self.choices.submit(&mut grid)
@@ -124,7 +134,6 @@ impl Scene {
     }
 
     fn activate(&mut self, key: Target, window: &mut Window, cx: &mut Context<Host>) {
-        self.clear_hint();
         let mut next = key;
         match key {
             Target::Tool(tool @ (Pins | Sort | Filter)) => {
@@ -225,7 +234,6 @@ impl Scene {
             self.open = None;
             self.choosing = false;
         }
-        self.clear_hint();
         if let Some(target) = next {
             self.focus(target, window, cx)
         } else {
@@ -257,23 +265,6 @@ impl Host {
                 }
             }
             Event::Dismiss => scene.close(window, cx),
-            Event::Hover(target, over) => {
-                scene.clear_hint();
-                if over && scene.moves.allows_hints(scene.open) {
-                    let timer = cx.background_executor().timer(Duration::from_millis(380));
-                    scene.delay = Some(cx.spawn(async move |host, cx| {
-                        timer.await;
-                        let _ = host.update(cx, |host, cx| {
-                            if let Some(scene) = &mut host.table
-                                && scene.moves.allows_hints(scene.open)
-                            {
-                                scene.hint = Some(target);
-                                cx.notify();
-                            }
-                        });
-                    }));
-                }
-            }
         }
         cx.notify();
     }
@@ -410,6 +401,8 @@ mod tests {
         assert!(moves.allows_hints(None));
         assert_eq!(moves.press(&mut sessions, key, &layout, 35., 72.), Some(1));
         assert!(!moves.allows_hints(None));
+        let focus = Some(Target::Command(Tool::Undo));
+        assert_eq!(moves.hints(None, focus, true), (None, false));
         assert!(
             moves
                 .release(&mut sessions, &renderer, &mut Motion::default(), 72., true)
@@ -417,6 +410,27 @@ mod tests {
         );
         assert!(moves.allows_hints(None));
         assert!(!moves.allows_hints(Some(Filter)));
+    }
+
+    #[test]
+    fn focus_hints_follow_the_last_input_and_panels_withdraw_all_hints() {
+        let moves = MoveGuard::default();
+        for button in [Target::Tool(Header), Target::Command(Tool::Undo)] {
+            let focus = Some(button);
+            // Keyboard, then pointer, then keyboard again. Focus stays put.
+            assert_eq!(moves.hints(None, focus, true), (focus, true));
+            assert_eq!(moves.hints(None, focus, false), (None, true));
+            assert_eq!(moves.hints(None, focus, true), (focus, true));
+        }
+        assert_eq!(moves.hints(None, Some(Target::Input), true), (None, true));
+        assert_eq!(moves.hints(None, None, false), (None, true));
+        // GPUI drops a pending or visible tooltip once its button stops offering one.
+        for open in [Pins, Sort, Filter] {
+            for keyboard in [true, false] {
+                let focus = Some(Target::Tool(open));
+                assert_eq!(moves.hints(Some(open), focus, keyboard), (None, false));
+            }
+        }
     }
 
     #[test]

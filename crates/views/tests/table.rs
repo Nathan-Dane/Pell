@@ -80,12 +80,12 @@ fn visible_ranges_preserve_original_bytes_and_distinguish_absence() {
 #[test]
 fn header_changes_labels_only_and_retires_old_frames() {
     let mut grid = example();
-    grid.position = Position {
+    grid.set_position(Position {
         record: 2,
         offset: 3.5,
         x: 10.0,
-    };
-    grid.selected = Some((2, 1));
+    });
+    grid.set_selected(Some((2, 1)));
     let first = grid.surface_key();
     let index = grid.index_key();
     let before = grid.visible(first, 0..4, 0..3).expect("frame");

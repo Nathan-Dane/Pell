@@ -115,7 +115,7 @@ impl<S: DerefMut<Target = TablePane>> GridState<'_, S> {
                 .or(self.state.empty_column.take())
                 .unwrap_or(0);
             let first = usize::from(self.state.header && self.display_rows() > 1);
-            self.selected = self.file_record(first).map(|id| (id, column));
+            self.set_selected(self.file_record(first).map(|id| (id, column)));
             if self.selected.is_none() {
                 self.state.empty_column = Some(column);
             }

@@ -4,84 +4,75 @@ use super::{
     path::{Path, at, round},
 };
 
-/// Wind the two open cells against the frame, leaving the first band solid.
-fn bands(g: &Grid, columns: bool) -> Drawing {
-    let (u, w) = (g.u, g.w);
-    let (left, top) = (u, 1.6 * u);
-    let (right, bottom) = (g.s - left, g.s - top);
-    let r = w / 2.;
-    let mut path = Path::new().polygon(&[
-        round(left, top, r),
-        round(right, top, r),
-        round(right, bottom, r),
-        round(left, bottom, r),
+/// The frame and rule of the table icon, with the first row or column left whole
+/// and the rest divided in two.
+fn led(g: &Grid, columns: bool) -> Drawing {
+    let (a, b, c, r) = (g.a, g.b, g.c, g.r);
+    let rule = 1. + 1.5 * g.w + 2.5 * g.u;
+    let (low, high) = (g.a + 0.3 * g.w, g.b - 0.3 * g.w);
+    let frame = Path::new().polygon(&[
+        round(a, a, r),
+        round(b, a, r),
+        round(b, b, r),
+        round(a, b, r),
     ]);
-    let (start, end) = if columns {
-        (left, right)
+    let path = if columns {
+        frame.line(rule, low, rule, high).line(rule, c, high, c)
     } else {
-        (top, bottom)
+        frame.line(low, rule, high, rule).line(c, rule, c, high)
     };
-    let step = (end - start - w) / 3.;
-    for i in [1., 2.] {
-        let low = start + i * step + w;
-        let high = start + (i + 1.) * step;
-        let (x, y, x2, y2) = if columns {
-            (low, top + w, high, bottom - w)
-        } else {
-            (left + w, low, right - w, high)
-        };
-        path = path.polygon(&[at(x, y), at(x, y2), at(x2, y2), at(x2, y)]);
-    }
-    Drawing::shapes(path)
+    Drawing::lines(g, path)
 }
 
 pub(super) fn header_row(g: &Grid) -> Drawing {
-    bands(g, false)
+    led(g, false)
 }
 
 pub(super) fn pin_columns(g: &Grid) -> Drawing {
-    bands(g, true)
+    led(g, true)
 }
 
+/// Two rows pressed together from above and below.
 pub(super) fn compact_spacing(g: &Grid) -> Drawing {
-    let (c, u) = (g.c, g.u);
-    let (left, right) = (c - 5.4 * u, c + 5.4 * u);
-    let mut path = Path::new();
-    for direction in [-1., 1.] {
-        let y = c + direction * 1.4 * u;
-        path = path.line(left, y, right, y).arrow(
-            c,
-            c + direction * 6.2 * u,
-            c,
-            c + direction * 4.1 * u,
-            1.7 * u,
-        );
-    }
-    // Leave room between the arrow tips and the two closely spaced rules.
-    Drawing::lines_at(0.82 * g.w, path)
+    let (a, b, c, u, w) = (g.a, g.b, g.c, g.u, g.w);
+    let row = 0.65 * u + w / 2.;
+    // Heavier lines flatten the heads, which keeps every gap open.
+    let (tip, half) = (c - row - w - 0.85 * u, 2.4 * u);
+    let path = Path::new()
+        .open(&[at(c - half, a), at(c, tip), at(c + half, a)])
+        .line(a, c - row, b, c - row)
+        .line(a, c + row, b, c + row)
+        .open(&[at(c - half, b), at(c, g.s - tip), at(c + half, b)]);
+    Drawing::lines(g, path)
 }
+
+/// How far the arrowheads reach, as in the plain sort icon.
+const HEAD: f32 = 2.6;
 
 pub(super) fn sort_rows(g: &Grid) -> Drawing {
-    let (a, b, c, u) = (g.a, g.b, g.c, g.u);
-    let (left, right) = (c - 3.2 * u, c + 3.2 * u);
-    let path = Path::new()
-        .arrow(left, b, left, a, 2.6 * u)
-        .arrow(right, a, right, b, 2.6 * u);
+    let (a, b, head) = (g.a, g.b, HEAD * g.u);
+    let path =
+        Path::new()
+            .arrow(a + head, b, a + head, a, head)
+            .arrow(b - head, a, b - head, b, head);
     Drawing::lines(g, path)
 }
 
+/// The plain sort icon at the full height of the pair above, so choosing an
+/// order leaves its arrow in place.
 fn sorted(g: &Grid, ascending: bool) -> Drawing {
-    let (a, b, c, u) = (g.a, g.b, g.c, g.u);
-    let (tail, tip) = if ascending { (b, a) } else { (a, b) };
-    let head = 2.2 * u;
-    let x = a + head;
-    let mut path = Path::new().arrow(x, tail, x, tip, head);
-    let offset = if ascending { 4. * u } else { -4. * u };
-    let start = 9.5 * u;
-    for (y, end) in [(c - offset, b - 3. * u), (c, b - 1.5 * u), (c + offset, b)] {
-        path = path.line(start, y, end, y);
+    let (a, b, u, w) = (g.a, g.b, g.u, g.w);
+    let (tail, tip, lengths) = if ascending {
+        (b, a, [2.6, 4.2, 5.8])
+    } else {
+        (a, b, [5.8, 4.2, 2.6])
+    };
+    let mut path = Path::new();
+    for (y, length) in [a, g.c, b].into_iter().zip(lengths) {
+        path = path.line(a, y, a + length * u - (w - 2. * u) / 2., y);
     }
-    Drawing::lines(g, path)
+    let x = b - HEAD * u;
+    Drawing::lines(g, path.arrow(x, tail, x, tip, HEAD * u))
 }
 
 pub(super) fn sort_ascending(g: &Grid) -> Drawing {
@@ -94,15 +85,16 @@ pub(super) fn sort_descending(g: &Grid) -> Drawing {
 
 pub(super) fn filter(g: &Grid) -> Drawing {
     let (a, b, c, u) = (g.a, g.b, g.c, g.u);
-    let (left, right) = (c - 1.8 * u, c + 1.8 * u);
-    let (top, neck) = (a + u, c + 0.6 * u);
+    // Rounding draws in the sharp top corners, so they start a little outside.
+    let (left, right, top) = (a - 0.55 * u, b + 0.55 * u, a + 0.55 * u);
+    let (half, neck) = (1.75 * u, c + 0.9 * u);
     let path = Path::new().polygon(&[
-        at(a, top),
-        at(b, top),
-        at(right, neck),
-        at(right, b - 1.4 * u),
-        at(left, b),
-        at(left, neck),
+        round(left, top, u),
+        round(right, top, u),
+        round(c + half, neck, 0.9 * u),
+        round(c + half, b - 1.5 * u, 0.6 * u),
+        round(c - half, b, 0.6 * u),
+        round(c - half, neck, 0.9 * u),
     ]);
     Drawing::lines(g, path)
 }

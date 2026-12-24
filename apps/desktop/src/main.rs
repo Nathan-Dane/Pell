@@ -1,8 +1,9 @@
-mod source;
-
 fn main() {
     let resources = pell_actions::DocumentResources::start().expect("start document disposal");
-    pell_ui::desktop(source::files(), launch_paths(std::env::args_os().skip(1)));
+    pell_ui::desktop(
+        pell_desktop::files(),
+        launch_paths(std::env::args_os().skip(1)),
+    );
     resources.shutdown().expect("drain document disposal");
 }
 

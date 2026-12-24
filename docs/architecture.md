@@ -871,12 +871,10 @@ the complete opening through the edit limit or the first window above it.
 A display fallback, unsafe bytes, excess size and a refused write probe are
 separate facts. Only a complete safe copy reaches the probe.
 
-CSV and TSV remain filename hints. Nonempty text pages include the hint
-beside byte offsets, and raw pages omit it there. Recognition never grants
-write access or changes the document, history or icon.
-
-Desktop registers both extensions as plain hints. With a delimited descriptor,
-Views uses the tabular family's evidence and scanner inside the open job.
+Desktop registers CSV as delimited and TSV as a plain filename hint.
+Both names retain the table icon independently of recognition. For a
+delimited descriptor, Views uses the tabular family's evidence and scanner
+inside the open job. Recognition grants no write access.
 Complete safe input with confident evidence gets a table index before the
 write probe. Inspection keeps the held file generation. Exact promotion
 binds the same index to the session snapshot. Weak evidence keeps Source

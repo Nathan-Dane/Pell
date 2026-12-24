@@ -619,12 +619,39 @@ from the focused checks in the [gallery trail](docs/trails.md#gallery-and-worksp
   moving. Check that available matches remain and that **Restart search**
   restarts the scan.
 
-## Check a format hint
+## Check desktop CSV files
 
-Try reading [the CSV fixture](formats/adapters/csv/fixtures/sample.csv).
-The source should retain the leading zeros and quoted comma. CSV and
-TSV currently provide hints only. See [architecture](docs/architecture.md)
-before extending a format.
+After integrating the desktop changes, open a disposable copy of the
+[CSV fixture](formats/adapters/csv/fixtures/sample.csv) named `rows.CSV`.
+Keep the original for byte comparisons. Repeat with enough rows to scroll,
+including a quoted multiline field, a UTF-8 BOM and mixed line endings.
+
+1. Check **CSV table** in File details and numbered columns with the first
+   record visible as data. Click the cell containing Orø,DK. Choose View
+   Source from the header and check that the selection includes both quotes.
+   Put the caret in 0042 and use More → View Table. Check the selected cell,
+   leading zeros, clean tab and unchanged Undo history.
+2. Move with arrows and Page Down, scroll with the wheel and Tab to the
+   tools. Open a panel with Space and return with Escape. Try the same tools
+   with the pointer and through All actions. Sort and filter, verify that row
+   moves are unavailable and clear both. Check focus, tool names, selection
+   and the full multiline value in the accessibility tree and with a screen
+   reader. Record OS, scale, keyboard, pointer and speech results separately.
+3. Drag a row number and cancel with Escape. Then drop it in another slot.
+   Undo once in Source and redo in Table. Try Alt+Up and Alt+Down. Edit text
+   in Source and undo in Table. Compare bytes before saving, then use Save
+   and check that only the intended record order changed. Try Save As to
+   a fresh path and verify both files. Move again, close the tab, cancel the
+   unsaved prompt, then close without saving and verify the last saved bytes.
+4. Switch to a text tab while a sort or rebuild is pending. Late results
+   must leave its focus, content and history alone. Return to the table and
+   check the current rows and tools. Close and reopen during another request
+   to check that an old result cannot replace the new table.
+5. Open a read-only copy. Check table navigation without row moves, Save or
+   a Source switch. Try a one-column CSV, a tab-separated TSV and the fixture
+   renamed to TXT. Expect Source. Check paged inspection above 131,072 bytes
+   and raw byte inspection for invalid UTF-8 named `.csv`. Compare each file
+   with its original after closing.
 
 ## Check documentation
 

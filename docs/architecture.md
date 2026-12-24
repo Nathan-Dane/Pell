@@ -891,8 +891,14 @@ own result without taking focus. Only Desktop depends on the adapters.
 Views supplies table tool names and icons, applies pane settings and resubmits
 pending sort and filter choices when a setting invalidates the request. These
 operations leave document bytes and history alone. UI scales the scroll offset
-for row height changes and handles panels, focus and hints. The host supplies
-Save and Save As availability. Both stay disabled for pathless gallery samples.
+for row height changes. The [table controls](../crates/ui/src/content/table/controls.rs)
+retain focus, panels, hints and gesture state. Each event and background
+completion borrows the host’s window sessions to check the live pane and use
+its document history. The host supplies Save and Save As availability.
+
+The gallery opens one pathless sample in those sessions. It owns the presets,
+caption layout and disabled file commands. Moving rows changes the sample
+without enabling source input, file operations or close prompts.
 
 Use one adapter package per format and group equivalent extensions together.
 Start from CSV or TSV. Supply Cargo.toml, format.toml, README.md, src/lib.rs,

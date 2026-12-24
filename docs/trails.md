@@ -572,7 +572,8 @@ The gallery isolates controls from real files. Its synthetic workflows let
 you test states such as replacement confirmation without risking a document.
 
 - Follow [table samples](../crates/views/src/presentation/gallery/table.rs)
-  through the [gallery pane](../crates/ui/src/gallery/table.rs) to
+  through the [gallery layout](../crates/ui/src/gallery/table.rs) and
+  [table controls](../crates/ui/src/content/table/controls.rs) to
   [native measurement](../crates/ui/src/content/table.rs) and
   [visible cells](../crates/ui/src/content/table/paint.rs).
   [Table layout](../crates/design/src/table.rs) owns fit, scrolling and pin limits.
@@ -587,22 +588,23 @@ you test states such as replacement confirmation without risking a document.
   [gallery host](../crates/ui/src/gallery/table.rs) supplies file command availability.
   Undo and
   Redo follow the history controls from [the presenter](../crates/views/src/presentation.rs).
-  [Gallery interaction](../crates/ui/src/gallery/table/interaction.rs)
+  [Table interaction](../crates/ui/src/content/table/controls/interaction.rs)
   routes focus and delivers background sort and filter results to the pane.
-  [Gutter presses and drops](../crates/ui/src/gallery/table/pointer.rs)
+  [Gutter presses and drops](../crates/ui/src/content/table/controls/pointer.rs)
   use [row drag geometry](../crates/design/src/table/drag.rs) and share the
   keyboard move guard through delivery. [Visible row motion](../crates/ui/src/content/table/motion.rs)
   samples [transitions](../crates/design/src/table/motion.rs) independently
   of elapsed edge scrolling. Check a drop after the source leaves the viewport,
   cancellation and an overlapping keyboard command before delivery.
-  [Keyboard moves and history](../crates/ui/src/gallery/table/history.rs)
-  use the painted selection and intents with the pathless sample session.
+  [Keyboard moves and history](../crates/ui/src/content/table/controls/history.rs)
+  check painted selections and intents against the current window session.
   Follow [move validation](../crates/views/src/window/table_move.rs) and
   [index delivery](../crates/views/src/surface/table/lifetime.rs). Check
   that Undo during a pending move retries a busy rebuild on slot release,
   a dropped reply cannot restore old rows and filtering uses the new index.
   Run `cargo test --locked -p pell-ui --lib content::table` and
-  `cargo test --locked -p pell-ui --lib gallery::table`.
+  `cargo test --locked -p pell-ui --lib gallery::table`. Check the single sample
+  and disabled file commands before a move, after delivery and after Undo.
 - Follow [gallery startup](../apps/gallery/src/main.rs) to
   [portable examples](../crates/views/src/presentation/gallery.rs) and
   [native controls](../crates/ui/src/gallery.rs). Check

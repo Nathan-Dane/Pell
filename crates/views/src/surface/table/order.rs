@@ -151,6 +151,7 @@ impl<S: DerefMut<Target = TablePane>> GridState<'_, S> {
         self.invalidate_frame();
         self.state.order_cleared = false;
         self.state.projection = reply.projection;
+        self.state.reveal = true;
         self.reconcile_selection();
         Ok(())
     }

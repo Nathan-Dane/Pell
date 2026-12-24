@@ -210,6 +210,7 @@ impl Table {
             self.cancel_order();
             self.cancel_move();
             self.state.projection = None;
+            self.state.reveal = false;
             self.state.empty_column = None;
             self.state.order_cleared = false;
             if self.dialect != dialect {
@@ -228,6 +229,7 @@ impl Table {
     }
 
     pub(crate) fn cancel(&mut self) {
+        self.state.reveal = false;
         self.cancel_order();
         self.cancel_move();
         self.current = None;

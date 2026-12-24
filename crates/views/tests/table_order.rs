@@ -235,6 +235,7 @@ fn inspection() -> WindowSessions {
         presentation::files::{CheckedFiles, Files},
         surface::Builtin,
     };
+    use std::io::Write;
     const TYPES: &[Builtin] = &[Builtin::Delimited(&Delimited {
         format: Format {
             id: "csv",
@@ -248,7 +249,10 @@ fn inspection() -> WindowSessions {
         .canonicalize()
         .expect("folder")
         .join(format!("pell-order-{}.csv", std::process::id()));
-    std::fs::write(&path, "aa,z\nbb,y\ncc,x\n").expect("fixture");
+    std::fs::File::create_new(&path)
+        .expect("exclusive fixture")
+        .write_all(b"aa,z\nbb,y\ncc,x\n")
+        .expect("fixture");
     let mut files = Files::native(TYPES);
     files.checked = CheckedFiles::Fixture(Fixture {
         same_destination: |_, _| unreachable!(),
@@ -305,6 +309,8 @@ fn returning_before_or_after_delivery_restores_both_choices_in_either_owner() {
                 assert!(sessions.activate(table));
             }
             let mut grid = sessions.active_table_mut().expect("returned");
+            assert!(grid.take_reveal());
+            assert!(!grid.take_reveal());
             assert_eq!(grid.order(), Some(&requested()));
             assert_eq!(grid.display_rows(), 0);
             let reset = grid.start_order(Order::default()).expect("reset");
@@ -318,6 +324,7 @@ fn returning_before_or_after_delivery_restores_both_choices_in_either_owner() {
                 .run(|| false)
                 .expect("ready");
             grid.accept_order(clear).expect("current");
+            assert!(grid.take_reveal());
         }
     }
 }
@@ -395,6 +402,7 @@ fn rapid_replacements_share_one_runner_across_tab_switches() {
         assert!(grid.queue_order(work).is_none());
     }
     assert_eq!(sessions.deliver_order(late), Accepted::Dropped);
+    assert!(!sessions.active_table_mut().expect("grid").take_reveal());
     let reply = runner.run().expect("latest");
     assert_eq!(sessions.deliver_order(reply), Accepted::Visible);
     let grid = sessions.active_table_mut().expect("grid");

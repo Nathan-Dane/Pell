@@ -209,6 +209,7 @@ pub struct TablePane {
     compact: bool,
     requested_pins: usize,
     cursor: GridCursor,
+    reveal: bool,
     // Absolute directed endpoints for this selection, or the baseline
     // while Source is displayed before a rebuild.
     source: Option<(u64, u64)>,
@@ -396,6 +397,11 @@ impl<S: DerefMut<Target = TablePane>> GridState<'_, S> {
         self.state.set_selected(selected);
     }
 
+    /// Consume a layout change once the pane can show its selection.
+    pub fn take_reveal(&mut self) -> bool {
+        std::mem::take(&mut self.state.reveal)
+    }
+
     /// Drag autoscroll changes only the viewport.
     pub fn set_position(&mut self, position: Position) {
         self.state.cursor.position = position;
@@ -418,6 +424,7 @@ impl<S: DerefMut<Target = TablePane>> GridState<'_, S> {
     pub fn set_header(&mut self, header: bool) {
         if self.state.header != header {
             self.state.header = header;
+            self.state.reveal = true;
             self.invalidate_frame();
             if self.state.projection.is_some() {
                 self.reconcile_selection();

@@ -41,7 +41,6 @@ pub(crate) struct Scene {
     index: pell_views::surface::table::IndexKey,
     renderer: Renderer,
     choices: Choices,
-    reveal: bool,
     open: Option<TableTool>,
     choosing: bool,
     scroll: ScrollHandle,
@@ -143,7 +142,6 @@ impl Scene {
         focus.push((Target::Input, input.read(cx).focus().clone()));
         Some(Self {
             choices,
-            reveal: false,
             open: None,
             choosing: false,
             scroll: ScrollHandle::new(),
@@ -291,6 +289,7 @@ impl Host {
             |p| p.layout.usable,
         );
         let previous_pins = scene.renderer.pins().0;
+        let reveal = !passive && self.rebuild.take_reveal(&mut live);
         let table = scene.renderer.render(
             &mut live,
             Area {
@@ -301,7 +300,7 @@ impl Host {
                 passive,
                 movable,
             },
-            !passive && std::mem::take(&mut scene.reveal),
+            reveal,
             !passive && self.grid_focus.is_focused(window),
             p,
             window,

@@ -33,9 +33,6 @@ fn run(grid: &mut GridState<'_, &mut TablePane>, work: OrderWork, cx: &mut Conte
         if let Ok(reply) = job.await {
             let _ = host.update(cx, |host, cx| {
                 if host.sessions.deliver_order(reply) == Accepted::Visible {
-                    if let Some(scene) = &mut host.table {
-                        scene.reveal = true;
-                    }
                     cx.notify();
                 }
             });
@@ -187,7 +184,6 @@ impl Scene {
                     self.open = None;
                     self.choosing = false;
                 }
-                self.reveal |= key == Target::Tool(Header);
                 if let Some(mut grid) = grid(sessions)
                     && let Ok(Some(work)) = change(&mut grid, &mut self.choices, key)
                 {

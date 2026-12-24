@@ -102,7 +102,8 @@ pub(super) fn command(key: &Keystroke) -> Option<Command> {
 // repeats out until delivery, even after the worker releases its slot.
 #[derive(Default)]
 pub(super) struct MoveGuard {
-    pending: bool,
+    pub(super) pending: bool,
+    pub(super) held: Option<pointer::Held>,
 }
 
 impl MoveGuard {
@@ -112,7 +113,7 @@ impl MoveGuard {
         sessions: &mut WindowSessions,
         down: bool,
     ) -> Option<TableMoveWork> {
-        if self.pending {
+        if self.pending || self.held.is_some() {
             return None;
         }
         let work = frame.start(sessions, down)?;
@@ -156,9 +157,11 @@ impl Rebuild {
 }
 
 impl Host {
-    pub(crate) fn cancel_table_move(&mut self) {
+    pub(crate) fn cancel_table_move(&mut self, cx: &mut Context<Self>) {
         if let Some(scene) = &mut self.table {
-            scene.sessions.cancel_table_move();
+            scene.moves.cancel(&mut scene.sessions);
+            scene.motion.reset();
+            cx.notify();
         }
     }
 
@@ -177,9 +180,15 @@ impl Host {
             return;
         }
         match command {
-            Command::Cancel => scene.sessions.cancel_table_move(),
+            Command::Cancel => {
+                scene.moves.cancel(&mut scene.sessions);
+                scene.motion.land(false);
+                cx.notify();
+            }
             Command::History(tool) => {
                 if frame.activate(&mut scene.sessions, tool) {
+                    scene.moves.held = None;
+                    scene.motion.reset();
                     window.focus(&self.focus, cx);
                     scene.changed(window, cx);
                 }
@@ -188,24 +197,36 @@ impl Host {
                 let Some(work) = scene.moves.start(frame, &mut scene.sessions, down) else {
                     return;
                 };
-                let job = cx.background_spawn(async move { work.run(|| false) });
-                cx.spawn_in(window, async move |host, cx| {
-                    let result = job.await;
-                    let _ = host.update_in(cx, |host, window, cx| {
-                        if !window.is_window_active() || !host.focus.is_focused(window) {
-                            host.cancel_table_move();
-                        }
-                        let Some(scene) = &mut host.table else { return };
-                        if scene.moves.finish(&mut scene.sessions, result.ok()) {
-                            scene.changed(window, cx);
-                        } else {
-                            scene.pump(window, cx);
-                        }
-                    });
-                })
-                .detach();
+                self.run_table_move(work, window, cx);
             }
         }
+    }
+
+    pub(super) fn run_table_move(
+        &mut self,
+        work: TableMoveWork,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let job = cx.background_spawn(async move { work.run(|| false) });
+        cx.spawn_in(window, async move |host, cx| {
+            let result = job.await;
+            let _ = host.update_in(cx, |host, window, cx| {
+                if !window.is_window_active() || !host.focus.is_focused(window) {
+                    host.cancel_table_move(cx);
+                }
+                let Some(scene) = &mut host.table else { return };
+                let moved = scene.moves.finish(&mut scene.sessions, result.ok());
+                scene.motion.land(moved);
+                cx.notify();
+                if moved {
+                    scene.changed(window, cx);
+                } else {
+                    scene.pump(window, cx);
+                }
+            });
+        })
+        .detach();
     }
 }
 
@@ -214,8 +235,7 @@ impl Scene {
         self.renderer = Renderer::default();
         self.open = None;
         self.choosing = false;
-        self.delay = None;
-        self.hint = None;
+        self.clear_hint();
         self.input.update(cx, |field, cx| field.retire(window, cx));
         self.rebuild.waiting = true;
         self.pump(window, cx);
@@ -255,6 +275,9 @@ impl Scene {
 mod tests {
     use super::*;
 
+    // These cases reserve real work slots. Only two exist process-wide.
+    static WORK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn frame(sessions: &mut WindowSessions) -> Frame {
         let view = presentation(sessions).expect("sample");
         Frame::new(&grid(sessions).expect("visible"), &view)
@@ -269,6 +292,7 @@ mod tests {
 
     #[test]
     fn move_history_and_filter_use_the_rebuilt_pane() {
+        let _slot = WORK.lock().expect("table work");
         let mut s = sample(TablePreset {
             header: true,
             pin: true,
@@ -361,6 +385,7 @@ mod tests {
 
     #[test]
     fn stale_selection_settings_and_cancel_block_delivery() {
+        let _slot = WORK.lock().expect("table work");
         let mut s = sample(TablePreset {
             header: true,
             ..Default::default()
@@ -404,6 +429,117 @@ mod tests {
                 "Rosemary,Steel,1\nOregano,Stone,4"
             )
         );
+    }
+
+    fn press(
+        moves: &mut MoveGuard,
+        s: &mut WindowSessions,
+        renderer: &Renderer,
+        y: f32,
+    ) -> Option<usize> {
+        let live = grid(s)?;
+        let key = live.surface_key();
+        let layout = renderer.hit_layout(&live, key)?;
+        moves.press(s, key, &layout, 53., y)
+    }
+
+    #[test]
+    fn drag_both_ways_consumes_one_release_and_one_undo() {
+        let _slot = WORK.lock().expect("table work");
+        for (start, end) in [(72., 104.), (104., 72.)] {
+            let mut s = sample(TablePreset::default());
+            let original = text(&s);
+            let mut moves = MoveGuard::default();
+            let renderer =
+                crate::content::table::scrolling_renderer(&grid(&mut s).expect("sample"));
+            assert!(press(&mut moves, &mut s, &renderer, start).is_some());
+            assert!(moves.start(frame(&mut s), &mut s, true).is_none());
+            let held = moves.held.as_mut().expect("held");
+            held.y = (start + end) / 2.;
+            let mut motion = Motion::default();
+            held.update(&renderer, &mut s, &mut motion, std::time::Duration::ZERO)
+                .expect("drag");
+            assert!(motion.preview.is_some());
+            let work = moves
+                .release(&mut s, &renderer, &mut motion, end, true)
+                .expect("drop");
+            assert!(
+                moves
+                    .release(&mut s, &renderer, &mut motion, end, true)
+                    .is_none()
+            );
+            assert_eq!(
+                motion.preview.expect("release").movement.to,
+                if end > start { 2 } else { 1 }
+            );
+            let reply = work.run(|| false).expect("plan");
+            assert!(moves.start(frame(&mut s), &mut s, true).is_none());
+            assert!(moves.finish(&mut s, Some(reply)));
+            assert_eq!(
+                text(&s),
+                original.replace("Basil,Clay,8\nMint,Stone,3", "Mint,Stone,3\nBasil,Clay,8")
+            );
+            let mut rebuild = Rebuild { waiting: true };
+            let reply = rebuild.next(&mut s).expect("rebuild").execute();
+            rebuild.deliver(&mut s, reply).expect("visible");
+            assert!(frame(&mut s).activate(&mut s, Undo));
+            assert_eq!(text(&s), original);
+            rebuild.waiting = true;
+            let reply = rebuild.next(&mut s).expect("rebuild").execute();
+            rebuild.deliver(&mut s, reply).expect("visible");
+            assert!(frame(&mut s).undo.is_none());
+        }
+    }
+
+    #[test]
+    fn stale_locked_cancelled_and_overlapping_presses_cannot_edit() {
+        let _slot = WORK.lock().expect("table work");
+        let mut s = sample(TablePreset::default());
+        let original = text(&s);
+        let mut moves = MoveGuard::default();
+        let renderer = crate::content::table::scrolling_renderer(&grid(&mut s).expect("sample"));
+        let work = moves.start(frame(&mut s), &mut s, true).expect("keyboard");
+        let reply = work.run(|| false).expect("ready");
+        assert!(press(&mut moves, &mut s, &renderer, 72.).is_none());
+        moves.cancel(&mut s);
+        assert!(!moves.finish(&mut s, Some(reply)));
+        let mut motion = Motion::default();
+        for (end, inside) in [(72., true), (104., false)] {
+            assert_eq!(press(&mut moves, &mut s, &renderer, 72.), Some(1));
+            let held = moves.held.as_mut().expect("held");
+            held.y = 104.;
+            held.update(&renderer, &mut s, &mut motion, std::time::Duration::ZERO)
+                .expect("drag");
+            assert!(
+                moves
+                    .release(&mut s, &renderer, &mut motion, end, inside)
+                    .is_none()
+            );
+        }
+        assert!(press(&mut moves, &mut s, &renderer, 72.).is_some());
+        moves.cancel(&mut s);
+        assert!(
+            moves
+                .release(&mut s, &renderer, &mut motion, 104., true)
+                .is_none()
+        );
+        let mut live = grid(&mut s).expect("sample");
+        let key = live.surface_key();
+        assert!(renderer.scroll(&mut live, key, 0., 32.));
+        assert!(press(&mut moves, &mut s, &renderer, 72.).is_none());
+        let mut live = grid(&mut s).expect("sample");
+        let mut choices = Choices::new(&live);
+        choices.contains = "a".into();
+        let work = choices.submit(&mut live).expect("filter");
+        let pending = crate::content::table::scrolling_renderer(&live);
+        assert!(press(&mut moves, &mut s, &pending, 72.).is_none());
+        let mut live = grid(&mut s).expect("sample");
+        live.accept_order(work.run(|| false).expect("plan"))
+            .expect("filter");
+        let locked = crate::content::table::scrolling_renderer(&live);
+        assert!(press(&mut moves, &mut s, &locked, 72.).is_none());
+        assert_eq!(text(&s), original);
+        assert!(frame(&mut s).undo.is_none());
     }
 
     #[test]

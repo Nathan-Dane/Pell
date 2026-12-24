@@ -1,3 +1,4 @@
+use super::motion::{Drawing, Row};
 use super::{Cells, GridState, Layout, Palette, TableError, Viewport};
 use gpui::{
     Div, FontWeight, Role, Stateful, div, linear_color_stop, linear_gradient, prelude::*, px, rgb,
@@ -23,6 +24,10 @@ pub(super) fn clips(layout: &Layout<'_>, width: f32) -> [Range<f32>; 2] {
 struct Selection {
     cell: Option<super::DisplayCell>,
     focused: bool,
+    top: f32,
+    lifted: bool,
+    hot: bool,
+    parting: bool,
 }
 
 pub(super) fn rows(
@@ -31,41 +36,89 @@ pub(super) fn rows(
     view: Viewport,
     focused: bool,
     p: Palette,
+    drawing: &Drawing,
 ) -> Result<Div, TableError> {
     let selection = Selection {
         cell: super::selected(grid),
         focused,
+        top: layout.heading().start,
+        lifted: false,
+        hot: false,
+        parting: drawing.lift.is_some(),
     };
     let mut plane = div().absolute().inset_0();
     let mut body = rect(0.0..view.width, layout.body_top()..view.height).overflow_hidden();
+    let zoom = layout.zoom();
+    let height = layout.row_height();
+    let edge = layout.gutter().end;
     let [pinned, moving] = layout.columns();
     // Split very large viewports into complete windows instead of silently
     // accepting a narrowed right edge. Never decode the hidden middle.
     let batch = MAX_CELLS / pinned.len().max(moving.len()).max(1);
     let mut visible = layout.rows();
-    let mut heading = true;
-    while heading || !visible.is_empty() {
-        let records = if heading {
-            0..usize::from(view.header)
-        } else {
-            let start = visible.start;
-            visible.start = visible.end.min(start + batch);
-            start..visible.start
-        };
-        let request = |columns: Range<usize>| {
+    let request = |records: Range<usize>| {
+        let read = |columns: Range<usize>| {
             let data = grid.visible(grid.surface_key(), records.clone(), columns.clone())?;
             if data.columns != columns || (!columns.is_empty() && data.records != records) {
                 return Err(TableError::Incomplete);
             }
             Ok(data)
         };
-        let windows = [request(pinned.clone())?, request(moving.clone())?];
-        if heading {
-            plane = plane.child(row(layout, view, &windows, None, selection, p));
-            heading = false;
-        } else {
-            for index in records {
-                body = body.child(row(layout, view, &windows, Some(index), selection, p));
+        Ok::<_, TableError>([read(pinned.clone())?, read(moving.clone())?])
+    };
+    let heading = request(0..usize::from(view.header))?;
+    plane = plane.child(row(layout, view, &heading, None, selection, p));
+    let right = moving
+        .clone()
+        .last()
+        .or_else(|| pinned.clone().last())
+        .and_then(|i| layout.column(i))
+        .map_or(edge, |span| span.end);
+    let end = if layout.is_fitted() {
+        right
+    } else {
+        view.width - 10.
+    };
+    if let Some(top) = drawing.slot {
+        let y = top - layout.body_top();
+        body = body.child(
+            rect(heading_start(layout)..end, y..y + height - 1.)
+                .rounded(px(8. * zoom))
+                .bg(rgb(p.hover)),
+        );
+    }
+    while !visible.is_empty() {
+        let start = visible.start;
+        visible.start = visible.end.min(start + batch);
+        let windows = request(start..visible.start)?;
+        for index in start..visible.start {
+            let state = &drawing.rows[index - layout.rows().start];
+            let y = layout.row(index).expect("visible row").start - layout.body_top();
+            let selected = selection.cell.is_some_and(|cell| cell.row == index);
+            if !selection.parting && (selected || state.hot) {
+                let radius = px(8. * zoom);
+                body = body.child(
+                    rect(heading_start(layout)..right, y..y + height - 1.)
+                        .rounded_tl(radius)
+                        .rounded_bl(radius)
+                        .when(layout.is_fitted(), |band| band.rounded(radius))
+                        .bg(rgb(p.hover)),
+                );
+            }
+            body = body.child(gutter(
+                layout,
+                index,
+                state,
+                selected && !selection.parting,
+                p,
+            ));
+            if drawing.lift.is_none_or(|(source, _, _)| source != index) {
+                let line = Selection {
+                    top: y + state.offset,
+                    hot: state.hot,
+                    ..selection
+                };
+                body = body.child(row(layout, view, &windows, Some(index), line, p));
             }
         }
     }
@@ -83,7 +136,78 @@ pub(super) fn rows(
         let edge = layout.boundary();
         plane = plane.child(rect(edge - 1.0..edge, layout.heading().start..bottom).bg(rgb(p.line)));
     }
+    if let Some((source, place, top)) = drawing.lift {
+        // The source may have scrolled out of the visible window.
+        let windows = request(source..source + 1)?;
+        let left = (heading_start(layout) - 6. * zoom).max(0.);
+        let line = Selection {
+            top: 0.,
+            lifted: true,
+            ..selection
+        };
+        let mut slab = rect(left..end, top..top + height - 1.)
+            .rounded(px(10. * zoom))
+            .overflow_hidden()
+            .bg(rgb(p.card))
+            .shadow_md()
+            .child(
+                rect(-left..view.width - left, 0.0..height)
+                    .child(row(layout, view, &windows, Some(source), line, p))
+                    .child(
+                        rect(layout.gutter().start..edge - 12. * zoom, 0.0..height)
+                            .text_right()
+                            .line_height(px(height - 1.))
+                            .text_size(px(11. * zoom))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(p.accent))
+                            .child((place + 1).to_string()),
+                    ),
+            );
+        if !pinned.is_empty() {
+            let x = layout.boundary() - left;
+            slab = slab.child(rect(x - 1.0..x, 0.0..height).bg(rgb(p.line)));
+        }
+        plane = plane.child(slab).cursor(gpui::CursorStyle::ClosedHand);
+    }
     Ok(plane)
+}
+
+fn gutter(layout: &Layout<'_>, index: usize, state: &Row, selected: bool, p: Palette) -> Div {
+    let zoom = layout.zoom();
+    let height = layout.row_height();
+    let y = layout.row(index).expect("visible row").start - layout.body_top();
+    let span = layout.gutter();
+    let width = span.end - span.start;
+    let mut strip = rect(span, y..y + height)
+        .overflow_hidden()
+        .when(state.movable, |el| el.cursor(gpui::CursorStyle::OpenHand))
+        .child(
+            rect(0.0..width - 12. * zoom, 0.0..height)
+                .text_right()
+                .line_height(px(height - 1.))
+                .text_color(
+                    rgb(if selected { p.accent } else { p.quiet }).opacity(state.opacity.number),
+                )
+                .text_size(px(11. * zoom))
+                .font_weight(if selected {
+                    FontWeight::BOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .child((index + 1).to_string()),
+        );
+    if state.opacity.grip > 0. {
+        for dot in 0..6 {
+            let x = width - (19. - (dot % 2) as f32 * 4.) * zoom;
+            let y = height / 2. + ((dot / 2) as f32 * 4. - 5.) * zoom;
+            strip = strip.child(
+                rect(x..x + 2. * zoom, y..y + 2. * zoom)
+                    .rounded_full()
+                    .bg(rgb(p.quiet).opacity(state.opacity.grip)),
+            );
+        }
+    }
+    strip
 }
 
 fn row(
@@ -96,13 +220,12 @@ fn row(
 ) -> Stateful<Div> {
     let zoom = layout.zoom();
     let gutter = layout.gutter();
-    let y = if let Some(i) = index {
-        let span = layout.row(i).expect("visible row");
-        span.start - layout.body_top()..span.end - layout.body_top()
+    let height = if index.is_some() {
+        layout.row_height()
     } else {
-        layout.heading()
+        layout.heading().end - layout.heading().start
     };
-    let height = y.end - y.start;
+    let y = selection.top..selection.top + height;
     let number = index.map_or(0, |i| i + usize::from(!view.header));
     let right = windows
         .iter()
@@ -112,36 +235,13 @@ fn row(
         .map_or(gutter.end, |span| span.end);
     let record_row = index.or(view.header.then_some(0));
     let active = selection.cell.filter(|cell| Some(cell.row) == record_row);
-    let highlighted = index.is_some() && active.is_some();
+    let highlighted = index.is_some() && !selection.parting && (active.is_some() || selection.hot);
     let mut line = rect(0.0..view.width, y)
         .id(("row", number))
         .role(Role::Row)
         .aria_row_index(number)
         .overflow_hidden()
         .line_height(px(height - 1.));
-    if let Some(i) = index {
-        if highlighted {
-            let radius = px(8. * zoom);
-            line = line.child(
-                rect(heading_start(layout)..right, 0.0..height - 1.)
-                    .rounded_tl(radius)
-                    .rounded_bl(radius)
-                    .when(layout.is_fitted(), |band| band.rounded(radius))
-                    .bg(rgb(p.hover)),
-            );
-        }
-        line = line.child(
-            rect(gutter.start..gutter.end - 12. * zoom, 0.0..height)
-                .text_right()
-                .text_color(rgb(p.quiet))
-                .text_size(px(11. * zoom))
-                .font_weight(FontWeight::MEDIUM)
-                .when(highlighted, |el| {
-                    el.text_color(rgb(p.accent)).font_weight(FontWeight::BOLD)
-                })
-                .child((i + 1).to_string()),
-        );
-    }
     for (data, clip) in windows.iter().zip(clips(layout, view.width)) {
         if data.columns.is_empty() {
             continue;
@@ -151,7 +251,7 @@ fn row(
             let x = layout.column(col).expect("visible column");
             let span = x.start - clip.start..x.end - clip.start;
             let selected = active.is_some_and(|cell| cell.column == col);
-            if selected {
+            if selected && !selection.parting {
                 let (stroke, color) = if selection.focused {
                     (2., p.focus)
                 } else {
@@ -216,7 +316,13 @@ fn row(
     );
     // The moving rule fades with the text. The fixed band ends at the fade origin.
     if let Some(fade) = layout.fade() {
-        let paper = rgb(if highlighted { p.hover } else { p.paper });
+        let paper = rgb(if selection.lifted {
+            p.card
+        } else if highlighted {
+            p.hover
+        } else {
+            p.paper
+        });
         line = line.child(rect(fade, 0.0..height).bg(linear_gradient(
             90.,
             linear_color_stop(paper, 0.),

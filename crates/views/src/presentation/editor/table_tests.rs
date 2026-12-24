@@ -6,12 +6,12 @@ use crate::{
     },
     surface::{
         Builtin,
-        table::{Accepted, TABLE_JOB_TEST, TableWork},
+        table::{Accepted, Direction, Order, Position, TABLE_JOB_TEST, TableError, TableWork},
     },
     window::{Screen, WindowSessions},
 };
 use pell_actions::{
-    Edit,
+    Edit, OpenId,
     files::{Fixture, Script},
 };
 use pell_format_core::Format;
@@ -142,4 +142,185 @@ fn table_rebuilds_follow_history_and_live_tabs_without_reading_again() {
     assert_eq!(window.deliver_table(pending.execute()), Accepted::Dropped);
     assert_eq!(window.active_id(), Some(other));
     assert_eq!(script.requests(), opening);
+}
+
+fn sorted() -> Order {
+    Order {
+        sort: Some((0, Direction::Ascending)),
+        filter: None,
+    }
+}
+
+#[test]
+fn live_grid_retains_position_selection_and_move_locks_across_frames() {
+    let (Screen::Example(mut p), _) = opened() else {
+        panic!("editor")
+    };
+    let id = OpenId::new();
+    let first = p.surface_key(id).expect("frame");
+    let position = Position {
+        record: 1,
+        offset: 2.5,
+        x: 16.0,
+    };
+    let mut grid = p.table_mut(id).expect("live");
+    let index = grid.index_key();
+    grid.selected = Some((1, 1));
+    grid.position = position;
+    grid.set_compact(true);
+    let compact = grid.surface_key();
+    grid.set_requested_pins(1);
+    let pinned = grid.surface_key();
+    assert_ne!(compact, pinned);
+    assert_ne!(first, compact);
+    let work = grid.start_order(sorted()).expect("sort");
+    let grid = p.table(id).expect("redraw");
+    assert_eq!(grid.surface_key(), pinned);
+    assert!(grid.order_pending() && grid.moves_locked());
+    assert!(grid.order().is_none());
+    assert!(grid.compact());
+    assert_eq!(grid.requested_pins(), 1);
+    assert_eq!(grid.position, position);
+    assert_eq!(grid.selected, Some((1, 1)));
+    let reply = work.run(|| false).expect("reply");
+    p.table_mut(id)
+        .expect("live")
+        .accept_order(reply)
+        .expect("delivery");
+    let grid = p.table(id).expect("redraw");
+    assert_eq!(grid.index_key(), index);
+    assert!(grid.moves_locked() && !grid.order_pending());
+    assert_eq!(grid.order(), Some(&sorted()));
+    assert_eq!(grid.file_record(0), Some(1));
+    assert_eq!(grid.selected, Some((1, 1)));
+    assert!(matches!(
+        grid.visible(pinned, 0..1, 0..1),
+        Err(TableError::Stale)
+    ));
+    let mut grid = p.table_mut(id).expect("live");
+    let clear = grid.start_order(Order::default()).expect("clear");
+    grid.cancel_order();
+    assert!(matches!(clear.run(|| false), Err(TableError::Stale)));
+    assert!(p.table(id).expect("redraw").moves_locked());
+    assert!(!p.file_identity().expect("file").modified);
+    assert_eq!(p.draft().expect("draft").text(), TEXT);
+}
+
+#[test]
+fn inspection_preserves_empty_column_and_header_across_redraws() {
+    let script = Script::new(TEXT.len() as u64, |_, _| Ok(TEXT.as_bytes().to_vec()));
+    let mut pane = Inspection::scripted(script)
+        .with_path("sample.csv".into())
+        .with_formats(TYPES);
+    let read = pane.take_read().expect("read");
+    assert!(pane.deliver(read.execute()));
+    let id = OpenId::new();
+    let first = pane.surface_key(id).expect("initial");
+    let mut grid = pane.table_mut(id).expect("table");
+    grid.selected = Some((1, 1));
+    grid.set_header(true);
+    let reply = grid
+        .start_order(Order {
+            sort: None,
+            filter: Some((0, "missing".into())),
+        })
+        .expect("filter")
+        .run(|| false)
+        .expect("reply");
+    assert!(pane.table(id).expect("pending").moves_locked());
+    pane.table_mut(id)
+        .expect("live")
+        .accept_order(reply)
+        .expect("current");
+    let grid = pane.table(id).expect("header only");
+    assert!(grid.header());
+    assert_eq!(grid.selected, Some((0, 1)));
+    assert_eq!(grid.display_rows(), 1);
+    pane.table_mut(id).expect("live").set_header(false);
+    let grid = pane.table(id).expect("empty");
+    assert_eq!(grid.selected, None);
+    assert_eq!(grid.display_rows(), 0);
+    assert!(grid.moves_locked());
+    assert_ne!(grid.surface_key(), first);
+    let clear = pane
+        .table_mut(id)
+        .expect("live")
+        .start_order(Order::default())
+        .expect("clear")
+        .run(|| false)
+        .expect("reply");
+    pane.table_mut(id)
+        .expect("live")
+        .accept_order(clear)
+        .expect("current");
+    let grid = pane.table(id).expect("restored");
+    assert_eq!(grid.selected, Some((0, 1)));
+    assert!(!grid.moves_locked());
+}
+
+#[test]
+fn returning_to_the_same_settings_rejects_late_and_foreign_orders() {
+    let (Screen::Example(mut a), _) = opened() else {
+        panic!("editor")
+    };
+    let (Screen::Example(mut b), _) = opened() else {
+        panic!("editor")
+    };
+    let id = OpenId::new();
+    let mut grid = a.table_mut(id).expect("first");
+    let first = grid.surface_key();
+    let late = grid
+        .start_order(sorted())
+        .expect("old")
+        .run(|| false)
+        .expect("reply");
+    grid.set_compact(true);
+    grid.set_compact(false);
+    let returned = grid.surface_key();
+    assert_ne!(first, returned);
+    let Model::Editor(e) = &mut a.0 else {
+        unreachable!()
+    };
+    // Source zoom advances this counter independently of table settings.
+    e.pane.settings += 1;
+    let zoomed = a.surface_key(id).expect("zoom");
+    assert_ne!(returned, zoomed);
+    let mut grid = a.table_mut(id).expect("first");
+    grid.set_header(true);
+    assert_ne!(grid.surface_key(), zoomed);
+    let replaced = grid
+        .start_order(sorted())
+        .expect("same key")
+        .run(|| false)
+        .expect("reply");
+    grid.start_order(Order::default())
+        .expect("intervening clear");
+    let current = grid.start_order(sorted()).expect("current");
+    let mut other = b.table_mut(id).expect("second");
+    assert!(!other.header() && !other.moves_locked());
+    let foreign = other
+        .start_order(sorted())
+        .expect("foreign")
+        .run(|| false)
+        .expect("reply");
+    for stale in [late, foreign, replaced] {
+        let mut grid = a.table_mut(id).expect("first");
+        assert_eq!(grid.accept_order(stale), Err(TableError::Stale));
+        assert!(grid.order_pending() && grid.moves_locked());
+    }
+    a.table_mut(id)
+        .expect("first")
+        .accept_order(current.run(|| false).expect("reply"))
+        .expect("current");
+    assert!(b.table(id).expect("second").order().is_none());
+}
+
+#[test]
+fn stopped_tables_lock_moves_without_an_order() {
+    let grid = crate::presentation::gallery_table::synthetic(
+        b"a\n\"unfinished",
+        crate::presentation::gallery_table::COMMA,
+    )
+    .expect("partial");
+    assert!(grid.moves_locked());
 }

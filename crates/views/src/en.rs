@@ -234,6 +234,10 @@ pub(super) mod facts {
         format!("{} by extension only", id.to_ascii_uppercase())
     }
 
+    pub fn table_format(id: &str) -> String {
+        format!("{} table", id.to_ascii_uppercase())
+    }
+
     pub fn text_format(hint: Option<&str>) -> String {
         const TEXT: &str = "Plain text";
         match hint {

@@ -4,32 +4,43 @@ use super::{
     path::{Path, at, round},
 };
 
-/// The frame and rule of the table icon, with the first row or column left whole
-/// and the rest divided in two.
-fn led(g: &Grid, columns: bool) -> Drawing {
-    let (a, b, c, r) = (g.a, g.b, g.c, g.r);
-    let rule = 1. + 1.5 * g.w + 2.5 * g.u;
-    let (low, high) = (g.a + 0.3 * g.w, g.b - 0.3 * g.w);
-    let frame = Path::new().polygon(&[
-        round(a, a, r),
-        round(b, a, r),
-        round(b, b, r),
-        round(a, b, r),
+/// Wind the two open cells against the frame, leaving the first band solid.
+fn bands(g: &Grid, columns: bool) -> Drawing {
+    let (u, w) = (g.u, g.w);
+    let (left, top) = (u, 1.6 * u);
+    let (right, bottom) = (g.s - left, g.s - top);
+    let r = w / 2.;
+    let mut path = Path::new().polygon(&[
+        round(left, top, r),
+        round(right, top, r),
+        round(right, bottom, r),
+        round(left, bottom, r),
     ]);
-    let path = if columns {
-        frame.line(rule, low, rule, high).line(rule, c, high, c)
+    let (start, end) = if columns {
+        (left, right)
     } else {
-        frame.line(low, rule, high, rule).line(c, rule, c, high)
+        (top, bottom)
     };
-    Drawing::lines(g, path)
+    let step = (end - start - w) / 3.;
+    for i in [1., 2.] {
+        let low = start + i * step + w;
+        let high = start + (i + 1.) * step;
+        let (x, y, x2, y2) = if columns {
+            (low, top + w, high, bottom - w)
+        } else {
+            (left + w, low, right - w, high)
+        };
+        path = path.polygon(&[at(x, y), at(x, y2), at(x2, y2), at(x2, y)]);
+    }
+    Drawing::shapes(path)
 }
 
 pub(super) fn header_row(g: &Grid) -> Drawing {
-    led(g, false)
+    bands(g, false)
 }
 
 pub(super) fn pin_columns(g: &Grid) -> Drawing {
-    led(g, true)
+    bands(g, true)
 }
 
 /// Two rows pressed together from above and below.

@@ -287,8 +287,8 @@ fn icons_differ_and_change_evenly_with_weight() {
 #[test]
 fn table_tools_keep_their_open_cells_and_separate_marks() {
     for (icon, expected) in [
-        (Icon::HeaderRow, (1, 3)),
-        (Icon::PinColumns, (1, 3)),
+        (Icon::HeaderRow, (1, 2)),
+        (Icon::PinColumns, (1, 2)),
         (Icon::CompactSpacing, (4, 0)),
         (Icon::SortRows, (2, 0)),
         (Icon::SortAscending, (4, 0)),

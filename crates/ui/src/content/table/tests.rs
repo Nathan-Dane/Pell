@@ -117,7 +117,7 @@ fn moving_cells_clip_at_the_pin_and_body_edges() {
     );
 }
 
-fn scrolling_renderer(grid: &GridState<'_>) -> Renderer {
+pub(crate) fn scrolling_renderer(grid: &GridState<'_, impl Deref<Target = TablePane>>) -> Renderer {
     let frame = Frame {
         view: Viewport {
             width: 400.,
@@ -367,4 +367,33 @@ fn toolbar_clearance_and_projection_keep_fitted_columns_stable() {
             assert_eq!(filtered.columns()[0], 0..1);
         }
     }
+}
+
+#[test]
+fn stationary_hover_tracks_scroll_and_reduced_motion_settles() {
+    let input = "a,b,c\n".repeat(100);
+    let mut grid = synthetic(input.as_bytes(), COMMA).expect("sample");
+    let key = grid.surface_key();
+    let mut renderer = scrolling_renderer(&grid);
+    let view = renderer.frame.as_ref().expect("frame").geometry.view;
+    let mut motion = Motion::default();
+    motion.pointer = Some((53., 40.));
+    motion.reduced = true;
+    let layout = renderer.painted_layout(&grid, key).expect("painted");
+    let first = motion.sample(&layout, view, false);
+    assert!(!first.animate);
+    assert_eq!(first.rows[0].opacity.grip, 1.);
+    assert!(renderer.scroll(&mut grid, key, 0., 32.));
+    assert!(renderer.painted_layout(&grid, key).is_none());
+    redraw(&mut renderer, &grid);
+    let layout = renderer.painted_layout(&grid, key).expect("redrawn");
+    assert_eq!(layout.hover(40.), Some(1));
+    motion.pointer = Some((95., 40.));
+    let next = motion.sample(&layout, view, false);
+    assert_eq!(next.rows[0].opacity.grip, 0.48);
+    assert_eq!(next.rows[0].opacity.number, 0.);
+    let locked = motion.sample(&layout, view, true);
+    assert_eq!(locked.rows[0].opacity.grip, 0.);
+    assert_eq!(locked.rows[0].opacity.number, 1.);
+    assert!(!locked.animate);
 }

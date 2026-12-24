@@ -1,7 +1,11 @@
-//! Native measurement and rendering for a retained, read-only grid.
+//! Native measurement and rendering for a retained grid.
+mod motion;
 mod paint;
+pub(crate) use motion::Motion;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::scrolling_renderer;
 pub(crate) mod tools;
 
 use crate::Palette;
@@ -42,10 +46,11 @@ struct Widths {
     columns: Automatic,
 }
 
-pub(crate) struct Area {
+pub(crate) struct Area<'a> {
     pub width: f32,
     pub height: f32,
     pub usable: Bounds,
+    pub motion: &'a mut Motion,
 }
 
 struct Frame {
@@ -140,7 +145,7 @@ impl Widths {
     }
 }
 
-fn position(scroll: Scroll) -> Position {
+pub(crate) fn position(scroll: Scroll) -> Position {
     Position {
         record: scroll.record as u64,
         offset: scroll.offset,
@@ -205,6 +210,16 @@ impl Renderer {
         self.frame.as_ref().is_some_and(|frame| frame.key == key)
     }
 
+    pub(crate) fn painted_layout(
+        &self,
+        grid: &GridState<'_, impl Deref<Target = TablePane>>,
+        key: SurfaceKey,
+    ) -> Option<Layout<'_>> {
+        let (frame, columns) = self.current_frame(grid, key)?;
+        // Wheel and keyboard events can move the viewport before GPUI redraws.
+        (frame.position == grid.position).then(|| frame.geometry.layout(columns, current(grid)))
+    }
+
     pub(crate) fn pick(
         &self,
         grid: &mut GridState<'_, impl DerefMut<Target = TablePane>>,
@@ -212,15 +227,9 @@ impl Renderer {
         x: f32,
         y: f32,
     ) -> bool {
-        let Some((frame, columns)) = self.current_frame(grid, key) else {
+        let Some(layout) = self.painted_layout(grid, key) else {
             return false;
         };
-        // Wheel and keyboard events can move the viewport before GPUI redraws.
-        // Never hit-test a cell that has not been painted at this point.
-        if frame.position != grid.position {
-            return false;
-        }
-        let layout = frame.geometry.layout(columns, current(grid));
         let Some(Hit::Cell { row, column }) = layout.hit(x, y) else {
             return false;
         };
@@ -286,7 +295,7 @@ impl Renderer {
     pub(crate) fn render(
         &mut self,
         grid: &mut GridState<'_, impl DerefMut<Target = TablePane>>,
-        area: Area,
+        area: Area<'_>,
         reveal: bool,
         focused: bool,
         p: Palette,
@@ -296,6 +305,7 @@ impl Renderer {
             width,
             height,
             usable,
+            motion,
         } = area;
         let mut font = window.text_style().font();
         font.features = TABULAR.clone();
@@ -334,7 +344,8 @@ impl Renderer {
         if reveal && let Some(scroll) = selected(grid).and_then(|cell| layout.reveal(cell)) {
             layout = frame.layout(&widths.columns, scroll);
         }
-        let Ok(rows) = paint::rows(grid, &layout, frame.view, focused, p) else {
+        let drawing = motion.sample(&layout, frame.view, grid.moves_locked());
+        let Ok(rows) = paint::rows(grid, &layout, frame.view, focused, p, &drawing) else {
             return root;
         };
         grid.set_position(position(layout.scroll()));
@@ -346,5 +357,15 @@ impl Renderer {
             pins: (layout.columns()[0].end, layout.max_pins()),
         });
         root.child(rows)
+            .when(drawing.animate || motion.scrolling, |table| {
+                table.child(
+                    gpui::canvas(
+                        |_, _, _| (),
+                        |_, (), window, _| window.request_animation_frame(),
+                    )
+                    .absolute()
+                    .size_0(),
+                )
+            })
     }
 }

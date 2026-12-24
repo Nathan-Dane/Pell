@@ -197,9 +197,9 @@ fn build_host(
             .detach();
         cx.on_focus_lost(window, Host::restore_focus).detach();
         if matches!(scene, Some(GalleryScene::Table(_))) {
-            cx.on_blur(&focus, window, |host, _, _| host.cancel_table_move())
+            cx.on_blur(&focus, window, |host, _, cx| host.cancel_table_move(cx))
                 .detach();
-            cx.observe_window_bounds(window, |host, _, _| host.cancel_table_move())
+            cx.observe_window_bounds(window, |host, _, cx| host.cancel_table_move(cx))
                 .detach();
         }
         cx.observe_window_activation(window, |host, window, cx| {
@@ -354,7 +354,7 @@ impl Host {
 
     fn restore_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !window.is_window_active() {
-            self.cancel_table_move();
+            self.cancel_table_move(cx);
             self.launch_keys.deactivate();
             self.press = None;
             self.modal_press = None;

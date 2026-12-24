@@ -2,11 +2,12 @@
 use super::{Chrome, Host, Palette, application, controls_scroll_insets, is_controls_caption_gap};
 mod history;
 mod interaction;
+mod pointer;
 use history::{Command, Frame, MoveGuard, Rebuild};
 
 use crate::{
     content::table::{
-        Area, Renderer,
+        Area, Motion, Renderer,
         tools::{DIRECTIONS, Event, Placement, Target, Toolbar},
     },
     field::{self, TextField, search},
@@ -43,6 +44,7 @@ pub struct TablePreset {
 pub(crate) struct Scene {
     sessions: WindowSessions,
     moves: MoveGuard,
+    motion: Motion,
     rebuild: Rebuild,
     renderer: Renderer,
     choices: Choices,
@@ -155,6 +157,7 @@ impl Scene {
             delay: None,
             sessions,
             moves: MoveGuard::default(),
+            motion: Motion::default(),
             rebuild: Rebuild::default(),
             renderer: Renderer::default(),
         }
@@ -195,6 +198,8 @@ impl Host {
         let chrome = Chrome::layout(caption, size.width);
         let (top, _) = controls_scroll_insets(caption, chrome);
         let scene = self.table.as_mut().expect("table scene");
+        scene.motion.reduced = cx.reduce_motion() || pell_platform::reduced_motion();
+        scene.tick();
         let focused = scene.focused(window);
         let root = application("table-gallery", p).pt(top);
         let Some(view) = presentation(&scene.sessions) else {
@@ -226,6 +231,7 @@ impl Host {
                     width,
                     height,
                     usable,
+                    motion: &mut scene.motion,
                 },
                 std::mem::take(&mut scene.reveal),
                 self.focus.is_focused(window),
@@ -233,19 +239,36 @@ impl Host {
                 window,
             )
             .track_focus(&self.focus)
+            .on_mouse_move(
+                cx.listener(move |host, event: &gpui::MouseMoveEvent, _, cx| {
+                    if let Some(scene) = &mut host.table {
+                        let point = (event.position.x.as_f32(), (event.position.y - top).as_f32());
+                        if scene.motion.pointer != Some(point) {
+                            scene.motion.pointer = Some(point);
+                            cx.notify();
+                        }
+                    }
+                }),
+            )
+            .on_hover(cx.listener(|host, over: &bool, _, cx| {
+                if !*over && let Some(scene) = &mut host.table {
+                    scene.motion.pointer = None;
+                    cx.notify();
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |host, event: &MouseDownEvent, window, cx| {
                     let Some(scene) = &mut host.table else { return };
-                    let Some(mut grid) = grid(&mut scene.sessions) else {
-                        return;
-                    };
-                    if scene.renderer.pick(
-                        &mut grid,
-                        key,
-                        event.position.x.as_f32(),
-                        (event.position.y - top).as_f32(),
-                    ) {
+                    if window.viewport_size() == size
+                        && window.is_window_active()
+                        && !scene.input.read(cx).composing()
+                        && scene.press(
+                            key,
+                            event.position.x.as_f32(),
+                            (event.position.y - top).as_f32(),
+                        )
+                    {
                         window.focus(&host.focus, cx);
                         cx.notify();
                         cx.stop_propagation();
@@ -268,6 +291,8 @@ impl Host {
                     return;
                 };
                 if scene.renderer.navigate(&mut grid, key, direction) {
+                    scene.moves.cancel(&mut scene.sessions);
+                    scene.motion.reset();
                     cx.notify();
                     cx.stop_propagation();
                 }
@@ -312,6 +337,7 @@ impl Host {
                 .w_full()
                 .h(px(height))
                 .child(table)
+                .child(pointer::listen(top, cx))
                 .children(tools)
                 .on_key_down(cx.listener(move |host, event, window, cx| {
                     host.table_key(frame, event, window, cx)
@@ -324,6 +350,9 @@ impl Host {
                 return;
             }
             let Some(scene) = &mut host.table else { return };
+            if scene.moves.held.is_some() {
+                return;
+            }
             let delta = event.delta.pixel_delta(px(scene.renderer.row_height()));
             let (x, y) = if event.modifiers.shift && delta.x == px(0.) {
                 (-delta.y.as_f32(), 0.)
@@ -334,6 +363,8 @@ impl Host {
                 return;
             };
             if scene.renderer.scroll(&mut grid, key, x, y) {
+                scene.motion.pointer =
+                    Some((event.position.x.as_f32(), (event.position.y - top).as_f32()));
                 cx.notify();
             }
         }))

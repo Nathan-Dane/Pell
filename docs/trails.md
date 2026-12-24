@@ -133,9 +133,12 @@ history and viewport without accepting input meant for the previous tab.
    and the desktop host anchors its menus to them.
    Run `cargo test -p pell-design placement::shell` for fitting and
    `cargo test -p pell-ui --lib chrome` for native button clearance.
-   `actions` in the [desktop host](../crates/ui/src/desktop.rs) is the one list
-   behind More and All actions. Run `cargo test -p pell-ui --lib desktop::tests`
-   for folded and pending commands and `popup_tracks_its_invoker` for menu anchors. By hand,
+   [Views](../crates/views/src/commands.rs) supplies `offers` for More and All
+   actions. Run `cargo test -p pell-views --lib commands::tests` for order and
+   availability during file work. The [desktop host](../crates/ui/src/desktop.rs)
+   maps each command to an action and folds hidden controls into `more_actions`.
+   Run `cargo test -p pell-ui --lib desktop::tests` for folding and row focus
+   and `popup_tracks_its_invoker` for menu anchors. By hand,
    fold a focused File or plus by resizing and check that focus moves to More.
    `follow_commands` updates an open menu. Resize it both ways and let a slow
    save finish behind it, then check that focus stays on a listed action.

@@ -338,6 +338,12 @@ before the next frame. The splitter follows the list's controls in focus order
 and keeps focus when a dock folds into an open sheet. A sheet that leaves too
 little room beside it holds the file messages itself.
 
+Views' `commands::offers` supplies the order, usual location, tool and command
+for More and All actions from the active screen and pending file work. The
+desktop host maps commands to native actions, folds hidden header controls into
+More and keeps focus with surviving rows. A document control carries its original
+intent through that mapping. Execution still checks the target and snapshot.
+
 Document overview is a page of the desktop menu. Opening it is the only thing
 that starts a heading scan. The kit's `outline` module captures the committed
 text once and scans it off the input thread, one scan per window. Closing the

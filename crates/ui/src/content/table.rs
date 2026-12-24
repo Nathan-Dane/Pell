@@ -32,6 +32,7 @@ static TABULAR: LazyLock<FontFeatures> =
 pub(crate) struct Renderer {
     widths: Option<Widths>,
     frame: Option<PaintedFrame>,
+    pins: (usize, usize),
 }
 
 struct PaintedFrame {
@@ -40,7 +41,6 @@ struct PaintedFrame {
     geometry: Frame,
     position: Position,
     row_height: f32,
-    pins: (usize, usize),
 }
 
 struct Widths {
@@ -307,7 +307,7 @@ impl Renderer {
     }
 
     pub(crate) fn pins(&self) -> (usize, usize) {
-        self.frame.as_ref().map_or((0, 0), |frame| frame.pins)
+        self.pins
     }
 
     pub(crate) fn render(
@@ -319,14 +319,6 @@ impl Renderer {
         p: Palette,
         window: &Window,
     ) -> Stateful<Div> {
-        let Area {
-            width,
-            height,
-            usable,
-            motion,
-            passive,
-            movable,
-        } = area;
         let mut font = window.text_style().font();
         font.features = TABULAR.clone();
         let root = div()
@@ -337,16 +329,49 @@ impl Renderer {
             .aria_column_count(grid.index().columns())
             .relative()
             .overflow_hidden()
-            .w(px(width))
-            .h(px(height))
+            .w(px(area.width))
+            .h(px(area.height))
             .font(font.clone());
-        self.frame = None;
         if self.widths.as_ref().is_none_or(|w| !w.matches(grid, &font)) {
             self.widths = Widths::measure(grid, window, font).ok();
         }
-        let Some(widths) = &self.widths else {
+        let Some((rows, animate)) =
+            self.draw(grid, area, reveal, focused, p, window.scale_factor())
+        else {
             return root;
         };
+        root.child(rows).when(animate, |table| {
+            table.child(
+                gpui::canvas(
+                    |_, _, _| (),
+                    |_, (), window, _| window.request_animation_frame(),
+                )
+                .absolute()
+                .size_0(),
+            )
+        })
+    }
+
+    fn draw(
+        &mut self,
+        grid: &mut GridState<'_, impl DerefMut<Target = TablePane>>,
+        area: Area<'_>,
+        reveal: bool,
+        focused: bool,
+        p: Palette,
+        scale: f32,
+    ) -> Option<(Div, bool)> {
+        let Area {
+            width,
+            height,
+            usable,
+            motion,
+            passive,
+            movable,
+        } = area;
+        self.frame = None;
+        self.pins = (0, 0);
+        let widths = self.widths.as_ref()?;
         let frame = Frame {
             view: Viewport {
                 width,
@@ -356,7 +381,7 @@ impl Renderer {
                 header: grid.header() && grid.display_rows() > 0,
                 pins: grid.requested_pins(),
             },
-            scale: window.scale_factor(),
+            scale,
             usable,
         };
         let mut layout = frame.layout(&widths.columns, current(grid));
@@ -364,12 +389,12 @@ impl Renderer {
             layout = frame.layout(&widths.columns, scroll);
         }
         let drawing = motion.sample(&layout, frame.view, !movable || grid.moves_locked());
-        let Ok(rows) = paint::rows(grid, &layout, frame.view, focused, p, &drawing, frame.scale)
-        else {
-            return root;
-        };
+        let rows =
+            paint::rows(grid, &layout, frame.view, focused, p, &drawing, frame.scale).ok()?;
+        // A covered toolbar reflects the current layout without exposing hit targets.
+        self.pins = (layout.columns()[0].end, layout.max_pins());
         if passive {
-            return root.child(rows);
+            return Some((rows, false));
         }
         grid.set_position(position(layout.scroll()));
         self.frame = Some(PaintedFrame {
@@ -378,18 +403,7 @@ impl Renderer {
             geometry: frame,
             position: grid.position,
             row_height: layout.row_height(),
-            pins: (layout.columns()[0].end, layout.max_pins()),
         });
-        root.child(rows)
-            .when(drawing.animate || motion.scrolling, |table| {
-                table.child(
-                    gpui::canvas(
-                        |_, _, _| (),
-                        |_, (), window, _| window.request_animation_frame(),
-                    )
-                    .absolute()
-                    .size_0(),
-                )
-            })
+        Some((rows, drawing.animate || motion.scrolling))
     }
 }

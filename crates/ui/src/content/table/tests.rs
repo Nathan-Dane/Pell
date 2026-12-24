@@ -171,9 +171,58 @@ pub(crate) fn scrolling_renderer(grid: &GridState<'_, impl Deref<Target = TableP
             geometry: frame,
             position: grid.position,
             row_height,
-            pins: (0, 0),
         }),
+        pins: (0, 0),
     }
+}
+
+#[test]
+fn passive_resize_updates_pins_without_restoring_hit_targets() {
+    let mut grid = pell_views::presentation::gallery_table::small();
+    grid.set_requested_pins(2);
+    let key = grid.surface_key();
+    let mut renderer = scrolling_renderer(&grid);
+    let mut motion = Motion::default();
+    let mut draw = |renderer: &mut Renderer, width, passive| {
+        let area = Area {
+            width,
+            height: 280.,
+            usable: Bounds {
+                left: 0.,
+                top: 0.,
+                right: width,
+                bottom: 230.,
+            },
+            motion: &mut motion,
+            passive,
+            movable: true,
+        };
+        renderer.draw(
+            &mut grid,
+            area,
+            false,
+            false,
+            Palette::new(Default::default()),
+            1.,
+        )
+    };
+    for (width, passive, pins) in [
+        (400., false, 2),
+        (400., true, 2),
+        (300., true, 1),
+        (240., true, 0),
+        (400., true, 2),
+        (400., false, 2),
+    ] {
+        let (_, animate) = draw(&mut renderer, width, passive).expect("paint rows");
+        assert_eq!(renderer.pins(), (pins, pins));
+        assert_eq!(renderer.painted(key), !passive);
+        assert!(!animate);
+    }
+    renderer.widths = None;
+    assert!(draw(&mut renderer, 400., false).is_none());
+    assert_eq!(renderer.pins(), (0, 0));
+    assert!(!renderer.painted(key));
 }
 
 #[test]
@@ -312,8 +361,8 @@ fn selection_uses_projected_rows_and_reveals_cells_across_pins() {
             geometry: frame,
             position: grid.position,
             row_height: 32.,
-            pins: (1, 1),
         }),
+        pins: (1, 1),
     };
     assert!(!renderer.pick(&mut grid, key, 10., 40.));
     assert!(renderer.pick(&mut grid, key, 60., 40.));
@@ -405,6 +454,35 @@ fn toolbar_clearance_and_projection_keep_fitted_columns_stable() {
 }
 
 #[test]
+fn pointer_invalidates_only_on_row_and_gutter_transitions() {
+    let grid = pell_views::presentation::gallery_table::small();
+    let renderer = scrolling_renderer(&grid);
+    let layout = renderer
+        .painted_layout(&grid, grid.surface_key())
+        .expect("painted");
+    let mut motion = Motion::default();
+    let mut invalidations = 0;
+    for (point, expected) in [
+        (Some((90., 12.)), 0),
+        (Some((90., 24.)), 1),
+        (Some((200., 55.)), 1),
+        (Some((54., 55.)), 1),
+        (Some((53., 55.)), 2),
+        (Some((0., 35.)), 2),
+        (Some((0., 56.)), 3),
+        (Some((54., 56.)), 4),
+        (Some((98., 88.)), 5),
+        (None, 6),
+        (None, 6),
+        (Some((400., 88.)), 6),
+    ] {
+        invalidations += usize::from(motion.update_pointer(Some(&layout), 400., point));
+        assert_eq!(invalidations, expected, "{point:?}");
+        assert_eq!(motion.pointer, point);
+    }
+}
+
+#[test]
 fn stationary_hover_tracks_scroll_and_reduced_motion_settles() {
     let input = "a,b,c\n".repeat(100);
     let mut grid = synthetic(input.as_bytes(), COMMA).expect("sample");
@@ -420,10 +498,10 @@ fn stationary_hover_tracks_scroll_and_reduced_motion_settles() {
     assert_eq!(first.rows[0].opacity.grip, 1.);
     assert!(renderer.scroll(&mut grid, key, 0., 32.));
     assert!(renderer.painted_layout(&grid, key).is_none());
+    assert!(!motion.update_pointer(None, view.width, Some((95., 40.))));
     redraw(&mut renderer, &grid);
     let layout = renderer.painted_layout(&grid, key).expect("redrawn");
     assert_eq!(layout.hover(40.), Some(1));
-    motion.pointer = Some((95., 40.));
     let next = motion.sample(&layout, view, false);
     assert_eq!(next.rows[0].opacity.grip, 0.48);
     assert_eq!(next.rows[0].opacity.number, 0.);

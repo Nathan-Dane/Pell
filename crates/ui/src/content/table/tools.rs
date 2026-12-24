@@ -53,6 +53,7 @@ pub(crate) trait Dispatch:
 impl<F: Fn(&mut Host, Event, &mut Window, &mut Context<Host>) + Copy + 'static> Dispatch for F {}
 
 pub(crate) struct Toolbar<'a, F> {
+    pub passive: bool,
     pub grid: &'a GridState<'a, &'a mut TablePane>,
     pub files: FileAvailability,
     pub history: &'a [Control; 2],
@@ -86,6 +87,19 @@ pub(crate) fn bar_width(width: f32) -> f32 {
 }
 
 impl Placement {
+    pub fn in_frame(
+        width: f32,
+        height: f32,
+        lower: pell_design::placement::LowerLayout,
+    ) -> Option<Self> {
+        let mut layout = tools::layout(width, height, 0., crate::BUTTON_GAP, [0.; 2])?;
+        layout.place_in_frame(lower, height);
+        Some(Self {
+            layout,
+            labels: Default::default(),
+        })
+    }
+
     pub fn new(
         grid: &GridState<'_, impl std::ops::Deref<Target = TablePane>>,
         width: f32,
@@ -184,6 +198,44 @@ pub(crate) fn items(
     Ok(tools.into_iter().chain(history).chain(files).collect())
 }
 
+impl Item {
+    fn face(
+        &self,
+        p: Palette,
+        i: usize,
+        passive: bool,
+        expanded: bool,
+        control: impl FnOnce(ButtonKind) -> Stateful<Div>,
+    ) -> Stateful<Div> {
+        let kind = if !self.enabled {
+            ButtonKind::Disabled
+        } else if self.active || expanded {
+            ButtonKind::Selected
+        } else {
+            ButtonKind::Quiet
+        };
+        let ink = match kind {
+            ButtonKind::Disabled => p.disabled,
+            ButtonKind::Selected => p.accent,
+            _ => p.ink,
+        };
+        let face = if passive {
+            // The shared button installs focus and pointer handlers even without a click listener.
+            surfaces::paint_control(
+                div()
+                    .id(("table-paint", i))
+                    .flex()
+                    .items_center()
+                    .justify_center(),
+                p.theme.control(kind),
+            )
+        } else {
+            control(kind)
+        };
+        face.child(icon::icon(self.icon, IconSize::Medium, ink))
+    }
+}
+
 impl<F: Dispatch> Toolbar<'_, F> {
     fn control(
         &self,
@@ -212,35 +264,22 @@ impl<F: Dispatch> Toolbar<'_, F> {
             }))
     }
 
-    fn tool(&self, item: &Item, width: f32, cx: &Context<Host>) -> Stateful<Div> {
+    fn tool(&self, item: &Item, i: usize, cx: &Context<Host>) -> Stateful<Div> {
         let target = item.target;
-        let expanded = self.open.is_some_and(|tool| target == Target::Tool(tool));
-        let kind = if !item.enabled {
-            ButtonKind::Disabled
-        } else if item.active || expanded {
-            ButtonKind::Selected
-        } else {
-            ButtonKind::Quiet
-        };
-        let ink = match kind {
-            ButtonKind::Disabled => self.p.disabled,
-            ButtonKind::Selected => self.p.accent,
-            _ => self.p.ink,
-        };
-        self.control(target, item.name.clone(), kind, cx)
-            .w(px(width))
-            .h(px(pell_design::CONTROL_HEIGHT))
-            .when(matches!(target, Target::Tool(Header | Compact)), |el| {
-                el.aria_toggled(toggled(item.active))
-            })
-            .when(matches!(target, Target::Tool(Pins | Sort | Filter)), |el| {
-                el.aria_expanded(expanded)
-            })
-            .when(self.tooltips, |el| {
-                let (p, name) = (self.p, SharedString::from(item.name.clone()));
-                el.tooltip(move |_, cx| cx.new(|_| Hint(p, name.clone())).into())
-            })
-            .child(icon::icon(item.icon, IconSize::Medium, ink))
+        let expanded = !self.passive && self.open.is_some_and(|tool| target == Target::Tool(tool));
+        item.face(self.p, i, self.passive, expanded, |kind| {
+            self.control(target, item.name.clone(), kind, cx)
+                .when(matches!(target, Target::Tool(Header | Compact)), |el| {
+                    el.aria_toggled(toggled(item.active))
+                })
+                .when(matches!(target, Target::Tool(Pins | Sort | Filter)), |el| {
+                    el.aria_expanded(expanded)
+                })
+                .when(self.tooltips, |el| {
+                    let (p, name) = (self.p, SharedString::from(item.name.clone()));
+                    el.tooltip(move |_, cx| cx.new(|_| Hint(p, name.clone())).into())
+                })
+        })
     }
 
     pub fn render(&self, placement: Placement, window: &Window, cx: &Context<Host>) -> Div {
@@ -251,20 +290,29 @@ impl<F: Dispatch> Toolbar<'_, F> {
         // GPUI retains pending presses by element ID. The filter entity lives
         // for exactly one index, so a held Undo cannot cross a rebuild.
         let bar_id = ("table-tools", self.input.entity_id());
-        let mut bar = shield(place(island(self.p).id(bar_id), layout.bar))
-            .role(Role::Group)
-            .aria_label(copy::GROUP)
+        let mut bar = place(island(self.p).id(bar_id), layout.bar)
+            .when(!self.passive, |bar| {
+                shield(bar).role(Role::Group).aria_label(copy::GROUP)
+            })
+            .when(self.passive, |bar| {
+                bar.a11y_synthetic_children(|builder| builder.parent_node().set_hidden())
+            })
             .flex_nowrap()
             .p_0()
             .gap_0();
         let mut layer = div().absolute().inset_0();
         for (i, (item, b)) in items.iter().zip(layout.targets).enumerate() {
             let tool = self
-                .tool(item, b.right - b.left, cx)
+                .tool(item, i, cx)
+                .w(px(b.right - b.left))
+                .h(px(pell_design::CONTROL_HEIGHT))
                 .absolute()
                 .left(px(b.left - layout.bar.left))
                 .top(px(b.top - layout.bar.top));
             bar = bar.child(tool);
+            if self.passive {
+                continue;
+            }
             if let Some(tool) = self.open
                 && item.target == Target::Tool(tool)
             {
@@ -321,6 +369,67 @@ fn toggled(value: bool) -> Toggled {
 mod tests {
     use super::*;
     use pell_views::presentation::gallery_table;
+
+    #[test]
+    fn covered_toolbar_paints_the_same_buttons_without_mounting_controls() {
+        let p = Palette::new(Default::default());
+        for (enabled, active, expected) in [
+            (true, false, ButtonKind::Quiet),
+            (true, true, ButtonKind::Selected),
+            (false, false, ButtonKind::Disabled),
+        ] {
+            let item = Item {
+                target: Target::Tool(Header),
+                name: Tool::HeaderRow.label().into(),
+                icon: Tool::HeaderRow.icon(),
+                enabled,
+                active,
+            };
+            let mut mounted = Vec::new();
+            for passive in [false, true, false] {
+                let mut face = item.face(p, 0, passive, false, |kind| {
+                    mounted.push(kind);
+                    surfaces::paint_control(div().id("live"), p.theme.control(kind))
+                });
+                let mut normal = surfaces::paint_control(div(), p.theme.control(expected));
+                assert_eq!(face.style().background, normal.style().background);
+            }
+            assert_eq!(mounted, [expected, expected]);
+        }
+    }
+
+    #[test]
+    fn narrow_desktop_uses_frame_status_as_the_file_panel_opens_and_closes() {
+        use pell_design::placement::{self, LowerInput, SelectionKind, StatusInput, StatusSide};
+        let width = 430.;
+        for sheet_open in [false, true, false] {
+            let lower = placement::lower(LowerInput {
+                client_width: width,
+                left_inset: 0.,
+                right_inset: 0.,
+                tools_width: bar_width(width),
+                tools_height: placement::GROUP,
+                status: Some(StatusInput {
+                    side: StatusSide::Right,
+                    document_width: 220.,
+                    selection_width: None,
+                    selection_kind: Some(SelectionKind::Text),
+                }),
+                sheet_open,
+            });
+            let status = lower.status.expect("shared status");
+            assert_eq!(status.stacked, !sheet_open);
+            let placement = Placement::in_frame(width, 390., lower).expect("toolbar");
+            assert!(placement.layout.status.is_none());
+            assert_eq!(placement.layout.usable.bottom, 390. - lower.clearance);
+            if sheet_open {
+                assert!(placement.layout.bar.right <= status.shell.left);
+            } else {
+                assert!(placement.layout.bar.top >= 390. - status.shell.bottom);
+            }
+            assert_eq!(placement.layout.bar.left, lower.tools.expect("tools").left);
+        }
+    }
 
     #[test]
     fn status_reserves_whole_labels_and_omits_an_absent_location() {

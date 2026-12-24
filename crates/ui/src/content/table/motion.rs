@@ -38,7 +38,27 @@ pub(super) struct Row {
     pub movable: bool,
 }
 
+fn hover(layout: &Layout<'_>, width: f32, point: Option<(f32, f32)>) -> Option<(usize, bool)> {
+    let (x, y) = point?;
+    if !(0.0..width).contains(&x) {
+        return None;
+    }
+    Some((layout.hover(y)?, layout.gutter().contains(&x)))
+}
+
 impl Motion {
+    /// A pending scroll already schedules paint. Keep the latest point for
+    /// that frame even when the previous layout no longer applies.
+    pub(super) fn update_pointer(
+        &mut self,
+        layout: Option<&Layout<'_>>,
+        width: f32,
+        point: Option<(f32, f32)>,
+    ) -> bool {
+        let previous = std::mem::replace(&mut self.pointer, point);
+        layout.is_some_and(|layout| hover(layout, width, previous) != hover(layout, width, point))
+    }
+
     pub fn reset(&mut self) {
         *self = Self {
             pointer: self.pointer,
@@ -105,25 +125,15 @@ impl Motion {
             }
         }
         let movable = !locked && view.records > usize::from(view.header) + 1;
-        let hover = self.pointer.and_then(|(x, y)| {
-            (0.0..view.width)
-                .contains(&x)
-                .then(|| layout.hover(y))
-                .flatten()
-        });
+        let hover = hover(layout, view.width, self.pointer);
         let visible = layout.rows();
         self.rows.retain(|i, _| visible.contains(i));
         let rows = visible
             .map(|i| {
-                let hot = lift.is_none() && hover == Some(i);
+                let hot = lift.is_none() && hover.is_some_and(|(row, _)| row == i);
                 let target = if !movable || lift.is_some() {
                     Gutter::Number
-                } else if self.held == Some(i)
-                    || hot
-                        && self
-                            .pointer
-                            .is_some_and(|(x, _)| layout.gutter().contains(&x))
-                {
+                } else if self.held == Some(i) || hover == Some((i, true)) {
                     Gutter::Grip
                 } else if hot {
                     Gutter::RowHover

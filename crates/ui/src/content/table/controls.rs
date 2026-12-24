@@ -26,6 +26,7 @@ use pell_views::presentation::{
     table_tools::{Change, Choices, TableTool},
 };
 use pell_views::{
+    operations::{FileCommand, FileScope},
     presentation::{Content, Control},
     surface::{
         SurfaceKey,
@@ -177,16 +178,18 @@ fn movement(key: &Keystroke, focused: bool) -> Option<Movement> {
     })
 }
 
-fn file_availability(sessions: &WindowSessions, available: bool) -> FileAvailability {
-    use pell_views::operations::{FileCommand, FileScope};
-    let scope = FileScope::Background;
+fn file_availability(
+    sessions: &WindowSessions,
+    scope: FileScope,
+    available: bool,
+) -> FileAvailability {
+    let source = sessions.file_source();
+    let target = source.target(scope);
     let allows = |cmd| {
         available
             && !sessions.opening()
-            && sessions
-                .file_source()
-                .target(scope)
-                .allows(cmd, sessions.file_source(), scope)
+            && matches!(scope, FileScope::Background | FileScope::Panel(_, None))
+            && target.allows(cmd, source, scope)
     };
     FileAvailability {
         save: allows(FileCommand::Save),
@@ -196,12 +199,14 @@ fn file_availability(sessions: &WindowSessions, available: bool) -> FileAvailabi
 
 impl Host {
     fn table_files(&self) -> FileAvailability {
+        self.table_file_buttons(!self.table_blocked() && self.file_scope() == FileScope::Background)
+    }
+
+    fn table_file_buttons(&self, available: bool) -> FileAvailability {
         file_availability(
             &self.sessions,
-            self.files.is_some()
-                && !self.table_blocked()
-                && !self.file_in_flight()
-                && self.file_scope() == pell_views::operations::FileScope::Background,
+            self.file_scope(),
+            available && self.files.is_some() && !self.file_in_flight(),
         )
     }
 
@@ -222,9 +227,13 @@ impl Host {
             .bottom_0()
             .w(px(pane.width()))
             .overflow_hidden();
-        let Some((body, key)) =
-            self.table_pane(p, top, Some(lower), self.table_files(), window, cx)
-        else {
+        // Only paint may use the panel's eligibility. Live controls require background scope.
+        let files = if self.table_blocked() {
+            self.table_file_buttons(true)
+        } else {
+            self.table_files()
+        };
+        let Some((body, key)) = self.table_pane(p, top, Some(lower), files, window, cx) else {
             let label = self.rebuild.label();
             return root.child(
                 div()
@@ -259,6 +268,10 @@ impl Host {
             px(0.)
         };
         let passive = self.table_blocked();
+        let backdrop = (passive && lower.is_none())
+            || self.dialog.is_some()
+            || self.file_lifecycle.review().is_some()
+            || self.sheet_open();
         let scene = self.table.as_mut()?;
         scene.motion.reduced = cx.reduce_motion() || pell_platform::reduced_motion();
         if passive {
@@ -275,10 +288,10 @@ impl Host {
         let key = frame.key;
         let height = (size.height - top).as_f32().max(0.);
         let width = (size.width - left).as_f32();
-        let mut placement = Placement::new(&live, width, height, window);
-        if let (Some(placement), Some(lower)) = (&mut placement, lower) {
-            placement.layout.place_in_frame(lower, height);
-        }
+        let placement = match lower {
+            Some(lower) => Placement::in_frame(width, height, lower),
+            None => Placement::new(&live, width, height, window),
+        };
         let usable = placement.as_ref().map_or(
             Bounds {
                 left: 0.,
@@ -305,30 +318,60 @@ impl Host {
             p,
             window,
         );
+        let tools = placement.filter(|_| !backdrop).map(|placement| {
+            let (hint, tooltips) = scene.moves.hints(
+                scene.open,
+                focused.filter(|_| self.tab_navigation),
+                window.last_input_was_keyboard(),
+            );
+            Toolbar {
+                passive,
+                grid: &live,
+                history: &history,
+                files,
+                choices: &scene.choices,
+                pins: scene.renderer.pins(),
+                open: scene.open,
+                choosing: scene.choosing,
+                hint,
+                tooltips,
+                input: &scene.input,
+                scroll: &scene.scroll,
+                focus: &scene.focus,
+                keyboard: self.tab_navigation,
+                p,
+                dispatch: move |host: &mut Host,
+                                event,
+                                window: &mut Window,
+                                cx: &mut Context<Host>| {
+                    host.table_event(frame, event, window, cx)
+                },
+                top: top.as_f32(),
+                left: left.as_f32(),
+            }
+            .render(placement, window, cx)
+        });
         if passive {
             let table = table.a11y_synthetic_children(|builder| builder.parent_node().set_hidden());
-            return Some((div().relative().size_full().child(table), key));
+            return Some((
+                div().relative().size_full().child(table).children(tools),
+                key,
+            ));
         }
         let table = table
             .track_focus(&self.grid_focus)
             .on_mouse_move(
                 cx.listener(move |host, event: &gpui::MouseMoveEvent, _, cx| {
-                    if let Some(scene) = &mut host.table {
-                        let point = (
-                            (event.position.x - left).as_f32(),
-                            (event.position.y - top).as_f32(),
-                        );
-                        if scene.motion.pointer != Some(point) {
-                            scene.motion.pointer = Some(point);
-                            cx.notify();
-                        }
-                    }
+                    let point = (
+                        (event.position.x - left).as_f32(),
+                        (event.position.y - top).as_f32(),
+                    );
+                    host.table_hover(key, width, Some(point), cx);
                 }),
             )
-            .on_hover(cx.listener(|host, over: &bool, _, cx| {
-                if !*over && let Some(scene) = &mut host.table {
-                    scene.motion.pointer = None;
-                    cx.notify();
+            .on_hover(cx.listener(move |host, over: &bool, _, cx| {
+                if !*over {
+                    host.table_hover(key, width, None, cx);
                 }
             }))
             .on_mouse_down(
@@ -379,38 +422,6 @@ impl Host {
                     cx.stop_propagation();
                 }
             }));
-        let tools = placement.map(|placement| {
-            let (hint, tooltips) = scene.moves.hints(
-                scene.open,
-                focused.filter(|_| self.tab_navigation),
-                window.last_input_was_keyboard(),
-            );
-            Toolbar {
-                grid: &live,
-                history: &history,
-                files,
-                choices: &scene.choices,
-                pins: scene.renderer.pins(),
-                open: scene.open,
-                choosing: scene.choosing,
-                hint,
-                tooltips,
-                input: &scene.input,
-                scroll: &scene.scroll,
-                focus: &scene.focus,
-                keyboard: self.tab_navigation,
-                p,
-                dispatch: move |host: &mut Host,
-                                event,
-                                window: &mut Window,
-                                cx: &mut Context<Host>| {
-                    host.table_event(frame, event, window, cx)
-                },
-                top: top.as_f32(),
-                left: left.as_f32(),
-            }
-            .render(placement, window, cx)
-        });
         if previous_pins != scene.renderer.pins().0 && matches!(focused, Some(Target::Pin(_))) {
             scene.focus(Target::Pin(scene.renderer.pins().0), window, cx);
         }
@@ -425,6 +436,26 @@ impl Host {
                 host.table_key(frame, files, event, window, cx)
             }));
         Some((pane, key))
+    }
+
+    fn table_hover(
+        &mut self,
+        key: SurfaceKey,
+        width: f32,
+        point: Option<(f32, f32)>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.table_blocked() {
+            return;
+        }
+        let Some(scene) = &mut self.table else { return };
+        let Some(live) = grid(&mut self.sessions) else {
+            return;
+        };
+        let layout = scene.renderer.painted_layout(&live, key);
+        if scene.motion.update_pointer(layout.as_ref(), width, point) {
+            cx.notify();
+        }
     }
 
     pub(crate) fn scroll_table(
@@ -483,15 +514,51 @@ mod tests {
     #[test]
     fn desktop_table_file_buttons_require_the_current_file_target() {
         let sample = pell_views::presentation::gallery_table::small_session();
-        let gallery = file_availability(&sample, false);
+        let gallery = file_availability(&sample, FileScope::Background, false);
         assert!(!gallery.save && !gallery.save_as);
-        let copy = file_availability(&sample, true);
+        let copy = file_availability(&sample, FileScope::Background, true);
         assert!(!copy.save && copy.save_as);
         let inspection = WindowSessions::new(Screen::Inspection(
             pell_views::presentation::Inspection::new(|_| unreachable!()),
         ));
-        let reader = file_availability(&inspection, true);
+        let reader = file_availability(&inspection, FileScope::Background, true);
         assert!(!reader.save && !reader.save_as);
+    }
+
+    #[test]
+    fn file_panel_preserves_save_ink_without_authorizing_the_background_target() {
+        use pell_views::{operations::FileLifecycle, presentation::files::Files};
+        use std::{fs, io::Write};
+
+        let path = std::env::temp_dir()
+            .canonicalize()
+            .expect("temp directory")
+            .join(format!("pell-table-panel-{}.csv", std::process::id()));
+        let mut file = fs::File::create_new(&path).expect("new file");
+        file.write_all(b"a,b\n1,2\n").expect("sample");
+        drop(file);
+        let opened = Files::native(&[]).open(path.clone());
+        fs::remove_file(path).expect("remove sample");
+        let sessions = WindowSessions::new(opened.expect("open saved file").into());
+        let mut flow = FileLifecycle::default();
+        let source = sessions.file_source();
+        let background = source.target(flow.scope());
+        let check_ink = |scope| {
+            let buttons = file_availability(&sessions, scope, true);
+            assert!(buttons.save && buttons.save_as);
+        };
+        check_ink(flow.scope());
+        flow.open_menu();
+        assert!(matches!(flow.scope(), FileScope::Panel(_, None)));
+        check_ink(flow.scope());
+        for command in [FileCommand::Save, FileCommand::SaveAs] {
+            assert!(!background.allows(command, source, flow.scope()));
+        }
+        let blocked = file_availability(&sessions, flow.scope(), false);
+        assert!(!blocked.save && !blocked.save_as);
+        flow.dismiss();
+        assert!(flow.scope() == FileScope::Background);
+        check_ink(flow.scope());
     }
 
     #[test]

@@ -19,8 +19,16 @@ pub(crate) struct Table {
     dialect: Dialect,
     ready: Option<Ready>,
     state: TablePane,
+    // Keep an exact Source caret when the same cell returns, including
+    // a missing cell or empty projection with no equivalent Source range.
+    link: Option<SourceLink>,
     current: Option<Request>,
     running: Arc<()>,
+}
+
+struct SourceLink {
+    cell: Option<(usize, usize)>,
+    offset: u64,
 }
 
 impl Table {
@@ -40,6 +48,7 @@ impl Table {
                 bytes,
                 offsets: offsets.into(),
             }),
+            link: None,
             current: None,
             running: Arc::new(()),
         })
@@ -97,6 +106,71 @@ impl Table {
         })
     }
 
+    pub(crate) fn needs_source_mapping(&self) -> bool {
+        // A record move supplies its own destination before the rebuild.
+        self.state.cursor.selected.is_none()
+    }
+
+    pub(crate) fn source_unchanged(&self) -> bool {
+        self.ready.is_none()
+            || self
+                .link
+                .as_ref()
+                .is_some_and(|link| link.cell == self.state.cursor.selected)
+    }
+
+    pub(crate) fn source_range(&self) -> Result<Option<std::ops::Range<u64>>, TableError> {
+        let Some((record, column)) = self.state.cursor.selected else {
+            return Ok(None);
+        };
+        let Some(ready) = &self.ready else {
+            return Ok(None);
+        };
+        ready
+            .offsets
+            .field_range(&ready.bytes, self.dialect, record, column)
+    }
+
+    pub(crate) fn remember_source(&mut self, offset: u64) {
+        self.link = Some(SourceLink {
+            cell: self.state.cursor.selected,
+            offset,
+        });
+    }
+
+    /// Returns whether revealing a newly chosen record cleared the projection.
+    pub(crate) fn follow_source(&mut self, offset: u64) -> Result<bool, TableError> {
+        let Some(ready) = &self.ready else {
+            return Ok(false);
+        };
+        if self.link.as_ref().is_some_and(|link| link.offset == offset) {
+            return Ok(false);
+        }
+        let Some(cell) = ready.offsets.caret(&ready.bytes, self.dialect, offset)? else {
+            return Ok(false);
+        };
+        let mut cleared = false;
+        if self.state.cursor.selected != Some(cell) {
+            let mut row = cell.0;
+            if let Some(order) = &self.state.projection {
+                if let Some(display) = order.display_row(cell.0, self.state.header) {
+                    row = display;
+                } else {
+                    self.state.projection = None;
+                    self.state.empty_column = None;
+                    cleared = true;
+                }
+            }
+            self.state.set_selected(Some(cell));
+            self.state.cursor.position = super::Position {
+                record: row as u64,
+                ..Default::default()
+            };
+        }
+        self.remember_source(offset);
+        Ok(cleared)
+    }
+
     pub(crate) fn capture_move(&mut self) -> std::sync::Weak<()> {
         let token = Arc::new(());
         let request = Arc::downgrade(&token);
@@ -128,6 +202,7 @@ impl Table {
         if (content, dialect) != (self.content, self.dialect) {
             self.current = None;
             self.ready = None;
+            self.link = None;
             self.cancel_order();
             self.cancel_move();
             self.state.projection = None;

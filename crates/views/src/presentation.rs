@@ -57,6 +57,9 @@ enum PaneView {
 }
 
 impl PaneView {
+    const TABLE: Self = Self::Surface(ViewState {
+        active: Display::Table,
+    });
     const SOURCE: Self = Self::Surface(ViewState {
         active: Display::Text,
     });
@@ -200,19 +203,23 @@ pub enum Content {
 impl Presentation {
     /// The other representation, retaining its original identity and availability.
     pub fn view_destination(&self) -> Option<Control> {
-        let tool = match self.content {
-            Content::Note { .. } => Tool::ViewSource,
-            Content::Source { .. } => Tool::ViewNote,
-            Content::Gallery { .. } => return None,
-        };
+        if matches!(self.content, Content::Gallery { .. }) {
+            return None;
+        }
         let mode = self
             .modes
             .iter()
             .find(|mode| matches!(mode.state, State::Selected(false)))?;
+        let tool = match mode.activation.map(|intent| intent.0) {
+            Some(Action::View(_, Display::Table)) => None,
+            Some(Action::View(_, Display::Text)) => Some(Tool::ViewSource),
+            _ if matches!(self.content, Content::Source { .. }) => Some(Tool::ViewNote),
+            _ => return None,
+        };
         Some(Control {
             id: mode.id,
-            label: tool.label(),
-            tool: Some(tool),
+            label: tool.map_or(en::VIEW_TABLE, |tool| tool.label()),
+            tool,
             activation: mode.activation,
             state: State::Normal,
         })
@@ -293,7 +300,14 @@ impl Presenter {
         let Some(table) = &mut e.pane.table else {
             return Accepted::Dropped;
         };
-        table.accept(surface, reply, visible)
+        let accepted = table.accept(surface, reply, visible);
+        if matches!(accepted, Accepted::Visible | Accepted::Hidden)
+            && e.pane.view == PaneView::TABLE
+            && table.needs_source_mapping()
+        {
+            e.follow_source();
+        }
+        accepted
     }
 
     /// The sample note and gallery do not present document surfaces.
@@ -337,8 +351,8 @@ impl Presenter {
             return false;
         }
         match action {
-            Action::View(Some(target), Display::Text) => {
-                editor.pane.view != PaneView::SOURCE && target == editor.view_target()
+            Action::View(Some(target), display) => {
+                target == editor.view_target() && editor.can_switch(display)
             }
             Action::SampleNote(Some(target)) => {
                 editor.pane.view != PaneView::SampleNote && target == editor.view_target()
@@ -384,10 +398,12 @@ impl Presenter {
 
     pub fn activate(&mut self, Intent(action): Intent) {
         match (&mut self.0, action) {
-            (Model::Editor(editor), Action::View(Some(target), Display::Text))
-                if editor.close.is_none() && target == editor.view_target() =>
+            (Model::Editor(editor), Action::View(Some(target), display))
+                if editor.close.is_none()
+                    && target == editor.view_target()
+                    && editor.can_switch(display) =>
             {
-                editor.switch(PaneView::SOURCE)
+                editor.switch(PaneView::Surface(ViewState { active: display }))
             }
             (Model::Editor(editor), Action::SampleNote(Some(target)))
                 if editor.close.is_none() && target == editor.view_target() =>
@@ -422,6 +438,25 @@ impl Presenter {
                         controls[0].activation = None;
                     }
                     controls
+                } else if editor.pane.table.is_some() {
+                    let target = Some(editor.view_target());
+                    [
+                        ("table", en::TABLE, Display::Table),
+                        ("source", en::SOURCE, Display::Text),
+                    ]
+                    .into_iter()
+                    .map(|(id, label, display)| {
+                        Control::new(
+                            id,
+                            label,
+                            State::Selected(
+                                editor.pane.view
+                                    == PaneView::Surface(ViewState { active: display }),
+                            ),
+                            Some(Action::View(target, display)),
+                        )
+                    })
+                    .collect()
                 } else {
                     Vec::new()
                 };

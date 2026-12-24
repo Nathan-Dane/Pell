@@ -604,3 +604,92 @@ fn table_move_rejects_composition_and_read_only_inspection() {
     let frame = grid.surface_key();
     assert!(window.capture_table_move(frame).is_err());
 }
+
+fn switch(p: &mut Presenter) {
+    let intent = p
+        .present()
+        .view_destination()
+        .expect("view")
+        .activation
+        .expect("switch");
+    assert!(p.accepts_document_intent(intent));
+    p.activate(intent);
+}
+
+#[test]
+fn table_switch_rejects_retired_jobs_and_maps_after_source_edits_and_history() {
+    let _guard = TABLE_JOB_TEST.lock().expect("exclusive slots");
+    let (screen, script) = opened();
+    let mut window = WindowSessions::new(screen);
+    let id = window.active_id().expect("tab");
+    let moved = planned(&mut window, 2, 0);
+    let order = presenter(&mut window)
+        .table_mut(id)
+        .expect("live")
+        .start_order(sorted())
+        .expect("sort")
+        .run(|| false)
+        .expect("reply");
+    switch(presenter(&mut window));
+    assert!(window.table_work().expect("source").is_none());
+    switch(presenter(&mut window));
+    assert_eq!(window.deliver_table_move(moved), Err(Rejection::Stale));
+    let p = presenter(&mut window);
+    assert_eq!(
+        p.table_mut(id).expect("live").accept_order(order),
+        Err(TableError::Stale)
+    );
+    switch(p);
+    let input = p.source_input().expect("source");
+    assert_eq!(&input.text[input.selected()], "3");
+    let old = p
+        .present()
+        .view_destination()
+        .expect("table")
+        .activation
+        .expect("intent");
+    p.replace_source(&input, "30").expect("edit");
+    assert!(!p.accepts_document_intent(old));
+    let changed = TEXT.replace(",3", ",30");
+    assert_eq!(p.draft().expect("changed").text(), changed);
+    assert!(p.file_identity().expect("dirty").modified);
+    assert!(window.table_work().expect("source").is_none());
+    switch(presenter(&mut window));
+    assert!(presenter(&mut window).table(id).is_none());
+    let late = work(&mut window).execute();
+    switch(presenter(&mut window));
+    switch(presenter(&mut window));
+    let current = work(&mut window).execute();
+    assert_eq!(window.deliver_table(late), Accepted::Dropped);
+    assert_eq!(window.deliver_table(current), Accepted::Visible);
+    let p = presenter(&mut window);
+    let grid = p.table(id).expect("fresh");
+    assert_eq!(grid.selected, Some((2, 1)));
+    assert_eq!(
+        grid.visible(grid.surface_key(), 2..3, 1..2)
+            .expect("row")
+            .cells[0]
+            .value,
+        "30"
+    );
+    p.activate(p.present().undo.activation.expect("undo"));
+    assert_eq!(p.draft().expect("original").text(), TEXT);
+    assert!(!p.file_identity().expect("clean").modified);
+    switch(p);
+    let super::super::Content::Source { redo, .. } = p.present().content else {
+        unreachable!()
+    };
+    p.activate(redo.activation.expect("redo"));
+    assert_eq!(p.draft().expect("redone").text(), changed);
+    let intent = p
+        .present()
+        .view_destination()
+        .expect("table")
+        .activation
+        .expect("intent");
+    p.request_close().expect("pending");
+    assert!(!p.accepts_document_intent(intent));
+    p.activate(intent);
+    assert!(p.source_capture().is_some());
+    assert_eq!(script.requests(), [(0, TEXT.len() + 1)]);
+}

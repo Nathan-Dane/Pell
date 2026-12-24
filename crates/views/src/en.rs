@@ -1,3 +1,6 @@
+pub const TABLE: &str = "Table";
+pub const VIEW_TABLE: &str = "View Table";
+pub const ORDER_CLEARED: &str = "Sort and filter cleared to reveal the selected record";
 pub const NOTE: &str = "Note";
 pub const SOURCE: &str = "Source";
 pub const VIEW_SOURCE: &str = "View Source";

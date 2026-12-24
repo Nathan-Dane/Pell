@@ -116,12 +116,8 @@ impl TableIndex<'_> {
         file_record: usize,
         column: usize,
     ) -> Result<Option<Range<u64>>, TableError> {
-        if file_record >= self.records() || column >= self.columns() {
-            return Ok(None);
-        }
-        let mut fields = Vec::new();
-        self.record(file_record, &mut fields)?;
-        Ok(fields.get(column).map(|field| field.range.clone()))
+        self.offsets
+            .field_range(self.bytes, self.key.dialect, file_record, column)
     }
 
     /// File record, column and raw range containing this source byte.
@@ -130,11 +126,7 @@ impl TableIndex<'_> {
         if offset >= self.offsets.scanned as u64 {
             return Ok(None);
         }
-        let after = self
-            .offsets
-            .starts
-            .partition_point(|&start| u64::from(start) <= offset);
-        let Some(file_record) = after.checked_sub(1) else {
+        let Some(file_record) = self.offsets.record_at(offset) else {
             return Ok(None);
         };
         let mut fields = Vec::new();
@@ -151,13 +143,70 @@ impl TableIndex<'_> {
         row: usize,
         scratch: &mut Vec<Field>,
     ) -> Result<(&[u8], u64), TableError> {
-        let start = self.offsets.starts[row] as usize;
+        self.offsets
+            .record(self.bytes, self.key.dialect, row, scratch)
+    }
+}
+
+impl Offsets {
+    fn record_at(&self, offset: u64) -> Option<usize> {
+        self.starts
+            .partition_point(|&start| u64::from(start) <= offset)
+            .checked_sub(1)
+    }
+
+    pub(super) fn field_range(
+        &self,
+        bytes: &[u8],
+        dialect: Dialect,
+        record: usize,
+        column: usize,
+    ) -> Result<Option<Range<u64>>, TableError> {
+        if record >= self.starts.len() || column >= self.columns {
+            return Ok(None);
+        }
+        let mut fields = Vec::new();
+        self.record(bytes, dialect, record, &mut fields)?;
+        Ok(fields.get(column).map(|field| field.range.clone()))
+    }
+
+    // Unlike exact byte lookup, a caret on a separator belongs to the field
+    // before it. This includes empty fields, both bytes of CRLF and final EOF.
+    pub(super) fn caret(
+        &self,
+        bytes: &[u8],
+        dialect: Dialect,
+        offset: u64,
+    ) -> Result<Option<(usize, usize)>, TableError> {
+        if offset > self.scanned as u64
+            || (offset == self.scanned as u64 && self.state != TableState::Complete)
+        {
+            return Ok(None);
+        }
+        let Some(record) = self.record_at(offset) else {
+            return Ok(None);
+        };
+        let mut fields = Vec::new();
+        self.record(bytes, dialect, record, &mut fields)?;
+        Ok(fields
+            .iter()
+            .rposition(|field| field.range.start <= offset)
+            .map(|column| (record, column)))
+    }
+
+    fn record<'a>(
+        &self,
+        bytes: &'a [u8],
+        dialect: Dialect,
+        row: usize,
+        scratch: &mut Vec<Field>,
+    ) -> Result<(&'a [u8], u64), TableError> {
+        let start = self.starts[row] as usize;
         let next = self
-            .offsets
             .starts
             .get(row + 1)
-            .map_or(self.offsets.scanned, |n| *n as usize);
-        let raw = &self.bytes[start..next];
+            .map_or(self.scanned, |n| *n as usize);
+        let raw = &bytes[start..next];
         // The scanner already established this boundary, so only the final
         // terminator can be outside quotes.
         let body = raw
@@ -166,7 +215,7 @@ impl TableIndex<'_> {
             .or_else(|| raw.strip_suffix(b"\n"))
             .unwrap_or(raw);
         scratch.clear();
-        fields(body, start as u64, self.key.dialect, scratch).map_err(TableError::Field)?;
+        fields(body, start as u64, dialect, scratch).map_err(TableError::Field)?;
         Ok((body, start as u64))
     }
 }

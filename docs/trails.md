@@ -178,6 +178,11 @@ are three different decisions.
    [CSV](../formats/adapters/csv/README.md) or [TSV](../formats/adapters/tsv/README.md)
    adapter. An extension grants no write permission.
 
+For complete delimited input follow [display selection](../crates/views/src/surface/open.rs)
+through promotion into the [pane index](../crates/views/src/surface/table/lifetime.rs).
+Check both access paths with `cargo test --locked -p pell-views --test table_open`
+and late replies with `cargo test --locked -p pell-views --lib table`.
+
 For untrimmed bytes trace [byte sources](../crates/actions/src/files/source.rs)
 and [streaming safety](../crates/storage/src/inspection/safety.rs). Run
 `cargo test --locked -p pell-storage --test windows` for file changes and split

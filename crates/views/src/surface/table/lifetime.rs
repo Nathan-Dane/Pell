@@ -1,0 +1,397 @@
+use super::{Dialect, GridState, IndexKey, TableError, TableIndex, index::Offsets};
+use crate::surface::{ContentKey, Display, SurfaceKey};
+use pell_actions::{OpenId, SavedText};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+
+struct Ready {
+    bytes: Arc<[u8]>,
+    offsets: Arc<Offsets>,
+}
+
+/// The open worker has the pane ticket and bytes before the workspace assigns
+/// an OpenId. Only the live owner can project them into a particular tab.
+pub(crate) struct Table {
+    pane: u64,
+    content: ContentKey,
+    dialect: Dialect,
+    ready: Option<Ready>,
+    current: Option<Request>,
+    running: Arc<()>,
+}
+
+impl Table {
+    pub(crate) fn new(
+        pane: u64,
+        content: ContentKey,
+        bytes: Arc<[u8]>,
+        dialect: Dialect,
+    ) -> Result<Self, TableError> {
+        let offsets = Offsets::build(dialect, &bytes, || false)?;
+        Ok(Self {
+            pane,
+            content,
+            dialect,
+            ready: Some(Ready {
+                bytes,
+                offsets: offsets.into(),
+            }),
+            current: None,
+            running: Arc::new(()),
+        })
+    }
+
+    /// The write probe and promotion verified exactly the same bytes.
+    pub(crate) fn promote(&mut self, snapshot: pell_actions::Snapshot) {
+        self.content = ContentKey::Session(snapshot);
+    }
+
+    fn key(&self, open: OpenId) -> IndexKey {
+        IndexKey {
+            open,
+            pane: self.pane,
+            content: self.content,
+            dialect: self.dialect,
+        }
+    }
+
+    pub(crate) fn grid(&self, surface: SurfaceKey) -> Option<GridState<'_>> {
+        if surface.display != Display::Table || surface.content != self.content {
+            return None;
+        }
+        let ready = self.ready.as_ref()?;
+        Some(GridState::project(
+            surface,
+            TableIndex {
+                key: self.key(surface.open),
+                bytes: &ready.bytes,
+                offsets: ready.offsets.clone(),
+            },
+        ))
+    }
+
+    fn invalidate(&mut self, content: ContentKey, dialect: Dialect) {
+        if (content, dialect) != (self.content, self.dialect) {
+            self.current = None;
+            self.ready = None;
+            self.content = content;
+            self.dialect = dialect;
+        }
+    }
+
+    pub(crate) fn edited(&mut self, snapshot: pell_actions::Snapshot) {
+        self.invalidate(ContentKey::Session(snapshot), self.dialect);
+    }
+
+    pub(crate) fn cancel(&mut self) {
+        self.current = None;
+    }
+
+    pub(crate) fn start(
+        &mut self,
+        surface: SurfaceKey,
+        capture: impl FnOnce() -> Result<(SavedText, &'static [u8]), pell_actions::Rejection>,
+    ) -> Result<Option<TableWork>, pell_actions::Rejection> {
+        self.invalidate(surface.content, self.dialect);
+        if surface.display != Display::Table
+            || self.ready.is_some()
+            || self
+                .current
+                .as_ref()
+                .is_some_and(|request| Arc::strong_count(&request.token) > 1)
+        {
+            return Ok(None);
+        }
+        let slot = Slot::reserve(&self.running).ok_or(pell_actions::Rejection::Busy)?;
+        let (text, prefix) = capture()?;
+        let key = self.key(surface.open);
+        let token = Arc::new(AtomicBool::new(false));
+        self.current = Some(Request {
+            key,
+            token: token.clone(),
+        });
+        Ok(Some(TableWork {
+            key,
+            token,
+            text,
+            prefix,
+            _slot: slot,
+        }))
+    }
+
+    pub(crate) fn accept(
+        &mut self,
+        surface: SurfaceKey,
+        reply: TableReply,
+        visible: bool,
+    ) -> Accepted {
+        self.invalidate(surface.content, self.dialect);
+        let Some(current) = &self.current else {
+            return Accepted::Dropped;
+        };
+        // A complete rebuild always replaces an empty index at record and
+        // byte zero. No partial result may be appended or replayed.
+        if self.ready.is_some()
+            || reply.key != self.key(surface.open)
+            || reply.key != current.key
+            || !Arc::ptr_eq(&reply.token, &current.token)
+        {
+            return Accepted::Dropped;
+        }
+        self.current = None;
+        match reply.result {
+            Ok(ready) => self.ready = Some(ready),
+            Err(error) => return Accepted::Failed(error),
+        }
+        if visible && surface.display == Display::Table {
+            Accepted::Visible
+        } else {
+            Accepted::Hidden
+        }
+    }
+}
+
+// One allocation per request. A late reply keeps its own identity alive even
+// if a canceled request is immediately replaced at the very same key.
+struct Request {
+    key: IndexKey,
+    token: Arc<AtomicBool>,
+}
+
+impl Drop for Request {
+    fn drop(&mut self) {
+        self.token.store(true, Ordering::Relaxed);
+    }
+}
+
+static RUNNING: AtomicUsize = AtomicUsize::new(0);
+
+/// The worker owns both reservations through return, including after close.
+/// Completed replies waiting for delivery no longer occupy a worker.
+struct Slot {
+    _pane: Arc<()>,
+}
+
+impl Slot {
+    fn reserve(pane: &Arc<()>) -> Option<Self> {
+        if Arc::strong_count(pane) != 1 {
+            return None;
+        }
+        RUNNING
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < 2).then_some(n + 1)
+            })
+            .ok()?;
+        Some(Self {
+            _pane: pane.clone(),
+        })
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        RUNNING.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+pub struct TableWork {
+    key: IndexKey,
+    token: Arc<AtomicBool>,
+    text: SavedText,
+    prefix: &'static [u8],
+    _slot: Slot,
+}
+
+pub struct TableReply {
+    key: IndexKey,
+    token: Arc<AtomicBool>,
+    result: Result<Ready, TableError>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Accepted {
+    Dropped,
+    Hidden,
+    Visible,
+    Failed(TableError),
+}
+
+impl TableReply {
+    pub(crate) fn open(&self) -> OpenId {
+        self.key.open
+    }
+}
+
+impl TableWork {
+    pub fn execute(self) -> TableReply {
+        let result = self.rebuild();
+        TableReply {
+            key: self.key,
+            token: self.token,
+            result,
+        }
+    }
+
+    fn rebuild(&self) -> Result<Ready, TableError> {
+        let canceled = || self.token.load(Ordering::Relaxed);
+        let text = self.text.content();
+        let mut bytes = Vec::with_capacity(self.prefix.len() + text.len_bytes());
+        bytes.extend_from_slice(self.prefix);
+        for chunk in text
+            .chunks(0..text.len_bytes())
+            .map_err(|_| TableError::Stale)?
+        {
+            for part in chunk.as_bytes().chunks(pell_format_tabular::MAX_STEP_BYTES) {
+                if canceled() {
+                    return Err(TableError::Stale);
+                }
+                bytes.extend_from_slice(part);
+            }
+        }
+        let offsets = Offsets::build(self.key.dialect, &bytes, canceled)?;
+        Ok(Ready {
+            bytes: bytes.into(),
+            offsets: offsets.into(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::TABLE_JOB_TEST;
+    use super::*;
+    use crate::presentation::gallery_table::COMMA;
+    use pell_actions::Session;
+
+    #[test]
+    fn dropping_unexecuted_work_releases_application_and_pane_slots() {
+        let _guard = TABLE_JOB_TEST.lock().expect("exclusive slots");
+        let session = Session::new("a,b".into());
+        let surface = SurfaceKey {
+            open: OpenId::new(),
+            display: Display::Table,
+            settings: 0,
+            generation: 1,
+            content: ContentKey::Session(session.snapshot()),
+        };
+        let [mut first, mut second, mut third] = [1, 2, 3].map(|pane| {
+            Table::new(
+                pane,
+                ContentKey::Custom(pane),
+                Arc::from(&b"a,b"[..]),
+                COMMA,
+            )
+            .expect("initial")
+        });
+        let start = |table: &mut Table| table.start(surface, || Ok((session.capture()?, b"")));
+        let reserve = |table: &mut Table| start(table).expect("available slot").expect("work");
+        let a = reserve(&mut first);
+        let b = reserve(&mut second);
+        assert!(matches!(
+            start(&mut third),
+            Err(pell_actions::Rejection::Busy)
+        ));
+        drop(a);
+        let c = reserve(&mut third);
+        assert!(matches!(
+            start(&mut first),
+            Err(pell_actions::Rejection::Busy)
+        ));
+        drop(b);
+        let retry = reserve(&mut first);
+        drop((c, retry));
+        assert_eq!(RUNNING.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn returning_to_the_same_dialect_and_continuing_reject_retired_requests_in_any_order() {
+        let _guard = TABLE_JOB_TEST.lock().expect("exclusive slots");
+        let session = Session::new("a,b\n1,2\n3,4".into());
+        let mut surface = SurfaceKey {
+            open: OpenId::new(),
+            display: Display::Table,
+            settings: 0,
+            generation: 1,
+            content: ContentKey::Session(session.snapshot()),
+        };
+        let alternative = Dialect {
+            delimiter: b';',
+            ..COMMA
+        };
+        for middle in [COMMA, alternative] {
+            for order in [
+                [0, 1, 2],
+                [0, 2, 1],
+                [1, 0, 2],
+                [1, 2, 0],
+                [2, 0, 1],
+                [2, 1, 0],
+            ] {
+                let mut table = Table::new(1, ContentKey::Custom(1), Arc::from(&b"a,b"[..]), COMMA)
+                    .expect("initial");
+                let mut replies = [COMMA, middle, COMMA].map(|dialect| {
+                    if table.dialect == dialect {
+                        table.cancel();
+                    }
+                    table.invalidate(surface.content, dialect);
+                    let work = table
+                        .start(surface, || Ok((session.capture()?, b"")))
+                        .expect("capture")
+                        .expect("job");
+                    let reply = work.execute();
+                    assert_eq!(Arc::strong_count(&table.running), 1);
+                    Some(reply)
+                });
+                let mut accepted = false;
+                for which in order {
+                    let result = table.accept(surface, replies[which].take().expect("reply"), true);
+                    assert_eq!(
+                        result,
+                        if which == 2 {
+                            Accepted::Visible
+                        } else {
+                            Accepted::Dropped
+                        }
+                    );
+                    accepted |= which == 2;
+                    assert_eq!(table.grid(surface).is_some(), accepted);
+                }
+                let ready = table.grid(surface).expect("ready");
+                let window = ready.visible(surface, 0..10, 0..2).expect("frame");
+                assert_eq!(
+                    window
+                        .cells
+                        .iter()
+                        .map(|c| c.value.as_str())
+                        .collect::<Vec<_>>(),
+                    ["a", "b", "1", "2", "3", "4"]
+                );
+                let key = ready.index_key();
+                let offsets = ready.index.offsets.clone();
+                surface.display = Display::Bytes;
+                for _ in 0..3 {
+                    surface.generation += 1;
+                    assert!(table.grid(surface).is_none());
+                    assert!(
+                        table
+                            .start(surface, || unreachable!())
+                            .expect("no work")
+                            .is_none()
+                    );
+                }
+                surface.display = Display::Table;
+                let returned = table.grid(surface).expect("same index");
+                assert_eq!(returned.index_key(), key);
+                assert!(Arc::ptr_eq(&offsets, &returned.index.offsets));
+                assert!(
+                    table
+                        .start(surface, || unreachable!())
+                        .expect("no work")
+                        .is_none()
+                );
+            }
+        }
+    }
+}

@@ -1,5 +1,6 @@
 //! Portable window sessions. The native host mounts views and schedules work.
 //! Only this owner may route a completion to an open item.
+use crate::surface::table::{Accepted, TableReply, TableWork};
 use crate::{
     CloseStep, Workspace,
     operations::{FileError, FileKind, FileLifecycle, FilePhase, FileSource, OpenId, Rechecks},
@@ -170,6 +171,36 @@ impl WindowSessions {
             self.browser.forget_open(id);
         }
         self.workspace.replace_active(screen)
+    }
+
+    /// Only the front pane may request a rebuild. Opening already supplied
+    /// the first index, including for background and read-only tabs.
+    pub fn table_work(&mut self) -> Result<Option<TableWork>, pell_actions::Rejection> {
+        let Some(id) = self.active_id() else {
+            return Ok(None);
+        };
+        match self.active_mut() {
+            Some(Screen::Example(p)) => p.table_work(id),
+            _ => Ok(None),
+        }
+    }
+
+    pub fn cancel_table(&mut self) {
+        if let Some(Screen::Example(p)) = self.active_mut() {
+            p.cancel_table();
+        }
+    }
+
+    pub fn deliver_table(&mut self, reply: TableReply) -> Accepted {
+        let visible = self.active_id() == Some(reply.open());
+        let Some((_, Screen::Example(p))) = self
+            .workspace
+            .iter_mut()
+            .find(|(id, _)| *id == reply.open())
+        else {
+            return Accepted::Dropped;
+        };
+        p.deliver_table(reply, visible)
     }
 
     pub fn deliver_page(&mut self, ticket: u64, response: Delivery) -> Option<OpenId> {

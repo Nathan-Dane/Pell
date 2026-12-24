@@ -18,7 +18,10 @@ mod viewport;
 pub use super::en::UNAVAILABLE;
 pub use super::source::{Affinity, Anchor, CommandError, Direction, Selection, Viewport, Zoom};
 use super::{EditIntent, SAMPLE, en, task_marker};
-use crate::surface::{ContentKey, Display, SurfaceKey, ViewState};
+use crate::surface::{
+    ContentKey, Display, Shown, SurfaceKey, ViewState,
+    table::{Accepted, GridState, TableReply, TableWork},
+};
 use crate::{file_type::FileType, icon::Icon, tool::Tool};
 pub use clipboard::{ClipboardCommand, ClipboardReply, ClipboardRequest};
 pub use close::{CloseAnswer, CloseRequest};
@@ -222,6 +225,65 @@ pub enum Line {
 }
 
 impl Presenter {
+    pub fn shown(&self) -> Option<Shown> {
+        let Model::Editor(e) = &self.0 else {
+            return None;
+        };
+        let PaneView::Surface(view) = e.pane.view else {
+            return None;
+        };
+        let mut shown = e.pane.opened.unwrap_or_else(|| Shown::text(None));
+        shown.display = view.active;
+        shown.recognized = e.session.saved.as_ref().and_then(|saved| saved.recognized);
+        Some(shown)
+    }
+
+    pub fn table(&self, open: pell_actions::OpenId) -> Option<GridState<'_>> {
+        let Model::Editor(e) = &self.0 else {
+            return None;
+        };
+        e.pane.table.as_ref()?.grid(self.surface_key(open)?)
+    }
+
+    pub(crate) fn table_work(
+        &mut self,
+        open: pell_actions::OpenId,
+    ) -> Result<Option<TableWork>, Rejection> {
+        let Some(surface) = self.surface_key(open) else {
+            return Ok(None);
+        };
+        let Model::Editor(e) = &mut self.0 else {
+            return Ok(None);
+        };
+        let Some(table) = &mut e.pane.table else {
+            return Ok(None);
+        };
+        table.start(surface, || {
+            Ok((e.session.actions.capture()?, e.session.prefix().as_bytes()))
+        })
+    }
+
+    pub(crate) fn cancel_table(&mut self) {
+        if let Model::Editor(e) = &mut self.0
+            && let Some(table) = &mut e.pane.table
+        {
+            table.cancel();
+        }
+    }
+
+    pub(crate) fn deliver_table(&mut self, reply: TableReply, visible: bool) -> Accepted {
+        let Some(surface) = self.surface_key(reply.open()) else {
+            return Accepted::Dropped;
+        };
+        let Model::Editor(e) = &mut self.0 else {
+            return Accepted::Dropped;
+        };
+        let Some(table) = &mut e.pane.table else {
+            return Accepted::Dropped;
+        };
+        table.accept(surface, reply, visible)
+    }
+
     /// The sample note and gallery do not present document surfaces.
     pub fn surface_key(&self, open: pell_actions::OpenId) -> Option<SurfaceKey> {
         let Model::Editor(editor) = &self.0 else {
@@ -380,7 +442,7 @@ impl Presenter {
                     modes,
                     undo: history("undo", Tool::Undo, HistoryCommand::Undo),
                     content: match editor.pane.view {
-                        PaneView::SOURCE => Content::Source { redo, status },
+                        PaneView::Surface(_) => Content::Source { redo, status },
                         PaneView::SampleNote => Content::Note {
                             lines: lines(
                                 sample_text.as_deref().expect("Note requires a sample"),
@@ -389,7 +451,6 @@ impl Presenter {
                             redo,
                             status,
                         },
-                        PaneView::Surface(_) => unreachable!("only text is offered by the editor"),
                     },
                 }
             }

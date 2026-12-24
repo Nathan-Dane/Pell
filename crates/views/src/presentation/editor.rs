@@ -42,6 +42,8 @@ pub(super) struct EditorSession {
 }
 
 pub(super) struct PaneState {
+    pub(super) opened: Option<crate::surface::Shown>,
+    pub(super) table: Option<Box<crate::surface::table::Table>>,
     pub(super) view: PaneView,
     pub(super) settings: u64,
     pub(super) source: Pane,
@@ -267,6 +269,8 @@ impl EditorSession {
 impl PaneState {
     fn new(session: &EditorSession) -> Self {
         let mut pane = Self {
+            opened: None,
+            table: None,
             settings: 0,
             view: if session.source_only() {
                 PaneView::SOURCE
@@ -294,6 +298,9 @@ impl PaneState {
     fn observe(&mut self, outcome: &EditOutcome) -> Result<(), Rejection> {
         self.source
             .observe_from(outcome, self.original_selection())?;
+        if let Some(table) = &mut self.table {
+            table.edited(outcome.snapshot());
+        }
         if outcome.delta().is_some() {
             self.composition = None;
             if self.active.is_some() {
@@ -516,3 +523,6 @@ mod modified_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod table_tests;

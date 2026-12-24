@@ -248,18 +248,19 @@ fn selection_uses_projected_rows_and_reveals_cells_across_pins() {
     assert!(renderer.navigate(&mut grid, key, Movement::LastCell));
     assert_eq!(grid.selected, Some((1, 5)));
     assert!(grid.position.x > 0.);
-    let x = grid.position.x;
+    let scrolled = grid.position;
+    assert_eq!(scrolled.record, 2);
     assert!(renderer.pick(&mut grid, key, 60., 10.));
     assert_eq!(grid.selected, Some((0, 0)));
-    assert_eq!(grid.position.x, x);
+    assert_eq!(grid.position, scrolled);
     assert!(renderer.navigate(&mut grid, key, Movement::Right));
     assert_eq!(grid.position.x, 0.);
     assert!(renderer.scroll(&mut grid, key, 200., 0.));
     assert_eq!(grid.selected, Some((0, 1)));
     assert!(renderer.pick(&mut grid, key, 180., 40.));
-    assert_eq!(grid.selected, Some((3, 3)));
+    assert_eq!(grid.selected, Some((4, 3)));
     assert!(grid.position.x <= 184.);
     grid.set_compact(true);
     assert!(!renderer.navigate(&mut grid, key, Movement::Up));
-    assert_eq!(grid.selected, Some((3, 3)));
+    assert_eq!(grid.selected, Some((4, 3)));
 }

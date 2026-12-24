@@ -14,6 +14,7 @@ mod lines;
 pub mod shell;
 pub mod sidebar;
 mod status;
+pub mod table_tools;
 mod viewport;
 pub use super::en::UNAVAILABLE;
 pub use super::source::{Affinity, Anchor, CommandError, Direction, Selection, Viewport, Zoom};

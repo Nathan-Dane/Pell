@@ -406,7 +406,8 @@ the status is announced as **Document details** with its counts.
 Use raw or larger files to check read-only inspection. Scroll in both axes
 to the pane edges behind the floating controls. On a file larger than 128 KiB,
 try Next and Previous with Space or Enter. Check the byte offsets. Pages
-containing raw bytes show quoted text and separate hexadecimal rows. Try an
+containing raw bytes show a byte offset on each row. Check that quoted text
+and hexadecimal bytes appear in file order as you scroll sideways. Try an
 empty file and a missing path to compare their messages. Check that a
 single-page raw file has no next or previous page.
 

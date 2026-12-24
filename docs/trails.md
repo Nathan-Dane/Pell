@@ -159,7 +159,13 @@ are three different decisions.
    [Files::open_checked](../crates/views/src/presentation/files.rs), trace
    the disk probe and exact match before promotion. `ReadOnlyReason` there turns
    a refused probe into the text under Writing in File details.
-3. Follow [recognition](../crates/views/src/surface/registry.rs) from the
+3. Follow [byte rows](../crates/views/src/surface/bytes.rs) from the page
+   ticket through the [content host](../crates/ui/src/content.rs) to
+   [byte drawing and accessible runs](../crates/ui/src/content/bytes.rs).
+   Check page navigation with `cargo test --locked -p pell-ui --lib inspection`,
+   row order with `cargo test --locked -p pell-ui --lib content` and dock
+   clearance with `cargo test --locked -p pell-ui --lib viewport`.
+4. Follow [recognition](../crates/views/src/surface/registry.rs) from the
    opening page and from `record_save` after the destination is accepted.
    Run `cargo test --locked -p pell-views --test recognition`. For filename
    hints follow [format core](../formats/core/src/lib.rs) to
@@ -493,7 +499,8 @@ the tint and opaque masks. If borders ignore Increase contrast, start at
 `cargo test --locked -p pell-ui --lib increased_contrast`. For macOS traffic lights compare the transparent
 [hit shield](../crates/ui/src/chrome.rs) with `ButtonFade` in the
 [viewport](../crates/ui/src/viewport.rs), which dims text near them. The
-editor places those glyphs itself in `dimmed_glyphs`.
+[shared line painter](../crates/ui/src/content/line.rs) places those glyphs
+for both the editor and byte listings in `dimmed_glyphs`.
 Run `cargo test --locked -p pell-ui --lib window_buttons` and `traffic_light`. For the editor islands follow [live paint](../crates/ui/src/editor/layout.rs)
 through [local surfaces](../crates/ui/src/surfaces/local.rs) to the
 [filter](../crates/ui/src/surfaces/blur.rs) and [glyph admission](../crates/ui/src/surfaces/blur/glyph/cache.rs).

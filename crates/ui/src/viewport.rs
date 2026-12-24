@@ -126,6 +126,32 @@ pub(super) fn scroll_thumb(
     ))
 }
 
+pub(super) fn content_thumb(
+    bounds: Bounds<Pixels>,
+    above: Pixels,
+    below: Pixels,
+    overflow: Pixels,
+    scrolled: Pixels,
+) -> Option<Bounds<Pixels>> {
+    let right = bounds.right() - SCROLL_THUMB_INSET;
+    let track = Bounds::from_corners(
+        point(right - SCROLL_THUMB_WIDTH, bounds.top() + above),
+        point(right, bounds.bottom() - below),
+    );
+    scroll_thumb(track, bounds.size.height, overflow, scrolled)
+}
+
+pub(super) fn visible_rows(
+    bounds: Bounds<Pixels>,
+    first_top: Pixels,
+    height: Pixels,
+    rows: usize,
+) -> std::ops::Range<usize> {
+    let first = ((bounds.top() - first_top) / height).floor() as usize;
+    let end = ((bounds.bottom() - first_top) / height).ceil() as usize;
+    first.min(rows)..end.min(rows)
+}
+
 /// Position only. It takes no pointer input, focus or accessible node.
 pub(super) fn paint_scroll_thumb(thumb: Bounds<Pixels>, quiet: u32, window: &mut Window) {
     window.paint_quad(fill(thumb, rgb(quiet).opacity(SCROLL_THUMB_OPACITY)));

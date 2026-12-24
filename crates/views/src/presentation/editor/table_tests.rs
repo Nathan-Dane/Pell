@@ -788,8 +788,8 @@ fn table_switch_clamps_grid_history_and_discards_the_old_decoded_offset() {
     let p = presenter(&mut window);
     switch(p);
     let input = p.source_input().expect("source");
-    let end = input.text.len();
-    p.insert_source(&input, Some(end..end), "\nnew,row,last")
+    let utf16 = input.text.encode_utf16().count();
+    p.insert_source(&input, Some(utf16..utf16), "\nnew,row,last")
         .expect("extend");
     switch(p);
     rebuild(&mut window);
@@ -819,9 +819,10 @@ fn table_switch_unclosed_tail_keeps_both_source_endpoints() {
     p.table_mut(id).expect("table").set_selected(Some((1, 1)));
     switch(p);
     let input = p.source_input().expect("source");
-    let end = input.text.len();
-    p.insert_source(&input, Some(end..end), "\n\"unfinished")
+    let utf16 = input.text.encode_utf16().count();
+    p.insert_source(&input, Some(utf16..utf16), "\n\"unfinished")
         .expect("append");
+    let end = input.text.len();
     let input = p.source_capture().expect("updated");
     let at = |byte| crate::presentation::Anchor {
         byte,

@@ -298,3 +298,48 @@ fn later_raw_bytes_restrict_content_without_replacing_recognition() {
     );
     assert!(inspection.file_facts()[4].value.contains("raw bytes"));
 }
+
+#[test]
+fn byte_rows_follow_page_tickets_but_keep_the_held_generation() {
+    let mut bytes = vec![0xff; EDITABLE_LIMIT + 1];
+    bytes[8191..8195].copy_from_slice("🦀".as_bytes());
+    let script = Script::new(bytes.len() as u64, move |offset, size| {
+        let start = offset as usize;
+        Ok(bytes[start..start + size].to_vec())
+    });
+    let open = OpenId::new();
+    let mut inspection = Inspection::scripted(script.clone());
+    let read = inspection.take_read().expect("opening").execute();
+    assert!(inspection.deliver(read));
+    let first = inspection.surface_key(open).expect("first");
+    assert!(matches!(first.content, ContentKey::File(_)));
+    assert_eq!(script.requests(), [(0, 8195)]);
+    let next = inspection.present().navigation[1].activation.expect("next");
+    inspection.activate(next);
+    assert!(inspection.surface_key(open).is_none());
+    assert!(inspection.byte_rows(open, first, 8, 0..1).is_none());
+    let read = inspection.take_read().expect("next page").execute();
+    assert!(inspection.deliver(read));
+    let second = inspection.surface_key(open).expect("second");
+    assert_eq!(second.content, first.content);
+    assert!(inspection.byte_rows(open, first, 8, 0..1).is_none());
+    let rows = inspection.byte_rows(open, second, 8, 0..1).expect("row");
+    assert_eq!(rows[0].offset, 8191);
+    assert_eq!(
+        rows[0].runs,
+        [ByteRun::Text("🦀"), ByteRun::Raw(&[0xff; 4])]
+    );
+    turn(&mut inspection, 0);
+    let back = inspection.surface_key(open).expect("first again");
+    assert_eq!(back.content, first.content);
+    assert!(inspection.byte_rows(open, first, 8, 0..1).is_none());
+    assert!(inspection.byte_rows(open, second, 8, 0..1).is_none());
+    let mut other = Inspection::scripted(script);
+    let read = other.take_read().expect("another opening").execute();
+    assert!(other.deliver(read));
+    assert_ne!(
+        other.surface_key(open).expect("other").content,
+        first.content
+    );
+    assert!(other.byte_rows(open, back, 8, 0..1).is_none());
+}

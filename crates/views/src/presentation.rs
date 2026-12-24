@@ -18,7 +18,7 @@ mod viewport;
 pub use super::en::UNAVAILABLE;
 pub use super::source::{Affinity, Anchor, CommandError, Direction, Selection, Viewport, Zoom};
 use super::{EditIntent, SAMPLE, en, task_marker};
-use crate::surface::{Display, ViewState};
+use crate::surface::{ContentKey, Display, SurfaceKey, ViewState};
 use crate::{file_type::FileType, icon::Icon, tool::Tool};
 pub use clipboard::{ClipboardCommand, ClipboardReply, ClipboardRequest};
 pub use close::{CloseAnswer, CloseRequest};
@@ -32,6 +32,7 @@ pub use gallery::find as gallery_find;
 pub use gallery::library as gallery_library;
 pub use gallery::markdown as gallery_markdown;
 pub use gallery::patterns::{COPY_NAME_BYTES, COPY_NAME_EMPTY, COPY_NAME_ERROR, COPY_NAME_LABEL};
+pub use gallery::table as gallery_table;
 pub use input::{SourceCapture, SourceChange, SourceCommand, SourceInput, SourceWindow};
 pub use inspection::{
     Delivery, Inspection, InspectionView, ReadEffect, ReadError, SourcePage, SourceSpan,
@@ -221,6 +222,24 @@ pub enum Line {
 }
 
 impl Presenter {
+    /// The sample note and gallery do not present document surfaces.
+    pub fn surface_key(&self, open: pell_actions::OpenId) -> Option<SurfaceKey> {
+        let Model::Editor(editor) = &self.0 else {
+            return None;
+        };
+        let PaneView::Surface(view) = editor.pane.view else {
+            return None;
+        };
+        let (snapshot, generation) = editor.view_target();
+        Some(SurfaceKey {
+            open,
+            content: ContentKey::Session(snapshot),
+            display: view.active,
+            settings: editor.pane.settings,
+            generation,
+        })
+    }
+
     pub fn source_fixture() -> Self {
         let mut presenter = Self::sample(pell_actions::Session::new(SAMPLE.into()));
         let view = presenter

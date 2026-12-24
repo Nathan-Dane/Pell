@@ -7,6 +7,7 @@ pub mod library;
 pub mod markdown;
 pub(crate) mod patterns;
 pub(crate) mod review;
+pub mod table;
 pub mod tree;
 
 use super::{Action, Content, Control, Display, PaneView, Presentation, State, modes};

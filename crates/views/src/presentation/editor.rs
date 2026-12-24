@@ -43,6 +43,7 @@ pub(super) struct EditorSession {
 
 pub(super) struct PaneState {
     pub(super) view: PaneView,
+    pub(super) settings: u64,
     pub(super) source: Pane,
     pub(super) composition: Option<Mark>,
     // A queued selection needs the same freshness check as a replacement.
@@ -266,6 +267,7 @@ impl EditorSession {
 impl PaneState {
     fn new(session: &EditorSession) -> Self {
         let mut pane = Self {
+            settings: 0,
             view: if session.source_only() {
                 PaneView::SOURCE
             } else {

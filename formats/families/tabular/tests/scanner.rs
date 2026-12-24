@@ -322,3 +322,27 @@ fn offsets_never_wrap() {
     assert_eq!(scanner.finish(&mut out), End::Limit(limit));
     assert!(out.is_empty());
 }
+
+#[test]
+fn callbacks_count_only_complete_records() {
+    for (tail, expected, counts) in [
+        ("x,", End::Complete, vec![1, 3, 2]),
+        ("x,\r\n", End::Complete, vec![1, 3, 2]),
+        ("\"x", End::Unclosed { start: 10 }, vec![1, 3]),
+        (
+            &",".repeat(MAX_FIELDS),
+            End::Limit(Limit::Fields { start: 10 }),
+            vec![1, 3],
+        ),
+    ] {
+        let mut scanner = Scanner::new(COMMA, 0);
+        let mut actual = Vec::new();
+        let mut emit = |_: Record, count| actual.push(count);
+        for bytes in [&b"\n\"a,b\",,\r\n"[..], tail.as_bytes()] {
+            let step = scanner.push_with(bytes, &mut emit);
+            assert!(step.limit.is_some() || step.consumed == bytes.len());
+        }
+        assert_eq!(scanner.finish_with(&mut emit), expected);
+        assert_eq!(actual, counts);
+    }
+}

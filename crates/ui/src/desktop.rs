@@ -49,6 +49,7 @@ pub(super) mod tab_list;
 struct NativeState {
     viewport: editor::SavedViewport,
     scroll: ScrollHandle,
+    byte_metrics: crate::content::ByteMetrics,
     failure: Option<&'static str>,
 }
 
@@ -56,10 +57,12 @@ impl NativeState {
     fn exchange(
         &mut self,
         scroll: &mut ScrollHandle,
+        byte_metrics: &mut crate::content::ByteMetrics,
         failure: &mut Option<&'static str>,
         viewport: impl FnOnce(&mut editor::SavedViewport),
     ) {
         std::mem::swap(&mut self.scroll, scroll);
+        std::mem::swap(&mut self.byte_metrics, byte_metrics);
         std::mem::swap(&mut self.failure, failure);
         viewport(&mut self.viewport);
     }
@@ -67,6 +70,7 @@ impl NativeState {
 
 #[derive(Default)]
 pub(super) struct Tabs {
+    pub(super) byte_metrics: crate::content::ByteMetrics,
     /// Native state of every inactive tab. `WindowSessions` alone owns their order.
     parked: HashMap<OpenId, NativeState>,
     recent: Vec<PathBuf>,
@@ -112,6 +116,7 @@ impl Tabs {
     pub fn reset_scroll(&self, id: OpenId) {
         if let Some(native) = self.parked.get(&id) {
             native.scroll.set_offset(Default::default());
+            native.byte_metrics.clear();
         }
     }
 
@@ -205,9 +210,12 @@ impl Host {
 
     /// Mount a tab's native state and return the state it displaced.
     fn exchange(&mut self, mut native: NativeState) -> NativeState {
-        native.exchange(&mut self.scroll, &mut self.file_failure, |viewport| {
-            self.editor.exchange(viewport)
-        });
+        native.exchange(
+            &mut self.scroll,
+            &mut self.tabs.byte_metrics,
+            &mut self.file_failure,
+            |viewport| self.editor.exchange(viewport),
+        );
         native
     }
 
@@ -2697,9 +2705,12 @@ mod tests {
     fn native_state_follows_its_tab_and_retires_with_it() {
         // Stand in for the fields `Host` mounts, which need a window to build.
         fn mount(mounted: &mut NativeState, mut next: NativeState) -> NativeState {
-            next.exchange(&mut mounted.scroll, &mut mounted.failure, |viewport| {
-                std::mem::swap(viewport, &mut mounted.viewport)
-            });
+            next.exchange(
+                &mut mounted.scroll,
+                &mut mounted.byte_metrics,
+                &mut mounted.failure,
+                |viewport| std::mem::swap(viewport, &mut mounted.viewport),
+            );
             next
         }
         let at = |y| gpui::point(px(0.), px(y));
@@ -2708,7 +2719,8 @@ mod tests {
         let mut mounted = NativeState::default();
         let first = workspace.active_id().expect("active item");
         mounted.viewport.offset = at(120.);
-        mounted.scroll.set_offset(at(-40.));
+        mounted.scroll.set_offset(gpui::point(px(-87.), px(-40.)));
+        mounted.byte_metrics = crate::content::ByteMetrics::fixture(first, px(850.));
         mounted.failure = Some("first");
 
         // A new tab starts clean and leaves the previous state parked.
@@ -2717,10 +2729,12 @@ mod tests {
         tabs.parked.insert(first, outgoing);
         assert_eq!(mounted.viewport.offset, at(0.));
         assert_eq!(mounted.scroll.offset(), at(0.));
+        assert_eq!(mounted.byte_metrics.width(), None);
         assert_eq!(mounted.failure, None);
         mounted.viewport.offset = at(7.);
         mounted.viewport.follow = true;
         mounted.scroll.set_offset(at(-9.));
+        mounted.byte_metrics = crate::content::ByteMetrics::fixture(second, px(515.));
 
         assert!(workspace.activate(first));
         let next = tabs.unpark(first);
@@ -2728,7 +2742,8 @@ mod tests {
         tabs.parked.insert(second, outgoing);
         assert_eq!(mounted.viewport.offset, at(120.));
         assert!(!mounted.viewport.follow);
-        assert_eq!(mounted.scroll.offset(), at(-40.));
+        assert_eq!(mounted.scroll.offset(), gpui::point(px(-87.), px(-40.)));
+        assert_eq!(mounted.byte_metrics.width(), Some(px(850.)));
         assert_eq!(mounted.failure, Some("first"));
 
         // Closing the mounted tab restores its successor and keeps nothing else.
@@ -2740,6 +2755,7 @@ mod tests {
         assert_eq!(mounted.viewport.offset, at(7.));
         assert!(mounted.viewport.follow);
         assert_eq!(mounted.scroll.offset(), at(-9.));
+        assert_eq!(mounted.byte_metrics.width(), Some(px(515.)));
         assert_eq!(mounted.failure, None);
         assert!(tabs.parked.is_empty());
     }
@@ -2773,11 +2789,15 @@ mod tests {
             target,
             NativeState {
                 scroll: scroll.clone(),
+                byte_metrics: crate::content::ByteMetrics::fixture(target, px(770.)),
                 ..Default::default()
             },
         );
         assert_eq!(workspace.deliver_page(ticket, reply), Some(target));
+        tabs.byte_metrics = crate::content::ByteMetrics::fixture(first, px(630.));
         tabs.reset_scroll(target);
+        assert_eq!(tabs.parked[&target].byte_metrics.width(), None);
+        assert_eq!(tabs.byte_metrics.width(), Some(px(630.)));
         assert_eq!(scroll.offset(), Default::default());
         assert!(workspace.activate(target));
         let Some(Screen::Inspection(reader)) = workspace.active() else {

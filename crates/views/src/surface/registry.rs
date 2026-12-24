@@ -10,6 +10,7 @@ pub static PLAIN_TEXT: Format = Format {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Builtin {
     Plain(&'static Format),
+    Delimited(&'static pell_format_tabular::Delimited),
     #[cfg(test)]
     Binary(&'static super::tests::TestBinary),
 }
@@ -18,6 +19,7 @@ impl Builtin {
     pub fn format(self) -> &'static Format {
         match self {
             Self::Plain(format) => format,
+            Self::Delimited(defaults) => &defaults.format,
             #[cfg(test)]
             Self::Binary(binary) => &binary.format,
         }

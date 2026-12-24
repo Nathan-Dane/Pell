@@ -1,4 +1,4 @@
-//! Only the sample session edits bytes. Callbacks carry the painted selection
+//! Only the window session edits bytes. Callbacks carry the painted selection
 //! and checked actions, never a borrowed pane or a newly resolved Undo.
 use super::*;
 use pell_views::{
@@ -159,7 +159,7 @@ impl Rebuild {
 impl Host {
     pub(crate) fn cancel_table_move(&mut self, cx: &mut Context<Self>) {
         if let Some(scene) = &mut self.table {
-            scene.moves.cancel(&mut scene.sessions);
+            scene.moves.cancel(&mut self.sessions);
             scene.motion.reset();
             cx.notify();
         }
@@ -181,20 +181,20 @@ impl Host {
         }
         match command {
             Command::Cancel => {
-                scene.moves.cancel(&mut scene.sessions);
+                scene.moves.cancel(&mut self.sessions);
                 scene.motion.land(false);
                 cx.notify();
             }
             Command::History(tool) => {
-                if frame.activate(&mut scene.sessions, tool) {
+                if frame.activate(&mut self.sessions, tool) {
                     scene.moves.held = None;
                     scene.motion.reset();
                     window.focus(&self.focus, cx);
-                    scene.changed(window, cx);
+                    scene.changed(&mut self.sessions, window, cx);
                 }
             }
             Command::Move { down } => {
-                let Some(work) = scene.moves.start(frame, &mut scene.sessions, down) else {
+                let Some(work) = scene.moves.start(frame, &mut self.sessions, down) else {
                     return;
                 };
                 self.run_table_move(work, window, cx);
@@ -216,13 +216,13 @@ impl Host {
                     host.cancel_table_move(cx);
                 }
                 let Some(scene) = &mut host.table else { return };
-                let moved = scene.moves.finish(&mut scene.sessions, result.ok());
+                let moved = scene.moves.finish(&mut host.sessions, result.ok());
                 scene.motion.land(moved);
                 cx.notify();
                 if moved {
-                    scene.changed(window, cx);
+                    scene.changed(&mut host.sessions, window, cx);
                 } else {
-                    scene.pump(window, cx);
+                    scene.pump(&mut host.sessions, window, cx);
                 }
             });
         })
@@ -231,18 +231,23 @@ impl Host {
 }
 
 impl Scene {
-    fn changed(&mut self, window: &mut Window, cx: &mut Context<Host>) {
+    fn changed(
+        &mut self,
+        sessions: &mut WindowSessions,
+        window: &mut Window,
+        cx: &mut Context<Host>,
+    ) {
         self.renderer = Renderer::default();
         self.open = None;
         self.choosing = false;
         self.input.update(cx, |field, cx| field.retire(window, cx));
         self.rebuild.waiting = true;
-        self.pump(window, cx);
+        self.pump(sessions, window, cx);
         cx.notify();
     }
 
-    fn pump(&mut self, window: &mut Window, cx: &mut Context<Host>) {
-        let Some(work) = self.rebuild.next(&mut self.sessions) else {
+    fn pump(&mut self, sessions: &mut WindowSessions, window: &mut Window, cx: &mut Context<Host>) {
+        let Some(work) = self.rebuild.next(sessions) else {
             return;
         };
         let job = cx.background_spawn(async move { work.execute() });
@@ -250,7 +255,7 @@ impl Scene {
             let reply = job.await;
             let _ = host.update_in(cx, |host, window, cx| {
                 let Some(scene) = &mut host.table else { return };
-                if let Some(choices) = scene.rebuild.deliver(&mut scene.sessions, reply) {
+                if let Some(choices) = scene.rebuild.deliver(&mut host.sessions, reply) {
                     scene.choices = choices;
                     scene.input = Self::filter(window, cx);
                     if let Some((_, focus)) = scene
@@ -263,7 +268,7 @@ impl Scene {
                     scene.reveal = true;
                     cx.notify();
                 }
-                scene.pump(window, cx);
+                scene.pump(&mut host.sessions, window, cx);
             });
         })
         .detach();
@@ -273,6 +278,7 @@ impl Scene {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gallery::table::{SAMPLE_FILES, TablePreset, sample};
 
     // These cases reserve real work slots. Only two exist process-wide.
     static WORK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -433,7 +439,16 @@ mod tests {
         let _slot = WORK.lock().expect("table work");
         let mut s = sample(TablePreset::default());
         let original = text(&s);
+        let open = s.active_id().expect("sample");
         let shared = |s: &mut WindowSessions| {
+            assert_eq!(s.count(), 1);
+            assert_eq!(s.active_id(), Some(open));
+            assert!(!crate::guard_close(
+                Some(crate::GalleryScene::Table),
+                false,
+                s
+            ));
+            assert!(crate::guard_close(None, false, s));
             let history = history(s).expect("sample");
             let items =
                 items(&grid(s).expect("visible"), 0, &history, SAMPLE_FILES).expect("toolbar");

@@ -1,14 +1,17 @@
-use pell_actions::{OpenId, Rejection, files::Fixture};
+use pell_actions::{OpenId, Rejection};
 use pell_views::{
     operations::{FileCompletion, FileLifecycle},
     presentation::{
         Content, Presenter, TableMoveReply,
-        files::{CheckedFiles, Files, Opened, ReadOnlyReason},
+        files::{Files, Opened, ReadOnlyReason},
     },
     surface::{Builtin, Display, DisplayReason, table::Accepted},
     window::{Screen, WindowSessions},
 };
-use std::{fs, io, path::PathBuf};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
 
 const CSV: Builtin = Builtin::Delimited(&pell_format_csv::DEFAULT);
 const TSV: Builtin = Builtin::Delimited(&pell_format_tsv::DEFAULT);
@@ -22,16 +25,14 @@ impl Drop for Folder {
     }
 }
 
-fn check_read_only(path: PathBuf, expected: Display) {
-    let mut files = Files::native(FORMATS);
-    files.checked = CheckedFiles::Fixture(Fixture {
-        same_destination: |_, _| unreachable!(),
-        same_object: |_, _| unreachable!(),
-        probe: |_| Err(io::ErrorKind::PermissionDenied.into()),
-        create: |_, _| unreachable!(),
-        replace: |_, _, _| unreachable!(),
-    });
-    let Opened::ReadOnly(item) = files.open(path).expect("open") else {
+fn check_read_only(path: &Path, expected: Display) -> io::Result<()> {
+    let permissions = fs::metadata(path)?.permissions();
+    let mut read_only = permissions.clone();
+    read_only.set_readonly(true);
+    fs::set_permissions(path, read_only)?;
+    let opened = Files::native(FORMATS).open(path.to_owned());
+    fs::set_permissions(path, permissions)?;
+    let Opened::ReadOnly(item) = opened.expect("open") else {
         panic!("expected inspection")
     };
     assert_eq!(item.access_reason(), Some(ReadOnlyReason::NotWritable));
@@ -42,6 +43,7 @@ fn check_read_only(path: PathBuf, expected: Display) {
         item.table(OpenId::new()).is_some(),
         expected == Display::Table
     );
+    Ok(())
 }
 
 fn editor(window: &mut WindowSessions) -> &mut Presenter {
@@ -97,7 +99,7 @@ fn delimited_adapters_share_display_history_and_checked_save() -> io::Result<()>
     for (name, adapter, sep) in [("rows.csv", CSV, ','), ("rows.tsv", TSV, '\t')] {
         let path = folder.0.join(name);
         fs::write(&path, "one")?;
-        check_read_only(path.clone(), Display::Text);
+        check_read_only(&path, Display::Text)?;
         {
             let Opened::Editable(p) = files.open(path.clone()).expect("weak sample") else {
                 panic!("expected editable Source")
@@ -116,7 +118,7 @@ fn delimited_adapters_share_display_history_and_checked_save() -> io::Result<()>
         let original = format!("\u{feff}a{sep}b\r\n1{sep}2\n\"港{sep}\r\n船\"{sep}3");
         let moved = format!("\u{feff}\"港{sep}\r\n船\"{sep}3\r\na{sep}b\n1{sep}2");
         fs::write(&path, &original)?;
-        check_read_only(path.clone(), Display::Table);
+        check_read_only(&path, Display::Table)?;
         let opened = files.open(path.clone()).expect("open");
         let mut window = WindowSessions::new(opened.into());
         let id = window.active_id().expect("tab");

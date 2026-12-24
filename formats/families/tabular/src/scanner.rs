@@ -98,7 +98,10 @@ impl Scanner {
         self.push_with(bytes, &mut |record, _| out.push(record))
     }
 
-    pub(crate) fn push_with(&mut self, bytes: &[u8], out: &mut impl FnMut(Record, usize)) -> Step {
+    /// Like [Self::push], reporting each complete record and its field count.
+    /// A blank record has one empty field. Trailing empty fields count too.
+    /// A record exceeding a limit is never reported, even on [Self::finish_with].
+    pub fn push_with(&mut self, bytes: &[u8], out: &mut impl FnMut(Record, usize)) -> Step {
         let before = self.offset;
         if self.limit.is_none() {
             for &byte in bytes.iter().take(MAX_STEP_BYTES) {
@@ -163,7 +166,10 @@ impl Scanner {
         self.finish_with(&mut |record, _| out.push(record))
     }
 
-    pub(crate) fn finish_with(mut self, out: &mut impl FnMut(Record, usize)) -> End {
+    /// At verified EOF report the final complete record and its field count,
+    /// including a record without a terminator. A final terminator adds no
+    /// further record. Unclosed and over-limit records produce only an error.
+    pub fn finish_with(mut self, out: &mut impl FnMut(Record, usize)) -> End {
         if let Some(limit) = self.limit {
             return End::Limit(limit);
         }

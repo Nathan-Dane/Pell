@@ -842,6 +842,11 @@ CSV and TSV remain filename hints. Nonempty text pages include the hint
 beside byte offsets, and raw pages omit it there. Recognition never grants
 write access or changes the document, history or icon.
 
+Only the synthetic gallery model uses the table view. Views uses the
+tabular family's shared scanner and decoder to index complete input and
+prepare bounded windows of visible cells. The index stores one byte offset
+per complete record. Only Desktop depends on the CSV and TSV adapters.
+
 Use one adapter package per format and group equivalent extensions together.
 Start from CSV or TSV. Supply Cargo.toml, format.toml, README.md, src/lib.rs,
 tests/contract.rs and a synthetic fixtures/sample file. Register the allowed

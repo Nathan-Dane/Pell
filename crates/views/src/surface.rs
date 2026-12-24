@@ -1,6 +1,7 @@
 //! Portable display identity, independent of input focus and document history.
 
 mod registry;
+pub mod table;
 pub use registry::{Builtin, PLAIN_TEXT, Shown, resolve};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

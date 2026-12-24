@@ -181,7 +181,7 @@ mod tests {
         }
     }
 
-    fn down(key: &str, is_held: bool) -> gpui::KeyDownEvent {
+    fn down(key: &'static str, is_held: bool) -> gpui::KeyDownEvent {
         gpui::KeyDownEvent {
             keystroke: gpui::Keystroke::parse(key).expect("valid key"),
             is_held,

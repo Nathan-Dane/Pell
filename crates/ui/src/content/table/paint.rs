@@ -25,8 +25,7 @@ struct Selection {
     cell: Option<super::DisplayCell>,
     focused: bool,
     top: f32,
-    lifted: bool,
-    hot: bool,
+    scale: f32,
     parting: bool,
 }
 
@@ -37,13 +36,13 @@ pub(super) fn rows(
     focused: bool,
     p: Palette,
     drawing: &Drawing,
+    scale: f32,
 ) -> Result<Div, TableError> {
     let selection = Selection {
         cell: super::selected(grid),
         focused,
         top: layout.heading().start,
-        lifted: false,
-        hot: false,
+        scale,
         parting: drawing.lift.is_some(),
     };
     let mut plane = div().absolute().inset_0();
@@ -115,7 +114,6 @@ pub(super) fn rows(
             if drawing.lift.is_none_or(|(source, _, _)| source != index) {
                 let line = Selection {
                     top: y + state.offset,
-                    hot: state.hot,
                     ..selection
                 };
                 body = body.child(row(layout, view, &windows, Some(index), line, p));
@@ -142,7 +140,6 @@ pub(super) fn rows(
         let left = (heading_start(layout) - 6. * zoom).max(0.);
         let line = Selection {
             top: 0.,
-            lifted: true,
             ..selection
         };
         let mut slab = rect(left..end, top..top + height - 1.)
@@ -235,7 +232,6 @@ fn row(
         .map_or(gutter.end, |span| span.end);
     let record_row = index.or(view.header.then_some(0));
     let active = selection.cell.filter(|cell| Some(cell.row) == record_row);
-    let highlighted = index.is_some() && !selection.parting && (active.is_some() || selection.hot);
     let mut line = rect(0.0..view.width, y)
         .id(("row", number))
         .role(Role::Row)
@@ -251,20 +247,6 @@ fn row(
             let x = layout.column(col).expect("visible column");
             let span = x.start - clip.start..x.end - clip.start;
             let selected = active.is_some_and(|cell| cell.column == col);
-            if selected && !selection.parting {
-                let (stroke, color) = if selection.focused {
-                    (2., p.focus)
-                } else {
-                    (1., p.line)
-                };
-                band = band.child(
-                    rect(span.clone(), 0.0..height - 1.)
-                        .rounded(px(8. * zoom))
-                        .bg(rgb(p.selected))
-                        .border(px(stroke))
-                        .border_color(rgb(color)),
-                );
-            }
             let cell = rect(span, 0.0..height)
                 .id(("column", col))
                 .aria_column_index(col)
@@ -272,20 +254,19 @@ fn row(
                     Role::Cell
                 } else {
                     Role::ColumnHeader
-                })
-                .px(px(10. * zoom))
-                .truncate();
-            let cell = if index.is_none() && !view.header {
+                });
+            let (mut cell, value) = if index.is_none() && !view.header {
                 let label = &data.labels[col - data.columns.start];
-                cell.text_size(px(11. * zoom))
+                let cell = cell
+                    .text_size(px(11. * zoom))
                     .text_color(rgb(p.quiet))
                     .font_weight(FontWeight::MEDIUM)
                     .when(
                         selection.cell.is_some_and(|cell| cell.column == col),
                         |el| el.text_color(rgb(p.accent)).font_weight(FontWeight::BOLD),
                     )
-                    .aria_label(label.accessible_name().to_owned())
-                    .child(label.preview().to_owned())
+                    .aria_label(label.accessible_name().to_owned());
+                (cell, None)
             } else {
                 let i = index.unwrap_or(0);
                 let value = data.cell(i, col).expect("complete window");
@@ -296,8 +277,51 @@ fn row(
                     .aria_selected(selected)
                     .aria_label(name.to_string())
                     .aria_value(value.value.clone());
-                face(cell, value, p, zoom, height)
+                (cell, Some(value))
             };
+            let width = x.end - x.start;
+            let visual = |offset: f32| {
+                let span = offset..offset + width;
+                let ink = rect(span.clone(), 0.0..height)
+                    .px(px(10. * zoom))
+                    .truncate();
+                let ink = if let Some(value) = value {
+                    face(ink, value, p, zoom, height)
+                } else {
+                    ink.child(data.labels[col - data.columns.start].preview().to_owned())
+                };
+                if !selected || selection.parting {
+                    return ink;
+                }
+                let (stroke, color) = if selection.focused {
+                    (2., p.focus)
+                } else {
+                    (1., p.line)
+                };
+                div()
+                    .absolute()
+                    .inset_0()
+                    .child(
+                        rect(span, 0.0..height - 1.)
+                            .rounded(px(8. * zoom))
+                            .bg(rgb(p.selected))
+                            .border(px(stroke))
+                            .border_color(rgb(color)),
+                    )
+                    .child(ink)
+            };
+            if let Some(fade) = layout.fade().filter(|f| x.start < f.end && x.end > f.start) {
+                for (part, opacity) in fade_parts(x, fade, selection.scale) {
+                    cell = cell.child(
+                        rect(part.clone(), 0.0..height)
+                            .overflow_hidden()
+                            .opacity(opacity)
+                            .child(visual(-part.start)),
+                    );
+                }
+            } else {
+                cell = cell.child(visual(0.));
+            }
             band = band.child(cell);
         }
         line = line.child(band);
@@ -307,29 +331,64 @@ fn row(
     } else {
         gutter.end
     };
-    line = line.child(
-        rect(left..right, height - 1.0..height).bg(rgb(p.line).opacity(if index.is_none() {
+    let rule = |span| rect(span, height - 1.0..height);
+    let color = rgb(p.line).opacity(if index.is_none() { 1. } else { 0.55 });
+    if let Some(fade) = layout.fade() {
+        let [fixed, ramp, moving] = rule_spans(left..right, fade, selection.scale);
+        line = line.child(rule(fixed).bg(color));
+        line = line.child(rule(ramp).bg(linear_gradient(
+            90.,
+            linear_color_stop(color.opacity(0.), 0.),
+            linear_color_stop(color, 1.),
+        )));
+        line.child(rule(moving).bg(color))
+    } else {
+        line.child(rule(left..right).bg(color))
+    }
+}
+
+// GPUI rounds positions and widths independently, with half pixels toward zero.
+fn snap(x: f32, scale: f32) -> f32 {
+    ((x.abs() * scale - 0.5).ceil() / scale).copysign(x)
+}
+
+fn rule_spans(rule: Range<f32>, fade: Range<f32>, scale: f32) -> [Range<f32>; 3] {
+    let start = snap(fade.start, scale);
+    let end = snap(fade.end, scale);
+    [
+        snap(rule.start, scale)..start,
+        start..end,
+        end..snap(rule.end, scale),
+    ]
+}
+
+// Fade only the visible ink, never the window behind it. Keep one accessible
+// cell and clip its visual children at device pixels so adjacent masks meet.
+fn fade_parts(
+    cell: Range<f32>,
+    fade: Range<f32>,
+    scale: f32,
+) -> impl Iterator<Item = (Range<f32>, f32)> {
+    let width = fade.end - fade.start;
+    const STEPS: usize = 7;
+    let edge = move |i: usize| snap(fade.start + width * i as f32 / STEPS as f32, scale);
+    // The cell is positioned relative to the moving band.
+    let origin = edge(0) + snap(cell.start - fade.start, scale);
+    let cell = origin..origin + snap(cell.end - cell.start, scale);
+    (0..=STEPS).filter_map(move |i| {
+        let start = edge(i).max(cell.start);
+        let end = if i == STEPS {
+            cell.end
+        } else {
+            edge(i + 1).min(cell.end)
+        };
+        let opacity = if i == STEPS {
             1.
         } else {
-            0.55
-        })),
-    );
-    // The moving rule fades with the text. The fixed band ends at the fade origin.
-    if let Some(fade) = layout.fade() {
-        let paper = rgb(if selection.lifted {
-            p.card
-        } else if highlighted {
-            p.hover
-        } else {
-            p.paper
-        });
-        line = line.child(rect(fade, 0.0..height).bg(linear_gradient(
-            90.,
-            linear_color_stop(paper, 0.),
-            linear_color_stop(paper.opacity(0.), 1.),
-        )));
-    }
-    line
+            ((start + end) / 2. - fade.start) / width
+        };
+        (end > start).then_some((start - cell.start..end - cell.start, opacity))
+    })
 }
 
 pub(super) fn heading_start(layout: &Layout<'_>) -> f32 {
@@ -337,7 +396,7 @@ pub(super) fn heading_start(layout: &Layout<'_>) -> f32 {
     layout.gutter().end - (pell_design::table::GUTTER - 14.) * layout.zoom()
 }
 
-fn face(cell: Stateful<Div>, value: &Cell, p: Palette, zoom: f32, height: f32) -> Stateful<Div> {
+fn face(cell: Div, value: &Cell, p: Palette, zoom: f32, height: f32) -> Div {
     if value.kind == CellKind::Missing {
         return cell.children((0..3).map(|i| {
             let x = (10. + i as f32 * 3.5) * zoom;
@@ -364,4 +423,47 @@ fn face(cell: Stateful<Div>, value: &Cell, p: Palette, zoom: f32, height: f32) -
     } else {
         cell.child(value.preview().to_owned())
     }
+}
+
+#[test]
+fn scrolling_ink_fades_from_the_pin_without_overlapping_clips() {
+    for (scale, origin_px) in [(1., 129.), (1.25, 161.), (1.5, 194.), (2., 258.)] {
+        let parts = fade_parts(129.0..229., 154.0..168., scale).collect::<Vec<_>>();
+        let (first, opacity) = &parts[0];
+        assert!((first.start - 25.).abs() <= 0.5 / scale);
+        assert!((0.0..0.1).contains(opacity));
+        for pair in parts.windows(2) {
+            assert_eq!(pair[0].0.end, pair[1].0.start);
+            assert!(pair[0].1 < pair[1].1);
+        }
+        let (solid, opacity) = parts.last().expect("visible");
+        assert_eq!(origin_px + (solid.start * scale).round(), 168. * scale);
+        assert_eq!((solid.end * scale).round(), 100. * scale);
+        assert_eq!(*opacity, 1.);
+
+        // A cell boundary inside the fade must not restart the ramp.
+        let (part, opacity) = fade_parts(161.0..229., 154.0..168., scale)
+            .next()
+            .expect("visible");
+        assert_eq!(part.start, 0.);
+        assert!((0.5..0.6).contains(&opacity));
+    }
+}
+
+#[test]
+fn unpinned_rule_and_ink_meet_at_the_same_device_pixel() {
+    let scale = 1.25;
+    let fade = 54.0..68.;
+    let [fixed, ramp, moving] = rule_spans(54.0..400., fade.clone(), scale);
+    assert_eq!(fixed.start, fixed.end);
+    assert_eq!(ramp.start * scale, 67.);
+    let width = ((ramp.end - ramp.start) * scale).round();
+    assert_eq!(width, 18.);
+    assert_eq!(ramp.start * scale + width, moving.start * scale);
+    assert_eq!(moving.start * scale, 85.);
+
+    // The band starts at pixel 67 and the cell sits 12 pixels to its left.
+    let (solid, opacity) = fade_parts(44.0..144., fade, scale).last().expect("visible");
+    assert_eq!(opacity, 1.);
+    assert_eq!(67. - 12. + solid.start * scale, 85.);
 }

@@ -75,13 +75,10 @@ pub(crate) fn settle(
         Evidence::Confident(dialect) => {
             let table = Table::new(pane, content, bytes.clone(), dialect)?;
             shown.display = Display::Table;
-            shown.offered = &[Display::Table, Display::Text];
+            shown.offered = &[Display::Table];
             Ok((shown, Some(Box::new(table))))
         }
         Evidence::Weak(reason) => {
-            if reason != Weakness::Empty {
-                shown.offered = &[Display::Text, Display::Table];
-            }
             shown.reason = Some(match reason {
                 Weakness::Ambiguous => DisplayReason::Ambiguous,
                 other => DisplayReason::Weak(other),

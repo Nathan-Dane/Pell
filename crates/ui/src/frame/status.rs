@@ -252,20 +252,51 @@ pub(crate) fn inspection_notice(
     )
 }
 
-fn inspection_labels(
-    heading: String,
-    message: String,
-    table: Option<table_tools::Status>,
-    failed: bool,
-) -> Vec<(SharedString, Option<Icon>)> {
-    let mut labels = vec![
-        (heading.into(), Some(Icon::Lock)),
-        (message.into(), failed.then_some(Icon::Warning)),
-    ];
-    if let Some(table) = table {
-        labels.push((table.summary().into(), None));
+struct InspectionLabels {
+    notice: [(SharedString, Option<Icon>); 2],
+    summary: Option<SharedString>,
+}
+
+impl InspectionLabels {
+    fn new(
+        heading: String,
+        message: String,
+        table: Option<table_tools::Status>,
+        failed: bool,
+    ) -> Self {
+        Self {
+            notice: [
+                (heading.into(), Some(Icon::Lock)),
+                (message.into(), failed.then_some(Icon::Warning)),
+            ],
+            summary: table.map(|table| table.summary().into()),
+        }
     }
-    labels
+
+    fn rows(&self) -> impl Iterator<Item = (&SharedString, Option<Icon>)> {
+        self.notice
+            .iter()
+            .map(|(text, mark)| (text, *mark))
+            .chain(self.summary.iter().map(|text| (text, None)))
+    }
+
+    fn elements(&self) -> (Stateful<Div>, Option<gpui::Text>) {
+        let [(heading, _), (message, _)] = &self.notice;
+        let status = div()
+            .id("inspection-status")
+            .role(Role::Status)
+            .aria_label(format!("{heading} {message}"))
+            .a11y_synthetic_children(|builder| {
+                builder
+                    .parent_node()
+                    .set_live(gpui::accesskit::Live::Polite);
+            });
+        let summary = self
+            .summary
+            .clone()
+            .map(|text| gpui::text!(id = "inspection-table-summary", text));
+        (status, summary)
+    }
 }
 
 pub(crate) fn inspection_status(
@@ -280,10 +311,10 @@ pub(crate) fn inspection_status(
     let style = window.text_style();
     let width_of =
         |text: &SharedString| label_width(window, text.clone(), style.to_run(text.len()));
-    let labels = inspection_labels(heading, message, table, failed);
+    let labels = InspectionLabels::new(heading, message, table, failed);
     let measured = || {
         labels
-            .iter()
+            .rows()
             .map(|(text, mark)| (text, if mark.is_some() { MARK } else { 0. }))
     };
     let width = measured()
@@ -313,11 +344,28 @@ pub(crate) fn inspection_status(
     let Some(status) = layout.status else {
         return (layout, div());
     };
-    let announcement = labels
-        .iter()
-        .map(|(text, _)| text.as_ref())
-        .collect::<Vec<&str>>()
-        .join(" ");
+    let line = |text: gpui::Text, mark: Option<Icon>| {
+        let color = match mark {
+            Some(Icon::Lock) => p.ink,
+            Some(Icon::Warning) => p.danger,
+            _ => p.quiet,
+        };
+        div()
+            .w_full()
+            .min_w_0()
+            .flex_none()
+            .flex()
+            .justify_end()
+            .gap(px(LABEL_GAP))
+            .text_color(rgb(color))
+            .children(mark.map(icon::text_lead))
+            .child(div().min_w_0().flex().flex_col().child(text))
+    };
+    let (status_node, summary) = labels.elements();
+    let reason = labels
+        .notice
+        .into_iter()
+        .map(|(text, mark)| line(gpui::Text::new_inaccessible(text), mark));
     let notice = status_shell(p)
         .absolute()
         .left(px(status.shell.left))
@@ -328,41 +376,20 @@ pub(crate) fn inspection_status(
         .line_height(px(LINE_HEIGHT))
         .child(
             row(status.document, status.shell)
-                .id("inspection-status")
-                .role(Role::Status)
-                .aria_label(announcement)
-                .a11y_synthetic_children(|builder| {
-                    builder
-                        .parent_node()
-                        .set_live(gpui::accesskit::Live::Polite);
-                })
                 .flex()
                 .flex_col()
                 .whitespace_normal()
                 .text_right()
-                .children(labels.into_iter().map(|(text, mark)| {
-                    let color = match mark {
-                        Some(Icon::Lock) => p.ink,
-                        Some(Icon::Warning) => p.danger,
-                        _ => p.quiet,
-                    };
-                    div()
+                .child(
+                    status_node
                         .w_full()
                         .min_w_0()
                         .flex_none()
                         .flex()
-                        .justify_end()
-                        .gap(px(LABEL_GAP))
-                        .text_color(rgb(color))
-                        .children(mark.map(icon::text_lead))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .child(gpui::Text::new_inaccessible(text)),
-                        )
-                })),
+                        .flex_col()
+                        .children(reason),
+                )
+                .children(summary.map(|text| line(text, None))),
         );
     (layout, notice)
 }
@@ -828,8 +855,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn inspection_selection_updates_only_the_non_live_table_summary() {
+        use gpui::{Element, accesskit};
+
+        for row in [1, 2] {
+            let (status, summary) = InspectionLabels::new(
+                "Read only · Not writable".into(),
+                "Bytes 1–64".into(),
+                Some(table_tools::Status {
+                    location: Some(format!("Row {row} · Col 1")),
+                    size: "3 × 2".into(),
+                }),
+                false,
+            )
+            .elements();
+            assert_eq!(status.a11y_role(), Some(Role::Status));
+            let mut notice = accesskit::Node::new(Role::Status);
+            status.write_a11y_info(&mut notice);
+            assert_eq!(notice.label(), Some("Read only · Not writable Bytes 1–64"));
+
+            let text = summary.expect("table summary");
+            assert_eq!(text.a11y_role(), Some(Role::Label));
+            let mut node = accesskit::Node::new(Role::Label);
+            text.write_a11y_info(&mut node);
+            assert_eq!(node.live(), None);
+            assert_eq!(
+                node.value().expect("accessible position"),
+                format!("Row {row} · Col 1 · 3 × 2")
+            );
+        }
+    }
+
+    #[test]
     fn narrow_inspection_keeps_reason_bytes_and_the_table_position_together() {
-        let labels = inspection_labels(
+        let labels = InspectionLabels::new(
             "Read only · Not writable".into(),
             "Bytes 1–64".into(),
             Some(table_tools::Status {
@@ -840,7 +899,7 @@ mod tests {
         );
         assert_eq!(
             labels
-                .iter()
+                .rows()
                 .map(|(text, _)| text.as_ref())
                 .collect::<Vec<&str>>(),
             [
@@ -859,7 +918,7 @@ mod tests {
             |h| h,
             |width, line| {
                 assert!(width < pane);
-                f32::from(line) * (labels.len() + 1) as f32
+                f32::from(line) * (labels.rows().count() + 1) as f32
             },
         );
         let status = layout.status.expect("visible");

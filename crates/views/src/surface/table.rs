@@ -98,12 +98,34 @@ impl Cell {
     }
 
     pub fn preview(&self) -> &str {
-        let text = &self.value[..self.value.floor_char_boundary(MAX_CELL_BYTES)];
-        text.split(['\r', '\n']).next().expect("at least one line")
+        preview(&self.value)
     }
 
     pub fn clipped(&self) -> bool {
         self.preview().len() < self.value.len()
+    }
+}
+
+fn preview(value: &str) -> &str {
+    let text = &value[..value.floor_char_boundary(MAX_CELL_BYTES)];
+    text.split(['\r', '\n']).next().expect("at least one line")
+}
+
+/// One full spoken label per visible column. Paint only the preview.
+#[derive(Debug)]
+pub struct ColumnLabel(String);
+
+impl ColumnLabel {
+    pub fn accessible_name(&self) -> &str {
+        &self.0
+    }
+
+    pub fn preview(&self) -> &str {
+        preview(&self.0)
+    }
+
+    pub fn clipped(&self) -> bool {
+        self.preview().len() < self.0.len()
     }
 }
 
@@ -112,7 +134,7 @@ pub struct Window {
     pub key: SurfaceKey,
     pub records: Range<usize>,
     pub columns: Range<usize>,
-    pub labels: Vec<String>,
+    pub labels: Vec<ColumnLabel>,
     /// Row major, with no gaps for missing fields.
     pub cells: Vec<Cell>,
 }
@@ -126,11 +148,16 @@ impl Window {
             .get((row - self.records.start) * self.columns.len() + (column - self.columns.start))
     }
 
-    pub fn accessible_name(&self, row: usize, column: usize) -> Option<String> {
+    /// Borrow the header until the name is formatted for assistive technology.
+    pub fn accessible_name(
+        &self,
+        row: usize,
+        column: usize,
+    ) -> Option<impl std::fmt::Display + '_> {
         let cell = self.cell(row, column)?;
         Some(en::table_cell(
             row + 1,
-            &self.labels[column - self.columns.start],
+            self.labels[column - self.columns.start].accessible_name(),
             cell.kind,
         ))
     }
@@ -244,20 +271,20 @@ impl<'a> GridState<'a> {
         let mut fields = Vec::new();
         let mut labels: Vec<_> = columns
             .clone()
-            .map(|column| (column + 1).to_string())
+            .map(|column| ColumnLabel((column + 1).to_string()))
             .collect();
         let dialect = self.index.key.dialect;
         if self.header && !columns.is_empty() {
             let (body, at) = self.index.record(0, &mut fields)?;
             for (column, label) in columns.clone().zip(&mut labels) {
                 let cell = Cell::decode(body, at, fields.get(column), dialect)?;
-                if !cell.preview().is_empty() {
-                    *label = cell.preview().to_owned();
+                if !cell.value.is_empty() {
+                    *label = ColumnLabel(cell.value);
                 }
             }
         }
-        // Values are disjoint slices of at most 128 KiB of input. Even with
-        // 4096 capped header labels and cell metadata this stays below 4 MiB.
+        // Cells and labels each decode at most 128 KiB of input. With up to
+        // 4096 cells and numbered fallbacks the window stays below 4 MiB.
         let mut cells = Vec::with_capacity(records.len() * columns.len());
         for row in records.clone() {
             let (body, at) = self.index.record(row, &mut fields)?;

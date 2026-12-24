@@ -46,12 +46,12 @@ fn visible_ranges_preserve_original_bytes_and_distinguish_absence() {
     assert_eq!(all.cell(3, 0).expect("blank").kind, CellKind::Empty);
     assert_eq!(all.cell(3, 1).expect("absent").kind, CellKind::Missing);
     assert_eq!(
-        all.accessible_name(1, 1).as_deref(),
-        Some("Record 2, column 2, empty")
+        all.accessible_name(1, 1).expect("cell name").to_string(),
+        "Record 2, column 2, empty"
     );
     assert_eq!(
-        all.accessible_name(1, 2).as_deref(),
-        Some("Record 2, column 3, missing")
+        all.accessible_name(1, 2).expect("cell name").to_string(),
+        "Record 2, column 3, missing"
     );
     for row in 0..=4 {
         for col in 0..=3 {
@@ -89,13 +89,27 @@ fn header_changes_labels_only_and_retires_old_frames() {
     let first = grid.surface_key();
     let index = grid.index_key();
     let before = grid.visible(first, 0..4, 0..3).expect("frame");
-    assert_eq!(before.labels, ["1", "2", "3"]);
+    assert_eq!(
+        before
+            .labels
+            .iter()
+            .map(ColumnLabel::preview)
+            .collect::<Vec<_>>(),
+        ["1", "2", "3"]
+    );
     grid.set_header(true);
     let after = grid.visible(grid.surface_key(), 0..4, 0..3).expect("frame");
-    assert_eq!(after.labels, ["City", "Region", "Notes"]);
     assert_eq!(
-        after.accessible_name(0, 0).as_deref(),
-        Some("Record 1, column City")
+        after
+            .labels
+            .iter()
+            .map(ColumnLabel::preview)
+            .collect::<Vec<_>>(),
+        ["City", "Region", "Notes"]
+    );
+    assert_eq!(
+        after.accessible_name(0, 0).expect("cell name").to_string(),
+        "Record 1, column City"
     );
     assert_eq!(before.cells, after.cells);
     assert_eq!(grid.position.offset, 3.5);
@@ -175,7 +189,14 @@ fn wide_and_dense_tables_bound_the_window() {
     assert_eq!(widths.records, 0..1);
     assert_eq!(widths.columns, 0..4000);
     let narrow = grid.visible(key, 29..30, 3998..4001).expect("edge");
-    assert_eq!(narrow.labels, ["3999", "4000"]);
+    assert_eq!(
+        narrow
+            .labels
+            .iter()
+            .map(ColumnLabel::preview)
+            .collect::<Vec<_>>(),
+        ["3999", "4000"]
+    );
     assert_eq!(narrow.cells.len(), 2);
     assert_eq!(narrow.cells[1].value, "last");
     let large = grid
@@ -200,4 +221,59 @@ fn wide_and_dense_tables_bound_the_window() {
         .visible(grid.surface_key(), 0..usize::MAX, 0..1)
         .expect("bounded");
     assert_eq!(page.cells.len(), MAX_CELLS);
+}
+
+#[test]
+fn headers_keep_full_names_even_when_the_painted_line_is_identical_or_blank() {
+    let prefix = "a".repeat(255);
+    let input =
+        format!("skip,\"A\r\n\"\"B\"\"\",\"\nC\",{prefix}🌊,{prefix}🌍,\"\"\nx,a,b,c,d,e,f");
+    let mut grid = synthetic(input.as_bytes(), COMMA).expect("safe");
+    grid.set_header(true);
+    let window = grid.visible(grid.surface_key(), 1..2, 1..7).expect("frame");
+    let expected = [
+        ("A\r\n\"B\"", "A", true),
+        ("\nC", "", true),
+        (&format!("{prefix}🌊"), prefix.as_str(), true),
+        (&format!("{prefix}🌍"), prefix.as_str(), true),
+        ("6", "6", false),
+        ("7", "7", false),
+    ];
+    for (i, (name, preview, clipped)) in expected.into_iter().enumerate() {
+        let label = &window.labels[i];
+        assert_eq!(label.accessible_name(), name);
+        assert_eq!(label.preview(), preview);
+        assert_eq!(label.clipped(), clipped);
+        assert_eq!(
+            window
+                .accessible_name(1, i + 1)
+                .expect("cell name")
+                .to_string(),
+            format!("Record 2, column {name}")
+        );
+    }
+    let row = grid
+        .visible(grid.surface_key(), 0..1, 1..2)
+        .expect("record one");
+    assert_eq!(row.cells[0].value, "A\r\n\"B\"");
+}
+
+#[test]
+fn table_names_distinguish_exact_counts_from_stopped_counts() {
+    for (input, expected) in [
+        ("", "Table, 0 records, 0 columns"),
+        ("a", "Table, 1 record, 1 column"),
+        ("a,b\nc,d", "Table, 2 records, 2 columns"),
+        (
+            "a\n\"",
+            "Table, at least 1 record, 1 column. Unclosed quote on line 2",
+        ),
+        (
+            "a,b\nc,d\n\"",
+            "Table, at least 2 records, 2 columns. Unclosed quote on line 3",
+        ),
+    ] {
+        let grid = synthetic(input.as_bytes(), COMMA).expect("safe");
+        assert_eq!(grid.accessible_name(), expected);
+    }
 }

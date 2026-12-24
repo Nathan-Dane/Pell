@@ -24,7 +24,7 @@ pub(super) fn facts(
     format: String,
     encoding: &'static str,
     size: String,
-    writing: &'static str,
+    writing: impl Into<String>,
 ) -> FileFacts {
     let limit = labels::limit(EDITABLE_LIMIT as u64);
     [

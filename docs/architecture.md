@@ -831,6 +831,13 @@ and the CSV and TSV defaults. Views uses format core in the open job and
 again when recording an accepted save. Only a unique ASCII case-insensitive
 match on the final extension counts. Safe text with an unknown name and
 recognized plain text both use Source. Raw bytes have no recognized format.
+Before page conversion, Views checks built-in signatures against at most
+the first 8,192 original bytes and the held file length. Only a unit-test
+format has a signature. Without confirmation, the shared text check examines
+the complete opening through the edit limit or the first window above it.
+A display fallback, unsafe bytes, excess size and a refused write probe are
+separate facts. Only a complete safe copy reaches the probe.
+
 CSV and TSV remain filename hints. Nonempty text pages include the hint
 beside byte offsets, and raw pages omit it there. Recognition never grants
 write access or changes the document, history or icon.

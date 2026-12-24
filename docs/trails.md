@@ -148,6 +148,8 @@ Reading bytes, offering a temporary copy and authorizing an update to disk
 are three different decisions.
 
 1. [Desktop](../apps/desktop/src/source.rs) supplies the built-in list.
+   Check [signature and safety order](../crates/views/src/surface/open.rs)
+   with `cargo test --locked -p pell-views --lib surface` before following page conversion.
    [PageReader](../crates/actions/src/files/pages.rs) maps [reader pages](../crates/storage/src/inspection/reader.rs)
    into text and raw spans. Check [page boundaries](../crates/storage/src/inspection.rs)
    if bytes disappear at a seam. A reader for a [listed file](#read-a-listed-file)

@@ -1,13 +1,13 @@
 mod support;
 
-use pell_actions::EDITABLE_LIMIT;
+use pell_actions::{EDITABLE_LIMIT, files::UnsafeKind};
 use pell_views::{
     operations::FileSource,
     presentation::{
         Presenter, SourceCommand,
         files::{Files, Opened},
     },
-    surface::{Builtin, Display, PLAIN_TEXT, Shown, resolve},
+    surface::{Builtin, Display, PLAIN_TEXT, Raw, Shown, resolve},
 };
 use std::{
     fs,
@@ -100,20 +100,34 @@ fn non_utf8_stem_does_not_hide_the_extension() {
 #[test]
 fn unsafe_opening_never_claims_plain_text_even_when_the_first_page_looks_safe() {
     let dir = Folder::new("bytes");
-    let path = dir.0.join("notes.txt");
     let mut late = vec![b'x'; 9000];
     late.push(0xff);
-    for bytes in [vec![0], vec![0xff], b"\xff\xfea\0".to_vec(), late] {
-        fs::write(&path, &bytes).expect("fixture");
-        let Some(Opened::ReadOnly(i)) = Files::native(FORMATS).open(path.clone()) else {
-            panic!("expected read-only bytes")
-        };
-        let shown = i.shown().expect("loaded");
-        assert_eq!(shown.display, Display::Bytes);
-        assert!(shown.recognized.is_none());
-        assert_eq!(i.file_facts()[0].value, "Not determined");
-        assert!(i.present().edit_copy.is_none());
-        assert_eq!(fs::read(&path).expect("unchanged"), bytes);
+    for (bytes, kind, reason) in [
+        (vec![0], UnsafeKind::Nul, "NUL"),
+        (vec![0xff], UnsafeKind::InvalidUtf8, "invalid UTF-8"),
+        (vec![0xe2, 0x82], UnsafeKind::InvalidUtf8, "invalid UTF-8"),
+        (vec![1], UnsafeKind::Control, "control character"),
+        (b"\xff\xfea\0".to_vec(), UnsafeKind::Utf16, "UTF-16"),
+        (b"\xfe\xff\0a".to_vec(), UnsafeKind::Utf16, "UTF-16"),
+        (b"\xff\xfe\0\0".to_vec(), UnsafeKind::Utf32, "UTF-32"),
+        (b"\0\0\xfe\xff".to_vec(), UnsafeKind::Utf32, "UTF-32"),
+        (late, UnsafeKind::InvalidUtf8, "invalid UTF-8"),
+    ] {
+        for name in ["notes.txt", "notes.csv", "notes.tsv", "notes"] {
+            let path = dir.0.join(name);
+            fs::write(&path, &bytes).expect("fixture");
+            let Some(Opened::ReadOnly(i)) = Files::native(FORMATS).open(path.clone()) else {
+                panic!("expected read-only bytes")
+            };
+            let shown = i.shown().expect("loaded");
+            assert_eq!(shown.display, Display::Bytes);
+            assert!(shown.recognized.is_none());
+            assert_eq!(i.content_reasons().raw, Some(Raw::Unsafe(kind)));
+            assert_eq!(i.file_facts()[0].value, "Not determined");
+            assert!(i.file_facts()[4].value.contains(reason));
+            assert!(i.present().edit_copy.is_none());
+            assert_eq!(fs::read(&path).expect("unchanged"), bytes);
+        }
     }
 }
 
@@ -130,6 +144,7 @@ fn large_text_keeps_its_page_and_status_with_or_without_recognition() {
             i.shown(),
             Some(Shown {
                 display: Display::Text,
+                reason: None,
                 recognized: formats.first().copied(),
                 offered: &[Display::Text],
             })

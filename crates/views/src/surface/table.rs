@@ -11,7 +11,7 @@ pub use order::{Direction, Order, OrderReply, OrderWork};
 use pell_actions::{OpenId, files::Unsafe};
 pub use pell_format_tabular::{Dialect, Limit};
 use pell_format_tabular::{Field, FieldError, Form, value};
-use std::ops::Range;
+use std::ops::{Deref, DerefMut, Range};
 
 // All tests that reserve the application-wide worker slots share this lock.
 #[cfg(test)]
@@ -195,17 +195,45 @@ pub struct Position {
     pub x: f32,
 }
 
-pub struct GridState<'a> {
+/// Live grids borrow the pane. Standalone gallery grids own their state.
+pub struct GridState<'a, S = Box<TablePane>> {
     index: TableIndex<'a>,
     surface: SurfaceKey,
+    state: S,
+}
+
+#[derive(Default)]
+pub struct TablePane {
+    epoch: u64,
     header: bool,
-    pub position: Position,
+    compact: bool,
+    requested_pins: usize,
+    cursor: GridCursor,
     projection: Option<order::Projection>,
     pending: Option<std::sync::Arc<()>>,
     /// Retained only while the projection has no visible rows.
     empty_column: Option<usize>,
+}
+
+#[derive(Default)]
+pub struct GridCursor {
+    pub position: Position,
     /// File record and column, independent of display order.
     pub selected: Option<(usize, usize)>,
+}
+
+impl<S: Deref<Target = TablePane>> Deref for GridState<'_, S> {
+    type Target = GridCursor;
+
+    fn deref(&self) -> &GridCursor {
+        &self.state.cursor
+    }
+}
+
+impl<S: DerefMut<Target = TablePane>> DerefMut for GridState<'_, S> {
+    fn deref_mut(&mut self) -> &mut GridCursor {
+        &mut self.state.cursor
+    }
 }
 
 impl<'a> GridState<'a> {
@@ -222,29 +250,19 @@ impl<'a> GridState<'a> {
             dialect,
         };
         let offsets = index::Offsets::build(dialect, bytes, || false)?;
-        Ok(Self::project(
+        Ok(Self {
             surface,
-            TableIndex {
+            index: TableIndex {
                 key,
                 bytes,
                 offsets: offsets.into(),
             },
-        ))
+            state: Box::default(),
+        })
     }
+}
 
-    fn project(surface: SurfaceKey, index: TableIndex<'a>) -> Self {
-        Self {
-            index,
-            surface,
-            header: false,
-            position: Position::default(),
-            selected: None,
-            empty_column: None,
-            projection: None,
-            pending: None,
-        }
-    }
-
+impl<'a, S: Deref<Target = TablePane>> GridState<'a, S> {
     pub fn index(&self) -> &TableIndex<'a> {
         &self.index
     }
@@ -274,26 +292,16 @@ impl<'a> GridState<'a> {
     }
 
     pub fn header(&self) -> bool {
-        self.header
+        self.state.header
     }
 
-    pub fn set_header(&mut self, header: bool) {
-        if self.header != header {
-            self.header = header;
-            self.invalidate_frame();
-            if self.projection.is_some() {
-                self.reconcile_selection();
-            }
-        }
+    pub fn compact(&self) -> bool {
+        self.state.compact
     }
 
-    fn invalidate_frame(&mut self) {
-        self.pending = None;
-        self.surface.settings = self
-            .surface
-            .settings
-            .checked_add(1)
-            .expect("settings exhausted");
+    /// Layout may temporarily show fewer pinned columns in a narrow pane.
+    pub fn requested_pins(&self) -> usize {
+        self.state.requested_pins
     }
 
     /// Intersect with known records and columns. Keep the requested rows
@@ -326,7 +334,7 @@ impl<'a> GridState<'a> {
             .map(|column| ColumnLabel((column + 1).to_string()))
             .collect();
         let dialect = self.index.key.dialect;
-        if self.header && !columns.is_empty() {
+        if self.state.header && !columns.is_empty() {
             let (body, at) = self.index.record(0, &mut fields)?;
             for (column, label) in columns.clone().zip(&mut labels) {
                 let cell = Cell::decode(body, at, fields.get(column), dialect)?;
@@ -339,6 +347,7 @@ impl<'a> GridState<'a> {
         // 4096 cells and numbered fallbacks the window stays below 4 MiB.
         let mut cells = Vec::with_capacity(records.len() * columns.len());
         let mut file_records = self
+            .state
             .projection
             .as_ref()
             .map(|_| Vec::with_capacity(records.len()));
@@ -360,6 +369,42 @@ impl<'a> GridState<'a> {
             labels,
             cells,
         })
+    }
+}
+
+impl<S: DerefMut<Target = TablePane>> GridState<'_, S> {
+    pub fn set_compact(&mut self, compact: bool) {
+        if self.state.compact != compact {
+            self.state.compact = compact;
+            self.invalidate_frame();
+        }
+    }
+
+    pub fn set_requested_pins(&mut self, pins: usize) {
+        if self.state.requested_pins != pins {
+            self.state.requested_pins = pins;
+            self.invalidate_frame();
+        }
+    }
+
+    pub fn set_header(&mut self, header: bool) {
+        if self.state.header != header {
+            self.state.header = header;
+            self.invalidate_frame();
+            if self.state.projection.is_some() {
+                self.reconcile_selection();
+            }
+        }
+    }
+
+    fn invalidate_frame(&mut self) {
+        self.state.pending = None;
+        self.state.epoch = self.state.epoch.checked_add(1).expect("settings exhausted");
+        self.surface.settings = self
+            .surface
+            .settings
+            .checked_add(1)
+            .expect("settings exhausted");
     }
 }
 

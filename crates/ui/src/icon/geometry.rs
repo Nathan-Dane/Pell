@@ -9,6 +9,7 @@ mod documents;
 mod files;
 mod markdown;
 mod path;
+mod table;
 #[cfg(test)]
 mod tests;
 
@@ -68,6 +69,13 @@ fn master(icon: Icon) -> (Family, fn(&Grid) -> Drawing) {
         Icon::ZoomOut => (Symbol, files::zoom_out),
         Icon::ZoomReset => (Symbol, files::zoom_reset),
         Icon::Results => (Symbol, documents::results),
+        Icon::HeaderRow => (Symbol, table::header_row),
+        Icon::PinColumns => (Symbol, table::pin_columns),
+        Icon::CompactSpacing => (Symbol, table::compact_spacing),
+        Icon::SortRows => (Symbol, table::sort_rows),
+        Icon::SortAscending => (Symbol, table::sort_ascending),
+        Icon::SortDescending => (Symbol, table::sort_descending),
+        Icon::Filter => (Symbol, table::filter),
         Icon::Heading => (Symbol, markdown::heading),
         Icon::Bold => (Symbol, markdown::bold),
         Icon::Italic => (Symbol, markdown::italic),

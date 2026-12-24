@@ -65,6 +65,14 @@ icons! {
     ZoomOut,
     ZoomReset,
     Results,
+    // Table tools.
+    HeaderRow,
+    PinColumns,
+    CompactSpacing,
+    SortRows,
+    SortAscending,
+    SortDescending,
+    Filter,
     // What can be written in Markdown.
     Heading,
     Bold,
@@ -117,12 +125,19 @@ icons! {
 impl Icon {
     /// Drawn and tested, but for features Pell does not have. No control may
     /// show one until its feature exists.
-    pub const UNUSED: [Self; 6] = [
+    pub const UNUSED: [Self; 13] = [
         Self::Home,
         Self::FolderNew,
         Self::Settings,
         Self::Permission,
         Self::Image,
         Self::Attention,
+        Self::HeaderRow,
+        Self::PinColumns,
+        Self::CompactSpacing,
+        Self::SortRows,
+        Self::SortAscending,
+        Self::SortDescending,
+        Self::Filter,
     ];
 }

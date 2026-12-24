@@ -1,11 +1,13 @@
 //! Portable projection of complete delimited input. All ranges are zero-based.
 mod index;
 mod lifetime;
+mod order;
 use super::{ContentKey, Display, SurfaceKey};
 use crate::en;
 pub use index::TableIndex;
 pub(crate) use lifetime::Table;
 pub use lifetime::{Accepted, TableReply, TableWork};
+pub use order::{Direction, Order, OrderReply, OrderWork};
 use pell_actions::{OpenId, files::Unsafe};
 pub use pell_format_tabular::{Dialect, Limit};
 use pell_format_tabular::{Field, FieldError, Form, value};
@@ -30,6 +32,8 @@ pub struct IndexKey {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TableError {
     TooLarge,
+    Incomplete,
+    InvalidColumn,
     InvalidDialect,
     Unsafe(Unsafe),
     Field(FieldError),
@@ -139,7 +143,9 @@ impl ColumnLabel {
 #[derive(Debug)]
 pub struct Window {
     pub key: SurfaceKey,
+    /// Display positions, including a pinned header.
     pub records: Range<usize>,
+    file_records: Option<Vec<usize>>,
     pub columns: Range<usize>,
     pub labels: Vec<ColumnLabel>,
     /// Row major, with no gaps for missing fields.
@@ -147,6 +153,17 @@ pub struct Window {
 }
 
 impl Window {
+    pub fn file_record(&self, row: usize) -> Option<usize> {
+        if !self.records.contains(&row) {
+            return None;
+        }
+        Some(
+            self.file_records
+                .as_ref()
+                .map_or(row, |ids| ids[row - self.records.start]),
+        )
+    }
+
     pub fn cell(&self, row: usize, column: usize) -> Option<&Cell> {
         if !self.records.contains(&row) || !self.columns.contains(&column) {
             return None;
@@ -163,7 +180,7 @@ impl Window {
     ) -> Option<impl std::fmt::Display + '_> {
         let cell = self.cell(row, column)?;
         Some(en::table_cell(
-            row + 1,
+            self.file_record(row)? + 1,
             self.labels[column - self.columns.start].accessible_name(),
             cell.kind,
         ))
@@ -172,6 +189,7 @@ impl Window {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Position {
+    /// Display position.
     pub record: u64,
     pub offset: f32,
     pub x: f32,
@@ -182,6 +200,11 @@ pub struct GridState<'a> {
     surface: SurfaceKey,
     header: bool,
     pub position: Position,
+    projection: Option<order::Projection>,
+    pending: Option<std::sync::Arc<()>>,
+    /// Retained only while the projection has no visible rows.
+    empty_column: Option<usize>,
+    /// File record and column, independent of display order.
     pub selected: Option<(usize, usize)>,
 }
 
@@ -216,6 +239,9 @@ impl<'a> GridState<'a> {
             header: false,
             position: Position::default(),
             selected: None,
+            empty_column: None,
+            projection: None,
+            pending: None,
         }
     }
 
@@ -233,7 +259,7 @@ impl<'a> GridState<'a> {
 
     pub fn accessible_name(&self) -> String {
         en::table_name(
-            self.index.records(),
+            self.display_rows(),
             self.index.columns(),
             self.index.state(),
         )
@@ -253,13 +279,21 @@ impl<'a> GridState<'a> {
 
     pub fn set_header(&mut self, header: bool) {
         if self.header != header {
-            self.surface.settings = self
-                .surface
-                .settings
-                .checked_add(1)
-                .expect("settings exhausted");
             self.header = header;
+            self.invalidate_frame();
+            if self.projection.is_some() {
+                self.reconcile_selection();
+            }
         }
+    }
+
+    fn invalidate_frame(&mut self) {
+        self.pending = None;
+        self.surface.settings = self
+            .surface
+            .settings
+            .checked_add(1)
+            .expect("settings exhausted");
     }
 
     /// Intersect with known records and columns. Keep the requested rows
@@ -277,7 +311,7 @@ impl<'a> GridState<'a> {
         {
             return Err(TableError::Stale);
         }
-        let mut records = intersect(rows, self.index.records(), MAX_CELLS);
+        let mut records = intersect(rows, self.display_rows(), MAX_CELLS);
         let columns = intersect(
             columns,
             self.index.columns(),
@@ -304,8 +338,16 @@ impl<'a> GridState<'a> {
         // Cells and labels each decode at most 128 KiB of input. With up to
         // 4096 cells and numbered fallbacks the window stays below 4 MiB.
         let mut cells = Vec::with_capacity(records.len() * columns.len());
+        let mut file_records = self
+            .projection
+            .as_ref()
+            .map(|_| Vec::with_capacity(records.len()));
         for row in records.clone() {
-            let (body, at) = self.index.record(row, &mut fields)?;
+            let record = self.file_record(row).expect("intersected display range");
+            if let Some(ids) = &mut file_records {
+                ids.push(record);
+            }
+            let (body, at) = self.index.record(record, &mut fields)?;
             for column in columns.clone() {
                 cells.push(Cell::decode(body, at, fields.get(column), dialect)?);
             }
@@ -313,6 +355,7 @@ impl<'a> GridState<'a> {
         Ok(Window {
             key,
             records,
+            file_records,
             columns,
             labels,
             cells,

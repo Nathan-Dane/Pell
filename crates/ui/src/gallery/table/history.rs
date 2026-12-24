@@ -276,6 +276,9 @@ impl Scene {
 mod tests {
     use super::*;
 
+    // These cases reserve real work slots. Only two exist process-wide.
+    static WORK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn frame(sessions: &mut WindowSessions) -> Frame {
         let view = presentation(sessions).expect("sample");
         Frame::new(&grid(sessions).expect("visible"), &view)
@@ -290,6 +293,7 @@ mod tests {
 
     #[test]
     fn move_history_and_filter_use_the_rebuilt_pane() {
+        let _slot = WORK.lock().expect("table work");
         let mut s = sample(TablePreset {
             header: true,
             pin: true,
@@ -382,6 +386,7 @@ mod tests {
 
     #[test]
     fn stale_selection_settings_and_cancel_block_delivery() {
+        let _slot = WORK.lock().expect("table work");
         let mut s = sample(TablePreset {
             header: true,
             ..Default::default()
@@ -441,6 +446,7 @@ mod tests {
 
     #[test]
     fn drag_both_ways_consumes_one_release_and_one_undo() {
+        let _slot = WORK.lock().expect("table work");
         for (start, end) in [(72., 104.), (104., 72.)] {
             let mut s = sample(TablePreset::default());
             let original = text(&s);
@@ -450,13 +456,23 @@ mod tests {
             assert!(press(&mut moves, &mut s, &renderer, start).is_some());
             assert!(moves.start(frame(&mut s), &mut s, true).is_none());
             let held = moves.held.as_mut().expect("held");
-            held.y = end;
+            held.y = (start + end) / 2.;
             let mut motion = Motion::default();
             held.update(&renderer, &mut s, &mut motion, std::time::Duration::ZERO)
                 .expect("drag");
             assert!(motion.preview.is_some());
-            let work = moves.release(&mut s, &renderer, end, true).expect("drop");
-            assert!(moves.release(&mut s, &renderer, end, true).is_none());
+            let work = moves
+                .release(&mut s, &renderer, &mut motion, end, true)
+                .expect("drop");
+            assert!(
+                moves
+                    .release(&mut s, &renderer, &mut motion, end, true)
+                    .is_none()
+            );
+            assert_eq!(
+                motion.preview.expect("release").movement.to,
+                if end > start { 2 } else { 1 }
+            );
             let reply = work.run(|| false).expect("plan");
             assert!(moves.start(frame(&mut s), &mut s, true).is_none());
             assert!(moves.finish(&mut s, Some(reply)));
@@ -478,6 +494,7 @@ mod tests {
 
     #[test]
     fn stale_locked_cancelled_and_overlapping_presses_cannot_edit() {
+        let _slot = WORK.lock().expect("table work");
         let mut s = sample(TablePreset::default());
         let original = text(&s);
         let mut moves = MoveGuard::default();
@@ -487,22 +504,26 @@ mod tests {
         assert!(press(&mut moves, &mut s, &renderer, 72.).is_none());
         moves.cancel(&mut s);
         assert!(!moves.finish(&mut s, Some(reply)));
+        let mut motion = Motion::default();
         for (end, inside) in [(72., true), (104., false)] {
             assert_eq!(press(&mut moves, &mut s, &renderer, 72.), Some(1));
             let held = moves.held.as_mut().expect("held");
             held.y = 104.;
-            held.update(
-                &renderer,
-                &mut s,
-                &mut Motion::default(),
-                std::time::Duration::ZERO,
-            )
-            .expect("drag");
-            assert!(moves.release(&mut s, &renderer, end, inside).is_none());
+            held.update(&renderer, &mut s, &mut motion, std::time::Duration::ZERO)
+                .expect("drag");
+            assert!(
+                moves
+                    .release(&mut s, &renderer, &mut motion, end, inside)
+                    .is_none()
+            );
         }
         assert!(press(&mut moves, &mut s, &renderer, 72.).is_some());
         moves.cancel(&mut s);
-        assert!(moves.release(&mut s, &renderer, 104., true).is_none());
+        assert!(
+            moves
+                .release(&mut s, &renderer, &mut motion, 104., true)
+                .is_none()
+        );
         let mut live = grid(&mut s).expect("sample");
         let key = live.surface_key();
         assert!(renderer.scroll(&mut live, key, 0., 32.));

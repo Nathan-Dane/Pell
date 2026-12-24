@@ -55,12 +55,20 @@ impl MoveGuard {
         &mut self,
         sessions: &mut WindowSessions,
         renderer: &Renderer,
+        motion: &mut Motion,
         y: f32,
         inside: bool,
     ) -> Option<TableMoveWork> {
         let mut held = self.held.take()?;
         let live = grid(sessions)?;
         let layout = renderer.painted_layout(&live, held.key)?;
+        // The release may be in a different slot from the last move.
+        // Never promote an unlifted click on the release itself.
+        if inside && motion.preview.is_some() {
+            motion.preview = held
+                .drag
+                .update(&layout, y, true, Duration::ZERO, |i| allowed(&live, i));
+        }
         let movement = held
             .drag
             .release(&layout, y, inside, |i| allowed(&live, i))?;
@@ -213,11 +221,13 @@ pub(super) fn listen(top: Pixels, cx: &Context<Host>) -> gpui::Canvas<()> {
                         && (px(0.)..size.width).contains(&event.position.x)
                         && (px(0.)..size.height).contains(&event.position.y);
                     let y = (event.position.y - top).as_f32();
-                    if let Some(work) =
-                        scene
-                            .moves
-                            .release(&mut scene.sessions, &scene.renderer, y, inside)
-                    {
+                    if let Some(work) = scene.moves.release(
+                        &mut scene.sessions,
+                        &scene.renderer,
+                        &mut scene.motion,
+                        y,
+                        inside,
+                    ) {
                         host.run_table_move(work, window, cx);
                     } else {
                         scene.moves.cancel(&mut scene.sessions);

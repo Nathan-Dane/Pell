@@ -21,7 +21,6 @@ pub(crate) struct Table {
     state: TablePane,
     current: Option<Request>,
     running: Arc<()>,
-    movement: Option<Arc<()>>,
 }
 
 impl Table {
@@ -43,7 +42,6 @@ impl Table {
             }),
             current: None,
             running: Arc::new(()),
-            movement: None,
         })
     }
 
@@ -102,12 +100,12 @@ impl Table {
     pub(crate) fn capture_move(&mut self) -> std::sync::Weak<()> {
         let token = Arc::new(());
         let request = Arc::downgrade(&token);
-        self.movement = Some(token);
+        self.state.movement = Some(token);
         request
     }
 
     pub(crate) fn cancel_move(&mut self) {
-        self.movement = None;
+        self.state.movement = None;
     }
 
     pub(crate) fn move_input(&self) -> Result<MoveInput, pell_actions::Rejection> {
@@ -119,7 +117,7 @@ impl Table {
     }
 
     pub(crate) fn select_moved(&mut self, record: usize, column: usize) {
-        self.state.cursor.selected = Some((record, column));
+        self.state.set_selected(Some((record, column)));
     }
 
     pub(crate) fn cancel_order(&mut self) {

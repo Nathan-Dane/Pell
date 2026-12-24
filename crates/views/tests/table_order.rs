@@ -39,7 +39,7 @@ fn independent_columns_use_full_values_and_preserve_file_selection_and_ranges() 
     let bytes = "Name,Group\r\nA10,\"first\r\nØST\"\"!\"\na02,øst\nA2,Øst\na1\nA3,west";
     let mut grid = synthetic(bytes.as_bytes(), COMMA).expect("safe");
     grid.set_header(true);
-    grid.selected = Some((1, 1));
+    grid.set_selected(Some((1, 1)));
     let original = grid
         .visible(grid.surface_key(), 1..2, 1..2)
         .expect("original");
@@ -69,7 +69,7 @@ fn independent_columns_use_full_values_and_preserve_file_selection_and_ranges() 
     };
     apply(&mut grid, order);
     mapping(&grid, &[0, 1, 2, 3]);
-    grid.selected = Some((3, 1));
+    grid.set_selected(Some((3, 1)));
     apply(
         &mut grid,
         Order {
@@ -145,7 +145,7 @@ fn identity_and_empty_results_lock_moves_until_cleared() {
         assert!(grid.moves_locked());
         mapping(&grid, &[0, 1, 2]);
     }
-    grid.selected = Some((2, 1));
+    grid.set_selected(Some((2, 1)));
     grid.set_header(true);
     apply(
         &mut grid,

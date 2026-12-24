@@ -165,8 +165,8 @@ fn live_grid_retains_position_selection_and_move_locks_across_frames() {
     };
     let mut grid = p.table_mut(id).expect("live");
     let index = grid.index_key();
-    grid.selected = Some((1, 1));
-    grid.position = position;
+    grid.set_selected(Some((1, 1)));
+    grid.set_position(position);
     grid.set_compact(true);
     let compact = grid.surface_key();
     grid.set_requested_pins(1);
@@ -217,7 +217,7 @@ fn inspection_preserves_empty_column_and_header_across_redraws() {
     let id = OpenId::new();
     let first = pane.surface_key(id).expect("initial");
     let mut grid = pane.table_mut(id).expect("table");
-    grid.selected = Some((1, 1));
+    grid.set_selected(Some((1, 1)));
     grid.set_header(true);
     let reply = grid
         .start_order(Order {
@@ -383,7 +383,7 @@ fn abandoned_orders_release_only_their_own_move_lock() {
 fn select_row(window: &mut WindowSessions, row: usize) -> crate::surface::SurfaceKey {
     let id = window.active_id().expect("active");
     let mut grid = presenter(window).table_mut(id).expect("live");
-    grid.selected = Some((row, 1));
+    grid.set_selected(Some((row, 1)));
     grid.surface_key()
 }
 
@@ -458,6 +458,55 @@ fn table_move_cancellation_and_identical_records_leave_no_history() {
     assert_eq!(p.surface_key(frame.open), Some(frame));
     assert!(!p.file_identity().expect("clean").modified);
     assert!(p.present().undo.activation.is_none());
+}
+
+#[test]
+fn table_move_selection_round_trips_retire_gestures_and_replies() {
+    let _guard = TABLE_JOB_TEST.lock().expect("exclusive slots");
+    let mut window = WindowSessions::new(opened().0);
+    let frame = select_row(&mut window, 2);
+    let drag = window.capture_table_move(frame).expect("drag");
+    select_row(&mut window, 1);
+    select_row(&mut window, 2);
+    assert!(matches!(
+        window.start_table_move(drag, 1),
+        Err(Rejection::Stale)
+    ));
+
+    for interim in [Some((1, 1)), Some((2, 0)), None] {
+        let reply = planned(&mut window, 2, 1);
+        let p = presenter(&mut window);
+        let mut grid = p.table_mut(frame.open).expect("live");
+        grid.set_selected(interim);
+        grid.set_selected(Some((2, 1)));
+        assert_eq!(window.deliver_table_move(reply), Err(Rejection::Stale));
+        let p = presenter(&mut window);
+        assert_eq!(p.surface_key(frame.open), Some(frame));
+        assert_eq!(p.draft().expect("draft").text().as_bytes(), TEXT.as_bytes());
+        assert!(!p.file_identity().expect("file").modified);
+        assert!(p.present().undo.activation.is_none());
+    }
+}
+
+#[test]
+fn table_move_survives_autoscroll_and_unchanged_selection() {
+    let _guard = TABLE_JOB_TEST.lock().expect("exclusive slots");
+    let mut window = WindowSessions::new(opened().0);
+    let frame = select_row(&mut window, 2);
+    let drag = window.capture_table_move(frame).expect("drag");
+    let mut grid = presenter(&mut window).table_mut(frame.open).expect("live");
+    grid.set_position(Position {
+        record: 1,
+        offset: 3.5,
+        x: 10.0,
+    });
+    let reply = window
+        .start_table_move(drag, 1)
+        .expect("drop")
+        .run(|| false)
+        .expect("plan");
+    select_row(&mut window, 2);
+    assert_eq!(window.deliver_table_move(reply), Ok(true));
 }
 
 #[test]
@@ -551,7 +600,7 @@ fn table_move_rejects_composition_and_read_only_inspection() {
         unreachable!()
     };
     let mut grid = p.table_mut(id).expect("inspection");
-    grid.selected = Some((2, 1));
+    grid.set_selected(Some((2, 1)));
     let frame = grid.surface_key();
     assert!(window.capture_table_move(frame).is_err());
 }

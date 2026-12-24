@@ -399,30 +399,36 @@ mod tests {
     }
 
     #[test]
-    fn desktop_uses_the_stacked_frame_status_without_table_labels() {
+    fn narrow_desktop_uses_frame_status_as_the_file_panel_opens_and_closes() {
         use pell_design::placement::{self, LowerInput, SelectionKind, StatusInput, StatusSide};
         let width = 430.;
-        let lower = placement::lower(LowerInput {
-            client_width: width,
-            left_inset: 0.,
-            right_inset: 0.,
-            tools_width: bar_width(width),
-            tools_height: placement::GROUP,
-            status: Some(StatusInput {
-                side: StatusSide::Right,
-                document_width: 220.,
-                selection_width: Some(120.),
-                selection_kind: Some(SelectionKind::Text),
-            }),
-            sheet_open: false,
-        });
-        let status = lower.status.expect("shared status");
-        assert!(status.stacked);
-        let placement = Placement::in_frame(width, 390., lower).expect("toolbar");
-        assert!(placement.layout.status.is_none());
-        assert_eq!(placement.layout.usable.bottom, 390. - lower.clearance);
-        assert!(placement.layout.bar.top >= 390. - status.shell.bottom);
-        assert_eq!(placement.layout.bar.left, lower.tools.expect("tools").left);
+        for sheet_open in [false, true, false] {
+            let lower = placement::lower(LowerInput {
+                client_width: width,
+                left_inset: 0.,
+                right_inset: 0.,
+                tools_width: bar_width(width),
+                tools_height: placement::GROUP,
+                status: Some(StatusInput {
+                    side: StatusSide::Right,
+                    document_width: 220.,
+                    selection_width: None,
+                    selection_kind: Some(SelectionKind::Text),
+                }),
+                sheet_open,
+            });
+            let status = lower.status.expect("shared status");
+            assert_eq!(status.stacked, !sheet_open);
+            let placement = Placement::in_frame(width, 390., lower).expect("toolbar");
+            assert!(placement.layout.status.is_none());
+            assert_eq!(placement.layout.usable.bottom, 390. - lower.clearance);
+            if sheet_open {
+                assert!(placement.layout.bar.right <= status.shell.left);
+            } else {
+                assert!(placement.layout.bar.top >= 390. - status.shell.bottom);
+            }
+            assert_eq!(placement.layout.bar.left, lower.tools.expect("tools").left);
+        }
     }
 
     #[test]

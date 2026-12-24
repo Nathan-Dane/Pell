@@ -26,6 +26,7 @@ use pell_views::presentation::{
     table_tools::{Change, Choices, TableTool},
 };
 use pell_views::{
+    operations::{FileCommand, FileScope},
     presentation::{Content, Control},
     surface::{
         SurfaceKey,
@@ -177,16 +178,18 @@ fn movement(key: &Keystroke, focused: bool) -> Option<Movement> {
     })
 }
 
-fn file_availability(sessions: &WindowSessions, available: bool) -> FileAvailability {
-    use pell_views::operations::{FileCommand, FileScope};
-    let scope = FileScope::Background;
+fn file_availability(
+    sessions: &WindowSessions,
+    scope: FileScope,
+    available: bool,
+) -> FileAvailability {
+    let source = sessions.file_source();
+    let target = source.target(scope);
     let allows = |cmd| {
         available
             && !sessions.opening()
-            && sessions
-                .file_source()
-                .target(scope)
-                .allows(cmd, sessions.file_source(), scope)
+            && matches!(scope, FileScope::Background | FileScope::Panel(_, None))
+            && target.allows(cmd, source, scope)
     };
     FileAvailability {
         save: allows(FileCommand::Save),
@@ -196,21 +199,14 @@ fn file_availability(sessions: &WindowSessions, available: bool) -> FileAvailabi
 
 impl Host {
     fn table_files(&self) -> FileAvailability {
-        if self.table_blocked() {
-            return FileAvailability {
-                save: false,
-                save_as: false,
-            };
-        }
-        self.displayed_table_files()
+        self.table_file_buttons(!self.table_blocked() && self.file_scope() == FileScope::Background)
     }
 
-    fn displayed_table_files(&self) -> FileAvailability {
+    fn table_file_buttons(&self, available: bool) -> FileAvailability {
         file_availability(
             &self.sessions,
-            self.files.is_some()
-                && !self.file_in_flight()
-                && self.file_scope() == pell_views::operations::FileScope::Background,
+            self.file_scope(),
+            available && self.files.is_some() && !self.file_in_flight(),
         )
     }
 
@@ -231,14 +227,13 @@ impl Host {
             .bottom_0()
             .w(px(pane.width()))
             .overflow_hidden();
-        let Some((body, key)) = self.table_pane(
-            p,
-            top,
-            Some(lower),
-            self.displayed_table_files(),
-            window,
-            cx,
-        ) else {
+        // Only paint may use the panel's eligibility. Live controls require background scope.
+        let files = if self.table_blocked() {
+            self.table_file_buttons(true)
+        } else {
+            self.table_files()
+        };
+        let Some((body, key)) = self.table_pane(p, top, Some(lower), files, window, cx) else {
             let label = self.rebuild.label();
             return root.child(
                 div()
@@ -519,15 +514,51 @@ mod tests {
     #[test]
     fn desktop_table_file_buttons_require_the_current_file_target() {
         let sample = pell_views::presentation::gallery_table::small_session();
-        let gallery = file_availability(&sample, false);
+        let gallery = file_availability(&sample, FileScope::Background, false);
         assert!(!gallery.save && !gallery.save_as);
-        let copy = file_availability(&sample, true);
+        let copy = file_availability(&sample, FileScope::Background, true);
         assert!(!copy.save && copy.save_as);
         let inspection = WindowSessions::new(Screen::Inspection(
             pell_views::presentation::Inspection::new(|_| unreachable!()),
         ));
-        let reader = file_availability(&inspection, true);
+        let reader = file_availability(&inspection, FileScope::Background, true);
         assert!(!reader.save && !reader.save_as);
+    }
+
+    #[test]
+    fn file_panel_preserves_save_ink_without_authorizing_the_background_target() {
+        use pell_views::{operations::FileLifecycle, presentation::files::Files};
+        use std::{fs, io::Write};
+
+        let path = std::env::temp_dir()
+            .canonicalize()
+            .expect("temp directory")
+            .join(format!("pell-table-panel-{}.csv", std::process::id()));
+        let mut file = fs::File::create_new(&path).expect("new file");
+        file.write_all(b"a,b\n1,2\n").expect("sample");
+        drop(file);
+        let opened = Files::native(&[]).open(path.clone());
+        fs::remove_file(path).expect("remove sample");
+        let sessions = WindowSessions::new(opened.expect("open saved file").into());
+        let mut flow = FileLifecycle::default();
+        let source = sessions.file_source();
+        let background = source.target(flow.scope());
+        let check_ink = |scope| {
+            let buttons = file_availability(&sessions, scope, true);
+            assert!(buttons.save && buttons.save_as);
+        };
+        check_ink(flow.scope());
+        flow.open_menu();
+        assert!(matches!(flow.scope(), FileScope::Panel(_, None)));
+        check_ink(flow.scope());
+        for command in [FileCommand::Save, FileCommand::SaveAs] {
+            assert!(!background.allows(command, source, flow.scope()));
+        }
+        let blocked = file_availability(&sessions, flow.scope(), false);
+        assert!(!blocked.save && !blocked.save_as);
+        flow.dismiss();
+        assert!(flow.scope() == FileScope::Background);
+        check_ink(flow.scope());
     }
 
     #[test]

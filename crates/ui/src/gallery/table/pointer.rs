@@ -156,7 +156,6 @@ impl Scene {
         let Some(row) = self.moves.press(&mut self.sessions, key, &layout, x, y) else {
             return false;
         };
-        self.clear_hint();
         self.motion.reset();
         self.motion.held = Some(row);
         self.motion.pointer = Some((x, y));

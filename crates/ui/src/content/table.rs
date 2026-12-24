@@ -1,0 +1,223 @@
+//! Native measurement and rendering for a retained, read-only grid.
+mod paint;
+#[cfg(test)]
+mod tests;
+
+use crate::Palette;
+use gpui::{Div, Font, FontFeatures, FontWeight, Role, Stateful, Window, div, prelude::*, px};
+use pell_design::table::{Automatic, Bounds, Layout, Scroll, Viewport};
+use pell_views::surface::{
+    SurfaceKey,
+    table::{Cell, CellKind, GridState, Position, TableError, TableState, Window as Cells},
+};
+use std::sync::{Arc, LazyLock};
+
+static TABULAR: LazyLock<FontFeatures> =
+    LazyLock::new(|| FontFeatures(Arc::new(vec![("tnum".into(), 1)])));
+
+#[derive(Default)]
+pub(crate) struct Renderer {
+    widths: Option<Widths>,
+    frame: Option<(Frame, f32)>,
+}
+
+struct Widths {
+    key: SurfaceKey,
+    font: Font,
+    columns: Automatic,
+}
+
+struct Frame {
+    view: Viewport,
+    scale: f32,
+}
+
+impl Frame {
+    fn layout<'a>(&self, columns: &'a Automatic, scroll: Scroll) -> Layout<'a> {
+        let bounds = Bounds {
+            left: 0.,
+            top: 0.,
+            right: self.view.width,
+            bottom: self.view.height,
+        };
+        columns.layout(self.view, scroll, bounds, self.scale)
+    }
+}
+
+fn complete_records(grid: &GridState<'_>, sample: &Cells) -> Option<usize> {
+    let count = grid.index().records();
+    (sample.key == grid.surface_key()
+        && grid.index().state() == TableState::Complete
+        && grid.order().is_none_or(|order| order.filter.is_none())
+        && sample.records == (0..count)
+        && sample.columns == (0..grid.index().columns())
+        && sample.cells.len() == count * sample.columns.len()
+        && sample.cells.iter().all(|cell| !cell.clipped()))
+    .then_some(count)
+}
+
+const TURN: &str = "↵";
+const TURN_GAP: f32 = 7.;
+
+fn preview_width(cell: &Cell, measure: impl Fn(&str) -> f32) -> f32 {
+    let width = measure(cell.preview());
+    if cell.kind == CellKind::Multiline {
+        width + TURN_GAP + measure(TURN)
+    } else {
+        width
+    }
+}
+
+impl Widths {
+    fn measure(grid: &GridState<'_>, window: &Window, font: Font) -> Result<Self, TableError> {
+        let key = grid.surface_key();
+        let sample = grid.width_sample(key)?;
+        let records = complete_records(grid, &sample);
+        let mut widths = vec![48_f32; grid.index().columns()];
+        let sizes: &[f32] = if records.is_some_and(|n| n <= 64) {
+            &[11.7, 13., 16., 19.5]
+        } else {
+            &[13.]
+        };
+        for row in sample.records.clone() {
+            for column in sample.columns.clone() {
+                let cell = sample.cell(row, column).ok_or(TableError::Incomplete)?;
+                if cell.value.is_empty() {
+                    continue;
+                }
+                for &size in sizes {
+                    let width = preview_width(cell, |text| {
+                        if text.is_empty() {
+                            return 0.;
+                        }
+                        let mut run = window.text_style().to_run(text.len());
+                        run.font = font.clone();
+                        // Reserve the first record at header weight in either mode.
+                        if row == 0 {
+                            run.font.weight = FontWeight::SEMIBOLD;
+                        }
+                        let line = window.text_system().shape_line(
+                            text.to_owned().into(),
+                            px(size),
+                            &[run],
+                            None,
+                        );
+                        line.width.as_f32() * 13. / size
+                    });
+                    widths[column] = widths[column].max(width.ceil() + 26.);
+                }
+            }
+        }
+        let columns = Automatic::new(&widths, records).ok_or(TableError::Incomplete)?;
+        Ok(Self { key, font, columns })
+    }
+}
+
+fn position(scroll: Scroll) -> Position {
+    Position {
+        record: scroll.record as u64,
+        offset: scroll.offset,
+        x: scroll.x,
+    }
+}
+
+fn current(grid: &GridState<'_>) -> Scroll {
+    Scroll {
+        record: grid.position.record as usize,
+        offset: grid.position.offset,
+        x: grid.position.x,
+    }
+}
+
+fn shifted(mut scroll: Scroll, base: usize, row: f32, x: f32, y: f32) -> Scroll {
+    scroll.x += x;
+    scroll.offset += y;
+    // Layout carries positive overflow. Borrow whole rows for upward motion.
+    if scroll.offset < 0. {
+        let back = ((-scroll.offset / row).ceil() as usize).min(scroll.record.saturating_sub(base));
+        scroll.record -= back;
+        scroll.offset += back as f32 * row;
+    }
+    scroll
+}
+
+impl Renderer {
+    pub(crate) fn row_height(&self) -> f32 {
+        self.frame.as_ref().map_or(0., |(_, height)| *height)
+    }
+
+    pub(crate) fn scroll(&self, grid: &mut GridState<'_>, key: SurfaceKey, x: f32, y: f32) -> bool {
+        let (Some(widths), Some((frame, row_height))) = (&self.widths, &self.frame) else {
+            return false;
+        };
+        if widths.key != key || key != grid.surface_key() {
+            return false;
+        }
+        let next = shifted(
+            current(grid),
+            usize::from(frame.view.header),
+            *row_height,
+            x,
+            y,
+        );
+        let next = position(frame.layout(&widths.columns, next).scroll());
+        if next == grid.position {
+            return false;
+        }
+        grid.set_position(next);
+        true
+    }
+
+    pub(crate) fn render(
+        &mut self,
+        grid: &mut GridState<'_>,
+        width: f32,
+        height: f32,
+        p: Palette,
+        window: &Window,
+    ) -> Stateful<Div> {
+        let mut font = window.text_style().font();
+        font.features = TABULAR.clone();
+        let root = div()
+            .id("table")
+            .role(Role::Table)
+            .aria_label(grid.accessible_name())
+            .aria_row_count(grid.display_rows() + usize::from(!grid.header()))
+            .aria_column_count(grid.index().columns())
+            .relative()
+            .overflow_hidden()
+            .w(px(width))
+            .h(px(height))
+            .font(font.clone())
+            .bg(gpui::rgb(p.paper));
+        self.frame = None;
+        if self
+            .widths
+            .as_ref()
+            .is_none_or(|w| w.key != grid.surface_key() || w.font != font)
+        {
+            self.widths = Widths::measure(grid, window, font).ok();
+        }
+        let Some(widths) = &self.widths else {
+            return root;
+        };
+        let frame = Frame {
+            view: Viewport {
+                width,
+                height,
+                records: grid.display_rows(),
+                compact: grid.compact(),
+                header: grid.header() && grid.display_rows() > 0,
+                pins: grid.requested_pins(),
+            },
+            scale: window.scale_factor(),
+        };
+        let layout = frame.layout(&widths.columns, current(grid));
+        let Ok(rows) = paint::rows(grid, &layout, frame.view, p) else {
+            return root;
+        };
+        grid.set_position(position(layout.scroll()));
+        self.frame = Some((frame, layout.row_height()));
+        root.child(rows)
+    }
+}

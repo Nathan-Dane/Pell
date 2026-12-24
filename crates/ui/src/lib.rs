@@ -101,10 +101,22 @@ pub fn run_review() {
     launch_gallery(pell_views::gallery_review::TITLE, GalleryScene::Review);
 }
 
+pub use gallery::table::TablePreset;
+
+pub fn run_table(preset: TablePreset) {
+    let presenter = Presenter::gallery(Default::default());
+    launch(
+        presenter.title(),
+        WindowSessions::new(Screen::Example(presenter)),
+        Some(GalleryScene::Table(preset)),
+    );
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GalleryScene {
     Workspace,
     Review,
+    Table(TablePreset),
 }
 
 fn launch_gallery(title: &'static str, scene: GalleryScene) {
@@ -234,6 +246,12 @@ fn build_host(
             patterns: None,
             workspace: workspace.then(|| Box::new(gallery::workspace::Workspace::new(cx))),
             workspace_visible: workspace,
+            table: match scene {
+                Some(GalleryScene::Table(preset)) => {
+                    Some(Box::new(gallery::table::Scene::new(preset)))
+                }
+                _ => None,
+            },
             review: (scene == Some(GalleryScene::Review))
                 .then(|| Box::new(gallery::review::Scene::new())),
             note_focus: None,
@@ -312,6 +330,7 @@ struct Host {
     patterns: Option<Box<gallery::patterns::Gallery>>,
     workspace: Option<Box<gallery::workspace::Workspace>>,
     workspace_visible: bool,
+    table: Option<Box<gallery::table::Scene>>,
     review: Option<Box<gallery::review::Scene>>,
     note_focus: Option<frame::NoteFocus>,
     note_scroll: gpui::ScrollHandle,
@@ -603,6 +622,7 @@ impl Render for Host {
                 }
                 if host.workspace.is_none()
                     && host.review.is_none()
+                    && host.table.is_none()
                     && host.patterns.is_none()
                     && host.new_shortcut(event, window, cx)
                 {
@@ -676,6 +696,9 @@ impl Render for Host {
 impl Host {
     fn content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> (Stateful<Div>, Palette) {
         let p = window_palette(window);
+        if self.table.is_some() {
+            return (self.gallery_table(p, window, cx), p);
+        }
         if self.review.is_some() {
             return (self.gallery_review(p, window, cx), p);
         }

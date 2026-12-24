@@ -1,9 +1,11 @@
 //! Shared delimited table semantics.
 
+mod encode;
 mod evidence;
 mod fields;
 mod scanner;
 
+pub use encode::{Unrepresentable, encode, replace};
 pub use evidence::{Evidence, Weakness, sample};
 pub use fields::{Field, FieldError, Form, fields, value};
 pub use scanner::{End, Limit, MAX_FIELDS, MAX_STEP_BYTES, Record, Scanner, Step};

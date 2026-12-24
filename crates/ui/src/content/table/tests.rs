@@ -117,7 +117,7 @@ fn moving_cells_clip_at_the_pin_and_body_edges() {
     );
 }
 
-fn scrolling_renderer(grid: &GridState<'_>) -> Renderer {
+pub(crate) fn scrolling_renderer(grid: &GridState<'_, impl Deref<Target = TablePane>>) -> Renderer {
     let frame = Frame {
         view: Viewport {
             width: 400.,
@@ -145,6 +145,7 @@ fn scrolling_renderer(grid: &GridState<'_>) -> Renderer {
             columns,
         }),
         frame: Some(PaintedFrame {
+            displaced: false,
             key: grid.surface_key(),
             geometry: frame,
             position: grid.position,
@@ -275,6 +276,7 @@ fn selection_uses_projected_rows_and_reveals_cells_across_pins() {
     let mut renderer = Renderer {
         widths: Some(widths),
         frame: Some(PaintedFrame {
+            displaced: false,
             key,
             geometry: frame,
             position: grid.position,
@@ -367,4 +369,82 @@ fn toolbar_clearance_and_projection_keep_fitted_columns_stable() {
             assert_eq!(filtered.columns()[0], 0..1);
         }
     }
+}
+
+#[test]
+fn stationary_hover_tracks_scroll_and_reduced_motion_settles() {
+    let input = "a,b,c\n".repeat(100);
+    let mut grid = synthetic(input.as_bytes(), COMMA).expect("sample");
+    let key = grid.surface_key();
+    let mut renderer = scrolling_renderer(&grid);
+    let view = renderer.frame.as_ref().expect("frame").geometry.view;
+    let mut motion = Motion::default();
+    motion.pointer = Some((53., 40.));
+    motion.reduced = true;
+    let layout = renderer.painted_layout(&grid, key).expect("painted");
+    let first = motion.sample(&layout, view, false);
+    assert!(!first.animate);
+    assert_eq!(first.rows[0].opacity.grip, 1.);
+    assert!(renderer.scroll(&mut grid, key, 0., 32.));
+    assert!(renderer.painted_layout(&grid, key).is_none());
+    redraw(&mut renderer, &grid);
+    let layout = renderer.painted_layout(&grid, key).expect("redrawn");
+    assert_eq!(layout.hover(40.), Some(1));
+    motion.pointer = Some((95., 40.));
+    let next = motion.sample(&layout, view, false);
+    assert_eq!(next.rows[0].opacity.grip, 0.48);
+    assert_eq!(next.rows[0].opacity.number, 0.);
+    let locked = motion.sample(&layout, view, true);
+    assert_eq!(locked.rows[0].opacity.grip, 0.);
+    assert_eq!(locked.rows[0].opacity.number, 1.);
+    assert!(!locked.animate);
+}
+
+#[test]
+fn presses_wait_for_return_paint_but_drag_updates_and_hover_fades_do_not() {
+    use pell_design::table::{DragPreview, RowMove, motion::Time};
+    use std::time::Duration;
+
+    let input = "a,b,c\n".repeat(100);
+    let mut grid = synthetic(input.as_bytes(), COMMA).expect("sample");
+    let key = grid.surface_key();
+    let mut renderer = scrolling_renderer(&grid);
+    let view = renderer.frame.as_ref().expect("frame").geometry.view;
+    let mut motion = Motion::default();
+    let at = |ms| Time::At(Duration::from_millis(ms));
+    let paint = |renderer: &mut Renderer, motion: &mut Motion, grid: &GridState<'_>, time| {
+        let layout = renderer.painted_layout(grid, key).expect("drag layout");
+        let drawing = motion.sample_at(&layout, view, false, time);
+        renderer.frame.as_mut().expect("painted").displaced = drawing.displaced();
+        drawing
+    };
+    let preview = DragPreview {
+        movement: RowMove { from: 1, to: 4 },
+        top: 152.,
+        scroll: Scroll::default(),
+    };
+    motion.preview = Some(preview);
+    paint(&mut renderer, &mut motion, &grid, at(0));
+    let parted = paint(&mut renderer, &mut motion, &grid, at(210));
+    assert_eq!(parted.rows[2].offset, -32.);
+    assert!(!renderer.pick(&mut grid, key, 75., 72.));
+    motion.land(false);
+    assert!(renderer.hit_layout(&grid, key).is_none());
+    paint(&mut renderer, &mut motion, &grid, at(220));
+    let returning = paint(&mut renderer, &mut motion, &grid, at(300));
+    assert!(returning.rows[2].offset < 0.);
+    assert!(renderer.hit_layout(&grid, key).is_none());
+    assert!(!renderer.pick(&mut grid, key, 75., 72.));
+    motion.pointer = Some((35., 72.));
+    let settled = paint(&mut renderer, &mut motion, &grid, at(430));
+    assert!(settled.animate);
+    let layout = renderer.hit_layout(&grid, key).expect("stable gutter");
+    assert_eq!(layout.hit(35., 72.), Some(Hit::Grip(1)));
+    assert!(renderer.pick(&mut grid, key, 75., 72.));
+    assert_eq!(grid.selected, Some((1, 0)));
+    motion.preview = Some(preview);
+    paint(&mut renderer, &mut motion, &grid, Time::Instant);
+    motion.land(false);
+    assert!(!paint(&mut renderer, &mut motion, &grid, Time::Instant).displaced());
+    assert!(renderer.hit_layout(&grid, key).is_some());
 }

@@ -508,6 +508,22 @@ use arrows to change a choice and press Escape to return to its button.
 Click outside to dismiss. Scrolling over a panel should leave the grid still.
 Save and Save As stay unavailable.
 
+Hover over batch 0002 and scroll without moving the pointer. The grip should
+follow the row under the pointer and darken in the number gutter. Drag from
+either edge of that gutter down past 0003 and back. Check that the lifted
+record shows its prospective number and stays aligned with pinned cells.
+Drop below 0003 and undo once. Drag up, reverse direction and hold near the
+bottom until the original row scrolls away. Check the first and last slots
+and repeat with compact spacing and reduced motion. Scrolling should still
+work when transitions are off.
+
+Release over the original slot, outside the window, or after Escape, resize
+or switching windows. Each should leave Undo and the order unchanged.
+Try Alt+Down while holding a row and two quick Alt+Down presses after release.
+Check that a pending move cannot be replaced. Sort or filter the sample and
+check that no grip appears until both are cleared. Repeat in the fitted
+three-column sample with and without a header.
+
 With the grid focused, select batch 0002 and press Alt+Down. Check that 0002
 moves below 0003 and stays selected in the same column. Press Alt+Up to
 move it back. Try Undo and Redo on the toolbar and with Command+Z and

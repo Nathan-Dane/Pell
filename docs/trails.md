@@ -578,6 +578,12 @@ you test states such as replacement confirmation without risking a document.
   [pane choices and history availability](../crates/views/src/presentation/table_tools.rs).
   [Gallery interaction](../crates/ui/src/gallery/table/interaction.rs)
   routes focus and delivers background sort and filter results to the pane.
+  [Gutter presses and drops](../crates/ui/src/gallery/table/pointer.rs)
+  use [row drag geometry](../crates/design/src/table/drag.rs) and share the
+  keyboard move guard through delivery. [Visible row motion](../crates/ui/src/content/table/motion.rs)
+  samples [transitions](../crates/design/src/table/motion.rs) independently
+  of elapsed edge scrolling. Check a drop after the source leaves the viewport,
+  cancellation and an overlapping keyboard command before delivery.
   [Keyboard moves and history](../crates/ui/src/gallery/table/history.rs)
   use the painted selection and intents with the pathless sample session.
   Follow [move validation](../crates/views/src/window/table_move.rs) and

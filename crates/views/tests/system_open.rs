@@ -191,3 +191,37 @@ fn abandoned_workers_charge_capacity_without_blocking_a_new_batch_after_cancel()
     assert!(matches!(sessions.finish_open(late), OpenResult::Ignore));
     assert!(sessions.start_system_open().is_some());
 }
+
+#[test]
+fn window_close_abandons_waiting_paths_but_cancel_keeps_new_requests() {
+    let mut sessions = WindowSessions::new(Screen::Example(Presenter::untitled()));
+    type_letter(&mut sessions);
+    for index in 0..12 {
+        assert!(sessions.queue_system_open(index.to_string().into()));
+    }
+    let late: Vec<_> = std::iter::from_fn(|| sessions.start_system_open()).collect();
+    assert_eq!(late.len(), 8);
+    sessions.begin_window_close();
+    assert!(sessions.queue_system_open("fresh".into()));
+    assert!(sessions.start_system_open().is_none());
+    assert!(sessions.cancel_close().is_some());
+    assert!(sessions.start_system_open().is_none());
+
+    for (index, work) in late.into_iter().enumerate() {
+        let reply = sessions
+            .stage_system_reply(work.execute(FILES))
+            .expect("abandoned read");
+        assert!(matches!(sessions.finish_open(reply), OpenResult::Ignore));
+        if index == 0 {
+            let fresh = sessions.start_system_open().expect("one free slot");
+            let reply = fresh.execute(FILES);
+            assert_eq!(reply.path(), Path::new("fresh"));
+            assert!(sessions.stage_system_reply(reply).is_none());
+            assert!(matches!(next(&mut sessions), OpenResult::Opened(_, true)));
+        }
+        assert!(sessions.start_system_open().is_none());
+        assert!(sessions.next_system_result().is_none());
+    }
+    assert!(sessions.active().expect("original note").dirty());
+    assert!(!sessions.opening());
+}

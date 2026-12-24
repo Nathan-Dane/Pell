@@ -1144,9 +1144,7 @@ impl Host {
                 }
             }
         }
-        if self.file_notice.as_ref().is_none() {
-            self.file_notice = notice;
-        }
+        self.file_notice.restore_after_mount(notice);
     }
 
     /// The source is unchanged. Native modality, preedit and work in the

@@ -23,6 +23,14 @@ impl Notices {
         };
     }
 
+    /// Automatic tab changes keep pending messages unless mounting the
+    /// tab itself raised a new one.
+    pub(crate) fn restore_after_mount(&mut self, previous: Self) {
+        if self.card.is_none() {
+            *self = previous;
+        }
+    }
+
     pub(super) fn refuse(&mut self) {
         self.refused = true;
         self.update(labels::OPEN_REFUSED);
@@ -89,4 +97,25 @@ fn notice_retains_names_and_refusals_in_either_order_until_dismissed() {
         assert_eq!(notices.reason(labels::OPEN_FAILED), labels::OPEN_FAILED);
         assert_eq!(notices.names, ["next"]);
     }
+}
+
+#[test]
+fn cancel_close_restores_a_refusal_before_paint_and_keeps_other_failures() {
+    let mut notices = Notices::default();
+    notices.refuse();
+    let pending = std::mem::take(&mut notices);
+    notices.replace(None);
+    notices.restore_after_mount(pending);
+    assert!(notices.as_ref().is_some());
+    assert!(notices.refused);
+
+    notices.failed("missing".into(), labels::OPEN_FAILED);
+    assert_eq!(notices.names, ["missing"]);
+    assert_eq!(
+        notices.reason(labels::OPEN_FAILED),
+        labels::OPEN_FAILED_AND_REFUSED
+    );
+    notices.replace(None);
+    assert!(notices.as_ref().is_none());
+    assert!(!notices.refused);
 }

@@ -354,6 +354,7 @@ impl WindowSessions {
     /// here and let late ones release their own slots through finish_open.
     /// After Cancel they must not hold up the next ordered delivery.
     pub(crate) fn retire_system_reads(&mut self) {
+        self.system.waiting.clear();
         self.system.first = None;
         self.system.yield_focus();
         for (generation, reply) in self.system.running.drain(..) {

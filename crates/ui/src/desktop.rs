@@ -349,7 +349,11 @@ impl Host {
 
     pub(super) fn cancel_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self.sessions.cancel_close() {
+            // Restoring the original tab is not a dismissal of messages
+            // received while the close question was on screen.
+            let notice = std::mem::take(&mut self.file_notice);
             self.switch_tab(id, window, cx);
+            self.file_notice.restore_after_mount(notice);
         } else {
             self.focus_screen(window, cx);
         }

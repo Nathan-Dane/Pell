@@ -3,7 +3,9 @@ use super::{
     files::{FileDetails, ReadOnlyReason},
 };
 use crate::surface::{Builtin, ContentReasons, Display, DisplayReason, Raw, Shown, first, resolve};
+use crate::surface::{ByteRow, ContentKey, SurfaceKey, rows};
 use crate::tool::Tool;
+use pell_actions::OpenId;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -19,6 +21,7 @@ struct Reader {
     source: Read,
     formats: &'static [Builtin],
     shown: Option<Shown>,
+    identity: Option<ContentKey>,
 }
 
 /// Move the dedicated reader to the executor and back. No shared cursor,
@@ -51,7 +54,9 @@ impl ReadEffect {
             }
         };
         let result = match &mut self.read.source {
-            Read::Native(reader) if initial => reader.opening().and_then(|opening| {
+            Read::Native(reader) if initial => reader.held().and_then(|held| {
+                self.read.identity = Some(ContentKey::File(held.generation()));
+                let opening = held.opening()?;
                 let (signature, reasons) = first(&opening, formats);
                 content = reasons;
                 if let Some(binary) = signature {
@@ -190,13 +195,15 @@ impl Inspection {
     }
 
     fn with_reader(read: Read) -> Self {
+        let ticket = ticket();
         Self {
-            ticket: ticket(),
+            ticket,
             index: 0,
             read: Some(Box::new(Reader {
-                source: read,
                 formats: &[],
                 shown: None,
+                identity: matches!(read, Read::Custom(_)).then_some(ContentKey::Custom(ticket)),
+                source: read,
             })),
             result: None,
             content: ContentReasons::default(),
@@ -283,6 +290,35 @@ impl Inspection {
     pub fn shown(&self) -> Option<Shown> {
         self.load_result().ok()?;
         self.read.as_ref()?.shown
+    }
+
+    /// Pending and failed reads have no usable surface.
+    pub fn surface_key(&self, open: OpenId) -> Option<SurfaceKey> {
+        Some(SurfaceKey {
+            open,
+            content: self.read.as_ref()?.identity?,
+            display: self.shown()?.display,
+            settings: 0,
+            generation: self.ticket,
+        })
+    }
+
+    /// Page-relative, half-open row range at 8 or 16 bytes per row.
+    /// Later pages can contain raw bytes even when the file opened as text.
+    /// An empty range returns no rows. A stale key or invalid page or width
+    /// returns None.
+    pub fn byte_rows(
+        &self,
+        open: OpenId,
+        key: SurfaceKey,
+        columns: usize,
+        visible: std::ops::Range<usize>,
+    ) -> Option<Vec<ByteRow<'_>>> {
+        if self.surface_key(open)? != key {
+            return None;
+        }
+        let (page, _) = self.result.as_ref()?.as_ref().ok()?;
+        rows(page, columns, visible)
     }
 
     pub fn content_reasons(&self) -> ContentReasons {

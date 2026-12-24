@@ -108,6 +108,24 @@ fn bounded_requests_and_invalid_inputs() {
 }
 
 #[test]
+fn invalid_tail_rejects_even_empty_and_prefix_requests() {
+    let open = OpenId::new();
+    for (offset, tail) in [(0, 8177), (u64::MAX - 16, 1)] {
+        let inspection = page(
+            offset,
+            vec![
+                SourceSpan::Text("a".repeat(16)),
+                SourceSpan::Raw(vec![0xff; tail]),
+            ],
+        );
+        let key = inspection.surface_key(open).expect("key");
+        for range in [0..1, 0..0, 0..usize::MAX, usize::MAX..usize::MAX] {
+            assert_eq!(inspection.byte_rows(open, key, 8, range), None);
+        }
+    }
+}
+
+#[test]
 fn returning_to_zoom_display_or_text_never_revives_a_key() {
     let mut presenter = Presenter::source_fixture();
     let open = OpenId::new();

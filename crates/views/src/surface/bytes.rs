@@ -14,6 +14,13 @@ pub enum ByteRun<'a> {
     Raw(&'a [u8]),
 }
 
+fn span_len(span: &SourceSpan) -> usize {
+    match span {
+        SourceSpan::Text(text) => text.len(),
+        SourceSpan::Raw(raw) => raw.len(),
+    }
+}
+
 pub(crate) fn rows(
     page: &SourcePage,
     columns: usize,
@@ -23,8 +30,18 @@ pub(crate) fn rows(
     if !matches!(columns, 8 | 16) || page.spans.len() > PAGE {
         return None;
     }
+    // Validate the entire page from span lengths before returning any prefix.
+    let mut total = 0;
+    for len in page.spans.iter().map(span_len) {
+        if len > PAGE - total {
+            return None;
+        }
+        total += len;
+    }
+    page.offset.checked_add(total as u64)?;
+
     let mut rows = Vec::new();
-    if visible.is_empty() || visible.start >= PAGE {
+    if visible.is_empty() || visible.start >= total {
         return Some(rows);
     }
 
@@ -34,14 +51,7 @@ pub(crate) fn rows(
     let mut used = 0;
     let mut position = 0;
     for span in &page.spans {
-        let len = match span {
-            SourceSpan::Text(text) => text.len(),
-            SourceSpan::Raw(raw) => raw.len(),
-        };
-        if len > PAGE - position {
-            return None;
-        }
-        page.offset.checked_add((position + len) as u64)?;
+        let len = span_len(span);
         let mut start = 0;
         while start < len {
             let mut end = len.min(start + columns - used);

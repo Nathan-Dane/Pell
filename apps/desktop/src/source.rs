@@ -1,20 +1,16 @@
-use pell_views::presentation::Inspection;
-use pell_views::presentation::files::Files;
-use std::path::PathBuf;
+use pell_views::{
+    presentation::files::Files,
+    surface::{Builtin, PLAIN_TEXT},
+};
+
+static FORMATS: &[Builtin] = &[
+    Builtin::Plain(&PLAIN_TEXT),
+    Builtin::Plain(&pell_format_csv::DEFAULT.format),
+    Builtin::Plain(&pell_format_tsv::DEFAULT.format),
+];
 
 pub fn files() -> Files {
-    Files::native(inspect)
-}
-
-pub fn inspect(path: PathBuf) -> Inspection {
-    let hint = pell_format_core::extension_hint(
-        path.extension(),
-        &[
-            pell_format_csv::DEFAULT.format,
-            pell_format_tsv::DEFAULT.format,
-        ],
-    );
-    Inspection::from_path(path).with_extension_hint(hint.map(|format| format.id))
+    Files::native(FORMATS)
 }
 
 #[cfg(test)]
@@ -31,7 +27,7 @@ mod tests {
             FileLifecycle, FilePhase, FileSource, OpenResult, PickerCompletion, Transition,
         },
         presentation::{
-            Presenter, SourceCommand, SourceSpan,
+            Inspection, Presenter, SourceCommand, SourceSpan,
             files::{Opened, labels},
         },
         window::{Screen, WindowSessions},
@@ -39,7 +35,7 @@ mod tests {
     use std::{
         fs,
         io::{self, Write},
-        path::Path,
+        path::{Path, PathBuf},
     };
 
     /// A folder that removes itself, so no test needs another dependency.
@@ -747,6 +743,31 @@ mod tests {
         fs::remove_file(path)
     }
 
+    fn inspect(path: PathBuf) -> Inspection {
+        Inspection::from_path(path).with_formats(FORMATS)
+    }
+
+    #[test]
+    fn recognition_keeps_every_desktop_format_in_source() -> io::Result<()> {
+        let folder = Folder::new("formats")?;
+        for (name, expected) in [
+            ("note.TXT", "Plain text"),
+            ("note.csv", "Plain text · CSV by extension only"),
+            ("note.TsV", "Plain text · TSV by extension only"),
+            ("note.md", "Unknown file type"),
+        ] {
+            let path = folder.0.join(name);
+            fs::write(&path, "a,b\nc,d")?;
+            let Some(Opened::Editable(p)) = files().open(path.clone()) else {
+                panic!("expected editable source")
+            };
+            assert_eq!(p.file_facts().expect("file")[0].value, expected);
+            assert_eq!(p.source_input().expect("source").text, "a,b\nc,d");
+            assert_eq!(fs::read(path)?, b"a,b\nc,d");
+        }
+        Ok(())
+    }
+
     fn load(session: &mut Inspection) {
         let response = session.take_read().expect("request").execute();
         assert!(session.deliver(response));
@@ -804,12 +825,10 @@ mod tests {
     #[test]
     fn delimited_formats_and_the_table_icon_know_the_same_extensions() {
         use pell_views::file_type::FileType;
-        let formats = [
-            pell_format_csv::DEFAULT.format,
-            pell_format_tsv::DEFAULT.format,
-        ];
-        let mut formats: Vec<&str> = formats
+        let mut formats: Vec<&str> = FORMATS
             .iter()
+            .map(|entry| entry.format())
+            .filter(|format| *format != &PLAIN_TEXT)
             .flat_map(|format| format.extensions.iter().copied())
             .collect();
         let mut table = FileType::Table.extensions().to_vec();

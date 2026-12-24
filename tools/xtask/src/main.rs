@@ -47,7 +47,7 @@ fn allowed(name: &str) -> Option<&'static str> {
         "actions" => "document storage",
         "layout" => "settings",
         "ui" => "design platform views",
-        "views" => "navigation actions",
+        "views" => "navigation actions format-core",
         "mcp" => "actions",
         "desktop" => "actions ui views format-core format-csv format-tsv",
         "gallery" => "actions ui views",
@@ -255,7 +255,11 @@ fn session_and_composition_boundaries() {
 fn desktop_composes_format_hints() {
     for target in ["pell-format-core", "pell-format-csv", "pell-format-tsv"] {
         assert!(check_edge("desktop", target).is_ok());
-        for owner in ["views", "ui", "gallery", "storage"] {
+        assert_eq!(
+            check_edge("views", target).is_ok(),
+            target == "pell-format-core"
+        );
+        for owner in ["ui", "gallery", "storage"] {
             assert!(check_edge(owner, target).is_err());
         }
     }

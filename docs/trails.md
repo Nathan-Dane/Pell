@@ -147,7 +147,7 @@ history and viewport without accepting input meant for the previous tab.
 Reading bytes, offering a temporary copy and authorizing an update to disk
 are three different decisions.
 
-1. [Desktop](../apps/desktop/src/source.rs) supplies the extension hint.
+1. [Desktop](../apps/desktop/src/source.rs) supplies the built-in list.
    [PageReader](../crates/actions/src/files/pages.rs) maps [reader pages](../crates/storage/src/inspection/reader.rs)
    into text and raw spans. Check [page boundaries](../crates/storage/src/inspection.rs)
    if bytes disappear at a seam. A reader for a [listed file](#read-a-listed-file)
@@ -157,7 +157,10 @@ are three different decisions.
    [Files::open_checked](../crates/views/src/presentation/files.rs), trace
    the disk probe and exact match before promotion. `ReadOnlyReason` there turns
    a refused probe into the text under Writing in File details.
-3. For hints follow [format core](../formats/core/src/lib.rs) to
+3. Follow [recognition](../crates/views/src/surface/registry.rs) from the
+   opening page and from `record_save` after the destination is accepted.
+   Run `cargo test --locked -p pell-views --test recognition`. For filename
+   hints follow [format core](../formats/core/src/lib.rs) to
    [tabular defaults](../formats/families/tabular/src/lib.rs) and the
    [CSV](../formats/adapters/csv/README.md) or [TSV](../formats/adapters/tsv/README.md)
    adapter. An extension grants no write permission.

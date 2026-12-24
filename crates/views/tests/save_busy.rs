@@ -17,6 +17,7 @@ use std::{
 };
 
 const FILES: Files = Files {
+    formats: &[],
     inspect: |_| {
         Inspection::new(|_| {
             Ok(SourcePage {

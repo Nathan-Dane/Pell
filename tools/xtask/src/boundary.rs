@@ -255,7 +255,8 @@ fn test_support_is_dev_only() {
     for kind in ["normal", "build", "dev"] {
         let package = serde_json::json!({"dependencies":[{"name":"pell-actions","kind":kind,"features":["test-support"]}]});
         assert_eq!(
-            super::check_dependencies("views", &package, "=0.3.0").is_ok(),
+            super::check_dependencies("views", &package, "=0.3.0", &super::sample_adapters())
+                .is_ok(),
             kind == "dev"
         );
     }
@@ -263,7 +264,8 @@ fn test_support_is_dev_only() {
 
 #[test]
 fn storage_is_private() {
-    assert!(super::check_edge("storage", "pell-platform").is_err());
+    let adapters = super::sample_adapters();
+    assert!(super::check_edge("storage", "pell-platform", &adapters).is_err());
     let check_source = |text: &str| check_sources(&[syn::parse_file(text).expect("fixture")]);
     for owner in [
         "ui",
@@ -279,7 +281,7 @@ fn storage_is_private() {
         for rename in [None, Some("disk")] {
             let package =
                 serde_json::json!({"dependencies":[{"name":"pell-storage","rename":rename}]});
-            assert!(super::check_dependencies(owner, &package, "=0.3.0").is_err());
+            assert!(super::check_dependencies(owner, &package, "=0.3.0", &adapters).is_err());
         }
     }
     for source in [

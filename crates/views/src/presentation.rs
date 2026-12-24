@@ -212,15 +212,15 @@ impl Presentation {
             .iter()
             .find(|mode| matches!(mode.state, State::Selected(false)))?;
         let tool = match mode.activation.map(|intent| intent.0) {
-            Some(Action::View(_, Display::Table)) => None,
-            Some(Action::View(_, Display::Text)) => Some(Tool::ViewSource),
-            _ if matches!(self.content, Content::Source { .. }) => Some(Tool::ViewNote),
+            Some(Action::View(_, Display::Table)) => Tool::ViewTable,
+            Some(Action::View(_, Display::Text)) => Tool::ViewSource,
+            _ if matches!(self.content, Content::Source { .. }) => Tool::ViewNote,
             _ => return None,
         };
         Some(Control {
             id: mode.id,
-            label: tool.map_or(en::VIEW_TABLE, |tool| tool.label()),
-            tool,
+            label: tool.label(),
+            tool: Some(tool),
             activation: mode.activation,
             state: State::Normal,
         })

@@ -881,8 +881,10 @@ own result without taking focus. Only Desktop depends on the adapters.
 
 Use one adapter package per format and group equivalent extensions together.
 Start from CSV or TSV. Supply Cargo.toml, format.toml, README.md, src/lib.rs,
-tests/contract.rs and a synthetic fixtures/sample file. Register the allowed
-edges in tools/xtask. The initial checker recognizes tabular hints only.
+tests/contract.rs and a synthetic fixtures/sample file.
+`cargo xtask architecture` derives the allowed edges from the validated
+directory, format.toml and package name. Another tabular hint adapter needs
+no edit in tools/xtask, but a new family or capability does.
 Add shared behavior and tests at the family level before enabling new capabilities.
 Keep disk writes, independent undo and UI out of adapters.
 

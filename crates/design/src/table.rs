@@ -89,7 +89,7 @@ impl Columns {
         let body = (view.height - top).max(0.);
         let available = (view.width - GUTTER).max(0.);
         let max_pins = self.edges[..n]
-            .partition_point(|&x| x <= f64::from(available - MIN_SCROLLING))
+            .partition_point(|&x| view.width - placed(x, 0.) >= MIN_SCROLLING)
             .saturating_sub(1);
         let pins = view.pins.min(max_pins);
         let max_x = (self.edges[n] + f64::from(RIGHT_CLEARANCE - available)).max(0.);
@@ -113,11 +113,19 @@ impl Columns {
         } else {
             (needed as f32 * row_height - visible).max(0.)
         };
-        scroll.record = scroll.record.max(base);
-        scroll.offset = scroll.offset.max(0.);
-        let advance = (scroll.offset / row_height).floor() as usize;
-        scroll.record = scroll.record.saturating_add(advance);
-        scroll.offset = (scroll.offset % row_height).max(0.);
+        // A placed edge can round to an exact pixel (5 * 35.2 becomes
+        // 176). Snap that pixel to the edge before splitting the row count.
+        let offset = if scroll.offset.is_finite() {
+            scroll.offset.max(0.)
+        } else {
+            0.
+        };
+        let mut rows = f64::from(offset) / f64::from(row_height);
+        if rows.round() as f32 * row_height == offset {
+            rows = rows.round();
+        }
+        scroll.record = scroll.record.max(base).saturating_add(rows as usize);
+        scroll.offset = (rows.fract() * f64::from(row_height)) as f32;
         if scroll.record > last || (scroll.record == last && scroll.offset > limit) {
             scroll.record = last;
             scroll.offset = limit;

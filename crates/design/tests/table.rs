@@ -162,3 +162,59 @@ fn partial_last_row_and_empty_viewports_have_no_phantom_targets() {
     assert!(Columns::new(&[f32::NAN], 1.).is_none());
     assert!(Columns::new(&[50.], 0.).is_none());
 }
+
+#[test]
+fn zoomed_scroll_counts_a_rounded_row_boundary_once() {
+    let columns = Columns::new(&[100.; 2], 1.1).expect("widths");
+    let grid = columns.layout(
+        VIEW,
+        Scroll {
+            offset: 176.,
+            ..Scroll::default()
+        },
+    );
+    assert_eq!(grid.scroll().record, 5);
+    assert_eq!(grid.scroll().offset, 0.);
+    assert_eq!(grid.row(5), Some(24.0..59.2));
+    assert_eq!(grid.hit(0., 24.), Some(Hit::Grip(5)));
+    assert_eq!(
+        grid.hit(GUTTER, 59.2),
+        Some(Hit::Cell { row: 6, column: 0 })
+    );
+    assert_eq!(grid.destination(34., 10.), Some(5));
+    assert_eq!(grid.destination(69.2, 10.), Some(6));
+    for offset in [175.99, 176.01] {
+        let grid = columns.layout(
+            VIEW,
+            Scroll {
+                offset,
+                ..Scroll::default()
+            },
+        );
+        assert!((0.0..35.2).contains(&grid.scroll().offset));
+        assert_eq!(grid.hover(24.), Some(if offset < 176. { 4 } else { 5 }));
+        assert_eq!(columns.layout(VIEW, grid.scroll()).scroll(), grid.scroll());
+    }
+}
+
+#[test]
+fn zoomed_pin_limit_uses_the_placed_boundary() {
+    let columns = Columns::new(&[100.; 2], 1.1).expect("widths");
+    let view = Viewport {
+        width: 274.,
+        ..VIEW
+    };
+    let grid = columns.layout(view, Scroll::default());
+    assert_eq!(grid.max_pins(), 1);
+    assert_eq!(grid.columns(), [0..1, 1..2]);
+    assert_eq!(view.width - grid.boundary(), 110.);
+    assert_eq!(grid.hit(164., 0.), Some(Hit::Number(1)));
+    let narrow = columns.layout(
+        Viewport {
+            width: 273.99,
+            ..view
+        },
+        Scroll::default(),
+    );
+    assert_eq!(narrow.max_pins(), 0);
+}

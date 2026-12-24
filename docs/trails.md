@@ -479,7 +479,10 @@ and handles input. Platform supplies native capabilities.
    the same controls in full and offset panes. Then use `shift_once`, which
    compares editor layouts with and without a dock, and `beneath_a_dock` for
    scrolling, presses and the caret. `beside_a_dock` checks accessible frames.
-2. For caret or row drift follow [layout](../crates/ui/src/editor/layout.rs)
+2. For editor scrolling and frame validity follow the [content host](../crates/ui/src/content.rs)
+   into [Source](../crates/ui/src/content/source.rs). Run
+   `cargo test --locked -p pell-ui --lib shift_redirects_vertical_scroll`.
+   For caret or row drift follow [layout](../crates/ui/src/editor/layout.rs)
    through [splice](../crates/ui/src/editor/layout/splice.rs),
    [row blocks](../crates/ui/src/editor/layout/blocks.rs) and
    [glyph lookup](../crates/ui/src/editor/layout/glyphs.rs). Compare against

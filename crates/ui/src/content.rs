@@ -2,6 +2,10 @@
 mod bytes;
 pub(super) use bytes::ByteMetrics;
 pub(super) mod line;
+mod source;
+pub(super) use source::SourceFrame;
+#[cfg(test)]
+pub(super) use source::frame_is_current;
 
 use super::{Host, Palette, Screen, inspection::LISTING, surfaces, viewport};
 use gpui::{Context, Div, Pixels, Role, Stateful, Window, canvas, div, prelude::*, px, rgb};
@@ -16,10 +20,12 @@ use pell_views::{
 pub(super) fn mount(
     root: Stateful<Div>,
     pane: panels::Bounds,
-    body: Stateful<Div>,
-    controls: Div,
+    body: impl IntoElement,
+    controls: impl Into<Option<Div>>,
 ) -> Stateful<Div> {
-    viewport::mount(root, viewport::beneath_dock(pane, body).child(controls))
+    let plane = viewport::beneath_dock(pane, body)
+        .when_some(controls.into(), |plane, controls| plane.child(controls));
+    viewport::mount(root, plane)
 }
 
 const FOCUS_BORDER: f32 = 2.;

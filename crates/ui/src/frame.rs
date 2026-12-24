@@ -4,8 +4,8 @@ mod notice;
 pub(super) mod status;
 
 pub(super) use super::viewport::{CLEAR, Insets};
-use super::viewport::{beneath_dock, in_pane, mount, pane_bounds};
-use super::{Host, Palette, Screen, application, content_layer, island};
+use super::viewport::{in_pane, pane_bounds};
+use super::{Host, Palette, Screen, application, content, content_layer, island};
 use super::{controls::Face, icon::Icon};
 use gpui::{
     AnyElement, Bounds, Context, Div, Pixels, Stateful, Window, point, prelude::*, px, size,
@@ -280,7 +280,7 @@ impl Host {
             // Share the live frame's placement and clipping without mounting
             // focus handles, status nodes or commands beneath the decision.
             let root = content_layer("document-backdrop", p);
-            return (mount(root, beneath_dock(pane, body)), None, None);
+            return (content::mount(root, pane, body, None), None, None);
         }
         // A sheet shows the file messages itself and covers the rest, which
         // screen readers must not reach either.
@@ -360,8 +360,11 @@ impl Host {
             })
             .children(status_island.filter(|_| !sheet))
             .children(file_notices);
-        let surface = beneath_dock(pane, body).child(controls);
-        (mount(root, surface), view.new_note, file)
+        (
+            content::mount(root, pane, body, controls),
+            view.new_note,
+            file,
+        )
     }
 }
 

@@ -756,9 +756,12 @@ line to help Undo. GPUI still decides whether the layout matches.
 ### Window composition
 
 The platform selects native decorations and owns the window lifetime. The kit
-mounts a single full-size clipped renderer with `viewport::mount`. Each
-renderer owns its scroll state and content coordinates. Mount fixed controls
-as later siblings, outside the scroll transform. The outer window places
+uses `content::mount` for documents and read-only inspection. It places
+the full-size renderer beneath the dock and adds fixed controls as later
+siblings outside the scroll transform. A decision backdrop omits the controls.
+`content::source` handles editor scrolling, focus tracking, accessible bounds
+and frame validity. The editor keeps its measured offset, row layout, text
+selection and native input binding. The outer window places
 native caption targets above every screen, including confirmation dialogs.
 
 A log, table or code view can supply a different renderer in that same slot.

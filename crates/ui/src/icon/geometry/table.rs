@@ -4,43 +4,52 @@ use super::{
     path::{Path, at, round},
 };
 
-/// Wind the two open cells against the frame, leaving the first band solid.
-fn bands(g: &Grid, columns: bool) -> Drawing {
-    let (u, w) = (g.u, g.w);
-    let (left, top) = (u, 1.6 * u);
-    let (right, bottom) = (g.s - left, g.s - top);
-    let r = w / 2.;
-    let mut path = Path::new().polygon(&[
-        round(left, top, r),
-        round(right, top, r),
-        round(right, bottom, r),
-        round(left, bottom, r),
-    ]);
-    let (start, end) = if columns {
-        (left, right)
-    } else {
-        (top, bottom)
+/// The table icon's frame with the first row or column solid and the rest divided
+/// in two. The cells are real holes, wound against the frame so they stay open
+/// under either fill rule.
+fn led(g: &Grid, columns: bool) -> Drawing {
+    let (c, w, half) = (g.c, g.w, g.w / 2.);
+    let (low, high) = (g.a - half, g.b + half);
+    // The solid band is one line and three units deep.
+    let (left, right, top, bottom) = (low + w, high - w, low + w + 3. * g.u, high - w);
+    let (outer, inner, crisp) = (g.r + half, g.r - half, 0.4 * g.u);
+    let turned = |corners: [(f32, f32, f32); 4]| {
+        corners.map(|(x, y, radius)| {
+            if columns {
+                round(y, x, radius)
+            } else {
+                round(x, y, radius)
+            }
+        })
     };
-    let step = (end - start - w) / 3.;
-    for i in [1., 2.] {
-        let low = start + i * step + w;
-        let high = start + (i + 1.) * step;
-        let (x, y, x2, y2) = if columns {
-            (low, top + w, high, bottom - w)
-        } else {
-            (left + w, low, right - w, high)
-        };
-        path = path.polygon(&[at(x, y), at(x, y2), at(x2, y2), at(x2, y)]);
-    }
+    let path = Path::new()
+        .polygon(&turned([
+            (low, low, outer),
+            (high, low, outer),
+            (high, high, outer),
+            (low, high, outer),
+        ]))
+        .polygon(&turned([
+            (left, top, crisp),
+            (left, bottom, inner),
+            (c - half, bottom, crisp),
+            (c - half, top, crisp),
+        ]))
+        .polygon(&turned([
+            (c + half, top, crisp),
+            (c + half, bottom, crisp),
+            (right, bottom, inner),
+            (right, top, crisp),
+        ]));
     Drawing::shapes(path)
 }
 
 pub(super) fn header_row(g: &Grid) -> Drawing {
-    bands(g, false)
+    led(g, false)
 }
 
 pub(super) fn pin_columns(g: &Grid) -> Drawing {
-    bands(g, true)
+    led(g, true)
 }
 
 /// Two rows pressed together from above and below.

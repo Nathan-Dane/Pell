@@ -888,7 +888,12 @@ own result without taking focus. Only Desktop depends on the adapters.
 
 Views supplies table tool names and icons, applies pane settings and resubmits
 pending sort and filter choices when a setting invalidates the request. These
-operations leave document bytes and history alone. UI scales the scroll offset
+operations leave document bytes and history alone. The table pane retains
+the requested order while its work or reply is live. One worker per pane
+takes only the latest replacement. Window sessions route each reply to its
+original editable or inspection tab and validate the surface, index and
+request before applying it. Hidden tabs update without focus or repaint.
+Switching to Source cancels pending work. UI scales the scroll offset
 for row height changes. The [table controls](../crates/ui/src/content/table/controls.rs)
 retain focus, panels, hints and gesture state. Each event and background
 completion borrows the host’s window sessions to check the live pane and use

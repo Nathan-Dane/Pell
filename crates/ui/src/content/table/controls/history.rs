@@ -153,9 +153,11 @@ impl Rebuild {
         }
     }
 
-    fn take_reveal(&mut self, mapped: bool) -> bool {
+    pub(super) fn take_reveal(&mut self, live: &mut GridState<'_, &mut TablePane>) -> bool {
+        // Several changes can share the same first active paint.
+        let changed = live.take_reveal();
         let from_source = std::mem::take(&mut self.from_source);
-        self.requested.take().is_some() || (from_source && mapped)
+        self.requested.take().is_some() || changed || (from_source && live.decoded_offset.is_some())
     }
 
     pub(crate) fn remount(&mut self) {
@@ -245,15 +247,11 @@ impl Host {
         };
         let live = self.sessions.active().and_then(|s| s.table(key.open));
         let index = live.as_ref().map(|g| g.index_key());
-        let mapped = live.is_some_and(|g| g.decoded_offset.is_some());
         if self.table.as_ref().map(|s| s.index) != index {
             self.table = None;
             if index.is_some() {
                 let files = self.table_files();
                 self.table = Scene::new(&mut self.sessions, files, window, cx).map(Box::new);
-                if let Some(scene) = &mut self.table {
-                    scene.reveal = self.rebuild.take_reveal(mapped);
-                }
             }
         }
         if index.is_none() && self.rebuild.requested != Some(key) {
@@ -422,7 +420,7 @@ mod tests {
             .painted_layout(&live, live.surface_key())
             .expect("frame");
         assert!(!layout.columns()[1].contains(&9));
-        assert!(state.take_reveal(live.decoded_offset.is_some()));
+        assert!(state.take_reveal(&mut live));
         let scroll = layout
             .reveal(selected(&live).expect("mapped cell"))
             .expect("reveal");
@@ -440,9 +438,68 @@ mod tests {
         sessions.add(Screen::Example(Presenter::untitled()));
         assert!(sessions.activate(open));
         state.remount();
-        let restored = grid(&mut sessions).expect("restored");
+        let mut restored = grid(&mut sessions).expect("restored");
         assert!(restored.decoded_offset.is_some());
-        assert!(!state.take_reveal(restored.decoded_offset.is_some()));
+        assert!(!state.take_reveal(&mut restored));
+        assert_eq!(restored.position, parked);
+    }
+
+    #[test]
+    fn hidden_sort_reveals_last_row_once_then_tab_restore_keeps_scroll() {
+        use crate::content::table::{position, scrolling_renderer, selected};
+        use pell_views::{
+            presentation::Presenter,
+            surface::table::{Direction, Order, Position},
+        };
+        let mut sessions = sample(TablePreset {
+            large: true,
+            ..Default::default()
+        });
+        let mut state = Rebuild::default();
+        let open = sessions.active_id().expect("table");
+        let mut live = grid(&mut sessions).expect("grid");
+        live.set_selected(Some((1, 0)));
+        let work = live
+            .start_order(Order {
+                sort: Some((0, Direction::Descending)),
+                filter: None,
+            })
+            .expect("sort");
+        let text = sessions.add(Screen::Example(Presenter::untitled()));
+        assert_eq!(
+            sessions.deliver_order(work.run(|| false).expect("sorted")),
+            Accepted::Hidden
+        );
+        assert_eq!(sessions.active_id(), Some(text));
+        assert!(sessions.activate(open));
+        state.remount();
+        let mut live = grid(&mut sessions).expect("returned");
+        let cell = selected(&live).expect("selection");
+        assert_eq!(cell.row, live.display_rows() - 1);
+        let renderer = scrolling_renderer(&live);
+        let layout = renderer
+            .painted_layout(&live, live.surface_key())
+            .expect("frame");
+        assert!(!layout.rows().contains(&cell.row));
+        assert!(state.take_reveal(&mut live));
+        live.set_position(position(layout.reveal(cell).expect("reveal")));
+        assert!(
+            scrolling_renderer(&live)
+                .painted_layout(&live, live.surface_key())
+                .expect("revealed frame")
+                .rows()
+                .contains(&cell.row)
+        );
+        let parked = Position {
+            record: 3,
+            ..Default::default()
+        };
+        live.set_position(parked);
+        assert!(sessions.activate(text));
+        assert!(sessions.activate(open));
+        state.remount();
+        let mut restored = grid(&mut sessions).expect("restored");
+        assert!(!state.take_reveal(&mut restored));
         assert_eq!(restored.position, parked);
     }
 

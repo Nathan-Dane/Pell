@@ -39,11 +39,8 @@ pub(crate) struct Scene {
     moves: MoveGuard,
     motion: Motion,
     index: pell_views::surface::table::IndexKey,
-    ordering: bool,
-    queued: Option<pell_views::surface::table::OrderWork>,
     renderer: Renderer,
     choices: Choices,
-    reveal: bool,
     open: Option<TableTool>,
     choosing: bool,
     scroll: ScrollHandle,
@@ -52,11 +49,7 @@ pub(crate) struct Scene {
 }
 
 pub(crate) fn grid(sessions: &mut WindowSessions) -> Option<GridState<'_, &mut TablePane>> {
-    let open = sessions.active_id()?;
-    match sessions.active_mut()? {
-        Screen::Example(p) => p.table_mut(open),
-        Screen::Inspection(i) => i.table_mut(open),
-    }
+    sessions.active_table_mut()
 }
 
 fn history(sessions: &WindowSessions) -> Option<[Control; 2]> {
@@ -149,7 +142,6 @@ impl Scene {
         focus.push((Target::Input, input.read(cx).focus().clone()));
         Some(Self {
             choices,
-            reveal: false,
             open: None,
             choosing: false,
             scroll: ScrollHandle::new(),
@@ -158,8 +150,6 @@ impl Scene {
             moves: MoveGuard::default(),
             motion: Motion::default(),
             index: grid.index_key(),
-            ordering: false,
-            queued: None,
             renderer: Renderer::default(),
         })
     }
@@ -299,6 +289,7 @@ impl Host {
             |p| p.layout.usable,
         );
         let previous_pins = scene.renderer.pins().0;
+        let reveal = !passive && self.rebuild.take_reveal(&mut live);
         let table = scene.renderer.render(
             &mut live,
             Area {
@@ -309,7 +300,7 @@ impl Host {
                 passive,
                 movable,
             },
-            !passive && std::mem::take(&mut scene.reveal),
+            reveal,
             !passive && self.grid_focus.is_focused(window),
             p,
             window,

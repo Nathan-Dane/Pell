@@ -1,6 +1,11 @@
 use pell_views::{
-    presentation::gallery_table::{COMMA, synthetic},
-    surface::table::{CellKind, Direction::*, GridState, Order, TableError},
+    presentation::{
+        Presenter,
+        gallery_table::{COMMA, small_session, synthetic},
+        table_tools::Choices,
+    },
+    surface::table::{Accepted, CellKind, Direction::*, GridState, Order, TableError},
+    window::{Screen, WindowSessions},
 };
 
 fn apply(grid: &mut GridState<'_>, order: Order) {
@@ -220,4 +225,216 @@ fn incomplete_invalid_canceled_and_late_work_cannot_replace_the_frame() {
     assert_eq!(grid.accept_order(late), Err(TableError::Stale));
     mapping(&grid, &[0, 1, 2]);
     assert!(!grid.moves_locked());
+}
+
+fn inspection() -> WindowSessions {
+    use pell_actions::files::Fixture;
+    use pell_format_core::Format;
+    use pell_format_tabular::Delimited;
+    use pell_views::{
+        presentation::files::{CheckedFiles, Files},
+        surface::Builtin,
+    };
+    use std::io::Write;
+    const TYPES: &[Builtin] = &[Builtin::Delimited(&Delimited {
+        format: Format {
+            id: "csv",
+            extensions: &["csv"],
+        },
+        delimiter: b',',
+        quote: Some(b'"'),
+        alternates: b";",
+    })];
+    let path = std::env::temp_dir()
+        .canonicalize()
+        .expect("folder")
+        .join(format!("pell-order-{}.csv", std::process::id()));
+    std::fs::File::create_new(&path)
+        .expect("exclusive fixture")
+        .write_all(b"aa,z\nbb,y\ncc,x\n")
+        .expect("fixture");
+    let mut files = Files::native(TYPES);
+    files.checked = CheckedFiles::Fixture(Fixture {
+        same_destination: |_, _| unreachable!(),
+        same_object: |_, _| unreachable!(),
+        probe: |_| Err(std::io::ErrorKind::PermissionDenied.into()),
+        create: |_, _| unreachable!(),
+        replace: |_, _, _| unreachable!(),
+    });
+    let screen = Screen::from(files.open(path.clone()).expect("read"));
+    std::fs::remove_file(path).expect("cleanup");
+    assert!(matches!(screen, Screen::Inspection(_)));
+    WindowSessions::new(screen)
+}
+
+fn requested() -> Order {
+    Order {
+        sort: Some((1, Descending)),
+        filter: Some((0, "missing".into())),
+    }
+}
+
+#[test]
+fn returning_before_or_after_delivery_restores_both_choices_in_either_owner() {
+    for mut sessions in [small_session(), inspection()] {
+        let table = sessions.active_id().expect("table");
+        let text = sessions.add_background(Screen::Example(Presenter::untitled()));
+        for early in [true, false] {
+            let mut grid = sessions.active_table_mut().expect("grid");
+            let work = grid.start_order(requested()).expect("choices");
+            assert!(sessions.activate(text));
+            if early {
+                assert!(sessions.activate(table));
+                let grid = sessions.active_table_mut().expect("returned");
+                assert!(grid.order_pending());
+                assert!(grid.order().is_none());
+                let draft = Choices::new(&grid);
+                assert_eq!((draft.sort_column, draft.direction), (1, Some(Descending)));
+                assert_eq!(
+                    (draft.filter_column, draft.contains.as_str()),
+                    (0, "missing")
+                );
+            }
+            let reply = work.run(|| false).expect("complete");
+            assert_eq!(
+                sessions.deliver_order(reply),
+                if early {
+                    Accepted::Visible
+                } else {
+                    Accepted::Hidden
+                }
+            );
+            if !early {
+                assert_eq!(sessions.active_id(), Some(text));
+                assert!(sessions.activate(table));
+            }
+            let mut grid = sessions.active_table_mut().expect("returned");
+            assert!(grid.take_reveal());
+            assert!(!grid.take_reveal());
+            assert_eq!(grid.order(), Some(&requested()));
+            assert_eq!(grid.display_rows(), 0);
+            let reset = grid.start_order(Order::default()).expect("reset");
+            assert_eq!(Choices::new(&grid).direction, None);
+            drop(reset);
+            assert!(!grid.order_pending());
+            assert_eq!(Choices::new(&grid).contains, "missing");
+            let clear = grid
+                .start_order(Order::default())
+                .expect("clear")
+                .run(|| false)
+                .expect("ready");
+            grid.accept_order(clear).expect("current");
+            assert!(grid.take_reveal());
+        }
+    }
+}
+
+#[test]
+fn closed_replaced_and_source_round_trip_reject_late_replies() {
+    for action in ["close", "replace", "source"] {
+        let mut sessions = small_session();
+        sessions.add_background(Screen::Example(Presenter::untitled()));
+        let reply = sessions
+            .active_table_mut()
+            .expect("table")
+            .start_order(requested())
+            .expect("work")
+            .run(|| false)
+            .expect("ready");
+        match action {
+            "close" => {
+                let table = sessions.active_id().expect("table");
+                sessions.begin_tab_close();
+                assert_eq!(
+                    sessions.finish_close(),
+                    pell_views::CloseStep::Removed(table)
+                );
+            }
+            "replace" => {
+                sessions.replace_active(Screen::Example(Presenter::untitled()));
+            }
+            _ => {
+                let Some(Screen::Example(p)) = sessions.active_mut() else {
+                    panic!("editor")
+                };
+                for _ in 0..2 {
+                    let intent = p
+                        .present()
+                        .view_destination()
+                        .expect("switch")
+                        .activation
+                        .expect("enabled");
+                    p.activate(intent);
+                }
+                let grid = sessions.active_table_mut().expect("returned");
+                assert!(!grid.order_pending());
+                assert!(Choices::new(&grid).contains.is_empty());
+            }
+        }
+        let active = sessions.active_id();
+        assert_eq!(sessions.deliver_order(reply), Accepted::Dropped);
+        assert_eq!(sessions.active_id(), active);
+    }
+}
+
+#[test]
+fn rapid_replacements_share_one_runner_across_tab_switches() {
+    let mut sessions = small_session();
+    let table = sessions.active_id().expect("table");
+    let mut grid = sessions.active_table_mut().expect("table");
+    let late = grid
+        .start_order(requested())
+        .expect("work")
+        .run(|| false)
+        .expect("ready");
+    let first = grid.start_order(Order::default()).expect("first");
+    let runner = grid.queue_order(first).expect("runner");
+    sessions.add(Screen::Example(Presenter::untitled()));
+    assert!(sessions.activate(table));
+    for n in 1..=100 {
+        let mut grid = sessions.active_table_mut().expect("table");
+        let work = grid
+            .start_order(Order {
+                filter: Some((0, n.to_string())),
+                sort: None,
+            })
+            .expect("replacement");
+        assert!(grid.queue_order(work).is_none());
+    }
+    assert_eq!(sessions.deliver_order(late), Accepted::Dropped);
+    assert!(!sessions.active_table_mut().expect("grid").take_reveal());
+    let reply = runner.run().expect("latest");
+    assert_eq!(sessions.deliver_order(reply), Accepted::Visible);
+    let grid = sessions.active_table_mut().expect("grid");
+    assert!(!grid.order_pending());
+    assert_eq!(Choices::new(&grid).contains, "100");
+}
+
+#[test]
+fn superseding_during_sort_stops_before_projection_delivery() {
+    let mut grid = synthetic(b"a,2\nb,3\nc,1\nd,4", COMMA).expect("grid");
+    let work = grid
+        .start_order(Order {
+            sort: Some((1, Ascending)),
+            filter: None,
+        })
+        .expect("sort");
+    let polls = std::cell::Cell::new(0);
+    let mut grid = std::cell::RefCell::new(&mut grid);
+    let replacement = std::cell::RefCell::new(None);
+    let result = work.run(|| {
+        polls.set(polls.get() + 1);
+        // Initial poll, four decoded records, then the sort output.
+        if polls.get() == 6 {
+            replacement.replace(Some(
+                grid.borrow_mut()
+                    .start_order(requested())
+                    .expect("replacement"),
+            ));
+        }
+        false
+    });
+    assert!(matches!(result, Err(TableError::Stale)));
+    assert_eq!(polls.get(), 6);
+    assert!(grid.get_mut().order_pending());
 }

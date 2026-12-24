@@ -512,3 +512,45 @@ pub fn table_name(
     };
     format!("Table, at least {counts}. {status}")
 }
+
+pub(crate) mod table_tools {
+    use crate::surface::table::Direction;
+
+    pub const GROUP: &str = "Table tools";
+    pub const HEADER: &str = "First row as header";
+    pub const COMPACT: &str = "Compact spacing";
+    pub const SORT: &str = "Sort";
+    pub const FILTER: &str = "Filter";
+    pub const NO_ROWS: &str = "No rows";
+
+    pub fn pins(count: usize) -> String {
+        match count {
+            0 => "Pin first columns".into(),
+            1 => "Pinned first column".into(),
+            _ => format!("Pinned first {count} columns"),
+        }
+    }
+
+    pub fn column(number: usize) -> String {
+        format!("Column {number}")
+    }
+
+    pub fn sorted(column: &str, direction: Direction) -> String {
+        match direction {
+            Direction::Ascending => format!("Sorted by {column}, ascending"),
+            Direction::Descending => format!("Sorted by {column}, descending"),
+        }
+    }
+
+    pub fn filtered(column: &str) -> String {
+        format!("Filtered by {column}")
+    }
+
+    pub fn location(row: usize, column: usize) -> String {
+        format!("Row {row} · Col {column}")
+    }
+
+    pub fn size(rows: usize, columns: usize) -> String {
+        format!("{rows} × {columns}")
+    }
+}

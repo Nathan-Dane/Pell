@@ -87,6 +87,21 @@ fn independent_columns_use_full_values_and_preserve_file_selection_and_ranges() 
 }
 
 #[test]
+fn descending_filter_keeps_interleaved_ties_in_file_order() {
+    let bytes = "Group,Key\nkeep,Ø02\nkeep\nskip,Ø2\nkeep,ø10\nkeep,ø2\nkeep,\nkeep,Ø010";
+    let mut grid = synthetic(bytes.as_bytes(), COMMA).expect("safe");
+    grid.set_header(true);
+    apply(
+        &mut grid,
+        Order {
+            sort: Some((1, Descending)),
+            filter: Some((0, "keep".into())),
+        },
+    );
+    mapping(&grid, &[0, 4, 7, 1, 5, 2, 6]);
+}
+
+#[test]
 fn numeric_runs_have_no_integer_limit_and_header_can_have_an_interior_rank() {
     let input = format!(
         "x9\nx000\nX0\nx2b10\nX02b2\nx{}\nx1{}\nx2B02",
@@ -426,7 +441,7 @@ fn superseding_during_sort_stops_before_projection_delivery() {
     let replacement = std::cell::RefCell::new(None);
     let result = work.run(|| {
         polls.set(polls.get() + 1);
-        // Initial poll, four decoded records, then the sort output.
+        // Initial poll, four decoded records, then the pre-sort check.
         if polls.get() == 6 {
             replacement.replace(Some(
                 grid.borrow_mut()

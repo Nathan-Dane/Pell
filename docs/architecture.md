@@ -885,6 +885,12 @@ the front table can request a rebuild. A reply must match the open item,
 pane, snapshot, dialect and current request. A hidden tab can accept its
 own result without taking focus. Only Desktop depends on the adapters.
 
+Views supplies table tool names and icons, applies pane settings and resubmits
+pending sort and filter choices when a setting invalidates the request. These
+operations leave document bytes and history alone. UI scales the scroll offset
+for row height changes and handles panels, focus and hints. The host supplies
+Save and Save As availability. Both stay disabled for pathless gallery samples.
+
 Use one adapter package per format and group equivalent extensions together.
 Start from CSV or TSV. Supply Cargo.toml, format.toml, README.md, src/lib.rs,
 tests/contract.rs and a synthetic fixtures/sample file.

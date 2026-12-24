@@ -8,7 +8,7 @@ use history::{Command, Frame, MoveGuard, Rebuild};
 use crate::{
     content::table::{
         Area, Motion, Renderer,
-        tools::{DIRECTIONS, Event, Placement, Target, Toolbar, items},
+        tools::{DIRECTIONS, Event, FileAvailability, Placement, Target, Toolbar, items},
     },
     field::{self, TextField, search},
 };
@@ -22,7 +22,7 @@ use pell_design::table::Bounds;
 use pell_design::table::Movement;
 use pell_views::presentation::{
     field::Field,
-    table_tools::{self, Choices, TableTool},
+    table_tools::{Change, Choices, TableTool},
 };
 use pell_views::{
     presentation::{Content, Control, gallery_table},
@@ -64,6 +64,11 @@ fn grid(sessions: &mut WindowSessions) -> Option<GridState<'_, &mut TablePane>> 
     };
     p.table_mut(open)
 }
+
+const SAMPLE_FILES: FileAvailability = FileAvailability {
+    save: false,
+    save_as: false,
+};
 
 fn history(sessions: &WindowSessions) -> Option<[Control; 2]> {
     let Screen::Example(p) = sessions.active()? else {
@@ -136,7 +141,7 @@ impl Scene {
         let grid = grid(&mut sessions).expect("initial index");
         let input = Self::filter(window, cx);
         let mut focus = Vec::new();
-        for item in items(&grid, 0, &history).expect("complete table") {
+        for item in items(&grid, 0, &history, SAMPLE_FILES).expect("complete table") {
             focus.push((item.target, cx.focus_handle()));
         }
         for i in 0..grid.index().columns() {
@@ -308,6 +313,7 @@ impl Host {
             Toolbar {
                 grid: &live,
                 history: &history,
+                files: SAMPLE_FILES,
                 choices: &scene.choices,
                 pins: scene.renderer.pins(),
                 open: scene.open,

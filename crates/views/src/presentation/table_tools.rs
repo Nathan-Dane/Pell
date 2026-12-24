@@ -2,10 +2,12 @@
 //! Keep a draft across popover changes while a replacement is in flight.
 use crate::{
     en::table_tools as en,
+    icon::Icon,
     surface::table::{
         Direction, GridState, IndexKey, Order, OrderWork, Position, TableError, TablePane,
         TableState,
     },
+    tool::Tool,
 };
 use std::ops::{Deref, DerefMut};
 
@@ -23,7 +25,20 @@ pub enum TableTool {
     Filter,
 }
 
+impl TableTool {
+    pub fn tool(self) -> Tool {
+        match self {
+            Self::Header => Tool::HeaderRow,
+            Self::Pins => Tool::PinColumns,
+            Self::Compact => Tool::CompactSpacing,
+            Self::Sort => Tool::SortRows,
+            Self::Filter => Tool::FilterRows,
+        }
+    }
+}
+
 pub struct Button {
+    pub icon: Icon,
     pub tool: TableTool,
     pub name: String,
     pub active: bool,
@@ -31,10 +46,11 @@ pub struct Button {
 }
 
 impl Button {
-    fn new(tool: TableTool, name: impl Into<String>, active: bool, enabled: bool) -> Self {
+    fn new(tool: TableTool, active: bool, enabled: bool) -> Self {
         Self {
             tool,
-            name: name.into(),
+            name: tool.tool().label().into(),
+            icon: tool.tool().icon(),
             active,
             enabled,
         }
@@ -51,30 +67,28 @@ pub fn read_only<S: Deref<Target = TablePane>>(
     let sort = grid.order().and_then(|order| order.sort);
     let filter = grid.order().and_then(|order| order.filter.as_ref());
     let sortable = grid.index().state() == TableState::Complete && grid.index().columns() > 0;
-    let sort_name = match sort {
-        Some((column, direction)) => en::sorted(&column_name(grid, column)?, direction),
-        None => en::SORT.into(),
-    };
-    let filter_name = match filter {
-        Some((column, _)) => en::filtered(&column_name(grid, *column)?),
-        None => en::FILTER.into(),
-    };
+    let mut pins = Button::new(Pins, effective_pins > 0, grid.index().columns() > 1);
+    if pins.active {
+        pins.name = en::pins(effective_pins);
+    }
+    let mut sorting = Button::new(Sort, sort.is_some(), sortable);
+    if let Some((column, direction)) = sort {
+        sorting.name = en::sorted(&column_name(grid, column)?, direction);
+        sorting.icon = match direction {
+            Direction::Ascending => Icon::SortAscending,
+            Direction::Descending => Icon::SortDescending,
+        };
+    }
+    let mut filtering = Button::new(Filter, filter.is_some(), sortable);
+    if let Some((column, _)) = filter {
+        filtering.name = en::filtered(&column_name(grid, *column)?);
+    }
     Ok([
-        Button::new(
-            Header,
-            en::HEADER,
-            grid.header(),
-            grid.index().records() > 0,
-        ),
-        Button::new(
-            Pins,
-            en::pins(effective_pins),
-            effective_pins > 0,
-            grid.index().columns() > 1,
-        ),
-        Button::new(Compact, en::COMPACT, grid.compact(), true),
-        Button::new(Sort, sort_name, sort.is_some(), sortable),
-        Button::new(Filter, filter_name, filter.is_some(), sortable),
+        Button::new(Header, grid.header(), grid.index().records() > 0),
+        pins,
+        Button::new(Compact, grid.compact(), true),
+        sorting,
+        filtering,
     ])
 }
 
@@ -123,12 +137,19 @@ pub fn status<S: Deref<Target = TablePane>>(grid: &GridState<'_, S>) -> Status {
 }
 
 /// Only an explicit pin choice resets horizontal scrolling, including a re-selection.
-pub fn pin<S: DerefMut<Target = TablePane>>(grid: &mut GridState<'_, S>, count: usize) {
+fn pin<S: DerefMut<Target = TablePane>>(grid: &mut GridState<'_, S>, count: usize) {
     grid.set_requested_pins(count.min(grid.index().columns().saturating_sub(1)));
     grid.set_position(Position {
         x: 0.,
         ..grid.position
     });
+}
+
+pub enum Change {
+    ToggleHeader,
+    ToggleCompact,
+    Pin(usize),
+    Sort(Option<Direction>),
 }
 
 /// Uncommitted popover values for one index. Discard on pane replacement or
@@ -167,8 +188,32 @@ impl Choices {
         }
     }
 
-    /// Submit both choices together. Repeat after a settings change retires
-    /// outstanding work. Run OrderWork::run off thread and deliver the reply
+    /// Reissue the combined draft only when a setting retired pending work.
+    pub fn apply<S: DerefMut<Target = TablePane>>(
+        &mut self,
+        grid: &mut GridState<'_, S>,
+        change: Change,
+    ) -> Result<Option<OrderWork>, TableError> {
+        if self.key != grid.index_key() {
+            return Err(TableError::Stale);
+        }
+        let pending = grid.order_pending();
+        match change {
+            Change::ToggleHeader => grid.set_header(!grid.header()),
+            Change::ToggleCompact => grid.set_compact(!grid.compact()),
+            Change::Pin(count) => pin(grid, count),
+            Change::Sort(direction) => {
+                self.direction = direction;
+                return self.submit(grid).map(Some);
+            }
+        }
+        if pending && !grid.order_pending() {
+            return self.submit(grid).map(Some);
+        }
+        Ok(None)
+    }
+
+    /// Submit both choices together. Run OrderWork::run off thread and deliver
     /// through GridState::accept_order, which rejects superseded requests.
     pub fn submit<S: DerefMut<Target = TablePane>>(
         &self,
@@ -200,6 +245,18 @@ mod tests {
     fn read_only_tools_follow_the_pane_and_effective_pins() -> Result<(), TableError> {
         use TableTool::*;
         let mut grid = small();
+        let buttons = read_only(&grid, 0)?;
+        for (button, tool) in buttons.iter().zip([
+            Tool::HeaderRow,
+            Tool::PinColumns,
+            Tool::CompactSpacing,
+            Tool::SortRows,
+            Tool::FilterRows,
+        ]) {
+            assert_eq!(button.tool.tool(), tool);
+            assert_eq!(button.name, tool.label());
+            assert_eq!(button.icon, tool.icon());
+        }
         grid.set_compact(true);
         grid.set_header(true);
         grid.set_position(Position {
@@ -246,12 +303,14 @@ mod tests {
         let combined = choices.submit(&mut grid)?.run(|| false)?;
         assert_eq!(grid.accept_order(old), Err(TableError::Stale));
         assert!(grid.order_pending());
-        grid.set_header(true);
-        assert!(!grid.order_pending());
-        let reply = choices.submit(&mut grid)?.run(|| false)?;
+        let reply = choices
+            .apply(&mut grid, Change::ToggleHeader)?
+            .expect("replacement")
+            .run(|| false)?;
         assert_eq!(grid.accept_order(combined), Err(TableError::Stale));
         grid.accept_order(reply)?;
         let tools = read_only(&grid, 0)?;
+        assert_eq!(tools[3].icon, Icon::SortAscending);
         assert_eq!(tools[3].name, "Sorted by Count, ascending");
         assert_eq!(tools[4].name, "Filtered by Pot");
         assert_eq!(status(&grid).location.as_deref(), Some("Row 4 · Col 2"));
@@ -262,10 +321,13 @@ mod tests {
         grid.accept_order(reply)?;
         assert_eq!(status(&grid).location.as_deref(), Some("Row 2 · Col 2"));
         assert_eq!(grid.display_rows(), 5);
+        let mut other = small();
         assert!(matches!(
-            choices.submit(&mut small()),
+            choices.apply(&mut other, Change::ToggleCompact),
             Err(TableError::Stale)
         ));
+        assert!(!other.compact());
+        assert!(matches!(choices.submit(&mut other), Err(TableError::Stale)));
         Ok(())
     }
 

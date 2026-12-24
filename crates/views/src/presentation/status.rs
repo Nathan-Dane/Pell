@@ -1,4 +1,4 @@
-use super::{Model, PaneView, Presenter, Snapshot};
+use super::{Model, PaneView, Presenter, Snapshot, table_tools};
 use crate::en::status as labels;
 use pell_actions::{Delta, Session, TextSnapshot};
 use std::ops::Range;
@@ -32,6 +32,10 @@ impl TextMetrics {
         metrics
     }
 
+    fn summary(self) -> String {
+        labels::counts(self.words, self.characters)
+    }
+
     pub fn word_label(self) -> String {
         labels::words(self.words)
     }
@@ -50,17 +54,35 @@ pub struct StatusMetrics {
 
 impl StatusMetrics {
     pub fn document_accessible_label(self) -> String {
-        labels::document(self.document.words, self.document.characters)
+        labels::named(labels::DOCUMENT, &self.document.summary())
     }
 
     /// Names the control that opens Document details, whatever the row shows.
     pub fn details_accessible_label(self) -> String {
-        labels::details(self.document.words, self.document.characters)
+        labels::details(&self.document.summary())
     }
 
     pub fn selection_accessible_label(self) -> Option<String> {
         let selection = self.selection?;
-        Some(labels::selection(selection.words, selection.characters))
+        Some(labels::named(labels::SELECTION, &selection.summary()))
+    }
+}
+
+impl table_tools::Status {
+    /// Keep the full position available even when the status row is constrained.
+    pub fn summary(&self) -> String {
+        labels::table(self.location.as_deref(), &self.size)
+    }
+
+    /// The visible summary and the name of the control beneath it.
+    pub fn document_labels(&self, details: bool) -> (String, String) {
+        let summary = self.summary();
+        let name = if details {
+            labels::details(&summary)
+        } else {
+            summary.clone()
+        };
+        (summary, name)
     }
 }
 
@@ -225,6 +247,63 @@ mod tests {
     thread_local! {
         pub(super) static SCANS: Cell<usize> = const { Cell::new(0) };
         pub(super) static SCALARS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[test]
+    fn table_status_names_only_the_displayed_position_and_size() {
+        use crate::presentation::gallery_table::{COMMA, synthetic};
+        use crate::surface::table::Order;
+        let mut grid = synthetic(b"hide,1\nkeep,2", COMMA).expect("grid");
+        grid.set_selected(Some((1, 1)));
+        let status = table_tools::status(&grid);
+        assert_eq!(
+            status.document_labels(true),
+            (
+                "Row 2 · Col 2 · 2 × 2".into(),
+                "Document details: Row 2 · Col 2 · 2 × 2".into()
+            )
+        );
+        let order = grid
+            .start_order(Order {
+                filter: Some((0, "hide".into())),
+                sort: None,
+            })
+            .expect("filter")
+            .run(|| false)
+            .expect("projection");
+        grid.accept_order(order).expect("filtered");
+        let hidden = table_tools::status(&grid);
+        assert_eq!(
+            hidden.document_labels(false),
+            ("1 × 2".into(), "1 × 2".into())
+        );
+        assert_eq!(hidden.document_labels(true).1, "Document details: 1 × 2");
+    }
+
+    #[test]
+    fn text_status_keeps_document_and_selection_counts_distinct() {
+        let metrics = StatusMetrics {
+            document: TextMetrics {
+                words: 2,
+                characters: 7,
+            },
+            selection: Some(TextMetrics {
+                words: 1,
+                characters: 1,
+            }),
+        };
+        assert_eq!(
+            metrics.document_accessible_label(),
+            "Document: 2 words, 7 characters"
+        );
+        assert_eq!(
+            metrics.details_accessible_label(),
+            "Document details: 2 words, 7 characters"
+        );
+        assert_eq!(
+            metrics.selection_accessible_label().as_deref(),
+            Some("Selection: 1 word, 1 character")
+        );
     }
 
     fn select(presenter: &mut Presenter, anchor: usize, head: usize) -> StatusMetrics {

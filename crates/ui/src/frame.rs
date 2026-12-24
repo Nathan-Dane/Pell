@@ -198,9 +198,20 @@ impl Host {
         let Some(Screen::Example(presenter)) = self.sessions.active() else {
             unreachable!("inspection has its own surface");
         };
-        let metrics = presenter
-            .status_metrics()
-            .expect("editable document metrics");
+        let metrics = match table {
+            Some(key) => status::Metrics::Table(presenter.table(key.open).map_or_else(
+                || pell_views::presentation::table_tools::Status {
+                    location: None,
+                    size: self.rebuild.label().into(),
+                },
+                |grid| pell_views::presentation::table_tools::status(&grid),
+            )),
+            None => status::Metrics::Text(
+                presenter
+                    .status_metrics()
+                    .expect("editable document metrics"),
+            ),
+        };
         let pane = self.document_pane(window);
         let client = window.viewport_size();
         let viewport = pane_bounds(pane, client.height);
@@ -244,15 +255,6 @@ impl Host {
                 layer: layer.clone(),
                 width: pane.width(),
                 source: lines.is_none() && table.is_none(),
-                table: table.map(|key| {
-                    presenter.table(key.open).map_or_else(
-                        || pell_views::presentation::table_tools::Status {
-                            location: None,
-                            size: self.rebuild.label().into(),
-                        },
-                        |grid| pell_views::presentation::table_tools::status(&grid),
-                    )
-                }),
                 // Document details leaves the row it explains in place.
                 sheet_open: self.panel.is_some() && !self.showing_document_details(),
             },

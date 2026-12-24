@@ -331,7 +331,7 @@ impl Renderer {
         font.features = TABULAR.clone();
         let root = div()
             .id("table")
-            .role(Role::Table)
+            .role(Role::Grid)
             .aria_label(grid.accessible_name())
             .aria_row_count(grid.display_rows() + usize::from(!grid.header()))
             .aria_column_count(grid.index().columns())

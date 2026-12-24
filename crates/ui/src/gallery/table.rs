@@ -8,7 +8,7 @@ use history::{Command, Frame, MoveGuard, Rebuild};
 use crate::{
     content::table::{
         Area, Motion, Renderer,
-        tools::{DIRECTIONS, Event, Placement, Target, Toolbar},
+        tools::{DIRECTIONS, Event, Placement, Target, Toolbar, items},
     },
     field::{self, TextField, search},
 };
@@ -25,11 +25,12 @@ use pell_views::presentation::{
     table_tools::{self, Choices, TableTool},
 };
 use pell_views::{
-    presentation::{Presentation, gallery_table},
+    presentation::{Content, Control, gallery_table},
     surface::{
         SurfaceKey,
         table::{GridState, TablePane},
     },
+    tool::Tool,
     window::{Screen, WindowSessions},
 };
 
@@ -54,7 +55,7 @@ pub(crate) struct Scene {
     scroll: ScrollHandle,
     focus: Vec<(Target, FocusHandle)>,
     input: Entity<TextField>,
-    hint: Option<TableTool>,
+    hint: Option<Target>,
     delay: Option<Task<()>>,
 }
 
@@ -66,11 +67,15 @@ fn grid(sessions: &mut WindowSessions) -> Option<GridState<'_, &mut TablePane>> 
     p.table_mut(open)
 }
 
-fn presentation(sessions: &WindowSessions) -> Option<Presentation> {
+fn history(sessions: &WindowSessions) -> Option<[Control; 2]> {
     let Screen::Example(p) = sessions.active()? else {
         return None;
     };
-    Some(p.present())
+    let view = p.present();
+    let Content::Source { redo, .. } = view.content else {
+        return None;
+    };
+    Some([view.undo, redo])
 }
 
 fn sample(preset: TablePreset) -> WindowSessions {
@@ -129,11 +134,12 @@ impl Scene {
 
     pub(crate) fn new(preset: TablePreset, window: &mut Window, cx: &mut Context<Host>) -> Self {
         let mut sessions = sample(preset);
+        let history = history(&sessions).expect("sample history");
         let grid = grid(&mut sessions).expect("initial index");
         let input = Self::filter(window, cx);
         let mut focus = Vec::new();
-        for button in table_tools::read_only(&grid, 0).expect("complete table") {
-            focus.push((Target::Tool(button.tool), cx.focus_handle()));
+        for item in items(&grid, 0, &history).expect("complete table") {
+            focus.push((item.target, cx.focus_handle()));
         }
         for i in 0..grid.index().columns() {
             focus.push((Target::Pin(i), cx.focus_handle()));
@@ -202,13 +208,13 @@ impl Host {
         scene.tick();
         let focused = scene.focused(window);
         let root = application("table-gallery", p).pt(top);
-        let Some(view) = presentation(&scene.sessions) else {
+        let Some(history) = history(&scene.sessions) else {
             return root;
         };
         let Some(mut live) = grid(&mut scene.sessions) else {
             return root.track_focus(&self.focus);
         };
-        let frame = Frame::new(&live, &view);
+        let frame = Frame::new(&live, &history);
         let key = frame.key;
         let height = (size.height - top).as_f32().max(0.);
         let width = size.width.as_f32();
@@ -301,15 +307,15 @@ impl Host {
             let hint = if !scene.moves.allows_hints(scene.open) {
                 None
             } else if self.tab_navigation
-                && let Some(Target::Tool(tool)) = focused
+                && matches!(focused, Some(Target::Tool(_) | Target::Command(_)))
             {
-                Some(tool)
+                focused
             } else {
                 scene.hint
             };
             Toolbar {
                 grid: &live,
-                presentation: &view,
+                history: &history,
                 choices: &scene.choices,
                 pins: scene.renderer.pins(),
                 open: scene.open,

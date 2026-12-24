@@ -19,14 +19,19 @@ use pell_design::table::{
     tools::{self, Layout},
 };
 use pell_views::{
-    presentation::Presentation,
-    presentation::table_tools::{self as copy, Button, Choices, TableTool},
-    surface::table::{Direction, GridState, TablePane},
+    operations::FileCommand,
+    presentation::{
+        Control,
+        table_tools::{self as copy, Choices, TableTool},
+    },
+    surface::table::{Direction, GridState, TableError, TablePane},
+    tool::Tool,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Target {
     Tool(TableTool),
+    Command(Tool),
     Column,
     Option(usize),
     Pin(usize),
@@ -38,7 +43,7 @@ pub(crate) enum Target {
 #[derive(Clone, Copy)]
 pub(crate) enum Event {
     Activate(Target),
-    Hover(TableTool, bool),
+    Hover(Target, bool),
     Dismiss,
 }
 
@@ -50,14 +55,14 @@ impl<F: Fn(&mut Host, Event, &mut Window, &mut Context<Host>) + Copy + 'static> 
 
 pub(crate) struct Toolbar<'a, F> {
     pub grid: &'a GridState<'a, &'a mut TablePane>,
-    pub presentation: &'a Presentation,
+    pub history: &'a [Control; 2],
     pub top: f32,
     pub scroll: &'a gpui::ScrollHandle,
     pub choices: &'a Choices,
     pub pins: (usize, usize),
     pub open: Option<TableTool>,
     pub choosing: bool,
-    pub hint: Option<TableTool>,
+    pub hint: Option<Target>,
     pub input: &'a Entity<TextField>,
     pub focus: &'a [(Target, FocusHandle)],
     pub keyboard: bool,
@@ -137,11 +142,43 @@ fn symbol(tool: TableTool, sort: Option<Direction>) -> Icon {
             Some(Direction::Descending) => Icon::SortDescending,
         },
         Filter => Icon::Filter,
-        Undo => Icon::Undo,
-        Redo => Icon::Redo,
-        Save => Icon::Save,
-        SaveAs => Icon::SaveAs,
     }
+}
+
+pub(crate) struct Item {
+    pub target: Target,
+    name: String,
+    icon: Icon,
+    active: bool,
+    pub enabled: bool,
+}
+
+/// In layout order. The sample has no file, so file commands stay disabled.
+pub(crate) fn items(
+    grid: &GridState<'_, impl std::ops::Deref<Target = TablePane>>,
+    pins: usize,
+    history: &[Control; 2],
+) -> Result<Vec<Item>, TableError> {
+    let sort = grid.order().and_then(|o| o.sort.map(|(_, d)| d));
+    let shared = |tool: Tool, enabled| Item {
+        target: Target::Command(tool),
+        name: tool.label().into(),
+        icon: tool.icon(),
+        active: false,
+        enabled,
+    };
+    let tools = copy::read_only(grid, pins)?.map(|button| Item {
+        target: Target::Tool(button.tool),
+        name: button.name,
+        icon: symbol(button.tool, sort),
+        active: button.active,
+        enabled: button.enabled,
+    });
+    let history = history
+        .each_ref()
+        .map(|c| shared(c.tool.expect("history tool"), c.activation.is_some()));
+    let files = [FileCommand::Save, FileCommand::SaveAs].map(|c| shared(c.tool(), false));
+    Ok(tools.into_iter().chain(history).chain(files).collect())
 }
 
 impl<F: Dispatch> Toolbar<'_, F> {
@@ -172,9 +209,9 @@ impl<F: Dispatch> Toolbar<'_, F> {
             }))
     }
 
-    fn tool(&self, item: &Button, width: f32, cx: &Context<Host>) -> Stateful<Div> {
-        let tool = item.tool;
-        let expanded = self.open == Some(tool);
+    fn tool(&self, item: &Item, width: f32, cx: &Context<Host>) -> Stateful<Div> {
+        let target = item.target;
+        let expanded = self.open.is_some_and(|tool| target == Target::Tool(tool));
         let kind = if !item.enabled {
             ButtonKind::Disabled
         } else if item.active || expanded {
@@ -183,32 +220,29 @@ impl<F: Dispatch> Toolbar<'_, F> {
             ButtonKind::Quiet
         };
         let dispatch = self.dispatch;
-        let sort = self.grid.order().and_then(|o| o.sort.map(|(_, d)| d));
-        let ink = if !item.enabled {
-            self.p.disabled
-        } else if item.active || expanded {
-            self.p.accent
-        } else {
-            self.p.ink
+        let ink = match kind {
+            ButtonKind::Disabled => self.p.disabled,
+            ButtonKind::Selected => self.p.accent,
+            _ => self.p.ink,
         };
-        self.control(Target::Tool(tool), item.name.clone(), kind, cx)
+        self.control(target, item.name.clone(), kind, cx)
             .w(px(width))
             .h(px(pell_design::CONTROL_HEIGHT))
-            .when(matches!(tool, Header | Compact), |el| {
+            .when(matches!(target, Target::Tool(Header | Compact)), |el| {
                 el.aria_toggled(toggled(item.active))
             })
-            .when(matches!(tool, Pins | Sort | Filter), |el| {
+            .when(matches!(target, Target::Tool(Pins | Sort | Filter)), |el| {
                 el.aria_expanded(expanded)
             })
             .on_hover(cx.listener(move |host, over: &bool, window, cx| {
-                dispatch(host, Event::Hover(tool, *over), window, cx)
+                dispatch(host, Event::Hover(target, *over), window, cx)
             }))
-            .child(icon::icon(symbol(tool, sort), IconSize::Medium, ink))
+            .child(icon::icon(item.icon, IconSize::Medium, ink))
     }
 
     pub fn render(&self, placement: Placement, window: &Window, cx: &Context<Host>) -> Div {
         let Placement { layout, labels } = placement;
-        let Ok(items) = copy::with_history(self.grid, self.pins.0, self.presentation) else {
+        let Ok(items) = items(self.grid, self.pins.0, self.history) else {
             return div();
         };
         // GPUI retains pending presses by element ID. The filter entity lives
@@ -228,9 +262,11 @@ impl<F: Dispatch> Toolbar<'_, F> {
                 .left(px(b.left - layout.bar.left))
                 .top(px(b.top - layout.bar.top));
             bar = bar.child(tool);
-            if self.open == Some(item.tool) {
-                layer = layer.child(self.panel(&layout, i, item.tool, cx));
-            } else if self.open.is_none() && self.hint == Some(item.tool) {
+            if let Some(tool) = self.open
+                && item.target == Target::Tool(tool)
+            {
+                layer = layer.child(self.panel(&layout, i, tool, cx));
+            } else if self.open.is_none() && self.hint == Some(item.target) {
                 let width =
                     measure_at(window, &item.name, pell_design::LABEL_SIZE, false).ceil() + 18.;
                 if let Some(b) = layout.tip(i, width, 30.) {

@@ -502,7 +502,9 @@ Check that moving back toward the pinned column reveals the selected cell
 clear of the fade when space allows.
 
 Try both `--table` and `--table --large` in light and dark. Resize through
-631, 630 and 430 points. Check the smaller buttons, status, hints and panels.
+760, 759, 631, 630 and 430 points. Check that the tools stay centered
+and keep their size. Status should drop details and then disappear when
+space runs out. Check hints and panels against their buttons at each width.
 Tab from the grid through the enabled tools. Open a panel with Space,
 use arrows to change a choice and press Escape to return to its button.
 Click outside to dismiss. Scrolling over a panel should leave the grid still.

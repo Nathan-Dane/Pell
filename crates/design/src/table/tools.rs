@@ -1,9 +1,10 @@
 //! For controls and overlays, x starts at the client's left edge and y
 //! starts just below the header. The grid extends behind the toolbar.
 use super::Bounds;
-use crate::placement::{COMPACT_WIDTH, EDGE, GROUP};
+use crate::placement::{self, GROUP, LowerBounds, LowerInput, StatusInput, StatusSide};
 use crate::{CONTROL_HEIGHT, ISLAND_INSET};
 
+pub const LABEL_PADDING: f32 = 6.;
 const INSET: f32 = 8.;
 const COUNT: usize = 9;
 const SPLIT: usize = 5;
@@ -25,55 +26,68 @@ pub struct Status {
     pub show_details: bool,
 }
 
-/// Supply the full client width, height below the header, sidebar width and
-/// unpadded text widths for position, dimensions and format. The sidebar
-/// collapses on small clients. Return None if the fixed controls cannot fit.
-pub fn layout(width: f32, height: f32, sidebar: f32, labels: [f32; 3]) -> Option<Layout> {
-    let small = width <= COMPACT_WIDTH;
-    let sidebar = if small { 0. } else { sidebar };
+/// Supply the actual sidebar inset, shared button gap and unpadded widths
+/// for position, dimensions and format. Omit the bar if its controls cannot fit.
+pub fn layout(width: f32, height: f32, sidebar: f32, gap: f32, labels: [f32; 3]) -> Option<Layout> {
     let pane = width - sidebar;
-    let centered = !small && pane >= 760.;
-    let (button, gap, margin, edge) = if small {
-        (28., 1., 2., INSET)
-    } else {
-        (CONTROL_HEIGHT, 2., 5., EDGE)
-    };
-    let step = button + gap;
+    let step = CONTROL_HEIGHT + gap;
+    let margin = 5.;
     let rule = margin * 2. + 1.;
     let span = ISLAND_INSET * 2. + COUNT as f32 * step + rule;
-    if !(width.is_finite()
-        && height.is_finite()
-        && sidebar >= 0.
-        && pane >= span
-        && height >= GROUP)
-    {
+    if !(width.is_finite() && height.is_finite() && sidebar >= 0. && gap >= 0. && height >= GROUP) {
         return None;
     }
-    let left = sidebar
-        + if centered {
-            (pane - span) / 2.
-        } else {
-            edge.min(pane - span)
-        };
-    let top = (height - EDGE - GROUP).max(0.);
-    let bar = Bounds {
-        left,
-        top,
-        right: left + span,
-        bottom: top + GROUP,
+    let lower = |document_width: Option<f32>| {
+        placement::lower(LowerInput {
+            client_width: width,
+            left_inset: sidebar,
+            right_inset: 0.,
+            tools_width: span,
+            tools_height: GROUP,
+            status: document_width.map(|document_width| StatusInput {
+                side: StatusSide::Right,
+                document_width,
+                selection_width: None,
+                selection_kind: None,
+            }),
+            sheet_open: false,
+        })
     };
-    let start = left + ISLAND_INSET;
+    // Fit whole labels within the budget that keeps the tools centered.
+    let [position, size, format] = labels.map(|w| w.max(0.) + 2. * LABEL_PADDING);
+    let full = position + size + format + 2. * gap;
+    let row = lower(Some(full)).status.and_then(|lane| {
+        [full, position]
+            .into_iter()
+            .find(|&w| w <= lane.centered_width_limit)
+    });
+    let placed = lower(row);
+    let bounds = |b: LowerBounds| {
+        let top = (height - b.bottom - b.height).max(0.);
+        Bounds {
+            left: b.left,
+            top,
+            right: b.left + b.width,
+            bottom: top + b.height,
+        }
+    };
+    let bar = bounds(placed.tools.filter(|b| b.width == span)?);
+    let status = placed.status.map(|s| Status {
+        bounds: bounds(s.shell),
+        show_details: row == Some(full),
+    });
+    let start = bar.left + ISLAND_INSET;
     let targets = std::array::from_fn(|i| {
         let left = start + i as f32 * step + if i >= SPLIT { rule + gap } else { 0. };
         Bounds {
             left,
-            top: top + ISLAND_INSET,
-            right: left + button,
+            top: bar.top + ISLAND_INSET,
+            right: left + CONTROL_HEIGHT,
             bottom: bar.bottom - ISLAND_INSET,
         }
     });
     let x = start + SPLIT as f32 * step + margin;
-    let y = top + (GROUP - 17.) / 2.;
+    let y = bar.top + (GROUP - 17.) / 2.;
     let divider = Bounds {
         left: x,
         top: y,
@@ -81,34 +95,11 @@ pub fn layout(width: f32, height: f32, sidebar: f32, labels: [f32; 3]) -> Option
         bottom: y + 17.,
     };
 
-    let right = width - edge;
-    let room = right - bar.right;
-    let status = (width >= 396. && room > 0.).then(|| {
-        // Each label has six points on either side, with two between labels.
-        let position = 2. * ISLAND_INSET + labels[0].max(0.) + 12.;
-        let full = position + labels[1].max(0.) + labels[2].max(0.) + 2. * (12. + 2.);
-        let show_details = centered && full <= room;
-        let size = if show_details {
-            full
-        } else {
-            position.min(room)
-        };
-        let bottom = bar.bottom - if small { ISLAND_INSET } else { 0. };
-        Status {
-            bounds: Bounds {
-                left: right - size,
-                top: bottom - CONTROL_HEIGHT,
-                right,
-                bottom,
-            },
-            show_details,
-        }
-    });
     let usable = Bounds {
         left: 0.,
         top: 0.,
         right: pane,
-        bottom: top,
+        bottom: bar.top,
     };
     Some(Layout {
         bar,

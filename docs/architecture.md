@@ -618,6 +618,17 @@ miss composed text.
 
 ## Native presentation
 
+Before building from a prototype, name what it demonstrates and what it
+excludes. Only the named scope carries approval. Surrounding placeholders
+set no requirements. Resolve material uncertainty before implementation
+and verify the boundary in review.
+
+Keep format-specific behavior and code to a minimum. Families supply shared
+semantics and adapters supply dialect differences. Pane state determines
+relevant content and actions. The common shell, Design and kit controls own
+window appearance, islands, layout and resizing behavior. Reuse those rules
+unless an explicit product need justifies an exception.
+
 Desktop launches with an untitled note or an empty workspace awaiting a file.
 The host times the opening notice and Cancel. Window sessions route cancellation
 to the workspace by request generation. The workspace keeps that worker slot

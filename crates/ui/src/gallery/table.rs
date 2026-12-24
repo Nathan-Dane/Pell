@@ -241,9 +241,9 @@ impl Host {
                     .w_full()
                     .h(px(height))
                     .child(table)
-                    .children(tools),
+                    .children(tools)
+                    .on_key_down(cx.listener(Host::table_key)),
             )
-            .on_key_down(cx.listener(Host::table_key))
             .on_scroll(cx.listener(move |host, event: &ScrollEvent, _, cx| {
                 if event.position.y < top
                     && !is_controls_caption_gap(caption, chrome, size.width, top, event.position)

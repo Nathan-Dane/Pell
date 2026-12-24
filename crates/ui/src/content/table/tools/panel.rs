@@ -91,7 +91,7 @@ impl Toolbar<'_> {
                 self.radio(Target::Pin(i), title, i == pins, cx)
                     .aria_label(copy::first(i))
                     .min_w(px(if i == 0 { 48. } else { 30. }))
-                    .flex_grow()
+                    .flex_grow(1.)
             }));
         div()
             .flex()
@@ -202,7 +202,7 @@ impl Toolbar<'_> {
                             self.choices.direction == DIRECTIONS[i],
                             cx,
                         )
-                        .flex_grow()
+                        .flex_grow(1.)
                     })),
             ),
             _ => body

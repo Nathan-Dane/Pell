@@ -237,6 +237,15 @@ impl Host {
         let Some(scene) = &mut self.table else { return };
         let stroke = &event.keystroke;
         let focused = scene.focused(window);
+        // Let the button arm on key down, then keep Windows from queuing
+        // a space for a filter field opened by the matching release.
+        #[cfg(windows)]
+        if crate::controls::is_button_space(stroke)
+            && focused.is_some_and(|target| target != Target::Input)
+        {
+            cx.stop_propagation();
+            return;
+        }
         if focused == Some(Target::Input) && scene.input.read(cx).composing() {
             if crate::is_traversal(stroke) {
                 cx.stop_propagation();

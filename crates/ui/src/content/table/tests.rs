@@ -336,3 +336,34 @@ fn clicks_wait_for_redraw_while_wheel_deltas_accumulate_on_each_axis() {
         assert_eq!(grid.selected, Some(target));
     }
 }
+
+#[test]
+fn toolbar_clearance_and_projection_keep_fitted_columns_stable() {
+    let columns = Automatic::new(&[78., 72., 64.], Some(11)).expect("whole sample");
+    for width in [631., 630., 430.] {
+        let tools = pell_design::table::tools::layout(width, 700., 0., [80., 36., 24.]).unwrap();
+        for compact in [false, true] {
+            let mut frame = Frame {
+                view: Viewport {
+                    width,
+                    height: 700.,
+                    records: 11,
+                    compact,
+                    header: false,
+                    pins: 1,
+                },
+                usable: tools.usable,
+                scale: 2.,
+            };
+            let full = frame.layout(&columns, Scroll::default());
+            assert!(full.is_fitted());
+            assert!(full.row(10).unwrap().end <= tools.bar.top);
+            frame.view.header = true;
+            frame.view.records = 5;
+            let filtered = frame.layout(&columns, Scroll::default());
+            assert_eq!(filtered.column(2), full.column(2));
+            assert_eq!(filtered.row_height(), full.row_height());
+            assert_eq!(filtered.columns()[0], 0..1);
+        }
+    }
+}

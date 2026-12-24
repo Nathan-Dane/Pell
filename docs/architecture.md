@@ -338,6 +338,12 @@ before the next frame. The splitter follows the list's controls in focus order
 and keeps focus when a dock folds into an open sheet. A sheet that leaves too
 little room beside it holds the file messages itself.
 
+Views' `commands::offers` supplies the order, usual location, tool and command
+for More and All actions from the active screen and pending file work. The
+desktop host maps commands to native actions, folds hidden header controls into
+More and keeps focus with surviving rows. A document control carries its original
+intent through that mapping. Execution still checks the target and snapshot.
+
 Document overview is a page of the desktop menu. Opening it is the only thing
 that starts a heading scan. The kit's `outline` module captures the committed
 text once and scans it off the input thread, one scan per window. Closing the
@@ -881,6 +887,12 @@ windows of cells from the matching bytes. After edits, Undo or Redo, only
 the front table can request a rebuild. A reply must match the open item,
 pane, snapshot, dialect and current request. A hidden tab can accept its
 own result without taking focus. Only Desktop depends on the adapters.
+
+Views supplies table tool names and icons, applies pane settings and resubmits
+pending sort and filter choices when a setting invalidates the request. These
+operations leave document bytes and history alone. UI scales the scroll offset
+for row height changes and handles panels, focus and hints. The host supplies
+Save and Save As availability. Both stay disabled for pathless gallery samples.
 
 Use one adapter package per format and group equivalent extensions together.
 Start from CSV or TSV. Supply Cargo.toml, format.toml, README.md, src/lib.rs,

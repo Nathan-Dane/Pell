@@ -383,13 +383,60 @@ mod tests {
     }
 
     #[test]
+    fn settings_and_filter_retire_frames_without_editing_the_sample() {
+        let mut s = sample(TablePreset::default());
+        let original = text(&s);
+        let painted = frame(&mut s);
+        let mut live = grid(&mut s).expect("sample");
+        let mut choices = Choices::new(&live);
+        for change in [Change::ToggleHeader, Change::ToggleCompact, Change::Pin(1)] {
+            assert!(choices.apply(&mut live, change).expect("setting").is_none());
+        }
+        assert!(!painted.current(&s));
+        let before_filter = frame(&mut s);
+        let mut live = grid(&mut s).expect("sample");
+        choices.contains = "Basil".into();
+        let reply = choices
+            .submit(&mut live)
+            .expect("filter")
+            .run(|| false)
+            .expect("result");
+        live.accept_order(reply).expect("current filter");
+        assert!(!before_filter.current(&s));
+        assert_eq!(text(&s), original);
+        assert!(
+            history(&s)
+                .expect("controls")
+                .iter()
+                .all(|c| c.activation.is_none())
+        );
+    }
+
+    #[test]
+    fn file_buttons_follow_independent_host_permissions() {
+        let mut s = sample(TablePreset::default());
+        let controls = history(&s).expect("controls");
+        let live = grid(&mut s).expect("sample");
+        for save in [true, false] {
+            let files = FileAvailability {
+                save,
+                save_as: !save,
+            };
+            let bar = items(&live, 0, &controls, files).expect("toolbar");
+            assert_eq!(bar[7].enabled, save);
+            assert_eq!(bar[8].enabled, !save);
+        }
+    }
+
+    #[test]
     fn toolbar_follows_shared_history_and_keeps_file_commands_inert() {
         let _slot = WORK.lock().expect("table work");
         let mut s = sample(TablePreset::default());
         let original = text(&s);
         let shared = |s: &mut WindowSessions| {
             let history = history(s).expect("sample");
-            let items = items(&grid(s).expect("visible"), 0, &history).expect("toolbar");
+            let items =
+                items(&grid(s).expect("visible"), 0, &history, SAMPLE_FILES).expect("toolbar");
             assert_eq!(items.len(), 9);
             items[5..]
                 .iter()

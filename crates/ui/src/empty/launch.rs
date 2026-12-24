@@ -54,18 +54,7 @@ impl Handoff {
         }
     }
 
-    fn acknowledge(
-        &mut self,
-        keys: &mut LaunchKeys,
-        command: Option<FileCommand>,
-    ) -> Option<OpenReply> {
-        if matches!(self, Self::Required | Self::Ready(_)) {
-            // Clear stale symbols, retaining only an active shortcut so its
-            // own unflagged repeat cannot create a second note or picker.
-            keys.0.retain(|key| {
-                command.is_some_and(|cmd| FileCommand::shortcut(key, false) == Some(cmd))
-            });
-        }
+    fn take_reply(&mut self) -> Option<OpenReply> {
         match std::mem::replace(self, Self::Automatic) {
             Self::Ready(reply) => Some(*reply),
             _ => None,
@@ -124,29 +113,54 @@ impl Opening {
 
 /// A repeat can reach a newly focused editor before the original key goes up.
 #[derive(Default)]
-pub(crate) struct LaunchKeys(Vec<String>);
+pub(crate) struct LaunchKeys {
+    pressed: Vec<String>,
+    awaiting_command: bool,
+}
 
 impl LaunchKeys {
     pub(crate) fn suppress(&mut self, opening: bool, event: &gpui::KeyDownEvent) -> bool {
         // X11 drops the synthetic key-up between repeats but reports each
         // down as fresh. Only an actual release ends a launch press.
         let key = &event.keystroke.key;
-        if self.0.contains(key) {
+        if self.pressed.contains(key) {
             return true;
         }
-        if opening {
-            self.0.push(key.clone());
+        let tracking = opening || self.awaiting_command;
+        if tracking {
+            self.pressed.push(key.clone());
         }
-        opening && event.is_held
+        tracking && event.is_held
+    }
+
+    /// Cancel and failure remove the request, but the next deliberate
+    /// command still needs to retire symbols whose release changed with Shift.
+    fn exit(&mut self, handoff: &Handoff) {
+        self.awaiting_command = matches!(handoff, Handoff::Required | Handoff::Ready(_));
+    }
+
+    fn acknowledge(
+        &mut self,
+        handoff: Option<&mut Handoff>,
+        command: Option<FileCommand>,
+    ) -> Option<OpenReply> {
+        if self.awaiting_command || matches!(handoff, Some(Handoff::Required | Handoff::Ready(_))) {
+            self.awaiting_command = false;
+            self.pressed.retain(|key| {
+                matches!(key.as_str(), "enter" | "space" | "escape" | "tab")
+                    || command.is_some_and(|cmd| FileCommand::shortcut(key, false) == Some(cmd))
+            });
+        }
+        handoff?.take_reply()
     }
 
     pub(crate) fn deactivate(&mut self) {
         // The release may go to another window.
-        self.0.clear();
+        self.pressed.clear();
     }
 
     pub(crate) fn release(&mut self, key: &str) {
-        self.0.retain(|pressed| pressed != key);
+        self.pressed.retain(|pressed| pressed != key);
     }
 }
 
@@ -186,14 +200,21 @@ impl Host {
     /// Continue, New and Open are explicit handoffs. The original reply
     /// stays reserved until the host delivers it through the normal route.
     pub(crate) fn acknowledge_launch(&mut self, command: Option<FileCommand>) -> Option<OpenReply> {
-        self.opening
-            .as_mut()?
-            .handoff
-            .acknowledge(&mut self.launch_keys, command)
+        self.launch_keys.acknowledge(
+            self.opening.as_mut().map(|request| &mut request.handoff),
+            command,
+        )
     }
 
     pub(crate) fn finish_launch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.opening = None;
+        if let Some(request) = self.opening.take() {
+            self.launch_keys.exit(&request.handoff);
+            if let Handoff::Ready(reply) = request.handoff {
+                // A cancelled read already returned. Settle its abandoned slot.
+                let result = self.sessions.finish_open(*reply);
+                debug_assert!(matches!(result, OpenResult::Ignore));
+            }
+        }
         self.tabs.retire_empty_controls();
         self.modal_press = None;
         self.focus_empty_open(window, cx);
@@ -212,15 +233,6 @@ impl Host {
             .is_some_and(|request| request.generation == generation)
             && self.sessions.cancel_open(generation)
         {
-            if let Some(Opening {
-                handoff: Handoff::Ready(reply),
-                ..
-            }) = self.opening.take()
-            {
-                // The worker has already returned. Settle its abandoned slot.
-                let result = self.sessions.finish_open(*reply);
-                debug_assert!(matches!(result, OpenResult::Ignore));
-            }
             self.finish_launch(window, cx);
         }
     }
@@ -363,7 +375,7 @@ mod tests {
             assert!(!keys.suppress(true, &down(end, false)));
             keys.release(end);
             assert!(matches!(handoff, Handoff::Required));
-            assert!(handoff.acknowledge(&mut keys, None).is_none());
+            assert!(keys.acknowledge(Some(&mut handoff), None).is_none());
             assert!(!keys.suppress(false, &down(start, false)));
             assert!(!keys.suppress(false, &down(end, false)));
         }
@@ -377,7 +389,10 @@ mod tests {
             handoff.key_down();
             let event = down(key, false);
             assert!(!keys.suppress(true, &event));
-            assert!(handoff.acknowledge(&mut keys, Some(command)).is_none());
+            assert!(
+                keys.acknowledge(Some(&mut handoff), Some(command))
+                    .is_none()
+            );
             assert!(matches!(handoff, Handoff::Automatic));
             assert!(keys.suppress(false, &event));
             keys.release(key);
@@ -385,8 +400,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_ready_file_waits_for_one_acknowledgement_and_keeps_its_generation() {
+    fn ready_file() -> (pell_views::window::WindowSessions, Opening) {
         use pell_views::{
             operations::{FileKind, FileLifecycle, PickerCompletion},
             presentation::{Inspection, SourcePage, files::Files},
@@ -427,6 +441,35 @@ mod tests {
         opening.key_down();
         assert!(opening.should_hold(&reply));
         opening.hold(reply);
+        (sessions, opening)
+    }
+
+    #[test]
+    fn cancel_and_failure_leave_symbol_cleanup_to_the_next_new_or_open() {
+        for (shortcut, command) in [("n", FileCommand::New), ("o", FileCommand::Open)] {
+            for exit in [Handoff::Required, ready_file().1.handoff] {
+                let mut keys = LaunchKeys::default();
+                assert!(!keys.suppress(true, &down("!", false)));
+                keys.release("1");
+                assert!(!keys.suppress(true, &down("enter", false)));
+                keys.exit(&exit);
+                assert!(keys.suppress(false, &down("enter", false)));
+                assert!(!keys.suppress(false, &down(shortcut, false)));
+                assert!(keys.acknowledge(None, Some(command)).is_none());
+                assert!(!keys.suppress(false, &down("!", false)));
+                assert!(keys.suppress(false, &down(shortcut, false)));
+                assert!(keys.suppress(false, &down("enter", false)));
+                keys.release(shortcut);
+                keys.release("enter");
+                assert!(!keys.suppress(false, &down(shortcut, false)));
+                assert!(!keys.suppress(false, &down("enter", false)));
+            }
+        }
+    }
+
+    #[test]
+    fn a_ready_file_waits_for_one_acknowledgement_and_keeps_its_generation() {
+        let (mut sessions, mut opening) = ready_file();
         let mut keys = LaunchKeys::default();
         for key in ["space", "enter"] {
             assert!(!keys.suppress(true, &down(key, false)));
@@ -436,11 +479,10 @@ mod tests {
         }
         assert_eq!(opening.phase(), Phase::Ready);
         assert!(sessions.opening() && sessions.active().is_none());
-        let reply = opening
-            .handoff
-            .acknowledge(&mut keys, None)
+        let reply = keys
+            .acknowledge(Some(&mut opening.handoff), None)
             .expect("continue");
-        assert!(opening.handoff.acknowledge(&mut keys, None).is_none());
+        assert!(keys.acknowledge(Some(&mut opening.handoff), None).is_none());
         assert!(matches!(
             sessions.finish_open(reply),
             OpenResult::Opened(_, true)

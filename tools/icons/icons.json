@@ -1737,6 +1737,7 @@
     "redo": { "label": "Redo", "icon": "redo" },
     "view-source": { "label": "View Source", "icon": "source" },
     "view-note": { "label": "View Note", "icon": "note-view" },
+    "view-table": { "label": "View Table", "icon": "table" },
     "edit-copy": { "label": "Edit a copy", "icon": "edit-copy" },
     "previous-page": { "label": "Previous", "icon": "chevron-left" },
     "next-page": { "label": "Next", "icon": "chevron-right" },

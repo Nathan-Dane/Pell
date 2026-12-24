@@ -796,12 +796,16 @@ impl Host {
                 self.sessions.yield_focus();
                 self.file_lifecycle.dismiss();
                 self.panel = None;
-                if self.files.is_some() {
+                if let Some(files) = self.files {
+                    let launch = self.acknowledge_launch(Some(command));
                     self.add_document(
                         Opened::Editable(pell_views::presentation::Presenter::untitled()),
                         window,
                         cx,
                     );
+                    if let Some(reply) = launch {
+                        self.open_result(reply, files, window, cx);
+                    }
                 } else {
                     self.request_leave(Continuation::New, None, window, cx);
                 }
@@ -873,6 +877,10 @@ impl Host {
             self.focus_control(focus, window, cx);
         }
         cx.notify();
+        // Capture the empty picker origin before mounting an acknowledged file.
+        if began_empty && let Some(reply) = self.acknowledge_launch(Some(command)) {
+            self.open_result(reply, files, window, cx);
+        }
         let picker = pell_platform::pick_file(cx, save);
         cx.spawn_in(window, async move |host, cx| {
             let selected = picker.await;
@@ -1010,13 +1018,23 @@ impl Host {
         .detach();
     }
 
-    fn open_result(
+    pub(super) fn open_result(
         &mut self,
         reply: OpenReply,
         files: pell_views::presentation::files::Files,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(request) = &mut self.opening
+            && request.should_hold(&reply)
+        {
+            request.hold(reply);
+            self.tabs.retire_empty_controls();
+            self.modal_press = None;
+            window.focus(&self.focus, cx);
+            cx.notify();
+            return;
+        }
         let generation = reply.generation();
         let result = self.sessions.finish_open(reply);
         cx.notify();

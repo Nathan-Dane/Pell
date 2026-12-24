@@ -5,7 +5,10 @@ use gpui::{Context, Div, FocusHandle, Stateful, Window, div, prelude::*, px};
 use launch::Phase;
 pub(super) use launch::{LaunchKeys, Opening};
 use pell_design::{CONTROL_HEIGHT, placement::CLEAR};
-use pell_views::{operations::FileCommand, presentation::files::labels::EMPTY_WINDOW};
+use pell_views::{
+    operations::FileCommand,
+    presentation::files::labels::{EMPTY_WINDOW, RELEASE_KEYS},
+};
 
 /// The first command takes focus when the last tab closes.
 const COMMANDS: [FileCommand; 2] = [FileCommand::New, FileCommand::Open];
@@ -104,9 +107,11 @@ impl Host {
         }
         let client = window.viewport_size();
         let depth = self.chrome(window).depth;
-        let progress = self
-            .background_file_feedback()
-            .filter(|_| phase != Some(Phase::Quiet));
+        let progress = match phase {
+            Some(Phase::Quiet) => None,
+            Some(Phase::Ready) => Some(RELEASE_KEYS),
+            _ => self.background_file_feedback(),
+        };
         let mut messages = 0_f32;
         let notices =
             self.file_notices(p, client.width.into(), depth, progress, window, |bottom| {
@@ -116,11 +121,14 @@ impl Host {
         let cancel = self
             .opening
             .as_ref()
-            .filter(|_| phase == Some(Phase::Cancel))
+            .filter(|_| matches!(phase, Some(Phase::Cancel | Phase::Ready)))
             .map(|request| request.generation);
         let mut buttons = Vec::new();
         if let Some(generation) = cancel {
-            buttons.push(self.launch_cancel_button(generation, p, cx));
+            buttons.push(self.launch_button(generation, false, p, cx));
+            if phase == Some(Phase::Ready) {
+                buttons.push(self.launch_button(generation, true, p, cx));
+            }
         } else if phase.is_none() {
             buttons.extend(COMMANDS.map(|command| {
                 let focus = self.empty_focus(command, cx);

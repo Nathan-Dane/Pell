@@ -34,6 +34,12 @@ After a short delay, **Opening…** appears. Once **Cancel** appears, click it
 or press Escape to stop opening the file. You can also use the New or Open
 shortcut while you wait.
 
+On Linux with X11, if you press a key while the file is opening, Pell waits
+before showing the file. Release all keys, then choose **Continue**. You can
+press Tab to reach **Cancel**, then Tab again to reach **Continue** and
+Enter or Space to confirm. The New and Open shortcuts also let the file
+open while you start a note or choose another file.
+
 If you cancel or the file fails to open, focus moves to **Open…** beside
 **New note**. Escape clears a failure message.
 

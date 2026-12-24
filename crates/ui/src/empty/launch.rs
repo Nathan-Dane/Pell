@@ -1,7 +1,11 @@
 use super::{BUTTON_WIDTH, Host, Palette, button, modal};
 use crate::ButtonKind;
 use gpui::{Context, Div, Stateful, Window, prelude::*, px};
-use pell_views::{presentation::CloseRequest, window::opening_title};
+use pell_views::{
+    operations::{FileCommand, OpenReply, OpenResult},
+    presentation::{CloseRequest, files::labels},
+    window::opening_title,
+};
 use std::{
     path::PathBuf,
     time::{Duration, Instant},
@@ -12,9 +16,10 @@ const CANCEL: Duration = Duration::from_millis(500);
 
 pub(crate) struct Opening {
     pub(crate) generation: u64,
+    handoff: Handoff,
     name: String,
     started: Instant,
-    _wake: [gpui::Task<()>; 2],
+    wake: Option<[gpui::Task<()>; 2]>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -22,6 +27,50 @@ pub(super) enum Phase {
     Quiet,
     Status,
     Cancel,
+    Ready,
+}
+
+/// X11 may change the symbol of a held key between downs. Keep the
+/// acknowledgement independent of which keys still appear pressed.
+enum Handoff {
+    Automatic,
+    Watching,
+    Required,
+    Ready(Box<OpenReply>),
+}
+
+impl Handoff {
+    fn new(compositor: &str) -> Self {
+        if compositor == "X11" {
+            Self::Watching
+        } else {
+            Self::Automatic
+        }
+    }
+
+    fn key_down(&mut self) {
+        if matches!(self, Self::Watching) {
+            *self = Self::Required;
+        }
+    }
+
+    fn acknowledge(
+        &mut self,
+        keys: &mut LaunchKeys,
+        command: Option<FileCommand>,
+    ) -> Option<OpenReply> {
+        if matches!(self, Self::Required | Self::Ready(_)) {
+            // Clear stale symbols, retaining only an active shortcut so its
+            // own unflagged repeat cannot create a second note or picker.
+            keys.0.retain(|key| {
+                command.is_some_and(|cmd| FileCommand::shortcut(key, false) == Some(cmd))
+            });
+        }
+        match std::mem::replace(self, Self::Automatic) {
+            Self::Ready(reply) => Some(*reply),
+            _ => None,
+        }
+    }
 }
 
 impl Phase {
@@ -38,7 +87,30 @@ impl Phase {
 
 impl Opening {
     pub(super) fn phase(&self) -> Phase {
-        Phase::at(self.started.elapsed())
+        if self.ready() {
+            Phase::Ready
+        } else {
+            Phase::at(self.started.elapsed())
+        }
+    }
+
+    pub(crate) fn ready(&self) -> bool {
+        matches!(self.handoff, Handoff::Ready(_))
+    }
+
+    pub(crate) fn key_down(&mut self) {
+        self.handoff.key_down();
+    }
+
+    pub(crate) fn should_hold(&self, reply: &OpenReply) -> bool {
+        self.generation == reply.generation()
+            && matches!(self.handoff, Handoff::Required)
+            && reply.succeeded()
+    }
+
+    pub(crate) fn hold(&mut self, reply: OpenReply) {
+        self.wake = None;
+        self.handoff = Handoff::Ready(Box::new(reply));
     }
 
     pub(super) fn title(&self, window: &Window) -> String {
@@ -104,10 +176,20 @@ impl Host {
         });
         self.opening = Some(Opening {
             generation: self.file_lifecycle.generation(),
+            handoff: Handoff::new(cx.compositor_name()),
             name,
             started,
-            _wake: wake,
+            wake: Some(wake),
         });
+    }
+
+    /// Continue, New and Open are explicit handoffs. The original reply
+    /// stays reserved until the host delivers it through the normal route.
+    pub(crate) fn acknowledge_launch(&mut self, command: Option<FileCommand>) -> Option<OpenReply> {
+        self.opening
+            .as_mut()?
+            .handoff
+            .acknowledge(&mut self.launch_keys, command)
     }
 
     pub(crate) fn finish_launch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -130,35 +212,64 @@ impl Host {
             .is_some_and(|request| request.generation == generation)
             && self.sessions.cancel_open(generation)
         {
+            if let Some(Opening {
+                handoff: Handoff::Ready(reply),
+                ..
+            }) = self.opening.take()
+            {
+                // The worker has already returned. Settle its abandoned slot.
+                let result = self.sessions.finish_open(*reply);
+                debug_assert!(matches!(result, OpenResult::Ignore));
+            }
             self.finish_launch(window, cx);
         }
     }
 
-    pub(super) fn launch_cancel_button(
+    pub(super) fn launch_button(
         &mut self,
         generation: u64,
+        proceed: bool,
         p: Palette,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let id = ("cancel-launch", 0);
+        let id = ("launch", usize::from(proceed));
         let focus = self.button_focus(id, cx).clone();
-        let face = button(
-            self.tab_navigation,
-            cx,
-            p,
-            id,
-            CloseRequest::CANCEL,
-            ButtonKind::Normal,
-        )
-        .aria_keyshortcuts("Escape")
-        .w(px(BUTTON_WIDTH))
-        .child(gpui::Text::new_inaccessible(CloseRequest::CANCEL.into()));
+        let (label, kind) = if proceed {
+            (labels::CONTINUE, ButtonKind::Affirmative)
+        } else {
+            (CloseRequest::CANCEL, ButtonKind::Normal)
+        };
+        let face = button(self.tab_navigation, cx, p, id, label, kind)
+            .when(!proceed, |face| face.aria_keyshortcuts("Escape"))
+            .w(px(BUTTON_WIDTH))
+            .child(gpui::Text::new_inaccessible(label.into()));
+        let epoch = self.tabs.epoch();
+        let activate = move |host: &mut Host, window: &mut Window, cx: &mut Context<Host>| {
+            if !proceed {
+                host.cancel_launch(generation, window, cx);
+            } else if host
+                .opening
+                .as_ref()
+                .is_some_and(|request| request.generation == generation && request.ready())
+                && let Some(reply) = host.acknowledge_launch(None)
+            {
+                host.open_result(reply, host.files.expect("desktop launch"), window, cx);
+            }
+        };
+        let host = cx.weak_entity();
+        let face = face.on_a11y_action(gpui::accesskit::Action::Click, move |_, window, cx| {
+            let _ = host.update(cx, |host, cx| {
+                if host.desktop_current(epoch) {
+                    activate(host, window, cx);
+                }
+            });
+        });
         self.guarded_action(
             face,
-            modal::Target::Desktop(self.tabs.epoch(), id.1),
+            modal::Target::Desktop(epoch, id.1),
             &focus,
             cx,
-            move |host, window, cx| host.cancel_launch(generation, window, cx),
+            activate,
         )
     }
 }
@@ -226,6 +337,114 @@ mod tests {
         keys.deactivate();
         assert!(!keys.suppress(true, &down("escape", false)));
         assert!(!keys.suppress(false, &down("a", false)));
+    }
+
+    #[test]
+    fn only_early_x11_input_requires_a_handoff_even_after_focus_loss() {
+        for backend in ["", "Wayland", "X11"] {
+            let mut handoff = Handoff::new(backend);
+            assert!(!matches!(handoff, Handoff::Required));
+            let mut keys = LaunchKeys::default();
+            handoff.key_down();
+            assert!(!keys.suppress(true, &down("escape", false)));
+            keys.release("escape");
+            keys.deactivate();
+            assert_eq!(matches!(handoff, Handoff::Required), backend == "X11");
+        }
+    }
+
+    #[test]
+    fn modifier_changes_do_not_bypass_the_handoff_or_block_subsequent_typing() {
+        for (start, end) in [("!", "1"), ("1", "!")] {
+            let mut handoff = Handoff::new("X11");
+            let mut keys = LaunchKeys::default();
+            handoff.key_down();
+            assert!(!keys.suppress(true, &down(start, false)));
+            assert!(!keys.suppress(true, &down(end, false)));
+            keys.release(end);
+            assert!(matches!(handoff, Handoff::Required));
+            assert!(handoff.acknowledge(&mut keys, None).is_none());
+            assert!(!keys.suppress(false, &down(start, false)));
+            assert!(!keys.suppress(false, &down(end, false)));
+        }
+    }
+
+    #[test]
+    fn explicit_commands_do_not_repeat_through_the_handoff() {
+        for (key, command) in [("n", FileCommand::New), ("o", FileCommand::Open)] {
+            let mut handoff = Handoff::new("X11");
+            let mut keys = LaunchKeys::default();
+            handoff.key_down();
+            let event = down(key, false);
+            assert!(!keys.suppress(true, &event));
+            assert!(handoff.acknowledge(&mut keys, Some(command)).is_none());
+            assert!(matches!(handoff, Handoff::Automatic));
+            assert!(keys.suppress(false, &event));
+            keys.release(key);
+            assert!(!keys.suppress(false, &event));
+        }
+    }
+
+    #[test]
+    fn a_ready_file_waits_for_one_acknowledgement_and_keeps_its_generation() {
+        use pell_views::{
+            operations::{FileKind, FileLifecycle, PickerCompletion},
+            presentation::{Inspection, SourcePage, files::Files},
+            window::WindowSessions,
+        };
+        let mut sessions = WindowSessions::empty();
+        let mut flow = FileLifecycle::default();
+        flow.open_menu();
+        let source = sessions.file_source();
+        let picker = flow.start_picker(FileKind::Open, source).expect("picker");
+        let Some(PickerCompletion::Job(job)) =
+            flow.picked(picker, source, Ok::<_, ()>(Some("note".into())))
+        else {
+            panic!("open job")
+        };
+        let work = sessions.start_open(&mut flow, job).expect("accepted read");
+        let reply = work.execute(Files {
+            inspect: |_| {
+                Inspection::new(|_| {
+                    Ok(SourcePage {
+                        offset: 0,
+                        more: false,
+                        spans: Vec::new(),
+                        editable: None,
+                    })
+                })
+            },
+            ..Files::native(&[])
+        });
+        let mut opening = Opening {
+            generation: reply.generation(),
+            handoff: Handoff::new("X11"),
+            name: "note".into(),
+            started: Instant::now(),
+            wake: None,
+        };
+        assert!(!opening.should_hold(&reply));
+        opening.key_down();
+        assert!(opening.should_hold(&reply));
+        opening.hold(reply);
+        let mut keys = LaunchKeys::default();
+        for key in ["space", "enter"] {
+            assert!(!keys.suppress(true, &down(key, false)));
+            assert!(keys.suppress(true, &down(key, false)));
+            assert!(keys.suppress(true, &down(key, true)));
+            keys.release(key);
+        }
+        assert_eq!(opening.phase(), Phase::Ready);
+        assert!(sessions.opening() && sessions.active().is_none());
+        let reply = opening
+            .handoff
+            .acknowledge(&mut keys, None)
+            .expect("continue");
+        assert!(opening.handoff.acknowledge(&mut keys, None).is_none());
+        assert!(matches!(
+            sessions.finish_open(reply),
+            OpenResult::Opened(_, true)
+        ));
     }
 
     #[test]

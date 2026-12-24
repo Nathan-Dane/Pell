@@ -376,6 +376,8 @@ pub mod file {
     }
     pub const SAVE_CURRENT: &str = "Save";
     pub const SAVE: &str = "Save As…";
+    pub const RELEASE_KEYS: &str = "Release all keys, then choose Continue.";
+    pub const CONTINUE: &str = "Continue";
     pub const OPENING: &str = "Opening…";
     pub const SAVING: &str = "Saving…";
     pub const ERROR: &str = "Could not open this file. Check access and try again.";

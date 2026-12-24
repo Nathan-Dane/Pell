@@ -167,6 +167,9 @@ fn launch(
         cx.observe_window_activation(window, |host, window, cx| {
             host.restore_focus(window, cx);
             if window.is_window_active() {
+                if host.opening.as_ref().is_some_and(empty::Opening::ready) {
+                    window.focus(&host.focus, cx);
+                }
                 host.sessions.window_returned();
                 host.recheck_file(cx);
             }
@@ -531,6 +534,9 @@ impl Render for Host {
         };
         let content = pointer_focus(interactive, cx)
             .capture_key_down(cx.listener(|host, event: &gpui::KeyDownEvent, window, cx| {
+                if let Some(request) = &mut host.opening {
+                    request.key_down();
+                }
                 if host.launch_keys.suppress(host.opening.is_some(), event) {
                     // X11 checks propagation before forwarding key_char to
                     // the text handler, independently of the default action.

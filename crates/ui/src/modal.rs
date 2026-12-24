@@ -504,3 +504,27 @@ fn modal_release_cannot_rearm_after_deactivation() {
     assert!(target.accepts(&mut pending, &space, true));
     assert!(!target.accepts(&mut pending, &space, true));
 }
+
+#[test]
+fn launch_controls_require_a_fresh_press_in_the_drawn_epoch() {
+    let old = Target::Desktop(1, 0);
+    let cancel = Target::Desktop(2, 0);
+    let proceed = Target::Desktop(2, 1);
+    let mut pending = Some(old.pointer());
+    assert!(!cancel.accepts(&mut pending, &ClickEvent::Mouse(Default::default()), true));
+    let event = KeyDownEvent {
+        keystroke: gpui::Keystroke::parse("enter").expect("enter"),
+        is_held: false,
+        prefer_character_input: false,
+    };
+    let release = ClickEvent::Keyboard(gpui::KeyboardClickEvent {
+        button: KeyboardButton::Enter,
+        ..Default::default()
+    });
+    old.key_down(&mut pending, &event, true);
+    assert!(!proceed.accepts(&mut pending, &release, true));
+    proceed.key_down(&mut pending, &event, false);
+    assert!(!proceed.accepts(&mut pending, &release, true));
+    proceed.key_down(&mut pending, &event, true);
+    assert!(proceed.accepts(&mut pending, &release, true));
+}

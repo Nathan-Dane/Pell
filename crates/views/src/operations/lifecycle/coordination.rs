@@ -43,6 +43,11 @@ pub struct OpenReply {
 }
 
 impl OpenReply {
+    /// A successful read still needs ownership validation in finish_open.
+    pub fn succeeded(&self) -> bool {
+        self.outcome.is_ok()
+    }
+
     pub fn generation(&self) -> u64 {
         self.request.id
     }

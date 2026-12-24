@@ -18,6 +18,7 @@ use std::{
 };
 
 pub mod browser;
+mod table_move;
 
 /// The native host fits the display name to the available title width.
 pub fn opening_title(name: &str) -> String {
@@ -141,6 +142,7 @@ impl WindowSessions {
         cancelled
     }
     pub fn yield_focus(&mut self) {
+        self.cancel_table_move();
         self.system.yield_focus();
         self.workspace.yield_focus()
     }
@@ -151,6 +153,9 @@ impl WindowSessions {
     pub fn activate(&mut self, id: OpenId) -> bool {
         if self.writer().is_some() && self.holds_review(id) {
             return false;
+        }
+        if self.active_id() != Some(id) && self.position(id).is_some() {
+            self.cancel_table_move();
         }
         self.workspace.activate(id)
     }
@@ -169,6 +174,7 @@ impl WindowSessions {
         target.is_some_and(|target| self.move_tab(id, target))
     }
     pub fn add(&mut self, screen: Screen) -> OpenId {
+        self.cancel_table_move();
         self.workspace.add(screen)
     }
     pub fn add_background(&mut self, screen: Screen) -> OpenId {
@@ -256,10 +262,12 @@ impl WindowSessions {
             .filter(|flow| flow.review().is_some())
     }
     pub fn begin_tab_close(&mut self) {
+        self.cancel_table_move();
         self.workspace.begin_tab_close();
     }
     pub fn begin_window_close(&mut self) {
         if self.pending_review().is_none() && self.writer().is_none() {
+            self.cancel_table_move();
             self.workspace.begin_window_close(Screen::dirty);
             self.retire_system_reads();
         }

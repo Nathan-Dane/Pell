@@ -6,6 +6,8 @@ use std::sync::{Arc, Mutex};
 
 #[cfg(test)]
 mod delivery;
+mod table_move;
+pub use table_move::{TableMove, TableMoveReply, TableMoveWork};
 
 pub(super) struct Mark {
     pub handle: Composition,
@@ -344,6 +346,7 @@ impl Editor {
     fn retire_binding(&mut self) {
         if let Some(table) = &mut self.pane.table {
             table.cancel_order();
+            table.cancel_move();
         }
         self.binding = self
             .binding

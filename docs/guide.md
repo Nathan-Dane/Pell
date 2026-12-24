@@ -312,6 +312,10 @@ appears here too. A file that changed or went missing opens the comparison inste
 | Edit limit | The most bytes the editor accepts. |
 | Writing | Whether to use Save or Save As, or what keeps the file read-only. |
 
+Writing can report both an exceeded edit limit and unsafe bytes. Pell checks
+the whole file through the limit. For larger files it checks the first 8,192
+bytes when opening and can find more raw bytes as you page through the file.
+
 When a file offers **Edit a copy**, Writing gives the reason that the original
 stays read-only.
 

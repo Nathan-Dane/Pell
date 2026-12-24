@@ -34,6 +34,7 @@ pub const READ_ONLY: &str = "Read-only";
 pub const EDIT_COPY: &str = "Edit a copy";
 pub const INSPECTION_COPY: &str = "Edits apply to a separate copy.";
 pub const INSPECTION_PAGED: &str = "Read-only pages";
+pub const INSPECTION_AMBIGUOUS: &str = "Showing Source because the delimiter is unclear.";
 pub const INSPECTION_RAW: &str = "Source contains raw bytes.";
 pub const INSPECTION_RESTRICTED: &str = "Source cannot be edited as text.";
 pub const INSPECTION_REASON: &str = "Inspecting the original source.";
@@ -164,6 +165,34 @@ pub(super) mod facts {
     pub const SOURCE_RAW: &str = "Read-only. This page contains raw bytes.";
     pub const SOURCE_INCOMPLETE: &str =
         "Read-only. Editing needs complete, supported text within the limit.";
+
+    pub fn content(reasons: crate::surface::ContentReasons, raw_page: bool) -> String {
+        use crate::surface::Raw;
+        use pell_actions::files::UnsafeKind;
+        let mut text = match reasons.raw {
+            Some(Raw::Bytes) if raw_page => SOURCE_RAW,
+            Some(Raw::Bytes) => "Read-only. The file contains raw bytes.",
+            Some(Raw::Unsafe(UnsafeKind::Utf16)) => {
+                "Read-only. The file starts with a UTF-16 mark."
+            }
+            Some(Raw::Unsafe(UnsafeKind::Utf32)) => {
+                "Read-only. The file starts with a UTF-32 mark."
+            }
+            Some(Raw::Unsafe(UnsafeKind::InvalidUtf8)) => {
+                "Read-only. The file contains invalid UTF-8."
+            }
+            Some(Raw::Unsafe(UnsafeKind::Nul)) => "Read-only. The file contains a NUL byte.",
+            Some(Raw::Unsafe(UnsafeKind::Control)) => {
+                "Read-only. The file contains an unsupported control character."
+            }
+            None => SOURCE,
+        }
+        .to_owned();
+        if reasons.oversized {
+            text.push_str(" The file exceeds the edit limit.");
+        }
+        text
+    }
 
     pub fn grouped(value: u64) -> String {
         let digits = value.to_string();

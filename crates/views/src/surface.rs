@@ -14,3 +14,16 @@ pub enum Display {
 pub(crate) struct ViewState {
     pub active: Display,
 }
+
+mod open;
+pub(crate) use open::first;
+pub use open::{ContentReasons, Raw};
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DisplayReason {
+    UnsafeBytes,
+    Ambiguous,
+}

@@ -2,7 +2,7 @@ use super::{
     Action, Control, FileFacts, Intent, Presenter, en, file_facts,
     files::{FileDetails, ReadOnlyReason},
 };
-use crate::surface::{Builtin, Shown, resolve};
+use crate::surface::{Builtin, ContentReasons, Display, DisplayReason, Raw, Shown, first, resolve};
 use crate::tool::Tool;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,6 +18,7 @@ enum Read {
 struct Reader {
     source: Read,
     formats: &'static [Builtin],
+    shown: Option<Shown>,
 }
 
 /// Move the dedicated reader to the executor and back. No shared cursor,
@@ -26,37 +27,69 @@ pub struct ReadEffect {
     ticket: u64,
     index: u64,
     read: Box<Reader>,
+    opening_path: Option<PathBuf>,
 }
 
 type InspectedPage = (SourcePage, Option<Presenter>);
 
-pub struct Delivery(ReadEffect, Result<InspectedPage, ReadError>, bool);
+pub struct Delivery(ReadEffect, Result<InspectedPage, ReadError>, ContentReasons);
 
 impl ReadEffect {
     pub fn execute(mut self) -> Delivery {
-        let mut raw = false;
+        let mut content = ContentReasons::default();
+        let initial = self.read.shown.is_none();
+        let formats = self.read.formats;
+        let fallback = |content: ContentReasons| {
+            if content.raw.is_some() {
+                Shown::BYTES
+            } else {
+                Shown::text(
+                    self.opening_path
+                        .as_deref()
+                        .and_then(|path| resolve(path, formats)),
+                )
+            }
+        };
         let result = match &mut self.read.source {
-            Read::Native(reader) if self.index == 0 => reader.opening().and_then(|opening| {
-                // page(0) consumes the cached opening. It can hide unsafe bytes
-                // beyond the first displayed page of a complete read.
-                let page = reader.page(0)?;
-                if page.more {
-                    let mut check = pell_actions::files::TextCheck::default();
-                    raw = check.push(&opening.window.bytes).is_err()
-                        || (!opening.window.more && check.finish().is_err());
+            Read::Native(reader) if initial => reader.opening().and_then(|opening| {
+                let (signature, reasons) = first(&opening, formats);
+                content = reasons;
+                if let Some(binary) = signature {
+                    self.read.shown = Some(Shown {
+                        display: Display::Table,
+                        recognized: Some(binary),
+                        offered: &[Display::Table, Display::Bytes],
+                        reason: None,
+                    });
+                    return Ok(SourcePage {
+                        editable: None,
+                        offset: 0,
+                        spans: vec![SourceSpan::Raw(opening.window.bytes.to_vec())],
+                        more: opening.window.more,
+                    });
                 }
-                Ok(page)
+                // Page zero can see beyond the logical window to resolve a split
+                // character. Only the opening itself decides the display.
+                self.read.shown = Some(fallback(content));
+                reader.page(0)
             }),
             Read::Native(reader) => reader.page(self.index),
             Read::Custom(read) => read(self.index),
         }
         .map(|mut page| {
-            raw |= page
-                .spans
-                .iter()
-                .any(|span| matches!(span, SourceSpan::Raw(_)));
+            if content.raw.is_none()
+                && page
+                    .spans
+                    .iter()
+                    .any(|span| matches!(span, SourceSpan::Raw(_)))
+            {
+                content.raw = Some(Raw::Bytes);
+            }
+            // Custom readers supply only spans. Later pages can restrict
+            // editing without changing the original display or recognition.
+            self.read.shown.get_or_insert_with(|| fallback(content));
             let copy = page.editable.take().and_then(|(prefix, body)| {
-                if self.index != 0 {
+                if !initial || content.raw.is_some() || content.oversized {
                     return None;
                 }
                 let displayed = page.copy_body(prefix)?;
@@ -64,7 +97,7 @@ impl ReadEffect {
             });
             (page, copy)
         });
-        Delivery(self, result, raw)
+        Delivery(self, result, content)
     }
 }
 
@@ -73,9 +106,7 @@ pub struct Inspection {
     index: u64,
     read: Option<Box<Reader>>,
     result: Option<Result<InspectedPage, ReadError>>,
-    // A name can still supply an extension-only hint on a raw page.
-    name: Option<Builtin>,
-    raw: bool,
+    content: ContentReasons,
     path: Option<PathBuf>,
     /// Set only when complete text could not open for editing.
     reason: Option<ReadOnlyReason>,
@@ -120,6 +151,25 @@ impl Inspection {
         Self::with_reader(Read::Native(reader)).with_path(source_path)
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_display_reason(mut self, reason: DisplayReason) -> Self {
+        self.read
+            .as_mut()
+            .expect("reader")
+            .shown
+            .as_mut()
+            .expect("loaded")
+            .reason = Some(reason);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scripted(script: pell_actions::files::Script) -> Self {
+        Self::with_reader(Read::Native(pell_actions::files::PageReader::scripted(
+            script,
+        )))
+    }
+
     /// Scope retained control state to the page that received the press.
     pub fn page_id(&self) -> u64 {
         self.ticket
@@ -146,10 +196,10 @@ impl Inspection {
             read: Some(Box::new(Reader {
                 source: read,
                 formats: &[],
+                shown: None,
             })),
             result: None,
-            name: None,
-            raw: false,
+            content: ContentReasons::default(),
             path: None,
             reason: None,
         }
@@ -169,12 +219,23 @@ impl Inspection {
         self.path.as_deref().map(FileDetails::inspection)
     }
 
-    /// Describe the file from the current page. A partial read stays partial.
+    // A filename hint in the page UI never changes recognition of raw bytes.
+    fn extension_hint(&self) -> Option<&'static str> {
+        let shown = self.shown()?;
+        let entry = match shown.display {
+            Display::Text => shown.recognized?,
+            Display::Bytes => resolve(self.path.as_deref()?, self.read.as_ref()?.formats)?,
+            Display::Table => return None,
+        };
+        entry.extension_label()
+    }
+
+    /// Size and encoding describe the page. Content restrictions survive paging.
     pub fn file_facts(&self) -> FileFacts {
         use en::facts as labels;
-        let format = match (self.name.and_then(Builtin::extension_label), self.shown()) {
+        let format = match (self.extension_hint(), self.shown()) {
             (Some(id), _) => labels::extension_only(id),
-            (_, Some(shown)) if shown.display == crate::surface::Display::Text => {
+            (_, Some(shown)) if shown.display == Display::Text => {
                 file_facts::format(shown.recognized)
             }
             _ => labels::UNKNOWN.into(),
@@ -210,21 +271,22 @@ impl Inspection {
         let writing = if copy.is_some() {
             self.reason
                 .map_or(labels::SOURCE_COPY, ReadOnlyReason::label)
-        } else if raw {
-            labels::SOURCE_RAW
+                .to_owned()
+        } else if self.content.raw.is_some() || self.content.oversized {
+            labels::content(self.content, raw)
         } else {
-            labels::SOURCE_INCOMPLETE
+            labels::SOURCE_INCOMPLETE.to_owned()
         };
         file_facts::facts(format, encoding, size, writing)
     }
 
     pub fn shown(&self) -> Option<Shown> {
         self.load_result().ok()?;
-        Some(if self.raw {
-            Shown::BYTES
-        } else {
-            Shown::text(self.name)
-        })
+        self.read.as_ref()?.shown
+    }
+
+    pub fn content_reasons(&self) -> ContentReasons {
+        self.content
     }
 
     pub fn with_formats(mut self, formats: &'static [Builtin]) -> Self {
@@ -238,24 +300,27 @@ impl Inspection {
         if self.result.is_some() {
             return None;
         }
+        let read = self.read.take()?;
         Some(ReadEffect {
             ticket: self.ticket,
             index: self.index,
-            read: self.read.take()?,
+            opening_path: if read.shown.is_none() {
+                self.path.clone()
+            } else {
+                None
+            },
+            read,
         })
     }
 
-    pub fn deliver(&mut self, Delivery(effect, result, raw): Delivery) -> bool {
+    pub fn deliver(&mut self, Delivery(effect, result, content): Delivery) -> bool {
         if effect.ticket != self.ticket {
             return false;
         }
-        if result.is_ok() && self.index == 0 {
-            self.name = self
-                .path
-                .as_deref()
-                .and_then(|path| resolve(path, effect.read.formats));
+        if result.is_ok() {
+            self.content.raw = self.content.raw.or(content.raw);
+            self.content.oversized |= content.oversized;
         }
-        self.raw |= raw;
         self.read = Some(effect.read);
         self.result = Some(result);
         true
@@ -320,10 +385,11 @@ impl Inspection {
                 if page.more {
                     next = self.index.checked_add(1);
                 }
-                let hint = self
-                    .name
-                    .and_then(Builtin::extension_label)
-                    .filter(|_| spans.iter().all(|span| matches!(span, SourceSpan::Text(_))));
+                let hint = if spans.iter().all(|span| matches!(span, SourceSpan::Text(_))) {
+                    self.extension_hint()
+                } else {
+                    None
+                };
                 en::range(page.offset, page_end(page) - 1, hint)
             }
         };
@@ -337,16 +403,15 @@ impl Inspection {
                 }),
             )
         };
+        let display_reason = self.shown().and_then(|shown| shown.reason);
         let reason = match &self.result {
             Some(Err(_)) => None,
+            Some(Ok(_)) if display_reason == Some(DisplayReason::Ambiguous) => {
+                Some(en::INSPECTION_AMBIGUOUS)
+            }
             Some(Ok((_, Some(_)))) => Some(en::INSPECTION_REASON),
             Some(Ok((page, _))) if page.more || self.index > 0 => Some(en::INSPECTION_PAGED),
-            Some(Ok((page, _)))
-                if page
-                    .spans
-                    .iter()
-                    .any(|span| matches!(span, SourceSpan::Raw(_))) =>
-            {
+            Some(Ok(_)) if display_reason == Some(DisplayReason::UnsafeBytes) => {
                 Some(en::INSPECTION_RAW)
             }
             Some(Ok(_)) => Some(en::INSPECTION_RESTRICTED),

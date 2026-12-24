@@ -1,0 +1,327 @@
+//! Portable projection of complete delimited input. All ranges are zero-based.
+mod index;
+use super::{ContentKey, Display, SurfaceKey};
+use crate::en;
+pub use index::TableIndex;
+use pell_actions::{OpenId, files::Unsafe};
+pub use pell_format_tabular::{Dialect, Limit};
+use pell_format_tabular::{Field, FieldError, Form, value};
+use std::ops::Range;
+
+pub const MAX_CELLS: usize = 4096;
+pub const MAX_CELL_BYTES: usize = 256;
+
+/// Page tickets, zoom and header settings invalidate frames, not record offsets.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IndexKey {
+    pub open: OpenId,
+    pub pane: u64,
+    pub content: ContentKey,
+    pub dialect: Dialect,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TableError {
+    TooLarge,
+    InvalidDialect,
+    Unsafe(Unsafe),
+    Field(FieldError),
+    Stale,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TableState {
+    Loading,
+    Partial,
+    Complete,
+    Stopped(Stop),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Stop {
+    Unsafe { at: u64 },
+    Unclosed { line: usize },
+    Limit(Limit),
+    ReadFailed { at: u64 },
+    Changed,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CellKind {
+    Value,
+    Empty,
+    Missing,
+    Malformed,
+    Multiline,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct Cell {
+    /// Absolute source bytes, including quotes. Missing cells have no range.
+    pub range: Option<Range<u64>>,
+    pub kind: CellKind,
+    /// Full decoded value for accessibility and copy. Paint only [Self::preview].
+    pub value: String,
+}
+
+impl Cell {
+    fn decode(
+        body: &[u8],
+        at: u64,
+        field: Option<&Field>,
+        dialect: Dialect,
+    ) -> Result<Self, TableError> {
+        let Some(field) = field else {
+            return Ok(Self {
+                range: None,
+                kind: CellKind::Missing,
+                value: String::new(),
+            });
+        };
+        let decoded = value(body, at, field, dialect).map_err(TableError::Field)?;
+        let value =
+            String::from_utf8(decoded.into_owned()).expect("safe text with ASCII separators");
+        let kind = if field.form == Form::Malformed {
+            CellKind::Malformed
+        } else if value.is_empty() {
+            CellKind::Empty
+        } else if value.contains(['\r', '\n']) {
+            CellKind::Multiline
+        } else {
+            CellKind::Value
+        };
+        Ok(Self {
+            range: Some(field.range.clone()),
+            kind,
+            value,
+        })
+    }
+
+    pub fn preview(&self) -> &str {
+        preview(&self.value)
+    }
+
+    pub fn clipped(&self) -> bool {
+        self.preview().len() < self.value.len()
+    }
+}
+
+fn preview(value: &str) -> &str {
+    let text = &value[..value.floor_char_boundary(MAX_CELL_BYTES)];
+    text.split(['\r', '\n']).next().expect("at least one line")
+}
+
+/// One full spoken label per visible column. Paint only the preview.
+#[derive(Debug)]
+pub struct ColumnLabel(String);
+
+impl ColumnLabel {
+    pub fn accessible_name(&self) -> &str {
+        &self.0
+    }
+
+    pub fn preview(&self) -> &str {
+        preview(&self.0)
+    }
+
+    pub fn clipped(&self) -> bool {
+        self.preview().len() < self.0.len()
+    }
+}
+
+#[derive(Debug)]
+pub struct Window {
+    pub key: SurfaceKey,
+    pub records: Range<usize>,
+    pub columns: Range<usize>,
+    pub labels: Vec<ColumnLabel>,
+    /// Row major, with no gaps for missing fields.
+    pub cells: Vec<Cell>,
+}
+
+impl Window {
+    pub fn cell(&self, row: usize, column: usize) -> Option<&Cell> {
+        if !self.records.contains(&row) || !self.columns.contains(&column) {
+            return None;
+        }
+        self.cells
+            .get((row - self.records.start) * self.columns.len() + (column - self.columns.start))
+    }
+
+    /// Borrow the header until the name is formatted for assistive technology.
+    pub fn accessible_name(
+        &self,
+        row: usize,
+        column: usize,
+    ) -> Option<impl std::fmt::Display + '_> {
+        let cell = self.cell(row, column)?;
+        Some(en::table_cell(
+            row + 1,
+            self.labels[column - self.columns.start].accessible_name(),
+            cell.kind,
+        ))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Position {
+    pub record: u64,
+    pub offset: f32,
+    pub x: f32,
+}
+
+pub struct GridState<'a> {
+    index: TableIndex<'a>,
+    surface: SurfaceKey,
+    header: bool,
+    pub position: Position,
+    pub selected: Option<(usize, usize)>,
+}
+
+impl<'a> GridState<'a> {
+    pub(crate) fn new(
+        surface: SurfaceKey,
+        pane: u64,
+        dialect: Dialect,
+        bytes: &'a [u8],
+    ) -> Result<Self, TableError> {
+        let key = IndexKey {
+            open: surface.open,
+            pane,
+            content: surface.content,
+            dialect,
+        };
+        let index = TableIndex::build(key, bytes)?;
+        Ok(Self {
+            index,
+            surface,
+            header: false,
+            position: Position::default(),
+            selected: None,
+        })
+    }
+
+    pub fn index(&self) -> &TableIndex<'a> {
+        &self.index
+    }
+
+    pub fn index_key(&self) -> IndexKey {
+        self.index.key
+    }
+
+    pub fn surface_key(&self) -> SurfaceKey {
+        self.surface
+    }
+
+    pub fn accessible_name(&self) -> String {
+        en::table_name(
+            self.index.records(),
+            self.index.columns(),
+            self.index.state(),
+        )
+    }
+
+    /// The kit measures this once, before scrolling. Always include all
+    /// columns, reducing the sample for wide records to fit one window.
+    pub fn width_sample(&self, key: SurfaceKey) -> Result<Window, TableError> {
+        let columns = self.index.columns();
+        let rows = 128.min(MAX_CELLS / columns.max(1));
+        self.visible(key, 0..rows, 0..columns)
+    }
+
+    pub fn header(&self) -> bool {
+        self.header
+    }
+
+    pub fn set_header(&mut self, header: bool) {
+        if self.header != header {
+            self.surface.settings = self
+                .surface
+                .settings
+                .checked_add(1)
+                .expect("settings exhausted");
+            self.header = header;
+        }
+    }
+
+    /// Intersect with known records and columns. Keep the requested rows
+    /// first, narrowing the right edge to stay within the preparation budget.
+    pub fn visible(
+        &self,
+        key: SurfaceKey,
+        rows: Range<usize>,
+        columns: Range<usize>,
+    ) -> Result<Window, TableError> {
+        if key != self.surface
+            || key.display != Display::Table
+            || key.open != self.index.key.open
+            || key.content != self.index.key.content
+        {
+            return Err(TableError::Stale);
+        }
+        let mut records = intersect(rows, self.index.records(), MAX_CELLS);
+        let columns = intersect(
+            columns,
+            self.index.columns(),
+            MAX_CELLS / records.len().max(1),
+        );
+        if columns.is_empty() {
+            records.end = records.start;
+        }
+        let mut fields = Vec::new();
+        let mut labels: Vec<_> = columns
+            .clone()
+            .map(|column| ColumnLabel((column + 1).to_string()))
+            .collect();
+        let dialect = self.index.key.dialect;
+        if self.header && !columns.is_empty() {
+            let (body, at) = self.index.record(0, &mut fields)?;
+            for (column, label) in columns.clone().zip(&mut labels) {
+                let cell = Cell::decode(body, at, fields.get(column), dialect)?;
+                if !cell.value.is_empty() {
+                    *label = ColumnLabel(cell.value);
+                }
+            }
+        }
+        // Cells and labels each decode at most 128 KiB of input. With up to
+        // 4096 cells and numbered fallbacks the window stays below 4 MiB.
+        let mut cells = Vec::with_capacity(records.len() * columns.len());
+        for row in records.clone() {
+            let (body, at) = self.index.record(row, &mut fields)?;
+            for column in columns.clone() {
+                cells.push(Cell::decode(body, at, fields.get(column), dialect)?);
+            }
+        }
+        Ok(Window {
+            key,
+            records,
+            columns,
+            labels,
+            cells,
+        })
+    }
+}
+
+fn intersect(range: Range<usize>, total: usize, budget: usize) -> Range<usize> {
+    let start = range.start.min(total);
+    start..range.end.min(total).max(start).min(start + budget)
+}
+
+#[test]
+fn page_turns_invalidate_frames_but_preserve_record_identity() {
+    let mut grid = crate::presentation::gallery_table::example();
+    let first = grid.surface_key();
+    let index = grid.index_key();
+    grid.surface.generation += 1;
+    assert_eq!(grid.index_key(), index);
+    assert!(matches!(
+        grid.visible(first, 0..1, 0..1),
+        Err(TableError::Stale)
+    ));
+    assert!(grid.visible(grid.surface_key(), 0..1, 0..1).is_ok());
+    grid.surface.content = ContentKey::Custom(1);
+    assert!(matches!(
+        grid.visible(grid.surface_key(), 0..1, 0..1),
+        Err(TableError::Stale)
+    ));
+}

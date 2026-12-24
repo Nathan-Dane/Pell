@@ -32,6 +32,7 @@ pub use gallery::find as gallery_find;
 pub use gallery::library as gallery_library;
 pub use gallery::markdown as gallery_markdown;
 pub use gallery::patterns::{COPY_NAME_BYTES, COPY_NAME_EMPTY, COPY_NAME_ERROR, COPY_NAME_LABEL};
+pub use gallery::table as gallery_table;
 pub use input::{SourceCapture, SourceChange, SourceCommand, SourceInput, SourceWindow};
 pub use inspection::{
     Delivery, Inspection, InspectionView, ReadEffect, ReadError, SourcePage, SourceSpan,

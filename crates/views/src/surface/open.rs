@@ -22,7 +22,7 @@ pub struct ContentReasons {
 pub(crate) fn first(opening: &Opening, formats: &[Builtin]) -> (Option<Builtin>, ContentReasons) {
     let bytes = &opening.window.bytes;
     let signature = formats.iter().copied().find(|entry| match entry {
-        Builtin::Plain(_) => false,
+        Builtin::Plain(_) | Builtin::Delimited(_) => false,
         #[cfg(test)]
         Builtin::Binary(binary) => binary.confirm(&bytes[..bytes.len().min(8192)], opening.len),
     });

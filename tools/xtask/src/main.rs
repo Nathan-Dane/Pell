@@ -47,7 +47,7 @@ fn allowed(name: &str) -> Option<&'static str> {
         "actions" => "document storage",
         "layout" => "settings",
         "ui" => "design platform views",
-        "views" => "navigation actions format-core",
+        "views" => "navigation actions format-core format-tabular",
         "mcp" => "actions",
         "desktop" => "actions ui views format-core format-csv format-tsv",
         "gallery" => "actions ui views",
@@ -263,7 +263,10 @@ fn desktop_composes_format_hints() {
             assert!(check_edge(owner, target).is_err());
         }
     }
-    assert!(check_edge("desktop", "pell-format-tabular").is_err());
+    assert!(check_edge("views", "pell-format-tabular").is_ok());
+    for owner in ["desktop", "ui", "gallery", "storage", "actions"] {
+        assert!(check_edge(owner, "pell-format-tabular").is_err());
+    }
 }
 
 #[test]

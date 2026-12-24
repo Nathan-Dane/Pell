@@ -453,3 +453,44 @@ pub mod file {
         [&["Ctrl+N"], &["Ctrl+O"], &["Ctrl+S"], &["Ctrl+Shift+S"]]
     };
 }
+
+pub fn table_cell(
+    record: usize,
+    column: &str,
+    kind: crate::surface::table::CellKind,
+) -> impl std::fmt::Display + '_ {
+    use crate::surface::table::CellKind;
+    let state = match kind {
+        CellKind::Value => "",
+        CellKind::Empty => ", empty",
+        CellKind::Missing => ", missing",
+        CellKind::Malformed => ", malformed",
+        CellKind::Multiline => ", multiple lines",
+    };
+    std::fmt::from_fn(move |f| write!(f, "Record {record}, column {column}{state}"))
+}
+
+pub fn table_name(
+    records: usize,
+    columns: usize,
+    state: crate::surface::table::TableState,
+) -> String {
+    use crate::surface::table::{Limit, Stop, TableState};
+    let record_unit = if records == 1 { "record" } else { "records" };
+    let column_unit = if columns == 1 { "column" } else { "columns" };
+    let counts = format!("{records} {record_unit}, {columns} {column_unit}");
+    let status = match state {
+        TableState::Complete => return format!("Table, {counts}"),
+        TableState::Loading => "Loading".into(),
+        TableState::Partial => "Reading paused".into(),
+        TableState::Stopped(reason) => match reason {
+            Stop::Unsafe { at } => format!("Unsafe bytes at offset {at}"),
+            Stop::Unclosed { line } => format!("Unclosed quote on line {line}"),
+            Stop::Limit(Limit::Fields { .. }) => "Field limit reached".into(),
+            Stop::Limit(Limit::Offset { .. }) => "Byte offset limit reached".into(),
+            Stop::ReadFailed { at } => format!("Could not read at offset {at}"),
+            Stop::Changed => "File changed".into(),
+        },
+    };
+    format!("Table, at least {counts}. {status}")
+}

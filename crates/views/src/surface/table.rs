@@ -5,8 +5,8 @@ mod order;
 use super::{ContentKey, Display, SurfaceKey};
 use crate::en;
 pub use index::TableIndex;
-pub(crate) use lifetime::Table;
 pub use lifetime::{Accepted, TableReply, TableWork};
+pub(crate) use lifetime::{MoveInput, Table};
 pub use order::{Direction, Order, OrderReply, OrderWork};
 use pell_actions::{OpenId, files::Unsafe};
 pub use pell_format_tabular::{Dialect, Limit};
@@ -209,6 +209,7 @@ pub struct TablePane {
     compact: bool,
     requested_pins: usize,
     cursor: GridCursor,
+    movement: Option<std::sync::Arc<()>>,
     projection: Option<order::Projection>,
     pending: Option<std::sync::Arc<()>>,
     /// Retained only while the projection has no visible rows.
@@ -230,9 +231,12 @@ impl<S: Deref<Target = TablePane>> Deref for GridState<'_, S> {
     }
 }
 
-impl<S: DerefMut<Target = TablePane>> DerefMut for GridState<'_, S> {
-    fn deref_mut(&mut self) -> &mut GridCursor {
-        &mut self.state.cursor
+impl TablePane {
+    fn set_selected(&mut self, selected: Option<(usize, usize)>) {
+        if self.cursor.selected != selected {
+            self.movement = None;
+            self.cursor.selected = selected;
+        }
     }
 }
 
@@ -373,6 +377,16 @@ impl<'a, S: Deref<Target = TablePane>> GridState<'a, S> {
 }
 
 impl<S: DerefMut<Target = TablePane>> GridState<'_, S> {
+    /// Changing the file record or column retires a move even if selection returns.
+    pub fn set_selected(&mut self, selected: Option<(usize, usize)>) {
+        self.state.set_selected(selected);
+    }
+
+    /// Drag autoscroll changes only the viewport.
+    pub fn set_position(&mut self, position: Position) {
+        self.state.cursor.position = position;
+    }
+
     pub fn set_compact(&mut self, compact: bool) {
         if self.state.compact != compact {
             self.state.compact = compact;

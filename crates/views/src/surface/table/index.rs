@@ -1,7 +1,7 @@
 use super::{Dialect, IndexKey, Stop, TableError, TableState};
 use pell_actions::{EDITABLE_LIMIT, files::TextCheck};
 use pell_format_tabular::{End, Field, MAX_STEP_BYTES, Record, Scanner, fields};
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 
 /// One offset per complete record. The borrowed input is the source of truth
 /// for both the scanner and the decoder, including on a stopped table.
@@ -107,6 +107,43 @@ impl TableIndex<'_> {
 
     pub fn state(&self) -> TableState {
         self.offsets.state
+    }
+
+    /// Absolute raw bytes including quotes. An empty field can have a zero-length
+    /// range. Missing cells and coordinates outside the index have no range.
+    pub fn field_range(
+        &self,
+        file_record: usize,
+        column: usize,
+    ) -> Result<Option<Range<u64>>, TableError> {
+        if file_record >= self.records() || column >= self.columns() {
+            return Ok(None);
+        }
+        let mut fields = Vec::new();
+        self.record(file_record, &mut fields)?;
+        Ok(fields.get(column).map(|field| field.range.clone()))
+    }
+
+    /// File record, column and raw range containing this source byte.
+    /// Separators, empty ranges and bytes outside complete records never match.
+    pub fn field_at(&self, offset: u64) -> Result<Option<(usize, usize, Range<u64>)>, TableError> {
+        if offset >= self.offsets.scanned as u64 {
+            return Ok(None);
+        }
+        let after = self
+            .offsets
+            .starts
+            .partition_point(|&start| u64::from(start) <= offset);
+        let Some(file_record) = after.checked_sub(1) else {
+            return Ok(None);
+        };
+        let mut fields = Vec::new();
+        self.record(file_record, &mut fields)?;
+        Ok(fields
+            .into_iter()
+            .enumerate()
+            .find(|(_, field)| field.range.contains(&offset))
+            .map(|(column, field)| (file_record, column, field.range)))
     }
 
     pub(super) fn record(

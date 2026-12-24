@@ -27,6 +27,7 @@ pub use clipboard::{ClipboardCommand, ClipboardReply, ClipboardRequest};
 pub use close::{CloseAnswer, CloseRequest};
 pub use document_facts::FactGroup;
 use editor::Editor;
+pub use editor::{TableMove, TableMoveReply, TableMoveWork};
 pub use file_facts::{FileFact, FileFacts};
 pub use gallery::Gallery;
 pub use gallery::appearance as gallery_appearance;

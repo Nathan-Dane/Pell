@@ -171,9 +171,58 @@ pub(crate) fn scrolling_renderer(grid: &GridState<'_, impl Deref<Target = TableP
             geometry: frame,
             position: grid.position,
             row_height,
-            pins: (0, 0),
         }),
+        pins: (0, 0),
     }
+}
+
+#[test]
+fn passive_resize_updates_pins_without_restoring_hit_targets() {
+    let mut grid = pell_views::presentation::gallery_table::small();
+    grid.set_requested_pins(2);
+    let key = grid.surface_key();
+    let mut renderer = scrolling_renderer(&grid);
+    let mut motion = Motion::default();
+    let mut draw = |renderer: &mut Renderer, width, passive| {
+        let area = Area {
+            width,
+            height: 280.,
+            usable: Bounds {
+                left: 0.,
+                top: 0.,
+                right: width,
+                bottom: 230.,
+            },
+            motion: &mut motion,
+            passive,
+            movable: true,
+        };
+        renderer.draw(
+            &mut grid,
+            area,
+            false,
+            false,
+            Palette::new(Default::default()),
+            1.,
+        )
+    };
+    for (width, passive, pins) in [
+        (400., false, 2),
+        (400., true, 2),
+        (300., true, 1),
+        (240., true, 0),
+        (400., true, 2),
+        (400., false, 2),
+    ] {
+        let (_, animate) = draw(&mut renderer, width, passive).expect("paint rows");
+        assert_eq!(renderer.pins(), (pins, pins));
+        assert_eq!(renderer.painted(key), !passive);
+        assert!(!animate);
+    }
+    renderer.widths = None;
+    assert!(draw(&mut renderer, 400., false).is_none());
+    assert_eq!(renderer.pins(), (0, 0));
+    assert!(!renderer.painted(key));
 }
 
 #[test]
@@ -312,8 +361,8 @@ fn selection_uses_projected_rows_and_reveals_cells_across_pins() {
             geometry: frame,
             position: grid.position,
             row_height: 32.,
-            pins: (1, 1),
         }),
+        pins: (1, 1),
     };
     assert!(!renderer.pick(&mut grid, key, 10., 40.));
     assert!(renderer.pick(&mut grid, key, 60., 40.));

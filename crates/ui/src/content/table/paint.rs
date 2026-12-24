@@ -334,16 +334,32 @@ fn row(
     let rule = |span| rect(span, height - 1.0..height);
     let color = rgb(p.line).opacity(if index.is_none() { 1. } else { 0.55 });
     if let Some(fade) = layout.fade() {
-        line = line.child(rule(left..fade.start).bg(color));
-        line = line.child(rule(fade.clone()).bg(linear_gradient(
+        let [fixed, ramp, moving] = rule_spans(left..right, fade, selection.scale);
+        line = line.child(rule(fixed).bg(color));
+        line = line.child(rule(ramp).bg(linear_gradient(
             90.,
             linear_color_stop(color.opacity(0.), 0.),
             linear_color_stop(color, 1.),
         )));
-        line.child(rule(fade.end..right).bg(color))
+        line.child(rule(moving).bg(color))
     } else {
         line.child(rule(left..right).bg(color))
     }
+}
+
+// GPUI rounds positions and widths independently, with half pixels toward zero.
+fn snap(x: f32, scale: f32) -> f32 {
+    ((x.abs() * scale - 0.5).ceil() / scale).copysign(x)
+}
+
+fn rule_spans(rule: Range<f32>, fade: Range<f32>, scale: f32) -> [Range<f32>; 3] {
+    let start = snap(fade.start, scale);
+    let end = snap(fade.end, scale);
+    [
+        snap(rule.start, scale)..start,
+        start..end,
+        end..snap(rule.end, scale),
+    ]
 }
 
 // Fade only the visible ink, never the window behind it. Keep one accessible
@@ -355,8 +371,10 @@ fn fade_parts(
 ) -> impl Iterator<Item = (Range<f32>, f32)> {
     let width = fade.end - fade.start;
     const STEPS: usize = 7;
-    let edge =
-        move |i: usize| ((fade.start + width * i as f32 / STEPS as f32) * scale).round() / scale;
+    let edge = move |i: usize| snap(fade.start + width * i as f32 / STEPS as f32, scale);
+    // The cell is positioned relative to the moving band.
+    let origin = edge(0) + snap(cell.start - fade.start, scale);
+    let cell = origin..origin + snap(cell.end - cell.start, scale);
     (0..=STEPS).filter_map(move |i| {
         let start = edge(i).max(cell.start);
         let end = if i == STEPS {
@@ -409,7 +427,7 @@ fn face(cell: Div, value: &Cell, p: Palette, zoom: f32, height: f32) -> Div {
 
 #[test]
 fn scrolling_ink_fades_from_the_pin_without_overlapping_clips() {
-    for scale in [1., 1.25, 1.5, 2.] {
+    for (scale, origin_px) in [(1., 129.), (1.25, 161.), (1.5, 194.), (2., 258.)] {
         let parts = fade_parts(129.0..229., 154.0..168., scale).collect::<Vec<_>>();
         let (first, opacity) = &parts[0];
         assert!((first.start - 25.).abs() <= 0.5 / scale);
@@ -418,7 +436,10 @@ fn scrolling_ink_fades_from_the_pin_without_overlapping_clips() {
             assert_eq!(pair[0].0.end, pair[1].0.start);
             assert!(pair[0].1 < pair[1].1);
         }
-        assert_eq!(parts.last(), Some(&(39.0..100., 1.)));
+        let (solid, opacity) = parts.last().expect("visible");
+        assert_eq!(origin_px + (solid.start * scale).round(), 168. * scale);
+        assert_eq!((solid.end * scale).round(), 100. * scale);
+        assert_eq!(*opacity, 1.);
 
         // A cell boundary inside the fade must not restart the ramp.
         let (part, opacity) = fade_parts(161.0..229., 154.0..168., scale)
@@ -427,4 +448,22 @@ fn scrolling_ink_fades_from_the_pin_without_overlapping_clips() {
         assert_eq!(part.start, 0.);
         assert!((0.5..0.6).contains(&opacity));
     }
+}
+
+#[test]
+fn unpinned_rule_and_ink_meet_at_the_same_device_pixel() {
+    let scale = 1.25;
+    let fade = 54.0..68.;
+    let [fixed, ramp, moving] = rule_spans(54.0..400., fade.clone(), scale);
+    assert_eq!(fixed.start, fixed.end);
+    assert_eq!(ramp.start * scale, 67.);
+    let width = ((ramp.end - ramp.start) * scale).round();
+    assert_eq!(width, 18.);
+    assert_eq!(ramp.start * scale + width, moving.start * scale);
+    assert_eq!(moving.start * scale, 85.);
+
+    // The band starts at pixel 67 and the cell sits 12 pixels to its left.
+    let (solid, opacity) = fade_parts(44.0..144., fade, scale).last().expect("visible");
+    assert_eq!(opacity, 1.);
+    assert_eq!(67. - 12. + solid.start * scale, 85.);
 }

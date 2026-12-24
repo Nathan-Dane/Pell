@@ -252,3 +252,13 @@ fn grip_drag_and_keyboard_share_fitted_slots_without_edge_scroll() {
         9
     );
 }
+
+#[test]
+fn refining_fit_does_not_change_scrolling_or_force_a_fit() {
+    let mut table = Automatic::new(&[100., 100.], Some(10)).expect("sample");
+    assert!(table.may_fit(VIEW, OPEN, 1.));
+    table.refine_fit(&[1200., 100.]).expect("refined");
+    let layout = table.layout(VIEW, Scroll::default(), OPEN, 1.);
+    assert!(!layout.is_fitted());
+    assert_eq!(layout.column(0), Some(54.0..154.0));
+}

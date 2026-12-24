@@ -1,9 +1,10 @@
 //! Only the window session edits bytes. Callbacks carry the painted selection
 //! and checked actions, never a borrowed pane or a newly resolved Undo.
 use super::*;
+use crate::content::table::{IndexKey, Widths, motion::Landing, same_pane};
 use pell_views::{
     presentation::{Intent, Rejection, TableMoveReply, TableMoveWork},
-    surface::table::{Accepted, TableWork},
+    surface::table::Accepted,
 };
 
 #[derive(Clone, Copy)]
@@ -131,81 +132,64 @@ impl MoveGuard {
     }
 }
 
-// One attempt per visible binding. Only a slot release or mounting a
-// waiting tab retries Busy. A failed result stays terminal for that key.
 #[derive(Default)]
 pub(crate) struct Rebuild {
-    requested: Option<SurfaceKey>,
-    waiting: bool,
-    failed: bool,
+    failed: Option<SurfaceKey>,
+    retry: Option<gpui::Task<()>>,
+    reveal: bool,
     from_source: bool,
+    widths: Option<Box<Widths>>,
+    landing: Option<(IndexKey, Landing)>,
 }
 
 impl Rebuild {
-    // This state travels with the tab. A tab switch alone is not a request
-    // to scroll back to the selection, even if Source originally mapped it.
-    fn outside_table(sessions: &WindowSessions) -> Self {
-        let from_source = matches!(sessions.active(), Some(Screen::Example(p))
-            if p.shown().is_some_and(|shown| shown.offered.contains(&pell_views::surface::Display::Table)));
-        Self {
-            from_source,
-            ..Self::default()
+    pub(crate) fn unmount(&mut self, scene: Option<Box<Scene>>) {
+        self.retry = None;
+        self.landing = None;
+        if let Some(scene) = scene {
+            self.widths = scene.renderer.widths.map(Box::new);
         }
+    }
+
+    fn outside_table(&mut self, sessions: &WindowSessions) {
+        self.reveal = false;
+        self.from_source = matches!(sessions.active(), Some(Screen::Example(p))
+            if p.shown().is_some_and(|shown| shown.offered.contains(&pell_views::surface::Display::Table)));
     }
 
     pub(super) fn take_reveal(&mut self, live: &mut GridState<'_, &mut TablePane>) -> bool {
-        // Several changes can share the same first active paint.
         let changed = live.take_reveal();
         let from_source = std::mem::take(&mut self.from_source);
-        self.requested.take().is_some() || changed || (from_source && live.decoded_offset.is_some())
+        std::mem::take(&mut self.reveal)
+            || changed
+            || (from_source && live.decoded_offset.is_some())
     }
 
-    pub(crate) fn remount(&mut self) {
-        if self.waiting {
-            self.requested = None;
-        }
-    }
     pub(crate) fn label(&self) -> &'static str {
-        if self.failed {
+        if self.failed.is_some() {
             pell_views::commands::UNAVAILABLE
         } else {
             pell_views::commands::LOADING
         }
     }
 
-    fn next(&mut self, sessions: &mut WindowSessions) -> Option<TableWork> {
-        let key = table_key(sessions)?;
-        if self.requested == Some(key) && !self.waiting {
-            return None;
+    // Only the active, unindexed pane reaches this path. Views enforces the
+    // 128 KiB bound and owns both capture and checked delivery.
+    fn prepare(&mut self, sessions: &mut WindowSessions, key: SurfaceKey) -> bool {
+        if self.failed == Some(key) {
+            return false;
         }
-        self.requested = Some(key);
-        let result = sessions.table_work();
-        self.waiting = matches!(result, Err(Rejection::Busy));
-        self.failed = result.is_err() && !self.waiting;
-        result.ok().flatten()
-    }
-
-    fn complete(&mut self, key: SurfaceKey, accepted: Accepted) {
-        if self.requested == Some(key) {
-            self.failed = matches!(accepted, Accepted::Failed(_));
-            if accepted == Accepted::Dropped {
-                self.requested = None;
-            }
+        self.failed = None;
+        match sessions.table_work() {
+            Ok(Some(work)) => match sessions.deliver_table(work.execute()) {
+                Accepted::Visible => self.reveal = true,
+                Accepted::Failed(_) => self.failed = Some(key),
+                Accepted::Dropped | Accepted::Hidden => return true,
+            },
+            Err(Rejection::Busy) | Ok(None) => return true,
+            Err(_) => self.failed = Some(key),
         }
-    }
-
-    #[cfg(test)]
-    fn deliver(
-        &mut self,
-        sessions: &mut WindowSessions,
-        reply: pell_views::surface::table::TableReply,
-    ) -> Option<Choices> {
-        let accepted = sessions.deliver_table(reply);
-        self.complete(self.requested.expect("attempt"), accepted);
-        if accepted != Accepted::Visible {
-            return None;
-        }
-        grid(sessions).map(|g| Choices::new(&g))
+        false
     }
 }
 
@@ -241,46 +225,56 @@ impl Host {
 
     pub(crate) fn prepare_table(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(key) = self.table_surface() else {
-            self.table = None;
-            self.rebuild = Rebuild::outside_table(&self.sessions);
+            self.rebuild.unmount(self.table.take());
+            self.rebuild.outside_table(&self.sessions);
             return;
         };
-        let live = self.sessions.active().and_then(|s| s.table(key.open));
-        let index = live.as_ref().map(|g| g.index_key());
-        if self.table.as_ref().map(|s| s.index) != index {
-            self.table = None;
-            if index.is_some() {
+        let index = |sessions: &WindowSessions| {
+            sessions
+                .active()
+                .and_then(|s| s.table(key.open))
+                .map(|g| g.index_key())
+        };
+        let mut current = index(&self.sessions);
+        if current.is_none() && self.rebuild.retry.is_none() {
+            if self.rebuild.prepare(&mut self.sessions, key) {
+                // Capture tickets and the process-wide slots can be released
+                // outside this window. Arm just one wake while it is blocked.
+                let timer = cx
+                    .background_executor()
+                    .timer(std::time::Duration::from_millis(50));
+                self.rebuild.retry = Some(cx.spawn(async move |host, cx| {
+                    timer.await;
+                    let _ = host.update(cx, |host, cx| {
+                        host.rebuild.retry = None;
+                        cx.notify();
+                    });
+                }));
+            }
+            current = index(&self.sessions);
+        }
+        if self.table.as_ref().map(|s| s.index) != current {
+            if let Some(scene) = self.table.take() {
+                self.rebuild.widths = scene.renderer.widths.map(Box::new);
+            }
+            if let Some(index) = current {
                 let files = self.table_files();
-                self.table = Scene::new(&mut self.sessions, files, window, cx).map(Box::new);
+                if let Some(mut scene) = Scene::new(&mut self.sessions, files, window, cx) {
+                    scene.renderer.widths = self
+                        .rebuild
+                        .widths
+                        .take()
+                        .filter(|w| same_pane(w.key, index))
+                        .map(|w| *w);
+                    if let Some((target, landing)) = self.rebuild.landing.take()
+                        && target == index
+                    {
+                        scene.motion.landing = Some(landing);
+                    }
+                    self.table = Some(Box::new(scene));
+                }
             }
         }
-        if index.is_none() && self.rebuild.requested != Some(key) {
-            self.pump_table(cx);
-        }
-    }
-
-    fn pump_table(&mut self, cx: &mut Context<Self>) {
-        let Some(work) = self.rebuild.next(&mut self.sessions) else {
-            return;
-        };
-        let key = self.rebuild.requested.expect("requested table");
-        let job = cx.background_spawn(async move { work.execute() });
-        cx.spawn(async move |host, cx| {
-            let reply = job.await;
-            let _ = host.update(cx, |host, cx| {
-                let accepted = host.sessions.deliver_table(reply);
-                if host.sessions.active_id() == Some(key.open) {
-                    host.rebuild.complete(key, accepted);
-                    cx.notify();
-                } else if let Some(parked) = host.tabs.parked_rebuild(key.open) {
-                    parked.complete(key, accepted);
-                }
-                if host.rebuild.waiting {
-                    host.pump_table(cx);
-                }
-            });
-        })
-        .detach();
     }
 
     pub(crate) fn cancel_table_move(&mut self, cx: &mut Context<Self>) {
@@ -353,11 +347,24 @@ impl Host {
                     if let Some(scene) = &mut host.table {
                         let moved = scene.moves.finish(&mut host.sessions, result.ok());
                         scene.motion.land(moved);
+                        if moved
+                            && let Some(landing) = scene.motion.landing.take()
+                            && let Some(key) = table_key(&host.sessions)
+                        {
+                            host.rebuild.landing = Some((
+                                IndexKey {
+                                    content: key.content,
+                                    ..scene.index
+                                },
+                                landing,
+                            ));
+                        }
                         cx.notify();
                     }
                 }
-                if host.rebuild.waiting {
-                    host.pump_table(cx);
+                // Even a retired scene's move releases a reservation.
+                if host.rebuild.retry.take().is_some() {
+                    cx.notify();
                 }
             });
         })
@@ -372,6 +379,15 @@ mod tests {
 
     // These cases reserve real work slots. Only two exist process-wide.
     static WORK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn prepare(state: &mut Rebuild, sessions: &mut WindowSessions) -> Choices {
+        let key = table_key(sessions).expect("table");
+        assert!(!state.prepare(sessions, key));
+        let mut live = grid(sessions).expect("ready in the same frame");
+        assert!(state.take_reveal(&mut live));
+        assert!(!state.take_reveal(&mut live));
+        Choices::new(&live)
+    }
 
     fn frame(sessions: &mut WindowSessions) -> Frame {
         let history = history(sessions).expect("sample");
@@ -403,7 +419,8 @@ mod tests {
         };
         let original = grid(&mut sessions).expect("grid").index_key();
         switch(&mut sessions);
-        let mut state = Rebuild::outside_table(&sessions);
+        let mut state = Rebuild::default();
+        state.outside_table(&sessions);
         let Some(Screen::Example(p)) = sessions.active_mut() else {
             panic!("source")
         };
@@ -437,7 +454,6 @@ mod tests {
         live.set_position(parked);
         sessions.add(Screen::Example(Presenter::untitled()));
         assert!(sessions.activate(open));
-        state.remount();
         let mut restored = grid(&mut sessions).expect("restored");
         assert!(restored.decoded_offset.is_some());
         assert!(!state.take_reveal(&mut restored));
@@ -472,7 +488,6 @@ mod tests {
         );
         assert_eq!(sessions.active_id(), Some(text));
         assert!(sessions.activate(open));
-        state.remount();
         let mut live = grid(&mut sessions).expect("returned");
         let cell = selected(&live).expect("selection");
         assert_eq!(cell.row, live.display_rows() - 1);
@@ -497,7 +512,6 @@ mod tests {
         live.set_position(parked);
         assert!(sessions.activate(text));
         assert!(sessions.activate(open));
-        state.remount();
         let mut restored = grid(&mut sessions).expect("restored");
         assert!(!state.take_reveal(&mut restored));
         assert_eq!(restored.position, parked);
@@ -530,8 +544,6 @@ mod tests {
         let plain = sessions.add(Screen::Example(Presenter::untitled()));
         assert!(table_key(&sessions).is_none());
         let mut rebuild = Rebuild::default();
-        assert!(rebuild.next(&mut sessions).is_none());
-        assert!(rebuild.requested.is_none());
         assert!(sessions.activate(open));
         assert!(sessions.deliver_table_move(pending).is_err());
         let live = grid(&mut sessions).expect("restored");
@@ -554,7 +566,7 @@ mod tests {
         p.replace_source(&input, "Lime").expect("edit");
         switch(p);
         assert!(!first.current(&sessions));
-        let work = rebuild.next(&mut sessions).expect("index");
+        let work = sessions.table_work().expect("available").expect("index");
         assert!(sessions.activate(plain));
         assert_eq!(sessions.deliver_table(work.execute()), Accepted::Hidden);
         assert_eq!(sessions.active_id(), Some(plain));
@@ -564,11 +576,10 @@ mod tests {
         assert!(frame(&mut sessions).activate(&mut sessions, Tool::Undo));
         assert_eq!(text(&sessions), original);
         let key = table_key(&sessions).expect("new binding");
-        let work = rebuild.next(&mut sessions).expect("new index");
-        drop(work);
-        rebuild.complete(key, Accepted::Failed(TableError::TooLarge));
+        rebuild.failed = Some(key);
         assert_eq!(rebuild.label(), pell_views::commands::UNAVAILABLE);
-        assert!(rebuild.next(&mut sessions).is_none());
+        assert!(!rebuild.prepare(&mut sessions, key));
+        assert!(grid(&mut sessions).is_none());
     }
 
     #[test]
@@ -597,29 +608,26 @@ mod tests {
         assert_eq!(text(&s), moved);
         assert!(grid(&mut s).is_none());
         let mut rebuild = Rebuild::default();
-        let reply = rebuild.next(&mut s).expect("rebuild").execute();
-        rebuild.deliver(&mut s, reply).expect("fresh choices");
+        prepare(&mut rebuild, &mut s);
         assert_eq!(grid(&mut s).expect("visible sample").selected, Some((2, 1)));
         let undo = frame(&mut s);
         let held = moves.start(undo, &mut s, false).expect("reserve move slot");
         assert!(undo.activate(&mut s, Tool::Undo));
         assert_eq!(text(&s), original);
 
-        assert!(rebuild.next(&mut s).is_none());
-        assert!(rebuild.waiting);
+        let key = table_key(&s).expect("table");
+        assert!(rebuild.prepare(&mut s, key));
         assert!(!moves.finish(&mut s, held.run(|| false).ok()));
-        let retired = rebuild.next(&mut s).expect("rebuild");
+        let retired = s.table_work().expect("available").expect("rebuild");
         s.cancel_table();
-        assert!(rebuild.deliver(&mut s, retired.execute()).is_none());
-        let reply = rebuild.next(&mut s).expect("rebuild").execute();
-        rebuild.deliver(&mut s, reply).expect("fresh choices");
-        assert!(rebuild.next(&mut s).is_none());
+        assert_eq!(s.deliver_table(retired.execute()), Accepted::Dropped);
+        prepare(&mut rebuild, &mut s);
+        assert!(s.table_work().expect("ready").is_none());
         let redo = frame(&mut s);
         assert!(redo.activate(&mut s, Tool::Redo));
         assert_eq!(text(&s), moved);
 
-        let reply = rebuild.next(&mut s).expect("rebuild").execute();
-        let mut choices = rebuild.deliver(&mut s, reply).expect("fresh choices");
+        let mut choices = prepare(&mut rebuild, &mut s);
         assert!(!undo.activate(&mut s, Tool::Undo));
         assert!(!redo.activate(&mut s, Tool::Redo));
         let mut live = grid(&mut s).expect("visible sample");
@@ -646,8 +654,7 @@ mod tests {
         let stale = work.run(|| false).expect("sort reply");
         assert!(frame(&mut s).activate(&mut s, Tool::Undo));
 
-        let reply = rebuild.next(&mut s).expect("rebuild").execute();
-        let fresh = rebuild.deliver(&mut s, reply).expect("fresh choices");
+        let fresh = prepare(&mut rebuild, &mut s);
         assert!(fresh.contains.is_empty() && fresh.direction.is_none());
         let mut live = grid(&mut s).expect("rebuilt");
         assert!(live.accept_order(stale).is_err());
@@ -662,6 +669,78 @@ mod tests {
             .expect("later move");
         assert!(moves.finish(&mut s, later.run(|| false).ok()));
         assert_eq!(text(&s), moved);
+    }
+
+    #[test]
+    fn move_undo_tab_return_and_source_edit_match_fresh_sizing() {
+        use crate::content::table::tests::check_widths;
+        use pell_views::presentation::Presenter;
+        let _slot = WORK.lock().expect("table work");
+        let mut s = sample(TablePreset::default());
+        let open = s.active_id().expect("sample");
+        let mut rebuild = Rebuild::default();
+        let (mut widths, cold) = check_widths(None, &grid(&mut s).expect("sample"));
+        assert!(cold > 0);
+        s.add(Screen::Example(Presenter::untitled()));
+        assert!(s.activate(open));
+        let mut calls;
+        (widths, calls) = check_widths(Some(widths), &grid(&mut s).expect("returned"));
+        assert_eq!(calls, 0);
+        for row in [1, 0] {
+            grid(&mut s).expect("sample").set_selected(Some((row, 0)));
+            let painted = frame(&mut s);
+            let work = painted.start(&mut s, true).expect("move");
+            assert_eq!(
+                s.deliver_table_move(work.run(|| false).expect("plan")),
+                Ok(true)
+            );
+            prepare(&mut rebuild, &mut s);
+            assert!(!painted.current(&s));
+            (widths, calls) = check_widths(Some(widths), &grid(&mut s).expect("moved"));
+            assert_eq!(calls > 0, row == 0);
+            assert!(frame(&mut s).activate(&mut s, Tool::Undo));
+            prepare(&mut rebuild, &mut s);
+            (widths, calls) = check_widths(Some(widths), &grid(&mut s).expect("undo"));
+            assert_eq!(calls > 0, row == 0);
+        }
+        grid(&mut s).expect("sample").set_selected(Some((1, 0)));
+        let Some(Screen::Example(p)) = s.active_mut() else {
+            panic!("editor")
+        };
+        let switch = |p: &mut Presenter| {
+            let item = p.present().view_destination().expect("switch");
+            p.activate(item.activation.expect("enabled"));
+        };
+        switch(p);
+        let input = p.source_input().expect("selected field");
+        p.replace_source(&input, "A longer plant").expect("edit");
+        switch(p);
+        prepare(&mut rebuild, &mut s);
+        let (_, calls) = check_widths(Some(widths), &grid(&mut s).expect("edited"));
+        assert_eq!(calls, 4);
+    }
+
+    #[test]
+    fn busy_retries_after_another_window_releases_a_slot() {
+        let _slot = WORK.lock().expect("table work");
+        let mut s = sample(TablePreset::default());
+        let work = frame(&mut s).start(&mut s, true).expect("move");
+        assert_eq!(
+            s.deliver_table_move(work.run(|| false).expect("plan")),
+            Ok(true)
+        );
+        let reserve = || {
+            let mut other = sample(TablePreset::default());
+            frame(&mut other).start(&mut other, true).expect("reserved")
+        };
+        let first = reserve();
+        let _second = reserve();
+        let mut state = Rebuild::default();
+        let key = table_key(&s).expect("table");
+        assert!(state.prepare(&mut s, key));
+        assert_eq!(state.label(), pell_views::commands::LOADING);
+        drop(first);
+        prepare(&mut state, &mut s);
     }
 
     #[test]
@@ -748,8 +827,7 @@ mod tests {
         assert_eq!(s.deliver_table_move(reply), Ok(true));
         let moved = text(&s);
         let mut rebuild = Rebuild::default();
-        let reply = rebuild.next(&mut s).expect("rebuild").execute();
-        rebuild.deliver(&mut s, reply).expect("visible");
+        prepare(&mut rebuild, &mut s);
         assert_eq!(shared(&mut s), expected(true, false));
         let painted = frame(&mut s);
         for command in [Tool::Save, Tool::SaveAs] {
@@ -759,8 +837,7 @@ mod tests {
         assert!(painted.activate(&mut s, Tool::Undo));
         assert_eq!(text(&s), original);
 
-        let reply = rebuild.next(&mut s).expect("rebuild").execute();
-        rebuild.deliver(&mut s, reply).expect("visible");
+        prepare(&mut rebuild, &mut s);
         assert_eq!(shared(&mut s), expected(false, true));
     }
 
@@ -861,13 +938,11 @@ mod tests {
                 original.replace("Basil,Clay,8\nMint,Stone,3", "Mint,Stone,3\nBasil,Clay,8")
             );
             let mut rebuild = Rebuild::default();
-            let reply = rebuild.next(&mut s).expect("rebuild").execute();
-            rebuild.deliver(&mut s, reply).expect("visible");
+            prepare(&mut rebuild, &mut s);
             assert!(frame(&mut s).activate(&mut s, Tool::Undo));
             assert_eq!(text(&s), original);
 
-            let reply = rebuild.next(&mut s).expect("rebuild").execute();
-            rebuild.deliver(&mut s, reply).expect("visible");
+            prepare(&mut rebuild, &mut s);
             assert!(frame(&mut s).undo.is_none());
         }
     }

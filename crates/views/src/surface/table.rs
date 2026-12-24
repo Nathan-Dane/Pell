@@ -17,6 +17,9 @@ use std::ops::{Deref, DerefMut, Range};
 #[cfg(test)]
 pub(crate) static TABLE_JOB_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+// Desktop executes checked rebuilds inline only within this measured bound.
+const _: () = assert!(pell_actions::EDITABLE_LIMIT <= 128 * 1024);
+
 pub const MAX_CELLS: usize = 4096;
 pub const MAX_CELL_BYTES: usize = 256;
 
@@ -302,12 +305,12 @@ impl<'a, S: Deref<Target = TablePane>> GridState<'a, S> {
         )
     }
 
-    /// The kit measures this once, before scrolling. Always include all
+    /// Sample file order independently of the current projection. Include all
     /// columns, reducing the sample for wide records to fit one window.
     pub fn width_sample(&self, key: SurfaceKey) -> Result<Window, TableError> {
         let columns = self.index.columns();
         let rows = 128.min(MAX_CELLS / columns.max(1));
-        self.visible(key, 0..rows, 0..columns)
+        self.window(key, 0..rows, 0..columns, false)
     }
 
     pub fn header(&self) -> bool {
@@ -331,6 +334,16 @@ impl<'a, S: Deref<Target = TablePane>> GridState<'a, S> {
         rows: Range<usize>,
         columns: Range<usize>,
     ) -> Result<Window, TableError> {
+        self.window(key, rows, columns, true)
+    }
+
+    fn window(
+        &self,
+        key: SurfaceKey,
+        rows: Range<usize>,
+        columns: Range<usize>,
+        projected: bool,
+    ) -> Result<Window, TableError> {
         if key != self.surface
             || key.display != Display::Table
             || key.open != self.index.key.open
@@ -338,7 +351,12 @@ impl<'a, S: Deref<Target = TablePane>> GridState<'a, S> {
         {
             return Err(TableError::Stale);
         }
-        let mut records = intersect(rows, self.display_rows(), MAX_CELLS);
+        let count = if projected {
+            self.display_rows()
+        } else {
+            self.index.records()
+        };
+        let mut records = intersect(rows, count, MAX_CELLS);
         let columns = intersect(
             columns,
             self.index.columns(),
@@ -365,16 +383,16 @@ impl<'a, S: Deref<Target = TablePane>> GridState<'a, S> {
         // Cells and labels each decode at most 128 KiB of input. With up to
         // 4096 cells and numbered fallbacks the window stays below 4 MiB.
         let mut cells = Vec::with_capacity(records.len() * columns.len());
-        let mut file_records = self
-            .state
-            .projection
-            .as_ref()
-            .map(|_| Vec::with_capacity(records.len()));
+        let mut file_records = (projected && self.state.projection.is_some())
+            .then(|| Vec::with_capacity(records.len()));
         for row in records.clone() {
-            let record = self.file_record(row).expect("intersected display range");
-            if let Some(ids) = &mut file_records {
+            let record = if let Some(ids) = &mut file_records {
+                let record = self.file_record(row).expect("intersected display range");
                 ids.push(record);
-            }
+                record
+            } else {
+                row
+            };
             let (body, at) = self.index.record(record, &mut fields)?;
             for column in columns.clone() {
                 cells.push(Cell::decode(body, at, fields.get(column), dialect)?);

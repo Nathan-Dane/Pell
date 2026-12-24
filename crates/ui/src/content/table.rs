@@ -22,6 +22,7 @@ use pell_views::surface::{
         Window as Cells,
     },
 };
+use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, LazyLock};
 
@@ -47,6 +48,8 @@ struct Widths {
     key: IndexKey,
     font: Font,
     columns: Automatic,
+    previews: Previews,
+    refined: bool,
 }
 
 pub(crate) struct Area<'a> {
@@ -65,6 +68,25 @@ struct Frame {
 }
 
 impl Frame {
+    fn new(
+        grid: &GridState<'_, impl Deref<Target = TablePane>>,
+        area: &Area<'_>,
+        scale: f32,
+    ) -> Self {
+        Self {
+            view: Viewport {
+                width: area.width,
+                height: area.height,
+                records: grid.display_rows(),
+                compact: grid.compact(),
+                header: grid.header() && grid.display_rows() > 0,
+                pins: grid.requested_pins(),
+            },
+            scale,
+            usable: area.usable,
+        }
+    }
+
     fn layout<'a>(&self, columns: &'a Automatic, scroll: Scroll) -> Layout<'a> {
         columns.layout(self.view, scroll, self.usable, self.scale)
     }
@@ -77,7 +99,7 @@ fn complete_records(
     let count = grid.index().records();
     (sample.key == grid.surface_key()
         && grid.index().state() == TableState::Complete
-        && grid.order().is_none_or(|order| order.filter.is_none())
+        && (0..count).all(|row| sample.file_record(row) == Some(row))
         && sample.records == (0..count)
         && sample.columns == (0..grid.index().columns())
         && sample.cells.len() == count * sample.columns.len()
@@ -88,7 +110,7 @@ fn complete_records(
 const TURN: &str = "↵";
 const TURN_GAP: f32 = 7.;
 
-fn preview_width(cell: &Cell, measure: impl Fn(&str) -> f32) -> f32 {
+fn preview_width(cell: &Cell, mut measure: impl FnMut(&str) -> f32) -> f32 {
     let width = measure(cell.preview());
     if cell.kind == CellKind::Multiline {
         width + TURN_GAP + measure(TURN)
@@ -97,56 +119,115 @@ fn preview_width(cell: &Cell, measure: impl Fn(&str) -> f32) -> f32 {
     }
 }
 
+const SIZES: [f32; 4] = [13., 11.7, 16., 19.5];
+
+#[derive(Default)]
+struct Measured {
+    raw: [Option<f32>; 4],
+    used: bool,
+}
+
+// Separate regular and semibold runs. Only retain text in the current
+// sample, including the return marker when a multiline field needs it.
+#[derive(Default)]
+struct Previews([HashMap<String, Measured>; 2]);
+
+impl Previews {
+    fn maxima(
+        &mut self,
+        sample: &Cells,
+        refined: bool,
+        shape: &mut impl FnMut(&str, bool, f32) -> f32,
+    ) -> Vec<f32> {
+        let mut widths = vec![48_f32; sample.columns.len()];
+        for (row, cells) in sample.cells.chunks(widths.len().max(1)).enumerate() {
+            let bold = row == 0;
+            let runs = &mut self.0[usize::from(bold)];
+            for (width, cell) in widths.iter_mut().zip(cells) {
+                if cell.value.is_empty() {
+                    continue;
+                }
+                let sizes = if refined { SIZES.len() } else { 1 };
+                for (i, &size) in SIZES[..sizes].iter().enumerate() {
+                    let measured = preview_width(cell, |text| {
+                        if text.is_empty() {
+                            return 0.;
+                        }
+                        let run = match runs.get_mut(text) {
+                            Some(run) => run,
+                            None => runs.entry(text.to_owned()).or_default(),
+                        };
+                        run.used = true;
+                        let raw = run.raw[i].get_or_insert_with(|| shape(text, bold, size));
+                        *raw * 13. / size
+                    });
+                    *width = width.max(measured.ceil() + 26.);
+                }
+            }
+        }
+        for runs in &mut self.0 {
+            runs.retain(|_, run| std::mem::take(&mut run.used));
+        }
+        widths
+    }
+}
+
+fn same_pane(a: IndexKey, b: IndexKey) -> bool {
+    a.open == b.open && a.pane == b.pane && a.dialect == b.dialect
+}
+
 impl Widths {
     fn matches(&self, grid: &GridState<'_, impl Deref<Target = TablePane>>, font: &Font) -> bool {
         self.key == grid.index_key() && &self.font == font
     }
 
-    fn measure(
+    fn prepare(
+        previous: Option<Self>,
         grid: &GridState<'_, impl Deref<Target = TablePane>>,
-        window: &Window,
-        font: Font,
+        font: &Font,
+        frame: &Frame,
+        mut shape: impl FnMut(&str, bool, f32) -> f32,
     ) -> Result<Self, TableError> {
         let key = grid.index_key();
-        let sample = grid.width_sample(grid.surface_key())?;
-        let records = complete_records(grid, &sample);
-        let mut widths = vec![48_f32; grid.index().columns()];
-        let sizes: &[f32] = if records.is_some_and(|n| n <= 64) {
-            &[11.7, 13., 16., 19.5]
-        } else {
-            &[13.]
-        };
-        for row in sample.records.clone() {
-            for column in sample.columns.clone() {
-                let cell = sample.cell(row, column).ok_or(TableError::Incomplete)?;
-                if cell.value.is_empty() {
-                    continue;
-                }
-                for &size in sizes {
-                    let width = preview_width(cell, |text| {
-                        if text.is_empty() {
-                            return 0.;
-                        }
-                        let mut run = window.text_style().to_run(text.len());
-                        run.font = font.clone();
-                        // Reserve the first record at header weight in either mode.
-                        if sample.file_record(row) == Some(0) {
-                            run.font.weight = FontWeight::SEMIBOLD;
-                        }
-                        let line = window.text_system().shape_line(
-                            text.to_owned().into(),
-                            px(size),
-                            &[run],
-                            None,
-                        );
-                        line.width.as_f32() * 13. / size
-                    });
-                    widths[column] = widths[column].max(width.ceil() + 26.);
+        let mut sample = None;
+        let mut widths = match previous {
+            Some(w) if w.matches(grid, font) => w,
+            old => {
+                let mut previews = old
+                    .filter(|w| same_pane(w.key, key) && &w.font == font)
+                    .map(|w| w.previews)
+                    .unwrap_or_default();
+                let cells = grid.width_sample(grid.surface_key())?;
+                let records = complete_records(grid, &cells);
+                let regular = previews.maxima(&cells, false, &mut shape);
+                let columns = Automatic::new(&regular, records).ok_or(TableError::Incomplete)?;
+                sample = Some(cells);
+                Self {
+                    key,
+                    font: font.clone(),
+                    columns,
+                    previews,
+                    refined: false,
                 }
             }
+        };
+        if !widths.refined
+            && widths
+                .columns
+                .may_fit(frame.view, frame.usable, frame.scale)
+        {
+            let cells = match sample {
+                Some(cells) => cells,
+                None => grid.width_sample(grid.surface_key())?,
+            };
+            let full = widths.previews.maxima(&cells, true, &mut shape);
+            widths
+                .columns
+                .refine_fit(&full)
+                .ok_or(TableError::Incomplete)?;
+            widths.refined = true;
         }
-        let columns = Automatic::new(&widths, records).ok_or(TableError::Incomplete)?;
-        Ok(Self { key, font, columns })
+        Ok(widths)
     }
 }
 
@@ -332,12 +413,27 @@ impl Renderer {
             .w(px(area.width))
             .h(px(area.height))
             .font(font.clone());
-        if self.widths.as_ref().is_none_or(|w| !w.matches(grid, &font)) {
-            self.widths = Widths::measure(grid, window, font).ok();
-        }
-        let Some((rows, animate)) =
-            self.draw(grid, area, reveal, focused, p, window.scale_factor())
-        else {
+        let frame = Frame::new(grid, &area, window.scale_factor());
+        self.widths = Widths::prepare(
+            self.widths.take(),
+            grid,
+            &font,
+            &frame,
+            |text, bold, size| {
+                let mut run = window.text_style().to_run(text.len());
+                run.font = font.clone();
+                if bold {
+                    run.font.weight = FontWeight::SEMIBOLD;
+                }
+                window
+                    .text_system()
+                    .shape_line(text.to_owned().into(), px(size), &[run], None)
+                    .width
+                    .as_f32()
+            },
+        )
+        .ok();
+        let Some((rows, animate)) = self.draw(grid, area, reveal, focused, p, frame) else {
             return root;
         };
         root.child(rows).when(animate, |table| {
@@ -359,31 +455,17 @@ impl Renderer {
         reveal: bool,
         focused: bool,
         p: Palette,
-        scale: f32,
+        frame: Frame,
     ) -> Option<(Div, bool)> {
         let Area {
-            width,
-            height,
-            usable,
             motion,
             passive,
             movable,
+            ..
         } = area;
         self.frame = None;
         self.pins = (0, 0);
         let widths = self.widths.as_ref()?;
-        let frame = Frame {
-            view: Viewport {
-                width,
-                height,
-                records: grid.display_rows(),
-                compact: grid.compact(),
-                header: grid.header() && grid.display_rows() > 0,
-                pins: grid.requested_pins(),
-            },
-            scale,
-            usable,
-        };
         let mut layout = frame.layout(&widths.columns, current(grid));
         if reveal && let Some(scroll) = selected(grid).and_then(|cell| layout.reveal(cell)) {
             layout = frame.layout(&widths.columns, scroll);

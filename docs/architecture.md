@@ -905,11 +905,21 @@ status layout. The trailing header and More use the same editable view
 destination. All actions uses the enabled table tools from Views. Inspection
 can change presentation but cannot move records or save the held file.
 
-The window delivers index replies even after a tab switch. Each tab keeps its
-rebuild request with its native viewport. A busy rebuild waits for worker
-completion or remount, and a failed binding stays idle. Grid selection,
-scroll and accepted order belong to the pane. Native controls reconstruct
-their draft from that order on mount and discard it when the index changes.
+Before painting an unindexed active table, Desktop runs the checked Views
+rebuild inline within the 128 KiB editing limit. Sort, filter and row move
+planning stay on workers. A move completion wakes a blocked rebuild even
+after its scene retires. One delayed retry also covers capture reservations
+and slots released in other windows. A failure stops retries for that binding.
+The first active paint consumes any pending selection reveal.
+
+Selection, scroll and accepted order belong to the pane. A new index gets
+fresh controls and drafts. Only matching drop motion and the tab’s measured
+widths can carry over. Views decodes the first 128 file records within the
+4096-cell window, independently of display order. UI reuses measured previews
+by font, weight and size and recomputes column maxima for each new index.
+Record zero always reserves heading weight. Scrolling uses 13-point widths.
+When a complete, unclipped sample could fit, UI measures the other three
+sizes before paint. Design fits using all four and the unfiltered row count.
 
 The gallery opens one pathless sample in those sessions. It owns the presets,
 caption layout and disabled file commands. Moving rows changes the sample

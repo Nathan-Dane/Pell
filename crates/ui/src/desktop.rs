@@ -122,13 +122,6 @@ impl Tabs {
         }
     }
 
-    pub(super) fn parked_rebuild(
-        &mut self,
-        id: OpenId,
-    ) -> Option<&mut crate::content::table::Rebuild> {
-        Some(&mut self.parked.get_mut(&id)?.rebuild)
-    }
-
     fn unpark(&mut self, id: OpenId) -> NativeState {
         self.parked
             .remove(&id)
@@ -252,9 +245,8 @@ impl Host {
 
     /// Mount a tab's native state and return the state it displaced.
     fn exchange(&mut self, mut native: NativeState) -> NativeState {
+        self.rebuild.unmount(self.table.take());
         std::mem::swap(&mut self.rebuild, &mut native.rebuild);
-        self.table = None;
-        self.rebuild.remount();
         native.exchange(
             &mut self.scroll,
             &mut self.tabs.byte_metrics,

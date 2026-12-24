@@ -54,6 +54,17 @@ impl Automatic {
         Some(Self { regular, complete })
     }
 
+    /// Replace the lower-bound widths for fitting only. Scrolling always
+    /// uses the original unzoomed measurement.
+    pub fn refine_fit(&mut self, widths: &[f32]) -> Option<()> {
+        let (_, columns) = self.complete.as_mut()?;
+        if widths.len() + 1 != columns.edges.len() {
+            return None;
+        }
+        *columns = Columns::measure(widths.iter().map(|&w| w.max(48.)), 1.)?;
+        Some(())
+    }
+
     /// Viewport records are projected. If either axis cannot fit, use
     /// the entire viewport and the regular scrolling clearances.
     pub fn layout(&self, view: Viewport, scroll: Scroll, usable: Bounds, scale: f32) -> Layout<'_> {
@@ -61,7 +72,13 @@ impl Automatic {
             .unwrap_or_else(|| self.regular.layout(view, scroll))
     }
 
-    fn fitted(&self, view: Viewport, pane: Bounds, scale: f32) -> Option<Layout<'_>> {
+    /// Test the lower bound before measuring at additional sizes. Pixel
+    /// rounding is only decisive once the final widths are known.
+    pub fn may_fit(&self, view: Viewport, pane: Bounds, scale: f32) -> bool {
+        self.fit_zoom(view, pane, scale).is_some()
+    }
+
+    fn fit_zoom(&self, view: Viewport, pane: Bounds, scale: f32) -> Option<f32> {
         let &(records, ref columns) = self.complete.as_ref()?;
         if view.records > records
             || !(scale.is_finite()
@@ -88,9 +105,16 @@ impl Automatic {
         if view.compact && zoom < MIN_ZOOM {
             zoom = across.min(down(24.)).min(MIN_ZOOM);
         }
-        if zoom < MIN_ZOOM {
-            return None;
-        }
+        (zoom >= MIN_ZOOM).then_some(zoom)
+    }
+
+    fn fitted(&self, view: Viewport, pane: Bounds, scale: f32) -> Option<Layout<'_>> {
+        let zoom = self.fit_zoom(view, pane, scale)?;
+        let &(records, ref columns) = self.complete.as_ref()?;
+        let width = pane.right - pane.left;
+        let height = pane.bottom - pane.top;
+        let cells = *columns.edges.last()?;
+        let least = GUTTER - SIDE + cells as f32;
 
         let snap = |v: f32| (v * scale).round() / scale;
         let row_height = snap(if view.compact { 24. } else { 32. } * zoom);

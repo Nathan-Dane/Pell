@@ -1,4 +1,5 @@
 //! Portable source panes and presentations of controlled samples. No general Markdown parsing.
+pub mod commands;
 mod en;
 pub mod file_type;
 pub use pell_actions::{CloseStep, Workspace};

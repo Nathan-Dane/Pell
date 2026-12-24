@@ -312,7 +312,9 @@ fn returning_to_the_same_settings_rejects_late_and_foreign_orders() {
         .expect("first")
         .accept_order(current.run(|| false).expect("reply"))
         .expect("current");
-    assert!(b.table(id).expect("second").order().is_none());
+    let other = b.table(id).expect("second");
+    assert!(other.order().is_none());
+    assert!(!other.order_pending() && !other.moves_locked());
 }
 
 #[test]
@@ -323,4 +325,57 @@ fn stopped_tables_lock_moves_without_an_order() {
     )
     .expect("partial");
     assert!(grid.moves_locked());
+}
+
+#[test]
+fn abandoned_orders_release_only_their_own_move_lock() {
+    let (Screen::Example(mut p), _) = opened() else {
+        panic!("editor")
+    };
+    let id = OpenId::new();
+    let start = |p: &mut Presenter| {
+        p.table_mut(id)
+            .expect("grid")
+            .start_order(sorted())
+            .expect("sort")
+    };
+    let check = |p: &Presenter, pending, locked| {
+        let grid = p.table(id).expect("redraw");
+        assert_eq!(grid.order_pending(), pending);
+        assert_eq!(grid.moves_locked(), locked);
+    };
+
+    let work = start(&mut p);
+    check(&p, true, true);
+    drop(work);
+    check(&p, false, false);
+
+    let reply = start(&mut p).run(|| false).expect("reply");
+    check(&p, true, true);
+    drop(reply);
+    check(&p, false, false);
+
+    assert!(matches!(start(&mut p).run(|| true), Err(TableError::Stale)));
+    check(&p, false, false);
+
+    let old = start(&mut p);
+    let current = start(&mut p);
+    assert!(matches!(old.run(|| false), Err(TableError::Stale)));
+    check(&p, true, true);
+    let reply = current.run(|| false).expect("current reply");
+    p.table_mut(id)
+        .expect("grid")
+        .accept_order(reply)
+        .expect("current");
+    check(&p, false, true);
+
+    let clear = p
+        .table_mut(id)
+        .expect("grid")
+        .start_order(Order::default())
+        .expect("clear");
+    check(&p, true, true);
+    drop(clear);
+    check(&p, false, true);
+    assert_eq!(p.table(id).expect("redraw").order(), Some(&sorted()));
 }

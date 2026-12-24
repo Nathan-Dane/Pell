@@ -97,7 +97,9 @@ impl<S: DerefMut<Target = TablePane>> GridState<'_, S> {
         Ok(())
     }
 
-    /// Retire the current request without clearing the displayed order.
+    /// Immediately retire the current request without clearing the displayed order.
+    /// For asynchronous cancellation, drop the work or reply instead so a newer
+    /// request cannot be retired by an older callback.
     pub fn cancel_order(&mut self) {
         self.state.pending = None;
     }
@@ -127,7 +129,12 @@ impl<S: Deref<Target = TablePane>> GridState<'_, S> {
     }
 
     pub fn order_pending(&self) -> bool {
-        self.state.pending.is_some()
+        // The work moves its sole weak reference into the reply. Dropping
+        // either releases only that request, even on failure or misdelivery.
+        self.state
+            .pending
+            .as_ref()
+            .is_some_and(|token| Arc::weak_count(token) != 0)
     }
 
     pub fn moves_locked(&self) -> bool {

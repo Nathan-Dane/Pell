@@ -1,5 +1,7 @@
 use crate::Dialect;
 
+pub(crate) const BOM: &[u8] = b"\xef\xbb\xbf";
+
 pub const MAX_FIELDS: usize = 4096;
 /// Yield to the caller for cancellation even inside a single field.
 pub const MAX_STEP_BYTES: usize = 8 * 1024;
@@ -122,7 +124,6 @@ impl Scanner {
             .ok_or(Limit::Offset { start: self.start })?;
 
         if self.state == State::Prefix {
-            const BOM: &[u8] = b"\xef\xbb\xbf";
             if byte == BOM[at as usize] {
                 self.offset = next;
                 if next == BOM.len() as u64 {

@@ -1,8 +1,10 @@
 //! Shared delimited table semantics.
 
+mod evidence;
 mod fields;
 mod scanner;
 
+pub use evidence::{Evidence, Weakness, sample};
 pub use fields::{Field, FieldError, Form, fields, value};
 pub use scanner::{End, Limit, MAX_FIELDS, MAX_STEP_BYTES, Record, Scanner, Step};
 
@@ -17,4 +19,7 @@ pub struct Dialect {
 pub struct Delimited {
     pub format: pell_format_core::Format,
     pub delimiter: u8,
+    pub quote: Option<u8>,
+    /// Other separators eligible only on consistent multi-record evidence.
+    pub alternates: &'static [u8],
 }

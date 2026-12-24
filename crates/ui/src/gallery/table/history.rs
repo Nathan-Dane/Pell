@@ -2,7 +2,7 @@
 //! and checked actions, never a borrowed pane or a newly resolved Undo.
 use super::*;
 use pell_views::{
-    presentation::{Intent, Presentation, Rejection, TableMoveWork},
+    presentation::{Intent, Presentation, Rejection, TableMoveReply, TableMoveWork},
     surface::table::{Accepted, TableReply, TableWork},
 };
 
@@ -98,6 +98,34 @@ pub(super) fn command(key: &Keystroke) -> Option<Command> {
     }
 }
 
+// Capturing replaces the pane token before start can report Busy. Keep
+// repeats out until delivery, even after the worker releases its slot.
+#[derive(Default)]
+pub(super) struct MoveGuard {
+    pending: bool,
+}
+
+impl MoveGuard {
+    fn start(
+        &mut self,
+        frame: Frame,
+        sessions: &mut WindowSessions,
+        down: bool,
+    ) -> Option<TableMoveWork> {
+        if self.pending {
+            return None;
+        }
+        let work = frame.start(sessions, down)?;
+        self.pending = true;
+        Some(work)
+    }
+
+    fn finish(&mut self, sessions: &mut WindowSessions, reply: Option<TableMoveReply>) -> bool {
+        self.pending = false;
+        reply.is_some_and(|reply| sessions.deliver_table_move(reply) == Ok(true))
+    }
+}
+
 // A completion releases its slot even on cancellation. Retry a waiting
 // rebuild there, never from render. A failed index is terminal.
 #[derive(Default)]
@@ -157,7 +185,7 @@ impl Host {
                 }
             }
             Command::Move { down } => {
-                let Some(work) = frame.start(&mut scene.sessions, down) else {
+                let Some(work) = scene.moves.start(frame, &mut scene.sessions, down) else {
                     return;
                 };
                 let job = cx.background_spawn(async move { work.run(|| false) });
@@ -168,9 +196,7 @@ impl Host {
                             host.cancel_table_move();
                         }
                         let Some(scene) = &mut host.table else { return };
-                        if let Ok(reply) = result
-                            && scene.sessions.deliver_table_move(reply) == Ok(true)
-                        {
+                        if scene.moves.finish(&mut scene.sessions, result.ok()) {
                             scene.changed(window, cx);
                         } else {
                             scene.pump(window, cx);
@@ -257,11 +283,12 @@ mod tests {
         let first = frame(&mut s);
         assert!(first.start(&mut s, false).is_none());
         assert!(!first.activate(&mut s, Undo));
-        let work = first.start(&mut s, true).expect("move down");
-        assert_eq!(
-            s.deliver_table_move(work.run(|| false).expect("plan")),
-            Ok(true)
-        );
+        let mut moves = MoveGuard::default();
+        let work = moves.start(first, &mut s, true).expect("move down");
+        assert!(moves.start(first, &mut s, true).is_none());
+        let reply = work.run(|| false).expect("first move still valid");
+        assert!(moves.start(first, &mut s, true).is_none());
+        assert!(moves.finish(&mut s, Some(reply)));
         assert_eq!(text(&s), moved);
         assert!(grid(&mut s).is_none());
         let mut rebuild = Rebuild { waiting: true };
@@ -269,13 +296,13 @@ mod tests {
         rebuild.deliver(&mut s, reply).expect("fresh choices");
         assert_eq!(grid(&mut s).expect("visible sample").selected, Some((2, 1)));
         let undo = frame(&mut s);
-        let held = undo.start(&mut s, false).expect("reserve move slot");
+        let held = moves.start(undo, &mut s, false).expect("reserve move slot");
         assert!(undo.activate(&mut s, Undo));
         assert_eq!(text(&s), original);
         rebuild.waiting = true;
         assert!(rebuild.next(&mut s).is_none());
         assert!(rebuild.waiting);
-        drop(held);
+        assert!(!moves.finish(&mut s, held.run(|| false).ok()));
         let retired = rebuild.next(&mut s).expect("rebuild");
         s.cancel_table();
         assert!(rebuild.deliver(&mut s, retired.execute()).is_none());
@@ -322,6 +349,14 @@ mod tests {
         assert!(choices.submit(&mut live).is_err());
         assert!(!live.moves_locked());
         assert_eq!(text(&s), original);
+        let restored = frame(&mut s);
+        assert!(restored.undo.is_none());
+        grid(&mut s).expect("restored").set_selected(Some((1, 1)));
+        let later = moves
+            .start(frame(&mut s), &mut s, true)
+            .expect("later move");
+        assert!(moves.finish(&mut s, later.run(|| false).ok()));
+        assert_eq!(text(&s), moved);
     }
 
     #[test]

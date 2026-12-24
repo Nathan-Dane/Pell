@@ -2,7 +2,7 @@
 use super::{Chrome, Host, Palette, application, controls_scroll_insets, is_controls_caption_gap};
 mod history;
 mod interaction;
-use history::{Command, Frame, Rebuild};
+use history::{Command, Frame, MoveGuard, Rebuild};
 
 use crate::{
     content::table::{
@@ -42,6 +42,7 @@ pub struct TablePreset {
 
 pub(crate) struct Scene {
     sessions: WindowSessions,
+    moves: MoveGuard,
     rebuild: Rebuild,
     renderer: Renderer,
     choices: Choices,
@@ -153,6 +154,7 @@ impl Scene {
             hint: None,
             delay: None,
             sessions,
+            moves: MoveGuard::default(),
             rebuild: Rebuild::default(),
             renderer: Renderer::default(),
         }

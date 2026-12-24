@@ -830,17 +830,22 @@ mod tests {
     #[test]
     fn desktop_registration_preserves_filename_icons() {
         use pell_views::{file_type::FileType, icon::Icon};
-        for entry in FORMATS {
-            let expected = match entry.format().id {
-                "txt" => Icon::File,
-                "csv" | "tsv" => Icon::Table,
-                id => panic!("missing icon expectation for {id}"),
-            };
-            for extension in entry.format().extensions {
-                let name = format!("note.{extension}");
-                assert_eq!(FileType::of(&name).icon(), expected, "{name}");
-            }
+        let mut extensions: Vec<_> = FORMATS
+            .iter()
+            .filter(|entry| matches!(entry, Builtin::Delimited(_)))
+            .flat_map(|entry| entry.format().extensions)
+            // TSV keeps the table icon while registered as a plain hint.
+            .chain(pell_format_tsv::DEFAULT.format.extensions)
+            .copied()
+            .collect();
+        for extension in &extensions {
+            let name = format!("note.{extension}");
+            assert_eq!(FileType::of(&name).icon(), Icon::Table, "{name}");
         }
+        let mut table = FileType::Table.extensions().to_vec();
+        extensions.sort_unstable();
+        table.sort_unstable();
+        assert_eq!(extensions, table);
     }
 
     #[test]

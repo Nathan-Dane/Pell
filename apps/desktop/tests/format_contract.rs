@@ -80,6 +80,26 @@ fn rebuild(window: &mut WindowSessions) -> &mut Presenter {
     editor(window)
 }
 
+fn check_source_edit(window: &mut WindowSessions, original: &str) {
+    let id = window.active_id().expect("tab");
+    let p = editor(window);
+    p.table_mut(id).expect("table").set_selected(Some((1, 1)));
+    switch(p, Display::Text);
+    let input = p.source_input().expect("Source");
+    assert_eq!(&input.text[input.selected()], "2");
+    p.replace_source(&input, "0042").expect("edit field");
+    switch(p, Display::Table);
+    let p = rebuild(window);
+    check_document(p, &original.replace('2', "0042"), true);
+    let grid = p.table(id).expect("rebuilt table");
+    let cells = grid.visible(grid.surface_key(), 1..2, 1..2).expect("cells");
+    assert_eq!(cells.cell(1, 1).expect("edited field").value, "0042");
+
+    p.activate(p.present().undo.activation.expect("undo in Table"));
+    let p = rebuild(window);
+    check_document(p, original, false);
+}
+
 #[test]
 fn delimited_adapters_share_display_history_and_checked_save() -> io::Result<()> {
     let path = std::env::temp_dir()
@@ -178,6 +198,9 @@ fn delimited_adapters_share_display_history_and_checked_save() -> io::Result<()>
         check_document(p, &original, false);
         assert_eq!(p.table(id).expect("table").selected, Some((2, 0)));
         assert_eq!(fs::read(&path)?, original.as_bytes());
+        check_source_edit(&mut window, &original);
+        assert_eq!(fs::read(&path)?, original.as_bytes());
+        let p = editor(&mut window);
         let frame = p.surface_key(id).expect("table frame");
 
         let canceled = move_last_to_first(&mut window);

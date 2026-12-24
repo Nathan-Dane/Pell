@@ -28,7 +28,7 @@ const TYPES: &[Builtin] = &[Builtin::Delimited(&Delimited {
     alternates: b";",
 })];
 
-fn opened() -> Screen {
+fn opened() -> (Screen, Script) {
     thread_local! {
         static SCRIPT: Script = Script::new(TEXT.len() as u64, |_,_| Ok(TEXT.as_bytes().to_vec()));
     }
@@ -44,8 +44,7 @@ fn opened() -> Screen {
         }),
     };
     let screen = files.open("sample.csv".into()).expect("open").into();
-    SCRIPT.with(|s| assert_eq!(s.requests(), [(0, TEXT.len())]));
-    screen
+    (screen, SCRIPT.with(Clone::clone))
 }
 
 fn presenter(window: &mut WindowSessions) -> &mut Presenter {
@@ -72,7 +71,11 @@ fn work(window: &mut WindowSessions) -> TableWork {
 
 #[test]
 fn table_rebuilds_follow_history_and_live_tabs_without_reading_again() {
-    let mut window = WindowSessions::new(opened());
+    let (screen, script) = opened();
+    // Storage requests one extra byte to verify EOF in the same read.
+    let opening = [(0, TEXT.len() + 1)];
+    assert_eq!(script.requests(), opening);
+    let mut window = WindowSessions::new(screen);
     let id = window.active_id().expect("tab");
     assert!(window.table_work().expect("initial").is_none());
     let original = presenter(&mut window)
@@ -137,4 +140,5 @@ fn table_rebuilds_follow_history_and_live_tabs_without_reading_again() {
     assert_eq!(window.finish_close(), crate::CloseStep::Removed(id));
     assert_eq!(window.deliver_table(pending.execute()), Accepted::Dropped);
     assert_eq!(window.active_id(), Some(other));
+    assert_eq!(script.requests(), opening);
 }

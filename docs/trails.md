@@ -565,6 +565,12 @@ longer matches, see [Contributing](../CONTRIBUTING.md#try-controls-in-isolation)
 The gallery isolates controls from real files. Its synthetic workflows let
 you test states such as replacement confirmation without risking a document.
 
+- Follow [table samples](../crates/views/src/presentation/gallery/table.rs)
+  through the [gallery pane](../crates/ui/src/gallery/table.rs) to
+  [native measurement](../crates/ui/src/content/table.rs) and
+  [visible cells](../crates/ui/src/content/table/paint.rs).
+  [Table layout](../crates/design/src/table.rs) owns fit, scrolling and pin limits.
+  Run `cargo test --locked -p pell-ui --lib content::table`.
 - Follow [gallery startup](../apps/gallery/src/main.rs) to
   [portable examples](../crates/views/src/presentation/gallery.rs) and
   [native controls](../crates/ui/src/gallery.rs). Check

@@ -481,7 +481,14 @@ Run `cargo run --locked -p pell-gallery` with an optional argument after
 | None | Default gallery. Compare themes and check keyboard traversal past unavailable controls. |
 | `--source` | Sample editor. Try composition, selection and Undo. |
 | `--review` | Review a proposed edit and try its decisions. |
+| `--table` | Read a synthetic table. Add `--header` to replace column numbers with the first record, `--pin` to pin the first column, or `--compact` for shorter rows. |
 | `--workspace` | Explore synthetic documents, library and search states. |
+
+For the table, compare the blank field and the dotted missing field. Inspect the
+full multiline value in the accessibility tree. Resize the window and check
+that only the moving cells fade at the pinned edge when scrolling sideways.
+Use the wheel, Shift-wheel, arrow keys or Page Up and Page Down to scroll
+when the table exceeds the viewport.
 
 The Controls page ends with the Markdown icons at every size, at three weights and
 on four backgrounds. They are only there to look at.

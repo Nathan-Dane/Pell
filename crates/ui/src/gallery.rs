@@ -3,6 +3,7 @@ pub(crate) mod appearance;
 mod markdown;
 pub(super) mod patterns;
 pub(super) mod review;
+pub(super) mod table;
 pub(super) mod workspace;
 
 use super::{

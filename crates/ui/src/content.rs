@@ -2,6 +2,7 @@
 mod bytes;
 pub(super) use bytes::ByteMetrics;
 pub(super) mod line;
+pub(super) mod table;
 
 use super::{Host, Palette, Screen, inspection::LISTING, surfaces, viewport};
 use gpui::{Context, Div, Pixels, Role, Stateful, Window, canvas, div, prelude::*, px, rgb};

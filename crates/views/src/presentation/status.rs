@@ -272,6 +272,10 @@ mod tests {
             .run(|| false)
             .expect("projection");
         grid.accept_order(order).expect("filtered");
+        // Filtering moves the cursor to a visible record. Also exercise
+        // an explicit selection outside the current projection.
+        assert_eq!(table_tools::status(&grid).summary(), "Row 1 · Col 2 · 1 × 2");
+        grid.set_selected(Some((1, 1)));
         let hidden = table_tools::status(&grid);
         assert_eq!(
             hidden.document_labels(false),

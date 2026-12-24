@@ -248,7 +248,7 @@ fn build_host(
             workspace_visible: workspace,
             table: match scene {
                 Some(GalleryScene::Table(preset)) => {
-                    Some(Box::new(gallery::table::Scene::new(preset)))
+                    Some(Box::new(gallery::table::Scene::new(preset, window, cx)))
                 }
                 _ => None,
             },

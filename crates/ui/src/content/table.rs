@@ -2,6 +2,7 @@
 mod paint;
 #[cfg(test)]
 mod tests;
+pub(crate) mod tools;
 
 use crate::Palette;
 use gpui::{Div, Font, FontFeatures, FontWeight, Role, Stateful, Window, div, prelude::*, px};
@@ -30,6 +31,7 @@ struct PaintedFrame {
     geometry: Frame,
     position: Position,
     row_height: f32,
+    pins: (usize, usize),
 }
 
 struct Widths {
@@ -38,20 +40,21 @@ struct Widths {
     columns: Automatic,
 }
 
+pub(crate) struct Area {
+    pub width: f32,
+    pub height: f32,
+    pub usable: Bounds,
+}
+
 struct Frame {
     view: Viewport,
     scale: f32,
+    usable: Bounds,
 }
 
 impl Frame {
     fn layout<'a>(&self, columns: &'a Automatic, scroll: Scroll) -> Layout<'a> {
-        let bounds = Bounds {
-            left: 0.,
-            top: 0.,
-            right: self.view.width,
-            bottom: self.view.height,
-        };
-        columns.layout(self.view, scroll, bounds, self.scale)
+        columns.layout(self.view, scroll, self.usable, self.scale)
     }
 }
 
@@ -247,15 +250,24 @@ impl Renderer {
         true
     }
 
+    pub(crate) fn pins(&self) -> (usize, usize) {
+        self.frame.as_ref().map_or((0, 0), |frame| frame.pins)
+    }
+
     pub(crate) fn render(
         &mut self,
         grid: &mut GridState<'_>,
-        width: f32,
-        height: f32,
+        area: Area,
+        reveal: bool,
         focused: bool,
         p: Palette,
         window: &Window,
     ) -> Stateful<Div> {
+        let Area {
+            width,
+            height,
+            usable,
+        } = area;
         let mut font = window.text_style().font();
         font.features = TABULAR.clone();
         let root = div()
@@ -287,8 +299,12 @@ impl Renderer {
                 pins: grid.requested_pins(),
             },
             scale: window.scale_factor(),
+            usable,
         };
-        let layout = frame.layout(&widths.columns, current(grid));
+        let mut layout = frame.layout(&widths.columns, current(grid));
+        if reveal && let Some(scroll) = selected(grid).and_then(|cell| layout.reveal(cell)) {
+            layout = frame.layout(&widths.columns, scroll);
+        }
         let Ok(rows) = paint::rows(grid, &layout, frame.view, focused, p) else {
             return root;
         };
@@ -298,6 +314,7 @@ impl Renderer {
             geometry: frame,
             position: grid.position,
             row_height: layout.row_height(),
+            pins: (layout.columns()[0].end, layout.max_pins()),
         });
         root.child(rows)
     }

@@ -151,6 +151,21 @@ impl LaunchKeys {
         handoff?.take_reply()
     }
 
+    fn next_handoff(&self, sessions: &mut pell_views::window::WindowSessions) -> Option<Opening> {
+        if !self.awaiting_command {
+            return None;
+        }
+        let reply = sessions.take_system_handoff()?;
+        let path = reply.path();
+        Some(Opening {
+            generation: reply.generation(),
+            name: CloseRequest::native_label(path.file_name().unwrap_or(path.as_os_str())),
+            handoff: Handoff::Ready(Box::new(reply)),
+            started: Instant::now(),
+            wake: None,
+        })
+    }
+
     pub(crate) fn deactivate(&mut self) {
         // The release may go to another window.
         self.pressed.clear();
@@ -162,6 +177,22 @@ impl LaunchKeys {
 }
 
 impl Host {
+    pub(crate) fn hold_next_launch(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(opening) = self.launch_keys.next_handoff(&mut self.sessions) else {
+            return false;
+        };
+        self.opening = Some(opening);
+        self.show_launch_handoff(window, cx);
+        true
+    }
+
+    pub(crate) fn show_launch_handoff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.tabs.retire_empty_controls();
+        self.modal_press = None;
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
     pub(crate) fn launch_file(
         &mut self,
         pending: crate::launch::Pending,
@@ -457,6 +488,64 @@ mod tests {
         assert!(opening.should_hold(&reply));
         opening.hold(reply);
         (sessions, opening)
+    }
+
+    #[test]
+    fn x11_cancel_or_failure_carries_the_handoff_to_the_next_ready_file() {
+        use pell_views::presentation::{Inspection, SourcePage, files::Files};
+        for cancel in [false, true] {
+            let (launch, read) = crate::FileLaunch::prepare("first".into());
+            let (_, mut sessions, pending) = crate::desktop_start(Some(launch));
+            let pending = pending.expect("launch");
+            let id = pending.flow.generation();
+            let mut keys = LaunchKeys::default();
+            let mut handoff = Handoff::new("X11");
+            handoff.key_down();
+            assert!(!keys.suppress(true, &down("!", false)));
+            assert!(sessions.queue_system_open("second".into()));
+            let second = sessions.start_system_open().expect("second");
+            let reply = second.execute(Files {
+                inspect: |_| {
+                    Inspection::new(|_| {
+                        Ok(SourcePage {
+                            offset: 0,
+                            more: false,
+                            spans: Vec::new(),
+                            editable: None,
+                        })
+                    })
+                },
+                ..Files::native(&[])
+            });
+            assert!(sessions.stage_system_reply(reply).is_none());
+            assert!(sessions.next_system_result().is_none());
+            if cancel {
+                assert!(sessions.cancel_open(id));
+            } else {
+                assert!(matches!(
+                    sessions.fail_open(id, pending.path),
+                    OpenResult::Failed(..)
+                ));
+            }
+            drop(read);
+            keys.exit(&handoff);
+            let mut next = keys.next_handoff(&mut sessions).expect("Continue");
+            assert_eq!(next.name, "second");
+            assert_eq!(next.phase(), Phase::Ready);
+            assert!(sessions.active().is_none());
+            assert!(!keys.suppress(true, &down("1", false)));
+            assert!(keys.suppress(true, &down("1", false)));
+            keys.release("1");
+            let reply = keys
+                .acknowledge(Some(&mut next.handoff), None)
+                .expect("confirmed");
+            assert!(matches!(
+                sessions.finish_open(reply),
+                OpenResult::Opened(_, true)
+            ));
+            assert!(!keys.suppress(false, &down("!", false)));
+            assert!(!keys.suppress(false, &down("1", false)));
+        }
     }
 
     #[test]

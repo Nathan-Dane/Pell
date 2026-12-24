@@ -1,4 +1,6 @@
 //! Writes run one at a time. Reads continue in the background.
+mod notices;
+pub(crate) use notices::Notices;
 mod placement;
 mod review;
 
@@ -865,7 +867,7 @@ impl Host {
         let began_empty = self.window_empty();
         if began_empty && !self.sessions.opening() {
             // Repeating the same failure must announce it again.
-            self.file_notice = None;
+            self.file_notice.replace(None);
         }
         let panel = self.panel.take();
         // The native dialog owns modality. Restore the underlying tree before
@@ -977,7 +979,7 @@ impl Host {
                     ..
                 }
             ) {
-                self.file_notice = message.map(Into::into);
+                self.file_notice.replace(message.map(Into::into));
             } else {
                 self.file_failure = message;
             }
@@ -1037,7 +1039,7 @@ impl Host {
         cx: &mut Context<Self>,
     ) {
         if !paths.all(|path| self.sessions.queue_system_open(path)) || refused {
-            self.file_notice = Some(text::OPEN_REFUSED.into());
+            self.file_notice.refuse();
         }
         self.drain_system_opens(window, cx);
         cx.notify();
@@ -1045,12 +1047,13 @@ impl Host {
 
     fn drain_system_opens(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let files = self.files.expect("desktop");
-        // Never mount past a launch handoff, including a held X11 reply.
-        if self.opening.is_none() {
-            while let Some((id, result)) = self.sessions.next_system_result() {
-                self.apply_open(id, result, files, window, cx);
-                self.refresh_tab_list(window, cx);
-            }
+        // A failure can leave a handoff pending for the very next reply.
+        while self.opening.is_none() && !self.hold_next_launch(window, cx) {
+            let Some((id, result)) = self.sessions.next_system_result() else {
+                break;
+            };
+            self.apply_open(id, result, files, window, cx);
+            self.refresh_tab_list(window, cx);
         }
         if self.file_lifecycle.decision().is_none() && self.dialog.is_none() {
             while let Some(work) = self.sessions.start_system_open() {
@@ -1092,10 +1095,7 @@ impl Host {
             && request.should_hold(&reply)
         {
             request.hold(reply);
-            self.tabs.retire_empty_controls();
-            self.modal_press = None;
-            window.focus(&self.focus, cx);
-            cx.notify();
+            self.show_launch_handoff(window, cx);
             return;
         }
         let generation = reply.generation();
@@ -1113,7 +1113,7 @@ impl Host {
     ) {
         cx.notify();
         // Automatic activation must not clear a sibling Open's failure.
-        let notice = self.file_notice.take();
+        let mut notice = std::mem::take(&mut self.file_notice);
         match result {
             OpenResult::Retry(work) => self.run_open(work, files, window, cx),
             OpenResult::Ignore => {}
@@ -1127,7 +1127,7 @@ impl Host {
                 }
                 let name = CloseRequest::native_label(path.file_name().unwrap_or(path.as_os_str()));
                 let message = failure(FileKind::Open, error);
-                self.file_notice = Some(frame::FileNotice::named(name, message));
+                notice.failed(name, message);
             }
             OpenResult::Opened(opened, focus) => {
                 // The first document has nothing to interrupt, even while a
@@ -1144,7 +1144,7 @@ impl Host {
                 }
             }
         }
-        if self.file_notice.is_none() {
+        if self.file_notice.as_ref().is_none() {
             self.file_notice = notice;
         }
     }
@@ -1171,7 +1171,7 @@ impl Host {
     ) {
         self.file_failure = None;
         if !self.sessions.opening() {
-            self.file_notice = None;
+            self.file_notice.replace(None);
         }
         self.file_hold = false;
         cx.notify();

@@ -134,7 +134,11 @@ impl WindowSessions {
         self.workspace.opening()
     }
     pub fn cancel_open(&mut self, generation: u64) -> bool {
-        self.workspace.cancel_open(generation)
+        let cancelled = self.workspace.cancel_open(generation);
+        if cancelled {
+            self.system.settle_first(generation);
+        }
+        cancelled
     }
     pub fn yield_focus(&mut self) {
         self.system.yield_focus();

@@ -170,7 +170,7 @@ impl Host {
         if !self.file_in_flight() {
             self.file_lifecycle.dismiss();
         }
-        self.file_notice = None;
+        self.file_notice.replace(None);
         self.remember_current();
         self.recheck_file(cx);
         self.focus_screen(window, cx);
@@ -285,7 +285,8 @@ impl Host {
                     self.tabs.set_failure(owner, message);
                 }
                 if let (Some((name, _)), Some(message)) = (details, message) {
-                    self.file_notice = Some(frame::FileNotice::named(name, message));
+                    self.file_notice
+                        .replace(Some(frame::FileNotice::named(name, message)));
                 }
             }
             // A leave decision keeps its tab mounted. Reads never park here.

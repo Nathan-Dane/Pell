@@ -44,7 +44,7 @@ impl FileLaunch {
             .open_path(sessions.file_source(), path.clone())
             .expect("empty window accepts Open");
         let work = sessions
-            .start_open(&mut flow, job)
+            .start_launch(&mut flow, job)
             .expect("first worker slot");
         let delivery = Delivery::default();
         let sender = Sender {
@@ -141,6 +141,66 @@ mod tests {
             },
             ..Files::native(&[])
         }
+    }
+
+    #[test]
+    fn new_during_launch_keeps_the_first_generation_ahead_through_retry() {
+        use pell_views::{presentation::Presenter, window::Screen};
+        let (launch, read) = FileLaunch::prepare("first".into());
+        let (_, mut sessions, pending) = crate::desktop_start(Some(launch));
+        assert!(sessions.queue_system_open("second".into()));
+        let second = sessions.start_system_open().expect("second");
+        sessions.add(Screen::Example(Presenter::untitled()));
+        assert!(
+            sessions
+                .stage_system_reply(second.execute(files()))
+                .is_none()
+        );
+        assert!(sessions.next_system_result().is_none());
+        // A picker can still install another binding before the early read.
+        let other = files().open("picker".into()).expect("picker");
+        sessions.add(other.into());
+        read(files());
+        let reply = gpui::block_on(pending.expect("launch").delivery.receive()).expect("first");
+        let OpenResult::Retry(work) = sessions.finish_open(reply) else {
+            panic!("recheck")
+        };
+        assert!(sessions.next_system_result().is_none());
+        let OpenResult::Opened(first, false) = sessions.finish_open(work.execute(files())) else {
+            panic!("first in background")
+        };
+        sessions.add_background(first.into());
+        let (_, OpenResult::Retry(work)) = sessions.next_system_result().expect("second released")
+        else {
+            panic!("second recheck")
+        };
+        assert!(sessions.stage_system_reply(work.execute(files())).is_none());
+        assert!(matches!(
+            sessions.next_system_result(),
+            Some((_, OpenResult::Opened(_, false)))
+        ));
+    }
+
+    #[test]
+    fn closing_abandons_the_first_generation_even_if_its_worker_is_still_out() {
+        let (launch, read) = FileLaunch::prepare("first".into());
+        let (_, mut sessions, pending) = crate::desktop_start(Some(launch));
+        sessions.begin_window_close();
+        sessions.cancel_close();
+        assert!(sessions.queue_system_open("later".into()));
+        let later = sessions.start_system_open().expect("new batch");
+        assert!(
+            sessions
+                .stage_system_reply(later.execute(files()))
+                .is_none()
+        );
+        assert!(matches!(
+            sessions.next_system_result(),
+            Some((_, OpenResult::Opened(_, true)))
+        ));
+        read(files());
+        let late = gpui::block_on(pending.expect("launch").delivery.receive()).expect("late");
+        assert!(matches!(sessions.finish_open(late), OpenResult::Ignore));
     }
 
     #[test]

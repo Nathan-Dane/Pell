@@ -81,7 +81,7 @@ impl Host {
         }
         if escape == modal::Escape::Fresh {
             self.modal_press = None;
-            self.file_notice = None;
+            self.file_notice.replace(None);
             self.file_failure = None;
             self.file_hold = false;
             cx.notify();

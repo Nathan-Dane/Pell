@@ -49,6 +49,10 @@ impl OpenReply {
         self.outcome.is_ok()
     }
 
+    pub fn path(&self) -> &std::path::Path {
+        &self.request.path
+    }
+
     pub fn generation(&self) -> u64 {
         self.request.id
     }
@@ -125,6 +129,18 @@ impl WindowSessions {
         Some((owner, result))
     }
 
+    /// The early worker has its own channel, but precedes all queued
+    /// deliveries even after New or a picker replaces the loading shell.
+    pub fn start_launch(
+        &mut self,
+        flow: &mut FileLifecycle,
+        job: FileJob,
+    ) -> Result<OpenWork, FileError> {
+        let work = self.start_open(flow, job)?;
+        self.system.first = Some(work.request.id);
+        Ok(work)
+    }
+
     pub fn start_open(
         &mut self,
         flow: &mut FileLifecycle,
@@ -165,6 +181,7 @@ impl WindowSessions {
 
     /// The worker stopped without a reply, including a failed thread start.
     pub fn fail_open(&mut self, generation: u64, path: std::path::PathBuf) -> OpenResult {
+        self.system.settle_first(generation);
         match self.workspace.resolve_open(generation, false) {
             Some(_) => OpenResult::Failed(path, FileError::Read),
             None => OpenResult::Ignore,
@@ -196,6 +213,7 @@ impl WindowSessions {
                 loaded,
             });
         }
+        self.system.settle_first(id);
         let current = self.file_source();
         let focus =
             focus
@@ -276,12 +294,19 @@ impl FileLifecycle {
 /// ownership retries even if the last worker finishes first.
 #[derive(Default)]
 pub(crate) struct SystemOpens {
+    first: Option<u64>,
     waiting: VecDeque<Request>,
     focus: Option<(u64, ReadSource)>,
     running: VecDeque<(u64, Option<OpenReply>)>,
 }
 
 impl SystemOpens {
+    pub(crate) fn settle_first(&mut self, id: u64) {
+        if self.first == Some(id) {
+            self.first = None;
+        }
+    }
+
     pub(crate) fn yield_focus(&mut self) {
         self.focus = None;
     }
@@ -329,6 +354,7 @@ impl WindowSessions {
     /// here and let late ones release their own slots through finish_open.
     /// After Cancel they must not hold up the next ordered delivery.
     pub(crate) fn retire_system_reads(&mut self) {
+        self.system.first = None;
         self.system.yield_focus();
         for (generation, reply) in self.system.running.drain(..) {
             if reply.is_some() {
@@ -353,7 +379,24 @@ impl WindowSessions {
         }
     }
 
+    /// Move the next success to the launch handoff without settling its
+    /// reservation. Failures still pass through ordinary ordered delivery.
+    pub fn take_system_handoff(&mut self) -> Option<OpenReply> {
+        if self.system.first.is_some() || self.active().is_some() {
+            return None;
+        }
+        let (id, slot) = self.system.running.front_mut()?;
+        let reply = slot.take_if(|reply| reply.succeeded())?;
+        self.system.first = Some(*id);
+        self.system.running.pop_front();
+        self.system.yield_focus();
+        Some(reply)
+    }
+
     pub fn next_system_result(&mut self) -> Option<(u64, OpenResult)> {
+        if self.system.first.is_some() {
+            return None;
+        }
         let reply = self.system.running.front_mut()?.1.take()?;
         let generation = reply.generation();
         let result = self.finish_open(reply);

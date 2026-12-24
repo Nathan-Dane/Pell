@@ -437,6 +437,17 @@ pub mod file {
     pub const STALE: &str = "The document changed. Check the destination before trying again.";
     pub const REPLACE: &str = super::CLOSE_WARNING;
     pub const HINT: &str = "Save As creates a file or asks before replacing an existing file.";
+    pub fn failed_names(names: &[String], omitted: usize) -> String {
+        let listed = names.join(", ");
+        if omitted == 0 {
+            listed
+        } else {
+            format!("{listed} and {omitted} more")
+        }
+    }
+
+    pub const OPEN_MULTIPLE_FAILED: &str = "Could not open these files";
+    pub const OPEN_FAILED_AND_REFUSED: &str = "Open failed · Other requests were refused";
     pub const OPEN_REFUSED: &str =
         "Some files could not be opened · Choose local files in smaller groups";
     pub const OPEN_FAILED: &str = "Open failed · Check access";

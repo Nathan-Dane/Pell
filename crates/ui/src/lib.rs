@@ -224,7 +224,7 @@ fn build_host(
             panel: None,
             file_lifecycle: Default::default(),
             file_failure: None,
-            file_notice: None,
+            file_notice: Default::default(),
             file_hold: false,
             tab_navigation: false,
             dialog: None,
@@ -296,7 +296,7 @@ struct Host {
     panel: Option<files::Panel>,
     file_failure: Option<&'static str>,
     /// A named background failure survives automatic tab activation.
-    file_notice: Option<frame::FileNotice>,
+    file_notice: files::Notices,
     /// An action was refused while file work is pending.
     file_hold: bool,
     file_lifecycle: pell_views::operations::FileLifecycle,

@@ -4,6 +4,27 @@ use pell_views::{
     surface::table::Order,
 };
 
+#[test]
+fn only_the_focused_grids_selected_record_claims_accessibility_focus() {
+    let cell = Some(DisplayCell { row: 0, column: 1 });
+    for (selected, focused, dragging, expected) in [
+        (cell, true, false, 1),
+        (None, true, false, 0),
+        (cell, false, false, 0),
+        (cell, true, true, 0),
+    ] {
+        let mut active = 0;
+        for row in [None, Some(0), Some(1)] {
+            for column in 0..3 {
+                let (marked, claim) = paint::cell_state(selected, row, column, focused, dragging);
+                assert_eq!(marked, selected.is_some() && row == Some(0) && column == 1);
+                active += usize::from(claim);
+            }
+        }
+        assert_eq!(active, expected);
+    }
+}
+
 fn coverage(bytes: &[u8]) -> Option<usize> {
     let grid = synthetic(bytes, COMMA).expect("safe sample");
     complete_records(

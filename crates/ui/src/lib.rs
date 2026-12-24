@@ -818,7 +818,10 @@ impl Host {
                 }
                 let page = session.page_id();
                 let new = session.new_note();
-                let root = if self.table_surface().is_some() {
+                let root = if let Some(grid) =
+                    self.table_surface().and_then(|key| session.table(key.open))
+                {
+                    let status = pell_views::presentation::table_tools::status(&grid);
                     let pane = self.document_pane(window);
                     let heading = view.reason.map_or_else(
                         || view.title.to_owned(),
@@ -829,7 +832,7 @@ impl Host {
                         p,
                         pane.width(),
                         heading,
-                        view.status,
+                        (view.status, Some(status)),
                         view.failed,
                         content::table::tools::bar_width(pane.width()),
                     );

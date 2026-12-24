@@ -12,7 +12,7 @@ use pell_design::appearance::SurfaceRole;
 use pell_design::placement::{
     self, CLEAR, LowerBounds, LowerInput, LowerLayout, StatusInput, StatusLayout,
 };
-use pell_views::presentation::{StatusMetrics, TextMetrics};
+use pell_views::presentation::{StatusMetrics, TextMetrics, table_tools};
 use std::sync::{Arc, LazyLock};
 
 const LABEL_SIZE: f32 = 12.;
@@ -27,12 +27,16 @@ const SEPARATOR: &str = "·";
 static TABULAR: LazyLock<FontFeatures> =
     LazyLock::new(|| FontFeatures(Arc::new(vec![("tnum".into(), 1)])));
 
+pub(super) enum Metrics {
+    Text(StatusMetrics),
+    Table(table_tools::Status),
+}
+
 /// The pane and mode that decide how much room the lower controls have.
 pub(super) struct StatusPane {
     pub layer: surfaces::Layer,
     pub width: f32,
     pub source: bool,
-    pub table: Option<pell_views::presentation::table_tools::Status>,
     pub sheet_open: bool,
 }
 
@@ -237,7 +241,31 @@ pub(crate) fn inspection_notice(
         })
         .sum::<f32>()
         + 2. * ISLAND_INSET;
-    inspection_status(window, p, pane_width, heading, message, failed, tools_width)
+    inspection_status(
+        window,
+        p,
+        pane_width,
+        heading,
+        (message, None),
+        failed,
+        tools_width,
+    )
+}
+
+fn inspection_labels(
+    heading: String,
+    message: String,
+    table: Option<table_tools::Status>,
+    failed: bool,
+) -> Vec<(SharedString, Option<Icon>)> {
+    let mut labels = vec![
+        (heading.into(), Some(Icon::Lock)),
+        (message.into(), failed.then_some(Icon::Warning)),
+    ];
+    if let Some(table) = table {
+        labels.push((table.summary().into(), None));
+    }
+    labels
 }
 
 pub(crate) fn inspection_status(
@@ -245,19 +273,20 @@ pub(crate) fn inspection_status(
     p: Palette,
     pane_width: f32,
     heading: String,
-    message: String,
+    (message, table): (String, Option<table_tools::Status>),
     failed: bool,
     tools_width: f32,
 ) -> (LowerLayout, Div) {
     let style = window.text_style();
     let width_of =
         |text: &SharedString| label_width(window, text.clone(), style.to_run(text.len()));
-    let labels: [SharedString; 2] = [heading.into(), message.into()];
-    let marks = [Some(Icon::Lock), failed.then_some(Icon::Warning)];
-    let room = marks.map(|mark| if mark.is_some() { MARK } else { 0. });
-    let width = labels
-        .iter()
-        .zip(room)
+    let labels = inspection_labels(heading, message, table, failed);
+    let measured = || {
+        labels
+            .iter()
+            .map(|(text, mark)| (text, if mark.is_some() { MARK } else { 0. }))
+    };
+    let width = measured()
         .map(|(text, mark)| width_of(text) + mark)
         .fold(0., f32::max);
     let layout = inspection_notice_layout(
@@ -267,9 +296,7 @@ pub(crate) fn inspection_status(
         window.scale_factor(),
         |height| window.pixel_snap(height),
         |wrap_width, line_height| {
-            labels
-                .iter()
-                .zip(room)
+            measured()
                 .map(|(text, mark)| {
                     label_height_at(
                         window,
@@ -286,8 +313,11 @@ pub(crate) fn inspection_status(
     let Some(status) = layout.status else {
         return (layout, div());
     };
-    let [heading, message] = labels;
-    let announcement = format!("{heading} {message}");
+    let announcement = labels
+        .iter()
+        .map(|(text, _)| text.as_ref())
+        .collect::<Vec<&str>>()
+        .join(" ");
     let notice = status_shell(p)
         .absolute()
         .left(px(status.shell.left))
@@ -310,32 +340,29 @@ pub(crate) fn inspection_status(
                 .flex_col()
                 .whitespace_normal()
                 .text_right()
-                .children(
-                    [
-                        (heading, p.ink),
-                        (message, if failed { p.danger } else { p.quiet }),
-                    ]
-                    .into_iter()
-                    .zip(marks)
-                    .map(|((text, color), mark)| {
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .flex_none()
-                            .flex()
-                            .justify_end()
-                            .gap(px(LABEL_GAP))
-                            .text_color(rgb(color))
-                            .children(mark.map(icon::text_lead))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .child(gpui::Text::new_inaccessible(text)),
-                            )
-                    }),
-                ),
+                .children(labels.into_iter().map(|(text, mark)| {
+                    let color = match mark {
+                        Some(Icon::Lock) => p.ink,
+                        Some(Icon::Warning) => p.danger,
+                        _ => p.quiet,
+                    };
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex_none()
+                        .flex()
+                        .justify_end()
+                        .gap(px(LABEL_GAP))
+                        .text_color(rgb(color))
+                        .children(mark.map(icon::text_lead))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(gpui::Text::new_inaccessible(text)),
+                        )
+                })),
         );
     (layout, notice)
 }
@@ -399,12 +426,11 @@ pub(super) fn layout(
     p: Palette,
     (feedback, notice): (Option<(&'static str, Icon)>, &'static str),
     attention: bool,
-    metrics: StatusMetrics,
+    metrics: Metrics,
     StatusPane {
         layer,
         width,
         source,
-        table,
         sheet_open,
     }: StatusPane,
     // Opens the details. It fills the document row and never affects the fit.
@@ -428,7 +454,26 @@ pub(super) fn layout(
         .as_ref()
         .map(|(text, run)| label_width(window, (*text).into(), run.clone()));
     let notice_width = label_width(window, notice.into(), notice_run.clone());
-    let required = required_width(feedback_width, notice_width, separator);
+    let (text, table, accessible) = match metrics {
+        Metrics::Text(metrics) => (
+            Some(metrics),
+            None,
+            if details.is_some() {
+                metrics.details_accessible_label()
+            } else {
+                metrics.document_accessible_label()
+            },
+        ),
+        Metrics::Table(status) => {
+            let (summary, accessible) = status.document_labels(details.is_some());
+            (None, Some(SharedString::from(summary)), accessible)
+        }
+    };
+    let table_width = table
+        .as_ref()
+        .map(|label| label_width(window, label.clone(), style.to_run(label.len())));
+    let required = required_width(feedback_width, notice_width, separator)
+        + table_width.map_or(0., |w| w + separator + 2. * LABEL_GAP);
 
     // Probe the document lane before introducing selection content.
     let bar = if table.is_some() {
@@ -442,22 +487,11 @@ pub(super) fn layout(
     };
     let fits = |row| row <= lane.centered_width_limit;
     let inline = fits(required);
-    let document = table.map_or_else(
-        || metric_labels(metrics.document),
-        |status| {
-            [
-                status
-                    .location
-                    .unwrap_or_else(|| status.size.clone())
-                    .into(),
-                status.size.into(),
-            ]
-        },
-    );
-    let additions =
-        metric_widths(window, &style, &document).map(|label| label + separator + 2. * LABEL_GAP);
-    let metric_count =
-        fit_metrics(required, additions, fits).min(if document[0] == document[1] { 1 } else { 2 });
+    let document = text.map(|metrics| metric_labels(metrics.document));
+    let additions = document.as_ref().map_or([0.; 2], |labels| {
+        metric_widths(window, &style, labels).map(|label| label + separator + 2. * LABEL_GAP)
+    });
+    let metric_count = fit_metrics(required, additions, fits);
     // Words come first. Without room for everything, the icon goes.
     let marked =
         metric_count == additions.len() && fits(required + additions.iter().sum::<f32>() + MARK);
@@ -472,25 +506,39 @@ pub(super) fn layout(
     } else {
         wrapped_document(
             lane,
-            feedback_width.map_or(notice_width, |width| width.max(notice_width)),
+            feedback_width
+                .into_iter()
+                .chain(table_width)
+                .fold(notice_width, f32::max),
             scale,
             |height| window.pixel_snap(height),
             |wrap_width, line_height| {
-                feedback
-                    .clone()
-                    .into_iter()
-                    .chain([(notice, notice_run)])
-                    .map(|(text, run)| {
-                        label_height_at(window, text.into(), run, wrap_width, line_height)
-                    })
-                    .sum::<Pixels>()
-                    .into()
+                let table_height = table.as_ref().map_or(px(0.), |label| {
+                    label_height_at(
+                        window,
+                        label.clone(),
+                        style.to_run(label.len()),
+                        wrap_width,
+                        line_height,
+                    )
+                });
+                f32::from(
+                    table_height
+                        + feedback
+                            .clone()
+                            .into_iter()
+                            .chain([(notice, notice_run)])
+                            .map(|(text, run)| {
+                                label_height_at(window, text.into(), run, wrap_width, line_height)
+                            })
+                            .sum::<Pixels>(),
+                )
             },
         )
     };
 
-    let selection = metrics
-        .selection
+    let selection = text
+        .and_then(|metrics| metrics.selection)
         .filter(|_| source && !sheet_open)
         .map(metric_labels);
     let selection_text_width = selection.as_ref().map(|labels| {
@@ -566,9 +614,7 @@ pub(super) fn layout(
         .id("document-status")
         .role(Role::Group)
         // The button's name already includes the counts.
-        .when(details.is_none(), |el| {
-            el.aria_label(metrics.document_accessible_label())
-        })
+        .when(details.is_none(), |el| el.aria_label(accessible.clone()))
         .flex()
         .justify_center()
         .when(inline, |el| {
@@ -579,9 +625,14 @@ pub(super) fn layout(
         .children(
             document
                 .into_iter()
+                .flatten()
                 .take(metric_count)
                 .flat_map(|label| [div().text_color(rgb(quiet)).child(label), sep()]),
         )
+        .when_some(table, |el, label| {
+            el.child(marked_text(None, gpui::Text::new_inaccessible(label)).text_color(rgb(quiet)))
+                .when(inline, |el| el.child(sep()))
+        })
         .when_some(feedback, |el, feedback| {
             el.child(feedback).when(inline, |el| el.child(sep()))
         })
@@ -604,8 +655,7 @@ pub(super) fn layout(
                         .id("selection-status")
                         .role(Role::Group)
                         .aria_label(
-                            metrics
-                                .selection_accessible_label()
+                            text.and_then(StatusMetrics::selection_accessible_label)
                                 .expect("visible selection"),
                         )
                         .flex()
@@ -647,10 +697,10 @@ pub(super) fn layout(
             },
         )
         // Paint the button's fill beneath the text, which takes no input.
-        .children(details.map(|button| {
-            place(button, bounds.document, bounds.shell)
-                .aria_label(metrics.details_accessible_label())
-        }))
+        .children(
+            details
+                .map(|button| place(button, bounds.document, bounds.shell).aria_label(accessible)),
+        )
         .child(document);
     (layout, Some(shell))
 }
@@ -776,6 +826,47 @@ fn status_shell(p: Palette) -> Div {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narrow_inspection_keeps_reason_bytes_and_the_table_position_together() {
+        let labels = inspection_labels(
+            "Read only · Not writable".into(),
+            "Bytes 1–64".into(),
+            Some(table_tools::Status {
+                location: Some("Row 2 · Col 1".into()),
+                size: "3 × 2".into(),
+            }),
+            false,
+        );
+        assert_eq!(
+            labels
+                .iter()
+                .map(|(text, _)| text.as_ref())
+                .collect::<Vec<&str>>(),
+            [
+                "Read only · Not writable",
+                "Bytes 1–64",
+                "Row 2 · Col 1 · 3 × 2"
+            ]
+        );
+        let pane = 405.;
+        let tools = crate::content::table::tools::bar_width(pane);
+        let layout = inspection_notice_layout(
+            pane,
+            tools,
+            500.,
+            1.,
+            |h| h,
+            |width, line| {
+                assert!(width < pane);
+                f32::from(line) * (labels.len() + 1) as f32
+            },
+        );
+        let status = layout.status.expect("visible");
+        assert!(status.document.height >= LINE_HEIGHT * 4.);
+        assert!(status.shell.left >= placement::EDGE);
+        assert!(layout.clearance >= status.shell.height + status.shell.bottom);
+    }
 
     #[test]
     fn inspection_notice_reserves_the_wrapped_range_tail_at_fractional_scale() {

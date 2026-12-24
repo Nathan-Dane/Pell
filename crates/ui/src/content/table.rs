@@ -5,10 +5,14 @@ mod tests;
 
 use crate::Palette;
 use gpui::{Div, Font, FontFeatures, FontWeight, Role, Stateful, Window, div, prelude::*, px};
-use pell_design::table::{Automatic, Bounds, Layout, Scroll, Viewport};
+use pell_design::table::{
+    Automatic, Bounds, Cell as DisplayCell, Hit, Layout, Movement, Scroll, Viewport,
+};
 use pell_views::surface::{
     SurfaceKey,
-    table::{Cell, CellKind, GridState, Position, TableError, TableState, Window as Cells},
+    table::{
+        Cell, CellKind, GridState, IndexKey, Position, TableError, TableState, Window as Cells,
+    },
 };
 use std::sync::{Arc, LazyLock};
 
@@ -18,11 +22,18 @@ static TABULAR: LazyLock<FontFeatures> =
 #[derive(Default)]
 pub(crate) struct Renderer {
     widths: Option<Widths>,
-    frame: Option<(Frame, f32)>,
+    frame: Option<PaintedFrame>,
+}
+
+struct PaintedFrame {
+    key: SurfaceKey,
+    geometry: Frame,
+    position: Position,
+    row_height: f32,
 }
 
 struct Widths {
-    key: SurfaceKey,
+    key: IndexKey,
     font: Font,
     columns: Automatic,
 }
@@ -69,9 +80,13 @@ fn preview_width(cell: &Cell, measure: impl Fn(&str) -> f32) -> f32 {
 }
 
 impl Widths {
+    fn matches(&self, grid: &GridState<'_>, font: &Font) -> bool {
+        self.key == grid.index_key() && &self.font == font
+    }
+
     fn measure(grid: &GridState<'_>, window: &Window, font: Font) -> Result<Self, TableError> {
-        let key = grid.surface_key();
-        let sample = grid.width_sample(key)?;
+        let key = grid.index_key();
+        let sample = grid.width_sample(grid.surface_key())?;
         let records = complete_records(grid, &sample);
         let mut widths = vec![48_f32; grid.index().columns()];
         let sizes: &[f32] = if records.is_some_and(|n| n <= 64) {
@@ -93,7 +108,7 @@ impl Widths {
                         let mut run = window.text_style().to_run(text.len());
                         run.font = font.clone();
                         // Reserve the first record at header weight in either mode.
-                        if row == 0 {
+                        if sample.file_record(row) == Some(0) {
                             run.font.weight = FontWeight::SEMIBOLD;
                         }
                         let line = window.text_system().shape_line(
@@ -141,26 +156,90 @@ fn shifted(mut scroll: Scroll, base: usize, row: f32, x: f32, y: f32) -> Scroll 
     scroll
 }
 
+fn selected(grid: &GridState<'_>) -> Option<DisplayCell> {
+    let (record, column) = grid.selected?;
+    Some(DisplayCell {
+        row: grid.display_row(record)?,
+        column,
+    })
+}
+
+fn select(grid: &mut GridState<'_>, cell: DisplayCell, scroll: Scroll) -> bool {
+    let Some(record) = grid.file_record(cell.row) else {
+        return false;
+    };
+    grid.set_selected(Some((record, cell.column)));
+    grid.set_position(position(scroll));
+    true
+}
+
 impl Renderer {
+    fn current_frame(
+        &self,
+        grid: &GridState<'_>,
+        key: SurfaceKey,
+    ) -> Option<(&PaintedFrame, &Automatic)> {
+        let frame = self.frame.as_ref()?;
+        let widths = self.widths.as_ref()?;
+        (frame.key == key && key == grid.surface_key() && widths.key == grid.index_key())
+            .then_some((frame, &widths.columns))
+    }
+
+    pub(crate) fn pick(&self, grid: &mut GridState<'_>, key: SurfaceKey, x: f32, y: f32) -> bool {
+        let Some((frame, columns)) = self.current_frame(grid, key) else {
+            return false;
+        };
+        // Wheel and keyboard events can move the viewport before GPUI redraws.
+        // Never hit-test a cell that has not been painted at this point.
+        if frame.position != grid.position {
+            return false;
+        }
+        let layout = frame.geometry.layout(columns, current(grid));
+        let Some(Hit::Cell { row, column }) = layout.hit(x, y) else {
+            return false;
+        };
+        let cell = DisplayCell { row, column };
+        let Some(scroll) = layout.reveal(cell) else {
+            return false;
+        };
+        select(grid, cell, scroll)
+    }
+
+    pub(crate) fn navigate(
+        &self,
+        grid: &mut GridState<'_>,
+        key: SurfaceKey,
+        movement: Movement,
+    ) -> bool {
+        let Some((frame, columns)) = self.current_frame(grid, key) else {
+            return false;
+        };
+        let Some(from) = selected(grid) else {
+            return false;
+        };
+        let layout = frame.geometry.layout(columns, current(grid));
+        let Some((cell, scroll)) = layout.navigate(from, movement) else {
+            return false;
+        };
+        select(grid, cell, scroll)
+    }
+
     pub(crate) fn row_height(&self) -> f32 {
-        self.frame.as_ref().map_or(0., |(_, height)| *height)
+        self.frame.as_ref().map_or(0., |frame| frame.row_height)
     }
 
     pub(crate) fn scroll(&self, grid: &mut GridState<'_>, key: SurfaceKey, x: f32, y: f32) -> bool {
-        let (Some(widths), Some((frame, row_height))) = (&self.widths, &self.frame) else {
+        let Some((frame, columns)) = self.current_frame(grid, key) else {
             return false;
         };
-        if widths.key != key || key != grid.surface_key() {
-            return false;
-        }
         let next = shifted(
             current(grid),
-            usize::from(frame.view.header),
-            *row_height,
+            usize::from(frame.geometry.view.header),
+            frame.row_height,
             x,
             y,
         );
-        let next = position(frame.layout(&widths.columns, next).scroll());
+        let next = position(frame.geometry.layout(columns, next).scroll());
         if next == grid.position {
             return false;
         }
@@ -173,6 +252,7 @@ impl Renderer {
         grid: &mut GridState<'_>,
         width: f32,
         height: f32,
+        focused: bool,
         p: Palette,
         window: &Window,
     ) -> Stateful<Div> {
@@ -191,11 +271,7 @@ impl Renderer {
             .font(font.clone())
             .bg(gpui::rgb(p.paper));
         self.frame = None;
-        if self
-            .widths
-            .as_ref()
-            .is_none_or(|w| w.key != grid.surface_key() || w.font != font)
-        {
+        if self.widths.as_ref().is_none_or(|w| !w.matches(grid, &font)) {
             self.widths = Widths::measure(grid, window, font).ok();
         }
         let Some(widths) = &self.widths else {
@@ -213,11 +289,16 @@ impl Renderer {
             scale: window.scale_factor(),
         };
         let layout = frame.layout(&widths.columns, current(grid));
-        let Ok(rows) = paint::rows(grid, &layout, frame.view, p) else {
+        let Ok(rows) = paint::rows(grid, &layout, frame.view, focused, p) else {
             return root;
         };
         grid.set_position(position(layout.scroll()));
-        self.frame = Some((frame, layout.row_height()));
+        self.frame = Some(PaintedFrame {
+            key: grid.surface_key(),
+            geometry: frame,
+            position: grid.position,
+            row_height: layout.row_height(),
+        });
         root.child(rows)
     }
 }

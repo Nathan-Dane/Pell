@@ -570,7 +570,11 @@ you test states such as replacement confirmation without risking a document.
   [native measurement](../crates/ui/src/content/table.rs) and
   [visible cells](../crates/ui/src/content/table/paint.rs).
   [Table layout](../crates/design/src/table.rs) owns fit, scrolling and pin limits.
-  Run `cargo test --locked -p pell-ui --lib content::table`.
+  [Navigation](../crates/design/src/table/navigation.rs) moves through display
+  rows. The renderer maps them to [file records](../crates/views/src/surface/table/order.rs)
+  for selection and caches column widths by index and font.
+  Run `cargo test --locked -p pell-ui --lib content::table` and
+  `cargo test --locked -p pell-ui --lib gallery::table`.
 - Follow [gallery startup](../apps/gallery/src/main.rs) to
   [portable examples](../crates/views/src/presentation/gallery.rs) and
   [native controls](../crates/ui/src/gallery.rs). Check

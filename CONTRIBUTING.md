@@ -489,9 +489,17 @@ Run `cargo run --locked -p pell-gallery -- --table --large --header --pin`.
 In Notes, compare the multiline marker in batch 0003, blank field in 0004 and
 dotted missing field in 0005. Inspect the full multiline value in the
 accessibility tree. Scroll sideways and check that the moving cells and rules
-fade at the pinned edge while the first column stays clear. Use the wheel,
-Shift-wheel, arrow keys or Page Up and Page Down to scroll. Wheel events over
-native window buttons should leave the table in place.
+fade at the pinned edge while the first column stays clear. Use the wheel and
+Shift-wheel to scroll without moving the selection. Wheel events over native
+window buttons should leave the table in place.
+
+Click a cell, including one in the fixed header. Check the focus ring and
+the highlighted body row. Without `--header`, check the row and column numbers.
+Move with the arrows or Page Up and Page Down. Home and End select the first
+and last cells in the row. Hold Command or Control with an arrow to jump to
+an edge, or with Home or End to reach the first or last cell in the table.
+Check that moving back toward the pinned column reveals the selected cell
+clear of the fade when space allows.
 
 The Controls page ends with the Markdown icons at every size, at three weights and
 on four backgrounds. They are only there to look at.

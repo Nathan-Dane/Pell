@@ -58,7 +58,9 @@ impl Automatic {
     /// uses the original unzoomed measurement.
     pub fn refine_fit(&mut self, widths: &[f32]) -> Option<()> {
         let (_, columns) = self.complete.as_mut()?;
-        if widths.len() + 1 != columns.edges.len() {
+        if widths.len() + 1 != columns.edges.len()
+            || widths.iter().any(|w| !w.is_finite() || *w <= 0.)
+        {
             return None;
         }
         *columns = Columns::measure(widths.iter().map(|&w| w.max(48.)), 1.)?;

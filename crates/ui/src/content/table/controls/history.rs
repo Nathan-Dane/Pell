@@ -135,7 +135,7 @@ impl MoveGuard {
 #[derive(Default)]
 pub(crate) struct Rebuild {
     failed: Option<SurfaceKey>,
-    retry: Option<gpui::Task<()>>,
+    retry: Option<(SurfaceKey, gpui::Task<()>)>,
     reveal: bool,
     from_source: bool,
     widths: Option<Box<Widths>>,
@@ -146,9 +146,17 @@ impl Rebuild {
     pub(crate) fn unmount(&mut self, scene: Option<Box<Scene>>) {
         self.retry = None;
         self.landing = None;
+        self.retain_widths(scene);
+    }
+
+    fn retain_widths(&mut self, scene: Option<Box<Scene>>) {
         if let Some(scene) = scene {
             self.widths = scene.renderer.widths.map(Box::new);
         }
+    }
+
+    fn wake(&mut self) -> bool {
+        self.retry.take().is_some()
     }
 
     fn outside_table(&mut self, sessions: &WindowSessions) {
@@ -175,21 +183,38 @@ impl Rebuild {
 
     // Only the active, unindexed pane reaches this path. Views enforces the
     // 128 KiB bound and owns both capture and checked delivery.
-    fn prepare(&mut self, sessions: &mut WindowSessions, key: SurfaceKey) -> bool {
-        if self.failed == Some(key) {
-            return false;
+    fn prepare(
+        &mut self,
+        sessions: &mut WindowSessions,
+        key: SurfaceKey,
+        schedule: impl FnOnce() -> gpui::Task<()>,
+    ) {
+        if self.failed == Some(key)
+            || self
+                .retry
+                .as_ref()
+                .is_some_and(|(pending, _)| *pending == key)
+        {
+            return;
         }
         self.failed = None;
-        match sessions.table_work() {
-            Ok(Some(work)) => match sessions.deliver_table(work.execute()) {
-                Accepted::Visible => self.reveal = true,
-                Accepted::Failed(_) => self.failed = Some(key),
-                Accepted::Dropped | Accepted::Hidden => return true,
-            },
-            Err(Rejection::Busy) | Ok(None) => return true,
-            Err(_) => self.failed = Some(key),
+        self.retry = None;
+        let result = match sessions.table_work() {
+            Ok(Some(work)) => sessions.deliver_table(work.execute()),
+            Err(Rejection::Busy) | Ok(None) => {
+                self.retry = Some((key, schedule()));
+                return;
+            }
+            Err(_) => {
+                self.failed = Some(key);
+                return;
+            }
+        };
+        match result {
+            Accepted::Visible => self.reveal = true,
+            Accepted::Failed(_) => self.failed = Some(key),
+            Accepted::Dropped | Accepted::Hidden => self.retry = Some((key, schedule())),
         }
-        false
     }
 }
 
@@ -236,27 +261,26 @@ impl Host {
                 .map(|g| g.index_key())
         };
         let mut current = index(&self.sessions);
-        if current.is_none() && self.rebuild.retry.is_none() {
-            if self.rebuild.prepare(&mut self.sessions, key) {
+        if current.is_none() {
+            self.rebuild.prepare(&mut self.sessions, key, || {
                 // Capture tickets and the process-wide slots can be released
                 // outside this window. Arm just one wake while it is blocked.
                 let timer = cx
                     .background_executor()
                     .timer(std::time::Duration::from_millis(50));
-                self.rebuild.retry = Some(cx.spawn(async move |host, cx| {
+                cx.spawn(async move |host, cx| {
                     timer.await;
                     let _ = host.update(cx, |host, cx| {
-                        host.rebuild.retry = None;
-                        cx.notify();
+                        if host.rebuild.wake() {
+                            cx.notify();
+                        }
                     });
-                }));
-            }
+                })
+            });
             current = index(&self.sessions);
         }
         if self.table.as_ref().map(|s| s.index) != current {
-            if let Some(scene) = self.table.take() {
-                self.rebuild.widths = scene.renderer.widths.map(Box::new);
-            }
+            self.rebuild.retain_widths(self.table.take());
             if let Some(index) = current {
                 let files = self.table_files();
                 if let Some(mut scene) = Scene::new(&mut self.sessions, files, window, cx) {
@@ -363,7 +387,7 @@ impl Host {
                     }
                 }
                 // Even a retired scene's move releases a reservation.
-                if host.rebuild.retry.take().is_some() {
+                if host.rebuild.wake() {
                     cx.notify();
                 }
             });
@@ -382,7 +406,7 @@ mod tests {
 
     fn prepare(state: &mut Rebuild, sessions: &mut WindowSessions) -> Choices {
         let key = table_key(sessions).expect("table");
-        assert!(!state.prepare(sessions, key));
+        state.prepare(sessions, key, || panic!("unexpected retry"));
         let mut live = grid(sessions).expect("ready in the same frame");
         assert!(state.take_reveal(&mut live));
         assert!(!state.take_reveal(&mut live));
@@ -578,7 +602,7 @@ mod tests {
         let key = table_key(&sessions).expect("new binding");
         rebuild.failed = Some(key);
         assert_eq!(rebuild.label(), pell_views::commands::UNAVAILABLE);
-        assert!(!rebuild.prepare(&mut sessions, key));
+        rebuild.prepare(&mut sessions, key, || panic!("terminal failure"));
         assert!(grid(&mut sessions).is_none());
     }
 
@@ -616,8 +640,9 @@ mod tests {
         assert_eq!(text(&s), original);
 
         let key = table_key(&s).expect("table");
-        assert!(rebuild.prepare(&mut s, key));
+        rebuild.prepare(&mut s, key, || gpui::Task::ready(()));
         assert!(!moves.finish(&mut s, held.run(|| false).ok()));
+        assert!(rebuild.wake());
         let retired = s.table_work().expect("available").expect("rebuild");
         s.cancel_table();
         assert_eq!(s.deliver_table(retired.execute()), Accepted::Dropped);
@@ -737,9 +762,14 @@ mod tests {
         let _second = reserve();
         let mut state = Rebuild::default();
         let key = table_key(&s).expect("table");
-        assert!(state.prepare(&mut s, key));
+        state.prepare(&mut s, key, || gpui::Task::ready(()));
+        state.prepare(&mut s, key, || panic!("duplicate timer"));
         assert_eq!(state.label(), pell_views::commands::LOADING);
+        assert!(state.wake());
+        state.prepare(&mut s, key, || gpui::Task::ready(()));
         drop(first);
+        assert!(state.wake());
+        assert!(!state.wake());
         prepare(&mut state, &mut s);
     }
 

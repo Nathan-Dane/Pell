@@ -212,6 +212,9 @@ pub struct TablePane {
     // Absolute directed endpoints for this selection, or the baseline
     // while Source is displayed before a rebuild.
     source: Option<(u64, u64)>,
+    // Survives content revisions. Only the live Source pane can supply
+    // endpoints for a new index, including after Undo during a rebuild.
+    follow_source: bool,
     movement: Option<std::sync::Arc<()>>,
     projection: Option<order::Projection>,
     order_cleared: bool,
@@ -243,6 +246,7 @@ impl TablePane {
         if self.cursor.selected != selected {
             self.movement = None;
             self.source = None;
+            self.follow_source = false;
             self.cursor.decoded_offset = None;
             self.cursor.selected = selected;
         }
@@ -393,6 +397,10 @@ impl<S: DerefMut<Target = TablePane>> GridState<'_, S> {
 
     /// Drag autoscroll changes only the viewport.
     pub fn set_position(&mut self, position: Position) {
+        if self.selected.is_some() && self.position != position {
+            // Preserve the grid viewport on subsequent history changes.
+            self.state.follow_source = false;
+        }
         self.state.cursor.position = position;
     }
 

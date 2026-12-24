@@ -19,7 +19,6 @@ pub(crate) struct Table {
     dialect: Dialect,
     ready: Option<Ready>,
     state: TablePane,
-    map_on_delivery: bool,
     current: Option<Request>,
     running: Arc<()>,
 }
@@ -37,7 +36,6 @@ impl Table {
             content,
             dialect,
             state: TablePane::default(),
-            map_on_delivery: false,
             ready: Some(Ready {
                 bytes,
                 offsets: offsets.into(),
@@ -100,7 +98,7 @@ impl Table {
     }
 
     pub(crate) fn needs_source_mapping(&self) -> bool {
-        self.map_on_delivery
+        self.state.follow_source
     }
 
     pub(crate) fn order_cleared(&self) -> bool {
@@ -135,10 +133,9 @@ impl Table {
         let Some(ready) = &self.ready else {
             // A grid edit keeps its cursor unless Source chose a new target.
             // Repeated visits before delivery must not lose that choice.
-            self.map_on_delivery |= self.state.source.take() != Some(endpoints);
+            self.state.follow_source |= self.state.source.take() != Some(endpoints);
             return Ok(());
         };
-        self.map_on_delivery = false;
         if self.state.source == Some(endpoints) {
             return Ok(());
         }
@@ -149,6 +146,7 @@ impl Table {
             // The head may be in an unfinished record beyond the index.
             // Keep the directed selection until a real grid choice replaces it.
             self.state.set_selected(None);
+            self.state.follow_source = true;
             self.state.source = Some(endpoints);
             return Ok(());
         };
@@ -170,6 +168,7 @@ impl Table {
                 ..Default::default()
             };
         }
+        self.state.follow_source = true;
         self.state.cursor.decoded_offset = Some(caret.decoded_offset);
         self.state.source = Some(endpoints);
         Ok(())
@@ -195,6 +194,7 @@ impl Table {
     }
 
     pub(crate) fn select_moved(&mut self, record: usize, column: usize) {
+        self.state.follow_source = false;
         self.state.set_selected(Some((record, column)));
     }
 
@@ -212,8 +212,8 @@ impl Table {
             self.state.projection = None;
             self.state.empty_column = None;
             self.state.order_cleared = false;
-            self.map_on_delivery = false;
             if self.dialect != dialect {
+                self.state.follow_source = false;
                 self.state.cursor = Default::default();
             } else {
                 self.state.cursor.decoded_offset = None;

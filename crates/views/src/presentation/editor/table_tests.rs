@@ -843,3 +843,85 @@ fn table_switch_unclosed_tail_keeps_both_source_endpoints() {
     switch(p);
     assert_eq!(p.source_capture().expect("restored").selection(), backwards);
 }
+
+#[test]
+fn table_switch_undo_follows_the_live_source_caret_regardless_of_delivery_order() {
+    let _guard = TABLE_JOB_TEST.lock().expect("exclusive slots");
+    for deliver_first in [false, true] {
+        let mut window = WindowSessions::new(opened().0);
+        let id = window.active_id().expect("tab");
+        let p = presenter(&mut window);
+        p.table_mut(id).expect("table").set_selected(Some((1, 0)));
+        switch(p);
+        let input = p.source_input().expect("source");
+        let end = input.text.encode_utf16().count();
+        let original_end = input.text.len();
+        p.insert_source(&input, Some(end - 1..end), "longer")
+            .expect("replace last field");
+        switch(p);
+        let reply = work(&mut window).execute();
+        let late = if deliver_first {
+            assert_eq!(window.deliver_table(reply), Accepted::Visible);
+            None
+        } else {
+            Some(reply)
+        };
+        let p = presenter(&mut window);
+        p.activate(p.present().undo.activation.expect("undo"));
+        if let Some(reply) = late {
+            assert_eq!(window.deliver_table(reply), Accepted::Dropped);
+        }
+        rebuild(&mut window);
+        let p = presenter(&mut window);
+        let grid = p.table(id).expect("restored table");
+        assert_eq!(grid.selected, Some((4, 1)));
+        assert_eq!(grid.decoded_offset, Some(1));
+        switch(p);
+        let restored = p.source_input().expect("restored source");
+        assert_eq!(restored.text, input.text);
+        assert_eq!(restored.selected(), original_end..original_end);
+    }
+}
+
+#[test]
+fn table_switch_undo_recovers_a_backwards_selection_in_an_unfinished_record() {
+    let _guard = TABLE_JOB_TEST.lock().expect("exclusive slots");
+    let mut window = WindowSessions::new(opened().0);
+    let id = window.active_id().expect("tab");
+    let p = presenter(&mut window);
+    p.table_mut(id).expect("table").set_selected(Some((1, 0)));
+    switch(p);
+    let input = p.source_input().expect("source");
+    let start = input.text.find("1,2\n1,2").expect("last two rows");
+    let at = input.text[..start].encode_utf16().count();
+    p.insert_source(&input, Some(at..at), "\"")
+        .expect("open quote");
+    let source = p.source_input().expect("unfinished");
+    let end = source.text.len();
+    let backwards = |end: usize| Selection {
+        anchor: crate::presentation::Anchor {
+            byte: end,
+            ..source.selection().anchor
+        },
+        head: crate::presentation::Anchor {
+            byte: end - 1,
+            ..source.selection().head
+        },
+    };
+    p.select_source(&source, backwards(end))
+        .expect("select last field backwards");
+    switch(p);
+    rebuild(&mut window);
+    let p = presenter(&mut window);
+    assert_eq!(p.table(id).expect("stopped").selected, None);
+    p.activate(p.present().undo.activation.expect("undo opening quote"));
+    rebuild(&mut window);
+    let p = presenter(&mut window);
+    let grid = p.table(id).expect("complete");
+    assert_eq!(grid.selected, Some((4, 1)));
+    assert_eq!(grid.decoded_offset, Some(0));
+    switch(p);
+    let restored = p.source_input().expect("source");
+    assert_eq!(restored.text, input.text);
+    assert_eq!(restored.selection(), backwards(end - 1));
+}

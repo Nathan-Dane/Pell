@@ -157,3 +157,24 @@ fn distant_jumps_place_the_last_cell_above_the_toolbar_and_return_to_row_zero() 
         Some((cell(0, 0), Scroll::default()))
     );
 }
+
+#[test]
+fn fractional_zoom_counts_a_page_through_the_last_fully_placed_row() {
+    let columns = Columns::new(&[80.], 1.2).expect("columns");
+    for (height, last) in [(700., 14), (699.99, 13)] {
+        let view = Viewport {
+            height,
+            header: false,
+            ..VIEW
+        };
+        let grid = columns.layout(view, Scroll::default());
+        assert_eq!(grid.row(14).expect("visible row").end, 600.);
+        let (target, scroll) = grid.navigate(cell(0, 0), Movement::PageDown).expect("page");
+        assert_eq!(target, cell(last, 0));
+        assert_eq!(scroll, grid.scroll());
+        assert_eq!(
+            grid.navigate(target, Movement::PageUp),
+            Some((cell(0, 0), grid.scroll()))
+        );
+    }
+}

@@ -36,8 +36,15 @@ impl Layout<'_> {
         let last_row = self.view.records - 1;
         let last_column = self.columns.edges.len() - 2;
         let page = || {
-            let room = self.view.height - self.top - BOTTOM_CLEARANCE;
-            let whole_rows = (room / self.row_height) as usize;
+            let bottom = self.view.height - BOTTOM_CLEARANCE;
+            // Division can round an exact fit down. Check the nearest row
+            // boundary using the same pixel placement as row_top.
+            let nearest = ((bottom - self.top) / self.row_height).round() as usize;
+            let whole_rows = if self.top + nearest as f32 * self.row_height > bottom {
+                nearest.saturating_sub(1)
+            } else {
+                nearest
+            };
             whole_rows.saturating_sub(1).max(1)
         };
         let Cell {

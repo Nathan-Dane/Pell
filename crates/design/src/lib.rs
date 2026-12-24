@@ -1,6 +1,7 @@
 //! Portable appearance and placement shared by the kit.
 pub mod appearance;
 pub mod placement;
+pub mod table;
 
 pub const CONTROL_HEIGHT: f32 = 32.;
 pub const CONTROL_RADIUS: f32 = 8.;

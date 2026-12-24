@@ -315,10 +315,7 @@ fn compact_hex_rows_include_the_tail_and_share_the_block_heading() {
     assert_eq!(
         rows(16),
         [
-            (
-                8192,
-                "80 81 82 83 84 85 86 87 88 89 8A 8B 8C 8D 8E".into()
-            ),
+            (8192, "80 81 82 83 84 85 86 87 88 89 8A 8B 8C 8D 8E".into()),
             (8207, "Text \"🌱\"".into())
         ]
     );

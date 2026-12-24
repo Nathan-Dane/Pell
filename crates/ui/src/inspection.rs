@@ -151,7 +151,7 @@ fn inspection_scroll_clearance_preserves_spacing_and_page_overlap() {
 
 #[test]
 fn only_accepted_page_changes_transfer_focus_to_the_listing() {
-    use pell_views::presentation::SourcePage;
+    use pell_views::presentation::{SourcePage, SourceSpan};
     let mut session = Inspection::new(|index| {
         Ok(SourcePage {
             offset: index,

@@ -8,7 +8,7 @@ mod scanner;
 
 pub use encode::{Unrepresentable, encode, replace};
 pub use evidence::{Evidence, Weakness, sample};
-pub use fields::{Field, FieldError, Form, fields, value};
+pub use fields::{Field, FieldError, Form, decoded_offset, fields, value};
 pub use reorder::{MoveError, RecordMove, move_record};
 pub use scanner::{End, Limit, MAX_FIELDS, MAX_STEP_BYTES, Record, Scanner, Step};
 

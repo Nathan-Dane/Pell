@@ -19,17 +19,8 @@ pub(crate) struct Table {
     dialect: Dialect,
     ready: Option<Ready>,
     state: TablePane,
-    // Keep an exact Source caret when the same cell returns, including
-    // a missing cell or empty projection with no equivalent Source range.
-    link: Option<SourceLink>,
     current: Option<Request>,
     running: Arc<()>,
-}
-
-struct SourceLink {
-    cell: Option<(usize, usize)>,
-    anchor: u64,
-    head: u64,
 }
 
 impl Table {
@@ -49,7 +40,6 @@ impl Table {
                 bytes,
                 offsets: offsets.into(),
             }),
-            link: None,
             current: None,
             running: Arc::new(()),
         })
@@ -112,12 +102,11 @@ impl Table {
         self.state.cursor.selected.is_none()
     }
 
-    pub(crate) fn source_unchanged(&self) -> bool {
-        self.ready.is_none()
-            || self
-                .link
-                .as_ref()
-                .is_some_and(|link| link.cell == self.state.cursor.selected)
+    pub(crate) fn retain_source(&mut self, endpoints: (u64, u64)) -> bool {
+        if self.ready.is_none() {
+            self.state.source = Some(endpoints);
+        }
+        self.state.source.is_some()
     }
 
     pub(crate) fn source_range(&self) -> Result<Option<std::ops::Range<u64>>, TableError> {
@@ -132,29 +121,30 @@ impl Table {
             .field_range(&ready.bytes, self.dialect, record, column)
     }
 
-    pub(crate) fn remember_source(&mut self, anchor: u64, head: u64) {
-        self.link = Some(SourceLink {
-            cell: self.state.cursor.selected,
-            anchor,
-            head,
-        });
+    pub(crate) fn remember_unmapped(&mut self, endpoints: (u64, u64)) {
+        self.state.source = Some(endpoints);
     }
 
     /// Returns whether revealing a newly chosen record cleared the projection.
-    pub(crate) fn follow_source(&mut self, anchor: u64, head: u64) -> Result<bool, TableError> {
+    pub(crate) fn follow_source(&mut self, endpoints: (u64, u64)) -> Result<bool, TableError> {
         let Some(ready) = &self.ready else {
+            // A move owns the destination until Source chooses another field.
+            // Delivery will resolve the live endpoints against the new index.
+            if self.state.source.take() != Some(endpoints) {
+                self.state.set_selected(None);
+            }
             return Ok(false);
         };
-        if self
-            .link
-            .as_ref()
-            .is_some_and(|link| link.anchor == anchor && link.head == head)
-        {
+        if self.state.source == Some(endpoints) {
             return Ok(false);
         }
-        let Some(cell) = ready.offsets.caret(&ready.bytes, self.dialect, head)? else {
+        let Some(caret) = ready
+            .offsets
+            .caret(&ready.bytes, self.dialect, endpoints.1)?
+        else {
             return Ok(false);
         };
+        let cell = caret.cell;
         let mut cleared = false;
         if self.state.cursor.selected != Some(cell) {
             let mut row = cell.0;
@@ -173,7 +163,8 @@ impl Table {
                 ..Default::default()
             };
         }
-        self.remember_source(anchor, head);
+        self.state.cursor.decoded_offset = Some(caret.decoded_offset);
+        self.state.source = Some(endpoints);
         Ok(cleared)
     }
 
@@ -208,7 +199,7 @@ impl Table {
         if (content, dialect) != (self.content, self.dialect) {
             self.current = None;
             self.ready = None;
-            self.link = None;
+            self.state.source = None;
             self.cancel_order();
             self.cancel_move();
             self.state.projection = None;

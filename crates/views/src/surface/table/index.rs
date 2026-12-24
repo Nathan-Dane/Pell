@@ -1,6 +1,6 @@
 use super::{Dialect, IndexKey, Stop, TableError, TableState};
 use pell_actions::{EDITABLE_LIMIT, files::TextCheck};
-use pell_format_tabular::{End, Field, MAX_STEP_BYTES, Record, Scanner, fields};
+use pell_format_tabular::{End, Field, MAX_STEP_BYTES, Record, Scanner, decoded_offset, fields};
 use std::{ops::Range, sync::Arc};
 
 /// One offset per complete record. The borrowed input is the source of truth
@@ -16,6 +16,11 @@ pub(super) struct Offsets {
     scanned: usize,
     columns: usize,
     state: TableState,
+}
+
+pub(super) struct Caret {
+    pub cell: (usize, usize),
+    pub decoded_offset: usize,
 }
 
 impl Offsets {
@@ -177,7 +182,7 @@ impl Offsets {
         bytes: &[u8],
         dialect: Dialect,
         offset: u64,
-    ) -> Result<Option<(usize, usize)>, TableError> {
+    ) -> Result<Option<Caret>, TableError> {
         if offset > self.scanned as u64
             || (offset == self.scanned as u64 && self.state != TableState::Complete)
         {
@@ -187,11 +192,17 @@ impl Offsets {
             return Ok(None);
         };
         let mut fields = Vec::new();
-        self.record(bytes, dialect, record, &mut fields)?;
-        Ok(fields
-            .iter()
-            .rposition(|field| field.range.start <= offset)
-            .map(|column| (record, column)))
+        let (body, at) = self.record(bytes, dialect, record, &mut fields)?;
+        let Some(column) = fields.iter().rposition(|field| field.range.start <= offset) else {
+            return Ok(None);
+        };
+        let field = &fields[column];
+        let decoded_offset = decoded_offset(body, at, field, dialect, offset.min(field.range.end))
+            .map_err(TableError::Field)?;
+        Ok(Some(Caret {
+            cell: (record, column),
+            decoded_offset,
+        }))
     }
 
     fn record<'a>(

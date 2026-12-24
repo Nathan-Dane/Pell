@@ -209,6 +209,9 @@ pub struct TablePane {
     compact: bool,
     requested_pins: usize,
     cursor: GridCursor,
+    // Absolute directed endpoints for this selection, or the baseline
+    // while Source is displayed before a rebuild.
+    source: Option<(u64, u64)>,
     movement: Option<std::sync::Arc<()>>,
     projection: Option<order::Projection>,
     pending: Option<std::sync::Arc<()>>,
@@ -221,6 +224,9 @@ pub struct GridCursor {
     pub position: Position,
     /// File record and column, independent of display order.
     pub selected: Option<(usize, usize)>,
+    /// UTF-8 byte position of the Source head within the decoded cell.
+    /// Absent for a missing field or a selection made in the grid.
+    pub decoded_offset: Option<usize>,
 }
 
 impl<S: Deref<Target = TablePane>> Deref for GridState<'_, S> {
@@ -235,6 +241,8 @@ impl TablePane {
     fn set_selected(&mut self, selected: Option<(usize, usize)>) {
         if self.cursor.selected != selected {
             self.movement = None;
+            self.source = None;
+            self.cursor.decoded_offset = None;
             self.cursor.selected = selected;
         }
     }

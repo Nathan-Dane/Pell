@@ -693,3 +693,50 @@ fn table_switch_rejects_retired_jobs_and_maps_after_source_edits_and_history() {
     assert!(p.source_capture().is_some());
     assert_eq!(script.requests(), [(0, TEXT.len() + 1)]);
 }
+
+#[test]
+fn table_switch_before_rebuild_only_overrides_a_move_for_new_source_endpoints() {
+    let _guard = TABLE_JOB_TEST.lock().expect("exclusive slots");
+    for choose in [false, true] {
+        let mut window = WindowSessions::new(opened().0);
+        let id = window.active_id().expect("tab");
+        let moved = planned(&mut window, 2, 0);
+        assert_eq!(window.deliver_table_move(moved), Ok(true));
+        let late = work(&mut window).execute();
+        let p = presenter(&mut window);
+        switch(p);
+        let input = p.source_input().expect("source");
+        let start = input.text.find("a,b").expect("second record");
+        if choose {
+            let at = |byte| crate::presentation::Anchor {
+                byte,
+                affinity: crate::presentation::Affinity::After,
+            };
+            p.select_source(
+                &input,
+                Selection {
+                    anchor: at(start + 1),
+                    head: at(start),
+                },
+            )
+            .expect("select a backwards");
+        }
+        let selection = p.source_capture().expect("live").selection();
+        switch(p);
+        assert!(p.table(id).is_none());
+        assert_eq!(window.deliver_table(late), Accepted::Dropped);
+        let current = work(&mut window).execute();
+        assert_eq!(window.deliver_table(current), Accepted::Visible);
+        let p = presenter(&mut window);
+        let grid = p.table(id).expect("rebuilt");
+        assert_eq!(grid.selected, Some(if choose { (1, 0) } else { (0, 1) }));
+        assert_eq!(grid.decoded_offset, choose.then_some(0));
+        switch(p);
+        let restored = p.source_input().expect("source");
+        if choose {
+            assert_eq!(restored.selection(), selection);
+        } else {
+            assert_eq!(&restored.text[restored.selected()], "3");
+        }
+    }
+}

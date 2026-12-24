@@ -31,7 +31,7 @@ impl Editor {
         let prefix = self.session.prefix().len();
         let table = self.pane.table.as_mut().expect("table pane");
         let source = &mut self.pane.source;
-        if table.source_unchanged() {
+        if table.retain_source(file_selection(source.selection(), prefix)) {
             return;
         }
         if let Some(range) = table.source_range().expect("indexed record") {
@@ -57,16 +57,14 @@ impl Editor {
             source
                 .select(actions, Selection::caret(source.selection().head))
                 .expect("current caret");
+            table.remember_unmapped(file_selection(source.selection(), prefix));
         }
-        let (anchor, head) = file_selection(source.selection(), prefix);
-        table.remember_source(anchor, head);
     }
 
     pub(in crate::presentation) fn follow_source(&mut self) {
-        let (anchor, head) =
-            file_selection(self.pane.source.selection(), self.session.prefix().len());
+        let endpoints = file_selection(self.pane.source.selection(), self.session.prefix().len());
         let table = self.pane.table.as_mut().expect("table pane");
-        self.pane.order_cleared = table.follow_source(anchor, head).expect("indexed record");
+        self.pane.order_cleared = table.follow_source(endpoints).expect("indexed record");
     }
 }
 

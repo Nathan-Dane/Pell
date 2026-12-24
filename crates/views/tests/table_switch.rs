@@ -119,25 +119,36 @@ fn caret_boundaries_empty_and_absent_cells_keep_distinct_meanings() {
     let body = TEXT.trim_start_matches('\u{feff}');
     let empty = body.find(",,").expect("empty") + 1;
     assert_eq!(p.source_capture().expect("empty").selected(), empty..empty);
-    for (offset, cell) in [
-        (0, (0, 0)),
-        (1, (0, 0)),
-        (2, (0, 1)),
-        (5, (0, 2)),
-        (6, (0, 2)),
-        (7, (1, 0)),
-        (body.find("船").expect("quoted"), (1, 0)),
-        (empty - 2, (1, 0)),
-        (empty - 1, (1, 0)),
-        (empty, (1, 1)),
-        (empty + 1, (1, 2)),
-        (body.len(), (2, 1)),
+    for (offset, cell, decoded) in [
+        (0, (0, 0), 0),
+        (1, (0, 0), 1),
+        (2, (0, 1), 0),
+        (5, (0, 2), 1),
+        (6, (0, 2), 1),
+        (7, (1, 0), 0),
+        (8, (1, 0), 0),
+        (11, (1, 0), 3),
+        (12, (1, 0), 4),
+        (13, (1, 0), 4),
+        (14, (1, 0), 5),
+        (17, (1, 0), 7),
+        (body.find("船").expect("quoted"), (1, 0), 9),
+        (empty - 2, (1, 0), 12),
+        (empty - 1, (1, 0), 12),
+        (empty, (1, 1), 0),
+        (empty + 1, (1, 2), 0),
+        (body.len(), (2, 1), 1),
     ] {
         caret(&mut p, offset);
         switch(&mut p);
         assert_eq!(
             p.table(id).expect("table").selected,
             Some(cell),
+            "offset {offset}"
+        );
+        assert_eq!(
+            p.table(id).expect("table").decoded_offset,
+            Some(decoded),
             "offset {offset}"
         );
         switch(&mut p);
@@ -149,6 +160,7 @@ fn caret_boundaries_empty_and_absent_cells_keep_distinct_meanings() {
     switch(&mut p);
     let mut grid = p.table_mut(id).expect("table");
     grid.set_selected(Some((2, 2)));
+    assert_eq!(grid.decoded_offset, None);
     assert_eq!(grid.index().field_range(2, 2), Ok(None));
     switch(&mut p);
     assert!(p.source_capture().expect("no range").selected().is_empty());

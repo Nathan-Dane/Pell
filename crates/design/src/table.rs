@@ -3,7 +3,9 @@
 //! The caller owns ordering, drag permissions and the mapping to source records.
 use std::ops::Range;
 
+mod drag;
 mod navigation;
+pub use drag::{DragPreview, RowDrag, RowMove};
 pub use navigation::{Cell, Movement};
 
 pub const GUTTER: f32 = 54.;
@@ -20,7 +22,7 @@ pub struct Columns {
     zoom: f32,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Viewport {
     pub width: f32,
     pub height: f32,
@@ -271,8 +273,7 @@ impl Layout<'_> {
         {
             return None;
         }
-        let bottom = (self.view.height - BOTTOM_CLEARANCE - self.row_height).max(self.top);
-        let y = (pointer_y - grab_offset).min(bottom).max(self.top - 3.);
+        let y = self.lifted_top(pointer_y, grab_offset);
         let delta = ((y - self.top + self.scroll.offset) / self.row_height + 0.5).floor();
         Some(
             self.scroll
@@ -280,5 +281,10 @@ impl Layout<'_> {
                 .saturating_add_signed(delta as isize)
                 .clamp(usize::from(self.view.header), self.view.records - 1),
         )
+    }
+
+    fn lifted_top(&self, pointer_y: f32, grab_offset: f32) -> f32 {
+        let bottom = (self.view.height - BOTTOM_CLEARANCE - self.row_height).max(self.top);
+        (pointer_y - grab_offset).min(bottom).max(self.top - 3.)
     }
 }

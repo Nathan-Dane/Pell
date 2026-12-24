@@ -1,0 +1,169 @@
+use pell_design::table::{Columns, GUTTER, RowDrag, RowMove, Scroll, Viewport};
+use std::time::Duration;
+
+const VIEW: Viewport = Viewport {
+    width: 420.,
+    height: 324.,
+    records: 100,
+    compact: false,
+    header: true,
+    pins: 1,
+};
+const TICK: Duration = Duration::from_millis(100);
+fn allowed(_: usize) -> bool {
+    true
+}
+
+#[test]
+fn only_an_eligible_primary_body_grip_captures() {
+    let columns = Columns::new(&[100.; 6], 1.).expect("columns");
+    let grid = columns.layout(VIEW, Scroll::default());
+    let mut drag = RowDrag::default();
+    assert_eq!(drag.press(&grid, 0., 31., true, allowed), None);
+    assert_eq!(drag.press(&grid, GUTTER, 32., true, allowed), None);
+    assert_eq!(drag.press(&grid, 0., 32., false, allowed), None);
+    assert_eq!(drag.press(&grid, 0., 32., true, |_| false), None);
+    assert_eq!(drag.press(&grid, GUTTER - 0.1, 32., true, allowed), Some(1));
+    assert_eq!(drag.press(&grid, 0., 80., true, allowed), None);
+    assert_eq!(drag.captured(), Some(1));
+    assert_eq!(drag.update(&grid, 35., true, TICK, allowed), None);
+    assert_eq!(drag.release(&grid, 35., true, allowed), None);
+    assert_eq!(drag.captured(), None);
+}
+
+#[test]
+fn compact_lift_reverses_and_release_uses_the_last_pointer_once() {
+    let columns = Columns::new(&[100.; 6], 1.25).expect("columns");
+    let view = Viewport {
+        compact: true,
+        header: false,
+        ..VIEW
+    };
+    let grid = columns.layout(
+        view,
+        Scroll {
+            offset: 4.,
+            ..Scroll::default()
+        },
+    );
+    let mut drag = RowDrag::default();
+    assert_eq!(drag.press(&grid, 0., 107., true, allowed), Some(2));
+    for (y, top, to) in [(111., 84., 2), (143., 116., 3), (77., 50., 1)] {
+        let p = drag
+            .update(&grid, y, true, Duration::ZERO, allowed)
+            .expect("lift");
+        assert_eq!(p.top, top);
+        assert_eq!(p.movement, RowMove { from: 2, to });
+    }
+    assert_eq!(
+        drag.release(&grid, 30., true, allowed),
+        Some(RowMove { from: 2, to: 0 })
+    );
+    assert_eq!(drag.release(&grid, 30., true, allowed), None);
+}
+
+#[test]
+fn rejected_drops_consume_the_capture() {
+    let columns = Columns::new(&[100.; 6], 1.).expect("columns");
+    let grid = columns.layout(VIEW, Scroll::default());
+    let lifted = || {
+        let mut drag = RowDrag::default();
+        drag.press(&grid, 1., 70., true, allowed);
+        drag.update(&grid, 110., true, TICK, allowed).expect("lift");
+        drag
+    };
+    let mut drag = lifted();
+    drag.cancel();
+    assert_eq!(drag.release(&grid, 110., true, allowed), None);
+    for (y, inside, current) in [
+        (70., true, true),
+        (110., false, true),
+        (110., true, false),
+        (f32::NAN, true, true),
+    ] {
+        let mut drag = lifted();
+        assert_eq!(drag.release(&grid, y, inside, |_| current), None);
+        assert_eq!(drag.captured(), None);
+    }
+    let resized = columns.layout(
+        Viewport {
+            height: 400.,
+            ..VIEW
+        },
+        grid.scroll(),
+    );
+    for (layout, down, current) in [
+        (&resized, true, true),
+        (&grid, false, true),
+        (&grid, true, false),
+    ] {
+        let mut drag = lifted();
+        assert_eq!(drag.update(layout, 110., down, TICK, |_| current), None);
+        assert_eq!(drag.release(&grid, 110., true, allowed), None);
+    }
+}
+
+#[test]
+fn starting_in_either_zone_requires_exit_or_eight_points_toward_the_edge() {
+    let columns = Columns::new(&[100.; 6], 1.).expect("columns");
+    let scroll = Scroll {
+        record: 20,
+        offset: 0.,
+        x: 50.,
+    };
+    let grid = columns.layout(VIEW, scroll);
+    for (start, direction) in [(44., -1.), (244., 1.)] {
+        let mut drag = RowDrag::default();
+        drag.press(&grid, 1., start, true, allowed);
+        let mut sample = |d| {
+            drag.update(&grid, start + d * direction, true, TICK, allowed)
+                .expect("lift")
+                .scroll
+        };
+        assert_eq!(sample(-6.), scroll);
+        assert_eq!(sample(7.), scroll);
+        let moved = sample(8.);
+        assert_ne!(moved, scroll);
+        assert_eq!(moved.x, scroll.x);
+        drag.cancel();
+        drag.press(&grid, 1., start, true, allowed);
+        drag.update(&grid, 120., true, TICK, allowed);
+        assert_ne!(
+            drag.update(&grid, start, true, TICK, allowed)
+                .expect("return")
+                .scroll,
+            scroll
+        );
+    }
+}
+
+#[test]
+fn edge_velocity_is_elapsed_time_based_and_clamped_at_both_ends() {
+    let columns = Columns::new(&[100.; 6], 1.).expect("columns");
+    for (y, distance, end) in [(-10., -840., 1), (234., 240., 99), (300., 840., 99)] {
+        for hz in [60, 120] {
+            let mut scroll = Scroll {
+                record: 40,
+                ..Scroll::default()
+            };
+            let mut drag = RowDrag::default();
+            drag.press(&columns.layout(VIEW, scroll), 1., 80., true, allowed);
+            let tick = Duration::from_secs_f64(1. / f64::from(hz));
+            for _ in 0..hz {
+                let grid = columns.layout(VIEW, scroll);
+                scroll = drag
+                    .update(&grid, y, true, tick, allowed)
+                    .expect("tick")
+                    .scroll;
+            }
+            let actual = (scroll.record as f32 - 40.) * 32. + scroll.offset;
+            assert!((actual - distance).abs() < 0.01);
+            let grid = columns.layout(VIEW, scroll);
+            let p = drag
+                .update(&grid, y, true, Duration::from_secs(10), allowed)
+                .expect("end");
+            assert_eq!(p.movement.to, end);
+            assert_eq!(p.top, if end == 1 { 29. } else { 192. });
+        }
+    }
+}

@@ -69,7 +69,7 @@ const STATUS_SIZE: f32 = 12.;
 
 pub(crate) struct Placement {
     pub layout: Layout,
-    labels: [(String, f32); 3],
+    labels: [(String, f32); 2],
 }
 
 impl Placement {
@@ -90,12 +90,7 @@ impl Placement {
         height: f32,
         measure: impl Fn(&str) -> f32,
     ) -> Option<Self> {
-        let labels = [
-            status.location.unwrap_or_default(),
-            status.size,
-            copy::CSV.into(),
-        ]
-        .map(|text| {
+        let labels = [status.location.unwrap_or_default(), status.size].map(|text| {
             // GPUI snaps the label edges independently. Reserve whole points
             // before Design adds the island inset and each label's padding.
             let width = measure(&text).ceil();
@@ -258,7 +253,7 @@ impl<F: Dispatch> Toolbar<'_, F> {
         );
         layer = layer.child(bar);
         if let Some(status) = layout.status {
-            let count = if status.show_details { 3 } else { 1 };
+            let count = if status.show_details { labels.len() } else { 1 };
             let face = shield(place(island(self.p).id("table-status"), status.bounds))
                 .role(Role::Status)
                 .overflow_hidden()
@@ -300,9 +295,12 @@ mod tests {
         for width in [630., 631., 759., 760., 1080.] {
             let placement = place(&grid, width);
             let status = placement.layout.status.expect("visible position");
-            assert_eq!(placement.labels[0].1, 72.);
-            assert_eq!(status.show_details, width == 1080.);
-            let count = if status.show_details { 3. } else { 1. };
+            assert_eq!(
+                placement.labels,
+                [("Row 1 · Col 1".into(), 72.), ("11 × 3".into(), 72.)]
+            );
+            assert_eq!(status.show_details, width >= 759.);
+            let count = if status.show_details { 2. } else { 1. };
             assert_eq!(
                 status.bounds.right - status.bounds.left,
                 8. + count * (72. + 12.) + (count - 1.) * 2.

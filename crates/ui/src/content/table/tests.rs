@@ -344,7 +344,7 @@ fn toolbar_clearance_and_projection_keep_fitted_columns_stable() {
     let columns = Automatic::new(&[78., 72., 64.], Some(11)).expect("whole sample");
     for width in [760., 759., 631., 630., 430.] {
         let tools =
-            pell_design::table::tools::layout(width, 700., 0., crate::BUTTON_GAP, [80., 36., 24.])
+            pell_design::table::tools::layout(width, 700., 0., crate::BUTTON_GAP, [80., 36.])
                 .expect("toolbar fits");
         assert_eq!(tools.bar.left + tools.bar.right, width);
         for compact in [false, true] {

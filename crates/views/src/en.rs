@@ -527,7 +527,6 @@ pub(crate) mod table_tools {
     pub const CONTAINS: &str = "Contains";
     pub const HINT: &str = "Contains…";
     pub const CLEAR: &str = "Clear";
-    pub const CSV: &str = "CSV";
 
     pub fn first(count: usize) -> String {
         if count == 0 {

@@ -3,7 +3,7 @@ use pell_design::table::{Automatic, Bounds, Scroll, Viewport, tools};
 use pell_design::{CONTROL_HEIGHT, ISLAND_INSET};
 
 fn place(width: f32, sidebar: f32) -> tools::Layout {
-    tools::layout(width, 420., sidebar, 2., [70., 42., 24.]).expect("controls fit")
+    tools::layout(width, 420., sidebar, 2., [70., 42.]).expect("controls fit")
 }
 
 fn rect(left: f32, top: f32, right: f32, bottom: f32) -> Bounds {
@@ -68,10 +68,10 @@ fn status_drops_details_then_position_before_displacing_tools() {
         (553., Some((90., false))),
         (630., Some((90., false))),
         (631., Some((90., false))),
-        (740.75, Some((90., false))),
-        (741., Some((184., true))),
-        (759., Some((184., true))),
-        (760., Some((184., true))),
+        (664.75, Some((90., false))),
+        (665., Some((146., true))),
+        (759., Some((146., true))),
+        (760., Some((146., true))),
     ] {
         let layout = place(width, 0.);
         assert_eq!(layout.bar.left + layout.bar.right, width);
@@ -85,7 +85,7 @@ fn status_drops_details_then_position_before_displacing_tools() {
             expected
         );
     }
-    let long = tools::layout(760., 420., 0., 2., [220., 80., 50.]).expect("bar");
+    let long = tools::layout(760., 420., 0., 2., [220., 80.]).expect("bar");
     assert!(long.status.is_none());
     assert_eq!(long.bar, place(760., 0.).bar);
     assert!(place(735., 257.).status.is_none());
@@ -102,13 +102,13 @@ fn overlays_center_on_the_target_and_stay_inside_the_client() {
     );
     assert_eq!(layout.tip(8, 800., 500.), Some(rect(8., 8., 388., 358.)));
     assert!(layout.popover(9, 20.).is_none());
-    let short = tools::layout(353., 80.5, 0., 2., [0.; 3]).expect("bar");
+    let short = tools::layout(353., 80.5, 0., 2., [0.; 2]).expect("bar");
     assert_eq!(short.popover(0, 100.), Some(rect(8., 8., 276., 18.5)));
-    let minimum = tools::layout(353., 40., 0., 2., [0.; 3]).expect("bar");
+    let minimum = tools::layout(353., 40., 0., 2., [0.; 2]).expect("bar");
     assert_eq!(minimum.bar, rect(14., 0., 339., 40.));
     assert!(minimum.tip(0, 50., 20.).is_none());
-    assert!(tools::layout(352., 40., 0., 2., [0.; 3]).is_none());
-    assert!(tools::layout(430., 39., 0., 2., [0.; 3]).is_none());
+    assert!(tools::layout(352., 40., 0., 2., [0.; 2]).is_none());
+    assert!(tools::layout(430., 39., 0., 2., [0.; 2]).is_none());
 }
 
 #[test]

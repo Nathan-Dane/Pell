@@ -28,7 +28,8 @@ pub(crate) struct Table {
 
 struct SourceLink {
     cell: Option<(usize, usize)>,
-    offset: u64,
+    anchor: u64,
+    head: u64,
 }
 
 impl Table {
@@ -131,22 +132,27 @@ impl Table {
             .field_range(&ready.bytes, self.dialect, record, column)
     }
 
-    pub(crate) fn remember_source(&mut self, offset: u64) {
+    pub(crate) fn remember_source(&mut self, anchor: u64, head: u64) {
         self.link = Some(SourceLink {
             cell: self.state.cursor.selected,
-            offset,
+            anchor,
+            head,
         });
     }
 
     /// Returns whether revealing a newly chosen record cleared the projection.
-    pub(crate) fn follow_source(&mut self, offset: u64) -> Result<bool, TableError> {
+    pub(crate) fn follow_source(&mut self, anchor: u64, head: u64) -> Result<bool, TableError> {
         let Some(ready) = &self.ready else {
             return Ok(false);
         };
-        if self.link.as_ref().is_some_and(|link| link.offset == offset) {
+        if self
+            .link
+            .as_ref()
+            .is_some_and(|link| link.anchor == anchor && link.head == head)
+        {
             return Ok(false);
         }
-        let Some(cell) = ready.offsets.caret(&ready.bytes, self.dialect, offset)? else {
+        let Some(cell) = ready.offsets.caret(&ready.bytes, self.dialect, head)? else {
             return Ok(false);
         };
         let mut cleared = false;
@@ -167,7 +173,7 @@ impl Table {
                 ..Default::default()
             };
         }
-        self.remember_source(offset);
+        self.remember_source(anchor, head);
         Ok(cleared)
     }
 

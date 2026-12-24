@@ -58,12 +58,19 @@ impl Editor {
                 .select(actions, Selection::caret(source.selection().head))
                 .expect("current caret");
         }
-        table.remember_source((source.selection().head.byte + prefix) as u64);
+        let (anchor, head) = file_selection(source.selection(), prefix);
+        table.remember_source(anchor, head);
     }
 
     pub(in crate::presentation) fn follow_source(&mut self) {
-        let offset = self.pane.source.selection().head.byte + self.session.prefix().len();
+        let (anchor, head) =
+            file_selection(self.pane.source.selection(), self.session.prefix().len());
         let table = self.pane.table.as_mut().expect("table pane");
-        self.pane.order_cleared = table.follow_source(offset as u64).expect("indexed record");
+        self.pane.order_cleared = table.follow_source(anchor, head).expect("indexed record");
     }
+}
+
+fn file_selection(selection: Selection, prefix: usize) -> (u64, u64) {
+    let file = |anchor: Anchor| (anchor.byte + prefix) as u64;
+    (file(selection.anchor), file(selection.head))
 }

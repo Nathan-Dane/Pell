@@ -158,6 +158,40 @@ fn caret_boundaries_empty_and_absent_cells_keep_distinct_meanings() {
 }
 
 #[test]
+fn a_backwards_selection_without_a_cell_reveals_the_new_field_in_sorted_order() {
+    let (mut p, id) = open("backwards");
+    let mut grid = p.table_mut(id).expect("table");
+    let order = grid
+        .start_order(Order {
+            sort: Some((0, Direction::Descending)),
+            filter: None,
+        })
+        .expect("sort")
+        .run(|| false)
+        .expect("sorted");
+    grid.accept_order(order).expect("current");
+    grid.set_selected(None);
+    switch(&mut p);
+    let input = p.source_capture().expect("source");
+    let head = input.selection().head;
+    assert_eq!(head.byte, 0);
+    p.select_source(
+        &input,
+        Selection {
+            anchor: Anchor { byte: 1, ..head },
+            head,
+        },
+    )
+    .expect("select first field");
+    switch(&mut p);
+    let grid = p.table(id).expect("table");
+    assert_eq!(grid.selected, Some((0, 0)));
+    assert_eq!(grid.position.record, 2);
+    assert_eq!(grid.file_record(2), Some(0));
+    assert!(grid.order().is_some());
+}
+
+#[test]
 fn returning_follows_display_order_and_clears_only_a_hiding_projection() {
     let (mut p, id) = open("projection");
     let mut grid = p.table_mut(id).expect("table");

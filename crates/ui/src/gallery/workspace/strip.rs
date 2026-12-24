@@ -163,16 +163,14 @@ impl Strip {
                 + 2. * (SPACE_PADDING + 2.)
         });
         let header = workspace::header(
-            shell::HeaderInput {
-                client: client.into(),
+            chrome.header_input(
+                client,
                 pane,
-                leading: chrome.new_left().into(),
-                trailing: chrome.trailing.into(),
-                file: view.active().is_some(),
-                tabs: &widths,
+                view.active().is_some(),
+                &widths,
                 active,
-                overflow: overflow_width(window, rows.len()),
-            },
+                overflow_width(window, rows.len()),
+            ),
             space,
             sidebar,
         );
@@ -353,6 +351,7 @@ fn sample_strip(widths: &[f32], active: usize, client: f32) -> Strip {
             leading: 10.,
             trailing: 10.,
             file: true,
+            view: false,
             tabs: widths,
             active,
             overflow: 40.,

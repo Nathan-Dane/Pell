@@ -73,19 +73,6 @@ impl Chrome {
         self.file_face + px(2. * pell_design::ISLAND_INSET)
     }
 
-    #[cfg(test)]
-    pub(super) fn document_header(
-        self,
-        client: Pixels,
-        pane: placement::panels::Bounds,
-        file: bool,
-        tabs: &[f32],
-        active: usize,
-        overflow: f32,
-    ) -> shell::DocumentHeader {
-        shell::document_header(self.header_input(client, pane, file, tabs, active, overflow))
-    }
-
     pub(super) fn header_input<'a>(
         self,
         client: Pixels,
@@ -101,6 +88,7 @@ impl Chrome {
             leading: self.new_left().into(),
             trailing: self.trailing.into(),
             file,
+            view: false,
             tabs,
             active,
             overflow,
@@ -376,7 +364,9 @@ fn document_header_drags_beside_every_island_and_clears_native_buttons() {
                 };
                 let pane =
                     docked.map_or(whole, |saved| browser::place((width, 720.), 0., saved).pane);
-                let header = frame.document_header(client, pane, true, tabs, 0, overflow);
+                let header = shell::document_header(
+                    frame.header_input(client, pane, true, tabs, 0, overflow),
+                );
                 let trailing = header.trailing;
                 let islands = Islands {
                     workspace: Some(WorkspaceIslands::document(&header, caption, client)),

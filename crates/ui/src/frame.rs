@@ -499,7 +499,8 @@ mod tests {
         for (leading, axis, prose) in [(None, 540., 242.), (Some(252.), 666., 368.)] {
             let pane = panels::fit(client.into(), 0., leading, None, panels::Side::Leading).editor;
             let viewport = pane_bounds(pane, px(720.));
-            let header = chrome.document_header(client, pane, true, &[120.], 0, 0.);
+            let input = chrome.header_input(client, pane, true, &[120.], 0, 0.);
+            let header = placement::shell::document_header(input);
             assert_eq!(0.5 * (header.strip.start + header.strip.end), axis);
 
             // Everything below is local to the pane until its parent adds the offset.

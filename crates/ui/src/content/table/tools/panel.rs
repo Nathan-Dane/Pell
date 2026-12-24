@@ -52,7 +52,7 @@ impl<F: Dispatch> Toolbar<'_, F> {
                 .px(px(8.))
                 .text_size(px(12.))
                 .child(value)
-                .child("⌄");
+                .child(icon::text_icon(Icon::ChevronDown, IconSize::Medium));
         }
         let list = div()
             .id("table-columns")

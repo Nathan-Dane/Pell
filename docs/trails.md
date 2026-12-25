@@ -16,6 +16,7 @@ Read [AGENTS.md](../AGENTS.md) for workflow rules and
 | Wrong caret, composition, selection or pasted text | [Input and clipboard](#input-and-clipboard) |
 | Undo, stale commands, corrupted chunks or retained memory | [Edits and history](#edits-and-history) |
 | Missed draft edits or stalled checkpoints | [Capture a draft](#capture-a-draft) |
+| Restored text or the first Save As | [Restore a draft](#restore-a-draft) |
 | Wrong counts, file size, encoding or Modified indicator | [Status and saved state](#status-and-saved-state) |
 | Save, conflict, picker, close or file permissions | [Save and close](#save-and-close) |
 | Rendering, hit testing, focus, captions or screen readers | [Native presentation](#native-presentation) |
@@ -418,6 +419,23 @@ Check failed checkpoints and worker disconnects with
 `cargo test --locked -p pell-actions --lib draft::tests`.
 For recovery and save capacity, run
 `cargo test --locked -p pell-actions --test draft_capture --test draft_capture_lane`.
+
+## Restore a draft
+
+1. Given a known draft identity, follow
+   [DraftStore::restore](../crates/actions/src/draft/restore.rs) on the worker.
+   Check the verified sequence and any stopped replay or newer journal that
+   recovery could not use. The worker holds the original lease until the new
+   copy has a durable checkpoint. The original stays on disk.
+2. [Presenter::restored](../crates/views/src/presentation/editor.rs) takes the
+   new session and its encoding prefix. Even an empty copy starts modified
+   because it has no saved baseline or destination.
+3. Follow [Save As](#save-and-close) through destination review and delivery.
+   A late receipt establishes a baseline for the revision written to disk.
+   Later edits must still show as modified.
+
+Check with `cargo test --locked -p pell-actions --test draft_restore` and
+`cargo test --locked -p pell-views --test restore_session`.
 
 ## Status and saved state
 

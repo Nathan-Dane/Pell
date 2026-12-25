@@ -1,0 +1,170 @@
+//! Checked reads and changes of the settings file. These block on disk, so run
+//! them off the input thread. The caller chooses the path, in a folder that
+//! already exists.
+//!
+//! Only a missing file may be created, and creating never replaces a file that
+//! appeared in the meantime. Every other change replaces exactly the version
+//! that was read, after storage checks its identity, bytes and permissions.
+//! Changes from this process are serialized across windows for the whole
+//! check and publication. Another program can still change the file between
+//! the final check and the rename, so this is not an atomic compare-and-swap
+//! against other writers.
+pub use pell_settings::{ContrastChoice, RewriteRefusal, Settings, SettingsError};
+use pell_settings::{MAX_BYTES, SettingsDocument};
+use pell_storage::save;
+use std::{
+    fmt,
+    io::{self, ErrorKind},
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
+
+static CHANGES: Mutex<()> = Mutex::new(());
+
+/// A settings file as it was read, with the evidence a change must still match.
+#[derive(Clone, Debug)]
+pub struct StoredSettings {
+    path: PathBuf,
+    document: SettingsDocument,
+    /// `None` when the file was absent.
+    disk: Option<save::Version>,
+}
+
+impl StoredSettings {
+    /// The effective preferences. Unknown values read as their defaults.
+    pub fn settings(&self) -> Settings {
+        self.document.settings()
+    }
+
+    /// Why changing this file would lose content, if it would.
+    pub fn refusal(&self) -> Option<&RewriteRefusal> {
+        self.document.refusal()
+    }
+
+    /// Whether no file existed when this was read.
+    pub fn is_missing(&self) -> bool {
+        self.disk.is_none()
+    }
+}
+
+/// Why the settings file could not be read. Use the defaults, and never write
+/// over the file, because nothing here proves it is safe to replace.
+#[derive(Debug)]
+pub enum ReadError {
+    /// The file could not be read as a settings candidate. This includes an
+    /// invalid path, a link, a protected or read-only file, a file longer than
+    /// the settings limit and text that is not UTF-8.
+    Unavailable(io::Error),
+    /// The text is not a settings document this build accepts.
+    Invalid(SettingsError),
+}
+
+impl fmt::Display for ReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unavailable(error) => write!(f, "settings could not be read: {error}"),
+            Self::Invalid(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for ReadError {}
+
+/// Why a change was not saved. The file was left as it was.
+#[derive(Debug)]
+pub enum ChangeError {
+    /// Saving would drop content this build cannot write back.
+    Refused(RewriteRefusal),
+    /// The file appeared, changed or was replaced since it was read.
+    Stale,
+    Io(io::Error),
+}
+
+impl From<io::Error> for ChangeError {
+    fn from(error: io::Error) -> Self {
+        match error.kind() {
+            ErrorKind::AlreadyExists => Self::Stale,
+            _ => Self::Io(error),
+        }
+    }
+}
+
+impl fmt::Display for ChangeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Refused(refusal) => refusal.fmt(f),
+            Self::Stale => f.write_str("settings changed since they were read"),
+            Self::Io(error) => write!(f, "settings could not be saved: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for ChangeError {}
+
+/// Read the settings file at an absolute path. Only a file that does not exist
+/// reads as missing. Reads at most one byte more than the settings limit.
+pub fn read(path: &Path) -> Result<StoredSettings, ReadError> {
+    let disk = match save::probe_within(path, MAX_BYTES) {
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return Ok(StoredSettings {
+                path: path.into(),
+                document: SettingsDocument::missing(),
+                disk: None,
+            });
+        }
+        result => result.map_err(ReadError::Unavailable)?,
+    };
+    let document = SettingsDocument::parse(disk.text().as_bytes()).map_err(ReadError::Invalid)?;
+    Ok(StoredSettings {
+        path: path.into(),
+        document,
+        disk: Some(disk),
+    })
+}
+
+/// Save `settings` over the file exactly as `expected` read it.
+pub fn change(
+    expected: &StoredSettings,
+    settings: Settings,
+) -> Result<StoredSettings, ChangeError> {
+    let text = expected
+        .document
+        .rewrite(settings)
+        .map_err(ChangeError::Refused)?;
+    let _changes = CHANGES
+        .lock()
+        .map_err(|_| io::Error::other("settings lock poisoned"))?;
+    let path = expected.path.as_path();
+    let written = match &expected.disk {
+        // A file deleted since the read is stale too. It is not recreated.
+        Some(version) => {
+            save::replace(path, version, &text).map_err(|error| match error.kind() {
+                ErrorKind::NotFound => ChangeError::Stale,
+                _ => error.into(),
+            })?
+        }
+        // Defaults need no file, but the file must still be absent.
+        None if settings == Settings::default() => {
+            return match save::probe_within(path, MAX_BYTES) {
+                Err(error) if error.kind() == ErrorKind::NotFound => Ok(expected.clone()),
+                Ok(_) => Err(ChangeError::Stale),
+                Err(error) => Err(error.into()),
+            };
+        }
+        None => save::create(path, &text)?,
+    };
+    // The verified bytes are this build's own output, which always parses.
+    let document = SettingsDocument::parse(written.text().as_bytes())
+        .map_err(|_| io::Error::from(ErrorKind::InvalidData))?;
+    Ok(StoredSettings {
+        path: expected.path.clone(),
+        document,
+        disk: Some(written),
+    })
+}
+
+/// Return every preference to its default under the same checks as [change].
+/// A document that cannot be rewritten is refused, never replaced.
+pub fn reset(expected: &StoredSettings) -> Result<StoredSettings, ChangeError> {
+    change(expected, Settings::default())
+}

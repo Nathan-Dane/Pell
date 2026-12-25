@@ -137,9 +137,16 @@ impl fmt::Debug for Version {
 /// Read an existing editable note. Like the save operations, run off the input
 /// thread. Concurrent edits can invalidate the result as soon as it is captured.
 pub fn probe(path: &Path) -> io::Result<Version> {
+    probe_within(path, EDITABLE_LIMIT)
+}
+
+/// Like [probe], for a caller with a smaller limit. A file longer than
+/// `max_bytes` is refused as invalid before its contents are read, so at most
+/// `max_bytes + 1` bytes are read. The limit never exceeds [EDITABLE_LIMIT].
+pub fn probe_within(path: &Path, max_bytes: usize) -> io::Result<Version> {
     let dir = parent_path(path)?;
     let parent = Arc::new(directory(dir)?);
-    let captured = capture(path, dir, &parent, None)?;
+    let captured = capture(path, dir, &parent, None, max_bytes.min(EDITABLE_LIMIT))?;
     let text = String::from_utf8(captured.bytes).map_err(|_| ErrorKind::InvalidData)?;
     SaveText::Flat(&text).validate()?;
     Ok(Version {
@@ -211,7 +218,7 @@ fn replace_with_writer<'a>(
     }
     let _save = serialize()?;
     let original = Expected::original(expected);
-    let captured = capture(path, dir, &expected.parent, Some(&original))?;
+    let captured = capture(path, dir, &expected.parent, Some(&original), EDITABLE_LIMIT)?;
     drop(captured.bytes);
     if text.matches(expected.text().as_bytes())? {
         return Ok(expected.clone());
@@ -228,7 +235,7 @@ fn replace_with_writer<'a>(
     preserve_permissions(stage.as_file(), &captured.metadata)?;
     stage.as_file().sync_all()?;
     let version = staged_version(path, dir, text, &cleanup, Some(expected), before_publish)?;
-    capture(path, dir, &expected.parent, Some(&original))?;
+    capture(path, dir, &expected.parent, Some(&original), EDITABLE_LIMIT)?;
     #[cfg(unix)]
     {
         let parent = expected.parent.as_file();
@@ -640,6 +647,7 @@ fn capture(
     dir: &Path,
     parent: &Handle,
     expected: Option<&Expected<'_>>,
+    max_bytes: usize,
 ) -> io::Result<Captured> {
     check_parent(dir, parent)?;
     let open = |write| {
@@ -656,7 +664,7 @@ fn capture(
     {
         return Err(ErrorKind::AlreadyExists.into());
     }
-    if before.len > EDITABLE_LIMIT as u64 {
+    if before.len > max_bytes as u64 {
         return Err(if expected.is_some() {
             ErrorKind::AlreadyExists
         } else {
@@ -816,7 +824,13 @@ fn staged_version(
         text,
     };
     before_publish(&stage.path)?;
-    let verified = capture(&stage.path, dir, &stage.parent, Some(&expected))?;
+    let verified = capture(
+        &stage.path,
+        dir,
+        &stage.parent,
+        Some(&expected),
+        EDITABLE_LIMIT,
+    )?;
     // Bind the receipt to the staged file. Reopening the destination after
     // publication could instead bind it to a subsequent writer's file.
     Ok(Version {
@@ -1159,6 +1173,30 @@ mod tests {
         assert!(replace(&path, &version, "changed").is_err());
         assert_eq!(fs::read(path)?, b"original");
         assert_eq!(fs::read(stream)?, b"additional data");
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_probe_refuses_longer_files_and_clamps_to_the_edit_limit() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().canonicalize()?.join("settings.toml");
+        save_new(&path, &"x".repeat(16))?;
+        assert_eq!(probe_within(&path, 16)?.text(), "x".repeat(16));
+        assert_eq!(
+            probe_within(&path, 15).expect_err("too long").kind(),
+            ErrorKind::InvalidData
+        );
+        let version = probe_within(&path, 16)?;
+        assert_eq!(replace(&path, &version, "y")?.text(), "y");
+
+        let large = dir.path().canonicalize()?.join("large.txt");
+        fs::write(&large, "x".repeat(EDITABLE_LIMIT + 1))?;
+        assert_eq!(
+            probe_within(&large, usize::MAX)
+                .expect_err("clamped")
+                .kind(),
+            ErrorKind::InvalidData
+        );
         Ok(())
     }
 

@@ -3608,6 +3608,7 @@ name = "pell-actions"
 version = "0.0.0"
 dependencies = [
  "pell-document",
+ "pell-settings",
  "pell-storage",
 ]
 

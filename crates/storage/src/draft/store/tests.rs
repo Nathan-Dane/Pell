@@ -11,7 +11,7 @@ thread_local! {
 }
 
 pub(super) fn reach() -> io::Result<()> {
-    PROBE.with_borrow(|probe| probe.as_ref().map(|probe| probe()));
+    probe();
     FAULT.with(|fault| match fault.get() {
         None => Ok(()),
         Some((0, killed)) => {
@@ -24,6 +24,11 @@ pub(super) fn reach() -> io::Result<()> {
             Ok(())
         }
     })
+}
+
+/// Runs the probe alone, at a moment that changes nothing on disk itself.
+pub(super) fn probe() {
+    PROBE.with_borrow(|probe| probe.as_ref().map(|probe| probe()));
 }
 
 /// Whether the armed failure happened.
@@ -107,6 +112,11 @@ fn a_process_killed_at_any_step_keeps_every_reported_edit() -> io::Result<()> {
             assert!(journals(&store, id) <= 2);
         }
         assert!(reported == 0 || drafts(&store).len() == 1);
+        assert_eq!(
+            sorted(store.list()?.ids),
+            sorted(drafts(&store)),
+            "step {step}"
+        );
         if !killed {
             result?;
             assert_eq!(reported, 7);
@@ -651,17 +661,19 @@ fn folders_with_an_access_list_are_refused() -> io::Result<()> {
 /// would, and count the times that succeeds.
 fn probe_leases(store: &Store, idle: &[DraftId]) -> Rc<Cell<usize>> {
     let taken = Rc::new(Cell::new(0));
-    let (root, count) = (store.root.clone(), taken.clone());
+    let count = taken.clone();
+    let lister = Store {
+        root: store.root.clone(),
+        max_drafts: store.max_drafts,
+    };
     let idle: Vec<_> = idle.iter().map(|&id| store.folder(id)).collect();
     PROBE.set(Some(Box::new(move || {
-        for entry in fs::read_dir(&root).into_iter().flatten().flatten() {
-            if idle.contains(&entry.path()) {
+        for entry in fs::read_dir(&lister.root).into_iter().flatten().flatten() {
+            if idle.contains(&entry.path()) || entry.file_name() == LOCK {
                 continue;
             }
-            // The same guard as the store, so a lease is never left held.
-            if let Ok(lease) = options().open(entry.path().join(LEASE))
-                && Lock::try_hold(lease).is_ok()
-            {
+            // The same guard as `recover`, released at once.
+            if lister.hold_lease(&entry.path()).is_ok() {
                 count.set(count.get() + 1);
             }
         }
@@ -1245,5 +1257,298 @@ fn a_checkpoint_heals_a_base_that_went_missing_before_sync() -> io::Result<()> {
     drop(journal);
     assert_eq!(text(&store, id), ("one!?".into(), 4));
     assert_eq!(journals(&store, id), 1);
+    Ok(())
+}
+
+fn sorted(ids: Vec<DraftId>) -> Vec<[u8; 16]> {
+    let mut ids: Vec<_> = ids.into_iter().map(|id| id.0).collect();
+    ids.sort_unstable();
+    ids
+}
+
+/// The root and every draft folder, with the contents of their files.
+fn tree(store: &Store) -> io::Result<Vec<(std::ffi::OsString, Vec<u8>)>> {
+    let mut found = Vec::new();
+    for (name, bytes) in listing(&store.root)? {
+        let path = store.root.join(&name);
+        let inner = if fs::symlink_metadata(&path)?.is_dir() {
+            format!("{:?}", listing(&path)?).into_bytes()
+        } else {
+            format!("{bytes:?}").into_bytes()
+        };
+        found.push((name, inner));
+    }
+    Ok(found)
+}
+
+/// Each kind of draft a crash, a failed step or another owner can leave is
+/// listed, and only a leased recovery tells them apart. Nothing is changed.
+#[cfg(unix)]
+#[test]
+fn every_draft_is_listed_and_recovery_tells_each_kind_apart() -> io::Result<()> {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir()?;
+    let store = Store::open(&dir.path().join("drafts"), 16)?;
+    let kept = |text: &str| store.create(text).map(|journal| journal.id());
+    let good = kept("good")?;
+    let busy = store.create("busy")?;
+    let mut journal = store.create("torn")?;
+    journal.append(4..4, "!")?;
+    journal.sync()?;
+    let torn = journal.id();
+    drop(journal);
+    let [corrupt, lease_only, leaseless, unreadable] =
+        ["corrupt", "lease", "leaseless", "unreadable"].map(kept);
+    let [corrupt, lease_only, leaseless, unreadable] =
+        [corrupt?, lease_only?, leaseless?, unreadable?];
+    let path = |id| journal_path(&store.folder(id), 1);
+
+    // A crash during an append, damage, interrupted steps and a second name.
+    fs::OpenOptions::new()
+        .append(true)
+        .open(path(torn))?
+        .write_all(b"PD0")?;
+    let mut bytes = fs::read(path(corrupt))?;
+    bytes[FRAME_BYTES - 6] ^= 1;
+    fs::write(path(corrupt), bytes)?;
+    fs::remove_file(path(lease_only))?;
+    fs::remove_file(store.folder(leaseless).join(LEASE))?;
+    fs::hard_link(path(unreadable), dir.path().join("second"))?;
+    // Entries Pell never makes: a link to a draft, a file and a wrong case.
+    let named = |byte| store.root.join(folder_name(DraftId([byte; 16])));
+    symlink(store.folder(good), named(0xcd))?;
+    fs::write(named(0xef), "")?;
+    create_folder(
+        &store
+            .root
+            .join(folder_name(DraftId([0xab; 16])).to_uppercase()),
+    )?;
+
+    let before = tree(&store)?;
+    let listing = store.list()?;
+    assert!(!listing.truncated);
+    let all = [
+        good,
+        busy.id(),
+        torn,
+        corrupt,
+        lease_only,
+        leaseless,
+        unreadable,
+    ];
+    assert_eq!(sorted(listing.ids), sorted(all.to_vec()));
+
+    // Look twice: the second owner must see what the first did.
+    for _ in 0..2 {
+        assert_eq!(text(&store, good), ("good".into(), 1));
+        let error = |id| store.recover(id).err().map(|error| error.kind());
+        assert_eq!(error(busy.id()), Some(ErrorKind::WouldBlock));
+        assert_eq!(error(leaseless), Some(ErrorKind::NotFound));
+        assert_eq!(error(unreadable), Some(ErrorKind::Unsupported));
+        assert_eq!(error(DraftId([0xcd; 16])), Some(ErrorKind::Unsupported));
+
+        let found = store.recover(torn)?;
+        let prefix = found.prefix.expect("verified prefix");
+        assert_eq!((prefix.text.as_str(), prefix.sequence), ("torn!", 2));
+        assert_eq!(prefix.stopped, Some(Stop::Torn));
+
+        let found = store.recover(corrupt)?;
+        assert_eq!(found.prefix.err(), Some(Stop::Checksum));
+        assert_eq!(found.newer_rejected, Some(Stop::Checksum));
+
+        // Leftovers of a lease alone are never taken for an empty draft.
+        let found = store.recover(lease_only)?;
+        assert!(found.prefix.is_err());
+        assert_eq!(found.newer_rejected, None);
+        assert_eq!(found.newer_unreadable, None);
+    }
+    assert_eq!(tree(&store)?, before);
+    drop(busy);
+    Ok(())
+}
+
+#[test]
+fn a_store_over_its_quota_lists_at_most_that_many_and_says_so() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("drafts");
+    let store = Store::open(&root, 8)?;
+    let ids = [store.create("a")?.id(), store.create("b")?.id()];
+
+    let exact = Store::open(&root, 2)?.list()?;
+    assert!(!exact.truncated);
+    assert_eq!(sorted(exact.ids), sorted(ids.to_vec()));
+
+    // The host lowered its quota. Whatever is listed is a real draft.
+    let lowered = Store::open(&root, 1)?.list()?;
+    assert!(lowered.truncated);
+    assert_eq!(lowered.ids.len(), 1);
+    assert!(ids.contains(&lowered.ids[0]));
+
+    // Entries that are not drafts count as `create` counts them.
+    for index in 0..64 {
+        fs::write(root.join(format!("other {index}")), "")?;
+    }
+    let crowded = store.list()?;
+    assert!(crowded.truncated);
+    assert!(crowded.ids.iter().all(|id| ids.contains(id)));
+    assert!(Store::open(&root, 0)?.list()?.ids.is_empty());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_shared_or_linked_root_is_never_listed() -> io::Result<()> {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let dir = tempfile::tempdir()?;
+    let store = store(&dir);
+    store.create("a")?;
+    let link = Store {
+        root: dir.path().join("link"),
+        max_drafts: 8,
+    };
+    symlink(&store.root, &link.root)?;
+    assert_eq!(
+        link.list().err().map(|e| e.kind()),
+        Some(ErrorKind::Unsupported)
+    );
+    fs::set_permissions(&store.root, fs::Permissions::from_mode(0o755))?;
+    let error = store.list().expect_err("shared root");
+    assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+    Ok(())
+}
+
+/// Before every step of a whole session and its retirement, another process
+/// lists the store and tries each draft. It never takes the writer's draft or
+/// reads text from it, and a retired draft is no longer listed.
+#[test]
+fn a_lister_never_takes_a_draft_from_its_writer() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = store(&dir);
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    // A draft whose writer has gone, which the lister may take.
+    let idle = Rc::new(RefCell::new(Vec::new()));
+    let (lister, record, skip) = (
+        Store {
+            root: store.root.clone(),
+            max_drafts: store.max_drafts,
+        },
+        seen.clone(),
+        idle.clone(),
+    );
+    PROBE.set(Some(Box::new(move || {
+        let listing = lister.list().expect("listing");
+        assert!(!listing.truncated);
+        for id in listing.ids {
+            if !skip.borrow().contains(&id) {
+                let kind = lister.recover(id).err().map(|error| error.kind());
+                record.borrow_mut().push(kind);
+            }
+        }
+    })));
+    let mut reported = 0;
+    let result = session(&store, &mut reported).and_then(|()| {
+        idle.borrow_mut().extend(store.list()?.ids);
+        store.create("again")?.retire()
+    });
+    PROBE.set(None);
+    result?;
+    let seen = seen.take();
+    assert!(seen.len() > 10, "the lister ran at real steps");
+    // Busy, or a folder that is starting or retiring without its lease yet.
+    for kind in &seen {
+        assert!(
+            matches!(kind, Some(ErrorKind::WouldBlock | ErrorKind::NotFound)),
+            "{kind:?}"
+        );
+    }
+    let ids = store.list()?.ids;
+    assert_eq!(ids.len(), 1, "only the dropped session remains");
+    assert_eq!(text(&store, ids[0]), (TEXTS[6].into(), 7));
+    Ok(())
+}
+
+/// Another process lists and recovers right after `create` made a lease and
+/// before it holds it. That process waits for the start to finish, and the
+/// start succeeds without leaving a second folder.
+#[test]
+fn a_lister_cannot_take_a_lease_before_its_creator_holds_it() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = store(&dir);
+    let lister = Store {
+        root: store.root.clone(),
+        max_drafts: store.max_drafts,
+    };
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let record = seen.clone();
+    PROBE.set(Some(Box::new(move || {
+        for id in lister.list().expect("listing").ids {
+            let folder = lister.folder(id);
+            let starting = folder.join(LEASE).exists() && journal_count(&folder) == 0;
+            let kind = lister.recover(id).err().map(|error| error.kind());
+            record.borrow_mut().push((starting, kind));
+        }
+    })));
+    let created = store.create("a");
+    PROBE.set(None);
+    let journal = created?;
+    let seen = seen.take();
+    assert!(seen.iter().any(|&(starting, _)| starting), "{seen:?}");
+    for (_, kind) in &seen {
+        assert!(
+            matches!(kind, Some(ErrorKind::WouldBlock | ErrorKind::NotFound)),
+            "{kind:?}"
+        );
+    }
+    assert_eq!(store.list()?.ids, [journal.id()]);
+    let id = journal.id();
+    drop(journal);
+    assert_eq!(text(&store, id), ("a".into(), 1));
+    assert_eq!(journals(&store, id), 1);
+    Ok(())
+}
+
+fn journal_count(folder: &Path) -> usize {
+    fs::read_dir(folder).map_or(0, |entries| {
+        entries
+            .flatten()
+            .filter(|entry| entry.file_name() != LEASE)
+            .count()
+    })
+}
+
+/// A store whose lock is gone, as after a restore that skipped it, still
+/// recovers its drafts, and recovery never creates the lock.
+#[test]
+fn recovery_without_the_root_lock_creates_nothing() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = store(&dir);
+    let id = store.create("a")?.id();
+    fs::remove_file(store.root.join(LOCK))?;
+    let before = tree(&store)?;
+    assert_eq!(store.list()?.ids, [id]);
+    assert_eq!(text(&store, id), ("a".into(), 1));
+    assert_eq!(tree(&store)?, before);
+    assert!(!store.root.join(LOCK).exists());
+    Ok(())
+}
+
+/// While `create` counts and starts a draft, it holds the lock alone and
+/// recovery is refused at once. Recoveries share it with each other.
+#[test]
+fn recovery_waits_for_a_start_but_not_for_another_recovery() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = store(&dir);
+    let id = store.create("a")?.id();
+    let lock = Lock::try_hold(File::open(store.root.join(LOCK))?)?;
+    let busy = store.recover(id).err().map(|error| error.kind());
+    assert_eq!(busy, Some(ErrorKind::WouldBlock));
+    drop(lock);
+    let other = Store::open(&store.root, 8)?.create("b")?.id();
+    let shared = Lock::try_share(File::open(store.root.join(LOCK))?)?;
+    let start = store.create("c").err().map(|error| error.kind());
+    assert_eq!(start, Some(ErrorKind::WouldBlock));
+    assert_eq!(text(&store, id), ("a".into(), 1));
+    assert_eq!(text(&store, other), ("b".into(), 1));
+    drop(shared);
     Ok(())
 }

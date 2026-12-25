@@ -6,6 +6,7 @@ use super::{
     Affinity, Anchor, Direction, Model, Presenter, Rejection, Selection, SourceBinding,
     SourceCapture,
 };
+use crate::source::Target;
 use pell_actions::SavedText;
 use pell_navigation::find;
 use std::{
@@ -77,7 +78,9 @@ pub struct FindRequest {
     binding: SourceBinding,
     ticket: u64,
     request: u64,
-    origin: Selection,
+    // The pane replaces its target on every selection change, mark and jump,
+    // so this identity retires the request even if the caret returns.
+    target: Arc<Target>,
     query: Arc<str>,
     from: usize,
     direction: Direction,
@@ -112,7 +115,7 @@ impl Presenter {
             binding: source.binding(),
             ticket,
             request: find.request,
-            origin: source.selection(),
+            target: source.target.clone(),
             query: find.query.clone(),
             from: match direction {
                 Direction::Next => selected.end,
@@ -134,7 +137,7 @@ impl FindRequest {
             binding,
             ticket,
             request,
-            origin,
+            target,
             query,
             from,
             direction,
@@ -151,7 +154,7 @@ impl FindRequest {
                 binding,
                 ticket,
                 request,
-                origin,
+                target,
                 hit,
             })),
             Err(find::Error::Cancelled) => Ok(None),
@@ -160,24 +163,25 @@ impl FindRequest {
     }
 }
 
-/// A result belongs to one request, source binding, revision and starting
-/// selection, including when nothing matched.
+/// A result belongs to one request, source binding, revision and source
+/// target, including when nothing matched.
 pub struct FindReply {
     binding: SourceBinding,
     ticket: u64,
     request: u64,
-    origin: Selection,
+    target: Arc<Target>,
     hit: Option<find::Found>,
 }
 
 impl FindReply {
     /// Compare with the Find state and a fresh source capture before
-    /// publishing a late result. A composition holds results back. A moved
-    /// selection, including this reply's own jump, retires it.
+    /// publishing a late result. Any later selection change, mark or jump,
+    /// including this reply's own, retires it permanently, even if the
+    /// selection returns to where the search started.
     pub fn matches(&self, find: &Find, source: &SourceCapture) -> bool {
         find.ticket == Some(self.ticket)
             && find.request == self.request
-            && source.selection() == self.origin
+            && Arc::ptr_eq(&self.target, &source.target)
             && !source.is_marked()
             && self.binding.same_binding(source.binding())
             && self.binding.snapshot() == source.binding().snapshot()
@@ -225,7 +229,8 @@ impl FindReply {
                 head: anchor(hit.range.end),
             },
         )?;
-        // Retire queued input without clearing an outstanding refusal.
+        // Retire queued input and every earlier reply, even when the match was
+        // already selected, without clearing an outstanding refusal.
         editor.pane.refresh_target();
         Ok(())
     }

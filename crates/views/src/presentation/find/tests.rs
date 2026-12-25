@@ -256,6 +256,11 @@ fn composition_refuses_requests_and_jumps_and_keeps_its_preedit() -> Result<(), 
     assert_eq!(p.source_input().expect("source").text, input.text);
     assert_eq!(editor(&p).session.actions.snapshot(), committed);
     assert_eq!(editor(&p).session.text(), TEXT);
+
+    // The mark replaced the target, so the reply stays retired afterwards.
+    p.cancel_source(&source(&p))?;
+    assert!(!source(&p).is_marked());
+    assert_stale(&result, &find, &mut p);
     Ok(())
 }
 
@@ -280,7 +285,7 @@ fn missing_and_invalid_hits_are_refused() {
             binding: valid.binding,
             ticket: valid.ticket,
             request: valid.request,
-            origin: valid.origin,
+            target: valid.target.clone(),
             hit: Some(hit),
         };
         let current = source(&p);
@@ -331,7 +336,7 @@ fn cancellation_returns_nothing_and_releases_the_text() {
 }
 
 // Request races. Next and Previous keep the episode ticket, so each request
-// carries its own identity and the selection it started from.
+// carries its own identity and the source target it started from.
 
 fn request(p: &Presenter, find: &mut Find, direction: Direction) -> FindRequest {
     p.find_request(find, direction, true).expect("request")
@@ -407,6 +412,36 @@ fn a_caret_move_while_in_flight_retires_the_request() -> Result<(), Rejection> {
 }
 
 #[test]
+fn moving_away_and_back_before_the_first_jump_retires_the_request() -> Result<(), Rejection> {
+    let mut p = note();
+    let mut find = Find::open("beta");
+    let origin = source(&p).selection();
+    let before = document(&p);
+    let next = request(&p, &mut find, Direction::Next);
+    let caret = Anchor {
+        byte: LAST.start,
+        affinity: Affinity::After,
+    };
+    p.select_source(&source(&p), Selection::caret(caret))?;
+    // The late reply loses to the click even once the caret is back.
+    p.select_source(&source(&p), origin)?;
+    assert_eq!(source(&p).selection(), origin);
+    let next = search(next).expect("complete");
+    assert_eq!(next.hit(), Some(FIRST));
+    assert_stale(&next, &find, &mut p);
+    assert_eq!(source(&p).selection(), origin);
+    assert_eq!(document(&p), before);
+
+    // A new request from the restored selection may jump.
+    let fresh = reply(&p, &mut find, Direction::Next);
+    assert_eq!(fresh.hit(), Some(FIRST));
+    jump(&fresh, &find, &mut p)?;
+    assert_eq!(source(&p).selected(), FIRST);
+    assert_eq!(document(&p), before);
+    Ok(())
+}
+
+#[test]
 fn repeat_navigation_needs_a_new_request() -> Result<(), Rejection> {
     let mut p = note();
     let mut find = Find::open("beta");
@@ -429,5 +464,44 @@ fn repeat_navigation_needs_a_new_request() -> Result<(), Rejection> {
     assert_stale(&second, &find, &mut p);
     assert_stale(&last, &find, &mut p);
     assert_eq!(source(&p).selected(), LAST);
+    Ok(())
+}
+
+#[test]
+fn restoring_the_origin_after_a_jump_does_not_revive_the_reply() -> Result<(), Rejection> {
+    let mut p = note();
+    let mut find = Find::open("beta");
+    let origin = source(&p).selection();
+    let first = reply(&p, &mut find, Direction::Next);
+    jump(&first, &find, &mut p)?;
+    assert_eq!(source(&p).selected(), FIRST);
+    p.select_source(&source(&p), origin)?;
+    assert_eq!(source(&p).selection(), origin);
+    let before = document(&p);
+    assert_stale(&first, &find, &mut p);
+    assert_eq!(source(&p).selection(), origin);
+    assert_eq!(document(&p), before);
+    Ok(())
+}
+
+#[test]
+fn a_wrapped_jump_to_the_selected_match_retires_the_reply() -> Result<(), Rejection> {
+    let mut p = Presenter::untitled();
+    p.replace_source(&source(&p), "beta")?;
+    let mut find = Find::open("beta");
+    let first = reply(&p, &mut find, Direction::Next);
+    jump(&first, &find, &mut p)?;
+    assert_eq!(source(&p).selected(), 0..4);
+    let before = document(&p);
+
+    // The only match is already selected, so Next wraps back to it.
+    let again = reply(&p, &mut find, Direction::Next);
+    assert_eq!((again.hit(), again.wrapped()), (Some(0..4), true));
+    jump(&again, &find, &mut p)?;
+    assert_eq!(source(&p).selected(), 0..4);
+    assert_eq!(document(&p), before);
+    // The selection is unchanged, yet neither reply can jump again.
+    assert_stale(&again, &find, &mut p);
+    assert_stale(&first, &find, &mut p);
     Ok(())
 }

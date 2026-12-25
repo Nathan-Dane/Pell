@@ -158,8 +158,45 @@ impl Store {
         }
     }
 
+    /// Name the drafts in the store without opening or changing any of them.
+    /// Every name is one `recover` may find, and only `recover` says what it
+    /// holds. It reads at most one entry past the quota, besides the lock, as
+    /// `create` counts. Entries that are not folders named by an identity, such
+    /// as links, count without being listed.
+    pub fn list(&self) -> io::Result<Listing> {
+        check_folder(&self.root)?;
+        let mut listing = Listing {
+            ids: Vec::new(),
+            truncated: false,
+        };
+        let mut entries = 0;
+        for entry in fs::read_dir(&self.root)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name == LOCK {
+                continue;
+            }
+            if entries == self.max_drafts {
+                listing.truncated = true;
+                break;
+            }
+            entries += 1;
+            // The type describes the entry itself, so a link is never followed.
+            // An entry that vanished since the read was a draft being retired.
+            if let Some(id) = name.to_str().and_then(draft_id)
+                && entry.file_type().is_ok_and(|kind| kind.is_dir())
+            {
+                listing.ids.push(id);
+            }
+        }
+        Ok(listing)
+    }
+
     /// Hold the draft and verify what it contains without changing any file.
-    /// `WouldBlock` means another owner still has it.
+    /// `WouldBlock` means another owner still has it. `NotFound` means it has
+    /// no folder or no lease, as while a draft starts or after a retirement
+    /// finished or was interrupted. Any other error leaves unknown what text
+    /// the draft holds.
     pub fn recover(&self, id: DraftId) -> io::Result<Recovery> {
         let folder = self.folder(id);
         check_folder(&folder)?;
@@ -210,9 +247,28 @@ impl Store {
     }
 
     fn folder(&self, id: DraftId) -> PathBuf {
-        self.root
-            .join(format!("{:032x}", u128::from_be_bytes(id.0)))
+        self.root.join(folder_name(id))
     }
+}
+
+/// What `Store::list` found.
+#[derive(Debug)]
+pub struct Listing {
+    /// In no particular order.
+    pub ids: Vec<DraftId>,
+    /// The store holds more entries than its quota, for example because the
+    /// host lowered it, so some drafts may be missing from `ids`.
+    pub truncated: bool,
+}
+
+fn folder_name(id: DraftId) -> String {
+    format!("{:032x}", u128::from_be_bytes(id.0))
+}
+
+/// Only the exact name `folder_name` gives.
+fn draft_id(name: &str) -> Option<DraftId> {
+    let id = DraftId(u128::from_str_radix(name, 16).ok()?.to_be_bytes());
+    (folder_name(id) == name).then_some(id)
 }
 
 /// A lock on a whole file, held without waiting and released when dropped.
@@ -239,7 +295,9 @@ impl Drop for Lock {
 
 /// Holds the draft until dropped. The files stay as they were.
 pub struct Recovery {
-    /// An error means no checkpoint could be verified.
+    /// An error means no checkpoint could be verified. With `newer_rejected`
+    /// unset it means the folder holds no journal at all, as an interrupted
+    /// start or retirement can leave.
     pub prefix: Result<Prefix, Stop>,
     /// A later journal exists but is unusable. An interrupted checkpoint leaves
     /// one without losing anything. Damage could have cost later edits.

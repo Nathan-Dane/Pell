@@ -373,7 +373,14 @@ must still refer to the pane, selection and composition that created it.
    `cargo test --locked -p pell-views --test find_acceptance --test find_busy`.
    A toolchain with a new Unicode version fails the version pin in the fold
    key until its exceptions are checked again.
-3. For paste or cut follow the [UI request](../crates/ui/src/editor/clipboard.rs),
+3. [Go to position](../crates/views/src/presentation/goto.rs) checks the
+   active Source target and refuses jumps during composition. It counts
+   [logical lines](../crates/views/src/presentation/lines.rs) and grapheme
+   insertion positions from one. A tab counts once. Column one is the line
+   start, and the position after the last grapheme is valid. An invalid
+   position leaves the selection unchanged. Check with
+   `cargo test --locked -p pell-views --lib presentation::goto`.
+4. For paste or cut follow the [UI request](../crates/ui/src/editor/clipboard.rs),
    [portable checks](../crates/views/src/presentation/clipboard.rs) and
    [platform bridge](../crates/platform/clipboard/src/lib.rs). A late or
    unverified clipboard write must never delete text.

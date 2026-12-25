@@ -7,6 +7,7 @@ mod editor;
 pub mod field;
 mod file_facts;
 pub mod files;
+pub mod find;
 pub(crate) mod gallery;
 mod input;
 mod inspection;

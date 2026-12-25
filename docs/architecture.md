@@ -155,8 +155,8 @@ after it succeeds, so typing, Undo, Redo and the MCP grant share one route.
 The first effective edit starts the draft. The input path only sends one
 bounded change, offset by the editor's BOM, into a queue of one, and never
 waits or touches the disk. After a missed, refused or failed change it sends a
-checkpoint before any other edit, and the worker appends nothing until that
-checkpoint succeeds. A checkpoint reservation leaves seven of the eight
+checkpoint before any other edit, and the journal refuses edits until a
+checkpoint realigns it. A checkpoint reservation leaves seven of the eight
 transient slots, so saves and discarded branches keep priority and a refusal
 only makes protection lag. Replies are bound to one capture. The session
 reports the durable sequence, lag and the last failure as separate facts.

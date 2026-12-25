@@ -89,7 +89,7 @@ fn refusals_before_the_queued_checkpoint_need_no_other() {
 /// The store refuses to open outside Linux and macOS.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-fn after_a_failed_edit_the_worker_appends_nothing_until_a_checkpoint() {
+fn after_a_failed_edit_the_journal_takes_nothing_until_a_checkpoint() {
     use pell_storage::draft::recover;
 
     let dir = tempfile::Builder::new()
@@ -102,7 +102,6 @@ fn after_a_failed_edit_the_worker_appends_nothing_until_a_checkpoint() {
         .journal
         .insert(store.create("\u{feff}a").expect("draft"));
     let draft = journal.id();
-    worker.accepting = true;
 
     let mut edit = |revision, range, added: &str| {
         let message = Message {

@@ -9,8 +9,8 @@
 //! The input side never touches the disk or waits. It sends one bounded change
 //! into a queue of one. When the queue is full, the store refused an edit or a
 //! write failed, it sends no further edit until a checkpoint of the current
-//! text is queued. The worker appends no edit after a refusal or failure until
-//! that checkpoint succeeds, so a journal never replays across a missing edit.
+//! text is queued. The journal refuses edits after a refused or failed one
+//! until a checkpoint realigns it, so it never replays across a missing edit.
 //!
 //! The worker runs wherever the host chooses and owns the only `Journal` of
 //! its draft. Dropping either side keeps the draft. Retiring it is the host's
@@ -148,7 +148,6 @@ pub(crate) fn start(
         queue: receiver,
         replies: replies_sender,
         journal: None,
-        accepting: false,
     };
     Ok((capture, worker))
 }
@@ -277,9 +276,6 @@ pub struct Worker {
     queue: Receiver<Message>,
     replies: Sender<Reply>,
     journal: Option<Journal>,
-    /// False until a checkpoint succeeds, and again after any refused or
-    /// failed change.
-    accepting: bool,
 }
 
 impl Worker {
@@ -309,7 +305,7 @@ impl Worker {
 
     fn serve(&mut self, store: &Store, message: Message) {
         let result = match message.change {
-            Change::Checkpoint { text } => self.checkpoint(store, text),
+            Change::Checkpoint { text } => self.checkpoint(store, text).map(Some),
             Change::Edit { range, added } => self.append(range, &added),
         };
         let result = match result {
@@ -317,9 +313,6 @@ impl Worker {
             Ok(None) => Written::Refused,
             Err(error) => Written::Failed(error.kind()),
         };
-        if !matches!(result, Written::Durable(_)) {
-            self.accepting = false;
-        }
         // A closed session no longer needs the answer.
         let _ = self.replies.send(Reply {
             generation: message.generation,
@@ -328,7 +321,7 @@ impl Worker {
         });
     }
 
-    fn checkpoint(&mut self, store: &Store, text: SavedText) -> io::Result<Option<u64>> {
+    fn checkpoint(&mut self, store: &Store, text: SavedText) -> io::Result<u64> {
         let content = text.content();
         let mut full = String::with_capacity(self.prefix.len() + content.len_bytes());
         full.push_str(self.prefix);
@@ -338,19 +331,16 @@ impl Worker {
         full.extend(chunks);
         // Return the reservation before the disk work.
         drop(text);
-        let sequence = match &mut self.journal {
-            Some(journal) => journal.checkpoint(&full)?,
-            None => {
-                let journal = self.journal.insert(store.create(&full)?);
-                journal.durable()
-            }
-        };
-        self.accepting = true;
-        Ok(Some(sequence))
+        match &mut self.journal {
+            Some(journal) => journal.checkpoint(&full),
+            None => Ok(self.journal.insert(store.create(&full)?).durable()),
+        }
     }
 
+    /// The journal itself refuses edits after a refused or failed one until a
+    /// checkpoint realigns it.
     fn append(&mut self, range: Range<usize>, added: &str) -> io::Result<Option<u64>> {
-        let Some(journal) = self.journal.as_mut().filter(|_| self.accepting) else {
+        let Some(journal) = self.journal.as_mut() else {
             return Ok(None);
         };
         match journal.append(range, added)? {

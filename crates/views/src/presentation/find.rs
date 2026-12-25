@@ -1,7 +1,8 @@
 //! Current-document Find: one query episode, its worker requests and checked jumps.
 //!
-//! Requests use the exact literal engine in `pell_navigation::find`. A case
-//! insensitive mode is separate future work and does not change this path.
+//! Requests use the literal engine in `pell_navigation::find`. An episode
+//! starts case insensitive with wraparound, and the host can opt out of
+//! either.
 use super::{
     Affinity, Anchor, Direction, Model, Presenter, Rejection, Selection, SourceBinding,
     SourceCapture,
@@ -9,6 +10,7 @@ use super::{
 use crate::source::Target;
 use pell_actions::SavedText;
 use pell_navigation::find;
+pub use pell_navigation::find::Case;
 use std::{
     ops::Range,
     sync::{
@@ -21,10 +23,13 @@ use std::{
 mod tests;
 
 /// The Find bar's query episode. The host keeps one beside its presenter and
-/// reports every query edit, dismissal and reopening. Each retires outstanding
-/// replies, even when the query text later returns to an earlier value.
+/// reports every query edit, option change, dismissal and reopening. Each
+/// retires outstanding replies, even when the query or option later returns to
+/// an earlier value.
 pub struct Find {
     query: Arc<str>,
+    case: Case,
+    wrap: bool,
     // None while dismissed. Tickets are unique in the process, so a reply
     // never matches another Find or a later episode of this one.
     ticket: Option<u64>,
@@ -42,6 +47,8 @@ impl Find {
     pub fn open(query: &str) -> Self {
         Self {
             query: query.into(),
+            case: Case::Insensitive,
+            wrap: true,
             ticket: Some(next_ticket()),
             request: 0,
         }
@@ -51,12 +58,36 @@ impl Find {
         &self.query
     }
 
+    pub fn case(&self) -> Case {
+        self.case
+    }
+
+    /// Whether Next and Previous continue from the other end of the text.
+    pub fn wraps(&self) -> bool {
+        self.wrap
+    }
+
     pub fn is_open(&self) -> bool {
         self.ticket.is_some()
     }
 
     pub fn set_query(&mut self, query: &str) {
         self.query = query.into();
+        self.retire();
+    }
+
+    pub fn set_case(&mut self, case: Case) {
+        self.case = case;
+        self.retire();
+    }
+
+    pub fn set_wrap(&mut self, wrap: bool) {
+        self.wrap = wrap;
+        self.retire();
+    }
+
+    /// Start a new ticket without reopening a dismissed episode.
+    fn retire(&mut self) {
         if self.ticket.is_some() {
             self.ticket = Some(next_ticket());
         }
@@ -82,6 +113,7 @@ pub struct FindRequest {
     // so this identity retires the request even if the caret returns.
     target: Arc<Target>,
     query: Arc<str>,
+    case: Case,
     from: usize,
     direction: Direction,
     wrap: bool,
@@ -94,12 +126,12 @@ impl Presenter {
     /// committed coordinates, so a composition refuses the request.
     ///
     /// Every attempt in an open episode, including a refused one, retires
-    /// earlier requests. Repeat navigation issues a new request.
+    /// earlier requests. Repeat navigation issues a new request. The request
+    /// keeps the episode's query, case and wrap options.
     pub fn find_request(
         &self,
         find: &mut Find,
         direction: Direction,
-        wrap: bool,
     ) -> Result<FindRequest, Rejection> {
         let ticket = find.ticket.ok_or(Rejection::Stale)?;
         find.request = find.request.wrapping_add(1);
@@ -117,12 +149,13 @@ impl Presenter {
             request: find.request,
             target: source.target.clone(),
             query: find.query.clone(),
+            case: find.case,
             from: match direction {
                 Direction::Next => selected.end,
                 Direction::Previous => selected.start,
             },
             direction,
-            wrap,
+            wrap: find.wrap,
             text: editor.session.actions.capture()?,
         })
     }
@@ -139,14 +172,16 @@ impl FindRequest {
             request,
             target,
             query,
+            case,
             from,
             direction,
             wrap,
             text,
         } = self;
+        let content = text.content();
         let result = match direction {
-            Direction::Next => find::next(text.content(), &query, from, wrap, cancelled),
-            Direction::Previous => find::previous(text.content(), &query, from, wrap, cancelled),
+            Direction::Next => find::next(content, &query, case, from, wrap, cancelled),
+            Direction::Previous => find::previous(content, &query, case, from, wrap, cancelled),
         };
         drop(text);
         match result {

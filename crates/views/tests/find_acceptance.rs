@@ -4,7 +4,7 @@
 //! delivery and at the jump.
 use pell_views::presentation::{
     Content, Direction, Presenter, Rejection, SourceCapture, SourceCommand,
-    find::{Find, FindReply, FindRequest},
+    find::{Case, Find, FindReply, FindRequest},
 };
 use std::{
     ops::Range,
@@ -54,7 +54,7 @@ fn spawn(request: FindRequest, cancel: Arc<AtomicBool>) -> mpsc::Receiver<Option
 }
 
 fn search(p: &Presenter, find: &mut Find, direction: Direction) -> FindReply {
-    let request = p.find_request(find, direction, true).expect("request");
+    let request = p.find_request(find, direction).expect("request");
     spawn(request, Arc::default())
         .recv()
         .expect("reply")
@@ -123,7 +123,7 @@ fn composition_holds_back_delivery_and_jump() {
     let text = p.source_input().expect("source").text;
     assert!(!reply.matches(&find, &marked));
     assert_eq!(reply.jump(&find, &mut p, &marked), Err(Rejection::Stale));
-    assert!(p.find_request(&mut find, Direction::Next, true).is_err());
+    assert!(p.find_request(&mut find, Direction::Next).is_err());
     assert_eq!(source(&p).marked(), marked.marked());
     assert_eq!(p.source_input().expect("source").text, text);
 }
@@ -132,10 +132,25 @@ fn composition_holds_back_delivery_and_jump() {
 fn a_cancelled_worker_publishes_nothing() {
     let p = note();
     let mut find = Find::open("beta");
-    let request = p
-        .find_request(&mut find, Direction::Next, true)
-        .expect("request");
+    let request = p.find_request(&mut find, Direction::Next).expect("request");
     let reply = spawn(request, Arc::new(AtomicBool::new(true)));
     assert!(reply.recv().expect("worker finished").is_none());
     assert!(search(&p, &mut find, Direction::Next).matches(&find, &source(&p)));
+}
+
+#[test]
+fn case_options_reach_the_worker_and_retire_older_replies() {
+    let mut p = note();
+    let mut find = Find::open("GAMMA");
+    let reply = search(&p, &mut find, Direction::Next);
+    assert_eq!(reply.hit(), Some(17..22));
+    find.set_case(Case::Exact);
+    let before = state(&p);
+    assert_eq!(jump(&reply, &find, &mut p), Err(Rejection::Stale));
+    assert_eq!(state(&p), before);
+    assert_eq!(search(&p, &mut find, Direction::Next).hit(), None);
+    find.set_case(Case::Insensitive);
+    let reply = search(&p, &mut find, Direction::Next);
+    assert_eq!(jump(&reply, &find, &mut p), Ok(()));
+    assert_eq!(state(&p).1, 17..22);
 }

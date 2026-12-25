@@ -54,7 +54,7 @@ fn search(request: FindRequest) -> Option<FindReply> {
 }
 
 fn reply(p: &Presenter, find: &mut Find, direction: Direction) -> FindReply {
-    search(p.find_request(find, direction, true).expect("request")).expect("complete")
+    search(p.find_request(find, direction).expect("request")).expect("complete")
 }
 
 /// Activate with a capture taken at the moment of the jump.
@@ -177,6 +177,74 @@ fn query_away_and_back_retires_the_request() {
 }
 
 #[test]
+fn an_episode_starts_insensitive_with_wraparound() -> Result<(), Rejection> {
+    let mut p = Presenter::untitled();
+    // KELVIN SIGN is three bytes, so the hit is wider than the query.
+    p.replace_source(&source(&p), "Beta \u{212A}appa")?;
+    let mut find = Find::open("BETA");
+    assert_eq!((find.case(), find.wraps()), (Case::Insensitive, true));
+    let result = reply(&p, &mut find, Direction::Next);
+    assert_eq!((result.hit(), result.wrapped()), (Some(0..4), true));
+    find.set_query("kappa");
+    let result = reply(&p, &mut find, Direction::Previous);
+    assert_eq!(result.hit(), Some(5..12));
+    let before = document(&p);
+    jump(&result, &find, &mut p)?;
+    assert_eq!(selected_text(&p), "\u{212A}appa");
+    assert_eq!(document(&p), before);
+    Ok(())
+}
+
+#[test]
+fn exact_case_and_no_wrap_are_opt_outs() {
+    let p = note();
+    let mut find = Find::open("BETA");
+    find.set_case(Case::Exact);
+    assert_eq!(reply(&p, &mut find, Direction::Next).hit(), None);
+    find.set_case(Case::Insensitive);
+    // The caret is at the end, so only wraparound finds a match.
+    find.set_wrap(false);
+    assert!(!find.wraps());
+    assert_eq!(reply(&p, &mut find, Direction::Next).hit(), None);
+    find.set_wrap(true);
+    let result = reply(&p, &mut find, Direction::Next);
+    assert_eq!((result.hit(), result.wrapped()), (Some(FIRST), true));
+}
+
+#[test]
+fn option_changes_retire_the_request_even_when_restored() {
+    let mut p = note();
+    let mut find = Find::open("beta");
+    let result = reply(&p, &mut find, Direction::Next);
+    find.set_case(Case::Exact);
+    assert_stale(&result, &find, &mut p);
+    find.set_case(Case::Insensitive);
+    assert_stale(&result, &find, &mut p);
+
+    let result = reply(&p, &mut find, Direction::Next);
+    find.set_wrap(false);
+    find.set_wrap(true);
+    assert_stale(&result, &find, &mut p);
+
+    // A request in flight keeps the options it was issued with.
+    let pending = request(&p, &mut find, Direction::Next);
+    find.set_case(Case::Exact);
+    let late = search(pending).expect("complete");
+    assert_eq!(late.hit(), Some(FIRST));
+    assert_stale(&late, &find, &mut p);
+
+    // Options set while dismissed apply after reopening, which retires.
+    find.dismiss();
+    find.set_case(Case::Insensitive);
+    find.set_wrap(false);
+    assert!(!find.is_open());
+    find.reopen();
+    let fresh = reply(&p, &mut find, Direction::Next);
+    assert_eq!(fresh.hit(), None, "no wraparound from the end");
+    assert!(fresh.matches(&find, &source(&p)));
+}
+
+#[test]
 fn dismissal_and_reopening_retire_the_request() {
     let mut p = note();
     let mut find = Find::open("beta");
@@ -185,7 +253,7 @@ fn dismissal_and_reopening_retire_the_request() {
     assert!(!find.is_open());
     assert_stale(&result, &find, &mut p);
     assert!(matches!(
-        p.find_request(&mut find, Direction::Next, true),
+        p.find_request(&mut find, Direction::Next),
         Err(Rejection::Stale)
     ));
     // A query edit while dismissed does not reopen Find.
@@ -243,7 +311,7 @@ fn composition_refuses_requests_and_jumps_and_keeps_its_preedit() -> Result<(), 
     let committed = editor(&p).session.actions.snapshot();
 
     assert!(matches!(
-        p.find_request(&mut find, Direction::Next, true),
+        p.find_request(&mut find, Direction::Next),
         Err(Rejection::Stale)
     ));
     assert!(!result.matches(&find, &marked));
@@ -308,9 +376,7 @@ fn cancellation_returns_nothing_and_releases_the_text() {
 
     // Cancelled before it starts, on a real worker.
     let cancel = Arc::new(AtomicBool::new(true));
-    let request = p
-        .find_request(&mut find, Direction::Next, true)
-        .expect("request");
+    let request = p.find_request(&mut find, Direction::Next).expect("request");
     let flag = cancel.clone();
     let result = thread::spawn(move || request.run(|| flag.load(Ordering::Relaxed)))
         .join()
@@ -319,9 +385,7 @@ fn cancellation_returns_nothing_and_releases_the_text() {
 
     // Cancelled mid-scan: polls continue until the host cancels.
     let polls = Arc::new(AtomicUsize::new(0));
-    let request = p
-        .find_request(&mut find, Direction::Next, true)
-        .expect("request");
+    let request = p.find_request(&mut find, Direction::Next).expect("request");
     let counter = polls.clone();
     let result =
         thread::spawn(move || request.run(|| counter.fetch_add(1, Ordering::Relaxed) == 3))
@@ -339,7 +403,7 @@ fn cancellation_returns_nothing_and_releases_the_text() {
 // carries its own identity and the source target it started from.
 
 fn request(p: &Presenter, find: &mut Find, direction: Direction) -> FindRequest {
-    p.find_request(find, direction, true).expect("request")
+    p.find_request(find, direction).expect("request")
 }
 
 /// Select FIRST through a fresh reply so later requests start from a match.

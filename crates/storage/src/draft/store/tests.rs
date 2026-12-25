@@ -1552,3 +1552,345 @@ fn recovery_waits_for_a_start_but_not_for_another_recovery() -> io::Result<()> {
     drop(shared);
     Ok(())
 }
+
+/// A draft whose writer has gone, as `with_stale` leaves it: "b!" at sequence
+/// 3 in journal 2, with the older journal 1 still there.
+fn dropped_with_stale(store: &Store) -> io::Result<DraftId> {
+    with_stale(store).map(|journal| journal.id())
+}
+
+/// Each kind of draft recovery verifies completely is discarded with every
+/// file, and only it. Room returns to the store.
+#[test]
+fn discarding_a_verified_draft_removes_it_and_nothing_else() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Store::open(&dir.path().join("drafts"), 5)?;
+    let other = store.create("other")?.id();
+    let stale = dropped_with_stale(&store)?;
+    let single = store.create("single")?.id();
+    // A crash during an append leaves a verified prefix and a torn tail.
+    let torn = store.create("torn")?.id();
+    fs::OpenOptions::new()
+        .append(true)
+        .open(journal_path(&store.folder(torn), 1))?
+        .write_all(b"PD0")?;
+    // An interrupted start or discard can leave a lease without a journal.
+    let lease_only = store.create("lease")?.id();
+    fs::remove_file(journal_path(&store.folder(lease_only), 1))?;
+    assert_eq!(
+        store.create("full").err().map(|error| error.kind()),
+        Some(ErrorKind::QuotaExceeded)
+    );
+
+    for id in [stale, single, torn, lease_only] {
+        let found = store.recover(id)?;
+        if cfg!(not(unix)) {
+            let error = found.discard().expect_err("identity unsupported");
+            assert_eq!(error.kind(), ErrorKind::Unsupported);
+            assert!(store.folder(id).exists());
+            continue;
+        }
+        found.discard()?;
+        assert!(!store.folder(id).exists());
+        assert_eq!(
+            store.recover(id).err().map(|error| error.kind()),
+            Some(ErrorKind::NotFound)
+        );
+    }
+    if cfg!(not(unix)) {
+        return Ok(());
+    }
+    assert_eq!(store.list()?.ids, [other]);
+    assert_eq!(text(&store, other), ("other".into(), 1));
+    store.create("room")?;
+    Ok(())
+}
+
+/// A draft someone holds cannot be discarded, and a held recovery keeps
+/// everyone else out until it is discarded or dropped.
+#[cfg(unix)]
+#[test]
+fn a_busy_draft_cannot_be_discarded() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = store(&dir);
+    let writer = store.create("live")?;
+    let busy = store.recover(writer.id()).err().map(|error| error.kind());
+    assert_eq!(busy, Some(ErrorKind::WouldBlock));
+    let id = writer.id();
+    drop(writer);
+
+    let found = store.recover(id)?;
+    let busy = store.recover(id).err().map(|error| error.kind());
+    assert_eq!(busy, Some(ErrorKind::WouldBlock));
+    drop(found);
+    assert_eq!(text(&store, id), ("live".into(), 1));
+    store.recover(id)?.discard()?;
+    assert!(drafts(&store).is_empty());
+    Ok(())
+}
+
+/// Recover the draft, change something with `plant`, then require `discard`
+/// to refuse with `kind` before any step that changes the disk. Every file
+/// stays as `plant` left it and nobody else takes the lease meanwhile.
+#[cfg(unix)]
+fn assert_discard_refused(
+    store: &Store,
+    id: DraftId,
+    other: DraftId,
+    plant: impl FnOnce(&Path) -> io::Result<()>,
+    kind: ErrorKind,
+    case: &str,
+) -> io::Result<()> {
+    let folder = store.folder(id);
+    let found = store.recover(id)?;
+    plant(&folder)?;
+    let before = listing(&folder)?;
+    let taken = probe_leases(store, &[other]);
+    FAULT.set(Some((0, true)));
+    let result = found.discard();
+    assert!(!disarm(), "{case}");
+    PROBE.set(None);
+    assert_eq!(result.err().map(|error| error.kind()), Some(kind), "{case}");
+    assert_eq!(taken.get(), 0, "{case}");
+    assert_eq!(listing(&folder)?, before, "{case}");
+    Ok(())
+}
+
+/// Flip one byte of a file in place, keeping its identity and size.
+#[cfg(unix)]
+fn flip(path: &Path, offset: usize) -> io::Result<()> {
+    let mut bytes = fs::read(path)?;
+    bytes[offset] ^= 1;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(path)?
+        .write_all(&bytes)
+}
+
+/// Files that change after recovery, or that recovery or discard cannot
+/// verify, refuse before anything is removed. The verified text can still be
+/// recovered afterwards, so refusing never costs the good prefix.
+#[cfg(unix)]
+#[test]
+fn discard_refuses_unverified_or_changed_contents_before_any_removal() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Store::open(&dir.path().join("drafts"), 32)?;
+    let other = store.create("other")?.id();
+    let newest = |folder: &Path| journal_path(folder, 2);
+    let older = |folder: &Path| journal_path(folder, 1);
+    type Plant = Box<dyn Fn(&Path) -> io::Result<()>>;
+    let after_recovery: [(&str, Plant, ErrorKind); 13] = [
+        (
+            "extra file",
+            Box::new(|folder| fs::write(folder.join("notes.txt"), "keep")),
+            ErrorKind::DirectoryNotEmpty,
+        ),
+        (
+            "nested folder",
+            Box::new(|folder| fs::create_dir(folder.join("nested"))),
+            ErrorKind::DirectoryNotEmpty,
+        ),
+        (
+            "added newer journal",
+            Box::new(|folder| fs::write(journal_path(folder, 9), "keep")),
+            ErrorKind::DirectoryNotEmpty,
+        ),
+        (
+            "newest changed in place",
+            Box::new(move |folder| flip(&newest(folder), FRAME_BYTES)),
+            ErrorKind::InvalidData,
+        ),
+        (
+            "newest grew",
+            Box::new(move |folder| {
+                let mut file = fs::OpenOptions::new().append(true).open(newest(folder))?;
+                file.write_all(b"PD0")
+            }),
+            ErrorKind::InvalidData,
+        ),
+        (
+            "newest replaced by the same bytes",
+            Box::new(move |folder| replace_file(&newest(folder))),
+            ErrorKind::AlreadyExists,
+        ),
+        (
+            "newest removed",
+            Box::new(move |folder| fs::remove_file(newest(folder))),
+            ErrorKind::NotFound,
+        ),
+        (
+            "replaced lease",
+            Box::new(|folder| replace_file(&folder.join(LEASE))),
+            ErrorKind::AlreadyExists,
+        ),
+        (
+            "older damaged",
+            Box::new(move |folder| flip(&older(folder), FRAME_BYTES - 6)),
+            ErrorKind::InvalidData,
+        ),
+        (
+            "older taken by another draft's journal",
+            Box::new(move |folder| {
+                fs::write(older(folder), encode(DraftId([7; 16]), 1, None, &[], "a"))
+            }),
+            ErrorKind::InvalidData,
+        ),
+        (
+            "older with a second name",
+            Box::new(move |folder| fs::hard_link(older(folder), folder.with_extension("second"))),
+            ErrorKind::Unsupported,
+        ),
+        (
+            "link in place of the older journal",
+            Box::new(move |folder| {
+                let outside = folder.with_extension("outside");
+                fs::write(&outside, "keep")?;
+                fs::remove_file(older(folder))?;
+                std::os::unix::fs::symlink(outside, older(folder))
+            }),
+            ErrorKind::InvalidData,
+        ),
+        (
+            "too many entries",
+            Box::new(|folder| {
+                (0..FOLDER_ENTRIES)
+                    .try_for_each(|index| fs::write(folder.join(format!("extra-{index}")), "keep"))
+            }),
+            ErrorKind::DirectoryNotEmpty,
+        ),
+    ];
+    for (case, plant, kind) in after_recovery {
+        let id = dropped_with_stale(&store)?;
+        assert_discard_refused(&store, id, other, plant, kind, case)?;
+        // Only the newest journal decides what recovery returns.
+        if !case.starts_with("newest") {
+            assert_eq!(text(&store, id), ("b!".into(), 3), "{case}");
+        }
+    }
+
+    // Journals recovery itself could not verify.
+    let before_recovery: [(&str, Plant); 4] = [
+        (
+            "newer rejected",
+            Box::new(|folder| {
+                let mut bytes = fs::read(journal_path(folder, 2))?;
+                bytes[FRAME_BYTES - 6] ^= 1;
+                fs::write(journal_path(folder, 9), bytes)
+            }),
+        ),
+        (
+            "newer unreadable",
+            Box::new(|folder| {
+                fs::copy(journal_path(folder, 2), journal_path(folder, 9))?;
+                fs::hard_link(journal_path(folder, 9), folder.with_extension("second"))
+            }),
+        ),
+        (
+            "newest larger than a journal",
+            Box::new(|folder| {
+                let mut file = fs::OpenOptions::new()
+                    .append(true)
+                    .open(journal_path(folder, 2))?;
+                file.write_all(&vec![0; JOURNAL_BYTES])
+            }),
+        ),
+        (
+            "no verified checkpoint",
+            Box::new(|folder| {
+                fs::remove_file(journal_path(folder, 1))?;
+                flip(&journal_path(folder, 2), FRAME_BYTES - 6)
+            }),
+        ),
+    ];
+    for (case, plant) in before_recovery {
+        let id = dropped_with_stale(&store)?;
+        plant(&store.folder(id))?;
+        let found = store.recover(id)?;
+        let verified = found.prefix.as_ref().ok().map(|prefix| prefix.text.clone());
+        drop(found);
+        assert_discard_refused(&store, id, other, |_| Ok(()), ErrorKind::InvalidData, case)?;
+        // Whatever recovery verified is still there.
+        let found = store.recover(id)?;
+        let again = found.prefix.as_ref().ok().map(|prefix| prefix.text.clone());
+        assert_eq!(again, verified, "{case}");
+    }
+    assert_eq!(text(&store, other), ("other".into(), 1));
+    Ok(())
+}
+
+/// A folder without a lease is never discarded, and no lease is made for it.
+#[cfg(unix)]
+#[test]
+fn a_folder_without_a_lease_is_never_reclaimed() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = store(&dir);
+    let id = store.create("kept")?.id();
+    fs::remove_file(store.folder(id).join(LEASE))?;
+    let before = tree(&store)?;
+    let error = store.recover(id).err().expect("no lease");
+    assert_eq!(error.kind(), ErrorKind::NotFound);
+    assert_eq!(tree(&store)?, before);
+    assert_eq!(store.list()?.ids, [id]);
+    Ok(())
+}
+
+/// Killed at each step, discard never leaves an older journal without the
+/// newest one, never lets anyone else take the lease and never touches
+/// another draft. A leftover that still has its lease can be discarded again.
+#[cfg(unix)]
+#[test]
+fn an_interrupted_discard_never_leaves_older_text_alone() -> io::Result<()> {
+    for step in 0.. {
+        let dir = tempfile::tempdir()?;
+        let store = store(&dir);
+        let other = store.create("other")?.id();
+        let id = dropped_with_stale(&store)?;
+        let found = store.recover(id)?;
+        let taken = probe_leases(&store, &[other]);
+        FAULT.set(Some((step, true)));
+        let result = found.discard();
+        let killed = disarm();
+        PROBE.set(None);
+        assert_eq!(taken.get(), 0, "step {step}");
+        assert_eq!(result.is_err(), killed, "step {step}");
+        assert_eq!(text(&store, other), ("other".into(), 1), "step {step}");
+
+        let folder = store.folder(id);
+        if !killed {
+            assert!(!folder.exists());
+            assert!(step > 3, "discard has real steps to interrupt");
+            return Ok(());
+        }
+        if !folder.exists() {
+            // Only syncing the root's entry was left.
+            assert_eq!(drafts(&store), [other]);
+            continue;
+        }
+        // Removing the older journal, syncing, then removing the newest.
+        let journals = journal_count(&folder);
+        assert_eq!(
+            journals,
+            [2, 1, 1].get(step).copied().unwrap_or(0),
+            "step {step}"
+        );
+        match store.recover(id) {
+            Ok(found) => {
+                if journals > 0 {
+                    let prefix = found.prefix.as_ref().expect("newest journal");
+                    assert_eq!((prefix.text.as_str(), prefix.sequence), ("b!", 3));
+                } else {
+                    assert!(found.prefix.is_err(), "step {step}");
+                }
+                // The leftover is known, so discarding it again finishes.
+                found.discard()?;
+                assert_eq!(drafts(&store), [other], "step {step}");
+            }
+            Err(error) => {
+                assert_eq!(error.kind(), ErrorKind::NotFound, "step {step}");
+                assert_eq!(journals, 0, "no journal outlives the lease");
+                assert_eq!(drafts(&store).len(), 2);
+            }
+        }
+    }
+    unreachable!("the discard ends")
+}

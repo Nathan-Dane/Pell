@@ -89,9 +89,7 @@ mod support;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod stored {
-    use super::support::{
-        BOM, assert_recovers, drafts, edit, folder, peek, scratch, text, type_at_end,
-    };
+    use super::support::{BOM, assert_recovers, edit, folder, peek, scratch, text, type_at_end};
     use pell_actions::draft::{Protection, Worker};
     use pell_actions::{Edit, Session};
     use pell_storage::draft::store::Store;
@@ -219,13 +217,24 @@ mod stored {
         type_at_end(&mut session, "a");
         settle(&mut session, &mut worker, &store);
         let draft = worker.draft().expect("draft");
-        let before = peek(dir.path(), draft).sequence;
         type_at_end(&mut session, &"b".repeat(8192));
         let protection = settle(&mut session, &mut worker, &store);
         let after = peek(dir.path(), draft);
         assert_eq!(after.text, text(&session));
         assert_eq!(Some(after.sequence), protection.durable);
-        assert!(after.sequence > before + 1, "a new checkpoint");
+        // A journal is named by its checkpoint's sequence.
+        let journal = format!("{:016x}.draft", after.sequence);
+        assert!(
+            folder(dir.path(), draft).join(journal).exists(),
+            "a checkpoint"
+        );
+    }
+
+    fn drafts(dir: &Path) -> usize {
+        fs::read_dir(dir.join("drafts"))
+            .expect("store root")
+            .filter(|entry| entry.as_ref().is_ok_and(|entry| entry.path().is_dir()))
+            .count()
     }
 
     #[test]

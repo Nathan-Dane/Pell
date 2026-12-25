@@ -44,13 +44,6 @@ pub fn scratch() -> (tempfile::TempDir, Store) {
     (dir, store)
 }
 
-pub fn drafts(dir: &Path) -> usize {
-    fs::read_dir(dir.join("drafts"))
-        .expect("store root")
-        .filter(|entry| entry.as_ref().is_ok_and(|entry| entry.path().is_dir()))
-        .count()
-}
-
 pub fn folder(dir: &Path, draft: DraftId) -> PathBuf {
     dir.join("drafts")
         .join(format!("{:032x}", u128::from_be_bytes(draft.0)))

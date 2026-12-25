@@ -158,11 +158,14 @@ draft identity once a checkpoint exists.
 The first effective edit starts the draft. The input path only sends one
 bounded change, offset by the editor's BOM, into a queue of one, and never
 waits or touches the disk. After a missed, refused or failed change it sends a
-checkpoint before any other edit, and the journal refuses edits until a
-checkpoint realigns it. A checkpoint reservation leaves seven of the eight
-transient slots, so saves and discarded branches keep priority and a refusal
-only makes protection lag. Replies are bound to one capture. The session
+checkpoint before any other edit. A failed checkpoint makes the worker refuse
+queued edits until a checkpoint succeeds, even when the journal still holds
+the same text. A checkpoint reservation leaves seven of the eight transient
+slots, so saves and discarded branches keep priority. Queue or reservation
+pressure makes protection lag. Replies are bound to one capture. The session
 reports the durable sequence, lag and the last failure as separate facts.
+On disconnect it drains pending replies, reports a broken pipe alongside the
+last durable sequence and stops reserving checkpoints. Editing continues.
 Dropping either side keeps the draft. No host protects a session yet.
 
 ## File operations

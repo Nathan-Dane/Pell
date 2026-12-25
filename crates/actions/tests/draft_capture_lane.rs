@@ -293,7 +293,10 @@ fn a_closed_worker_returns_its_checkpoint_slot() {
     drop(closed_worker);
     catch_up(&mut waiting, &mut waiting_worker, &store);
     type_at_end(&mut closed, "3");
-    assert_eq!(closed.refresh_protection().map(|p| p.durable), Some(None));
+    let protection = closed.refresh_protection().expect("recording stopped");
+    assert_eq!(protection.durable, None);
+    assert_eq!(protection.lag, 2);
+    assert_eq!(protection.failure, Some(std::io::ErrorKind::BrokenPipe));
     assert_kept(waiting, waiting_worker, dir.path(), "w2");
     drop((open, closed));
     resources.shutdown().expect("shutdown");

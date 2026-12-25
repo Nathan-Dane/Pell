@@ -9,8 +9,8 @@
 //! The input side never touches the disk or waits. It sends one bounded change
 //! into a queue of one. When the queue is full, the store refused an edit or a
 //! write failed, it sends no further edit until a checkpoint of the current
-//! text is queued. The journal refuses edits after a refused or failed one
-//! until a checkpoint realigns it, so it never replays across a missing edit.
+//! text is queued. The worker refuses queued edits after a failed checkpoint
+//! until a checkpoint succeeds. A stopped worker ends capture for the session.
 //!
 //! The worker runs wherever the host chooses and owns the only `Journal` of
 //! its draft. Dropping either side keeps the draft. Retiring it is the host's
@@ -23,8 +23,9 @@ use pell_storage::draft::store::{Journal, Store};
 use std::io::{self, ErrorKind};
 use std::ops::Range;
 use std::path::Path;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError, TrySendError};
 
 /// Added text the input path copies for one edit. A larger edit is protected
 /// by the next checkpoint instead.
@@ -49,7 +50,8 @@ pub struct Protection {
     pub durable: Option<u64>,
     /// Effective edits made since the text that sequence holds.
     pub lag: u64,
-    /// The last failed write, cleared by the next durable sequence.
+    /// The last failed write, cleared by the next durable sequence, or
+    /// `BrokenPipe` once the worker disconnects.
     pub failure: Option<ErrorKind>,
 }
 
@@ -91,6 +93,8 @@ enum Alignment {
     Aligned,
     /// An edit was not queued or not written. Only a checkpoint may follow.
     Gapped,
+    /// The worker stopped. No further changes or retries can be queued.
+    Disconnected,
 }
 
 /// The input side, owned by one session.
@@ -99,7 +103,7 @@ pub(crate) struct Capture {
     generation: u64,
     prefix: &'static str,
     queue: SyncSender<Message>,
-    replies: Receiver<Reply>,
+    replies: Mutex<Receiver<Reply>>,
     alignment: Alignment,
     /// The revision of the last queued checkpoint. Refusals of earlier
     /// changes are already covered by it.
@@ -136,7 +140,7 @@ pub(crate) fn start(
         generation,
         prefix,
         queue,
-        replies,
+        replies: Mutex::new(replies),
         alignment: Alignment::Idle,
         checkpoint: None,
         durable: None,
@@ -145,9 +149,10 @@ pub(crate) fn start(
     };
     let worker = Worker {
         prefix,
-        queue: receiver,
         replies: replies_sender,
+        queue: receiver,
         journal: None,
+        checkpoint_failed: false,
     };
     Ok((capture, worker))
 }
@@ -169,7 +174,6 @@ impl Capture {
             if sent {
                 return;
             }
-            self.alignment = Alignment::Gapped;
         }
         self.resync(document);
     }
@@ -203,6 +207,9 @@ impl Capture {
     }
 
     fn resync(&mut self, document: &OwnedDocument) {
+        if self.alignment == Alignment::Disconnected {
+            return;
+        }
         self.alignment = Alignment::Gapped;
         // A busy lane means protection lags. Saves keep their slots.
         let Ok(text) = document.capture_checkpoint() else {
@@ -221,15 +228,30 @@ impl Capture {
     }
 
     /// A full or closed queue drops the message, including any reservation.
-    fn send(&self, message: Message) -> bool {
-        self.queue.try_send(message).is_ok()
+    fn send(&mut self, message: Message) -> bool {
+        match self.queue.try_send(message) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) => false,
+            Err(TrySendError::Disconnected(_)) => {
+                // The worker may have finished between poll and try_send.
+                // Its reply sender closes first, so poll drains it here.
+                self.poll();
+                false
+            }
+        }
     }
 
     fn poll(&mut self) {
         loop {
-            match self.replies.try_recv() {
+            // Only exclusive access reads replies, so this never locks.
+            match self.replies.get_mut().expect("reply receiver").try_recv() {
                 Ok(reply) => self.accept(reply),
-                Err(TryRecvError::Empty | TryRecvError::Disconnected) => return,
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => {
+                    self.alignment = Alignment::Disconnected;
+                    self.failure = Some(ErrorKind::BrokenPipe);
+                    return;
+                }
             }
         }
     }
@@ -296,9 +318,11 @@ impl DraftIdentity {
 /// The writing side of one session's draft. It owns the draft's only journal.
 pub struct Worker {
     prefix: &'static str,
-    queue: Receiver<Message>,
+    // Drop replies before the queue so a disconnected send can drain them.
     replies: Sender<Reply>,
+    queue: Receiver<Message>,
     journal: Option<Journal>,
+    checkpoint_failed: bool,
 }
 
 impl Worker {
@@ -346,6 +370,7 @@ impl Worker {
     }
 
     fn checkpoint(&mut self, store: &Store, text: SavedText) -> io::Result<u64> {
+        self.checkpoint_failed = true;
         let content = text.content();
         let mut full = String::with_capacity(self.prefix.len() + content.len_bytes());
         full.push_str(self.prefix);
@@ -355,15 +380,26 @@ impl Worker {
         full.extend(chunks);
         // Return the reservation before the disk work.
         drop(text);
-        match &mut self.journal {
-            Some(journal) => journal.checkpoint(&full),
-            None => Ok(self.journal.insert(store.create(&full)?).durable()),
-        }
+        self.write_checkpoint(store, &full)
     }
 
-    /// The journal itself refuses edits after a refused or failed one until a
-    /// checkpoint realigns it.
+    fn write_checkpoint(&mut self, store: &Store, full: &str) -> io::Result<u64> {
+        let result = match &mut self.journal {
+            Some(journal) => journal.checkpoint(full),
+            None => store
+                .create(full)
+                .map(|journal| self.journal.insert(journal).durable()),
+        };
+        self.checkpoint_failed = result.is_err();
+        result
+    }
+
     fn append(&mut self, range: Range<usize>, added: &str) -> io::Result<Option<u64>> {
+        // Storage can still accept edits after a same-text checkpoint fails
+        // before consuming a sequence. Capture must realign first.
+        if self.checkpoint_failed {
+            return Ok(None);
+        }
         let Some(journal) = self.journal.as_mut() else {
             return Ok(None);
         };

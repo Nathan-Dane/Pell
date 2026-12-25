@@ -4,6 +4,12 @@
 
 use pell_actions::draft::{Protection, Unprotected};
 use pell_actions::{EDITABLE_LIMIT, Edit, Session};
+use std::io::ErrorKind;
+
+const _: fn() = || {
+    fn assert_send_and_sync<T: Send + Sync>() {}
+    assert_send_and_sync::<Session>();
+};
 
 fn type_at_end(session: &mut Session, value: &str) {
     let end = session.document().content().len_bytes();
@@ -80,6 +86,7 @@ fn a_closed_worker_leaves_typing_alone() {
     let protection = session.refresh_protection().expect("recording");
     assert_eq!(protection.durable, None);
     assert_eq!(protection.lag, 2);
+    assert_eq!(protection.failure, Some(ErrorKind::BrokenPipe));
 }
 
 /// The store refuses to open outside Linux and macOS.
@@ -288,6 +295,41 @@ mod stored {
         let draft = worker.draft().expect("draft");
         drop(worker);
         assert_recovers(dir.path(), draft, 1, "\u{feff}xy");
+    }
+
+    #[test]
+    fn worker_disconnect_keeps_an_unread_durable_reply_and_editing_continues() {
+        let (dir, store) = scratch();
+        let mut session = Session::bounded("x".into(), 16).expect("bounded");
+        let mut worker = session.protect(BOM).expect("protected");
+        type_at_end(&mut session, "y");
+        assert!(worker.serve_next(&store));
+        session.refresh_protection();
+        type_at_end(&mut session, "z");
+        assert!(worker.serve_next(&store));
+        let draft = worker.draft().expect("draft");
+        // The last durable reply is still unread when the worker stops.
+        drop(worker);
+
+        assert_eq!(
+            session.refresh_protection(),
+            Some(Protection {
+                durable: Some(2),
+                lag: 0,
+                failure: Some(ErrorKind::BrokenPipe),
+            })
+        );
+        type_at_end(&mut session, "!");
+        assert_eq!(text(&session), "xyz!");
+        assert_eq!(
+            session.refresh_protection(),
+            Some(Protection {
+                durable: Some(2),
+                lag: 1,
+                failure: Some(ErrorKind::BrokenPipe),
+            })
+        );
+        assert_recovers(dir.path(), draft, 2, "\u{feff}xyz");
     }
 
     #[test]

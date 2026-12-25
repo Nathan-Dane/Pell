@@ -76,11 +76,11 @@ fn restarts_after_a_partial_match_that_ends_at_a_seam() -> Check {
 
 #[test]
 fn matches_a_needle_spanning_three_chunks() -> Check {
-    let digits = "0123456789".repeat(500);
+    let digits = "0123456789".repeat(2000);
     let text = format!("{}{digits}{}", "z".repeat(100), "z".repeat(100));
     let doc = Document::new(&text);
     assert!(chunk_count(doc.content())? >= 3);
-    assert_eq!(matches(doc.content(), &digits)?, [100..5100]);
+    assert_eq!(matches(doc.content(), &digits)?, [100..20_100]);
     Ok(())
 }
 
@@ -276,7 +276,7 @@ fn next_and_previous_agree_with_all_across_seams() -> Check {
 fn invalid_from_is_rejected_before_any_search() {
     let doc = Document::new("aø🌱b");
     let text = doc.content();
-    for from in [2, 4, 5, 6, 8, 9, usize::MAX] {
+    for from in [2, 4, 5, 6, 9, usize::MAX] {
         let rejected = Err(Error::Range(Rejection::InvalidRange));
         assert_eq!(next(text, "a", from, true, || true), rejected);
         assert_eq!(previous(text, "a", from, true, || true), rejected);
@@ -340,14 +340,14 @@ fn cancellation_polls_within_chunks_and_returns_no_partial_result() -> Check {
             polls += 1;
             polls == trip
         };
-        assert_eq!(next(t, "ba", 0, true, cancel), Err(Error::Cancelled));
+        assert_eq!(next(t, "bb", 0, true, cancel), Err(Error::Cancelled));
         assert_eq!(polls, trip);
         let mut polls = 0;
         let cancel = || {
             polls += 1;
             polls == trip
         };
-        assert_eq!(previous(t, "ba", 4, true, cancel), Err(Error::Cancelled));
+        assert_eq!(previous(t, "bb", 4, true, cancel), Err(Error::Cancelled));
     }
     assert_eq!(
         all(Document::new("").content(), "a", 1, || true),

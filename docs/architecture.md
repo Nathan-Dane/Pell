@@ -22,7 +22,7 @@ Only the second path can change a file on disk.
 | Package group | Responsibility |
 | --- | --- |
 | document | Revisioned content and one undo and redo history |
-| actions, mcp | Session-bound edits, file jobs, folder reads and admission in Actions, an in-process edit grant in MCP |
+| actions, mcp | Session-bound edits, opt-in draft capture, file jobs, folder reads and admission in Actions, an in-process edit grant in MCP |
 | storage | Bounded inspection, folder listing, reads of listed files, disk versions and checked file publication |
 | file-metadata | Platform-specific file metadata checks and Windows folder handles for storage |
 | navigation | Source anchors and grapheme movement |
@@ -148,6 +148,19 @@ Reservations bound enrolled owners. History size remains uncapped.
 The application has 256 slots. New sessions leave eight available for
 captures and discarded branches. A fresh untitled session can retry
 enrollment before its first edit.
+
+A host can protect a bounded session with a draft. `Session::protect` returns
+the draft worker, and `Session::apply` hands each effective edit to the capture
+after it succeeds, so typing, Undo, Redo and the MCP grant share one route.
+The first effective edit starts the draft. The input path only sends one
+bounded change, offset by the editor's BOM, into a queue of one, and never
+waits or touches the disk. After a missed, refused or failed change it sends a
+checkpoint before any other edit, and the worker appends nothing until that
+checkpoint succeeds. A checkpoint reservation leaves seven of the eight
+transient slots, so saves and discarded branches keep priority and a refusal
+only makes protection lag. Replies are bound to one capture. The session
+reports the durable sequence, lag and the last failure as separate facts.
+Dropping either side keeps the draft. No host protects a session yet.
 
 ## File operations
 

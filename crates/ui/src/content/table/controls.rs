@@ -302,7 +302,6 @@ impl Host {
             |p| p.layout.usable,
         );
         let previous_pins = scene.renderer.pins().0;
-        let reveal = !passive && self.rebuild.take_reveal(&mut live);
         let table = scene.renderer.render(
             &mut live,
             Area {
@@ -313,7 +312,6 @@ impl Host {
                 passive,
                 movable,
             },
-            reveal,
             !passive && self.grid_focus.is_focused(window),
             p,
             window,

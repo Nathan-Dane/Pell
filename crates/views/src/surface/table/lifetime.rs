@@ -137,6 +137,9 @@ impl Table {
             return Ok(());
         };
         if self.state.source == Some(endpoints) {
+            // Generated field endpoints preserve scroll. A mapped Source
+            // caret still needs to be visible when returning to the grid.
+            self.state.reveal |= self.state.cursor.decoded_offset.is_some();
             return Ok(());
         }
         let Some(caret) = ready
@@ -170,6 +173,7 @@ impl Table {
         }
         self.state.follow_source = true;
         self.state.cursor.decoded_offset = Some(caret.decoded_offset);
+        self.state.reveal = true;
         self.state.source = Some(endpoints);
         Ok(())
     }
@@ -290,6 +294,7 @@ impl Table {
         match reply.result {
             Ok(ready) => {
                 ready.offsets.clamp_cursor(&mut self.state.cursor);
+                self.state.reveal = true;
                 self.ready = Some(ready);
             }
             Err(error) => return Accepted::Failed(error),

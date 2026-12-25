@@ -136,8 +136,6 @@ impl MoveGuard {
 pub(crate) struct Rebuild {
     failed: Option<SurfaceKey>,
     retry: Option<(SurfaceKey, gpui::Task<()>)>,
-    reveal: bool,
-    from_source: bool,
     widths: Option<Box<Widths>>,
     landing: Option<(IndexKey, Landing)>,
 }
@@ -157,20 +155,6 @@ impl Rebuild {
 
     fn wake(&mut self) -> bool {
         self.retry.take().is_some()
-    }
-
-    fn outside_table(&mut self, sessions: &WindowSessions) {
-        self.reveal = false;
-        self.from_source = matches!(sessions.active(), Some(Screen::Example(p))
-            if p.shown().is_some_and(|shown| shown.offered.contains(&pell_views::surface::Display::Table)));
-    }
-
-    pub(super) fn take_reveal(&mut self, live: &mut GridState<'_, &mut TablePane>) -> bool {
-        let changed = live.take_reveal();
-        let from_source = std::mem::take(&mut self.from_source);
-        std::mem::take(&mut self.reveal)
-            || changed
-            || (from_source && live.decoded_offset.is_some())
     }
 
     pub(crate) fn label(&self) -> &'static str {
@@ -197,23 +181,26 @@ impl Rebuild {
         {
             return;
         }
+        let result = sessions
+            .table_work()
+            .map(|work| work.map(|work| sessions.deliver_table(work.execute())));
+        self.finish(key, result, schedule);
+    }
+
+    fn finish(
+        &mut self,
+        key: SurfaceKey,
+        result: Result<Option<Accepted>, Rejection>,
+        schedule: impl FnOnce() -> gpui::Task<()>,
+    ) {
         self.failed = None;
         self.retry = None;
-        let result = match sessions.table_work() {
-            Ok(Some(work)) => sessions.deliver_table(work.execute()),
-            Err(Rejection::Busy) | Ok(None) => {
-                self.retry = Some((key, schedule()));
-                return;
-            }
-            Err(_) => {
-                self.failed = Some(key);
-                return;
-            }
-        };
+        // Inline work has exclusive access to the active, unindexed pane.
+        // Missing work or a non-visible reply cannot be fixed by polling.
         match result {
-            Accepted::Visible => self.reveal = true,
-            Accepted::Failed(_) => self.failed = Some(key),
-            Accepted::Dropped | Accepted::Hidden => self.retry = Some((key, schedule())),
+            Ok(Some(Accepted::Visible)) => {}
+            Err(Rejection::Busy) => self.retry = Some((key, schedule())),
+            _ => self.failed = Some(key),
         }
     }
 }
@@ -251,7 +238,6 @@ impl Host {
     pub(crate) fn prepare_table(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(key) = self.table_surface() else {
             self.rebuild.unmount(self.table.take());
-            self.rebuild.outside_table(&self.sessions);
             return;
         };
         let index = |sessions: &WindowSessions| {
@@ -408,8 +394,8 @@ mod tests {
         let key = table_key(sessions).expect("table");
         state.prepare(sessions, key, || panic!("unexpected retry"));
         let mut live = grid(sessions).expect("ready in the same frame");
-        assert!(state.take_reveal(&mut live));
-        assert!(!state.take_reveal(&mut live));
+        assert!(live.take_reveal());
+        assert!(!live.take_reveal());
         Choices::new(&live)
     }
 
@@ -443,8 +429,6 @@ mod tests {
         };
         let original = grid(&mut sessions).expect("grid").index_key();
         switch(&mut sessions);
-        let mut state = Rebuild::default();
-        state.outside_table(&sessions);
         let Some(Screen::Example(p)) = sessions.active_mut() else {
             panic!("source")
         };
@@ -461,7 +445,7 @@ mod tests {
             .painted_layout(&live, live.surface_key())
             .expect("frame");
         assert!(!layout.columns()[1].contains(&9));
-        assert!(state.take_reveal(&mut live));
+        assert!(live.take_reveal());
         let scroll = layout
             .reveal(selected(&live).expect("mapped cell"))
             .expect("reveal");
@@ -480,7 +464,7 @@ mod tests {
         assert!(sessions.activate(open));
         let mut restored = grid(&mut sessions).expect("restored");
         assert!(restored.decoded_offset.is_some());
-        assert!(!state.take_reveal(&mut restored));
+        assert!(!restored.take_reveal());
         assert_eq!(restored.position, parked);
     }
 
@@ -495,7 +479,6 @@ mod tests {
             large: true,
             ..Default::default()
         });
-        let mut state = Rebuild::default();
         let open = sessions.active_id().expect("table");
         let mut live = grid(&mut sessions).expect("grid");
         live.set_selected(Some((1, 0)));
@@ -520,7 +503,7 @@ mod tests {
             .painted_layout(&live, live.surface_key())
             .expect("frame");
         assert!(!layout.rows().contains(&cell.row));
-        assert!(state.take_reveal(&mut live));
+        assert!(live.take_reveal());
         live.set_position(position(layout.reveal(cell).expect("reveal")));
         assert!(
             scrolling_renderer(&live)
@@ -537,7 +520,7 @@ mod tests {
         assert!(sessions.activate(text));
         assert!(sessions.activate(open));
         let mut restored = grid(&mut sessions).expect("restored");
-        assert!(!state.take_reveal(&mut restored));
+        assert!(!restored.take_reveal());
         assert_eq!(restored.position, parked);
     }
 
@@ -596,14 +579,26 @@ mod tests {
         assert_eq!(sessions.active_id(), Some(plain));
         assert!(sessions.activate(open));
         let mut live = grid(&mut sessions).expect("delivered");
+        assert!(live.take_reveal());
+        assert!(!live.take_reveal());
         assert!(matches!(old.submit(&mut live), Err(TableError::Stale)));
         assert!(frame(&mut sessions).activate(&mut sessions, Tool::Undo));
         assert_eq!(text(&sessions), original);
         let key = table_key(&sessions).expect("new binding");
-        rebuild.failed = Some(key);
+        let held = sessions.table_work().expect("available").expect("pending");
+        rebuild.prepare(&mut sessions, key, || panic!("duplicate work"));
+        drop(held);
         assert_eq!(rebuild.label(), pell_views::commands::UNAVAILABLE);
         rebuild.prepare(&mut sessions, key, || panic!("terminal failure"));
         assert!(grid(&mut sessions).is_none());
+        let Some(Screen::Example(p)) = sessions.active_mut() else {
+            panic!("editor")
+        };
+        switch(p);
+        switch(p);
+        assert_ne!(table_key(&sessions), Some(key));
+        prepare(&mut rebuild, &mut sessions);
+        assert!(rebuild.failed.is_none());
     }
 
     #[test]
@@ -667,7 +662,10 @@ mod tests {
             .expect("visible sample")
             .accept_order(work.run(|| false).expect("plan"))
             .expect("accept projection");
-        assert_eq!(grid(&mut s).expect("visible sample").display_rows(), 5);
+        let mut filtered = grid(&mut s).expect("visible sample");
+        assert_eq!(filtered.display_rows(), 5);
+        assert!(filtered.take_reveal());
+        assert!(!filtered.take_reveal());
         assert!(frame(&mut s).start(&mut s, true).is_none());
         assert_eq!(text(&s), moved);
 
@@ -743,6 +741,25 @@ mod tests {
         prepare(&mut rebuild, &mut s);
         let (_, calls) = check_widths(Some(widths), &grid(&mut s).expect("edited"));
         assert_eq!(calls, 4);
+    }
+
+    #[test]
+    fn terminal_inline_outcomes_never_schedule_a_retry() {
+        use pell_views::surface::table::TableError;
+        let sessions = sample(TablePreset::default());
+        let key = table_key(&sessions).expect("table");
+        for result in [
+            Ok(None),
+            Ok(Some(Accepted::Hidden)),
+            Ok(Some(Accepted::Dropped)),
+            Ok(Some(Accepted::Failed(TableError::Incomplete))),
+            Err(Rejection::Stale),
+        ] {
+            let mut state = Rebuild::default();
+            state.finish(key, result, || panic!("terminal outcome"));
+            assert_eq!(state.failed, Some(key));
+            assert!(!state.wake());
+        }
     }
 
     #[test]

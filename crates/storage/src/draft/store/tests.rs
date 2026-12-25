@@ -1763,8 +1763,12 @@ fn discard_refuses_unverified_or_changed_contents_before_any_removal() -> io::Re
     for (case, plant, kind) in after_recovery {
         let id = dropped_with_stale(&store)?;
         assert_discard_refused(&store, id, other, plant, kind, case)?;
-        // Only the newest journal decides what recovery returns.
-        if !case.starts_with("newest") {
+        // Only the newest journal decides what recovery returns, and a crowded
+        // folder is not searched.
+        if case == "too many entries" {
+            let error = store.recover(id).err().map(|error| error.kind());
+            assert_eq!(error, Some(ErrorKind::InvalidData));
+        } else if !case.starts_with("newest") {
             assert_eq!(text(&store, id), ("b!".into(), 3), "{case}");
         }
     }

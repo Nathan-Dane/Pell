@@ -160,6 +160,9 @@ Reading bytes, offering a temporary copy and authorizing an update to disk
 are three different decisions.
 
 1. [Desktop](../apps/desktop/src/source.rs) supplies the built-in list.
+   Check registration with `cargo test --locked -p pell-desktop --lib desktop_registration`
+   and the [native file contract](../apps/desktop/tests/format_contract.rs)
+   with `cargo test --locked -p pell-desktop --test format_contract`.
    Check [signature and safety order](../crates/views/src/surface/open.rs)
    with `cargo test --locked -p pell-views --lib surface` before following page conversion.
    [PageReader](../crates/actions/src/files/pages.rs) maps [reader pages](../crates/storage/src/inspection/reader.rs)
@@ -196,6 +199,16 @@ through the [record index](../crates/views/src/surface/table/index.rs) to
 caret boundaries with `cargo test --locked -p pell-views --test table_switch` and
 `cargo test --locked -p pell-format-tabular --test fields`. For selection and scrolling
 across asynchronous rebuilds run `cargo test --locked -p pell-views --lib table_switch`.
+
+For desktop Table dispatch follow [command offers](../crates/views/src/commands.rs)
+through the [header and menus](../crates/ui/src/desktop.rs) to the
+[grid controls](../crates/ui/src/content/table/controls.rs). For late work
+or a stale toolbar follow [history and rebuilds](../crates/ui/src/content/table/controls/history.rs)
+through the [window sessions](../crates/views/src/window.rs).
+Run `cargo test --locked -p pell-ui --lib desktop_table` for dispatch and
+hidden delivery, `cargo test --locked -p pell-ui --lib content::table::controls`
+for gestures and history, and `cargo test --locked -p pell-views --lib commands::tests`
+for read-only and editable command availability.
 
 For untrimmed bytes trace [byte sources](../crates/actions/src/files/source.rs)
 and [streaming safety](../crates/storage/src/inspection/safety.rs). Run
@@ -498,7 +511,10 @@ and handles input. Platform supplies native capabilities.
    the same controls in full and offset panes. Then use `shift_once`, which
    compares editor layouts with and without a dock, and `beneath_a_dock` for
    scrolling, presses and the caret. `beside_a_dock` checks accessible frames.
-2. For caret or row drift follow [layout](../crates/ui/src/editor/layout.rs)
+2. For editor scrolling and frame validity follow the [content host](../crates/ui/src/content.rs)
+   into [Source](../crates/ui/src/content/source.rs). Run
+   `cargo test --locked -p pell-ui --lib shift_redirects_vertical_scroll`.
+   For caret or row drift follow [layout](../crates/ui/src/editor/layout.rs)
    through [splice](../crates/ui/src/editor/layout/splice.rs),
    [row blocks](../crates/ui/src/editor/layout/blocks.rs) and
    [glyph lookup](../crates/ui/src/editor/layout/glyphs.rs). Compare against
@@ -586,7 +602,10 @@ you test states such as replacement confirmation without risking a document.
   Undo and
   Redo follow the history controls from [the presenter](../crates/views/src/presentation.rs).
   [Table interaction](../crates/ui/src/content/table/controls/interaction.rs)
-  routes focus and delivers background sort and filter results to the pane.
+  routes focus and schedules [sort and filter work](../crates/views/src/surface/table/order.rs).
+  Follow replies through [window sessions](../crates/views/src/window.rs).
+  Run `cargo test --locked -p pell-views --test table_order` for tab switches
+  before and after delivery, superseded requests and closed tabs.
   [Gutter presses and drops](../crates/ui/src/content/table/controls/pointer.rs)
   use [row drag geometry](../crates/design/src/table/drag.rs) and share the
   keyboard move guard through delivery. [Visible row motion](../crates/ui/src/content/table/motion.rs)
@@ -599,6 +618,12 @@ you test states such as replacement confirmation without risking a document.
   [index delivery](../crates/views/src/surface/table/lifetime.rs). Check
   that Undo during a pending move retries a busy rebuild on slot release,
   a dropped reply cannot restore old rows and filtering uses the new index.
+  Follow [file-order sampling](../crates/views/src/surface/table.rs) through
+  [preview measurement](../crates/ui/src/content/table.rs) and
+  [fit geometry](../crates/design/src/table/fit.rs). Check that filtering
+  and resizing preserve scrolling widths and that moving record zero
+  remeasures the changed weights. Run
+  `cargo test --locked -p pell-design --test table_fit` for fit geometry.
   Run `cargo test --locked -p pell-ui --lib content::table` and
   `cargo test --locked -p pell-ui --lib gallery::table`. Check the single sample
   and disabled file commands before a move, after delivery and after Undo.

@@ -5,7 +5,7 @@ use super::{
 use std::{
     cmp::Ordering,
     ops::{Deref, DerefMut},
-    sync::{Arc, Weak},
+    sync::{Arc, Mutex, Weak},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -21,6 +21,38 @@ pub struct Order {
     pub filter: Option<(usize, String)>,
 }
 
+pub(super) struct Pending {
+    token: Arc<()>,
+    order: Arc<Order>,
+}
+
+/// A pane has at most one running projection and one replaceable request.
+/// Closing the slot under the same lock as submission avoids losing a request
+/// as the worker exits. No projection work runs under the lock.
+pub struct OrderRunner(Arc<Mutex<Slot>>);
+
+pub(super) struct Slot {
+    next: Option<OrderWork>,
+    closed: bool,
+}
+
+impl OrderRunner {
+    pub fn run(self) -> Result<OrderReply, TableError> {
+        let mut result = Err(TableError::Stale);
+        loop {
+            let work = {
+                let mut slot = self.0.lock().expect("order slot");
+                let Some(work) = slot.next.take() else {
+                    slot.closed = true;
+                    return result;
+                };
+                work
+            };
+            result = work.run(|| false);
+        }
+    }
+}
+
 /// Own the bounded input so the pane can continue accepting input during work.
 pub struct OrderWork {
     token: Weak<()>,
@@ -28,18 +60,18 @@ pub struct OrderWork {
     key: IndexKey,
     bytes: Box<[u8]>,
     offsets: Arc<Offsets>,
-    order: Order,
+    order: Arc<Order>,
 }
 
 pub struct OrderReply {
     token: Weak<()>,
-    surface: SurfaceKey,
+    pub(crate) surface: SurfaceKey,
     key: IndexKey,
     projection: Option<Projection>,
 }
 
 pub(super) struct Projection {
-    order: Order,
+    order: Arc<Order>,
     records: Vec<usize>,
     rows: Vec<Option<usize>>,
 }
@@ -68,32 +100,57 @@ impl<S: DerefMut<Target = TablePane>> GridState<'_, S> {
             return Err(TableError::TooLarge);
         }
         let token = Arc::new(());
+        let order = Arc::new(order);
         let work = OrderWork {
             token: Arc::downgrade(&token),
             surface: self.surface,
             key: self.index.key,
             bytes: self.index.bytes.into(),
             offsets: self.index.offsets.clone(),
-            order,
+            order: order.clone(),
         };
-        self.state.pending = Some(token);
+        self.state.pending = Some(Pending { token, order });
         Ok(work)
     }
 
-    pub fn accept_order(&mut self, reply: OrderReply) -> Result<(), TableError> {
-        if reply.surface != self.surface
-            || reply.key != self.index.key
-            || !self
+    /// Spawn only the returned runner. A live runner takes the latest replacement.
+    pub fn queue_order(&mut self, work: OrderWork) -> Option<OrderRunner> {
+        if !self.current_order(work.surface, work.key, &work.token) {
+            return None;
+        }
+        if let Some(runner) = self.state.runner.upgrade() {
+            let mut slot = runner.lock().expect("order slot");
+            if !slot.closed {
+                slot.next = Some(work);
+                return None;
+            }
+        }
+        let runner = Arc::new(Mutex::new(Slot {
+            next: Some(work),
+            closed: false,
+        }));
+        self.state.runner = Arc::downgrade(&runner);
+        Some(OrderRunner(runner))
+    }
+
+    fn current_order(&self, surface: SurfaceKey, key: IndexKey, token: &Weak<()>) -> bool {
+        surface == self.surface
+            && key == self.index.key
+            && self
                 .state
                 .pending
                 .as_ref()
-                .is_some_and(|token| reply.token.ptr_eq(&Arc::downgrade(token)))
-        {
+                .is_some_and(|pending| token.ptr_eq(&Arc::downgrade(&pending.token)))
+    }
+
+    pub fn accept_order(&mut self, reply: OrderReply) -> Result<(), TableError> {
+        if !self.current_order(reply.surface, reply.key, &reply.token) {
             return Err(TableError::Stale);
         }
         self.invalidate_frame();
         self.state.order_cleared = false;
         self.state.projection = reply.projection;
+        self.state.reveal = true;
         self.reconcile_selection();
         Ok(())
     }
@@ -126,16 +183,21 @@ impl<S: DerefMut<Target = TablePane>> GridState<'_, S> {
 
 impl<S: Deref<Target = TablePane>> GridState<'_, S> {
     pub fn order(&self) -> Option<&Order> {
-        self.state.projection.as_ref().map(|p| &p.order)
+        self.state.projection.as_ref().map(|p| p.order.as_ref())
     }
 
     pub fn order_pending(&self) -> bool {
+        self.pending_order().is_some()
+    }
+
+    pub(crate) fn pending_order(&self) -> Option<&Order> {
         // The work moves its sole weak reference into the reply. Dropping
         // either releases only that request, even on failure or misdelivery.
         self.state
             .pending
             .as_ref()
-            .is_some_and(|token| Arc::weak_count(token) != 0)
+            .filter(|pending| Arc::weak_count(&pending.token) != 0)
+            .map(|pending| pending.order.as_ref())
     }
 
     pub fn moves_locked(&self) -> bool {
@@ -199,7 +261,7 @@ impl OrderWork {
             bytes: &self.bytes,
             offsets: self.offsets,
         };
-        let projection = if self.order == Order::default() {
+        let projection = if *self.order == Order::default() {
             None
         } else {
             Some(Projection::build(index, self.order, check)?)
@@ -217,7 +279,7 @@ impl OrderWork {
 impl Projection {
     fn build(
         index: TableIndex<'_>,
-        order: Order,
+        order: Arc<Order>,
         check: impl Fn() -> Result<(), TableError>,
     ) -> Result<Self, TableError> {
         let filter = order
@@ -243,22 +305,28 @@ impl Projection {
                 continue;
             }
             if let Some((column, _)) = order.sort {
-                keys.push((record, lower(column)?));
+                keys.push((lower(column)?, record));
             } else {
                 records.push(record);
             }
         }
         if let Some((_, direction)) = order.sort {
+            // Stable sorting keeps ties in file order in either direction.
             check()?;
-            keys.sort_by(|(_, a), (_, b)| match direction {
+            keys.sort_by(|(a, _), (b, _)| match direction {
                 Direction::Ascending => natural(a, b),
                 Direction::Descending => natural(b, a),
             });
             check()?;
-            records.extend(keys.into_iter().map(|(record, _)| record));
+            records.reserve(keys.len());
+            for (_, record) in keys {
+                check()?;
+                records.push(record);
+            }
         }
         let mut rows = vec![None; index.records()];
         for (row, &record) in records.iter().enumerate() {
+            check()?;
             rows[record] = Some(row);
         }
         Ok(Self {
@@ -271,7 +339,7 @@ impl Projection {
 
 /// Unicode lowercase, then byte order with unsigned ASCII digit runs.
 /// No locale tailoring, normalization, accent folding or numeric overflow.
-/// Leading zeros compare equal so stable sorting preserves file order.
+/// Leading zeros compare equal.
 fn natural(a: &str, b: &str) -> Ordering {
     let (mut a, mut b) = (a.as_bytes(), b.as_bytes());
     while let (Some(x), Some(y)) = (a.first(), b.first()) {

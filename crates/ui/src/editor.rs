@@ -3,18 +3,19 @@ mod drag;
 mod layout;
 mod native;
 
-use super::{Host, Screen, frame::Insets};
+#[cfg(test)]
+use super::content::frame_is_current;
+use super::{Host, Screen, content::SourceFrame, frame::Insets};
 use gpui::accesskit::{Node, NodeId, TextPosition, TextSelection};
 use gpui::{
-    Bounds, Context, CursorStyle, Div, ElementInputHandler, FocusHandle, KeyDownEvent, MouseButton,
-    MouseDownEvent, Pixels, Point, Role, ScrollEvent, Stateful, Window, canvas, div, prelude::*,
-    px,
+    Bounds, Context, Div, ElementInputHandler, FocusHandle, KeyDownEvent, MouseDownEvent, Pixels,
+    Point, Role, Stateful, Window, canvas, div, prelude::*, px,
 };
 use layout::{Layout, Measured, RowMetrics};
 use native::Native;
 use pell_views::presentation::{
     Affinity, Anchor, Direction, Presenter, Selection, SourceCapture, SourceChange, SourceCommand,
-    SourceInput, Zoom, files::labels, source_rows,
+    SourceInput, Zoom, source_rows,
 };
 use std::{cell::LazyCell, rc::Rc};
 
@@ -35,7 +36,7 @@ pub(super) struct Editor {
     offset: Point<Pixels>,
     displayed_offset: Point<Pixels>,
     maximum: Point<Pixels>,
-    insets: Insets,
+    pub(super) insets: Insets,
     // Only an intentional scroll detaches the viewport from the caret.
     track_caret: bool,
     offset_metrics: Option<layout::ReadingPosition>,
@@ -149,7 +150,7 @@ impl Editor {
         self.track_caret = true;
     }
 
-    fn active(&self, window: &Window) -> bool {
+    pub(super) fn active(&self, window: &Window) -> bool {
         window.is_window_active() && self.focus.is_focused(window)
     }
 
@@ -208,10 +209,17 @@ impl Editor {
         let measured = value.as_ref().map(|_| Rc::new(std::cell::OnceCell::new()));
         let access = measured.clone();
         let scale = window.scale_factor();
+        let source_frame = SourceFrame {
+            insets,
+            inert,
+            moved,
+            registered,
+            scale,
+        };
         let surface = canvas(
             move |bounds, window, cx| {
                 let editor = &entity.read(cx).editor;
-                let scroll = (editor.offset, editor.track_caret);
+                let scroll = editor.scroll_position();
                 let frame = Measured::new(input, bounds, editor, window, rows);
                 if let Some(measured) = measured {
                     measured.get_or_init(|| frame.layout.clone());
@@ -228,11 +236,11 @@ impl Editor {
                 let layout = &frame.layout;
                 // Invalidation schedules a frame. Only request one when the
                 // registered editor's viewport actually moved or resized.
-                if active
-                    && registered.is_some()
-                    && registered == editor.handler.as_ref().map(|h| h.entity_id())
-                    && (moved || editor.bounds != Some(bounds) || editor.offset != layout.offset)
-                {
+                if source_frame.needs_coordinate_refresh(
+                    active,
+                    editor.handler_id(),
+                    editor.bounds != Some(bounds) || editor.offset != layout.offset,
+                ) {
                     window.invalidate_character_coordinates();
                 }
                 let source = layout.paint(&frame.input, active, &layer, window, cx);
@@ -247,14 +255,7 @@ impl Editor {
                     {
                         window.handle_input(&focus, ElementInputHandler::new(bounds, handler), cx);
                     }
-                    // Compare the scroll used for placement, before clamping or caret reveal.
-                    // A superseded canvas must leave even the newer native metrics alone.
-                    if scroll != (host.editor.offset, host.editor.track_caret)
-                        || host.editor.insets != insets
-                        || registered != host.editor.handler.as_ref().map(|h| h.entity_id())
-                        || !frame_is_current(inert, host.modal_open(), host.dialog.is_some())
-                        || registered.is_some() != host.input_presenter(window).is_some()
-                    {
+                    if !source_frame.is_current(host, scroll, window) {
                         return;
                     }
                     let Some(Screen::Example(presenter)) = host.sessions.active_mut() else {
@@ -277,41 +278,35 @@ impl Editor {
             },
         )
         .size_full();
-        if inert {
-            return div().id("inactive-editor").size_full().child(surface);
+        let readback = value.zip(access).map(|(value, layout)| Readback {
+            value,
+            layout,
+            selection,
+        });
+        source_frame.mount(&self.focus, label, blank, readback, surface, cx)
+    }
+
+    pub(super) fn handler_id(&self) -> Option<gpui::EntityId> {
+        self.handler.as_ref().map(|h| h.entity_id())
+    }
+
+    pub(super) fn scroll_position(&self) -> (Point<Pixels>, bool) {
+        (self.offset, self.track_caret)
+    }
+
+    pub(super) fn scroll_by(&mut self, delta: Point<Pixels>) -> bool {
+        let next = layout::clamp_offset(self.offset - delta, self.maximum);
+        if next == self.offset {
+            return false;
         }
-        super::frame::AccessibleFocus::Source
-            .track(div().id("sample-editor"), &self.focus, cx)
-            .role(Role::MultilineTextInput)
-            .aria_label(label)
-            .when(blank, |editor| {
-                editor.aria_placeholder(labels::START_WRITING)
-            })
-            .when_some(value.zip(access), |editor, (value, access)| {
-                editor
-                    .aria_value(value.clone())
-                    .a11y_synthetic_children(move |builder| {
-                        super::viewport::report_beside_dock(
-                            builder.parent_node(),
-                            insets.leading,
-                            scale,
-                        );
-                        report_selection(
-                            builder,
-                            &value,
-                            selection,
-                            access.get().map(AsRef::as_ref),
-                            scale,
-                        )
-                    })
-            })
-            .size_full()
-            .cursor(CursorStyle::IBeam)
-            .overflow_hidden()
-            .on_scroll(cx.listener(Host::scroll_source))
-            .on_mouse_down(MouseButton::Left, cx.listener(Host::place_caret))
-            .on_key_down(cx.listener(Host::editor_key))
-            .child(surface)
+        self.offset = next;
+        self.track_caret = false;
+        true
+    }
+
+    pub(super) fn scroll_line_height(&self) -> Pixels {
+        self.offset_metrics
+            .map_or_else(|| line_height(Zoom::default()), |p| p.height)
     }
 
     pub(super) fn paint_only(
@@ -362,24 +357,27 @@ fn accessible_text(text: &str) -> String {
     value
 }
 
-// AccessKit positions refer to characters in text runs, not UTF-16 offsets.
-// This supplies readback only, without advertising SetTextSelection support.
-fn report_selection(
-    builder: &mut gpui::A11ySubtreeBuilder,
-    text: &str,
+pub(super) struct Readback {
+    pub value: gpui::SharedString,
     selection: Selection,
-    layout: Option<&Layout>,
-    scale: f32,
-) {
-    let reported = text_runs(text, selection, |index, mut node| {
-        if let Some(layout) = layout {
-            layout.describe_row(index, &mut node, scale);
+    layout: Rc<std::cell::OnceCell<Rc<Layout>>>,
+}
+
+impl Readback {
+    // AccessKit positions refer to characters in text runs, not UTF-16 offsets.
+    // This supplies readback only, without advertising SetTextSelection support.
+    pub fn report(&self, builder: &mut gpui::A11ySubtreeBuilder, scale: f32) {
+        let layout = self.layout.get();
+        let reported = text_runs(&self.value, self.selection, |index, mut node| {
+            if let Some(layout) = layout {
+                layout.describe_row(index, &mut node, scale);
+            }
+            let id = builder.synthetic_node_id(index);
+            builder.push_child(id, node).then_some(id)
+        });
+        if let Some(selection) = reported {
+            builder.parent_node().set_text_selection(selection);
         }
-        let id = builder.synthetic_node_id(index);
-        builder.push_child(id, node).then_some(id)
-    });
-    if let Some(selection) = reported {
-        builder.parent_node().set_text_selection(selection);
     }
 }
 
@@ -428,10 +426,16 @@ impl Host {
     /// Focus the text, or Files while it covers the text.
     pub(super) fn focus_editor(&self, window: &mut Window, cx: &mut Context<Self>) {
         let cover = self.cover_focus(cx);
-        self.focus_control(cover.as_ref().unwrap_or(&self.editor.focus), window, cx);
+        let focus = if self.table_surface().is_some() {
+            &self.grid_focus
+        } else {
+            &self.editor.focus
+        };
+        self.focus_control(cover.as_ref().unwrap_or(focus), window, cx);
     }
 
-    pub(super) fn end_input(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn end_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_table(window, cx);
         self.editor.set_measured(None);
         self.editor.drag = None;
         self.editor.preferred_x = None;
@@ -450,11 +454,11 @@ impl Host {
     }
 
     /// Whether a menu, sheet or decision keeps input from the text.
-    fn input_blocked(&self) -> bool {
+    pub(super) fn input_blocked(&self) -> bool {
         self.modal_open() || self.dialog.is_some()
     }
 
-    fn input_presenter(&self, window: &Window) -> Option<&Presenter> {
+    pub(super) fn input_presenter(&self, window: &Window) -> Option<&Presenter> {
         let Some(Screen::Example(presenter)) = self.sessions.active() else {
             return None;
         };
@@ -539,35 +543,23 @@ impl Host {
         }
     }
 
-    fn scroll_source(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.input_blocked() {
-            return;
+    pub(super) fn drag_after_scroll(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.editor.drag.is_some() {
+            self.drag_to(position, false, window, cx);
         }
-        let mut delta = event.delta.pixel_delta(
-            self.editor
-                .offset_metrics
-                .map_or_else(|| line_height(Zoom::default()), |p| p.height),
-        );
-        if event.modifiers.shift && delta.x == px(0.) {
-            delta = gpui::point(delta.y, px(0.));
-        }
-        let editor = &mut self.editor;
-        let next = layout::clamp_offset(editor.offset - delta, editor.maximum);
-        if next != editor.offset {
-            editor.offset = next;
-            editor.track_caret = false;
-            if editor.active(window) {
-                window.invalidate_character_coordinates();
-            }
-            if editor.drag.is_some() {
-                self.drag_to(event.position, false, window, cx);
-            }
-            cx.notify();
-        }
-        cx.stop_propagation();
     }
 
-    fn place_caret(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn place_caret(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.input_blocked() {
             return;
         }
@@ -601,7 +593,12 @@ impl Host {
         });
     }
 
-    fn editor_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn editor_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         use Direction::{Next, Previous};
         use SourceCommand::*;
         self.editor.drag = None;
@@ -720,13 +717,6 @@ impl Host {
         window.prevent_default();
         cx.stop_propagation();
     }
-}
-
-/// Whether a painted frame may update the editor's bounds and reading place.
-/// An inert frame still can while the menu or sheet above it is open. A frame
-/// from before that changed cannot, nor can the backdrop of a decision.
-fn frame_is_current(inert: bool, modal: bool, decision: bool) -> bool {
-    inert == modal && !decision
 }
 
 #[cfg(any(windows, test))]

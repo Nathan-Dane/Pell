@@ -5,7 +5,7 @@ use pell_views::{
 
 static FORMATS: &[Builtin] = &[
     Builtin::Plain(&PLAIN_TEXT),
-    Builtin::Plain(&pell_format_csv::DEFAULT.format),
+    Builtin::Delimited(&pell_format_csv::DEFAULT),
     Builtin::Plain(&pell_format_tsv::DEFAULT.format),
 ];
 
@@ -748,22 +748,29 @@ mod tests {
     }
 
     #[test]
-    fn recognition_keeps_every_desktop_format_in_source() -> io::Result<()> {
+    fn desktop_registration_keeps_text_and_tsv_in_source() -> io::Result<()> {
         let folder = Folder::new("formats")?;
-        for (name, expected) in [
-            ("note.TXT", "Plain text"),
-            ("note.csv", "Plain text · CSV by extension only"),
-            ("note.TsV", "Plain text · TSV by extension only"),
-            ("note.md", "Unknown file type"),
+        for (name, text, expected) in [
+            ("note.TXT", "a,b\nc,d", "Plain text"),
+            (
+                "note.TsV",
+                "a\tb\nc\td",
+                "Plain text · TSV by extension only",
+            ),
+            ("note.csv.md", "a,b\nc,d", "Unknown file type"),
         ] {
             let path = folder.0.join(name);
-            fs::write(&path, "a,b\nc,d")?;
+            fs::write(&path, text)?;
             let Some(Opened::Editable(p)) = files().open(path.clone()) else {
                 panic!("expected editable source")
             };
             assert_eq!(p.file_facts().expect("file")[0].value, expected);
-            assert_eq!(p.source_input().expect("source").text, "a,b\nc,d");
-            assert_eq!(fs::read(path)?, b"a,b\nc,d");
+            assert_eq!(p.source_input().expect("source").text, text);
+            assert_eq!(
+                p.shown().expect("display").offered,
+                &[pell_views::surface::Display::Text]
+            );
+            assert_eq!(fs::read(path)?, text.as_bytes());
         }
         Ok(())
     }
@@ -820,21 +827,25 @@ mod tests {
         fs::remove_file(path)
     }
 
-    /// Listed, tabbed and opened files take their icon from the name alone, so
-    /// a new extension in one place would otherwise miss the other.
     #[test]
-    fn delimited_formats_and_the_table_icon_know_the_same_extensions() {
-        use pell_views::file_type::FileType;
-        let mut formats: Vec<&str> = FORMATS
+    fn desktop_registration_preserves_filename_icons() {
+        use pell_views::{file_type::FileType, icon::Icon};
+        let mut extensions: Vec<_> = FORMATS
             .iter()
-            .map(|entry| entry.format())
-            .filter(|format| *format != &PLAIN_TEXT)
-            .flat_map(|format| format.extensions.iter().copied())
+            .filter(|entry| matches!(entry, Builtin::Delimited(_)))
+            .flat_map(|entry| entry.format().extensions)
+            // TSV keeps the table icon while registered as a plain hint.
+            .chain(pell_format_tsv::DEFAULT.format.extensions)
+            .copied()
             .collect();
+        for extension in &extensions {
+            let name = format!("note.{extension}");
+            assert_eq!(FileType::of(&name).icon(), Icon::Table, "{name}");
+        }
         let mut table = FileType::Table.extensions().to_vec();
-        formats.sort_unstable();
+        extensions.sort_unstable();
         table.sort_unstable();
-        assert_eq!(formats, table);
+        assert_eq!(extensions, table);
     }
 
     #[test]

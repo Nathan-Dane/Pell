@@ -4,6 +4,27 @@ use pell_views::{
     surface::table::Order,
 };
 
+#[test]
+fn only_the_focused_grids_selected_record_claims_accessibility_focus() {
+    let cell = Some(DisplayCell { row: 0, column: 1 });
+    for (selected, focused, dragging, expected) in [
+        (cell, true, false, 1),
+        (None, true, false, 0),
+        (cell, false, false, 0),
+        (cell, true, true, 0),
+    ] {
+        let mut active = 0;
+        for row in [None, Some(0), Some(1)] {
+            for column in 0..3 {
+                let (marked, claim) = paint::cell_state(selected, row, column, focused, dragging);
+                assert_eq!(marked, selected.is_some() && row == Some(0) && column == 1);
+                active += usize::from(claim);
+            }
+        }
+        assert_eq!(active, expected);
+    }
+}
+
 fn coverage(bytes: &[u8]) -> Option<usize> {
     let grid = synthetic(bytes, COMMA).expect("safe sample");
     complete_records(
@@ -35,7 +56,7 @@ fn fit_requires_complete_unclipped_records_including_the_header() {
 }
 
 #[test]
-fn stale_and_filtered_windows_never_certify_fit() {
+fn stale_samples_never_certify_fit_and_filters_keep_file_coverage() {
     let mut grid = synthetic(b"a,b\nax,1\nay,2", COMMA).expect("safe sample");
     let sample = grid
         .width_sample(grid.surface_key())
@@ -60,7 +81,7 @@ fn stale_and_filtered_windows_never_certify_fit() {
                 .width_sample(grid.surface_key())
                 .expect("filtered sample")
         ),
-        None
+        Some(3)
     );
 }
 
@@ -142,6 +163,8 @@ pub(crate) fn scrolling_renderer(grid: &GridState<'_, impl Deref<Target = TableP
         widths: Some(Widths {
             key: grid.index_key(),
             font: gpui::font("system-ui"),
+            previews: Previews::default(),
+            refined: false,
             columns,
         }),
         frame: Some(PaintedFrame {
@@ -150,9 +173,73 @@ pub(crate) fn scrolling_renderer(grid: &GridState<'_, impl Deref<Target = TableP
             geometry: frame,
             position: grid.position,
             row_height,
-            pins: (0, 0),
         }),
+        pins: (0, 0),
     }
+}
+
+#[test]
+fn passive_resize_updates_pins_without_restoring_hit_targets() {
+    let mut grid = pell_views::presentation::gallery_table::small();
+    grid.set_requested_pins(2);
+    grid.set_header(true);
+    grid.set_selected(Some((10, 0)));
+    let key = grid.surface_key();
+    let mut renderer = scrolling_renderer(&grid);
+    let mut motion = Motion::default();
+    let mut draw = |renderer: &mut Renderer, width, passive| {
+        let area = Area {
+            width,
+            height: 280.,
+            usable: Bounds {
+                left: 0.,
+                top: 0.,
+                right: width,
+                bottom: 230.,
+            },
+            motion: &mut motion,
+            passive,
+            movable: true,
+        };
+        let frame = Frame::new(&grid, &area, 1.);
+        renderer.draw(
+            &mut grid,
+            area,
+            false,
+            Palette::new(Default::default()),
+            frame,
+        )
+    };
+    for (width, passive, pins) in [
+        (400., true, 2),
+        (400., false, 2),
+        (400., true, 2),
+        (300., true, 1),
+        (240., true, 0),
+        (400., true, 2),
+        (400., false, 2),
+    ] {
+        let (_, animate) = draw(&mut renderer, width, passive).expect("paint rows");
+        assert_eq!(renderer.pins(), (pins, pins));
+        assert_eq!(renderer.painted(key), !passive);
+        assert!(!animate);
+    }
+    assert!(renderer.frame.as_ref().expect("active").position.record > 0);
+    renderer.widths = None;
+    assert!(draw(&mut renderer, 400., false).is_none());
+    assert_eq!(renderer.pins(), (0, 0));
+    assert!(!renderer.painted(key));
+    assert!(!grid.take_reveal());
+}
+
+#[test]
+fn desktop_table_navigation_can_start_without_a_pointer() {
+    let mut grid = synthetic(b"one,two\nthree,four", COMMA).expect("sample");
+    let key = grid.surface_key();
+    let renderer = scrolling_renderer(&grid);
+    assert_eq!(grid.selected, None);
+    assert!(renderer.navigate(&mut grid, key, Movement::Right));
+    assert_eq!(grid.selected, Some((0, 1)));
 }
 
 #[test]
@@ -172,6 +259,7 @@ fn old_scroll_events_cannot_move_a_new_frame() {
     let fresh = grid.surface_key();
     assert!(!renderer.pick(&mut grid, fresh, 60., 40.));
     assert_eq!(grid.selected, None);
+    assert!(grid.take_reveal());
     let widths = renderer.widths.as_ref().expect("cached widths");
     assert!(widths.matches(&grid, &widths.font));
     assert!(!widths.matches(&grid, &gpui::font("another")));
@@ -243,6 +331,8 @@ fn selection_uses_projected_rows_and_reveals_cells_across_pins() {
     let widths = Widths {
         key: grid.index_key(),
         font: gpui::font("system-ui"),
+        previews: Previews::default(),
+        refined: false,
         columns: Automatic::new(&[100.; 6], None).expect("valid columns"),
     };
     let reply = grid
@@ -281,8 +371,8 @@ fn selection_uses_projected_rows_and_reveals_cells_across_pins() {
             geometry: frame,
             position: grid.position,
             row_height: 32.,
-            pins: (1, 1),
         }),
+        pins: (1, 1),
     };
     assert!(!renderer.pick(&mut grid, key, 10., 40.));
     assert!(renderer.pick(&mut grid, key, 60., 40.));
@@ -374,6 +464,35 @@ fn toolbar_clearance_and_projection_keep_fitted_columns_stable() {
 }
 
 #[test]
+fn pointer_invalidates_only_on_row_and_gutter_transitions() {
+    let grid = pell_views::presentation::gallery_table::small();
+    let renderer = scrolling_renderer(&grid);
+    let layout = renderer
+        .painted_layout(&grid, grid.surface_key())
+        .expect("painted");
+    let mut motion = Motion::default();
+    let mut invalidations = 0;
+    for (point, expected) in [
+        (Some((90., 12.)), 0),
+        (Some((90., 24.)), 1),
+        (Some((200., 55.)), 1),
+        (Some((54., 55.)), 1),
+        (Some((53., 55.)), 2),
+        (Some((0., 35.)), 2),
+        (Some((0., 56.)), 3),
+        (Some((54., 56.)), 4),
+        (Some((98., 88.)), 5),
+        (None, 6),
+        (None, 6),
+        (Some((400., 88.)), 6),
+    ] {
+        invalidations += usize::from(motion.update_pointer(Some(&layout), 400., point));
+        assert_eq!(invalidations, expected, "{point:?}");
+        assert_eq!(motion.pointer, point);
+    }
+}
+
+#[test]
 fn stationary_hover_tracks_scroll_and_reduced_motion_settles() {
     let input = "a,b,c\n".repeat(100);
     let mut grid = synthetic(input.as_bytes(), COMMA).expect("sample");
@@ -389,10 +508,10 @@ fn stationary_hover_tracks_scroll_and_reduced_motion_settles() {
     assert_eq!(first.rows[0].opacity.grip, 1.);
     assert!(renderer.scroll(&mut grid, key, 0., 32.));
     assert!(renderer.painted_layout(&grid, key).is_none());
+    assert!(!motion.update_pointer(None, view.width, Some((95., 40.))));
     redraw(&mut renderer, &grid);
     let layout = renderer.painted_layout(&grid, key).expect("redrawn");
     assert_eq!(layout.hover(40.), Some(1));
-    motion.pointer = Some((95., 40.));
     let next = motion.sample(&layout, view, false);
     assert_eq!(next.rows[0].opacity.grip, 0.48);
     assert_eq!(next.rows[0].opacity.number, 0.);
@@ -449,4 +568,122 @@ fn presses_wait_for_return_paint_but_drag_updates_and_hover_fades_do_not() {
     motion.land(false);
     assert!(!paint(&mut renderer, &mut motion, &grid, Time::Instant).displaced());
     assert!(renderer.hit_layout(&grid, key).is_some());
+}
+
+fn sizing_frame(rows: usize, width: f32, height: f32, compact: bool) -> Frame {
+    Frame {
+        view: Viewport {
+            width,
+            height,
+            records: rows,
+            compact,
+            header: false,
+            pins: 0,
+        },
+        usable: Bounds {
+            left: 0.,
+            top: 0.,
+            right: width,
+            bottom: height,
+        },
+        scale: 1.,
+    }
+}
+
+fn measured(
+    old: Option<Widths>,
+    grid: &GridState<'_, impl Deref<Target = TablePane>>,
+    frame: &Frame,
+    font: &Font,
+) -> (Widths, usize) {
+    let mut calls = 0;
+    let widths = Widths::prepare(old, grid, font, frame, |text, bold, size| {
+        calls += 1;
+        let advance = if bold { 12. } else { 8. };
+        (text.len() as f32 * advance + if size == 16. { 3. } else { 0. }) * size / 13.
+    })
+    .expect("measure");
+    (widths, calls)
+}
+
+pub(super) fn check_widths(
+    old: Option<Widths>,
+    grid: &GridState<'_, impl Deref<Target = TablePane>>,
+) -> (Widths, usize) {
+    let font = gpui::font("system-ui");
+    let wide = sizing_frame(grid.display_rows(), 1400., 900., false);
+    let (cached, calls) = measured(old, grid, &wide, &font);
+    let (fresh, _) = measured(None, grid, &wide, &font);
+    for frame in [wide, sizing_frame(grid.display_rows(), 200., 140., false)] {
+        let a = frame.layout(&cached.columns, Scroll::default());
+        let b = frame.layout(&fresh.columns, Scroll::default());
+        assert_eq!(a.is_fitted(), b.is_fitted());
+        for i in 0..grid.index().columns() {
+            assert_eq!(a.column(i), b.column(i));
+        }
+    }
+    (cached, calls)
+}
+
+#[test]
+fn filtered_resize_and_compact_refine_once_and_keep_scrolling_widths() {
+    let mut grid = synthetic(b"first,a\nsecond,a\nthird,b\nfourth,b", COMMA).expect("sample");
+    let order = grid
+        .start_order(Order {
+            sort: None,
+            filter: Some((1, "b".into())),
+        })
+        .expect("filter")
+        .run(|| false)
+        .expect("projection");
+    grid.accept_order(order).expect("current");
+    assert_eq!(grid.display_rows(), 2);
+    let font = gpui::font("system-ui");
+    let narrow = sizing_frame(2, 160., 500., false);
+    let short = sizing_frame(2, 600., 170., false);
+    let compact = sizing_frame(2, 600., 170., true);
+    let (widths, count) = measured(None, &grid, &narrow, &font);
+    assert_eq!(count, 7);
+    let scrolling = narrow.layout(&widths.columns, Scroll::default()).column(0);
+    assert_eq!(scrolling.as_ref().map(|r| r.end - r.start), Some(86.));
+    let (widths, calls) = measured(Some(widths), &grid, &short, &font);
+    assert_eq!(calls, 0);
+    assert!(!short.layout(&widths.columns, Scroll::default()).is_fitted());
+    let (mut widths, calls) = measured(Some(widths), &grid, &compact, &font);
+    assert_eq!(calls, count * 3);
+    for frame in [&narrow, &compact, &short, &compact] {
+        let calls;
+        (widths, calls) = measured(Some(widths), &grid, frame, &font);
+        assert_eq!(calls, 0);
+        let layout = frame.layout(&widths.columns, Scroll::default());
+        assert_eq!(layout.is_fitted(), frame.view.compact);
+        if !layout.is_fitted() {
+            assert_eq!(layout.column(0), scrolling);
+        }
+    }
+    let (_, calls) = measured(Some(widths), &grid, &compact, &gpui::font("another"));
+    assert_eq!(calls, count * 4);
+}
+
+#[test]
+fn sample_boundary_evicts_departed_previews_and_reuses_multiline_marker() {
+    let mut previews = Previews::default();
+    let mut read = |last: &str, outside: &str| {
+        let source = format!("head\n{}{}\n{}", "\"a\nb\"\n".repeat(126), last, outside);
+        let grid = synthetic(source.as_bytes(), COMMA).expect("sample");
+        let cells = grid.width_sample(grid.surface_key()).expect("width sample");
+        assert_eq!(cells.records, 0..128);
+        let mut calls = Vec::new();
+        let widths = previews.maxima(&cells, false, &mut |text, _, _| {
+            calls.push(text.to_owned());
+            text.len() as f32 * 8.
+        });
+        (widths, calls)
+    };
+    let (wide, calls) = read("very long", "new");
+    assert_eq!(calls, ["head", "a", TURN, "very long"]);
+    let (narrow, calls) = read("new", "very long");
+    assert_eq!(calls, ["new"]);
+    assert!(narrow[0] < wide[0]);
+    assert_eq!(read("very long", "new").1, ["very long"]);
 }

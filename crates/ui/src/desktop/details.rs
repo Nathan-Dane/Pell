@@ -240,7 +240,7 @@ impl Host {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Action, Pending, actions, more_actions};
+    use super::super::{Action, OpenId, Pending, actions, more_actions};
     use super::*;
     use pell_design::placement::{self, EDGE, GROUP, LowerInput, SelectionKind, StatusInput};
     use pell_views::{
@@ -249,9 +249,11 @@ mod tests {
     };
 
     fn offered(screen: &Screen, pending: Pending) -> bool {
-        actions(screen, pending).iter().any(|(_, tool, action)| {
-            *tool == Tool::DocumentDetails && matches!(action, Action::Page(Page::Document))
-        })
+        actions(screen, pending, OpenId::new())
+            .iter()
+            .any(|(_, tool, action)| {
+                *tool == Tool::DocumentDetails && matches!(action, Action::Page(Page::Document))
+            })
     }
 
     #[test]
@@ -262,7 +264,7 @@ mod tests {
             assert!(offered(&note, pending));
         }
         assert!(
-            more_actions(&note, Pending::Nothing, true, true)
+            more_actions(&note, Pending::Nothing, true, true, OpenId::new())
                 .iter()
                 .all(|(tool, _)| *tool != Tool::DocumentDetails)
         );

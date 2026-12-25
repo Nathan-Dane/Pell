@@ -1,6 +1,6 @@
 use super::*;
 use crate::modal::Escape;
-use pell_views::surface::table::OrderWork;
+use pell_views::surface::table::{Accepted, OrderWork};
 
 fn change(
     grid: &mut GridState<'_, &mut TablePane>,
@@ -24,19 +24,19 @@ fn change(
     Ok(work)
 }
 
-fn run(work: OrderWork, cx: &mut Context<Host>) {
-    let job = cx.background_spawn(async move { work.run(|| false) });
+fn run(grid: &mut GridState<'_, &mut TablePane>, work: OrderWork, cx: &mut Context<Host>) {
+    let Some(runner) = grid.queue_order(work) else {
+        return;
+    };
+    let job = cx.background_spawn(async move { runner.run() });
     cx.spawn(async move |host, cx| {
-        let Ok(reply) = job.await else { return };
-        let _ = host.update(cx, |host, cx| {
-            if let Some(scene) = &mut host.table
-                && let Some(mut grid) = grid(&mut host.sessions)
-                && grid.accept_order(reply).is_ok()
-            {
-                scene.reveal = true;
-                cx.notify();
-            }
-        });
+        if let Ok(reply) = job.await {
+            let _ = host.update(cx, |host, cx| {
+                if host.sessions.deliver_order(reply) == Accepted::Visible {
+                    cx.notify();
+                }
+            });
+        }
     })
     .detach();
 }
@@ -91,7 +91,7 @@ impl Scene {
         if let Some(mut grid) = grid(sessions)
             && let Ok(work) = self.choices.submit(&mut grid)
         {
-            run(work, cx);
+            run(&mut grid, work, cx);
         }
     }
 
@@ -184,11 +184,10 @@ impl Scene {
                     self.open = None;
                     self.choosing = false;
                 }
-                self.reveal |= key == Target::Tool(Header);
                 if let Some(mut grid) = grid(sessions)
                     && let Ok(Some(work)) = change(&mut grid, &mut self.choices, key)
                 {
-                    run(work, cx);
+                    run(&mut grid, work, cx);
                 }
             }
             _ => return,
@@ -200,21 +199,21 @@ impl Scene {
         &mut self,
         sessions: &mut WindowSessions,
         files: FileAvailability,
-        grid_focus: &FocusHandle,
+        grid_focus: (&FocusHandle, bool),
         back: bool,
         window: &mut Window,
         cx: &mut Context<Host>,
-    ) {
+    ) -> bool {
         let current = self.focused(window);
         let mut stops = vec![None];
         let Some(history) = history(sessions) else {
-            return;
+            return false;
         };
         let Some(grid) = grid(sessions) else {
-            return;
+            return false;
         };
         let Ok(items) = items(&grid, self.renderer.pins().0, &history, files) else {
-            return;
+            return false;
         };
         for item in items.into_iter().filter(|item| item.enabled) {
             stops.push(Some(item.target));
@@ -239,6 +238,9 @@ impl Scene {
             }
         }
         let i = stops.iter().position(|&s| s == current).unwrap_or(0);
+        if !grid_focus.1 && ((back && i == 0) || (!back && i + 1 == stops.len())) {
+            return false;
+        }
         let next = stops[adjacent(i, stops.len(), back)];
         if matches!(next, None | Some(Target::Tool(_) | Target::Command(_))) {
             self.open = None;
@@ -247,12 +249,41 @@ impl Scene {
         if let Some(target) = next {
             self.focus(target, window, cx)
         } else {
-            window.focus(grid_focus, cx)
+            window.focus(grid_focus.0, cx)
         }
+        true
     }
 }
 
 impl Host {
+    pub(crate) fn activate_table_tool(
+        &mut self,
+        key: SurfaceKey,
+        tool: TableTool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.table_blocked() || self.table_surface() != Some(key) {
+            return;
+        }
+        let Some(scene) = &mut self.table else {
+            return;
+        };
+        let Some(grid) = grid(&mut self.sessions) else {
+            return;
+        };
+        if !pell_views::presentation::table_tools::read_only(&grid, scene.renderer.pins().0)
+            .is_ok_and(|buttons| buttons.iter().any(|b| b.tool == tool && b.enabled))
+        {
+            return;
+        }
+        scene.activate(&mut self.sessions, Target::Tool(tool), window, cx);
+        if matches!(tool, Header | Compact) {
+            window.focus(&self.grid_focus, cx);
+        }
+        cx.notify();
+    }
+
     pub(super) fn table_event(
         &mut self,
         frame: Frame,
@@ -260,18 +291,27 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(scene) = &mut self.table else { return };
-        if !frame.current(&self.sessions) {
+        if self.table_blocked() || !frame.current(&self.sessions) {
             return;
         }
+        let Some(scene) = &mut self.table else { return };
         match event {
+            Event::Activate(Target::Command(tool @ (Tool::Save | Tool::SaveAs))) => {
+                let files = self.table_files();
+                let command = match tool {
+                    Tool::Save if files.save => pell_views::operations::FileCommand::Save,
+                    Tool::SaveAs if files.save_as => pell_views::operations::FileCommand::SaveAs,
+                    _ => return,
+                };
+                self.run_file(self.file_target(), command, window, cx);
+            }
             Event::Activate(Target::Command(tool @ (Tool::Undo | Tool::Redo))) => {
                 self.table_command(frame, Command::History(tool), window, cx);
             }
             Event::Activate(key) => {
                 scene.activate(&mut self.sessions, key, window, cx);
                 if matches!(key, Target::Tool(Header | Compact)) && !self.tab_navigation {
-                    window.focus(&self.focus, cx);
+                    window.focus(&self.grid_focus, cx);
                 }
             }
             Event::Dismiss => scene.close(window, cx),
@@ -287,10 +327,10 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(scene) = &mut self.table else { return };
-        if !frame.current(&self.sessions) {
+        if self.table_blocked() || !frame.current(&self.sessions) {
             return;
         }
+        let Some(scene) = &mut self.table else { return };
         let stroke = &event.keystroke;
         let focused = scene.focused(window);
         // Let the button arm on key down, then keep Windows from queuing
@@ -310,14 +350,16 @@ impl Host {
         }
         let key = stroke.key.as_str();
         if crate::is_traversal(stroke) {
-            scene.tab(
+            if !scene.tab(
                 &mut self.sessions,
                 files,
-                &self.focus,
+                (&self.grid_focus, self.table_gallery),
                 stroke.modifiers.shift,
                 window,
                 cx,
-            );
+            ) {
+                return;
+            }
         } else if key == "escape" && scene.open.is_some() {
             match leaving(event, scene.choosing) {
                 Some(Level::Columns) => {

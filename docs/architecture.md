@@ -782,9 +782,12 @@ line to help Undo. GPUI still decides whether the layout matches.
 ### Window composition
 
 The platform selects native decorations and owns the window lifetime. The kit
-mounts a single full-size clipped renderer with `viewport::mount`. Each
-renderer owns its scroll state and content coordinates. Mount fixed controls
-as later siblings, outside the scroll transform. The outer window places
+uses `content::mount` for documents and read-only inspection. It places
+the full-size renderer beneath the dock and adds fixed controls as later
+siblings outside the scroll transform. A decision backdrop omits the controls.
+`content::source` handles editor scrolling, focus tracking, accessible bounds
+and frame validity. The editor keeps its measured offset, row layout, text
+selection and native input binding. The outer window places
 native caption targets above every screen, including confirmation dialogs.
 
 A log, table or code view can supply a different renderer in that same slot.
@@ -868,12 +871,10 @@ the complete opening through the edit limit or the first window above it.
 A display fallback, unsafe bytes, excess size and a refused write probe are
 separate facts. Only a complete safe copy reaches the probe.
 
-CSV and TSV remain filename hints. Nonempty text pages include the hint
-beside byte offsets, and raw pages omit it there. Recognition never grants
-write access or changes the document, history or icon.
-
-Desktop registers both extensions as plain hints. With a delimited descriptor,
-Views uses the tabular family's evidence and scanner inside the open job.
+Desktop registers CSV as delimited and TSV as a plain filename hint.
+Both names retain the table icon independently of recognition. For a
+delimited descriptor, Views uses the tabular family's evidence and scanner
+inside the open job. Recognition grants no write access.
 Complete safe input with confident evidence gets a table index before the
 write probe. Inspection keeps the held file generation. Exact promotion
 binds the same index to the session snapshot. Weak evidence keeps Source
@@ -887,11 +888,38 @@ own result without taking focus. Only Desktop depends on the adapters.
 
 Views supplies table tool names and icons, applies pane settings and resubmits
 pending sort and filter choices when a setting invalidates the request. These
-operations leave document bytes and history alone. UI scales the scroll offset
+operations leave document bytes and history alone. The table pane retains
+the requested order while its work or reply is live. One worker per pane
+takes only the latest replacement. Window sessions route each reply to its
+original editable or inspection tab and validate the surface, index and
+request before applying it. Hidden tabs update without focus or repaint.
+Switching to Source cancels pending work. UI scales the scroll offset
 for row height changes. The [table controls](../crates/ui/src/content/table/controls.rs)
 retain focus, panels, hints and gesture state. Each event and background
 completion borrows the host’s window sessions to check the live pane and use
 its document history. The host supplies Save and Save As availability.
+
+For an admitted Table, the desktop mounts the grid on the same content
+plane as Source and Inspection. It reserves the toolbar width in the shared
+status layout. The trailing header and More use the same editable view
+destination. All actions uses the enabled table tools from Views. Inspection
+can change presentation but cannot move records or save the held file.
+
+Before painting an unindexed active table, Desktop runs the checked Views
+rebuild inline within the 128 KiB editing limit. Sort, filter and row move
+planning stay on workers. A move completion wakes a blocked rebuild even
+after its scene retires. One delayed retry also covers capture reservations
+and slots released in other windows. A failure stops retries for that binding.
+The first active paint consumes any pending selection reveal.
+
+Selection, scroll and accepted order belong to the pane. A new index gets
+fresh controls and drafts. Only matching drop motion and the tab’s measured
+widths can carry over. Views decodes the first 128 file records within the
+4096-cell window, independently of display order. UI reuses measured previews
+by font, weight and size and recomputes column maxima for each new index.
+Record zero always reserves heading weight. Scrolling uses 13-point widths.
+When a complete, unclipped sample could fit, UI measures the other three
+sizes before paint. Design fits using all four and the unfiltered row count.
 
 The gallery opens one pathless sample in those sessions. It owns the presets,
 caption layout and disabled file commands. Moving rows changes the sample

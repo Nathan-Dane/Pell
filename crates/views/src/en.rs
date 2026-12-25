@@ -102,13 +102,15 @@ pub(super) mod status {
         format!("About {minutes} min at {rate} wpm")
     }
 
-    pub fn details(words: usize, characters: usize) -> String {
-        format!(
-            "{}: {}, {}",
-            super::file::DOCUMENT_DETAILS,
-            self::words(words),
-            self::characters(characters)
-        )
+    pub fn details(summary: &str) -> String {
+        named(super::file::DOCUMENT_DETAILS, summary)
+    }
+
+    pub fn table(location: Option<&str>, size: &str) -> String {
+        match location {
+            Some(location) => format!("{location} · {size}"),
+            None => size.to_owned(),
+        }
     }
 
     pub fn words(count: usize) -> String {
@@ -125,20 +127,12 @@ pub(super) mod status {
         format!("{count} {unit}")
     }
 
-    pub fn document(words: usize, characters: usize) -> String {
-        format!(
-            "Document: {}, {}",
-            self::words(words),
-            self::characters(characters)
-        )
+    pub fn counts(words: usize, characters: usize) -> String {
+        format!("{}, {}", self::words(words), self::characters(characters))
     }
 
-    pub fn selection(words: usize, characters: usize) -> String {
-        format!(
-            "Selection: {}, {}",
-            self::words(words),
-            self::characters(characters)
-        )
+    pub fn named(name: &str, summary: &str) -> String {
+        format!("{name}: {summary}")
     }
 }
 
@@ -232,6 +226,10 @@ pub(super) mod facts {
 
     pub fn extension_only(id: &str) -> String {
         format!("{} by extension only", id.to_ascii_uppercase())
+    }
+
+    pub fn table_format(id: &str) -> String {
+        format!("{} table", id.to_ascii_uppercase())
     }
 
     pub fn text_format(hint: Option<&str>) -> String {

@@ -871,8 +871,9 @@ the complete opening through the edit limit or the first window above it.
 A display fallback, unsafe bytes, excess size and a refused write probe are
 separate facts. Only a complete safe copy reaches the probe.
 
-Desktop registers CSV as delimited and TSV as a plain filename hint.
-Both names retain the table icon independently of recognition. For a
+Desktop registers CSV and TSV through the same delimited path. Their
+adapters supply only defaults. Both names retain the table icon
+independently of recognition. For a
 delimited descriptor, Views uses the tabular family's evidence and scanner
 inside the open job. Recognition grants no write access.
 Complete safe input with confident evidence gets a table index before the

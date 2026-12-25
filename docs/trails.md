@@ -162,6 +162,7 @@ are three different decisions.
 1. [Desktop](../apps/desktop/src/source.rs) supplies the built-in list.
    Check registration with `cargo test --locked -p pell-desktop --lib desktop_registration`
    and the [native file contract](../apps/desktop/tests/format_contract.rs)
+   for every registered delimited format
    with `cargo test --locked -p pell-desktop --test format_contract`.
    Check [signature and safety order](../crates/views/src/surface/open.rs)
    with `cargo test --locked -p pell-views --lib surface` before following page conversion.

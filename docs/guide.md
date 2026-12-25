@@ -321,14 +321,15 @@ read-only tab first**, then open the file again. Choosing Open while the
 tab is still there takes you back to that tab without rereading the file.
 Length and modification checks cannot detect every change.
 
-### Read a CSV table
+### Read a CSV or TSV table
 
-A complete, safe `.csv` file within the edit limit opens in **Table** when
-Pell can identify the columns. The extension can use any capitalization.
-Pell checks for commas and can recognize consistent semicolon-separated
-records. A single column, ambiguous separators or an unclosed quote can
-leave the file in **Source**. Larger files stay paged and unsafe bytes
-stay in read-only inspection. A `.tsv` name still gives only a hint.
+A complete, safe `.csv` or `.tsv` file within the edit limit opens in
+**Table** when Pell can identify the columns. The extension can use any
+capitalization. Pell checks CSV files for commas and can recognize
+consistent semicolon-separated records. TSV files use tabs only. A single
+column, ambiguous separators or an unclosed quote can leave the file in
+**Source**. Larger files stay paged and unsafe bytes stay in read-only
+inspection.
 
 The first row is data under numbered columns. Click a cell or use the arrow
 keys to move. Use the table tools to treat the first row as headings, pin
@@ -355,7 +356,7 @@ appears here too. A file that changed or went missing opens the comparison inste
 
 | Detail | What it reports |
 | --- | --- |
-| Format | New notes and safe `.txt` files show Plain text. A confirmed [CSV table](#read-a-csv-table) keeps that label in Source. Without confirmation, CSV and TSV are hints from the final extension only. Other safe text files show Unknown file type. Save As updates the format when the save succeeds. |
+| Format | New notes and safe `.txt` files show Plain text. A confirmed [CSV or TSV table](#read-a-csv-or-tsv-table) keeps that label in Source. Without confirmation, CSV and TSV are hints from the final extension only. Other safe text files show Unknown file type. Save As updates the format when the save succeeds. |
 | Encoding | UTF-8, and whether the text starts with a BOM. Shows Not determined unless the whole file was read as text. |
 | Size | UTF-8 bytes in the open text, including any BOM and unsaved edits. A read-only file shows More than until you reach its last page. |
 | Edit limit | The most bytes the editor accepts. |

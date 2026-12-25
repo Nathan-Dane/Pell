@@ -15,6 +15,11 @@ fn oracle(haystack: &str, needle: &str) -> Vec<Range<usize>> {
         .collect()
 }
 
+/// A single-element expectation; Clippy rejects `[a..b]` as an array of one range.
+fn one(start: usize, end: usize) -> Vec<Range<usize>> {
+    std::iter::once(start..end).collect()
+}
+
 fn found(range: Range<usize>, wrapped: bool, revision: Revision) -> Option<Found> {
     Some(Found {
         revision,
@@ -57,7 +62,7 @@ fn matches_exactly_across_every_observed_seam_offset() -> Check {
             let at = seam - before;
             let doc = Document::new(&planted(13_000, at, "abcdef"));
             assert_eq!(seams, self::seams(doc.content())?);
-            assert_eq!(matches(doc.content(), "abcdef")?, [at..at + 6]);
+            assert_eq!(matches(doc.content(), "abcdef")?, one(at, at + 6));
         }
     }
     Ok(())
@@ -70,7 +75,7 @@ fn restarts_after_a_partial_match_that_ends_at_a_seam() -> Check {
     let text = format!("{}ab", "a".repeat(seam - 1));
     let doc = Document::new(&text);
     assert_eq!(seams(doc.content())?[0], seam);
-    assert_eq!(matches(doc.content(), "aab")?, [seam - 2..seam + 1]);
+    assert_eq!(matches(doc.content(), "aab")?, one(seam - 2, seam + 1));
     Ok(())
 }
 
@@ -80,7 +85,7 @@ fn matches_a_needle_spanning_three_chunks() -> Check {
     let text = format!("{}{digits}{}", "z".repeat(100), "z".repeat(100));
     let doc = Document::new(&text);
     assert!(chunk_count(doc.content())? >= 3);
-    assert_eq!(matches(doc.content(), &digits)?, [100..20_100]);
+    assert_eq!(matches(doc.content(), &digits)?, one(100, 20_100));
     Ok(())
 }
 
@@ -106,9 +111,9 @@ fn crlf_split_by_a_seam_is_matched_byte_exactly() -> Check {
     let text = format!("{}\r\ny", "x".repeat(seam - 1));
     let doc = Document::new(&text);
     assert_eq!(seams(doc.content())?[0], seam);
-    assert_eq!(matches(doc.content(), "\r\n")?, [seam - 1..seam + 1]);
-    assert_eq!(matches(doc.content(), "\n")?, [seam..seam + 1]);
-    assert_eq!(matches(doc.content(), "\r")?, [seam - 1..seam]);
+    assert_eq!(matches(doc.content(), "\r\n")?, one(seam - 1, seam + 1));
+    assert_eq!(matches(doc.content(), "\n")?, one(seam, seam + 1));
+    assert_eq!(matches(doc.content(), "\r")?, one(seam - 1, seam));
     Ok(())
 }
 
@@ -148,14 +153,14 @@ fn unicode_matches_are_exact_scalars() -> Check {
     let doc = Document::new("aø🌱b🌱c");
     let text = doc.content();
     assert_eq!(matches(text, "🌱")?, [3..7, 8..12]);
-    assert_eq!(matches(text, "ø🌱")?, [1..7]);
-    assert_eq!(matches(text, "b🌱c")?, [7..13]);
+    assert_eq!(matches(text, "ø🌱")?, one(1, 7));
+    assert_eq!(matches(text, "b🌱c")?, one(7, 13));
     let doc = Document::new("é e\u{301}");
     let text = doc.content();
-    assert_eq!(matches(text, "é")?, [0..2]);
-    assert_eq!(matches(text, "e")?, [3..4]);
-    assert_eq!(matches(text, "e\u{301}")?, [3..6]);
-    assert_eq!(matches(text, "\u{301}")?, [4..6]);
+    assert_eq!(matches(text, "é")?, one(0, 2));
+    assert_eq!(matches(text, "e")?, one(3, 4));
+    assert_eq!(matches(text, "e\u{301}")?, one(3, 6));
+    assert_eq!(matches(text, "\u{301}")?, one(4, 6));
     assert!(matches(text, "É")?.is_empty());
     Ok(())
 }
@@ -166,11 +171,11 @@ fn terminators_match_only_their_own_bytes() -> Check {
     let text = doc.content();
     assert_eq!(matches(text, "\n")?, [4..5, 8..9]);
     assert_eq!(matches(text, "\r")?, [3..4, 14..15]);
-    assert_eq!(matches(text, "\r\n")?, [3..5]);
-    assert_eq!(matches(text, "one\r\ntwo")?, [0..8]);
-    assert_eq!(matches(text, "two\nthree")?, [5..14]);
+    assert_eq!(matches(text, "\r\n")?, one(3, 5));
+    assert_eq!(matches(text, "one\r\ntwo")?, one(0, 8));
+    assert_eq!(matches(text, "two\nthree")?, one(5, 14));
     assert!(matches(text, "two\r\nthree")?.is_empty());
-    assert_eq!(matches(text, "e\rf")?, [13..16]);
+    assert_eq!(matches(text, "e\rf")?, one(13, 16));
     Ok(())
 }
 
@@ -203,7 +208,7 @@ fn overlap_follows_one_forward_stream_for_all_next_and_previous() -> Check {
     assert_eq!(matches(doc.content(), "aa")?, [0..2, 2..4]);
     let doc = Document::new("aaa");
     let text = doc.content();
-    assert_eq!(matches(text, "aa")?, [0..2]);
+    assert_eq!(matches(text, "aa")?, one(0, 2));
     assert_eq!(
         previous(text, "aa", 3, false, || false)?,
         found(0..2, false, rev)
@@ -302,7 +307,7 @@ fn limits_report_more_reliably_and_stop_scanning() -> Check {
     assert_eq!((ranges, more), (vec![0..2, 2..4, 4..6], true));
     let (_, _, full) = stats(usize::MAX)?;
     assert!(polls < full / 4, "{polls} of {full}");
-    assert_eq!(stats(1)?.0, [0..2]);
+    assert_eq!(stats(1)?.0, one(0, 2));
     assert!(stats(1)?.1);
     assert_eq!(stats(0)?.0, Vec::<Range<usize>>::new());
     assert!(stats(0)?.1);

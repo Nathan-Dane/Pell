@@ -13,13 +13,14 @@
 #[path = "draft_capture/support.rs"]
 mod support;
 
-use pell_actions::draft::{DraftStore, Worker};
+use pell_actions::draft::{DraftStore, RestoreError, Worker};
 use pell_actions::{DocumentResources, Edit, Rejection, SavedText, Session};
+use std::fs;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
-use support::{BOM, assert_recovers, edit, peek, scratch, text, type_at_end};
+use support::{BOM, assert_recovers, edit, folder, peek, scratch, text, type_at_end};
 
 /// Free slots at full admission, matching the private TRANSIENT_SLOTS.
 const TRANSIENT_SLOTS: usize = 8;
@@ -92,6 +93,40 @@ fn assert_kept(mut session: Session, worker: Worker, dir: &Path, expected: &str)
     let draft = worker.draft().expect("draft exists");
     drop((session, worker));
     assert_recovers(dir, draft, durable, &format!("{BOM}{expected}"));
+}
+
+#[test]
+fn restore_refuses_full_admission_without_starting_a_copy() {
+    let _turn = serial();
+    let resources = DocumentResources::start().expect("resources");
+    let (dir, store) = scratch();
+    let mut session = Session::bounded(String::new(), 64).expect("session");
+    let mut worker = session.protect(BOM).expect("protected");
+    type_at_end(&mut session, "original");
+    assert!(worker.serve_next(&store));
+    let original = worker.draft().expect("checkpoint");
+    drop(worker);
+    let path = folder(dir.path(), original).join("0000000000000001.draft");
+    let bytes = fs::read(&path).expect("original journal");
+    let open = fill_admission(1);
+    assert_admission_full();
+
+    assert!(matches!(
+        store.restore(original),
+        Err(RestoreError::Admission(Rejection::Busy))
+    ));
+    let drafts = dir.path().join("drafts");
+    let folders: Vec<_> = fs::read_dir(drafts)
+        .expect("temporary store")
+        .map(|entry| entry.expect("store entry"))
+        .filter(|entry| entry.file_type().expect("entry type").is_dir())
+        .map(|entry| entry.path())
+        .collect();
+    assert_eq!(folders, [folder(dir.path(), original)]);
+    assert_eq!(fs::read(path).expect("original journal"), bytes);
+    assert_recovers(dir.path(), original, 1, "\u{feff}original");
+    drop((open, session));
+    resources.shutdown().expect("shutdown");
 }
 
 #[test]

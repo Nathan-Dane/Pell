@@ -554,6 +554,7 @@ fn text_while(store: &Store, journal: &Journal, id: DraftId) -> (String, u64) {
     let start = journal.base.as_ref().expect("durable journal").start;
     let prefix = read_journal(&folder, id, start)
         .expect("readable")
+        .content
         .expect("draft");
     (prefix.text, prefix.sequence)
 }

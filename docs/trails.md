@@ -494,8 +494,9 @@ Use disposable paths and compare exact bytes on success and refusal.
    A known choice can still be read when rewriting would lose a comment,
    an unknown key or value, or a newer schema. Both `change` and `reset`
    respect that refusal.
-3. Actions serializes changes across windows in this process. Storage
-   checks the version before replacing an existing file. Creation refuses
+3. Actions validates the generated text before writing. Storage serializes
+   writes across windows in this process and checks the version before
+   replacing an existing file. Creation refuses
    to overwrite a file that appeared after the read. Another process can
    still write between the last check and the rename.
 

@@ -5,8 +5,8 @@
 //! Only a missing file may be created, and creating never replaces a file that
 //! appeared in the meantime. Every other change replaces exactly the version
 //! that was read, after storage checks its identity, bytes and permissions.
-//! Changes from this process are serialized across windows for the whole
-//! check and publication. Another program can still change the file between
+//! Storage serializes writes from this process across windows, including
+//! the version check. Another program can still change the file between
 //! the final check and the rename, so this is not an atomic compare-and-swap
 //! against other writers.
 pub use pell_settings::{ContrastChoice, RewriteRefusal, Settings, SettingsError};
@@ -16,10 +16,7 @@ use std::{
     fmt,
     io::{self, ErrorKind},
     path::{Path, PathBuf},
-    sync::Mutex,
 };
-
-static CHANGES: Mutex<()> = Mutex::new(());
 
 /// A settings file as it was read, with the evidence a change must still match.
 #[derive(Clone, Debug)]
@@ -131,9 +128,8 @@ pub fn change(
         .document
         .rewrite(settings)
         .map_err(ChangeError::Refused)?;
-    let _changes = CHANGES
-        .lock()
-        .map_err(|_| io::Error::other("settings lock poisoned"))?;
+    let document = SettingsDocument::parse(text.as_bytes())
+        .map_err(|_| io::Error::from(ErrorKind::InvalidData))?;
     let path = expected.path.as_path();
     let written = match &expected.disk {
         // A file deleted since the read is stale too. It is not recreated.
@@ -153,9 +149,6 @@ pub fn change(
         }
         None => save::create(path, &text)?,
     };
-    // The verified bytes are this build's own output, which always parses.
-    let document = SettingsDocument::parse(written.text().as_bytes())
-        .map_err(|_| io::Error::from(ErrorKind::InvalidData))?;
     Ok(StoredSettings {
         path: expected.path.clone(),
         document,

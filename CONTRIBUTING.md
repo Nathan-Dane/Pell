@@ -32,6 +32,62 @@ cargo run --locked -p pell-desktop -- formats/adapters/csv/fixtures/sample.csv
 cargo run --locked -p pell-gallery
 ```
 
+## Stage a local desktop package
+
+Use Python 3 on the target system with an existing native desktop build.
+Run from the repository root with a new directory under a private, existing
+parent. For example, with Cargo's usual output directory, run
+
+```sh
+python3 -B packaging/test_stage.py
+python3 packaging/stage.py target/debug/pell-desktop target/pell-local
+```
+
+On Windows use `python` and add `.exe` to the input binary name. The first
+command checks temporary fixtures. The second prints both files it stages.
+These names identify local tests only. Staging neither installs nor registers
+Pell, changes defaults or starts the app. Keep the output in place because
+Windows and Linux commands include the resolved executable path.
+
+| System | Files relative to the new directory | Open With declaration |
+| --- | --- | --- |
+| macOS | `Pell.app/Contents/MacOS/Pell` and `Pell.app/Contents/Info.plist` | `io.github.nathan-dane.PellLocal` is an alternate editor for existing plain text, CSV and TSV types. |
+| Windows | `PellLocal.exe` and `OpenWith.reg.txt` | Inert registry text under `HKEY_CURRENT_USER\Software\Classes\Applications\PellLocal.exe` only. Inspect the display name, `SupportedTypes`, `shell\open` and its `command`. Leave it unimported. |
+| Linux | `bin/pell-local` and `share/applications/io.github.nathan_dane.PellLocal.desktop` | One desktop entry for X11 and Wayland passes local paths as separate arguments with `%F`. |
+
+Avoid `%` in the Windows staging path because the Shell interprets command
+placeholders. Linux executable paths cannot contain `=` and staging also
+rejects tabs and line breaks there. These limits concern the package path.
+The script does not sign, bundle runtime dependencies or check system discovery.
+
+### Check file delivery
+
+Staging declares Pell but does not make it appear in **Open With**. Report two
+kinds of evidence separately. Staged declarations: inspect the files in the
+table above and say that staging produced them. Delivery through **Open With**:
+use a disposable desktop where an entry for Pell already exists, whatever put
+it there. Record which entry you used, such as its name and path, and keep
+Pell's original default and other applications intact. If no entry exists,
+mark the delivery steps unverified. Do not register the staged files to create
+one. Repeat on macOS, Windows, X11 and Wayland and record unavailable cases
+separately. Mark Finder, Explorer and menu integration unverified unless you
+exercised it through that entry.
+
+1. With Pell stopped after a fresh boot, choose Pell for `Blå 100%.txt`,
+   `日本 %20.csv` and `A & B.tsv` individually. Use different content in each.
+   Check the exact file and first keystroke, undo and compare the disk bytes.
+   Repeat with a warm cache and with Pell running. Check double-click only
+   where Pell is already the user's choice.
+2. Select several files together. Check each arrives once, in delivery order
+   within each invocation. Windows uses a quoted `"%1"` per document and may
+   open separate windows. On macOS repeat while a close question is open,
+   cancel the close and check the queued files and original draft.
+3. Invoke the staged executable directly with three separate quoted
+   arguments, one path per argument, with a missing path between two existing
+   ones. Expect a message, both good files and no new file. This is the only
+   step that supports claims about argument handling. It does not verify
+   Finder events, file manager delivery or menu discovery.
+
 ## Check desktop workflows
 
 With no argument, type into an untitled note. Try Save (Ctrl+S or ⌘S)

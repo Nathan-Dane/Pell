@@ -1,7 +1,10 @@
-//! File compatibility cases for the real CSV and TSV descriptors, driven through
-//! the same desktop entry as `format_contract.rs`. Each case runs once per
-//! adapter. Weakness reasons, scanner grammar and layout are covered below this
-//! level, so these cases only pin what a person can observe in a file.
+//! File compatibility cases for the CSV and TSV descriptors, driven through the
+//! same desktop entry as `format_contract.rs`. These tests register the
+//! descriptors directly, for test purposes only, and assert nothing about which
+//! formats the shipped Desktop registers or about other tests. Each case runs
+//! once per adapter. Weakness reasons, scanner grammar and layout are covered
+//! below this level, so these cases only pin what a person can observe in a
+//! file.
 
 use pell_actions::{EDITABLE_LIMIT, OpenId, files::UnsafeKind};
 use pell_views::{

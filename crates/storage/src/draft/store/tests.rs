@@ -1097,3 +1097,117 @@ fn retirement_succeeds_when_a_stale_journal_is_already_gone() -> io::Result<()> 
     assert!(drafts(&store).is_empty());
     Ok(())
 }
+
+/// The base journal was moved away after an edit and an older copy took its
+/// name. Syncing the detached file must not report an edit recovery cannot see.
+#[test]
+#[cfg(unix)]
+fn detached_append_cannot_advance_durable() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = store(&dir);
+    let mut journal = store.create("one")?;
+    let id = journal.id();
+    let path = journal_path(&store.folder(id), 1);
+    let old = fs::read(&path)?;
+    journal.append(3..3, "!")?;
+    fs::rename(&path, dir.path().join("moved"))?;
+    fs::write(&path, &old)?;
+    let result = journal.sync();
+    let durable = journal.durable();
+    assert_eq!(journal.append(4..4, "?")?, None);
+    assert_eq!(fs::read(&path)?, old);
+    drop(journal);
+    let recovered = text(&store, id);
+    assert_eq!(durable, recovered.1, "reported {result:?}, recovered {recovered:?}");
+    assert_eq!(result.expect_err("detached").kind(), ErrorKind::AlreadyExists);
+    Ok(())
+}
+
+/// Another file took the lease's name. Nothing new is claimed or written, and
+/// that file is never removed.
+#[test]
+#[cfg(unix)]
+fn a_replaced_lease_stops_sync_and_checkpoint() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = store(&dir);
+    let mut journal = store.create("one")?;
+    let folder = store.folder(journal.id());
+    assert_eq!(journal.append(3..3, "!")?, Some(2));
+    replace_file(&folder.join(LEASE))?;
+    let before = listing(&folder)?;
+
+    let error = journal.sync().expect_err("replaced lease");
+    assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+    assert_eq!(journal.durable(), 1);
+    assert_eq!(journal.append(4..4, "?")?, None);
+    let error = journal.checkpoint("one!").expect_err("replaced lease");
+    assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+    assert_eq!(journal.durable(), 1);
+    assert_eq!(journal.append(4..4, "?")?, None);
+    assert_eq!(listing(&folder)?, before);
+    Ok(())
+}
+
+/// Another file with the same bytes takes the name of the new journal or of
+/// the lease while a checkpoint syncs its folder. The read-back matches, but
+/// the checkpoint is not published and the other file stays.
+#[test]
+#[cfg(unix)]
+fn a_checkpoint_replaced_before_publication_is_not_durable() -> io::Result<()> {
+    for name in ["0000000000000002.draft", LEASE] {
+        let dir = tempfile::tempdir()?;
+        let store = store(&dir);
+        let mut journal = store.create("one")?;
+        let folder = store.folder(journal.id());
+        let steps = Rc::new(Cell::new(0));
+        let (seen, target) = (steps.clone(), folder.join(name));
+        // Write, sync the file, then replace before the folder sync.
+        PROBE.set(Some(Box::new(move || {
+            seen.set(seen.get() + 1);
+            if seen.get() == 3 {
+                replace_file(&target).expect("replace");
+            }
+        })));
+        let result = journal.checkpoint("two");
+        PROBE.set(None);
+        assert_eq!(steps.get(), 3, "{name}");
+        let error = result.expect_err(name);
+        assert_eq!(error.kind(), ErrorKind::AlreadyExists, "{name}");
+        assert_eq!(journal.durable(), 1, "{name}");
+        // The attempt used a sequence, so only a later checkpoint resumes.
+        assert_eq!(journal.append(3..3, "!")?, None, "{name}");
+        assert_eq!(journal.sync()?, 1, "{name}");
+
+        let before = listing(&folder)?;
+        let error = journal.checkpoint("two").expect_err(name);
+        assert_eq!(error.kind(), ErrorKind::AlreadyExists, "{name}");
+        assert_eq!(journal.durable(), 1, "{name}");
+        assert_eq!(listing(&folder)?, before, "{name}");
+    }
+    Ok(())
+}
+
+/// The base journal disappeared after an edit. The sync refuses, and a fresh
+/// checkpoint still replaces the missing journal.
+#[test]
+#[cfg(unix)]
+fn a_checkpoint_heals_a_base_that_went_missing_before_sync() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = store(&dir);
+    let mut journal = store.create("one")?;
+    let id = journal.id();
+    assert_eq!(journal.append(3..3, "!")?, Some(2));
+    fs::remove_file(journal_path(&store.folder(id), 1))?;
+    let error = journal.sync().expect_err("missing base");
+    assert_eq!(error.kind(), ErrorKind::NotFound);
+    assert_eq!(journal.durable(), 1);
+    assert_eq!(journal.append(4..4, "?")?, None);
+
+    assert_eq!(journal.checkpoint("one!")?, 3);
+    assert_eq!(journal.append(4..4, "?")?, Some(4));
+    assert_eq!(journal.sync()?, 4);
+    drop(journal);
+    assert_eq!(text(&store, id), ("one!?".into(), 4));
+    assert_eq!(journals(&store, id), 1);
+    Ok(())
+}

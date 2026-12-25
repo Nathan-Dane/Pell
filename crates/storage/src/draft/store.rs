@@ -22,9 +22,18 @@
 //! - Every system: the journal's bytes were synced. A checkpoint was also read
 //!   back and compared.
 //! - Unix: so were the folder entries for the journal, the draft and the root.
-//!   Folders above the root's parent are the host's concern.
-//! - Windows: folder entries are not synced. A power loss could drop a new
-//!   journal, draft or root even though its bytes were.
+//!   Folders above the root's parent are the host's concern. After the sync,
+//!   the lease and the journal still had the names recovery opens. A writer
+//!   that finds another file or none there claims nothing new, leaves that
+//!   name alone and takes no edits until a checkpoint succeeds. A checkpoint
+//!   first requires the lease to be its own.
+//! - Windows: folder entries are not synced and names are not checked. A power
+//!   loss could drop a new journal, draft or root even though its bytes were.
+//!
+//! The names are checked once, after the sync. Another process of this user
+//! can still move or replace a file after that check, and nothing here
+//! notices until the next sync or checkpoint. The private folder keeps out
+//! everyone else.
 //!
 //! Tests cover failed calls and interrupted steps, not a real power loss. A
 //! disk or file system that ignores a sync can still lose a durable edit.
@@ -336,7 +345,10 @@ impl Journal {
         Ok(Some(sequence))
     }
 
-    /// Make every appended edit durable and return the last one.
+    /// Make every appended edit durable and return the last one. Edits synced
+    /// to a journal that recovery can no longer find are not durable, so that
+    /// is refused with `AlreadyExists` or `NotFound`. Any error stops the
+    /// journal until a checkpoint succeeds.
     pub fn sync(&mut self) -> io::Result<u64> {
         // After a failed sync the system may forget what it could not write,
         // so a second sync of the same file proves nothing.
@@ -344,6 +356,7 @@ impl Journal {
         let base = self.base.as_ref().ok_or(ErrorKind::BrokenPipe)?;
         if self.durable < active.sequence {
             sync_file(&base.file)?;
+            check_held(&self.folder, &self._lease, base)?;
             self.durable = active.sequence;
         }
         self.active = Some(active);
@@ -354,6 +367,9 @@ impl Journal {
     /// durable sequence. The previous durable journal remains until then, and
     /// can still sync the edits it holds. After a failure it takes new edits
     /// only if nothing changed on disk and it already holds exactly `text`.
+    ///
+    /// A lease that is no longer at its name is refused before anything is
+    /// written. A missing base journal is not, so a checkpoint can replace it.
     pub fn checkpoint(&mut self, text: &str) -> io::Result<u64> {
         let result = self.replace(text);
         if result.is_err()
@@ -375,22 +391,27 @@ impl Journal {
         let mut current = String::new();
         let (_, checksum) = replay(&frame, self.id, start, None, &mut current).map_err(invalid)?;
 
+        // A draft whose lease is gone or replaced is no longer ours to write.
+        check_named(&self._lease.0, &self.folder.join(LEASE))?;
         // Until a stale journal is gone a later checkpoint tries again. A draft
         // never holds three journals.
         self.remove_stale()?;
         self.sequence = start;
         let path = journal_path(&self.folder, start);
         let file = private().create_new(true).open(&path)?;
-        let file = &self.stale.insert(Owned { start, file }).file;
+        let new = self.stale.insert(Owned { start, file });
         // An access list inherited from the folder could share the text.
-        check_file(file)?;
-        write(file, &frame)?;
-        sync_file(file)?;
+        check_file(&new.file)?;
+        write(&new.file, &frame)?;
+        sync_file(&new.file)?;
         sync_folder(&self.folder)?;
         match read_journal(&self.folder, self.id, start)? {
             Ok(prefix) if prefix.stopped.is_none() && prefix.text == current => {}
             _ => return Err(ErrorKind::InvalidData.into()),
         }
+        // The read went by name, so it proves nothing about our file unless
+        // that name, and the lease's, still lead to the files we hold.
+        check_held(&self.folder, &self._lease, new)?;
 
         let written = self.stale.take();
         self.stale = std::mem::replace(&mut self.base, written);
@@ -617,6 +638,12 @@ fn check_named(file: &File, path: &Path) -> io::Result<()> {
     #[cfg(not(unix))]
     let _ = (file, path);
     Ok(())
+}
+
+/// Refuse unless the lease and `journal` still have the names recovery opens.
+fn check_held(folder: &Path, lease: &Lock, journal: &Owned) -> io::Result<()> {
+    check_named(&lease.0, &folder.join(LEASE))?;
+    check_named(&journal.file, &journal_path(folder, journal.start))
 }
 
 fn is_link(metadata: &Metadata) -> bool {

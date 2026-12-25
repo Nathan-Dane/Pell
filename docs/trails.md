@@ -414,7 +414,10 @@ Retain an old reader, undo, branch and verify the reader still sees its bytes.
    durable sequence, lag and failure separately. A refresh can retry a
    missed checkpoint without another edit.
 
-Run `cargo test --locked -p pell-actions --test draft_capture --test draft_capture_lane`.
+Check failed checkpoints and worker disconnects with
+`cargo test --locked -p pell-actions --lib draft::tests`.
+For recovery and save capacity, run
+`cargo test --locked -p pell-actions --test draft_capture --test draft_capture_lane`.
 
 ## Status and saved state
 

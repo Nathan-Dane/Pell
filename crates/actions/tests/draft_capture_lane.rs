@@ -72,16 +72,15 @@ fn saves(holder: &Session, count: usize) -> Vec<SavedText> {
     held
 }
 
-/// Retry until the session queues a checkpoint, then write it.
+/// Retry and write until everything typed is durable.
 fn catch_up(session: &mut Session, worker: &mut Worker, store: &Store) {
-    eventually("checkpoint queues", || {
+    eventually("protection catches up", || {
         session.refresh_protection();
-        worker.serve_next(store)
+        while worker.serve_next(store) {}
+        let protection = session.refresh_protection().expect("recording");
+        assert_eq!(protection.failure, None);
+        protection.lag == 0
     });
-    while worker.serve_next(store) {}
-    let protection = session.refresh_protection().expect("recording");
-    assert_eq!(protection.lag, 0, "caught up");
-    assert_eq!(protection.failure, None);
 }
 
 /// After the session and worker are gone, a fresh lease recovers `expected`.

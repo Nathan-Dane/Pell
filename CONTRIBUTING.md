@@ -62,9 +62,16 @@ The script does not sign, bundle runtime dependencies or check system discovery.
 
 ### Check file delivery
 
-Use a disposable desktop where the intended build is already available in
-**Open With**. Record unavailable cases separately. Repeat on macOS, Windows,
-X11 and Wayland. Keep the original default and other applications intact.
+Staging declares Pell but does not make it appear in **Open With**. Report two
+kinds of evidence separately. Staged declarations: inspect the files in the
+table above and say that staging produced them. Delivery through **Open With**:
+use a disposable desktop where an entry for Pell already exists, whatever put
+it there. Record which entry you used, such as its name and path, and keep
+Pell's original default and other applications intact. If no entry exists,
+mark the delivery steps unverified. Do not register the staged files to create
+one. Repeat on macOS, Windows, X11 and Wayland and record unavailable cases
+separately. Mark Finder, Explorer and menu integration unverified unless you
+exercised it through that entry.
 
 1. With Pell stopped after a fresh boot, choose Pell for `Blå 100%.txt`,
    `日本 %20.csv` and `A & B.tsv` individually. Use different content in each.
@@ -75,10 +82,11 @@ X11 and Wayland. Keep the original default and other applications intact.
    within each invocation. Windows uses a quoted `"%1"` per document and may
    open separate windows. On macOS repeat while a close question is open,
    cancel the close and check the queued files and original draft.
-3. Pass three separate quoted paths to the staged executable with a missing
-   path between two existing ones. Expect a message, both good files and no
-   new file. This exercises argument handling even if the file manager filters
-   missing files. It does not verify Finder events or menu discovery.
+3. Invoke the staged executable directly with three separate quoted
+   arguments, one path per argument, with a missing path between two existing
+   ones. Expect a message, both good files and no new file. This is the only
+   step that supports claims about argument handling. It does not verify
+   Finder events, file manager delivery or menu discovery.
 
 ## Check desktop workflows
 

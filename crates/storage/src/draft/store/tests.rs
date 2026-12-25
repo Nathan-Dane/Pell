@@ -11,7 +11,7 @@ thread_local! {
 }
 
 pub(super) fn reach() -> io::Result<()> {
-    PROBE.with_borrow(|probe| probe.as_ref().map(|probe| probe()));
+    probe();
     FAULT.with(|fault| match fault.get() {
         None => Ok(()),
         Some((0, killed)) => {
@@ -24,6 +24,11 @@ pub(super) fn reach() -> io::Result<()> {
             Ok(())
         }
     })
+}
+
+/// Runs the probe alone, at a moment that changes nothing on disk itself.
+pub(super) fn probe() {
+    PROBE.with_borrow(|probe| probe.as_ref().map(|probe| probe()));
 }
 
 /// Whether the armed failure happened.
@@ -656,17 +661,19 @@ fn folders_with_an_access_list_are_refused() -> io::Result<()> {
 /// would, and count the times that succeeds.
 fn probe_leases(store: &Store, idle: &[DraftId]) -> Rc<Cell<usize>> {
     let taken = Rc::new(Cell::new(0));
-    let (root, count) = (store.root.clone(), taken.clone());
+    let count = taken.clone();
+    let lister = Store {
+        root: store.root.clone(),
+        max_drafts: store.max_drafts,
+    };
     let idle: Vec<_> = idle.iter().map(|&id| store.folder(id)).collect();
     PROBE.set(Some(Box::new(move || {
-        for entry in fs::read_dir(&root).into_iter().flatten().flatten() {
-            if idle.contains(&entry.path()) {
+        for entry in fs::read_dir(&lister.root).into_iter().flatten().flatten() {
+            if idle.contains(&entry.path()) || entry.file_name() == LOCK {
                 continue;
             }
-            // The same guard as the store, so a lease is never left held.
-            if let Ok(lease) = options().open(entry.path().join(LEASE))
-                && Lock::try_hold(lease).is_ok()
-            {
+            // The same guard as `recover`, released at once.
+            if lister.hold_lease(&entry.path()).is_ok() {
                 count.set(count.get() + 1);
             }
         }
@@ -1457,5 +1464,91 @@ fn a_lister_never_takes_a_draft_from_its_writer() -> io::Result<()> {
     let ids = store.list()?.ids;
     assert_eq!(ids.len(), 1, "only the dropped session remains");
     assert_eq!(text(&store, ids[0]), (TEXTS[6].into(), 7));
+    Ok(())
+}
+
+/// Another process lists and recovers right after `create` made a lease and
+/// before it holds it. That process waits for the start to finish, and the
+/// start succeeds without leaving a second folder.
+#[test]
+fn a_lister_cannot_take_a_lease_before_its_creator_holds_it() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = store(&dir);
+    let lister = Store {
+        root: store.root.clone(),
+        max_drafts: store.max_drafts,
+    };
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let record = seen.clone();
+    PROBE.set(Some(Box::new(move || {
+        for id in lister.list().expect("listing").ids {
+            let folder = lister.folder(id);
+            let starting = folder.join(LEASE).exists() && journal_count(&folder) == 0;
+            let kind = lister.recover(id).err().map(|error| error.kind());
+            record.borrow_mut().push((starting, kind));
+        }
+    })));
+    let created = store.create("a");
+    PROBE.set(None);
+    let journal = created?;
+    let seen = seen.take();
+    assert!(seen.iter().any(|&(starting, _)| starting), "{seen:?}");
+    for (_, kind) in &seen {
+        assert!(
+            matches!(kind, Some(ErrorKind::WouldBlock | ErrorKind::NotFound)),
+            "{kind:?}"
+        );
+    }
+    assert_eq!(store.list()?.ids, [journal.id()]);
+    let id = journal.id();
+    drop(journal);
+    assert_eq!(text(&store, id), ("a".into(), 1));
+    assert_eq!(journals(&store, id), 1);
+    Ok(())
+}
+
+fn journal_count(folder: &Path) -> usize {
+    fs::read_dir(folder).map_or(0, |entries| {
+        entries
+            .flatten()
+            .filter(|entry| entry.file_name() != LEASE)
+            .count()
+    })
+}
+
+/// A store whose lock is gone, as after a restore that skipped it, still
+/// recovers its drafts, and recovery never creates the lock.
+#[test]
+fn recovery_without_the_root_lock_creates_nothing() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = store(&dir);
+    let id = store.create("a")?.id();
+    fs::remove_file(store.root.join(LOCK))?;
+    let before = tree(&store)?;
+    assert_eq!(store.list()?.ids, [id]);
+    assert_eq!(text(&store, id), ("a".into(), 1));
+    assert_eq!(tree(&store)?, before);
+    assert!(!store.root.join(LOCK).exists());
+    Ok(())
+}
+
+/// While `create` counts and starts a draft, it holds the lock alone and
+/// recovery is refused at once. Recoveries share it with each other.
+#[test]
+fn recovery_waits_for_a_start_but_not_for_another_recovery() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = store(&dir);
+    let id = store.create("a")?.id();
+    let lock = Lock::try_hold(File::open(store.root.join(LOCK))?)?;
+    let busy = store.recover(id).err().map(|error| error.kind());
+    assert_eq!(busy, Some(ErrorKind::WouldBlock));
+    drop(lock);
+    let other = Store::open(&store.root, 8)?.create("b")?.id();
+    let shared = Lock::try_share(File::open(store.root.join(LOCK))?)?;
+    let start = store.create("c").err().map(|error| error.kind());
+    assert_eq!(start, Some(ErrorKind::WouldBlock));
+    assert_eq!(text(&store, id), ("a".into(), 1));
+    assert_eq!(text(&store, other), ("b".into(), 1));
+    drop(shared);
     Ok(())
 }

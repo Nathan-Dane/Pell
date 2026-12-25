@@ -1118,8 +1118,14 @@ fn detached_append_cannot_advance_durable() -> io::Result<()> {
     assert_eq!(fs::read(&path)?, old);
     drop(journal);
     let recovered = text(&store, id);
-    assert_eq!(durable, recovered.1, "reported {result:?}, recovered {recovered:?}");
-    assert_eq!(result.expect_err("detached").kind(), ErrorKind::AlreadyExists);
+    assert_eq!(
+        durable, recovered.1,
+        "reported {result:?}, recovered {recovered:?}"
+    );
+    assert_eq!(
+        result.expect_err("detached").kind(),
+        ErrorKind::AlreadyExists
+    );
     Ok(())
 }
 

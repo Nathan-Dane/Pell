@@ -209,6 +209,38 @@ fn one_owner_at_a_time() -> io::Result<()> {
     Ok(())
 }
 
+/// A child process that is starting shares our open files. Keeping a second
+/// descriptor of the same open file stands in for it.
+#[test]
+fn dropping_an_owner_releases_the_draft_while_its_file_is_still_shared() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = store(&dir);
+    let busy = |id| store.recover(id).err().map(|error| error.kind());
+
+    let journal = store.create("a")?;
+    let id = journal.id();
+    let shared = journal._lease.0.try_clone()?;
+    drop(journal);
+    let held = store.recover(id)?;
+    assert_eq!(busy(id), Some(ErrorKind::WouldBlock));
+
+    let shared_too = held._lease.0.try_clone()?;
+    drop(held);
+    assert_eq!(text(&store, id), ("a".into(), 1));
+
+    // Admission to a new draft uses the same lock.
+    let admission = Lock::try_hold(private().open(store.root.join(LOCK))?)?;
+    let shared_lock = admission.0.try_clone()?;
+    assert_eq!(
+        store.create("b").err().expect("busy").kind(),
+        ErrorKind::WouldBlock
+    );
+    drop(admission);
+    store.create("b")?;
+    drop((shared, shared_too, shared_lock));
+    Ok(())
+}
+
 #[test]
 fn a_full_store_refuses_without_touching_other_drafts() -> io::Result<()> {
     let dir = tempfile::tempdir()?;

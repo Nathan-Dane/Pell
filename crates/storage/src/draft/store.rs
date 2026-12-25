@@ -88,16 +88,16 @@ impl Store {
         let id = DraftId(id);
         let folder = self.folder(id);
         {
-            // Other processes count the same folders. Closing the file unlocks
-            // it. A holder only counts and creates, so a busy lock is refused
-            // with `WouldBlock` rather than waited for.
+            // Other processes count the same folders. Leaving this block
+            // unlocks the file. A holder only counts and creates, so a busy
+            // lock is refused with `WouldBlock` rather than waited for.
             check_folder(&self.root)?;
             let lock = private()
                 .create(true)
                 .truncate(false)
                 .open(self.root.join(LOCK))?;
             check_file(&lock)?;
-            lock.try_lock()?;
+            let _lock = Lock::try_hold(lock)?;
             // Reads at most one entry past the quota, plus the lock.
             let mut drafts = 0;
             for entry in fs::read_dir(&self.root)? {
@@ -123,7 +123,7 @@ impl Store {
         check_folder(folder)?;
         let lease = private().create_new(true).open(folder.join(LEASE))?;
         check_file(&lease)?;
-        lease.try_lock()?;
+        let lease = Lock::try_hold(lease)?;
         sync_folder(&self.root)?;
         let mut journal = Journal {
             id,
@@ -146,7 +146,7 @@ impl Store {
         check_folder(&folder)?;
         let lease = private().open(folder.join(LEASE))?;
         check_file(&lease)?;
-        lease.try_lock()?;
+        let lease = Lock::try_hold(lease)?;
 
         let mut starts = Vec::new();
         for (index, entry) in fs::read_dir(&folder)?.enumerate() {
@@ -194,6 +194,28 @@ impl Store {
     }
 }
 
+/// A lock on a whole file, held without waiting and released when dropped.
+///
+/// The lock belongs to the open file, which a child process shares while it
+/// starts. Closing our descriptor would leave the lock with the child until it
+/// finishes starting, so dropping unlocks first.
+struct Lock(File);
+
+impl Lock {
+    /// `WouldBlock` means someone else holds it.
+    fn try_hold(file: File) -> io::Result<Self> {
+        file.try_lock()?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        // Closing the file releases it too, once no other process shares it.
+        let _ = self.0.unlock();
+    }
+}
+
 /// Holds the draft until dropped. The files stay as they were.
 pub struct Recovery {
     /// An error means no checkpoint could be verified.
@@ -204,14 +226,14 @@ pub struct Recovery {
     /// A later journal could not be read, so nothing is known about what it
     /// holds. It may have later edits. Keep the draft while this is set.
     pub newer_unreadable: Option<ErrorKind>,
-    _lease: File,
+    _lease: Lock,
 }
 
 /// The only writer of one draft. Dropping it keeps the draft for recovery.
 pub struct Journal {
     id: DraftId,
     folder: PathBuf,
-    _lease: File,
+    _lease: Lock,
     /// Last sequence used, including by failed attempts. Never reused.
     sequence: u64,
     durable: u64,

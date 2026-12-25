@@ -126,7 +126,7 @@ fn only_the_final_registered_extension_gives_delimited_text_a_table() -> io::Res
                     panic!("{name}: expected editable text")
                 };
                 let shown = p.shown().expect("display");
-                let plain = matches!(name, "notes.txt" | "NOTES.TXT");
+                let plain = name.to_ascii_lowercase().ends_with(".txt");
                 assert_eq!(shown.recognized, plain.then_some(FORMATS[0]), "{name}");
                 assert_ne!(shown.recognized, Some(adapter), "{name}");
                 assert_eq!(shown.display, Display::Text, "{name}");

@@ -91,16 +91,26 @@ fn matches_a_needle_spanning_three_chunks() -> Check {
 
 #[test]
 fn matches_multibyte_scalars_over_a_seam() -> Check {
-    let text = "界".repeat(4000);
-    let doc = Document::new(&text);
-    let stream = matches(doc.content(), "界界")?;
-    assert_eq!(stream, oracle(&text, "界界"));
-    for seam in seams(doc.content())? {
-        assert!(text.is_char_boundary(seam));
-        let from = seam - seam % 6;
-        let found = next(doc.content(), "界界", from, false, || false)?;
-        assert_eq!(found.map(|f| f.range), Some(from..from + 6));
+    // Shifting the start by whole ASCII bytes moves where two-scalar matches
+    // fall relative to the seams, so some fixture must straddle one.
+    let mut straddled = 0;
+    for shift in 0..6 {
+        let text = format!("{}{}", "a".repeat(shift), "界".repeat(4000));
+        let doc = Document::new(&text);
+        let stream = matches(doc.content(), "界界")?;
+        assert_eq!(stream, oracle(&text, "界界"));
+        for seam in seams(doc.content())? {
+            assert!(text.is_char_boundary(seam));
+            if let Some(hit) = stream.iter().find(|r| r.start < seam && seam < r.end) {
+                straddled += 1;
+                let found = next(doc.content(), "界界", hit.start, false, || false)?;
+                assert_eq!(found.map(|f| f.range), Some(hit.clone()));
+                let found = previous(doc.content(), "界界", hit.end, false, || false)?;
+                assert_eq!(found.map(|f| f.range), Some(hit.clone()));
+            }
+        }
     }
+    assert!(straddled > 0, "no match straddled a seam");
     Ok(())
 }
 
@@ -204,10 +214,9 @@ fn empty_needle_and_empty_text_match_nothing() -> Check {
 #[test]
 fn overlap_follows_one_forward_stream_for_all_next_and_previous() -> Check {
     let doc = Document::new("aaaa");
-    let rev = doc.revision();
     assert_eq!(matches(doc.content(), "aa")?, [0..2, 2..4]);
     let doc = Document::new("aaa");
-    let text = doc.content();
+    let (text, rev) = (doc.content(), doc.revision());
     assert_eq!(matches(text, "aa")?, one(0, 2));
     assert_eq!(
         previous(text, "aa", 3, false, || false)?,
@@ -353,11 +362,97 @@ fn cancellation_polls_within_chunks_and_returns_no_partial_result() -> Check {
             polls == trip
         };
         assert_eq!(previous(t, "bb", 4, true, cancel), Err(Error::Cancelled));
+        assert_eq!(polls, trip);
     }
     assert_eq!(
         all(Document::new("").content(), "a", 1, || true),
         Err(Error::Cancelled)
     );
+    Ok(())
+}
+
+/// Run `search` with a callback that cancels on poll `trip`, returning the
+/// result and the number of polls made.
+fn cancel_on<T>(trip: usize, search: impl FnOnce(&mut dyn FnMut() -> bool) -> T) -> (T, usize) {
+    let mut polls = 0;
+    let mut cancel = || {
+        polls += 1;
+        polls == trip
+    };
+    let result = search(&mut cancel);
+    (result, polls)
+}
+
+/// Polls made by a complete, uncancelled search.
+fn full_polls(text: &TextSnapshot, needle: &str) -> Result<usize, Error> {
+    let mut polls = 0;
+    all(text, needle, usize::MAX, || {
+        polls += 1;
+        false
+    })?;
+    Ok(polls)
+}
+
+/// Each case cancels at a poll that only exists if the named work is counted.
+/// `lower` is the polls guaranteed without it, so `trip > lower` proves the
+/// poll came from the work under test and the full run must exceed `trip`.
+fn assert_cancels_beyond(text: &TextSnapshot, needle: &str, lower: usize) -> Check {
+    let full = full_polls(text, needle)?;
+    assert!(full > lower + 1, "{full} polls, expected more than {lower}");
+    let trip = lower + 1;
+    for wrap in [false, true] {
+        let (result, polls) = cancel_on(trip, |c| all(text, needle, usize::MAX, c));
+        assert_eq!(result, Err(Error::Cancelled));
+        assert_eq!(polls, trip);
+        let (result, polls) = cancel_on(trip, |c| next(text, needle, 0, wrap, c));
+        assert_eq!(result, Err(Error::Cancelled));
+        assert_eq!(polls, trip);
+        let (result, polls) = cancel_on(trip, |c| previous(text, needle, 0, wrap, c));
+        assert_eq!(result, Err(Error::Cancelled));
+        assert_eq!(polls, trip);
+    }
+    Ok(())
+}
+
+const LONG: usize = 100_000;
+
+#[test]
+fn cancellation_reaches_prefix_preparation_of_a_long_needle() -> Check {
+    // No text byte matches, so scanning needs LONG units and no fallbacks.
+    // Preparing a^LONG consumes LONG more units without any fallback.
+    let needle = "a".repeat(LONG);
+    let doc = Document::new(&"x".repeat(LONG));
+    let scan_only = 1 + LONG / POLL_BYTES;
+    assert_cancels_beyond(doc.content(), &needle, scan_only)
+}
+
+#[test]
+fn cancellation_reaches_fallback_chains_during_preparation() -> Check {
+    // Preparing a^LONG b consumes LONG bytes, then one chain of LONG fallback
+    // steps when b meets a^LONG. Scanning the text needs LONG + 1 units.
+    let needle = format!("{}b", "a".repeat(LONG));
+    let doc = Document::new(&"x".repeat(LONG + 1));
+    let without_fallbacks = 1 + (2 * LONG + 2) / POLL_BYTES;
+    assert_cancels_beyond(doc.content(), &needle, without_fallbacks)
+}
+
+#[test]
+fn cancellation_reaches_deep_fallback_chains_while_scanning() -> Check {
+    // Scanning a^LONG c against a^LONG b climbs LONG states, then falls back
+    // LONG steps at c. Preparation costs about 2 * LONG units either way.
+    let needle = format!("{}b", "a".repeat(LONG));
+    let doc = Document::new(&format!("{}c", "a".repeat(LONG)));
+    let without_fallbacks = 1 + (3 * LONG + 3) / POLL_BYTES;
+    assert_cancels_beyond(doc.content(), &needle, without_fallbacks)
+}
+
+#[test]
+fn long_prefix_search_still_matches_canonically() -> Check {
+    let needle = format!("{}b", "a".repeat(5000));
+    let text = format!("{}c{}b{needle}", "a".repeat(5000), "a".repeat(4999));
+    let doc = Document::new(&text);
+    assert_eq!(matches(doc.content(), &needle)?, oracle(&text, &needle));
+    assert_eq!(matches(doc.content(), &needle)?.len(), 1);
     Ok(())
 }
 

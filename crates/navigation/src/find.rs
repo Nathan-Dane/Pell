@@ -7,15 +7,20 @@
 //! equivalence. An empty needle matches nothing. A valid UTF-8 needle can only
 //! match on scalar boundaries of valid UTF-8, so every range is scalar-aligned.
 //!
-//! Each call does one linear pass over borrowed chunks and polls `cancelled`
-//! at least every [`POLL_BYTES`] bytes scanned. A cancelled call returns no
+//! Each call does one linear pass over borrowed chunks. Work is counted in
+//! units: one needle byte consumed while preparing the failure table, one text
+//! byte consumed while scanning, or one fallback step in either phase. The call
+//! polls `cancelled` before starting the unit that would exceed [`POLL_BYTES`]
+//! units since the last poll, so a long needle with deep repeated prefixes
+//! cannot delay cancellation beyond that bound. A cancelled call returns no
 //! partial result. Scheduling, query identity and session checks belong to the
 //! caller, which compares the returned revision with its current snapshot.
 
 use pell_document::{Rejection, Revision, TextSnapshot};
 use std::ops::{ControlFlow, Range};
 
-/// Longest run of bytes scanned between polls of the cancellation callback.
+/// Most work units (see the module docs) between polls of the cancellation
+/// callback. The name is historical: one unit is usually one byte.
 pub const POLL_BYTES: usize = 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -157,33 +162,24 @@ fn scan(
     if needle.len() > text.len_bytes() {
         return Ok(());
     }
-    let fail = failure_table(needle);
-    let (mut state, mut at, mut budget) = (0, 0, POLL_BYTES);
+    let mut budget = Budget(POLL_BYTES);
+    let fail = failure_table(needle, &mut budget, &mut cancelled)?;
+    let (mut state, mut at) = (0, 0);
     for chunk in text.chunks(0..text.len_bytes())? {
-        let mut rest = chunk.as_bytes();
-        while !rest.is_empty() {
-            if budget == 0 {
-                if cancelled() {
-                    return Err(Error::Cancelled);
-                }
-                budget = POLL_BYTES;
+        for &byte in chunk.as_bytes() {
+            budget.spend(&mut cancelled)?;
+            while state > 0 && needle[state] != byte {
+                budget.spend(&mut cancelled)?;
+                state = fail[state - 1];
             }
-            let (run, tail) = rest.split_at(rest.len().min(budget));
-            budget -= run.len();
-            rest = tail;
-            for &byte in run {
-                while state > 0 && needle[state] != byte {
-                    state = fail[state - 1];
-                }
-                if needle[state] == byte {
-                    state += 1;
-                }
-                at += 1;
-                if state == needle.len() {
-                    state = 0;
-                    if found(at - needle.len()..at).is_break() {
-                        return Ok(());
-                    }
+            if needle[state] == byte {
+                state += 1;
+            }
+            at += 1;
+            if state == needle.len() {
+                state = 0;
+                if found(at - needle.len()..at).is_break() {
+                    return Ok(());
                 }
             }
         }
@@ -191,18 +187,43 @@ fn scan(
     Ok(())
 }
 
-/// For each prefix, the length of its longest proper border.
-fn failure_table(needle: &[u8]) -> Vec<usize> {
-    let mut fail = vec![0; needle.len()];
+/// Work units left before the next poll of the cancellation callback.
+struct Budget(usize);
+
+impl Budget {
+    fn spend(&mut self, cancelled: &mut impl FnMut() -> bool) -> Result<(), Error> {
+        if self.0 == 0 {
+            if cancelled() {
+                return Err(Error::Cancelled);
+            }
+            self.0 = POLL_BYTES;
+        }
+        self.0 -= 1;
+        Ok(())
+    }
+}
+
+/// For each prefix, the length of its longest proper border. Entries are
+/// pushed as they are computed, so memory is touched only as far as the work
+/// has progressed.
+fn failure_table(
+    needle: &[u8],
+    budget: &mut Budget,
+    cancelled: &mut impl FnMut() -> bool,
+) -> Result<Vec<usize>, Error> {
+    let mut fail = Vec::with_capacity(needle.len());
+    fail.push(0);
     let mut border = 0;
-    for (i, &byte) in needle.iter().enumerate().skip(1) {
+    for &byte in &needle[1..] {
+        budget.spend(cancelled)?;
         while border > 0 && needle[border] != byte {
+            budget.spend(cancelled)?;
             border = fail[border - 1];
         }
         if needle[border] == byte {
             border += 1;
         }
-        fail[i] = border;
+        fail.push(border);
     }
-    fail
+    Ok(fail)
 }

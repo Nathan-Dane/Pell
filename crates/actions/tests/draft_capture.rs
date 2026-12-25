@@ -90,9 +90,8 @@ mod support;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod stored {
     use super::support::{BOM, assert_recovers, edit, folder, peek, scratch, text, type_at_end};
-    use pell_actions::draft::{Protection, Worker};
+    use pell_actions::draft::{DraftStore, Protection, Worker};
     use pell_actions::{Edit, Session};
-    use pell_storage::draft::store::Store;
     use std::fs;
     use std::io::ErrorKind;
     use std::os::unix::fs::PermissionsExt;
@@ -101,13 +100,13 @@ mod stored {
     use std::time::{Duration, Instant};
 
     /// Serve everything queued, then read the replies.
-    fn settle(session: &mut Session, worker: &mut Worker, store: &Store) -> Protection {
+    fn settle(session: &mut Session, worker: &mut Worker, store: &DraftStore) -> Protection {
         while worker.serve_next(store) {}
         session.refresh_protection().expect("recording")
     }
 
     /// The draft holds the session's text, with the BOM, at its durable sequence.
-    fn assert_live(dir: &Path, session: &mut Session, worker: &mut Worker, store: &Store) {
+    fn assert_live(dir: &Path, session: &mut Session, worker: &mut Worker, store: &DraftStore) {
         let protection = settle(session, worker, store);
         assert_eq!(protection.lag, 0);
         assert_eq!(protection.failure, None);
@@ -176,7 +175,7 @@ mod stored {
             .and_then(|protection| protection.durable)
             .expect("durable");
         drop((session, worker));
-        assert_recovers(&store, draft, durable, "\u{feff}ø€𝄞");
+        assert_recovers(dir.path(), draft, durable, "\u{feff}ø€𝄞");
     }
 
     #[test]
@@ -277,7 +276,7 @@ mod stored {
 
     #[test]
     fn a_reply_after_close_is_dropped_and_the_draft_stays() {
-        let (_dir, store) = scratch();
+        let (dir, store) = scratch();
         let mut session = Session::bounded("x".into(), 16).expect("bounded");
         let mut worker = session.protect(BOM).expect("protected");
         type_at_end(&mut session, "y");
@@ -288,21 +287,25 @@ mod stored {
         );
         let draft = worker.draft().expect("draft");
         drop(worker);
-        assert_recovers(&store, draft, 1, "\u{feff}xy");
+        assert_recovers(dir.path(), draft, 1, "\u{feff}xy");
     }
 
     #[test]
     fn a_worker_thread_catches_up_without_another_edit() {
-        let (_dir, store) = scratch();
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let root = dir.path().join("drafts");
         let mut session = Session::bounded(String::new(), 4096).expect("bounded");
         let mut worker = session.protect(BOM).expect("protected");
+        type_at_end(&mut session, "ø");
+        assert!(!root.exists(), "input needs no open store");
         let (worker, sequence, expected) = thread::scope(|scope| {
-            let store = &store;
+            let mut session = session;
             let writer = scope.spawn(move || {
-                worker.run(store);
+                let store = DraftStore::open(&root, 4).expect("store");
+                worker.run(&store);
                 worker
             });
-            for index in 0..300 {
+            for index in 1..300 {
                 if index % 7 == 6 {
                     edit(&mut session, Edit::Undo);
                 } else {
@@ -326,6 +329,6 @@ mod stored {
         });
         let draft = worker.draft().expect("draft");
         drop(worker);
-        assert_recovers(&store, draft, sequence, &format!("{BOM}{expected}"));
+        assert_recovers(dir.path(), draft, sequence, &format!("{BOM}{expected}"));
     }
 }

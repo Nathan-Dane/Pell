@@ -96,11 +96,11 @@ fn after_a_failed_edit_the_journal_takes_nothing_until_a_checkpoint() {
         .prefix("pell-capture-unit-")
         .tempdir()
         .expect("temporary directory");
-    let store = Store::open(&dir.path().join("drafts"), 1).expect("store");
+    let store = DraftStore::open(&dir.path().join("drafts"), 1).expect("store");
     let (capture, mut worker) = start(Some(16), BOM, Revision(0)).expect("bounded");
     let journal = worker
         .journal
-        .insert(store.create("\u{feff}a").expect("draft"));
+        .insert(store.0.create("\u{feff}a").expect("draft"));
     let draft = journal.id();
 
     let mut edit = |revision, range, added: &str| {

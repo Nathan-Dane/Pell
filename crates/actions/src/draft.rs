@@ -19,10 +19,10 @@
 use crate::resources::{OwnedDocument, SavedText};
 use crate::{Delta, EDITABLE_LIMIT};
 use pell_document::Revision;
-use pell_storage::draft::DraftId;
 use pell_storage::draft::store::{Journal, Store};
 use std::io::{self, ErrorKind};
 use std::ops::Range;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
 
@@ -270,6 +270,29 @@ impl Capture {
     }
 }
 
+/// Access to a private draft directory for capture workers.
+pub struct DraftStore(Store);
+
+impl DraftStore {
+    /// Open or create a private directory at an absolute path whose parent
+    /// exists. The store refuses new drafts once `max_drafts` is reached.
+    /// Open it off the input thread. Only Linux and macOS support opening it.
+    pub fn open(root: &Path, max_drafts: usize) -> io::Result<Self> {
+        Store::open(root, max_drafts).map(Self)
+    }
+}
+
+/// The stable identity of a draft, independent of its checkpoint sequence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DraftIdentity([u8; 16]);
+
+impl DraftIdentity {
+    /// Stable identifier bytes for matching the draft during recovery.
+    pub fn as_bytes(&self) -> &[u8; 16] {
+        &self.0
+    }
+}
+
 /// The writing side of one session's draft. It owns the draft's only journal.
 pub struct Worker {
     prefix: &'static str,
@@ -279,12 +302,11 @@ pub struct Worker {
 }
 
 impl Worker {
-    /// Write one queued change if there is one, without waiting. Returns
-    /// false when nothing was queued.
-    pub fn serve_next(&mut self, store: &Store) -> bool {
+    /// Write one queued change. Returns false immediately if none is queued.
+    pub fn serve_next(&mut self, store: &DraftStore) -> bool {
         match self.queue.try_recv() {
             Ok(message) => {
-                self.serve(store, message);
+                self.serve(&store.0, message);
                 true
             }
             Err(TryRecvError::Empty | TryRecvError::Disconnected) => false,
@@ -292,15 +314,17 @@ impl Worker {
     }
 
     /// Write changes as they arrive until the session stops recording.
-    pub fn run(&mut self, store: &Store) {
+    pub fn run(&mut self, store: &DraftStore) {
         while let Ok(message) = self.queue.recv() {
-            self.serve(store, message);
+            self.serve(&store.0, message);
         }
     }
 
     /// The draft, once a checkpoint has created it.
-    pub fn draft(&self) -> Option<DraftId> {
-        self.journal.as_ref().map(Journal::id)
+    pub fn draft(&self) -> Option<DraftIdentity> {
+        self.journal
+            .as_ref()
+            .map(|journal| DraftIdentity(journal.id().0))
     }
 
     fn serve(&mut self, store: &Store, message: Message) {

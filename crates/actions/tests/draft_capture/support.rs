@@ -1,6 +1,7 @@
 //! Fixtures shared by the draft capture tests. Every store lives in a fresh
 //! temporary folder, so no test touches a person's drafts.
 
+use pell_actions::draft::{DraftIdentity, DraftStore};
 use pell_actions::{Edit, EditOutcome, Session};
 use pell_storage::draft::store::Store;
 use pell_storage::draft::{DraftId, Prefix, recover};
@@ -35,23 +36,23 @@ pub fn type_at_end(session: &mut Session, value: &str) -> EditOutcome {
 }
 
 /// A fresh, exclusive temporary folder with a store below it.
-pub fn scratch() -> (tempfile::TempDir, Store) {
+pub fn scratch() -> (tempfile::TempDir, DraftStore) {
     let dir = tempfile::Builder::new()
         .prefix("pell-capture-")
         .tempdir()
         .expect("temporary directory");
-    let store = Store::open(&dir.path().join("drafts"), 4).expect("store");
+    let store = DraftStore::open(&dir.path().join("drafts"), 4).expect("store");
     (dir, store)
 }
 
-pub fn folder(dir: &Path, draft: DraftId) -> PathBuf {
+pub fn folder(dir: &Path, draft: DraftIdentity) -> PathBuf {
     dir.join("drafts")
-        .join(format!("{:032x}", u128::from_be_bytes(draft.0)))
+        .join(format!("{:032x}", u128::from_be_bytes(*draft.as_bytes())))
 }
 
 /// Read the newest journal without taking the lease, so a live draft can be
 /// checked at each durable sequence.
-pub fn peek(dir: &Path, draft: DraftId) -> Prefix {
+pub fn peek(dir: &Path, draft: DraftIdentity) -> Prefix {
     let folder = folder(dir, draft);
     let start = fs::read_dir(&folder)
         .expect("draft folder")
@@ -62,12 +63,15 @@ pub fn peek(dir: &Path, draft: DraftId) -> Prefix {
         .max()
         .expect("a journal");
     let bytes = fs::read(folder.join(format!("{start:016x}.draft"))).expect("journal bytes");
-    recover(&bytes, draft, start, 8192).expect("verified prefix")
+    recover(&bytes, DraftId(*draft.as_bytes()), start, 8192).expect("verified prefix")
 }
 
 /// Under a fresh lease, the draft holds exactly `expected` at `sequence`.
-pub fn assert_recovers(store: &Store, draft: DraftId, sequence: u64, expected: &str) {
-    let recovery = store.recover(draft).expect("fresh lease");
+pub fn assert_recovers(dir: &Path, draft: DraftIdentity, sequence: u64, expected: &str) {
+    let store = Store::open(&dir.join("drafts"), 4).expect("recovery store");
+    let recovery = store
+        .recover(DraftId(*draft.as_bytes()))
+        .expect("fresh lease");
     let prefix = recovery.prefix.expect("verified checkpoint");
     assert_eq!(prefix.stopped, None);
     assert_eq!(prefix.sequence, sequence);

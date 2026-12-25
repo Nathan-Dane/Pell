@@ -154,8 +154,9 @@ impl Session {
 
     /// Record every later effective edit for draft recovery, with `prefix`
     /// (a BOM the editor keeps outside its text, or nothing) ahead of the text.
-    /// Nothing is written until the first effective edit. The host runs the
-    /// returned worker off the input path. Unbounded sessions stay unprotected.
+    /// The first effective edit queues the initial draft checkpoint. The host
+    /// runs the returned worker and opens its draft store off the input path.
+    /// Unbounded sessions stay unprotected.
     pub fn protect(&mut self, prefix: &'static str) -> Result<draft::Worker, draft::Unprotected> {
         if self.draft.is_some() {
             return Err(draft::Unprotected::Recording);

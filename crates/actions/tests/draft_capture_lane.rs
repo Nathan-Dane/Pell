@@ -13,9 +13,9 @@
 #[path = "draft_capture/support.rs"]
 mod support;
 
-use pell_actions::draft::Worker;
+use pell_actions::draft::{DraftStore, Worker};
 use pell_actions::{DocumentResources, Edit, Rejection, SavedText, Session};
-use pell_storage::draft::store::Store;
+use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -73,7 +73,7 @@ fn saves(holder: &Session, count: usize) -> Vec<SavedText> {
 }
 
 /// Retry and write until everything typed is durable.
-fn catch_up(session: &mut Session, worker: &mut Worker, store: &Store) {
+fn catch_up(session: &mut Session, worker: &mut Worker, store: &DraftStore) {
     eventually("protection catches up", || {
         session.refresh_protection();
         while worker.serve_next(store) {}
@@ -84,21 +84,21 @@ fn catch_up(session: &mut Session, worker: &mut Worker, store: &Store) {
 }
 
 /// After the session and worker are gone, a fresh lease recovers `expected`.
-fn assert_kept(mut session: Session, worker: Worker, store: &Store, expected: &str) {
+fn assert_kept(mut session: Session, worker: Worker, dir: &Path, expected: &str) {
     let durable = session
         .refresh_protection()
         .and_then(|protection| protection.durable)
         .expect("durable");
     let draft = worker.draft().expect("draft exists");
     drop((session, worker));
-    assert_recovers(store, draft, durable, &format!("{BOM}{expected}"));
+    assert_recovers(dir, draft, durable, &format!("{BOM}{expected}"));
 }
 
 #[test]
 fn save_takes_the_last_slot_beside_one_checkpoint() {
     let _turn = serial();
     let resources = DocumentResources::start().expect("resources");
-    let (_dir, store) = scratch();
+    let (dir, store) = scratch();
     let mut first = Session::bounded("a".into(), 64).expect("first");
     let mut second = Session::bounded("b".into(), 64).expect("second");
     let mut first_worker = first.protect(BOM).expect("protected");
@@ -134,8 +134,8 @@ fn save_takes_the_last_slot_beside_one_checkpoint() {
     drop(held);
     catch_up(&mut second, &mut second_worker, &store);
     first.refresh_protection();
-    assert_kept(first, first_worker, &store, "a1");
-    assert_kept(second, second_worker, &store, "b2");
+    assert_kept(first, first_worker, dir.path(), "a1");
+    assert_kept(second, second_worker, dir.path(), "b2");
     drop(open);
     resources.shutdown().expect("shutdown");
 }
@@ -175,7 +175,7 @@ fn busy_checkpoint_retries_after_saves_drain_without_another_edit() {
     });
     catch_up(&mut session, &mut worker, &store);
     assert_eq!(text(&session), "ø12€𝄞");
-    assert_kept(session, worker, &store, "ø12€𝄞");
+    assert_kept(session, worker, dir.path(), "ø12€𝄞");
     drop(open);
     resources.shutdown().expect("shutdown");
 }
@@ -184,7 +184,7 @@ fn busy_checkpoint_retries_after_saves_drain_without_another_edit() {
 fn two_sessions_take_turns_for_one_checkpoint_at_full_admission() {
     let _turn = serial();
     let resources = DocumentResources::start().expect("resources");
-    let (_dir, store) = scratch();
+    let (dir, store) = scratch();
     let mut left = Session::bounded("a".into(), 64).expect("left");
     let mut right = Session::bounded("b".into(), 64).expect("right");
     let mut left_worker = left.protect(BOM).expect("protected");
@@ -222,8 +222,8 @@ fn two_sessions_take_turns_for_one_checkpoint_at_full_admission() {
         caught_up
     });
     assert!(turns.contains(&"right"), "right was not starved: {turns:?}");
-    assert_kept(left, left_worker, &store, "a13");
-    assert_kept(right, right_worker, &store, "b24");
+    assert_kept(left, left_worker, dir.path(), "a13");
+    assert_kept(right, right_worker, dir.path(), "b24");
     drop(open);
     resources.shutdown().expect("shutdown");
 }
@@ -232,7 +232,7 @@ fn two_sessions_take_turns_for_one_checkpoint_at_full_admission() {
 fn save_and_edit_retiring_redo_work_beside_one_live_checkpoint() {
     let _turn = serial();
     let resources = DocumentResources::start().expect("resources");
-    let (_dir, store) = scratch();
+    let (dir, store) = scratch();
     let mut writer = Session::bounded("x".into(), 64).expect("writer");
     let mut other = Session::bounded("y".into(), 64).expect("other");
     let mut writer_worker = writer.protect(BOM).expect("protected");
@@ -267,8 +267,8 @@ fn save_and_edit_retiring_redo_work_beside_one_live_checkpoint() {
     assert!(other_worker.serve_next(&store));
     catch_up(&mut writer, &mut writer_worker, &store);
     other.refresh_protection();
-    assert_kept(writer, writer_worker, &store, "xac");
-    assert_kept(other, other_worker, &store, "y1");
+    assert_kept(writer, writer_worker, dir.path(), "xac");
+    assert_kept(other, other_worker, dir.path(), "y1");
     drop(open);
     resources.shutdown().expect("shutdown");
 }
@@ -277,7 +277,7 @@ fn save_and_edit_retiring_redo_work_beside_one_live_checkpoint() {
 fn a_closed_worker_returns_its_checkpoint_slot() {
     let _turn = serial();
     let resources = DocumentResources::start().expect("resources");
-    let (_dir, store) = scratch();
+    let (dir, store) = scratch();
     let mut closed = Session::bounded("ø".into(), 64).expect("session");
     let mut waiting = Session::bounded("w".into(), 64).expect("session");
     let closed_worker = closed.protect(BOM).expect("protected");
@@ -294,7 +294,7 @@ fn a_closed_worker_returns_its_checkpoint_slot() {
     catch_up(&mut waiting, &mut waiting_worker, &store);
     type_at_end(&mut closed, "3");
     assert_eq!(closed.refresh_protection().map(|p| p.durable), Some(None));
-    assert_kept(waiting, waiting_worker, &store, "w2");
+    assert_kept(waiting, waiting_worker, dir.path(), "w2");
     drop((open, closed));
     resources.shutdown().expect("shutdown");
 }

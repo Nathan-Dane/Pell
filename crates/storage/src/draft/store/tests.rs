@@ -885,9 +885,6 @@ fn unexpected_contents_or_a_replaced_file_refuse_before_any_removal() -> io::Res
             fs::rename(folder.join(LEASE), folder.join("old-lease"))?;
             fs::write(folder.join(LEASE), "")
         }),
-        ("lease with content", |folder| {
-            fs::write(folder.join(LEASE), "keep")
-        }),
     ];
     // Only Unix compares file identities.
     #[cfg(unix)]
@@ -900,6 +897,10 @@ fn unexpected_contents_or_a_replaced_file_refuse_before_any_removal() -> io::Res
             replace_file(&journal_path(folder, 1))
         }),
         ("replaced lease", |folder| replace_file(&folder.join(LEASE))),
+        // Windows blocks writes through another handle to the locked lease.
+        ("lease with content", |folder| {
+            fs::write(folder.join(LEASE), "keep")
+        }),
     ]);
     for (case, plant) in plants {
         let journal = with_stale(&store)?;

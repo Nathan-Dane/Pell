@@ -45,7 +45,7 @@ fn allowed(name: &str, adapters: &HashSet<String>) -> Option<&'static str> {
         "platform" => "windows-caption clipboard",
         "navigation" => "document",
         "storage" => "document file-metadata",
-        "actions" => "document storage",
+        "actions" => "document storage settings",
         "layout" => "settings",
         "ui" => "design platform views",
         "views" => "navigation actions format-core format-tabular",
@@ -434,6 +434,9 @@ fn session_and_composition_boundaries() {
     assert!(check_edge("mcp", "pell-actions").is_ok());
     assert!(check_edge("desktop", "pell-actions").is_ok());
     assert!(check_edge("actions", "pell-storage").is_ok());
+    assert!(check_edge("actions", "pell-settings").is_ok());
+    assert!(check_edge("settings", "pell-actions").is_err());
+    assert!(check_edge("storage", "pell-settings").is_err());
 }
 
 #[test]

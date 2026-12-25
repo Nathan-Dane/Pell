@@ -17,6 +17,7 @@ Read [AGENTS.md](../AGENTS.md) for workflow rules and
 | Undo, stale commands, corrupted chunks or retained memory | [Edits and history](#edits-and-history) |
 | Wrong counts, file size, encoding or Modified indicator | [Status and saved state](#status-and-saved-state) |
 | Save, conflict, picker, close or file permissions | [Save and close](#save-and-close) |
+| Settings read, change or reset refused | [Read and change settings](#read-and-change-settings) |
 | Rendering, hit testing, focus, captions or screen readers | [Native presentation](#native-presentation) |
 | New component, sample, dependency or CI failure | [Gallery and workspace](#gallery-and-workspace) |
 
@@ -481,6 +482,29 @@ missing originals and incomparable files with real files. Run
 `cargo test --locked -p pell-actions --features test-support --lib files` and
 `cargo test --locked -p pell-storage --lib save`.
 Use disposable paths and compare exact bytes on success and refusal.
+
+## Read and change settings
+
+1. Run [settings operations](../crates/actions/src/settings.rs) off the input
+   thread. Supply an absolute path in an existing folder. `read` calls
+   [probe_within](../crates/storage/src/save.rs) with the settings byte limit.
+   The probe reads at most one extra byte to detect growth. Only `NotFound`
+   selects the missing-file defaults.
+2. [SettingsDocument](../crates/settings/src/lib.rs) parses the TOML.
+   A known choice can still be read when rewriting would lose a comment,
+   an unknown key or value, or a newer schema. Both `change` and `reset`
+   respect that refusal.
+3. Actions validates the generated text before writing. Storage serializes
+   writes across windows in this process and checks the version before
+   replacing an existing file. Creation refuses
+   to overwrite a file that appeared after the read. Another process can
+   still write between the last check and the rename.
+
+Run the relevant check from the repository root.
+
+- `cargo test --locked -p pell-actions --test settings`
+- `cargo test --locked -p pell-storage --lib bounded_probe`
+- `cargo test --locked -p xtask session_and_composition_boundaries`
 
 ## Native presentation
 

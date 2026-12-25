@@ -1786,7 +1786,10 @@ fn discard_refuses_unverified_or_changed_contents_before_any_removal() -> io::Re
     // Journals recovery could not verify completely, newest or older. Each
     // case names the text recovery still returns.
     let append = |path: PathBuf, bytes: &[u8]| -> io::Result<()> {
-        fs::OpenOptions::new().append(true).open(path)?.write_all(bytes)
+        fs::OpenOptions::new()
+            .append(true)
+            .open(path)?
+            .write_all(bytes)
     };
     let id_of = |folder: &Path| {
         let name = folder.file_name().and_then(|name| name.to_str());
@@ -1864,7 +1867,9 @@ fn discard_refuses_unverified_or_changed_contents_before_any_removal() -> io::Re
         ),
         (
             "older unreadable",
-            Box::new(|folder| fs::hard_link(journal_path(folder, 1), folder.with_extension("second"))),
+            Box::new(|folder| {
+                fs::hard_link(journal_path(folder, 1), folder.with_extension("second"))
+            }),
             Some("b!"),
         ),
         (
@@ -1920,7 +1925,14 @@ fn a_journal_over_the_record_budget_is_recovered_but_never_discarded() -> io::Re
     assert_eq!(prefix.stopped, Some(Stop::Budget));
     assert_eq!((prefix.text.as_str(), prefix.sequence), ("", sequence - 1));
     drop(found);
-    assert_discard_refused(&store, id, other, |_| Ok(()), ErrorKind::InvalidData, "budget")?;
+    assert_discard_refused(
+        &store,
+        id,
+        other,
+        |_| Ok(()),
+        ErrorKind::InvalidData,
+        "budget",
+    )?;
     assert_eq!(text(&store, id), (String::new(), sequence - 1));
     Ok(())
 }

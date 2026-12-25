@@ -9,6 +9,7 @@ mod file_facts;
 pub mod files;
 pub mod find;
 pub(crate) mod gallery;
+mod goto;
 mod input;
 mod inspection;
 mod lines;

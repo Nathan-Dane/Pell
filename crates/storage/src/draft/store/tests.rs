@@ -601,8 +601,7 @@ fn a_store_without_room_or_with_a_busy_lock_refuses_at_once() -> io::Result<()> 
     assert!(drafts(&none).is_empty());
 
     let store = Store::open(&root, 8)?;
-    let lock = File::open(root.join(LOCK))?;
-    lock.lock()?;
+    let lock = Lock::try_hold(File::open(root.join(LOCK))?)?;
     assert_eq!(
         store.create("a").err().expect("busy").kind(),
         ErrorKind::WouldBlock

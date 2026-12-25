@@ -367,11 +367,12 @@ must still refer to the pane, selection and composition that created it.
    [the fold key](../crates/navigation/src/find/fold.rs). Ranges are always
    original bytes. [Views](../crates/views/src/presentation/find.rs) owns the
    query episode, its case and wrap options, and stale-result checks. Check the
-   engine with `cargo test --locked -p pell-navigation find` and the episode
-   with `cargo test --locked -p pell-views presentation::find`, plus
-   `--test find_acceptance` and `--test find_busy`. A toolchain with a new
-   Unicode version fails the version pin in the fold key until its exceptions
-   are checked again.
+   engine with `cargo test --locked -p pell-navigation --test find` and
+   `cargo test --locked -p pell-navigation --lib find::fold`, and the episode
+   with `cargo test --locked -p pell-views --lib presentation::find` and
+   `cargo test --locked -p pell-views --test find_acceptance --test find_busy`.
+   A toolchain with a new Unicode version fails the version pin in the fold
+   key until its exceptions are checked again.
 3. For paste or cut follow the [UI request](../crates/ui/src/editor/clipboard.rs),
    [portable checks](../crates/views/src/presentation/clipboard.rs) and
    [platform bridge](../crates/platform/clipboard/src/lib.rs). A late or

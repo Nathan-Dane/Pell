@@ -39,7 +39,7 @@
 //! Tests cover failed calls and interrupted steps, not a real power loss. A
 //! disk or file system that ignores a sync can still lose a durable edit.
 
-use super::{DraftId, FRAME_BYTES, Prefix, Stop, crc32, encode, recover, replay};
+use super::{DraftId, FRAME_BYTES, Prefix, Stop, encode, recover, replay};
 use crate::save;
 use pell_document::EDITABLE_LIMIT;
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
@@ -56,6 +56,9 @@ const SUFFIX_BYTES: usize = 256 * 1024;
 const JOURNAL_BYTES: usize = EDITABLE_LIMIT + FRAME_BYTES + SUFFIX_BYTES;
 /// Pell leaves at most two journals. Extra entries are not searched forever.
 const FOLDER_ENTRIES: usize = 16;
+/// `discard` holds every journal open with its bytes, so it refuses a draft
+/// with more than Pell leaves. Recovery still searches up to the entry bound.
+const DISCARD_JOURNALS: usize = 2;
 const LEASE: &str = "lease";
 const LOCK: &str = "lock";
 
@@ -240,18 +243,19 @@ impl Store {
                     content: Ok(prefix),
                     seen,
                 }) => {
-                    // Only a draft whose every journal is known can be
-                    // discarded. Older journals are checked by `discard`.
-                    let complete = newer_rejected.is_none() && newer_unreadable.is_none();
-                    let verified = seen.filter(|_| complete).map(|newest| Verified {
-                        older: starts[..index].to_vec(),
-                        newest: Some(newest),
-                    });
+                    // Only a draft whose every journal verifies completely can
+                    // be discarded, and only as the files and bytes read now.
+                    // Failing that never changes what recovery returns.
+                    let complete = newer_rejected.is_none()
+                        && newer_unreadable.is_none()
+                        && prefix.stopped.is_none();
+                    let verified = seen
+                        .filter(|_| complete)
+                        .and_then(|newest| verify_older(&folder, id, &starts[..index], newest));
                     return Ok(Recovery {
                         prefix: Ok(prefix),
                         newer_rejected,
                         newer_unreadable: newer_unreadable.map(|error| error.kind()),
-                        id,
                         folder,
                         verified,
                         _lease: lease,
@@ -272,15 +276,11 @@ impl Store {
             return Err(error);
         }
         // A folder without any journal holds no text, so it can be discarded.
-        let verified = starts.is_empty().then_some(Verified {
-            older: Vec::new(),
-            newest: None,
-        });
+        let verified = starts.is_empty().then_some(Verified(Vec::new()));
         Ok(Recovery {
             prefix: Err(newer_rejected.unwrap_or(Stop::Torn)),
             newer_rejected,
             newer_unreadable: None,
-            id,
             folder,
             verified,
             _lease: lease,
@@ -363,7 +363,8 @@ impl Drop for Lock {
 }
 
 /// Holds the draft until dropped or discarded. The files stay as they were
-/// unless `discard` removes them.
+/// unless `discard` removes them. While discard is allowed it also holds each
+/// journal open with its bytes, at most two and `DRAFT_BYTES` in all.
 pub struct Recovery {
     /// An error means no checkpoint could be verified. With `newer_rejected`
     /// unset it means the folder holds no journal at all, as an interrupted
@@ -375,20 +376,34 @@ pub struct Recovery {
     /// A later journal could not be read, so nothing is known about what it
     /// holds. It may have later edits. Keep the draft while this is set.
     pub newer_unreadable: Option<ErrorKind>,
-    id: DraftId,
     folder: PathBuf,
-    /// What `discard` may remove. Unset when a journal was not verified.
+    /// What `discard` may remove. Unset when it is not allowed.
     verified: Option<Verified>,
     _lease: Lock,
 }
 
-/// Every journal recovery found, once it verified the newest.
-struct Verified {
-    /// Read only by `discard`, which then verifies them too.
-    older: Vec<u64>,
-    /// The verified journal, held open with what it held. Unset only when the
-    /// folder had no journal at all.
-    newest: Option<Seen>,
+/// Every journal recovery found, oldest first, each held open with every byte
+/// it had and verified completely as this draft's. Empty only when the folder
+/// had no journal at all. Holds at most `DISCARD_JOURNALS`.
+struct Verified(Vec<Seen>);
+
+/// Read and verify each older journal completely, or give up on discard.
+fn verify_older(folder: &Path, id: DraftId, older: &[u64], newest: Seen) -> Option<Verified> {
+    if older.len() >= DISCARD_JOURNALS {
+        return None;
+    }
+    let mut journals = Vec::with_capacity(older.len() + 1);
+    for &start in older {
+        match read_journal(folder, id, start).ok()? {
+            Read {
+                content: Ok(Prefix { stopped: None, .. }),
+                seen: Some(seen),
+            } => journals.push(seen),
+            _ => return None,
+        }
+    }
+    journals.push(newest);
+    Some(Verified(journals))
 }
 
 impl Recovery {
@@ -397,21 +412,26 @@ impl Recovery {
     /// Nothing here discards a draft on its own, and nothing ever takes a
     /// lease for one that cannot be recovered.
     ///
-    /// Before changing anything this requires that every journal was verified
-    /// as this draft's, the newest one by recovery and the older ones now, and
-    /// that the newest still has the same file and bytes recovery read. The
-    /// folder must hold nothing else besides the lease. Otherwise it refuses,
-    /// every file stays and the draft can be recovered again:
+    /// Recovery binds discard to what it read: every journal in the folder,
+    /// held open with all of its bytes. It allows discard only when each of
+    /// them verified completely as this draft's, with no torn, damaged,
+    /// unknown or over-budget tail, or when the folder had no journal at all.
+    /// A draft with more journals than the two Pell leaves cannot be
+    /// discarded. None of this changes what recovery returns.
     ///
-    /// - `InvalidData`: recovery rejected a journal or could not read one, a
-    ///   journal is too large or another draft's, or the newest one changed
-    ///   since recovery read it.
-    /// - `DirectoryNotEmpty`: an entry that recovery did not verify, such as
+    /// Before any removal, and again just before each one, every journal must
+    /// still be the same file at its name with exactly the bytes recovery
+    /// read. The folder must hold nothing else besides the lease. Otherwise it
+    /// refuses, every file stays and the draft can be recovered again:
+    ///
+    /// - `InvalidData`: discard was not allowed when recovering, or a journal
+    ///   changed since.
+    /// - `DirectoryNotEmpty`: an entry that recovery did not read, such as
     ///   another file or a journal added since.
     /// - `AlreadyExists` or `NotFound`: a file was replaced, moved or removed.
-    /// - `Unsupported`: this system cannot tell a file from a replacement at
-    ///   its name, so nothing is removed.
-    /// - Any other error, such as an older journal that cannot be read now.
+    /// - `Unsupported`: a journal gained another name, or this system cannot
+    ///   tell a file from a replacement at its name, so nothing is removed.
+    /// - Any other error, such as a journal that cannot be read again.
     ///
     /// Older journals go first and their removal is synced, so a power loss
     /// never leaves an older journal without the newest one. The lease is held
@@ -426,33 +446,17 @@ impl Recovery {
         if cfg!(not(unix)) {
             return Err(ErrorKind::Unsupported.into());
         }
-        let verified = self.verified.ok_or(ErrorKind::InvalidData)?;
+        let Verified(journals) = self.verified.ok_or(ErrorKind::InvalidData)?;
         let lease = &self._lease.0;
-        // Each journal stays open until removed, so a replacement is noticed.
-        // There are fewer than `FOLDER_ENTRIES`.
-        let mut older = Vec::with_capacity(verified.older.len());
-        for start in verified.older {
-            match read_journal(&self.folder, self.id, start)? {
-                Read {
-                    content: Ok(_),
-                    seen: Some(seen),
-                } => older.push(seen.journal),
-                _ => return Err(ErrorKind::InvalidData.into()),
-            }
+        for seen in &journals {
+            check_unchanged(&self.folder, seen)?;
         }
-        if let Some(newest) = &verified.newest {
-            check_unchanged(&self.folder, newest)?;
-        }
-        let held: Vec<_> = older
-            .iter()
-            .chain(verified.newest.as_ref().map(|newest| &newest.journal))
-            .collect();
+        let held: Vec<_> = journals.iter().map(|seen| &seen.journal).collect();
         check_only(&self.folder, lease, &held)?;
 
-        remove_journals(&self.folder, older)?;
-        if let Some(newest) = verified.newest {
-            check_unchanged(&self.folder, &newest)?;
-            remove_journals(&self.folder, [newest.journal])?;
+        for seen in journals {
+            check_unchanged(&self.folder, &seen)?;
+            remove_journals(&self.folder, [seen.journal])?;
         }
         remove_lease_and_folder(&self.folder, lease)
     }
@@ -710,11 +714,11 @@ struct Read {
     seen: Option<Seen>,
 }
 
-/// A journal held open with a checksum of every byte it had when read.
+/// A journal held open with every byte it had when read. A checksum would
+/// not show that the bytes are the same.
 struct Seen {
     journal: Owned,
-    bytes: usize,
-    checksum: u32,
+    bytes: Vec<u8>,
 }
 
 /// The outer error is a failed read, which says nothing about the content.
@@ -738,8 +742,7 @@ fn read_journal(folder: &Path, id: DraftId, start: u64) -> io::Result<Read> {
         prefix
     });
     let seen = (!oversized).then(|| Seen {
-        bytes: bytes.len(),
-        checksum: crc32(&bytes),
+        bytes,
         journal: Owned { start, file },
     });
     Ok(Read { content, seen })
@@ -755,12 +758,13 @@ fn read_bounded(mut file: &File) -> io::Result<Vec<u8>> {
 }
 
 /// Refuse unless the journal's name still leads to the file that was read,
-/// and that file still has the same bytes.
+/// that file passes the checks it passed then, and it has exactly the same
+/// bytes.
 fn check_unchanged(folder: &Path, seen: &Seen) -> io::Result<()> {
     let journal = &seen.journal;
     check_named(&journal.file, &journal_path(folder, journal.start))?;
-    let bytes = read_bounded(&journal.file)?;
-    if bytes.len() != seen.bytes || crc32(&bytes) != seen.checksum {
+    check_file(&journal.file)?;
+    if read_bounded(&journal.file)? != seen.bytes {
         return Err(ErrorKind::InvalidData.into());
     }
     Ok(())

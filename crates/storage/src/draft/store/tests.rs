@@ -1561,7 +1561,8 @@ fn dropped_with_stale(store: &Store) -> io::Result<DraftId> {
 }
 
 /// Each kind of draft recovery verifies completely is discarded with every
-/// file, and only it. Room returns to the store.
+/// file, and only it: two journals, one, one with edits and a lease alone.
+/// Room returns to the store.
 #[test]
 fn discarding_a_verified_draft_removes_it_and_nothing_else() -> io::Result<()> {
     let dir = tempfile::tempdir()?;
@@ -1569,12 +1570,11 @@ fn discarding_a_verified_draft_removes_it_and_nothing_else() -> io::Result<()> {
     let other = store.create("other")?.id();
     let stale = dropped_with_stale(&store)?;
     let single = store.create("single")?.id();
-    // A crash during an append leaves a verified prefix and a torn tail.
-    let torn = store.create("torn")?.id();
-    fs::OpenOptions::new()
-        .append(true)
-        .open(journal_path(&store.folder(torn), 1))?
-        .write_all(b"PD0")?;
+    let mut journal = store.create("edit")?;
+    journal.append(4..4, "ed")?;
+    journal.sync()?;
+    let edited = journal.id();
+    drop(journal);
     // An interrupted start or discard can leave a lease without a journal.
     let lease_only = store.create("lease")?.id();
     fs::remove_file(journal_path(&store.folder(lease_only), 1))?;
@@ -1583,7 +1583,7 @@ fn discarding_a_verified_draft_removes_it_and_nothing_else() -> io::Result<()> {
         Some(ErrorKind::QuotaExceeded)
     );
 
-    for id in [stale, single, torn, lease_only] {
+    for id in [stale, single, edited, lease_only] {
         let found = store.recover(id)?;
         if cfg!(not(unix)) {
             let error = found.discard().expect_err("identity unsupported");
@@ -1668,19 +1668,19 @@ fn flip(path: &Path, offset: usize) -> io::Result<()> {
         .write_all(&bytes)
 }
 
-/// Files that change after recovery, or that recovery or discard cannot
-/// verify, refuse before anything is removed. The verified text can still be
-/// recovered afterwards, so refusing never costs the good prefix.
+/// Files that change after recovery, or journals that recovery could not
+/// verify completely, refuse before anything is removed. The verified text
+/// can still be recovered afterwards, so refusing never costs the good prefix.
 #[cfg(unix)]
 #[test]
 fn discard_refuses_unverified_or_changed_contents_before_any_removal() -> io::Result<()> {
     let dir = tempfile::tempdir()?;
-    let store = Store::open(&dir.path().join("drafts"), 32)?;
+    let store = Store::open(&dir.path().join("drafts"), 64)?;
     let other = store.create("other")?.id();
     let newest = |folder: &Path| journal_path(folder, 2);
     let older = |folder: &Path| journal_path(folder, 1);
     type Plant = Box<dyn Fn(&Path) -> io::Result<()>>;
-    let after_recovery: [(&str, Plant, ErrorKind); 13] = [
+    let after_recovery: [(&str, Plant, ErrorKind); 15] = [
         (
             "extra file",
             Box::new(|folder| fs::write(folder.join("notes.txt"), "keep")),
@@ -1725,6 +1725,16 @@ fn discard_refuses_unverified_or_changed_contents_before_any_removal() -> io::Re
             ErrorKind::AlreadyExists,
         ),
         (
+            "older replaced by the same bytes",
+            Box::new(move |folder| replace_file(&older(folder))),
+            ErrorKind::AlreadyExists,
+        ),
+        (
+            "older removed",
+            Box::new(move |folder| fs::remove_file(older(folder))),
+            ErrorKind::NotFound,
+        ),
+        (
             "older damaged",
             Box::new(move |folder| flip(&older(folder), FRAME_BYTES - 6)),
             ErrorKind::InvalidData,
@@ -1749,7 +1759,7 @@ fn discard_refuses_unverified_or_changed_contents_before_any_removal() -> io::Re
                 fs::remove_file(older(folder))?;
                 std::os::unix::fs::symlink(outside, older(folder))
             }),
-            ErrorKind::InvalidData,
+            ErrorKind::AlreadyExists,
         ),
         (
             "too many entries",
@@ -1773,8 +1783,16 @@ fn discard_refuses_unverified_or_changed_contents_before_any_removal() -> io::Re
         }
     }
 
-    // Journals recovery itself could not verify.
-    let before_recovery: [(&str, Plant); 4] = [
+    // Journals recovery could not verify completely, newest or older. Each
+    // case names the text recovery still returns.
+    let append = |path: PathBuf, bytes: &[u8]| -> io::Result<()> {
+        fs::OpenOptions::new().append(true).open(path)?.write_all(bytes)
+    };
+    let id_of = |folder: &Path| {
+        let name = folder.file_name().and_then(|name| name.to_str());
+        name.and_then(draft_id).expect("draft folder")
+    };
+    let before_recovery: [(&str, Plant, Option<&str>); 12] = [
         (
             "newer rejected",
             Box::new(|folder| {
@@ -1782,6 +1800,7 @@ fn discard_refuses_unverified_or_changed_contents_before_any_removal() -> io::Re
                 bytes[FRAME_BYTES - 6] ^= 1;
                 fs::write(journal_path(folder, 9), bytes)
             }),
+            Some("b!"),
         ),
         (
             "newer unreadable",
@@ -1789,15 +1808,31 @@ fn discard_refuses_unverified_or_changed_contents_before_any_removal() -> io::Re
                 fs::copy(journal_path(folder, 2), journal_path(folder, 9))?;
                 fs::hard_link(journal_path(folder, 9), folder.with_extension("second"))
             }),
+            Some("b!"),
         ),
         (
             "newest larger than a journal",
+            Box::new(move |folder| append(journal_path(folder, 2), &vec![0; JOURNAL_BYTES])),
+            Some("b!"),
+        ),
+        (
+            "newest with a torn tail",
+            Box::new(move |folder| append(journal_path(folder, 2), b"PD0")),
+            Some("b!"),
+        ),
+        (
+            "newest with a damaged tail",
             Box::new(|folder| {
-                let mut file = fs::OpenOptions::new()
-                    .append(true)
-                    .open(journal_path(folder, 2))?;
-                file.write_all(&vec![0; JOURNAL_BYTES])
+                let path = journal_path(folder, 2);
+                let last = fs::metadata(&path)?.len() as usize - 1;
+                flip(&path, last)
             }),
+            Some("b"),
+        ),
+        (
+            "newest with an unknown tail",
+            Box::new(move |folder| append(journal_path(folder, 2), &[b'P'; FRAME_BYTES])),
+            Some("b!"),
         ),
         (
             "no verified checkpoint",
@@ -1805,21 +1840,88 @@ fn discard_refuses_unverified_or_changed_contents_before_any_removal() -> io::Re
                 fs::remove_file(journal_path(folder, 1))?;
                 flip(&journal_path(folder, 2), FRAME_BYTES - 6)
             }),
+            None,
+        ),
+        (
+            "older with a torn tail",
+            Box::new(move |folder| append(journal_path(folder, 1), b"PD0")),
+            Some("b!"),
+        ),
+        (
+            "older damaged",
+            Box::new(|folder| flip(&journal_path(folder, 1), FRAME_BYTES - 6)),
+            Some("b!"),
+        ),
+        (
+            "older another draft's journal",
+            Box::new(|folder| {
+                fs::write(
+                    journal_path(folder, 1),
+                    encode(DraftId([7; 16]), 1, None, &[], "a"),
+                )
+            }),
+            Some("b!"),
+        ),
+        (
+            "older unreadable",
+            Box::new(|folder| fs::hard_link(journal_path(folder, 1), folder.with_extension("second"))),
+            Some("b!"),
+        ),
+        (
+            "three verified journals",
+            Box::new(move |folder| {
+                let checkpoint = encode(id_of(folder), 0, None, &[], "z");
+                fs::write(journal_path(folder, 0), checkpoint)
+            }),
+            Some("b!"),
         ),
     ];
-    for (case, plant) in before_recovery {
+    for (case, plant, expected) in before_recovery {
         let id = dropped_with_stale(&store)?;
         plant(&store.folder(id))?;
-        let found = store.recover(id)?;
-        let verified = found.prefix.as_ref().ok().map(|prefix| prefix.text.clone());
-        drop(found);
+        let recovered = |store: &Store| -> io::Result<Option<String>> {
+            let found = store.recover(id)?;
+            Ok(found.prefix.as_ref().ok().map(|prefix| prefix.text.clone()))
+        };
+        assert_eq!(recovered(&store)?.as_deref(), expected, "{case}");
         assert_discard_refused(&store, id, other, |_| Ok(()), ErrorKind::InvalidData, case)?;
         // Whatever recovery verified is still there.
-        let found = store.recover(id)?;
-        let again = found.prefix.as_ref().ok().map(|prefix| prefix.text.clone());
-        assert_eq!(again, verified, "{case}");
+        assert_eq!(recovered(&store)?.as_deref(), expected, "{case}");
     }
     assert_eq!(text(&store, other), ("other".into(), 1));
+    Ok(())
+}
+
+/// A journal with more frames than recovery reads still recovers its verified
+/// prefix, but the draft cannot be discarded and keeps every file.
+#[cfg(unix)]
+#[test]
+fn a_journal_over_the_record_budget_is_recovered_but_never_discarded() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = store(&dir);
+    let other = store.create("other")?.id();
+    let mut journal = store.create("")?;
+    for _ in 0..SUFFIX_RECORDS {
+        journal.append(0..0, "")?.expect("room for the edit");
+    }
+    assert_eq!(journal.append(0..0, "")?, None);
+    let id = journal.id();
+    let active = journal.active.as_ref().expect("active journal");
+    let sequence = active.sequence + 1;
+    let frame = encode(id, sequence, Some(active.checksum), &[0; 8], "x");
+    fs::OpenOptions::new()
+        .append(true)
+        .open(journal_path(&store.folder(id), 1))?
+        .write_all(&frame)?;
+    drop(journal);
+
+    let found = store.recover(id)?;
+    let prefix = found.prefix.as_ref().expect("verified prefix");
+    assert_eq!(prefix.stopped, Some(Stop::Budget));
+    assert_eq!((prefix.text.as_str(), prefix.sequence), ("", sequence - 1));
+    drop(found);
+    assert_discard_refused(&store, id, other, |_| Ok(()), ErrorKind::InvalidData, "budget")?;
+    assert_eq!(text(&store, id), (String::new(), sequence - 1));
     Ok(())
 }
 

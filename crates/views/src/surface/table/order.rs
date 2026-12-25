@@ -3,8 +3,7 @@ use super::{
     index::Offsets,
 };
 use std::{
-    cmp::{Ordering, Reverse},
-    collections::BinaryHeap,
+    cmp::Ordering,
     ops::{Deref, DerefMut},
     sync::{Arc, Mutex, Weak},
 };
@@ -289,7 +288,7 @@ impl Projection {
             .map(|(c, text)| (*c, text.to_lowercase()));
         let mut fields = Vec::new();
         let mut records = Vec::new();
-        let mut keys = BinaryHeap::new();
+        let mut keys = Vec::new();
         for record in 0..index.records() {
             check()?;
             let (body, at) = index.record(record, &mut fields)?;
@@ -305,23 +304,25 @@ impl Projection {
             {
                 continue;
             }
-            if let Some((column, direction)) = order.sort {
-                keys.push((
-                    SortKey {
-                        value: lower(column)?,
-                        direction,
-                    },
-                    Reverse(record),
-                ));
+            if let Some((column, _)) = order.sort {
+                keys.push((lower(column)?, record));
             } else {
                 records.push(record);
             }
         }
-        // A heap lets a superseded sort stop between records in both passes.
-        // Equal keys always pop in file order, including for descending sorts.
-        while let Some((_, Reverse(record))) = keys.pop() {
+        if let Some((_, direction)) = order.sort {
+            // Stable sorting keeps ties in file order in either direction.
             check()?;
-            records.push(record);
+            keys.sort_by(|(a, _), (b, _)| match direction {
+                Direction::Ascending => natural(a, b),
+                Direction::Descending => natural(b, a),
+            });
+            check()?;
+            records.reserve(keys.len());
+            for (_, record) in keys {
+                check()?;
+                records.push(record);
+            }
         }
         let mut rows = vec![None; index.records()];
         for (row, &record) in records.iter().enumerate() {
@@ -336,41 +337,9 @@ impl Projection {
     }
 }
 
-struct SortKey {
-    value: String,
-    direction: Direction,
-}
-
-impl Ord for SortKey {
-    fn cmp(&self, other: &Self) -> Ordering {
-        use Direction::*;
-        // BinaryHeap pops the greatest key first.
-        match (self.direction, other.direction) {
-            (Ascending, Ascending) => natural(&other.value, &self.value),
-            (Descending, Descending) => natural(&self.value, &other.value),
-            (Ascending, Descending) => Ordering::Less,
-            (Descending, Ascending) => Ordering::Greater,
-        }
-    }
-}
-
-impl PartialOrd for SortKey {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl PartialEq for SortKey {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other).is_eq()
-    }
-}
-
-impl Eq for SortKey {}
-
 /// Unicode lowercase, then byte order with unsigned ASCII digit runs.
 /// No locale tailoring, normalization, accent folding or numeric overflow.
-/// Leading zeros compare equal. The record number breaks ties.
+/// Leading zeros compare equal.
 fn natural(a: &str, b: &str) -> Ordering {
     let (mut a, mut b) = (a.as_bytes(), b.as_bytes());
     while let (Some(x), Some(y)) = (a.first(), b.first()) {

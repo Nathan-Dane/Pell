@@ -647,9 +647,11 @@ including a quoted multiline field, a UTF-8 BOM and mixed line endings.
    must leave its focus, content and history alone. Return to the table and
    check the current rows and tools. Close and reopen during another request
    to check that an old result cannot replace the new table.
-5. Open a read-only copy. Check table navigation without row moves, Save or
-   a Source switch. Try a one-column CSV, a tab-separated TSV and the fixture
-   renamed to TXT. Expect Source. Check paged inspection above 131,072 bytes
+5. Open a read-only copy and a read-only TSV with two tab-separated columns
+   and several consistent rows. Expect Table in both. Check navigation without
+   row moves, Save or a Source switch. Try a one-column CSV, a comma-separated
+   file named `.tsv` with no tabs and the fixture renamed to TXT. Expect Source.
+   Check paged inspection above 131,072 bytes
    and raw byte inspection for invalid UTF-8 named `.csv`. Compare each file
    with its original after closing.
 

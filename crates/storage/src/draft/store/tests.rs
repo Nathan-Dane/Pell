@@ -1405,7 +1405,7 @@ fn a_shared_or_linked_root_is_never_listed() -> io::Result<()> {
         Some(ErrorKind::Unsupported)
     );
     fs::set_permissions(&store.root, fs::Permissions::from_mode(0o755))?;
-    let error = store.list().err().expect("shared root");
+    let error = store.list().expect_err("shared root");
     assert_eq!(error.kind(), ErrorKind::PermissionDenied);
     Ok(())
 }

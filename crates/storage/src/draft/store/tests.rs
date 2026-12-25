@@ -975,13 +975,22 @@ fn a_link_in_place_of_a_journal_refuses_and_is_kept() -> io::Result<()> {
     Ok(())
 }
 
-/// Names and contents of every file in `folder`, in order.
+/// Names and contents of every file in `folder`, in order. An empty file is
+/// known empty without reading it, because Windows refuses to read a lease
+/// another handle holds locked.
 fn listing(folder: &Path) -> io::Result<Vec<(std::ffi::OsString, Option<Vec<u8>>)>> {
     let mut found = fs::read_dir(folder)?
         .map(|entry| {
             let entry = entry?;
-            let bytes = entry.file_type()?.is_file().then(|| fs::read(entry.path()));
-            Ok((entry.file_name(), bytes.transpose()?))
+            let metadata = entry.metadata()?;
+            let bytes = if !metadata.is_file() {
+                None
+            } else if metadata.len() == 0 {
+                Some(Vec::new())
+            } else {
+                Some(fs::read(entry.path())?)
+            };
+            Ok((entry.file_name(), bytes))
         })
         .collect::<io::Result<Vec<_>>>()?;
     found.sort();
@@ -1150,6 +1159,27 @@ fn a_replaced_lease_stops_sync_and_checkpoint() -> io::Result<()> {
     assert_eq!(error.kind(), ErrorKind::AlreadyExists);
     assert_eq!(journal.durable(), 1);
     assert_eq!(journal.append(4..4, "?")?, None);
+    assert_eq!(listing(&folder)?, before);
+    Ok(())
+}
+
+/// The lease was replaced and no sync noticed. A compaction of the text the
+/// journal already holds is refused, and the journal takes no more edits.
+#[test]
+#[cfg(unix)]
+fn a_replaced_lease_found_by_an_unchanged_checkpoint_stops_edits() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = store(&dir);
+    let mut journal = store.create("one")?;
+    let folder = store.folder(journal.id());
+    assert_eq!(journal.append(3..3, "!")?, Some(2));
+    replace_file(&folder.join(LEASE))?;
+    let before = listing(&folder)?;
+
+    let error = journal.checkpoint("one!").expect_err("replaced lease");
+    assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+    assert_eq!(journal.append(4..4, "?")?, None);
+    assert_eq!(journal.durable(), 1);
     assert_eq!(listing(&folder)?, before);
     Ok(())
 }

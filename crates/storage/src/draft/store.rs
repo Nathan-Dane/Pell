@@ -26,7 +26,7 @@
 //!   the lease and the journal still had the names recovery opens. A writer
 //!   that finds another file or none there claims nothing new, leaves that
 //!   name alone and takes no edits until a checkpoint succeeds. A checkpoint
-//!   first requires the lease to be its own.
+//!   first requires the lease to be its own, and refusing stops edits too.
 //! - Windows: folder entries are not synced and names are not checked. A power
 //!   loss could drop a new journal, draft or root even though its bytes were.
 //!
@@ -283,11 +283,11 @@ struct Active {
     bytes: usize,
     records: usize,
     checksum: u32,
-    /// Cleared by any edit that is not written, and by a checkpoint that could
-    /// not replace this journal unless it held the same text. The live text
-    /// has moved on, so a later edit would apply to the wrong text. Only a
-    /// successful checkpoint sets it again. The written edits can still be
-    /// synced.
+    /// Cleared by any edit that is not written, by a checkpoint that found the
+    /// lease gone, and by one that could not replace this journal unless it
+    /// held the same text. The live text has moved on or the draft is no
+    /// longer ours, so a later edit would go wrong. Only a successful
+    /// checkpoint sets it again. The written edits can still be synced.
     accepting: bool,
 }
 
@@ -369,7 +369,8 @@ impl Journal {
     /// only if nothing changed on disk and it already holds exactly `text`.
     ///
     /// A lease that is no longer at its name is refused before anything is
-    /// written. A missing base journal is not, so a checkpoint can replace it.
+    /// written, and then no edits are taken until a checkpoint succeeds. A
+    /// missing base journal is not refused, so a checkpoint can replace it.
     pub fn checkpoint(&mut self, text: &str) -> io::Result<u64> {
         let result = self.replace(text);
         if result.is_err()
@@ -391,8 +392,14 @@ impl Journal {
         let mut current = String::new();
         let (_, checksum) = replay(&frame, self.id, start, None, &mut current).map_err(invalid)?;
 
-        // A draft whose lease is gone or replaced is no longer ours to write.
-        check_named(&self._lease.0, &self.folder.join(LEASE))?;
+        // A draft whose lease is gone or replaced is no longer ours to write,
+        // so it takes no edits either, even when it already holds `text`.
+        if let Err(error) = check_named(&self._lease.0, &self.folder.join(LEASE)) {
+            if let Some(active) = self.active.as_mut() {
+                active.accepting = false;
+            }
+            return Err(error);
+        }
         // Until a stale journal is gone a later checkpoint tries again. A draft
         // never holds three journals.
         self.remove_stale()?;

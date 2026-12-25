@@ -1,9 +1,10 @@
 # CSV
 
 The [adapter](src/lib.rs) associates `.csv` with the `csv` format ID and
-a comma delimiter. Desktop uses the extension as a hint. A safe, editable
-file opens in [Table](../../../docs/guide.md#read-a-csv-or-tsv-table) when Pell
-can identify the columns. Consistent semicolon-separated records can also qualify.
+a comma delimiter. Desktop uses the extension as a hint. A complete,
+safe file within the edit limit opens in
+[Table](../../../docs/guide.md#read-a-csv-or-tsv-table) when Pell can identify
+the columns. Consistent semicolon-separated records can also qualify.
 Weak or ambiguous samples stay in Source.
 
 The [fixture](fixtures/sample.csv) contains `0042` and a quoted field with

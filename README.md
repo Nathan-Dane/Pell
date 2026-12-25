@@ -32,8 +32,10 @@ live in the current window and there is no crash recovery.
 - Save to a new name or update a checked file. If the file changed on disk,
   compare versions and keep the draft open.
 
-CSV and TSV open as source. Table editing, formatted JSON and rendered
-Markdown are future directions. The desktop has no external MCP server.
+Complete, safe CSV and TSV files within the edit limit open in
+[Table](docs/guide.md#read-a-csv-or-tsv-table) when Pell can identify the
+columns. Formatted JSON and rendered Markdown are future directions.
+The desktop has no external MCP server.
 
 ## Find your way
 

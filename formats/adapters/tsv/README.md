@@ -1,9 +1,10 @@
 # TSV
 
 The [adapter](src/lib.rs) associates `.tsv` with the `tsv` format ID and
-a tab delimiter. Desktop uses the extension as a hint. A safe, editable
-file opens in [Table](../../../docs/guide.md#read-a-csv-or-tsv-table) when Pell
-can identify the columns. Pell checks for tab-separated columns only.
+a tab delimiter. Desktop uses the extension as a hint. A complete,
+safe file within the edit limit opens in
+[Table](../../../docs/guide.md#read-a-csv-or-tsv-table) when Pell can identify
+the columns. Pell checks for tab-separated columns only.
 Weak or ambiguous samples stay in Source.
 
 The [fixture](fixtures/sample.tsv) contains `0042` and a quoted field with

@@ -455,7 +455,7 @@ fn open_regular(path: &Path, write: bool) -> io::Result<File> {
     no_follow_options().write(write).open(path)
 }
 
-fn check_file(file: &File) -> io::Result<Metadata> {
+pub(crate) fn check_file(file: &File) -> io::Result<Metadata> {
     let metadata = file.metadata()?;
     regular(&metadata)?;
     #[cfg(any(target_os = "linux", target_os = "macos"))]

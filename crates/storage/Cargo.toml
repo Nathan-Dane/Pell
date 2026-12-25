@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 tempfile = "3.27"
+getrandom = "0.4.4"
 pell-document = { path = "../../crates/document" }
 same-file = "1.0.6"
 pell-file-metadata = { path = "metadata" }

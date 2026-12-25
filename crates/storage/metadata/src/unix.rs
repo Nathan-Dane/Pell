@@ -23,6 +23,22 @@ pub fn check_unix(file: &File) -> io::Result<()> {
     Ok(())
 }
 
+/// Check that the effective user owns `file`, a file or folder, and on macOS
+/// that it has no extended ACL. Filesystem query errors prevent admission.
+pub fn check_private(file: &File) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid has no preconditions and always succeeds.
+    if file.metadata()?.uid() != unsafe { libc::geteuid() } {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "owned by another user",
+        ));
+    }
+    #[cfg(target_os = "macos")]
+    require_no_acl(file)?;
+    Ok(())
+}
+
 fn check_flags(flags: u32) -> io::Result<()> {
     if flags & !ORDINARY_FLAGS != 0 {
         return Err(unsupported("unsupported Unix file flags"));
@@ -128,6 +144,20 @@ mod tests {
             check_flags(FS_EXTENT_FL | FS_NODUMP_FL),
             Err(error) if error.kind() == io::ErrorKind::Unsupported
         ));
+    }
+
+    #[test]
+    fn private_requires_the_effective_owner() -> io::Result<()> {
+        // This process built and owns its own test binary.
+        check_private(&File::open(std::env::current_exe()?)?)?;
+        // SAFETY: geteuid has no preconditions and always succeeds.
+        let user = unsafe { libc::geteuid() };
+        // The root folder belongs to root, unless the tests run as root.
+        if user != 0 {
+            let error = check_private(&File::open("/")?).expect_err("another owner");
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        }
+        Ok(())
     }
 
     #[cfg(target_os = "macos")]

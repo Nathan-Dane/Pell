@@ -244,7 +244,7 @@ impl Capture {
         match reply.result {
             Written::Durable(sequence) => {
                 let newer = self.durable.is_none_or(|durable| sequence > durable)
-                    && reply.revision >= self.covered;
+                    && reply.revision.0 >= self.covered.0;
                 if newer {
                     self.durable = Some(sequence);
                     self.covered = reply.revision;
@@ -264,7 +264,7 @@ impl Capture {
     fn unwritten(&mut self, revision: Revision) {
         if self
             .checkpoint
-            .is_none_or(|checkpoint| revision >= checkpoint)
+            .is_none_or(|checkpoint| revision.0 >= checkpoint.0)
         {
             self.alignment = Alignment::Gapped;
         }

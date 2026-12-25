@@ -329,21 +329,30 @@ fn late_first_save_as_receipt_sets_only_the_written_baseline() {
     command(&mut presenter, SourceCommand::Newline);
     assert!(worker.serve_next(&store));
     let edited = "\u{feff}recovered\r\r";
-    assert_unsaved(&presenter, edited);
+    assert!(presenter.file_identity().expect("unsaved copy").modified);
+    assert!(presenter.destination().is_none());
+    assert!(!presenter.can_save());
     assert!(matches!(
         flow.deliver_document(receipt, &mut presenter),
         Some(FileCompletion::Failed)
+    ));
+    assert!(matches!(
+        flow.phase(),
+        FilePhase::Failed {
+            error: FileError::Stale,
+            ..
+        }
     ));
     assert_eq!(fs::read(&path).expect("written revision"), exact.as_bytes());
     assert_eq!(presenter.destination(), Some(path.as_path()));
     assert!(presenter.can_save());
     assert!(presenter.file_identity().expect("later edit").modified);
-    assert_eq!(presenter.draft().expect("newer draft").text(), edited);
     let pending = flow.take_decision().expect("close did not proceed");
     assert!(matches!(
         pending.answer(&mut presenter, request, CloseAnswer::Cancel),
         Transition::Stay
     ));
+    assert_eq!(presenter.draft().expect("newer draft").text(), edited);
 
     command(&mut presenter, SourceCommand::Undo);
     assert!(worker.serve_next(&store));

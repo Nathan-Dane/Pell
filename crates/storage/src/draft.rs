@@ -5,15 +5,22 @@
 //! (u32), payload and CRC-32 (u32) over all preceding bytes of this frame.
 //! Integers are little-endian. Every frame repeats the identity because equal
 //! checkpoints have equal checksums, so the CRC chain cannot tell drafts apart.
-//! The first frame (kind 0, sequence 1, previous CRC zero) holds complete
-//! UTF-8 bytes including any BOM. Each edit (kind 1) replaces a half-open
+//! The first frame (kind 0, previous CRC zero) is a checkpoint. It holds
+//! complete UTF-8 bytes including any BOM at its own sequence. Later frames
+//! count on from there. Each edit (kind 1) replaces a half-open
 //! byte range in its predecessor with the remaining payload after two u32
 //! offsets. Checksums detect accidental damage, not malicious substitution.
 
 use pell_document::{EDITABLE_LIMIT, is_raw_control};
 
+pub mod store;
 #[cfg(test)]
 mod tests;
+
+const CHECKPOINT: u8 = 0;
+const EDIT: u8 = 1;
+/// Bytes a frame adds to its payload.
+const FRAME_BYTES: usize = 41;
 
 /// Names one draft for its whole lifetime. The creator must supply a fresh
 /// unpredictable value for each draft, including one restored from another.
@@ -44,36 +51,41 @@ pub enum Stop {
     Budget,
 }
 
-/// Verify at most `max_records` frames of `draft`, including the checkpoint.
-/// Take the identity from outside `input`, or a wholly exchanged draft would
-/// vouch for itself. Each frame costs at most one editable note's worth of
-/// text validation and movement. A missing or rejected checkpoint yields no
-/// text. A rejected suffix leaves the last complete prefix intact. Never infer
-/// permission to trim the input.
-pub fn recover(mut input: &[u8], draft: DraftId, max_records: usize) -> Result<Prefix, Stop> {
+/// Verify at most `max_records` frames of `draft`, including the checkpoint at
+/// `start`. Take both from outside `input`, or an exchanged journal would vouch
+/// for itself. A draft must never reuse a sequence: that alone separates its
+/// journals when their checkpoints hold equal text. Each frame costs at most
+/// one editable note's worth of text validation and movement. A missing or
+/// rejected checkpoint yields no text. A rejected suffix leaves the last
+/// complete prefix intact. Never infer permission to trim the input.
+pub fn recover(
+    mut input: &[u8],
+    draft: DraftId,
+    start: u64,
+    max_records: usize,
+) -> Result<Prefix, Stop> {
     let mut prefix = Prefix {
         text: String::new(),
-        sequence: 0,
+        sequence: start,
         verified_bytes: 0,
         stopped: None,
     };
-    let mut previous = 0;
+    let mut sequence = start;
+    let mut previous = None;
     for _ in 0..max_records {
-        match replay(
-            input,
-            draft,
-            prefix.sequence + 1,
-            previous,
-            &mut prefix.text,
-        ) {
+        match replay(input, draft, sequence, previous, &mut prefix.text) {
             Ok((length, checksum)) => {
-                prefix.sequence += 1;
+                prefix.sequence = sequence;
                 prefix.verified_bytes += length;
-                previous = checksum;
+                previous = Some(checksum);
                 input = &input[length..];
                 if input.is_empty() {
                     return Ok(prefix);
                 }
+                let Some(next) = sequence.checked_add(1) else {
+                    return prefix.stop(Stop::Disconnected);
+                };
+                sequence = next;
             }
             Err(reason) => return prefix.stop(reason),
         }
@@ -83,7 +95,7 @@ pub fn recover(mut input: &[u8], draft: DraftId, max_records: usize) -> Result<P
 
 impl Prefix {
     fn stop(mut self, reason: Stop) -> Result<Self, Stop> {
-        if self.sequence == 0 {
+        if self.verified_bytes == 0 {
             return Err(reason);
         }
         self.stopped = Some(reason);
@@ -97,11 +109,13 @@ fn take<const N: usize>(input: &mut &[u8]) -> Result<[u8; N], Stop> {
     Ok(*field)
 }
 
+/// Apply one frame to `text`, or leave it unchanged. Without a previous CRC
+/// only a checkpoint is acceptable.
 fn replay(
     input: &[u8],
     draft: DraftId,
     expected: u64,
-    previous: u32,
+    previous: Option<u32>,
     text: &mut String,
 ) -> Result<(usize, u32), Stop> {
     let mut rest = input;
@@ -125,14 +139,14 @@ fn replay(
     if identity != draft {
         return Err(Stop::OtherDraft);
     }
-    if sequence != expected || predecessor != previous {
+    if sequence != expected || predecessor != previous.unwrap_or(0) {
         return Err(Stop::Disconnected);
     }
 
-    let range = match (kind, sequence) {
-        (0, 1) => 0..0,
-        (1, 2..) if payload.len() < 8 => return Err(Stop::InvalidRange),
-        (1, 2..) => {
+    let range = match (kind, previous) {
+        (CHECKPOINT, None) => 0..0,
+        (EDIT, Some(_)) if payload.len() < 8 => return Err(Stop::InvalidRange),
+        (EDIT, Some(_)) => {
             let start = u32::from_le_bytes(take(&mut payload)?) as usize;
             let end = u32::from_le_bytes(take(&mut payload)?) as usize;
             start..end
@@ -149,6 +163,29 @@ fn replay(
     }
     text.replace_range(range, added);
     Ok((consumed, checksum))
+}
+
+/// Build the frame that `replay` reads. An edit's offsets go in `range`.
+fn encode(
+    draft: DraftId,
+    sequence: u64,
+    previous: Option<u32>,
+    range: &[u8],
+    text: &str,
+) -> Vec<u8> {
+    let length = range.len() + text.len();
+    let mut frame = Vec::with_capacity(FRAME_BYTES + length);
+    frame.extend(b"PD02");
+    frame.extend(draft.0);
+    frame.push(if previous.is_some() { EDIT } else { CHECKPOINT });
+    frame.extend((length as u32).to_le_bytes());
+    frame.extend(sequence.to_le_bytes());
+    frame.extend(previous.unwrap_or(0).to_le_bytes());
+    frame.extend(range);
+    frame.extend(text.as_bytes());
+    let checksum = crc32(&frame);
+    frame.extend(checksum.to_le_bytes());
+    frame
 }
 
 // Reflected IEEE CRC-32.

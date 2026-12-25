@@ -16,13 +16,13 @@ fn torn_tail_keeps_only_the_last_verified_text() {
     assert!(journal.ends_with(&[29, 157, 245, 113]));
 
     for cut in boundary..journal.len() {
-        let prefix = recover(&journal[..cut], DRAFT, 3).expect("two verified records");
+        let prefix = recover(&journal[..cut], DRAFT, 1, 3).expect("two verified records");
         assert_eq!(prefix.text, "\u{feff}é\r\n");
         assert_eq!(prefix.sequence, 2);
         assert_eq!(prefix.verified_bytes, boundary);
         assert_eq!(prefix.stopped, (cut > boundary).then_some(Stop::Torn));
     }
-    let complete = recover(&journal, DRAFT, 3).expect("complete journal");
+    let complete = recover(&journal, DRAFT, 1, 3).expect("complete journal");
     assert_eq!(complete.text, "\u{feff}é!\r\n");
     assert_eq!(complete.sequence, 3);
     assert_eq!(complete.stopped, None);
@@ -69,14 +69,17 @@ fn broken_checkpoint_never_recovers_as_empty() {
     let mut journal = checkpoint("note");
     for cut in 0..journal.len() {
         assert!(matches!(
-            recover(&journal[..cut], DRAFT, 1),
+            recover(&journal[..cut], DRAFT, 1, 1),
             Err(Stop::Torn)
         ));
     }
     journal[HEADER] ^= 1;
-    assert!(matches!(recover(&journal, DRAFT, 1), Err(Stop::Checksum)));
+    assert!(matches!(
+        recover(&journal, DRAFT, 1, 1),
+        Err(Stop::Checksum)
+    ));
     assert_eq!(
-        recover(&checkpoint(""), DRAFT, 1)
+        recover(&checkpoint(""), DRAFT, 1, 1)
             .expect("empty draft")
             .text,
         ""
@@ -89,18 +92,18 @@ fn never_skip_a_bad_record_or_a_different_predecessor() {
     let boundary = journal.len();
     append(&mut journal, 1, 2, &splice(1, 1, "b"));
     append(&mut journal, 1, 3, &splice(2, 2, "c"));
-    let limited = recover(&journal, DRAFT, 1).expect("checkpoint");
+    let limited = recover(&journal, DRAFT, 1, 1).expect("checkpoint");
     assert_eq!(limited.stopped, Some(Stop::Budget));
     assert_eq!(limited.text, "a");
 
     let mut altered = checkpoint("x");
     altered.extend(&journal[boundary..]);
-    let prefix = recover(&altered, DRAFT, 3).expect("other checkpoint");
+    let prefix = recover(&altered, DRAFT, 1, 3).expect("other checkpoint");
     assert_eq!(prefix.stopped, Some(Stop::Disconnected));
     assert_eq!(prefix.text, "x");
 
     journal[boundary + HEADER + 8] ^= 1;
-    let prefix = recover(&journal, DRAFT, 3).expect("original checkpoint");
+    let prefix = recover(&journal, DRAFT, 1, 3).expect("original checkpoint");
     assert_eq!(prefix.stopped, Some(Stop::Checksum));
     assert_eq!(prefix.text, "a");
 }
@@ -125,7 +128,7 @@ fn even_intact_records_need_valid_predecessor_coordinates_and_text() {
     ] {
         let mut journal = checkpoint("é");
         append(&mut journal, kind, sequence, &payload);
-        let prefix = recover(&journal, DRAFT, 2).expect("valid checkpoint");
+        let prefix = recover(&journal, DRAFT, 1, 2).expect("valid checkpoint");
         assert_eq!(prefix.stopped, Some(reason));
         assert_eq!(prefix.text, "é");
     }
@@ -144,14 +147,17 @@ fn identical_empty_checkpoints_do_not_make_records_exchangeable() {
     append_to(OTHER, &mut theirs, 1, 2, &splice(0, 0, "theirs"));
     let exchanged = [&ours[..boundary], &theirs[boundary..]].concat();
     for journal in [linked, exchanged] {
-        let prefix = recover(&journal, DRAFT, 2).expect("our checkpoint");
+        let prefix = recover(&journal, DRAFT, 1, 2).expect("our checkpoint");
         assert_eq!(prefix.stopped, Some(Stop::OtherDraft));
         assert_eq!(prefix.text, "");
         assert_eq!(prefix.sequence, 1);
         assert_eq!(prefix.verified_bytes, boundary);
     }
-    assert_eq!(recover(&ours, DRAFT, 2).expect("ours").text, "ours");
-    assert_eq!(recover(&theirs, OTHER, 2).expect("theirs").text, "theirs");
+    assert_eq!(recover(&ours, DRAFT, 1, 2).expect("ours").text, "ours");
+    assert_eq!(
+        recover(&theirs, OTHER, 1, 2).expect("theirs").text,
+        "theirs"
+    );
 }
 
 #[test]
@@ -163,7 +169,10 @@ fn exchanged_checkpoint_or_whole_draft_recovers_nothing() {
 
     let exchanged = [&theirs[..], &ours[boundary..]].concat();
     for journal in [&exchanged, &theirs] {
-        assert!(matches!(recover(journal, DRAFT, 2), Err(Stop::OtherDraft)));
+        assert!(matches!(
+            recover(journal, DRAFT, 1, 2),
+            Err(Stop::OtherDraft)
+        ));
     }
 }
 
@@ -171,5 +180,54 @@ fn exchanged_checkpoint_or_whole_draft_recovers_nothing() {
 fn damaged_identity_is_not_reported_as_another_draft() {
     let mut journal = checkpoint("note");
     journal[4] ^= 1;
-    assert!(matches!(recover(&journal, DRAFT, 1), Err(Stop::Checksum)));
+    assert!(matches!(
+        recover(&journal, DRAFT, 1, 1),
+        Err(Stop::Checksum)
+    ));
+}
+
+#[test]
+fn equal_checkpoints_of_one_draft_do_not_make_edits_exchangeable() {
+    let checkpoint_at = |sequence| {
+        let mut journal = Vec::new();
+        append(&mut journal, 0, sequence, b"");
+        journal
+    };
+    let mut first = checkpoint("");
+    let boundary = first.len();
+    append(&mut first, 1, 2, &splice(0, 0, "old"));
+    let mut later = checkpoint_at(3);
+    append(&mut later, 1, 4, &splice(0, 0, "new"));
+    let whole = recover(&later, DRAFT, 3, 2).expect("later journal");
+    assert_eq!((whole.text.as_str(), whole.sequence), ("new", 4));
+
+    let mixed = [&later[..boundary], &first[boundary..]].concat();
+    let prefix = recover(&mixed, DRAFT, 3, 2).expect("later checkpoint");
+    assert_eq!(prefix.stopped, Some(Stop::Disconnected));
+    assert_eq!((prefix.text.as_str(), prefix.sequence), ("", 3));
+    for start in [1, 2, 4] {
+        assert!(matches!(
+            recover(&later, DRAFT, start, 2),
+            Err(Stop::Disconnected)
+        ));
+    }
+    let mut last = checkpoint_at(u64::MAX);
+    last.push(0);
+    let prefix = recover(&last, DRAFT, u64::MAX, 2).expect("last sequence");
+    assert_eq!(prefix.stopped, Some(Stop::Disconnected));
+}
+
+#[test]
+fn a_journal_must_start_with_its_only_checkpoint() {
+    let mut journal = Vec::new();
+    append(&mut journal, 1, 5, &splice(0, 0, "edit"));
+    assert!(matches!(
+        recover(&journal, DRAFT, 5, 1),
+        Err(Stop::Unsupported)
+    ));
+    let mut journal = checkpoint("a");
+    append(&mut journal, 0, 2, b"b");
+    let prefix = recover(&journal, DRAFT, 1, 2).expect("checkpoint");
+    assert_eq!(prefix.stopped, Some(Stop::Unsupported));
+    assert_eq!(prefix.text, "a");
 }

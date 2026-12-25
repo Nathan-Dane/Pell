@@ -1,8 +1,39 @@
 use pell_document::{Document, Rejection, Revision, TextSnapshot};
-use pell_navigation::find::{Error, Found, POLL_BYTES, all, next, previous};
+use pell_navigation::find::{self, Case, Error, Found, Matches, POLL_BYTES};
 use std::ops::Range;
 
 type Check = Result<(), Error>;
+
+// Most cases pin Exact mode through these. Case-insensitive cases call the
+// engine with `Case::Insensitive` directly.
+fn all(
+    text: &TextSnapshot,
+    needle: &str,
+    limit: usize,
+    cancelled: impl FnMut() -> bool,
+) -> Result<Matches, Error> {
+    find::all(text, needle, Case::Exact, limit, cancelled)
+}
+
+fn next(
+    text: &TextSnapshot,
+    needle: &str,
+    from: usize,
+    wrap: bool,
+    cancelled: impl FnMut() -> bool,
+) -> Result<Option<Found>, Error> {
+    find::next(text, needle, Case::Exact, from, wrap, cancelled)
+}
+
+fn previous(
+    text: &TextSnapshot,
+    needle: &str,
+    from: usize,
+    wrap: bool,
+    cancelled: impl FnMut() -> bool,
+) -> Result<Option<Found>, Error> {
+    find::previous(text, needle, Case::Exact, from, wrap, cancelled)
+}
 
 fn matches(text: &TextSnapshot, needle: &str) -> Result<Vec<Range<usize>>, Error> {
     Ok(all(text, needle, usize::MAX, || false)?.ranges)
@@ -196,7 +227,7 @@ fn empty_needle_and_empty_text_match_nothing() -> Check {
     let text = doc.content();
     assert_eq!(
         all(text, "", 5, || true)?,
-        pell_navigation::find::Matches {
+        Matches {
             revision: text.revision(),
             ranges: vec![],
             more: false
@@ -384,9 +415,9 @@ fn cancel_on<T>(trip: usize, search: impl FnOnce(&mut dyn FnMut() -> bool) -> T)
 }
 
 /// Polls made by a complete, uncancelled search.
-fn full_polls(text: &TextSnapshot, needle: &str) -> Result<usize, Error> {
+fn full_polls(text: &TextSnapshot, needle: &str, case: Case) -> Result<usize, Error> {
     let mut polls = 0;
-    all(text, needle, usize::MAX, || {
+    find::all(text, needle, case, usize::MAX, || {
         polls += 1;
         false
     })?;
@@ -396,18 +427,18 @@ fn full_polls(text: &TextSnapshot, needle: &str) -> Result<usize, Error> {
 /// Each case cancels at a poll that only exists if the named work is counted.
 /// `lower` is the polls guaranteed without it, so `trip > lower` proves the
 /// poll came from the work under test and the full run must exceed `trip`.
-fn assert_cancels_beyond(text: &TextSnapshot, needle: &str, lower: usize) -> Check {
-    let full = full_polls(text, needle)?;
+fn assert_cancels_beyond(text: &TextSnapshot, needle: &str, case: Case, lower: usize) -> Check {
+    let full = full_polls(text, needle, case)?;
     assert!(full > lower + 1, "{full} polls, expected more than {lower}");
     let trip = lower + 1;
     for wrap in [false, true] {
-        let (result, polls) = cancel_on(trip, |c| all(text, needle, usize::MAX, c));
+        let (result, polls) = cancel_on(trip, |c| find::all(text, needle, case, usize::MAX, c));
         assert_eq!(result, Err(Error::Cancelled));
         assert_eq!(polls, trip);
-        let (result, polls) = cancel_on(trip, |c| next(text, needle, 0, wrap, c));
+        let (result, polls) = cancel_on(trip, |c| find::next(text, needle, case, 0, wrap, c));
         assert_eq!(result, Err(Error::Cancelled));
         assert_eq!(polls, trip);
-        let (result, polls) = cancel_on(trip, |c| previous(text, needle, 0, wrap, c));
+        let (result, polls) = cancel_on(trip, |c| find::previous(text, needle, case, 0, wrap, c));
         assert_eq!(result, Err(Error::Cancelled));
         assert_eq!(polls, trip);
     }
@@ -423,7 +454,7 @@ fn cancellation_reaches_prefix_preparation_of_a_long_needle() -> Check {
     let needle = "a".repeat(LONG);
     let doc = Document::new(&"x".repeat(LONG));
     let scan_only = 1 + LONG / POLL_BYTES;
-    assert_cancels_beyond(doc.content(), &needle, scan_only)
+    assert_cancels_beyond(doc.content(), &needle, Case::Exact, scan_only)
 }
 
 #[test]
@@ -433,7 +464,7 @@ fn cancellation_reaches_fallback_chains_during_preparation() -> Check {
     let needle = format!("{}b", "a".repeat(LONG));
     let doc = Document::new(&"x".repeat(LONG + 1));
     let without_fallbacks = 1 + (2 * LONG + 2) / POLL_BYTES;
-    assert_cancels_beyond(doc.content(), &needle, without_fallbacks)
+    assert_cancels_beyond(doc.content(), &needle, Case::Exact, without_fallbacks)
 }
 
 #[test]
@@ -443,7 +474,7 @@ fn cancellation_reaches_deep_fallback_chains_while_scanning() -> Check {
     let needle = format!("{}b", "a".repeat(LONG));
     let doc = Document::new(&format!("{}c", "a".repeat(LONG)));
     let without_fallbacks = 1 + (3 * LONG + 3) / POLL_BYTES;
-    assert_cancels_beyond(doc.content(), &needle, without_fallbacks)
+    assert_cancels_beyond(doc.content(), &needle, Case::Exact, without_fallbacks)
 }
 
 #[test]
@@ -501,6 +532,282 @@ fn searching_leaves_the_document_and_history_unchanged() -> Check {
     assert_eq!(
         t.chunks(0..t.len_bytes())?.collect::<String>(),
         "uno\r\ntwo ab ab"
+    );
+    Ok(())
+}
+
+// Case-insensitive mode.
+
+fn folded(text: &TextSnapshot, needle: &str) -> Result<Vec<Range<usize>>, Error> {
+    Ok(find::all(text, needle, Case::Insensitive, usize::MAX, || false)?.ranges)
+}
+
+fn folded_in(text: &str, needle: &str) -> Result<Vec<Range<usize>>, Error> {
+    folded(Document::new(text).content(), needle)
+}
+
+#[test]
+fn exact_mode_keeps_case_and_compatibility_forms_apart() -> Check {
+    let doc = Document::new("k K \u{212A} ß ẞ");
+    assert_eq!(matches(doc.content(), "K")?, one(2, 3));
+    assert_eq!(matches(doc.content(), "\u{212A}")?, one(4, 7));
+    assert_eq!(matches(doc.content(), "ẞ")?, one(11, 14));
+    Ok(())
+}
+
+#[test]
+fn insensitive_ranges_are_original_bytes_of_any_width() -> Check {
+    // KELVIN SIGN, ANGSTROM SIGN and OHM SIGN are three bytes; their letters
+    // are one or two. Capital Ⱥ is two bytes and its lowercase three.
+    assert_eq!(folded_in("a\u{212A}b", "k")?, one(1, 4));
+    assert_eq!(folded_in("a\u{212A}b", "K")?, one(1, 4));
+    assert_eq!(folded_in("STRAẞE", "ß")?, one(4, 7));
+    assert_eq!(folded_in("straße", "STRAẞE")?, one(0, 7));
+    assert_eq!(folded_in("xȺy", "ⱥ")?, one(1, 3));
+    assert_eq!(folded_in("xⱥy", "Ⱥ")?, one(1, 4));
+    assert_eq!(folded_in("\u{2126}\u{2126}", "ωω")?, one(0, 6));
+    assert_eq!(folded_in("\u{212B}", "å")?, one(0, 3));
+    assert_eq!(folded_in("x𐐀𐐨", "𐐨")?, [1..5, 5..9]);
+    assert_eq!(
+        folded_in(
+            "\u{13E3}\u{13B3}\u{13A9} \u{ABB3}\u{AB83}\u{AB79}",
+            "\u{ABB3}\u{AB83}\u{AB79}"
+        )?,
+        [0..9, 10..19]
+    );
+    assert_eq!(folded_in("Ǆ ǅ ǆ", "ǆ")?, [0..2, 3..5, 6..8]);
+    Ok(())
+}
+
+#[test]
+fn a_longer_needle_can_match_shorter_text() -> Check {
+    // Three KELVIN SIGNs are nine bytes and match a three-byte text.
+    assert_eq!(folded_in("kkk", "\u{212A}\u{212A}\u{212A}")?, one(0, 3));
+    assert_eq!(folded_in("\u{212A}\u{212A}\u{212A}", "kkk")?, one(0, 9));
+    assert_eq!(folded_in("ss", "ſſ")?, one(0, 2));
+    assert!(folded_in("kk", "kkk")?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn special_mappings_join_only_simple_folding_classes() -> Check {
+    assert_eq!(folded_in("σ Σ ς", "σ")?, [0..2, 3..5, 6..8]);
+    assert_eq!(folded_in("σοφος", "ΣΟΦΟΣ")?, one(0, 10));
+    assert_eq!(folded_in("ϑ ϴ Θ", "θ")?, [0..2, 3..5, 6..8]);
+    assert_eq!(folded_in("ß ẞ \u{1DF95}", "ß")?, [0..2, 3..6, 7..11]);
+    assert_eq!(folded_in("\u{1FD3}", "\u{390}")?, one(0, 3));
+    assert_eq!(folded_in("\u{3B0}", "\u{1FE3}")?, one(0, 2));
+    assert_eq!(folded_in("\u{FB06}", "\u{FB05}")?, one(0, 3));
+    assert_eq!(folded_in("\u{345}\u{1FBE}Ι", "ι")?, [0..2, 2..5, 5..7]);
+    assert_eq!(folded_in("Iiİı", "i")?, [0..1, 1..2]);
+    assert_eq!(folded_in("Iiİı", "İ")?, one(2, 4));
+    assert_eq!(folded_in("Iiİı", "ı")?, one(4, 6));
+    Ok(())
+}
+
+#[test]
+fn no_partial_expansion_or_normalization() -> Check {
+    for (text, needle) in [
+        ("ß", "s"),
+        ("ß", "ss"),
+        ("ss", "ß"),
+        ("\u{1DF95}", "ss"),
+        ("ﬁ", "fi"),
+        ("fi", "ﬁ"),
+        ("İ", "i"),
+        ("i\u{307}", "İ"),
+        ("\u{3AC}", "\u{1F71}"),
+        ("e\u{301}", "é"),
+        ("é", "e"),
+    ] {
+        assert!(
+            folded_in(text, needle)?.is_empty(),
+            "{needle:?} in {text:?}"
+        );
+    }
+    // A base letter still matches before a combining mark, as in Exact mode.
+    assert_eq!(folded_in("E\u{301}", "e")?, one(0, 1));
+    Ok(())
+}
+
+#[test]
+fn insensitive_terminators_match_only_their_own_bytes() -> Check {
+    let doc = Document::new("one\r\nTWO\nthree\rFOUR");
+    let text = doc.content();
+    assert_eq!(folded(text, "\n")?, [4..5, 8..9]);
+    assert_eq!(folded(text, "\r")?, [3..4, 14..15]);
+    assert_eq!(folded(text, "\r\n")?, one(3, 5));
+    assert_eq!(folded(text, "ONE\r\ntwo")?, one(0, 8));
+    assert_eq!(folded(text, "two\nTHREE")?, one(5, 14));
+    assert!(folded(text, "two\r\nthree")?.is_empty());
+    assert_eq!(folded(text, "E\rf")?, one(13, 16));
+    Ok(())
+}
+
+#[test]
+fn insensitive_stream_is_leftmost_and_nonoverlapping() -> Check {
+    assert_eq!(folded_in("sSſ", "ss")?, one(0, 2));
+    assert_eq!(folded_in("sSſs", "SS")?, [0..2, 2..5]);
+    // a·KELVIN·a matches first, so the overlapping a·k·a at 4 is not a match.
+    assert_eq!(folded_in("a\u{212A}akaaKA", "aka")?, [0..5, 7..10]);
+    Ok(())
+}
+
+#[test]
+fn insensitive_matches_straddle_seams_with_source_offsets() -> Check {
+    // Each unit is A, KELVIN SIGN, ẞ and final sigma: 1 + 3 + 3 + 2 bytes.
+    let unit = "A\u{212A}ẞς";
+    let mut straddled = 0;
+    for shift in 0..unit.len() {
+        let text = format!("{}{}", "x".repeat(shift), unit.repeat(2000));
+        let doc = Document::new(&text);
+        let expected: Vec<_> = (0..2000)
+            .map(|i| shift + i * unit.len()..shift + (i + 1) * unit.len())
+            .collect();
+        let stream = folded(doc.content(), "akßσ")?;
+        assert_eq!(stream, expected);
+        for seam in seams(doc.content())? {
+            if let Some(hit) = stream.iter().find(|r| r.start < seam && seam < r.end) {
+                straddled += 1;
+                let n = find::next(
+                    doc.content(),
+                    "akßσ",
+                    Case::Insensitive,
+                    hit.start,
+                    false,
+                    || false,
+                )?;
+                assert_eq!(n.map(|f| f.range), Some(hit.clone()));
+                let p = find::previous(
+                    doc.content(),
+                    "akßσ",
+                    Case::Insensitive,
+                    hit.end,
+                    false,
+                    || false,
+                )?;
+                assert_eq!(p.map(|f| f.range), Some(hit.clone()));
+            }
+        }
+    }
+    assert!(straddled > 0, "no match straddled a seam");
+    Ok(())
+}
+
+#[test]
+fn insensitive_needle_spans_three_chunks() -> Check {
+    let pair = "\u{212A}ẞ";
+    let text = format!(
+        "{}{}{}",
+        "z".repeat(100),
+        pair.repeat(4000),
+        "z".repeat(100)
+    );
+    let doc = Document::new(&text);
+    assert!(chunk_count(doc.content())? >= 3);
+    let needle = "kß".repeat(4000);
+    assert!(needle.len() < pair.len() * 4000);
+    assert_eq!(folded(doc.content(), &needle)?, one(100, 100 + 24_000));
+    Ok(())
+}
+
+#[test]
+fn next_and_previous_agree_with_all_in_both_modes() -> Check {
+    let text = "Straße STRAẞE ſtraße \u{212A}elvin kelvin ΣΟΦΟΣ σοφος\r\nE\r\nſ\n".repeat(300);
+    let doc = Document::new(&text);
+    let t = doc.content();
+    assert!(chunk_count(t)? > 2);
+    let mut froms: Vec<usize> = (0..=64).collect();
+    for seam in seams(t)? {
+        froms.extend(seam - 6..=seam + 6);
+    }
+    froms.push(text.len());
+    froms.retain(|&from| text.is_char_boundary(from));
+    for case in [Case::Exact, Case::Insensitive] {
+        for needle in ["ſtraße", "KELVIN", "σοφος", "\r\n", "e\r\nſ"] {
+            let stream = find::all(t, needle, case, usize::MAX, || false)?.ranges;
+            if case == Case::Exact {
+                assert_eq!(stream, oracle(&text, needle), "{needle:?}");
+            } else {
+                assert!(!stream.is_empty(), "{needle:?}");
+            }
+            for &from in &froms {
+                for wrap in [false, true] {
+                    let n = find::next(t, needle, case, from, wrap, || false)?;
+                    let expect = stream
+                        .iter()
+                        .find(|r| r.start >= from)
+                        .map(|r| (r.clone(), false))
+                        .or_else(|| stream.first().filter(|_| wrap).map(|r| (r.clone(), true)));
+                    assert_eq!(
+                        n.map(|f| (f.range, f.wrapped)),
+                        expect,
+                        "{needle:?} next {from}"
+                    );
+                    let p = find::previous(t, needle, case, from, wrap, || false)?;
+                    let expect = stream
+                        .iter()
+                        .rev()
+                        .find(|r| r.end <= from)
+                        .map(|r| (r.clone(), false))
+                        .or_else(|| stream.last().filter(|_| wrap).map(|r| (r.clone(), true)));
+                    assert_eq!(
+                        p.map(|f| (f.range, f.wrapped)),
+                        expect,
+                        "{needle:?} prev {from}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn insensitive_limits_report_more() -> Check {
+    let doc = Document::new(&"aB".repeat(10_000));
+    let t = doc.content();
+    let m = find::all(t, "Ab", Case::Insensitive, 3, || false)?;
+    assert_eq!((m.ranges, m.more), (vec![0..2, 2..4, 4..6], true));
+    let m = find::all(t, "Ab", Case::Insensitive, 0, || false)?;
+    assert_eq!((m.ranges.len(), m.more), (0, true));
+    let m = find::all(t, "Ab", Case::Insensitive, 10_000, || false)?;
+    assert_eq!((m.ranges.len(), m.more), (10_000, false));
+    let m = find::all(t, "Ab", Case::Exact, 3, || false)?;
+    assert_eq!((m.ranges.len(), m.more), (0, false));
+    Ok(())
+}
+
+#[test]
+fn cancellation_reaches_needle_folding() -> Check {
+    // Each KELVIN SIGN is one folded unit. Without counting the fold, the
+    // table and the scan need about 2 * LONG units.
+    let needle = "\u{212A}".repeat(LONG);
+    let doc = Document::new(&"x".repeat(LONG));
+    let without_folding = 1 + (2 * LONG) / POLL_BYTES;
+    assert_cancels_beyond(doc.content(), &needle, Case::Insensitive, without_folding)
+}
+
+#[test]
+fn cancellation_reaches_fallbacks_of_a_folded_scan() -> Check {
+    // Folding A^LONG B costs LONG + 1, its table LONG plus a LONG fallback
+    // chain, and the scan LONG + 1 before falling back LONG steps at c.
+    let needle = format!("{}B", "A".repeat(LONG));
+    let doc = Document::new(&format!("{}c", "a".repeat(LONG)));
+    let without_fallbacks = 1 + (4 * LONG + 2) / POLL_BYTES;
+    assert_cancels_beyond(doc.content(), &needle, Case::Insensitive, without_fallbacks)
+}
+
+#[test]
+fn folding_stops_once_the_needle_outgrows_the_text() -> Check {
+    let doc = Document::new(&"a".repeat(10));
+    assert_eq!(
+        full_polls(doc.content(), &"A".repeat(LONG), Case::Insensitive)?,
+        1
+    );
+    assert_eq!(
+        find::all(doc.content(), "A", Case::Insensitive, 1, || true),
+        Err(Error::Cancelled)
     );
     Ok(())
 }

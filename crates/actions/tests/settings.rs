@@ -202,7 +202,7 @@ fn unreadable_documents_are_never_treated_as_missing() -> io::Result<()> {
         settings::change(&missing, ALWAYS_ON),
         settings::reset(&missing),
     ] {
-        assert!(!matches!(change, Ok(_)), "{change:?}");
+        assert!(matches!(change, Err(ChangeError::Stale)), "{change:?}");
     }
     assert_eq!(fs::read_to_string(&path)?, "version = \n");
     Ok(())

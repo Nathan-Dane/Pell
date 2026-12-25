@@ -13,7 +13,9 @@
 //!
 //! Dropping a writer keeps its draft. Only `Journal::retire` and
 //! `Recovery::discard` remove one, and only when the folder holds nothing but
-//! the files that writer made or that recovery verified. Every removal,
+//! the files that writer made or that recovery verified, and a lease. Pell
+//! never writes to a lease, so one with content is unknown and stays with its
+//! draft. Every removal,
 //! including of a superseded journal, first checks on Unix that the name still
 //! leads to a file held open. A different file there stays, and the removal
 //! refuses to go on rather than guess.
@@ -225,6 +227,9 @@ impl Store {
         let lease = self.hold_lease(&folder)?;
         // The lease may have been opened just before its draft was retired.
         check_named(&lease.0, &folder.join(LEASE))?;
+        // Content in the lease is not Pell's, so it rules out discard without
+        // changing what recovery returns.
+        let empty_lease = check_empty(&lease.0).is_ok();
 
         let mut starts = Vec::new();
         for (index, entry) in fs::read_dir(&folder)?.enumerate() {
@@ -246,7 +251,8 @@ impl Store {
                     // Only a draft whose every journal verifies completely can
                     // be discarded, and only as the files and bytes read now.
                     // Failing that never changes what recovery returns.
-                    let complete = newer_rejected.is_none()
+                    let complete = empty_lease
+                        && newer_rejected.is_none()
                         && newer_unreadable.is_none()
                         && prefix.stopped.is_none();
                     let verified = seen
@@ -276,7 +282,7 @@ impl Store {
             return Err(error);
         }
         // A folder without any journal holds no text, so it can be discarded.
-        let verified = starts.is_empty().then_some(Verified(Vec::new()));
+        let verified = (empty_lease && starts.is_empty()).then_some(Verified(Vec::new()));
         Ok(Recovery {
             prefix: Err(newer_rejected.unwrap_or(Stop::Torn)),
             newer_rejected,
@@ -388,19 +394,36 @@ pub struct Recovery {
 struct Verified(Vec<Seen>);
 
 /// Read and verify each older journal completely, or give up on discard.
+/// Each must end before the next one starts, as a checkpoint that replaced it
+/// would, so no sequence is held twice.
 fn verify_older(folder: &Path, id: DraftId, older: &[u64], newest: Seen) -> Option<Verified> {
     if older.len() >= DISCARD_JOURNALS {
         return None;
     }
     let mut journals = Vec::with_capacity(older.len() + 1);
+    let mut end = None;
     for &start in older {
+        if end.is_some_and(|end| end >= start) {
+            return None;
+        }
         match read_journal(folder, id, start).ok()? {
             Read {
-                content: Ok(Prefix { stopped: None, .. }),
+                content:
+                    Ok(Prefix {
+                        stopped: None,
+                        sequence,
+                        ..
+                    }),
                 seen: Some(seen),
-            } => journals.push(seen),
+            } => {
+                end = Some(sequence);
+                journals.push(seen);
+            }
             _ => return None,
         }
+    }
+    if end.is_some_and(|end| end >= newest.journal.start) {
+        return None;
     }
     journals.push(newest);
     Some(Verified(journals))
@@ -415,17 +438,20 @@ impl Recovery {
     /// Recovery binds discard to what it read: every journal in the folder,
     /// held open with all of its bytes. It allows discard only when each of
     /// them verified completely as this draft's, with no torn, damaged,
-    /// unknown or over-budget tail, or when the folder had no journal at all.
-    /// A draft with more journals than the two Pell leaves cannot be
-    /// discarded. None of this changes what recovery returns.
+    /// unknown or over-budget tail, and an older one ended before the newest
+    /// started. It also allows discard when the folder had no journal at all.
+    /// Either way the lease must be empty, as Pell leaves it. A draft with
+    /// more journals than the two Pell leaves cannot be discarded. None of
+    /// this changes what recovery returns.
     ///
     /// Before any removal, and again just before each one, every journal must
     /// still be the same file at its name with exactly the bytes recovery
-    /// read. The folder must hold nothing else besides the lease. Otherwise it
-    /// refuses, every file stays and the draft can be recovered again:
+    /// read. The folder must hold nothing else besides the lease, which must
+    /// still be empty. Otherwise it refuses, every file stays and the draft
+    /// can be recovered again:
     ///
-    /// - `InvalidData`: discard was not allowed when recovering, or a journal
-    ///   changed since.
+    /// - `InvalidData`: discard was not allowed when recovering, a journal
+    ///   changed since, or the lease has content.
     /// - `DirectoryNotEmpty`: an entry that recovery did not read, such as
     ///   another file or a journal added since.
     /// - `AlreadyExists` or `NotFound`: a file was replaced, moved or removed.
@@ -435,10 +461,12 @@ impl Recovery {
     ///
     /// Older journals go first and their removal is synced, so a power loss
     /// never leaves an older journal without the newest one. The lease is held
-    /// until the folder is gone. An error after removal began leaves what an
-    /// interrupted retirement leaves: the newest journal, a folder without
-    /// journals that can be discarded again, or a folder without its lease,
-    /// which nothing here removes.
+    /// until the folder is gone, and is checked again with the folder before
+    /// it is removed. An error after removal began leaves what an interrupted
+    /// retirement leaves: the newest journal, a folder without journals that
+    /// can be discarded again, or a folder without its lease, which nothing
+    /// here removes. A journal or lease changed during removal, or an entry
+    /// added then, refuses at the next check and stays.
     ///
     /// Another process of this user can still change a file between the last
     /// check and its removal. The private folder keeps out everyone else.
@@ -653,9 +681,10 @@ impl Journal {
     /// host's decision. Nothing here retires a draft on its own.
     ///
     /// Before changing anything this checks that the folder holds only the
-    /// lease and the journals this writer made, as the same files, even after
-    /// a failed write. Otherwise it refuses and every file stays. Nothing is
-    /// removed recursively.
+    /// lease, still empty, and the journals this writer made, as the same
+    /// files, even after a failed write. Otherwise it refuses and every file
+    /// stays. The same check comes again before the lease is removed. Nothing
+    /// is removed recursively.
     ///
     /// An error after removal began leaves one of these, all held by the lease
     /// until it returns:
@@ -770,12 +799,13 @@ fn check_unchanged(folder: &Path, seen: &Seen) -> io::Result<()> {
     Ok(())
 }
 
-/// Refuse unless the folder holds only `lease` and `journals`, each still at
-/// its name. A journal in `journals` may already be gone. Reads a bounded
-/// number of entries.
+/// Refuse unless the folder holds only `lease`, still empty, and `journals`,
+/// each still at its name. A journal in `journals` may already be gone. Reads
+/// a bounded number of entries.
 fn check_only(folder: &Path, lease: &File, journals: &[&Owned]) -> io::Result<()> {
     check_folder(folder)?;
     check_named(lease, &folder.join(LEASE))?;
+    check_empty(lease)?;
     for (index, entry) in fs::read_dir(folder)?.enumerate() {
         if index == FOLDER_ENTRIES {
             return Err(ErrorKind::DirectoryNotEmpty.into());
@@ -812,9 +842,20 @@ fn remove_journals(folder: &Path, journals: impl IntoIterator<Item = Owned>) -> 
     Ok(())
 }
 
+/// Pell never writes to a lease, so content there is unknown.
+fn check_empty(lease: &File) -> io::Result<()> {
+    if lease.metadata()?.len() != 0 {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    Ok(())
+}
+
 /// Remove the lease last, so no journal outlives the name that lets a host
-/// find it, then the folder, which must be empty.
+/// find it, then the folder, which must be empty. The folder is checked
+/// first, so an entry added during removal, or content in the lease, keeps
+/// both.
 fn remove_lease_and_folder(folder: &Path, lease: &File) -> io::Result<()> {
+    check_only(folder, lease, &[])?;
     remove_held(lease, &folder.join(LEASE))?;
     reach()?;
     fs::remove_dir(folder)?;

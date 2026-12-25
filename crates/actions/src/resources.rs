@@ -10,6 +10,10 @@ use std::sync::{Arc, Mutex, Weak};
 const CAPACITY: usize = 256;
 // Parked tabs must leave room to save or discard redo without closing a tab.
 const TRANSIENT_SLOTS: usize = 8;
+// A draft checkpoint is itself transient, so it may take one of those slots.
+// This is a threshold on free slots, not a checkpoint count: at full
+// admission one checkpoint fits and seven slots remain for saves and redo.
+const CHECKPOINT_SPARE: usize = TRANSIENT_SLOTS - 1;
 type Route = Arc<Lane<Payload>>;
 
 // Only the application owns the registration. Late readers retain just
@@ -151,7 +155,16 @@ impl OwnedDocument {
     }
 
     pub(super) fn capture(&self) -> Result<SavedText, Rejection> {
-        let ticket = reserve(self.lane.as_ref(), 0)?;
+        self.capture_leaving(0)
+    }
+
+    /// Only for draft checkpoints, so saves keep priority over them.
+    pub(super) fn capture_checkpoint(&self) -> Result<SavedText, Rejection> {
+        self.capture_leaving(CHECKPOINT_SPARE)
+    }
+
+    fn capture_leaving(&self, spare: usize) -> Result<SavedText, Rejection> {
+        let ticket = reserve(self.lane.as_ref(), spare)?;
         Ok(SavedText(Arc::new(Reader {
             text: Some(self.get().content().clone()),
             ticket,

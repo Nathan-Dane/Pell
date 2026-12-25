@@ -10,7 +10,7 @@ See [why GPUI](decisions/0001-desktop.md),
 
 Follow an edit from UI through Views and Actions into Document. Follow a
 save from Views through Actions into Storage.
-Only the second path can change a file on disk.
+Actions also runs opt-in draft capture through Storage on a worker.
 
 [Edits](#changes-have-one-owner) · [Input](#input-and-composition) ·
 [History](#document-history-and-lifetime) · [Files](#file-operations) ·
@@ -22,8 +22,8 @@ Only the second path can change a file on disk.
 | Package group | Responsibility |
 | --- | --- |
 | document | Revisioned content and one undo and redo history |
-| actions, mcp | Session-bound edits, file jobs, folder reads and admission in Actions, an in-process edit grant in MCP |
-| storage | Bounded inspection, folder listing, reads of listed files, disk versions and checked file publication |
+| actions, mcp | Session-bound edits, opt-in draft capture, file jobs, folder reads and admission in Actions, an in-process edit grant in MCP |
+| storage | Bounded inspection, folder listing, reads of listed files, disk versions, checked file publication and draft journals |
 | file-metadata | Platform-specific file metadata checks and Windows folder handles for storage |
 | navigation | Source anchors and grapheme movement |
 | settings, layout | Reserved boundaries for preferences and configurable island layout |
@@ -148,6 +148,25 @@ Reservations bound enrolled owners. History size remains uncapped.
 The application has 256 slots. New sessions leave eight available for
 captures and discarded branches. A fresh untitled session can retry
 enrollment before its first edit.
+
+A host can protect a bounded session with a draft. `Session::protect` returns
+the draft worker, and `Session::apply` hands each effective edit to the capture
+after it succeeds, so typing, Undo, Redo and the MCP grant share one route.
+The host opens the Actions `DraftStore` off the input path and supplies it to
+the worker. The store and journal stay private. The worker reports a stable
+draft identity once a checkpoint exists.
+The first effective edit starts the draft. The input path only sends one
+bounded change, offset by the editor's BOM, into a queue of one, and never
+waits or touches the disk. After a missed, refused or failed change it sends a
+checkpoint before any other edit. A failed checkpoint makes the worker refuse
+queued edits until a checkpoint succeeds, even when the journal still holds
+the same text. A checkpoint reservation leaves seven of the eight transient
+slots, so saves and discarded branches keep priority. Queue or reservation
+pressure makes protection lag. Replies are bound to one capture. The session
+reports the durable sequence, lag and the last failure as separate facts.
+On disconnect it drains pending replies, reports a broken pipe alongside the
+last durable sequence and stops reserving checkpoints. Editing continues.
+Dropping either side keeps the draft. No host protects a session yet.
 
 ## File operations
 

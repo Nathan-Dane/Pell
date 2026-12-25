@@ -15,6 +15,7 @@ Read [AGENTS.md](../AGENTS.md) for workflow rules and
 | Lost folder rows, focus or filter matches, or a folder that never loads | [Browse a folder tree](#browse-a-folder-tree) |
 | Wrong caret, composition, selection or pasted text | [Input and clipboard](#input-and-clipboard) |
 | Undo, stale commands, corrupted chunks or retained memory | [Edits and history](#edits-and-history) |
+| Missed draft edits or stalled checkpoints | [Capture a draft](#capture-a-draft) |
 | Wrong counts, file size, encoding or Modified indicator | [Status and saved state](#status-and-saved-state) |
 | Save, conflict, picker, close or file permissions | [Save and close](#save-and-close) |
 | Rendering, hit testing, focus, captions or screen readers | [Native presentation](#native-presentation) |
@@ -398,6 +399,25 @@ Check [history](../crates/document/tests/history.rs),
 That check fills every document slot in its process. Put other tests that open
 a `Session` in `crates/actions/tests`, or give them their own lane.
 Retain an old reader, undo, branch and verify the reader still sees its bytes.
+
+## Capture a draft
+
+1. [Session::protect](../crates/actions/src/lib.rs) opts a bounded session
+   into capture. Follow the first effective edit through `Session::apply`.
+   A no-op queues nothing. Undo and Redo follow the same path.
+2. [Capture](../crates/actions/src/draft.rs) queues a checkpoint first.
+   After a missed edit, it must queue another checkpoint before sending
+   more changes. Check [checkpoint capacity](../crates/actions/src/resources.rs)
+   when a save and a checkpoint compete for the last slot.
+3. Open `DraftStore` off the input thread. Follow `Worker::serve_next`
+   through the journal write to `Session::refresh_protection`. Check the
+   durable sequence, lag and failure separately. A refresh can retry a
+   missed checkpoint without another edit.
+
+Check failed checkpoints and worker disconnects with
+`cargo test --locked -p pell-actions --lib draft::tests`.
+For recovery and save capacity, run
+`cargo test --locked -p pell-actions --test draft_capture --test draft_capture_lane`.
 
 ## Status and saved state
 

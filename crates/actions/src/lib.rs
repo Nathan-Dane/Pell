@@ -1,6 +1,7 @@
 //! The shared mutation path. Callers must authorize access before dispatch.
 pub mod browse;
 mod disposal;
+pub mod draft;
 pub mod files;
 mod resources;
 mod workspace;
@@ -75,6 +76,7 @@ pub struct Session {
     id: u64,
     document: OwnedDocument,
     byte_limit: Option<usize>,
+    draft: Option<draft::Capture>,
 }
 
 impl Session {
@@ -124,6 +126,7 @@ impl Session {
             id,
             document,
             byte_limit,
+            draft: None,
         }
     }
 
@@ -147,6 +150,28 @@ impl Session {
     /// Busy before cloning the root. Clone the handle to share one reservation.
     pub fn capture(&self) -> Result<SavedText, Rejection> {
         self.document.capture()
+    }
+
+    /// Record every later effective edit for draft recovery, with `prefix`
+    /// (a BOM the editor keeps outside its text, or nothing) ahead of the text.
+    /// The first effective edit queues the initial draft checkpoint. The host
+    /// runs the returned worker and opens its draft store off the input path.
+    /// Unbounded sessions stay unprotected.
+    pub fn protect(&mut self, prefix: &'static str) -> Result<draft::Worker, draft::Unprotected> {
+        if self.draft.is_some() {
+            return Err(draft::Unprotected::Recording);
+        }
+        let (capture, worker) = draft::start(self.byte_limit, prefix, self.document().revision())?;
+        self.draft = Some(capture);
+        Ok(worker)
+    }
+
+    /// Read the worker's replies, retry a checkpoint that could not be queued
+    /// and report the draft's protection. None when the session records none.
+    /// Never blocks.
+    pub fn refresh_protection(&mut self) -> Option<draft::Protection> {
+        let document = &self.document;
+        self.draft.as_mut().map(|capture| capture.refresh(document))
     }
 
     /// Check the target, UTF-8 range and admission policy without mutating history.
@@ -183,6 +208,9 @@ impl Session {
             Edit::Undo => self.document.get_mut().undo(revision),
             Edit::Redo => self.document.get_mut().redo(revision),
         }?;
+        if let (Some(capture), Some(delta)) = (&mut self.draft, &outcome.delta) {
+            capture.observe(&self.document, delta);
+        }
         Ok(EditOutcome {
             before: expected,
             snapshot: self.snapshot(),

@@ -11,11 +11,14 @@
 //! resumes protection, and the last durable journal stays until it succeeds.
 //! Nothing here reads, names or writes the document a draft came from.
 //!
-//! Dropping a writer keeps its draft. Only `Journal::retire` removes one, and
-//! only when the folder holds nothing but the files that writer made. Every
-//! removal, including of a superseded journal, first checks on Unix that the
-//! name still leads to a file the writer holds open. A different file there
-//! stays, and the writer refuses to go on rather than guess.
+//! Dropping a writer keeps its draft. Only `Journal::retire` and
+//! `Recovery::discard` remove one, and only when the folder holds nothing but
+//! the files that writer made or that recovery verified, and a lease. Pell
+//! never writes to a lease, so one with content is unknown and stays with its
+//! draft. Every removal,
+//! including of a superseded journal, first checks on Unix that the name still
+//! leads to a file held open. A different file there stays, and the removal
+//! refuses to go on rather than guess.
 //!
 //! No host uses this store yet. A durable sequence means these calls succeeded:
 //!
@@ -42,7 +45,7 @@ use super::{DraftId, FRAME_BYTES, Prefix, Stop, encode, recover, replay};
 use crate::save;
 use pell_document::EDITABLE_LIMIT;
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read as _, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -55,6 +58,9 @@ const SUFFIX_BYTES: usize = 256 * 1024;
 const JOURNAL_BYTES: usize = EDITABLE_LIMIT + FRAME_BYTES + SUFFIX_BYTES;
 /// Pell leaves at most two journals. Extra entries are not searched forever.
 const FOLDER_ENTRIES: usize = 16;
+/// `discard` holds every journal open with its bytes, so it refuses a draft
+/// with more than Pell leaves. Recovery still searches up to the entry bound.
+const DISCARD_JOURNALS: usize = 2;
 const LEASE: &str = "lease";
 const LOCK: &str = "lock";
 
@@ -221,6 +227,9 @@ impl Store {
         let lease = self.hold_lease(&folder)?;
         // The lease may have been opened just before its draft was retired.
         check_named(&lease.0, &folder.join(LEASE))?;
+        // Content in the lease is not Pell's, so it rules out discard without
+        // changing what recovery returns.
+        let empty_lease = check_empty(&lease.0).is_ok();
 
         let mut starts = Vec::new();
         for (index, entry) in fs::read_dir(&folder)?.enumerate() {
@@ -233,17 +242,35 @@ impl Store {
         starts.sort_unstable();
         let mut newer_rejected = None;
         let mut newer_unreadable: Option<io::Error> = None;
-        for start in starts.into_iter().rev() {
+        for (index, &start) in starts.iter().enumerate().rev() {
             match read_journal(&folder, id, start) {
-                Ok(Ok(prefix)) => {
+                Ok(Read {
+                    content: Ok(prefix),
+                    seen,
+                }) => {
+                    // Only a draft whose every journal verifies completely can
+                    // be discarded, and only as the files and bytes read now.
+                    // Failing that never changes what recovery returns.
+                    let complete = empty_lease
+                        && newer_rejected.is_none()
+                        && newer_unreadable.is_none()
+                        && prefix.stopped.is_none();
+                    let verified = seen
+                        .filter(|_| complete)
+                        .and_then(|newest| verify_older(&folder, id, &starts[..index], newest));
                     return Ok(Recovery {
                         prefix: Ok(prefix),
                         newer_rejected,
                         newer_unreadable: newer_unreadable.map(|error| error.kind()),
+                        folder,
+                        verified,
                         _lease: lease,
                     });
                 }
-                Ok(Err(reason)) => newer_rejected = newer_rejected.or(Some(reason)),
+                Ok(Read {
+                    content: Err(reason),
+                    ..
+                }) => newer_rejected = newer_rejected.or(Some(reason)),
                 Err(error) => {
                     newer_unreadable.get_or_insert(error);
                 }
@@ -254,10 +281,14 @@ impl Store {
         if let Some(error) = newer_unreadable {
             return Err(error);
         }
+        // A folder without any journal holds no text, so it can be discarded.
+        let verified = (empty_lease && starts.is_empty()).then_some(Verified(Vec::new()));
         Ok(Recovery {
             prefix: Err(newer_rejected.unwrap_or(Stop::Torn)),
             newer_rejected,
             newer_unreadable: None,
+            folder,
+            verified,
             _lease: lease,
         })
     }
@@ -337,7 +368,9 @@ impl Drop for Lock {
     }
 }
 
-/// Holds the draft until dropped. The files stay as they were.
+/// Holds the draft until dropped or discarded. The files stay as they were
+/// unless `discard` removes them. While discard is allowed it also holds each
+/// journal open with its bytes, at most two and `DRAFT_BYTES` in all.
 pub struct Recovery {
     /// An error means no checkpoint could be verified. With `newer_rejected`
     /// unset it means the folder holds no journal at all, as an interrupted
@@ -349,7 +382,112 @@ pub struct Recovery {
     /// A later journal could not be read, so nothing is known about what it
     /// holds. It may have later edits. Keep the draft while this is set.
     pub newer_unreadable: Option<ErrorKind>,
+    folder: PathBuf,
+    /// What `discard` may remove. Unset when it is not allowed.
+    verified: Option<Verified>,
     _lease: Lock,
+}
+
+/// Every journal recovery found, oldest first, each held open with every byte
+/// it had and verified completely as this draft's. Empty only when the folder
+/// had no journal at all. Holds at most `DISCARD_JOURNALS`.
+struct Verified(Vec<Seen>);
+
+/// Read and verify each older journal completely, or give up on discard.
+/// Each must end before the next one starts, as a checkpoint that replaced it
+/// would, so no sequence is held twice.
+fn verify_older(folder: &Path, id: DraftId, older: &[u64], newest: Seen) -> Option<Verified> {
+    if older.len() >= DISCARD_JOURNALS {
+        return None;
+    }
+    let mut journals = Vec::with_capacity(older.len() + 1);
+    let mut end = None;
+    for &start in older {
+        if end.is_some_and(|end| end >= start) {
+            return None;
+        }
+        match read_journal(folder, id, start).ok()? {
+            Read {
+                content:
+                    Ok(Prefix {
+                        stopped: None,
+                        sequence,
+                        ..
+                    }),
+                seen: Some(seen),
+            } => {
+                end = Some(sequence);
+                journals.push(seen);
+            }
+            _ => return None,
+        }
+    }
+    if end.is_some_and(|end| end >= newest.journal.start) {
+        return None;
+    }
+    journals.push(newest);
+    Some(Verified(journals))
+}
+
+impl Recovery {
+    /// Remove the draft for good because the person chose to discard it after
+    /// seeing what recovery found. Choosing when is the host's decision.
+    /// Nothing here discards a draft on its own, and nothing ever takes a
+    /// lease for one that cannot be recovered.
+    ///
+    /// Recovery binds discard to what it read: every journal in the folder,
+    /// held open with all of its bytes. It allows discard only when each of
+    /// them verified completely as this draft's, with no torn, damaged,
+    /// unknown or over-budget tail, and an older one ended before the newest
+    /// started. It also allows discard when the folder had no journal at all.
+    /// Either way the lease must be empty, as Pell leaves it. A draft with
+    /// more journals than the two Pell leaves cannot be discarded. None of
+    /// this changes what recovery returns.
+    ///
+    /// Before any removal, and again just before each one, every journal must
+    /// still be the same file at its name with exactly the bytes recovery
+    /// read. The folder must hold nothing else besides the lease, which must
+    /// still be empty. Otherwise it refuses, every file stays and the draft
+    /// can be recovered again:
+    ///
+    /// - `InvalidData`: discard was not allowed when recovering, a journal
+    ///   changed since, or the lease has content.
+    /// - `DirectoryNotEmpty`: an entry that recovery did not read, such as
+    ///   another file or a journal added since.
+    /// - `AlreadyExists` or `NotFound`: a file was replaced, moved or removed.
+    /// - `Unsupported`: a journal gained another name, or this system cannot
+    ///   tell a file from a replacement at its name, so nothing is removed.
+    /// - Any other error, such as a journal that cannot be read again.
+    ///
+    /// Older journals go first and their removal is synced, so a power loss
+    /// never leaves an older journal without the newest one. The lease is held
+    /// until the folder is gone, and is checked again with the folder before
+    /// it is removed. An error after removal began leaves what an interrupted
+    /// retirement leaves: the newest journal, a folder without journals that
+    /// can be discarded again, or a folder without its lease, which nothing
+    /// here removes. A journal or lease changed during removal, or an entry
+    /// added then, refuses at the next check and stays.
+    ///
+    /// Another process of this user can still change a file between the last
+    /// check and its removal. The private folder keeps out everyone else.
+    pub fn discard(self) -> io::Result<()> {
+        if cfg!(not(unix)) {
+            return Err(ErrorKind::Unsupported.into());
+        }
+        let Verified(journals) = self.verified.ok_or(ErrorKind::InvalidData)?;
+        let lease = &self._lease.0;
+        for seen in &journals {
+            check_unchanged(&self.folder, seen)?;
+        }
+        let held: Vec<_> = journals.iter().map(|seen| &seen.journal).collect();
+        check_only(&self.folder, lease, &held)?;
+
+        for seen in journals {
+            check_unchanged(&self.folder, &seen)?;
+            remove_journals(&self.folder, [seen.journal])?;
+        }
+        remove_lease_and_folder(&self.folder, lease)
+    }
 }
 
 /// The only writer of one draft. Dropping it keeps the draft for recovery, and
@@ -514,7 +652,7 @@ impl Journal {
         write(&new.file, &frame)?;
         sync_file(&new.file)?;
         sync_folder(&self.folder)?;
-        match read_journal(&self.folder, self.id, start)? {
+        match read_journal(&self.folder, self.id, start)?.content {
             Ok(prefix) if prefix.stopped.is_none() && prefix.text == current => {}
             _ => return Err(ErrorKind::InvalidData.into()),
         }
@@ -543,17 +681,19 @@ impl Journal {
     /// host's decision. Nothing here retires a draft on its own.
     ///
     /// Before changing anything this checks that the folder holds only the
-    /// lease and the journals this writer made, as the same files, even after
-    /// a failed write. Otherwise it refuses and every file stays. Nothing is
-    /// removed recursively.
+    /// lease, still empty, and the journals this writer made, as the same
+    /// files, even after a failed write. Otherwise it refuses and every file
+    /// stays. The same check comes again before the lease is removed. Nothing
+    /// is removed recursively.
     ///
     /// An error after removal began leaves one of these, all held by the lease
     /// until it returns:
     ///
     /// - The newest journal, which recovers to the last durable sequence.
-    /// - A folder without journals, whose recovery verifies no text, or one
-    ///   without a lease, which cannot be recovered. Both count against the
-    ///   quota. Nothing here discards either yet.
+    /// - A folder without journals, whose recovery verifies no text and which
+    ///   `Recovery::discard` can remove, or one without a lease, which cannot
+    ///   be recovered. Both count against the quota. Nothing here removes a
+    ///   folder without a lease.
     ///
     /// The draft is never left with only an older journal. Drafts are never
     /// retired again automatically after an error.
@@ -562,47 +702,14 @@ impl Journal {
     }
 
     fn remove_draft(&mut self) -> io::Result<()> {
-        check_folder(&self.folder)?;
-        check_named(&self._lease.0, &self.folder.join(LEASE))?;
-        for (index, entry) in fs::read_dir(&self.folder)?.enumerate() {
-            if index == FOLDER_ENTRIES {
-                return Err(ErrorKind::DirectoryNotEmpty.into());
-            }
-            let entry = entry?;
-            let name = entry.file_name();
-            let start = name.to_str().and_then(journal_start);
-            let held = if name == LEASE {
-                Some(&self._lease.0)
-            } else {
-                [&self.stale, &self.base]
-                    .into_iter()
-                    .flatten()
-                    .find(|owned| Some(owned.start) == start)
-                    .map(|owned| &owned.file)
-            };
-            let Some(held) = held else {
-                return Err(ErrorKind::DirectoryNotEmpty.into());
-            };
-            if !entry.file_type()?.is_file() {
-                return Err(ErrorKind::DirectoryNotEmpty.into());
-            }
-            check_named(held, &entry.path())?;
-        }
-
+        let held: Vec<_> = [&self.stale, &self.base].into_iter().flatten().collect();
+        check_only(&self.folder, &self._lease.0, &held)?;
         // From here the journal takes no edits and claims nothing new.
         self.active = None;
-        // A stale journal can be older than the base. Its removal is synced
-        // first so a power loss cannot bring it back as the only journal.
-        // Then no journal may outlive the lease that lets a host find it.
-        for owned in [self.stale.take(), self.base.take()].into_iter().flatten() {
-            remove_held(&owned.file, &journal_path(&self.folder, owned.start))?;
-            sync_folder(&self.folder)?;
-        }
-        remove_held(&self._lease.0, &self.folder.join(LEASE))?;
-        reach()?;
-        fs::remove_dir(&self.folder)?;
-        let root = self.folder.parent().ok_or(ErrorKind::InvalidInput)?;
-        sync_folder(root)
+        // A stale journal can be older than the base, so it goes first.
+        let journals = [self.stale.take(), self.base.take()].into_iter().flatten();
+        remove_journals(&self.folder, journals)?;
+        remove_lease_and_folder(&self.folder, &self._lease.0)
     }
 
     fn remove_stale(&mut self) -> io::Result<()> {
@@ -629,27 +736,131 @@ fn journal_start(name: &str) -> Option<u64> {
     (name == format!("{start:016x}.draft")).then_some(start)
 }
 
+/// What a journal held when it was read.
+struct Read {
+    content: Result<Prefix, Stop>,
+    /// Unset when the journal is not a file or is larger than was read.
+    seen: Option<Seen>,
+}
+
+/// A journal held open with every byte it had when read. A checksum would
+/// not show that the bytes are the same.
+struct Seen {
+    journal: Owned,
+    bytes: Vec<u8>,
+}
+
 /// The outer error is a failed read, which says nothing about the content.
-fn read_journal(folder: &Path, id: DraftId, start: u64) -> io::Result<Result<Prefix, Stop>> {
+fn read_journal(folder: &Path, id: DraftId, start: u64) -> io::Result<Read> {
     let path = journal_path(folder, start);
     if !fs::symlink_metadata(&path)?.is_file() {
-        return Ok(Err(Stop::Unsupported));
+        return Ok(Read {
+            content: Err(Stop::Unsupported),
+            seen: None,
+        });
     }
     let file = options().open(&path)?;
     check_file(&file)?;
+    let mut bytes = read_bounded(&file)?;
+    let oversized = bytes.len() > JOURNAL_BYTES;
+    bytes.truncate(JOURNAL_BYTES);
+    let content = recover(&bytes, id, start, SUFFIX_RECORDS + 1).map(|mut prefix| {
+        if oversized {
+            prefix.stopped = Some(Stop::TooLarge);
+        }
+        prefix
+    });
+    let seen = (!oversized).then(|| Seen {
+        bytes,
+        journal: Owned { start, file },
+    });
+    Ok(Read { content, seen })
+}
+
+/// Read from the start, at most one byte past the size of a journal.
+fn read_bounded(mut file: &File) -> io::Result<Vec<u8>> {
+    file.seek(SeekFrom::Start(0))?;
     let mut bytes = Vec::new();
     file.take(JOURNAL_BYTES as u64 + 1)
         .read_to_end(&mut bytes)?;
-    let oversized = bytes.len() > JOURNAL_BYTES;
-    bytes.truncate(JOURNAL_BYTES);
-    Ok(
-        recover(&bytes, id, start, SUFFIX_RECORDS + 1).map(|mut prefix| {
-            if oversized {
-                prefix.stopped = Some(Stop::TooLarge);
-            }
-            prefix
-        }),
-    )
+    Ok(bytes)
+}
+
+/// Refuse unless the journal's name still leads to the file that was read,
+/// that file passes the checks it passed then, and it has exactly the same
+/// bytes.
+fn check_unchanged(folder: &Path, seen: &Seen) -> io::Result<()> {
+    let journal = &seen.journal;
+    check_named(&journal.file, &journal_path(folder, journal.start))?;
+    check_file(&journal.file)?;
+    if read_bounded(&journal.file)? != seen.bytes {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    Ok(())
+}
+
+/// Refuse unless the folder holds only `lease`, still empty, and `journals`,
+/// each still at its name. A journal in `journals` may already be gone. Reads
+/// a bounded number of entries.
+fn check_only(folder: &Path, lease: &File, journals: &[&Owned]) -> io::Result<()> {
+    check_folder(folder)?;
+    check_named(lease, &folder.join(LEASE))?;
+    check_empty(lease)?;
+    for (index, entry) in fs::read_dir(folder)?.enumerate() {
+        if index == FOLDER_ENTRIES {
+            return Err(ErrorKind::DirectoryNotEmpty.into());
+        }
+        let entry = entry?;
+        let name = entry.file_name();
+        let start = name.to_str().and_then(journal_start);
+        let held = if name == LEASE {
+            Some(lease)
+        } else {
+            journals
+                .iter()
+                .find(|owned| Some(owned.start) == start)
+                .map(|owned| &owned.file)
+        };
+        let Some(held) = held else {
+            return Err(ErrorKind::DirectoryNotEmpty.into());
+        };
+        if !entry.file_type()?.is_file() {
+            return Err(ErrorKind::DirectoryNotEmpty.into());
+        }
+        check_named(held, &entry.path())?;
+    }
+    Ok(())
+}
+
+/// Remove each journal in order and sync, so a power loss cannot bring back
+/// an earlier one without the ones after it.
+fn remove_journals(folder: &Path, journals: impl IntoIterator<Item = Owned>) -> io::Result<()> {
+    for owned in journals {
+        remove_held(&owned.file, &journal_path(folder, owned.start))?;
+        sync_folder(folder)?;
+    }
+    Ok(())
+}
+
+/// Pell never writes to a lease, so content there is unknown.
+fn check_empty(lease: &File) -> io::Result<()> {
+    if lease.metadata()?.len() != 0 {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    Ok(())
+}
+
+/// Remove the lease last, so no journal outlives the name that lets a host
+/// find it, then the folder, which must be empty. The folder is checked
+/// first, so an entry added during removal, or content in the lease, keeps
+/// both.
+fn remove_lease_and_folder(folder: &Path, lease: &File) -> io::Result<()> {
+    check_only(folder, lease, &[])?;
+    remove_held(lease, &folder.join(LEASE))?;
+    reach()?;
+    fs::remove_dir(folder)?;
+    let root = folder.parent().ok_or(ErrorKind::InvalidInput)?;
+    sync_folder(root)
 }
 
 /// Open without following a link at the last component or waiting on a pipe.

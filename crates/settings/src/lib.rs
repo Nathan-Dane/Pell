@@ -54,7 +54,7 @@ impl SettingsDocument {
     /// Malformed, duplicate-key, oversized or unversioned documents are
     /// refused as a whole. Within an accepted document, an unknown value acts
     /// as its default and an unknown key is ignored. Both are kept by refusing
-    /// any rewrite, as is a document from a newer schema.
+    /// any rewrite, as is a document from a newer schema or one with comments.
     pub fn parse(bytes: &[u8]) -> Result<Self, SettingsError> {
         if bytes.len() > MAX_BYTES {
             return Err(SettingsError::TooLarge { len: bytes.len() });
@@ -95,6 +95,15 @@ impl SettingsDocument {
                 other => document.refuse(RewriteRefusal::UnknownKey(other.to_owned())),
             }
         }
+        // Rewriting drops comments, so a commented document is kept by refusing.
+        // The parser does not report comments, but this schema makes them easy
+        // to find once nothing else was refused: every key is `version` or
+        // `contrast` and every value is an integer or a known choice name, none
+        // of which can contain `#`. Any `#` left must start a comment. Adding a
+        // key or value that can contain `#` requires a real comment check.
+        if text.contains('#') {
+            document.refuse(RewriteRefusal::Comments);
+        }
         Ok(document)
     }
 
@@ -125,7 +134,9 @@ impl SettingsDocument {
         Ok(text)
     }
 
-    // The newer schema is reported first because it explains any unknown keys.
+    // The first refusal is kept. A newer schema is reported first because it
+    // explains any unknown keys, and comments last because they are only
+    // detected reliably in an otherwise rewritable document.
     fn refuse(&mut self, refusal: RewriteRefusal) {
         self.refusal.get_or_insert(refusal);
     }
@@ -174,6 +185,8 @@ pub enum RewriteRefusal {
     NewerVersion(u64),
     UnknownKey(String),
     UnknownValue(&'static str),
+    /// The document holds comments, which rewriting would drop.
+    Comments,
 }
 
 impl fmt::Display for RewriteRefusal {
@@ -184,6 +197,7 @@ impl fmt::Display for RewriteRefusal {
             }
             Self::UnknownKey(key) => write!(f, "settings contain an unknown setting {key:?}"),
             Self::UnknownValue(key) => write!(f, "settings contain an unknown value for {key:?}"),
+            Self::Comments => f.write_str("settings contain comments that saving would remove"),
         }
     }
 }

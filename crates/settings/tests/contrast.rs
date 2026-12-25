@@ -191,3 +191,54 @@ fn deep_nesting_is_refused_by_the_parser_limit() {
     );
     assert!(matches!(parse(&text), Err(SettingsError::Malformed { .. })));
 }
+
+#[test]
+fn comments_keep_known_choices_readable_and_refuse_rewrites_including_reset() {
+    for text in [
+        "version = 1\n# chosen for the projector\ncontrast = \"always-on\"\n",
+        "version = 1\ncontrast = \"always-on\" # chosen for the projector\n",
+        "# Pell settings\nversion = 1 #\ncontrast = \"always-on\"\n",
+    ] {
+        let document = parse(text).expect(text);
+        assert_eq!(document.settings(), ALWAYS_ON, "{text}");
+        assert_eq!(
+            document.refusal(),
+            Some(&RewriteRefusal::Comments),
+            "{text}"
+        );
+        assert_eq!(
+            document.rewrite(Settings::default()),
+            Err(RewriteRefusal::Comments),
+            "{text}"
+        );
+        assert_eq!(
+            document.rewrite(ALWAYS_ON),
+            Err(RewriteRefusal::Comments),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn unknown_values_and_newer_versions_take_priority_over_comments() {
+    let unknown = parse("version = 1\n# note\ncontrast = \"high # contrast\"\n").expect("valid");
+    assert_eq!(unknown.settings().contrast, ContrastChoice::FollowSystem);
+    assert_eq!(
+        unknown.rewrite(Settings::default()),
+        Err(RewriteRefusal::UnknownValue("contrast"))
+    );
+
+    let unknown_string_only = parse("version = 1\ncontrast = \"#000\"\n").expect("valid");
+    assert_eq!(
+        unknown_string_only.refusal(),
+        Some(&RewriteRefusal::UnknownValue("contrast"))
+    );
+
+    let newer =
+        parse("# from Pell 2\nversion = 2\ncontrast = \"always-on\" # kept\n").expect("valid");
+    assert_eq!(newer.settings(), ALWAYS_ON);
+    assert_eq!(
+        newer.rewrite(Settings::default()),
+        Err(RewriteRefusal::NewerVersion(2))
+    );
+}

@@ -83,7 +83,7 @@ pub fn next(
     wrap: bool,
     cancelled: impl FnMut() -> bool,
 ) -> Result<Option<Found>, Error> {
-    text.chunks(from..from)?;
+    text.chunks(from..from)?.for_each(drop);
     let mut first = None;
     let mut found = None;
     scan(text, needle, cancelled, |range| {
@@ -111,7 +111,7 @@ pub fn previous(
     wrap: bool,
     cancelled: impl FnMut() -> bool,
 ) -> Result<Option<Found>, Error> {
-    text.chunks(from..from)?;
+    text.chunks(from..from)?.for_each(drop);
     let mut before = None;
     let mut last = None;
     scan(text, needle, cancelled, |range| {

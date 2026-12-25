@@ -362,7 +362,7 @@ fn retained_snapshots_report_their_own_revision() -> Check {
     let old = doc.content().clone();
     let first = all(&old, "ab", 9, || false)?;
     assert_eq!(
-        (first.revision, first.ranges),
+        (first.revision, first.ranges.clone()),
         (Revision(0), vec![0..2, 3..5])
     );
     doc.replace(doc.revision(), 0..0, "zz")?;

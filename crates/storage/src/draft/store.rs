@@ -11,6 +11,12 @@
 //! resumes protection, and the last durable journal stays until it succeeds.
 //! Nothing here reads, names or writes the document a draft came from.
 //!
+//! Dropping a writer keeps its draft. Only `Journal::retire` removes one, and
+//! only when the folder holds nothing but the files that writer made. Every
+//! removal, including of a superseded journal, first checks on Unix that the
+//! name still leads to a file the writer holds open. A different file there
+//! stays, and the writer refuses to go on rather than guess.
+//!
 //! No host uses this store yet. A durable sequence means these calls succeeded:
 //!
 //! - Every system: the journal's bytes were synced. A checkpoint was also read
@@ -111,23 +117,18 @@ impl Store {
             }
             create_folder(&folder)?;
         }
-        self.start(id, &folder, text).inspect_err(|_| {
-            // Nothing was reported durable. Leave whatever cannot be removed.
-            let _ = remove(&journal_path(&folder, 1))
-                .and_then(|()| remove(&folder.join(LEASE)))
-                .and_then(|()| fs::remove_dir(&folder));
-        })
-    }
-
-    fn start(&self, id: DraftId, folder: &Path, text: &str) -> io::Result<Journal> {
-        check_folder(folder)?;
-        let lease = private().create_new(true).open(folder.join(LEASE))?;
-        check_file(&lease)?;
+        // Nothing is reported durable until this returns. A failure removes
+        // what it can, holding the lease so nobody recovers a draft as it goes.
+        let lease = check_folder(&folder)
+            .and_then(|()| private().create_new(true).open(folder.join(LEASE)))
+            .inspect_err(|_| {
+                let _ = fs::remove_dir(&folder);
+            })?;
+        // Another owner that took the lease first keeps the draft, so leave it.
         let lease = Lock::try_hold(lease)?;
-        sync_folder(&self.root)?;
         let mut journal = Journal {
             id,
-            folder: folder.into(),
+            folder,
             _lease: lease,
             sequence: 0,
             durable: 0,
@@ -135,8 +136,17 @@ impl Store {
             stale: None,
             active: None,
         };
-        journal.checkpoint(text)?;
-        Ok(journal)
+        let started = check_file(&journal._lease.0)
+            .and_then(|()| sync_folder(&self.root))
+            .and_then(|()| journal.checkpoint(text));
+        match started {
+            Ok(_) => Ok(journal),
+            Err(error) => {
+                // Leave whatever cannot be removed or verified.
+                let _ = journal.remove_draft();
+                Err(error)
+            }
+        }
     }
 
     /// Hold the draft and verify what it contains without changing any file.
@@ -147,6 +157,8 @@ impl Store {
         let lease = private().open(folder.join(LEASE))?;
         check_file(&lease)?;
         let lease = Lock::try_hold(lease)?;
+        // The lease may have been opened just before its draft was retired.
+        check_named(&lease.0, &folder.join(LEASE))?;
 
         let mut starts = Vec::new();
         for (index, entry) in fs::read_dir(&folder)?.enumerate() {
@@ -229,7 +241,8 @@ pub struct Recovery {
     _lease: Lock,
 }
 
-/// The only writer of one draft. Dropping it keeps the draft for recovery.
+/// The only writer of one draft. Dropping it keeps the draft for recovery, and
+/// only `retire` removes it.
 pub struct Journal {
     id: DraftId,
     folder: PathBuf,
@@ -238,17 +251,24 @@ pub struct Journal {
     sequence: u64,
     durable: u64,
     /// The journal that holds `durable`.
-    base: Option<u64>,
+    base: Option<Owned>,
     /// A superseded or failed journal of ours that may still exist.
-    stale: Option<u64>,
+    stale: Option<Owned>,
+    /// Describes `base` while it takes edits.
     active: Option<Active>,
+}
+
+/// A journal this writer created. Its file stays open, even after a failed
+/// write, so a removal can tell it from a replacement at the same name.
+struct Owned {
+    start: u64,
+    file: File,
 }
 
 /// Edits are replayed into `text` before they are written, so a journal never
 /// holds one that recovery would refuse.
 struct Active {
-    file: File,
-    /// The last sequence written to this file.
+    /// The last sequence written to the base journal.
     sequence: u64,
     text: String,
     bytes: usize,
@@ -279,7 +299,10 @@ impl Journal {
     /// full, has failed or refused an earlier edit. An invalid edit is refused
     /// with `InvalidInput`. Either way only a checkpoint resumes recording.
     pub fn append(&mut self, range: Range<usize>, added: &str) -> io::Result<Option<u64>> {
-        let Some(active) = self.active.as_mut().filter(|active| active.accepting) else {
+        let (Some(active), Some(base)) = (
+            self.active.as_mut().filter(|active| active.accepting),
+            self.base.as_ref(),
+        ) else {
             return Ok(None);
         };
         // Every early return below leaves the journal refusing edits.
@@ -300,7 +323,7 @@ impl Journal {
         let (_, checksum) =
             replay(&frame, self.id, sequence, previous, &mut active.text).map_err(invalid)?;
         self.sequence = sequence;
-        if let Err(error) = write(&active.file, &frame) {
+        if let Err(error) = write(&base.file, &frame) {
             // The journal may now end in part of a frame.
             self.active = None;
             return Err(error);
@@ -318,8 +341,9 @@ impl Journal {
         // After a failed sync the system may forget what it could not write,
         // so a second sync of the same file proves nothing.
         let active = self.active.take().ok_or(ErrorKind::BrokenPipe)?;
+        let base = self.base.as_ref().ok_or(ErrorKind::BrokenPipe)?;
         if self.durable < active.sequence {
-            sync_file(&active.file)?;
+            sync_file(&base.file)?;
             self.durable = active.sequence;
         }
         self.active = Some(active);
@@ -357,21 +381,21 @@ impl Journal {
         self.sequence = start;
         let path = journal_path(&self.folder, start);
         let file = private().create_new(true).open(&path)?;
-        self.stale = Some(start);
+        let file = &self.stale.insert(Owned { start, file }).file;
         // An access list inherited from the folder could share the text.
-        check_file(&file)?;
-        write(&file, &frame)?;
-        sync_file(&file)?;
+        check_file(file)?;
+        write(file, &frame)?;
+        sync_file(file)?;
         sync_folder(&self.folder)?;
         match read_journal(&self.folder, self.id, start)? {
             Ok(prefix) if prefix.stopped.is_none() && prefix.text == current => {}
             _ => return Err(ErrorKind::InvalidData.into()),
         }
 
-        self.stale = self.base.replace(start);
+        let written = self.stale.take();
+        self.stale = std::mem::replace(&mut self.base, written);
         self.durable = start;
         self.active = Some(Active {
-            file,
             sequence: start,
             text: current,
             bytes: 0,
@@ -384,9 +408,78 @@ impl Journal {
         Ok(start)
     }
 
+    /// Remove the draft for good, once the host no longer needs it: its text
+    /// was saved and closed, or the person discarded it. Choosing when is the
+    /// host's decision. Nothing here retires a draft on its own.
+    ///
+    /// Before changing anything this checks that the folder holds only the
+    /// lease and the journals this writer made, as the same files, even after
+    /// a failed write. Otherwise it refuses and every file stays. Nothing is
+    /// removed recursively.
+    ///
+    /// An error after removal began leaves one of these, all held by the lease
+    /// until it returns:
+    ///
+    /// - The newest journal, which recovers to the last durable sequence.
+    /// - A folder without journals, whose recovery verifies no text, or one
+    ///   without a lease, which cannot be recovered. Both count against the
+    ///   quota until discarded.
+    ///
+    /// The draft is never left with only an older journal. Drafts are never
+    /// retired again automatically after an error.
+    pub fn retire(mut self) -> io::Result<()> {
+        self.remove_draft()
+    }
+
+    fn remove_draft(&mut self) -> io::Result<()> {
+        check_folder(&self.folder)?;
+        check_named(&self._lease.0, &self.folder.join(LEASE))?;
+        for (index, entry) in fs::read_dir(&self.folder)?.enumerate() {
+            if index == FOLDER_ENTRIES {
+                return Err(ErrorKind::DirectoryNotEmpty.into());
+            }
+            let entry = entry?;
+            let name = entry.file_name();
+            let start = name.to_str().and_then(journal_start);
+            let held = if name == LEASE {
+                Some(&self._lease.0)
+            } else {
+                [&self.stale, &self.base]
+                    .into_iter()
+                    .flatten()
+                    .find(|owned| Some(owned.start) == start)
+                    .map(|owned| &owned.file)
+            };
+            let Some(held) = held else {
+                return Err(ErrorKind::DirectoryNotEmpty.into());
+            };
+            if !entry.file_type()?.is_file() {
+                return Err(ErrorKind::DirectoryNotEmpty.into());
+            }
+            check_named(held, &entry.path())?;
+        }
+
+        // From here the journal takes no edits and claims nothing new.
+        self.active = None;
+        // A stale journal can be older than the base. Its removal is synced
+        // first so a power loss cannot bring it back as the only journal.
+        // Then no journal may outlive the lease that lets a host find it.
+        for owned in [self.stale.take(), self.base.take()].into_iter().flatten() {
+            remove_held(&owned.file, &journal_path(&self.folder, owned.start))?;
+            sync_folder(&self.folder)?;
+        }
+        remove_held(&self._lease.0, &self.folder.join(LEASE))?;
+        reach()?;
+        fs::remove_dir(&self.folder)?;
+        let root = self.folder.parent().ok_or(ErrorKind::InvalidInput)?;
+        sync_folder(root)
+    }
+
     fn remove_stale(&mut self) -> io::Result<()> {
-        if let Some(start) = self.stale {
-            remove(&journal_path(&self.folder, start))?;
+        // Another file at the old name is never ours to remove, so it refuses
+        // every later checkpoint and keeps the draft as it is.
+        if let Some(stale) = &self.stale {
+            remove_held(&stale.file, &journal_path(&self.folder, stale.start))?;
             self.stale = None;
         }
         Ok(())
@@ -508,6 +601,24 @@ fn check_owner(file: &File) -> io::Result<()> {
     Ok(())
 }
 
+/// Refuse when `path` no longer names `file`. `NotFound` means nothing has the
+/// name, for example because the draft was retired. `AlreadyExists` means
+/// another file has it. Other systems open a store only in tests and are not
+/// checked.
+fn check_named(file: &File, path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let (held, named) = (file.metadata()?, fs::symlink_metadata(path)?);
+        if (held.dev(), held.ino()) != (named.dev(), named.ino()) {
+            return Err(ErrorKind::AlreadyExists.into());
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (file, path);
+    Ok(())
+}
+
 fn is_link(metadata: &Metadata) -> bool {
     #[cfg(windows)]
     {
@@ -542,6 +653,18 @@ fn sync_folder(path: &Path) -> io::Result<()> {
     #[cfg(not(unix))]
     let _ = path;
     Ok(())
+}
+
+/// Remove `path` only while it names `file`, which this writer holds open. A
+/// name that is already gone counts as removed, since nothing else had it.
+///
+/// Another process of the same user can still replace the file between the
+/// check and the removal. The private folder keeps out everyone else.
+fn remove_held(file: &File, path: &Path) -> io::Result<()> {
+    match check_named(file, path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        checked => checked.and_then(|()| remove(path)),
+    }
 }
 
 fn remove(path: &Path) -> io::Result<()> {

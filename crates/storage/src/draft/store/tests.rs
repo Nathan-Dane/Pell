@@ -1,13 +1,17 @@
 use super::*;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 thread_local! {
     /// Steps left before a failure, and whether every later step fails too.
     static FAULT: Cell<Option<(usize, bool)>> = const { Cell::new(None) };
     static FIRED: Cell<bool> = const { Cell::new(false) };
+    /// Runs before every step, as another owner could at that moment.
+    static PROBE: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
 }
 
 pub(super) fn reach() -> io::Result<()> {
+    PROBE.with_borrow(|probe| probe.as_ref().map(|probe| probe()));
     FAULT.with(|fault| match fault.get() {
         None => Ok(()),
         Some((0, killed)) => {
@@ -537,7 +541,7 @@ fn a_failed_checkpoint_of_skipped_edits_stops_the_journal_until_a_retry() -> io:
 /// Recover from another owner's view while `journal` keeps its lease.
 fn text_while(store: &Store, journal: &Journal, id: DraftId) -> (String, u64) {
     let folder = store.folder(id);
-    let start = journal.base.expect("durable journal");
+    let start = journal.base.as_ref().expect("durable journal").start;
     let prefix = read_journal(&folder, id, start)
         .expect("readable")
         .expect("draft");
@@ -640,5 +644,456 @@ fn folders_with_an_access_list_are_refused() -> io::Result<()> {
     grant(&store.root)?;
     let error = store.create("b").err().expect("shared root");
     assert_eq!(error.kind(), ErrorKind::Unsupported);
+    Ok(())
+}
+
+/// Before every step, try to lease each draft except `idle` as a lister
+/// would, and count the times that succeeds.
+fn probe_leases(store: &Store, idle: &[DraftId]) -> Rc<Cell<usize>> {
+    let taken = Rc::new(Cell::new(0));
+    let (root, count) = (store.root.clone(), taken.clone());
+    let idle: Vec<_> = idle.iter().map(|&id| store.folder(id)).collect();
+    PROBE.set(Some(Box::new(move || {
+        for entry in fs::read_dir(&root).into_iter().flatten().flatten() {
+            if idle.contains(&entry.path()) {
+                continue;
+            }
+            // The same guard as the store, so a lease is never left held.
+            if let Ok(lease) = options().open(entry.path().join(LEASE))
+                && Lock::try_hold(lease).is_ok()
+            {
+                count.set(count.get() + 1);
+            }
+        }
+    })));
+    taken
+}
+
+#[test]
+fn a_failed_start_removes_its_files_while_holding_the_lease() -> io::Result<()> {
+    for step in 0.. {
+        let dir = tempfile::tempdir()?;
+        let store = store(&dir);
+        let taken = probe_leases(&store, &[]);
+        FAULT.set(Some((step, false)));
+        let result = store.create("a");
+        let failed = disarm();
+        PROBE.set(None);
+        assert_eq!(taken.get(), 0, "step {step}");
+        if !failed {
+            result?;
+            assert!(step > 3, "the start has real steps to interrupt");
+            return Ok(());
+        }
+        assert!(result.is_err());
+        assert!(drafts(&store).is_empty(), "step {step}");
+    }
+    unreachable!("the start ends")
+}
+
+/// A journal holding "b!" at sequence 3, with its older journal "a" left
+/// behind by a removal that failed.
+fn with_stale(store: &Store) -> io::Result<Journal> {
+    let mut journal = store.create("a")?;
+    FAULT.set(Some((3, false)));
+    assert_eq!(journal.checkpoint("b")?, 2);
+    assert!(disarm());
+    assert_eq!(journal.append(1..1, "!")?, Some(3));
+    assert_eq!(journal.sync()?, 3);
+    assert_eq!(journals(store, journal.id()), 2);
+    Ok(journal)
+}
+
+#[test]
+fn only_retirement_returns_room_to_the_store() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Store::open(&dir.path().join("drafts"), 2)?;
+    let kept = store.create("kept")?;
+    let kept_id = kept.id();
+    let other = with_stale(&store)?;
+    let full = |store: &Store| store.create("new").err().map(|error| error.kind());
+    assert_eq!(full(&store), Some(ErrorKind::QuotaExceeded));
+
+    // Dropping keeps the draft and its room.
+    drop(kept);
+    assert_eq!(full(&store), Some(ErrorKind::QuotaExceeded));
+    assert_eq!(text(&store, kept_id), ("kept".into(), 1));
+
+    let other_id = other.id();
+    other.retire()?;
+    assert!(!store.folder(other_id).exists());
+    assert_eq!(drafts(&store), [kept_id]);
+    assert_eq!(text(&store, kept_id), ("kept".into(), 1));
+    let mut new = store.create("new")?;
+    assert_eq!(new.append(3..3, "!")?, Some(2));
+    new.sync()?;
+    let new_id = new.id();
+    new.retire()?;
+    assert_eq!(drafts(&store), [kept_id]);
+    assert!(store.recover(new_id).is_err());
+    Ok(())
+}
+
+#[test]
+fn retirement_holds_the_lease_until_nothing_is_left() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = store(&dir);
+    let journal = with_stale(&store)?;
+    let id = journal.id();
+    // A lister opened the lease just before retirement began.
+    let early = File::open(store.folder(id).join(LEASE))?;
+    let taken = probe_leases(&store, &[]);
+    journal.retire()?;
+    PROBE.set(None);
+    assert_eq!(taken.get(), 0);
+    // It can lock the file it opened, but that file names no draft any more.
+    let early = Lock::try_hold(early)?;
+    // Only Unix compares file identities.
+    #[cfg(unix)]
+    assert!(check_named(&early.0, &store.folder(id).join(LEASE)).is_err());
+    drop(early);
+    assert_eq!(
+        store.recover(id).err().map(|error| error.kind()),
+        Some(ErrorKind::NotFound)
+    );
+    Ok(())
+}
+
+#[test]
+fn an_interrupted_retirement_never_leaves_older_text_or_touches_another_draft() -> io::Result<()> {
+    for stale in [false, true] {
+        for step in 0.. {
+            let dir = tempfile::tempdir()?;
+            let store = store(&dir);
+            let other = store.create("other")?.id();
+            let journal = if stale {
+                with_stale(&store)?
+            } else {
+                let mut journal = store.create("b")?;
+                journal.append(1..1, "!")?;
+                journal.sync()?;
+                journal
+            };
+            let id = journal.id();
+            let durable = journal.durable();
+            let taken = probe_leases(&store, &[other]);
+            FAULT.set(Some((step, true)));
+            let result = journal.retire();
+            let killed = disarm();
+            PROBE.set(None);
+            assert_eq!(taken.get(), 0, "step {step}");
+            assert_eq!(result.is_err(), killed, "step {step}");
+            assert_eq!(text(&store, other), ("other".into(), 1), "step {step}");
+
+            let folder = store.folder(id);
+            if !killed {
+                assert!(!folder.exists());
+                assert_eq!(drafts(&store), [other]);
+                assert!(step > 3, "retirement has real steps to interrupt");
+                break;
+            }
+            if !folder.exists() {
+                // Only syncing the root's entry was left.
+                assert_eq!(drafts(&store), [other]);
+                continue;
+            }
+            // Either the newest journal, or no journal at all.
+            let left: Vec<_> = fs::read_dir(&folder)?
+                .map(|entry| entry.map(|entry| entry.file_name()))
+                .collect::<io::Result<_>>()?;
+            let journals = left.iter().filter(|name| *name != LEASE).count();
+            match store.recover(id) {
+                Ok(found) if journals > 0 => {
+                    let prefix = found.prefix.expect("newest journal");
+                    assert_eq!((prefix.text, prefix.sequence), ("b!".into(), durable));
+                }
+                Ok(found) => assert!(found.prefix.is_err(), "step {step}"),
+                Err(error) => {
+                    assert_eq!(error.kind(), ErrorKind::NotFound, "step {step}");
+                    assert!(left.is_empty(), "no journal outlives the lease");
+                }
+            }
+            // Removing the stale journal, syncing, then removing the base.
+            let expected = if stale { [2, 1, 1] } else { [1, 0, 0] };
+            assert_eq!(
+                journals,
+                expected.get(step).copied().unwrap_or(0),
+                "step {step}"
+            );
+            // The leftover still counts until something discards it.
+            assert_eq!(drafts(&store).len(), 2);
+        }
+    }
+    Ok(())
+}
+
+/// Refused by a check, before any step that changes the disk, leaving every
+/// file as it was and the draft recoverable. Another draft is never probed.
+fn assert_refused(store: &Store, journal: Journal, other: DraftId, case: &str) -> io::Result<()> {
+    let folder = store.folder(journal.id());
+    let before = listing(&folder)?;
+    let taken = probe_leases(store, &[other]);
+    FAULT.set(Some((0, true)));
+    assert!(journal.retire().is_err(), "{case}");
+    assert!(!disarm(), "{case}");
+    PROBE.set(None);
+    assert_eq!(taken.get(), 0, "{case}");
+    assert_eq!(listing(&folder)?, before, "{case}");
+    Ok(())
+}
+
+/// Write the same bytes back as a new file, so only its identity changes.
+#[cfg(unix)]
+fn replace_file(path: &Path) -> io::Result<()> {
+    let bytes = fs::read(path)?;
+    fs::remove_file(path)?;
+    private().create_new(true).open(path)?.write_all(&bytes)
+}
+
+#[test]
+fn unexpected_contents_or_a_replaced_file_refuse_before_any_removal() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    // Every refused draft is kept, so each case needs its own room.
+    let store = Store::open(&dir.path().join("drafts"), 16)?;
+    let other = store.create("other")?.id();
+    type Plant = fn(&Path) -> io::Result<()>;
+    #[allow(unused_mut)]
+    let mut plants: Vec<(&str, Plant)> = vec![
+        ("extra file", |folder| {
+            fs::write(folder.join("notes.txt"), "keep")
+        }),
+        ("nested folder", |folder| {
+            fs::create_dir(folder.join("nested"))
+        }),
+        ("unowned journal", |folder| {
+            fs::write(journal_path(folder, 9), "keep")
+        }),
+        ("moved lease", |folder| {
+            fs::rename(folder.join(LEASE), folder.join("old-lease"))?;
+            fs::write(folder.join(LEASE), "")
+        }),
+    ];
+    // Only Unix compares file identities.
+    #[cfg(unix)]
+    plants.extend([
+        (
+            "replaced base",
+            (|folder| replace_file(&journal_path(folder, 2))) as Plant,
+        ),
+        ("replaced stale", |folder| {
+            replace_file(&journal_path(folder, 1))
+        }),
+        ("replaced lease", |folder| replace_file(&folder.join(LEASE))),
+    ]);
+    for (case, plant) in plants {
+        let journal = with_stale(&store)?;
+        let id = journal.id();
+        plant(&store.folder(id))?;
+        assert_refused(&store, journal, other, case)?;
+        assert_eq!(text(&store, id), ("b!".into(), 3), "{case}");
+    }
+    // More entries than a draft can hold are not all read.
+    let journal = with_stale(&store)?;
+    let id = journal.id();
+    for index in 0..FOLDER_ENTRIES {
+        fs::write(store.folder(id).join(format!("extra-{index}")), "keep")?;
+    }
+    assert_refused(&store, journal, other, "too many entries")?;
+    assert_eq!(text(&store, other), ("other".into(), 1));
+    Ok(())
+}
+
+/// After a failed write the base or stale journal no longer takes edits, but
+/// its file is still held, so retirement can still tell it from a replacement.
+#[test]
+fn a_failed_write_keeps_each_journal_verifiable_for_retirement() -> io::Result<()> {
+    type Fail = fn(&mut Journal) -> io::Result<()>;
+    let failures: [(&str, Fail, &[u64]); 2] = [
+        // The append's write fails, leaving part of a frame on the base.
+        (
+            "append",
+            |journal| journal.append(1..1, "b").map(drop),
+            &[1],
+        ),
+        // The checkpoint's write fails, leaving a stale partial journal 2.
+        (
+            "checkpoint",
+            |journal| journal.checkpoint("ab").map(drop),
+            &[1, 2],
+        ),
+    ];
+    for (case, fail, owned) in failures {
+        // `None` retires unchanged. Only Unix compares file identities.
+        let replaced = owned.iter().copied().map(Some).filter(|_| cfg!(unix));
+        for target in std::iter::once(None).chain(replaced) {
+            let dir = tempfile::tempdir()?;
+            let store = store(&dir);
+            let other = store.create("other")?.id();
+            let mut journal = store.create("a")?;
+            let id = journal.id();
+            FAULT.set(Some((0, false)));
+            assert!(fail(&mut journal).is_err(), "{case}");
+            assert!(disarm(), "{case}");
+            assert_eq!(journal.append(1..1, "b")?, None, "{case}");
+            assert_eq!(journal.durable(), 1, "{case}");
+            let folder = store.folder(id);
+            let Some(start) = target else {
+                journal.retire()?;
+                assert!(!folder.exists(), "{case}");
+                assert_eq!(drafts(&store), [other], "{case}");
+                continue;
+            };
+            #[cfg(unix)]
+            replace_file(&journal_path(&folder, start))?;
+            let case = format!("{case}, replaced journal {start}");
+            assert_refused(&store, journal, other, &case)?;
+            let found = store.recover(id)?;
+            let prefix = found.prefix.expect("durable journal");
+            assert_eq!((prefix.text.as_str(), prefix.sequence), ("a", 1), "{case}");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_in_place_of_a_journal_refuses_and_is_kept() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = store(&dir);
+    let journal = with_stale(&store)?;
+    let folder = store.folder(journal.id());
+    let outside = dir.path().join("outside");
+    fs::write(&outside, "keep")?;
+    let stale = journal_path(&folder, 1);
+    fs::remove_file(&stale)?;
+    std::os::unix::fs::symlink(&outside, &stale)?;
+    let error = journal.retire().expect_err("link");
+    assert_eq!(error.kind(), ErrorKind::DirectoryNotEmpty);
+    assert!(fs::symlink_metadata(&stale)?.is_symlink());
+    assert_eq!(fs::read(&outside)?, b"keep");
+    assert!(journal_path(&folder, 2).is_file());
+    Ok(())
+}
+
+/// Names and contents of every file in `folder`, in order.
+fn listing(folder: &Path) -> io::Result<Vec<(std::ffi::OsString, Option<Vec<u8>>)>> {
+    let mut found = fs::read_dir(folder)?
+        .map(|entry| {
+            let entry = entry?;
+            let bytes = entry.file_type()?.is_file().then(|| fs::read(entry.path()));
+            Ok((entry.file_name(), bytes.transpose()?))
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    found.sort();
+    Ok(found)
+}
+
+/// A stale journal whose removal failed was then moved away, and an unrelated
+/// file took its name. Retrying the removal must refuse and keep that file.
+#[cfg(unix)]
+#[test]
+fn a_retried_removal_keeps_another_file_at_the_stale_name() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = store(&dir);
+    let mut journal = store.create("one")?;
+    let id = journal.id();
+    FAULT.set(Some((3, false)));
+    assert_eq!(journal.checkpoint("two")?, 2);
+    assert!(disarm());
+    let path = journal_path(&store.folder(id), 1);
+    fs::rename(&path, dir.path().join("moved"))?;
+    fs::write(&path, b"unrelated")?;
+
+    for _ in 0..2 {
+        let error = journal.checkpoint("three").expect_err("another file");
+        assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&path)?, b"unrelated");
+    }
+    // The text did not change, so the live journal still takes edits.
+    assert_eq!(journal.append(3..3, "!")?, Some(3));
+    assert_eq!(journal.sync()?, 3);
+    assert_eq!(fs::read(&path)?, b"unrelated");
+    assert_eq!(text_while(&store, &journal, id), ("two!".into(), 3));
+    Ok(())
+}
+
+/// The base journal was replaced by another file before an ordinary
+/// checkpoint. The new journal is kept and the other file is never removed.
+#[cfg(unix)]
+#[test]
+fn a_replaced_base_survives_an_ordinary_checkpoint() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = store(&dir);
+    let mut journal = store.create("a")?;
+    let id = journal.id();
+    let path = journal_path(&store.folder(id), 1);
+    replace_file(&path)?;
+    let replaced = fs::read(&path)?;
+
+    assert_eq!(journal.checkpoint("b")?, 2);
+    assert_eq!(fs::read(&path)?, replaced);
+    assert_eq!(journals(&store, id), 2);
+    // Every later checkpoint refuses rather than leave a third journal.
+    let error = journal.checkpoint("c").expect_err("another file");
+    assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+    assert_eq!(fs::read(&path)?, replaced);
+    assert_eq!(journal.append(1..1, "!")?, None);
+    drop(journal);
+    assert_eq!(text(&store, id), ("b".into(), 2));
+    Ok(())
+}
+
+/// The start fails at the journal's sync, after another file took the name of
+/// the journal or the lease. Cleanup removes nothing it cannot prove is its own.
+#[cfg(unix)]
+#[test]
+fn a_failed_start_keeps_a_replaced_journal_or_lease() -> io::Result<()> {
+    for name in ["0000000000000001.draft", LEASE] {
+        let dir = tempfile::tempdir()?;
+        let store = store(&dir);
+        let root = store.root.clone();
+        let replaced = Rc::new(Cell::new(false));
+        let done = replaced.clone();
+        PROBE.set(Some(Box::new(move || {
+            let Some(folder) = fs::read_dir(&root)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|entry| entry.path())
+                .find(|path| path.is_dir())
+            else {
+                return;
+            };
+            if !done.get() && journal_path(&folder, 1).exists() {
+                done.set(true);
+                replace_file(&folder.join(name)).expect("replace");
+            }
+        })));
+        // Create the folder, sync the root, write, then fail the file sync.
+        FAULT.set(Some((3, false)));
+        let result = store.create("a");
+        assert!(disarm(), "{name}");
+        PROBE.set(None);
+        assert!(replaced.get(), "{name}");
+        assert!(result.is_err(), "{name}");
+        let [id] = drafts(&store)[..] else {
+            panic!("{name}: the draft folder stays");
+        };
+        let left = listing(&store.folder(id))?;
+        let names: Vec<_> = left.iter().map(|(name, _)| name.clone()).collect();
+        assert_eq!(names, ["0000000000000001.draft", LEASE], "{name}");
+    }
+    Ok(())
+}
+
+#[test]
+fn retirement_succeeds_when_a_stale_journal_is_already_gone() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = store(&dir);
+    let journal = with_stale(&store)?;
+    let id = journal.id();
+    fs::remove_file(journal_path(&store.folder(id), 1))?;
+    journal.retire()?;
+    assert!(drafts(&store).is_empty());
     Ok(())
 }

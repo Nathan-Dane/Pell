@@ -1005,11 +1005,11 @@ fn a_retried_removal_keeps_another_file_at_the_stale_name() -> io::Result<()> {
     fs::write(&path, b"unrelated")?;
 
     for _ in 0..2 {
-        let error = journal.checkpoint("three").expect_err("another file");
+        let error = journal.checkpoint("two").expect_err("another file");
         assert_eq!(error.kind(), ErrorKind::AlreadyExists);
         assert_eq!(fs::read(&path)?, b"unrelated");
     }
-    // The text did not change, so the live journal still takes edits.
+    // Each retry held the same text, so the live journal still takes edits.
     assert_eq!(journal.append(3..3, "!")?, Some(3));
     assert_eq!(journal.sync()?, 3);
     assert_eq!(fs::read(&path)?, b"unrelated");

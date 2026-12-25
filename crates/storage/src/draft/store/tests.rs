@@ -1285,10 +1285,11 @@ fn every_draft_is_listed_and_recovery_tells_each_kind_apart() -> io::Result<()> 
     let kept = |text: &str| store.create(text).map(|journal| journal.id());
     let good = kept("good")?;
     let busy = store.create("busy")?;
-    let mut torn = store.create("torn")?;
-    torn.append(4..4, "!")?;
-    torn.sync()?;
-    let torn = torn.id();
+    let mut journal = store.create("torn")?;
+    journal.append(4..4, "!")?;
+    journal.sync()?;
+    let torn = journal.id();
+    drop(journal);
     let [corrupt, lease_only, leaseless, unreadable] =
         ["corrupt", "lease", "leaseless", "unreadable"].map(kept);
     let [corrupt, lease_only, leaseless, unreadable] =

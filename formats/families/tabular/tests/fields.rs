@@ -3,7 +3,7 @@ use std::borrow::Cow;
 use pell_format_tabular::{
     Dialect, End, Field, FieldError,
     Form::{Bare, Malformed, Quoted},
-    MAX_FIELDS, Scanner, fields, value,
+    MAX_FIELDS, Scanner, decoded_offset, fields, value,
 };
 
 const COMMA: Dialect = Dialect {
@@ -145,4 +145,21 @@ fn invalid_offsets_and_quotes_are_errors() {
             Err(FieldError::InvalidQuotes)
         );
     }
+}
+
+#[test]
+fn decoded_offsets_count_complete_escapes_in_absolute_byte_coordinates() {
+    let at = 1_u64 << 33;
+    let record = "x,\"港\"\"b\",,tail".as_bytes();
+    let mut row = Vec::new();
+    fields(record, at, COMMA, &mut row).expect("complete");
+    let offset =
+        |column: usize, byte: u64| decoded_offset(record, at, &row[column], COMMA, at + byte);
+    for (byte, decoded) in [(2, 0), (3, 0), (6, 3), (7, 3), (8, 4), (9, 5), (10, 5)] {
+        assert_eq!(offset(1, byte), Ok(decoded));
+    }
+    assert_eq!(offset(1, 1), Err(FieldError::InvalidRange));
+    assert_eq!(offset(1, 11), Err(FieldError::InvalidRange));
+    assert_eq!(offset(2, 11), Ok(0));
+    assert_eq!(offset(3, 14), Ok(2));
 }

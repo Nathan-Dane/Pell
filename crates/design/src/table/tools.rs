@@ -1,0 +1,137 @@
+//! For controls and overlays, x starts at the client's left edge and y
+//! starts just below the header. The grid extends behind the toolbar.
+use super::Bounds;
+use crate::placement::{self, GROUP, LowerBounds, LowerInput, StatusInput, StatusSide};
+use crate::{CONTROL_HEIGHT, ISLAND_INSET};
+
+pub const LABEL_PADDING: f32 = 6.;
+const INSET: f32 = 8.;
+const COUNT: usize = 9;
+const SPLIT: usize = 5;
+
+pub struct Layout {
+    pub bar: Bounds,
+    /// Header, pin, compact, sort, filter, undo, redo, save and save as.
+    pub targets: [Bounds; COUNT],
+    pub divider: Bounds,
+    pub status: Option<Status>,
+    /// Pane-local bounds for Automatic::layout, measured from the pane's
+    /// left edge below the header. Keep the full Viewport unchanged.
+    pub usable: Bounds,
+    width: f32,
+}
+
+pub struct Status {
+    pub bounds: Bounds,
+    pub show_details: bool,
+}
+
+/// Supply the actual sidebar inset, shared button gap and unpadded widths
+/// for position and dimensions. Omit the bar if its controls cannot fit.
+pub fn layout(width: f32, height: f32, sidebar: f32, gap: f32, labels: [f32; 2]) -> Option<Layout> {
+    let pane = width - sidebar;
+    let step = CONTROL_HEIGHT + gap;
+    let margin = 5.;
+    let rule = margin * 2. + 1.;
+    let span = ISLAND_INSET * 2. + COUNT as f32 * step + rule;
+    if !(width.is_finite() && height.is_finite() && sidebar >= 0. && gap >= 0. && height >= GROUP) {
+        return None;
+    }
+    let lower = |document_width: Option<f32>| {
+        placement::lower(LowerInput {
+            client_width: width,
+            left_inset: sidebar,
+            right_inset: 0.,
+            tools_width: span,
+            tools_height: GROUP,
+            status: document_width.map(|document_width| StatusInput {
+                side: StatusSide::Right,
+                document_width,
+                selection_width: None,
+                selection_kind: None,
+            }),
+            sheet_open: false,
+        })
+    };
+    // Fit whole labels within the budget that keeps the tools centered.
+    let [position, size] = labels.map(|w| w.max(0.) + 2. * LABEL_PADDING);
+    let full = position + size + gap;
+    let row = lower(Some(full)).status.and_then(|lane| {
+        [full, position]
+            .into_iter()
+            .find(|&w| w <= lane.centered_width_limit)
+    });
+    let placed = lower(row);
+    let bounds = |b: LowerBounds| {
+        let top = (height - b.bottom - b.height).max(0.);
+        Bounds {
+            left: b.left,
+            top,
+            right: b.left + b.width,
+            bottom: top + b.height,
+        }
+    };
+    let bar = bounds(placed.tools.filter(|b| b.width == span)?);
+    let status = placed.status.map(|s| Status {
+        bounds: bounds(s.shell),
+        show_details: row == Some(full),
+    });
+    let start = bar.left + ISLAND_INSET;
+    let targets = std::array::from_fn(|i| {
+        let left = start + i as f32 * step + if i >= SPLIT { rule + gap } else { 0. };
+        Bounds {
+            left,
+            top: bar.top + ISLAND_INSET,
+            right: left + CONTROL_HEIGHT,
+            bottom: bar.bottom - ISLAND_INSET,
+        }
+    });
+    let x = start + SPLIT as f32 * step + margin;
+    let y = bar.top + (GROUP - 17.) / 2.;
+    let divider = Bounds {
+        left: x,
+        top: y,
+        right: x + 1.,
+        bottom: y + 17.,
+    };
+
+    let usable = Bounds {
+        left: 0.,
+        top: 0.,
+        right: pane,
+        bottom: bar.top,
+    };
+    Some(Layout {
+        bar,
+        targets,
+        divider,
+        status,
+        usable,
+        width,
+    })
+}
+
+impl Layout {
+    pub fn popover(&self, index: usize, height: f32) -> Option<Bounds> {
+        self.tip(index, 268., height)
+    }
+
+    /// Use measured outer dimensions. Constrain content to the returned
+    /// bounds and omit it when there is no space above the toolbar.
+    pub fn tip(&self, index: usize, width: f32, height: f32) -> Option<Bounds> {
+        let target = self.targets.get(index)?;
+        let bottom = self.bar.top - INSET;
+        if !(width > 0. && height > 0. && bottom > INSET) {
+            return None;
+        }
+        let width = width.min(self.width - 2. * INSET);
+        let left =
+            ((target.left + target.right - width) / 2.).clamp(INSET, self.width - INSET - width);
+        Some(Bounds {
+            left,
+            top: (bottom - height).max(INSET),
+            right: left + width,
+            bottom,
+        })
+    }
+}

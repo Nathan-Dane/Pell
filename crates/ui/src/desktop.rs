@@ -20,10 +20,11 @@ use pell_design::{
 use pell_views::operations::{FileKind, PickerCompletion};
 use pell_views::{
     CloseStep,
+    commands::{Command, Home, Pending, offers},
     file_type::FileType,
     operations::{Continuation, FileCommand, FileCompletion, FileMenu, OpenId},
     presentation::{
-        CloseRequest, Content, Intent,
+        CloseRequest, Intent,
         files::{FileDetails, Opened, labels as text},
         shell::{self, Tab, graphemes},
     },
@@ -513,90 +514,12 @@ impl Trigger {
     }
 }
 
-/// Where an action is offered when the header has room for every control.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Home {
-    Plus,
-    File,
-    More,
-    /// Elsewhere in the window, whatever its width.
-    Window,
-}
-
-/// Background file work that makes some commands wait.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Pending {
-    Nothing,
-    Opens,
-    Save,
-}
-
-impl Pending {
-    /// Whether an action could run now. Running it checks again.
-    fn allows(self, action: &Action) -> bool {
-        match action {
-            Action::Command(FileCommand::New | FileCommand::Open) => self != Self::Save,
-            Action::Command(FileCommand::Save | FileCommand::SaveAs) | Action::Close => {
-                self == Self::Nothing
-            }
-            _ => true,
-        }
-    }
-}
-
-/// The one list behind More and All actions. It holds only what the document
-/// supports now, so neither menu offers a command that cannot run.
+/// Map portable offers to the desktop routes shared by both menus.
 fn actions(screen: &Screen, pending: Pending) -> Vec<(Home, Tool, Action)> {
-    let command = |home, command: FileCommand| (home, command.tool(), Action::Command(command));
-    let list_page = |section| Action::Page(Page::List(section));
-    let mut list = vec![
-        command(Home::Plus, FileCommand::New),
-        command(Home::Plus, FileCommand::Open),
-        (Home::Plus, Tool::Recent, list_page(Section::Recent)),
-    ];
-    if let Screen::Example(presenter) = screen {
-        if presenter.can_save() {
-            list.push(command(Home::File, FileCommand::Save));
-        }
-        list.push(command(Home::File, FileCommand::SaveAs));
-    }
-    if screen.details().is_some() {
-        list.push((Home::File, Tool::FileDetails, Action::Details));
-    }
-    list.push((Home::File, Tool::CloseTab, Action::Close));
-    let mut controls = Vec::new();
-    match screen {
-        Screen::Example(presenter) => {
-            let view = presenter.present();
-            controls.extend(view.view_destination().map(|item| (Home::More, item)));
-            controls.push((Home::Window, view.undo));
-            if let Content::Note { redo, .. } | Content::Source { redo, .. } = view.content {
-                controls.push((Home::Window, redo));
-            }
-        }
-        Screen::Inspection(reader) => {
-            let view = reader.present();
-            controls.extend(view.edit_copy.map(|(item, _)| (Home::Window, item)));
-            controls.extend(view.navigation.map(|item| (Home::Window, item)));
-        }
-    }
-    list.extend(controls.into_iter().filter_map(|(home, item)| {
-        let intent = item.activation?;
-        let tool = item.tool.expect("a document control is a tool");
-        Some((home, tool, Action::Control(item.id, intent)))
-    }));
-    list.push((Home::Window, Tool::OpenTabs, list_page(Section::Tabs)));
-    list.push((Home::Window, Tool::UnsavedTabs, list_page(Section::Unsaved)));
-    if matches!(screen, Screen::Example(_)) {
-        list.push((Home::More, Tool::Outline, Action::Page(Page::Overview)));
-        list.push((
-            Home::Window,
-            Tool::DocumentDetails,
-            Action::Page(Page::Document),
-        ));
-    }
-    list.retain(|(.., action)| pending.allows(action));
-    list
+    offers(screen, pending)
+        .into_iter()
+        .map(|(home, tool, command)| (home, tool, Action::from(command)))
+        .collect()
 }
 
 /// Actions whose control folded away, then those that live in More.
@@ -708,6 +631,22 @@ enum Action {
     Open(PathBuf),
     /// A row of the headings in Document overview.
     Heading(usize),
+}
+
+impl From<Command> for Action {
+    fn from(command: Command) -> Self {
+        match command {
+            Command::File(file) => Self::Command(file),
+            Command::Control(id, intent) => Self::Control(id, intent),
+            Command::FileDetails => Self::Details,
+            Command::Close => Self::Close,
+            Command::Recent => Self::Page(Page::List(Section::Recent)),
+            Command::OpenTabs => Self::Page(Page::List(Section::Tabs)),
+            Command::UnsavedTabs => Self::Page(Page::List(Section::Unsaved)),
+            Command::Overview => Self::Page(Page::Overview),
+            Command::DocumentDetails => Self::Page(Page::Document),
+        }
+    }
 }
 
 impl Action {
@@ -2236,7 +2175,7 @@ mod tests {
 
     #[test]
     fn more_takes_over_folded_controls_and_always_leads_to_every_action() {
-        let mut screen = untitled();
+        let screen = untitled();
         let more = |screen: &Screen, plus, file| {
             labels(more_actions(screen, Pending::Nothing, plus, file))
         };
@@ -2258,36 +2197,21 @@ mod tests {
             more(&screen, false, false)[..3],
             [text::NEW, text::OPEN, text::RECENT]
         );
-        let all = |screen: &Screen| all_labels(screen, Pending::Nothing);
+        let listed: Vec<_> = actions(&screen, Pending::Nothing)
+            .into_iter()
+            .map(|(_, tool, _)| tool.label())
+            .collect();
         // Everything More can show, apart from its own link, is in the full list.
-        let listed = all(&screen);
         for label in more(&screen, false, false) {
             assert!(
                 label == text::ALL_ACTIONS || listed.contains(&label),
                 "{label}"
             );
         }
-
-        // Undo appears only while it can run.
-        assert!(!listed.contains(&"Undo"));
-        let Screen::Example(presenter) = &mut screen else {
-            panic!("editor")
-        };
-        let input = presenter.source_input().expect("input");
-        presenter.replace_source(&input, "text").expect("edit");
-        let listed = all(&screen);
-        assert!(listed.contains(&"Undo") && !listed.contains(&"Redo"));
-    }
-
-    fn all_labels(screen: &Screen, pending: Pending) -> Vec<&'static str> {
-        actions(screen, pending)
-            .into_iter()
-            .map(|(_, tool, _)| tool.label())
-            .collect()
     }
 
     #[test]
-    fn pending_file_work_hides_only_the_commands_it_would_refuse() {
+    fn folded_commands_follow_pending_file_work() {
         let screen = untitled();
         for (pending, hidden) in [
             (Pending::Nothing, &[][..]),
@@ -2302,10 +2226,6 @@ mod tests {
                 list
             };
             assert_eq!(
-                all_labels(&screen, pending),
-                without(all_labels(&screen, Pending::Nothing))
-            );
-            assert_eq!(
                 labels(more_actions(&screen, pending, false, false)),
                 without(labels(more_actions(
                     &screen,
@@ -2314,7 +2234,6 @@ mod tests {
                     false
                 )))
             );
-            assert!(!pending.allows(&Action::Command(FileCommand::Save)) || hidden.is_empty());
         }
     }
 
@@ -2443,40 +2362,6 @@ mod tests {
             retire_press(&mut press, &event);
             assert_eq!(press, None);
         }
-    }
-
-    #[test]
-    fn a_read_only_tab_offers_no_editing_actions() {
-        use pell_views::presentation::{Inspection, SourcePage, SourceSpan};
-        let mut reader = Inspection::new(|_| {
-            Ok(SourcePage {
-                offset: 0,
-                editable: None,
-                spans: vec![SourceSpan::Raw(vec![255])],
-                more: true,
-            })
-        })
-        .with_path("data.bin".into());
-        let reply = reader.take_read().expect("page").execute();
-        assert!(reader.deliver(reply));
-        let screen = Screen::Inspection(reader);
-        let list = more_actions(&screen, Pending::Nothing, false, false);
-        assert_eq!(
-            labels(list),
-            [
-                text::NEW,
-                text::OPEN,
-                text::RECENT,
-                text::DETAILS,
-                text::CLOSE_TAB,
-                text::ALL_ACTIONS,
-            ]
-        );
-        // The next page exists, the previous one does not.
-        let pages = actions(&screen, Pending::Nothing)
-            .into_iter()
-            .filter(|(.., action)| matches!(action, Action::Control(..)));
-        assert_eq!(pages.count(), 1);
     }
 
     #[test]

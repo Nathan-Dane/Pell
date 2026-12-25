@@ -65,6 +65,14 @@ icons! {
     ZoomOut,
     ZoomReset,
     Results,
+    // Table tools.
+    HeaderRow,
+    PinColumns,
+    CompactSpacing,
+    SortRows,
+    SortAscending,
+    SortDescending,
+    Filter,
     // What can be written in Markdown.
     Heading,
     Bold,

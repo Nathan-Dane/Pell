@@ -6,6 +6,12 @@ Read the [desktop guide](docs/guide.md) for what users can do today.
 Keep changes focused. Use short kind/task-slug branches and pull requests.
 Keep private studies, transcripts, local documents and credentials out of Git.
 
+- Before implementing from a prototype, state what it demonstrates and
+  excludes. Approval covers only named behavior and appearance. Treat
+  surrounding placeholders as incidental. Resolve consequential uncertainty
+  before coding and check scope again in review.
+- Keep format-specific code minimal. Reuse shared shell and control behavior.
+  Require an explicit product need for exceptions.
 - Preserve untouched bytes. View changes must never dirty a document.
 - Keep one revisioned history across views and authorized MCP operations.
 - Keep input responsive. Bound expensive work and discard stale results.

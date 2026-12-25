@@ -1,4 +1,4 @@
-use super::{Dialect, GridState, IndexKey, TableError, TableIndex, index::Offsets};
+use super::{Dialect, GridState, IndexKey, TableError, TableIndex, TablePane, index::Offsets};
 use crate::surface::{ContentKey, Display, SurfaceKey};
 use pell_actions::{OpenId, SavedText};
 use std::sync::{
@@ -18,6 +18,7 @@ pub(crate) struct Table {
     content: ContentKey,
     dialect: Dialect,
     ready: Option<Ready>,
+    state: TablePane,
     current: Option<Request>,
     running: Arc<()>,
 }
@@ -34,6 +35,7 @@ impl Table {
             pane,
             content,
             dialect,
+            state: TablePane::default(),
             ready: Some(Ready {
                 bytes,
                 offsets: offsets.into(),
@@ -57,25 +59,165 @@ impl Table {
         }
     }
 
-    pub(crate) fn grid(&self, surface: SurfaceKey) -> Option<GridState<'_>> {
-        if surface.display != Display::Table || surface.content != self.content {
+    // Both counters only advance over the pane lifetime, including rebuilds.
+    pub(crate) fn settings(&self, zoom_epoch: u64) -> u64 {
+        zoom_epoch
+            .checked_add(self.state.epoch)
+            .expect("settings exhausted")
+    }
+
+    fn index(ready: Option<&Ready>, surface: SurfaceKey, key: IndexKey) -> Option<TableIndex<'_>> {
+        if surface.display != Display::Table || surface.content != key.content {
             return None;
         }
-        let ready = self.ready.as_ref()?;
-        Some(GridState::project(
+        let ready = ready?;
+        Some(TableIndex {
+            key,
+            bytes: &ready.bytes,
+            offsets: ready.offsets.clone(),
+        })
+    }
+
+    pub(crate) fn grid(&self, surface: SurfaceKey) -> Option<GridState<'_, &TablePane>> {
+        Some(GridState {
             surface,
-            TableIndex {
-                key: self.key(surface.open),
-                bytes: &ready.bytes,
-                offsets: ready.offsets.clone(),
-            },
-        ))
+            index: Self::index(self.ready.as_ref(), surface, self.key(surface.open))?,
+            state: &self.state,
+        })
+    }
+
+    pub(crate) fn grid_mut(
+        &mut self,
+        surface: SurfaceKey,
+    ) -> Option<GridState<'_, &mut TablePane>> {
+        Some(GridState {
+            surface,
+            index: Self::index(self.ready.as_ref(), surface, self.key(surface.open))?,
+            state: &mut self.state,
+        })
+    }
+
+    pub(crate) fn needs_source_mapping(&self) -> bool {
+        self.state.follow_source
+    }
+
+    pub(crate) fn order_cleared(&self) -> bool {
+        self.state.order_cleared
+    }
+
+    pub(crate) fn retain_source(&mut self, endpoints: (u64, u64)) -> bool {
+        self.state.order_cleared = false;
+        if self.ready.is_none() {
+            self.state.source = Some(endpoints);
+        }
+        self.state.source.is_some()
+    }
+
+    pub(crate) fn source_range(&self) -> Result<Option<std::ops::Range<u64>>, TableError> {
+        let Some((record, column)) = self.state.cursor.selected else {
+            return Ok(None);
+        };
+        let Some(ready) = &self.ready else {
+            return Ok(None);
+        };
+        ready
+            .offsets
+            .field_range(&ready.bytes, self.dialect, record, column)
+    }
+
+    pub(crate) fn remember_source(&mut self, endpoints: (u64, u64)) {
+        self.state.source = Some(endpoints);
+    }
+
+    pub(crate) fn follow_source(&mut self, endpoints: (u64, u64)) -> Result<(), TableError> {
+        let Some(ready) = &self.ready else {
+            // A grid edit keeps its cursor unless Source chose a new target.
+            // Repeated visits before delivery must not lose that choice.
+            self.state.follow_source |= self.state.source.take() != Some(endpoints);
+            return Ok(());
+        };
+        if self.state.source == Some(endpoints) {
+            return Ok(());
+        }
+        let Some(caret) = ready
+            .offsets
+            .caret(&ready.bytes, self.dialect, endpoints.1)?
+        else {
+            // The head may be in an unfinished record beyond the index.
+            // Keep the directed selection until a real grid choice replaces it.
+            self.state.set_selected(None);
+            self.state.follow_source = true;
+            self.state.source = Some(endpoints);
+            return Ok(());
+        };
+        let cell = caret.cell;
+        if self.state.cursor.selected != Some(cell) {
+            let mut row = cell.0;
+            if let Some(order) = &self.state.projection {
+                if let Some(display) = order.display_row(cell.0, self.state.header) {
+                    row = display;
+                } else {
+                    self.state.projection = None;
+                    self.state.empty_column = None;
+                    self.state.order_cleared = true;
+                }
+            }
+            self.state.set_selected(Some(cell));
+            self.state.cursor.position = super::Position {
+                record: row as u64,
+                ..Default::default()
+            };
+        }
+        self.state.follow_source = true;
+        self.state.cursor.decoded_offset = Some(caret.decoded_offset);
+        self.state.source = Some(endpoints);
+        Ok(())
+    }
+
+    pub(crate) fn capture_move(&mut self) -> std::sync::Weak<()> {
+        let token = Arc::new(());
+        let request = Arc::downgrade(&token);
+        self.state.movement = Some(token);
+        request
+    }
+
+    pub(crate) fn cancel_move(&mut self) {
+        self.state.movement = None;
+    }
+
+    pub(crate) fn move_input(&self) -> Result<MoveInput, pell_actions::Rejection> {
+        let ready = self.ready.as_ref().ok_or(pell_actions::Rejection::Stale)?;
+        Ok(MoveInput {
+            bytes: ready.bytes.clone(),
+            _slot: Slot::reserve(&self.running).ok_or(pell_actions::Rejection::Busy)?,
+        })
+    }
+
+    pub(crate) fn select_moved(&mut self, record: usize, column: usize) {
+        self.state.follow_source = false;
+        self.state.set_selected(Some((record, column)));
+    }
+
+    pub(crate) fn cancel_order(&mut self) {
+        self.state.pending = None;
     }
 
     fn invalidate(&mut self, content: ContentKey, dialect: Dialect) {
         if (content, dialect) != (self.content, self.dialect) {
             self.current = None;
             self.ready = None;
+            self.state.source = None;
+            self.cancel_order();
+            self.cancel_move();
+            self.state.projection = None;
+            self.state.empty_column = None;
+            self.state.order_cleared = false;
+            if self.dialect != dialect {
+                self.state.follow_source = false;
+                self.state.cursor = Default::default();
+            } else {
+                self.state.cursor.decoded_offset = None;
+            }
             self.content = content;
             self.dialect = dialect;
         }
@@ -86,6 +228,8 @@ impl Table {
     }
 
     pub(crate) fn cancel(&mut self) {
+        self.cancel_order();
+        self.cancel_move();
         self.current = None;
     }
 
@@ -142,7 +286,10 @@ impl Table {
         }
         self.current = None;
         match reply.result {
-            Ok(ready) => self.ready = Some(ready),
+            Ok(ready) => {
+                ready.offsets.clamp_cursor(&mut self.state.cursor);
+                self.ready = Some(ready);
+            }
             Err(error) => return Accepted::Failed(error),
         }
         if visible && surface.display == Display::Table {
@@ -164,6 +311,11 @@ impl Drop for Request {
     fn drop(&mut self) {
         self.token.store(true, Ordering::Relaxed);
     }
+}
+
+pub(crate) struct MoveInput {
+    pub(crate) bytes: Arc<[u8]>,
+    _slot: Slot,
 }
 
 static RUNNING: AtomicUsize = AtomicUsize::new(0);
@@ -264,6 +416,25 @@ mod tests {
     use super::*;
     use crate::presentation::gallery_table::COMMA;
     use pell_actions::Session;
+
+    #[test]
+    fn table_switch_dialect_change_resets_grid_coordinates() {
+        let content = ContentKey::Custom(1);
+        let mut table = Table::new(1, content, Arc::from(&b"a,b"[..]), COMMA).expect("table");
+        table.state.set_selected(Some((0, 1)));
+        table.state.cursor.position.x = 40.0;
+        table.state.cursor.decoded_offset = Some(1);
+        table.invalidate(
+            content,
+            Dialect {
+                delimiter: b';',
+                ..COMMA
+            },
+        );
+        assert_eq!(table.state.cursor.selected, None);
+        assert_eq!(table.state.cursor.position, Default::default());
+        assert_eq!(table.state.cursor.decoded_offset, None);
+    }
 
     #[test]
     fn dropping_unexecuted_work_releases_application_and_pane_slots() {

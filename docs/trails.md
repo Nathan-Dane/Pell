@@ -137,9 +137,12 @@ history and viewport without accepting input meant for the previous tab.
    and the desktop host anchors its menus to them.
    Run `cargo test -p pell-design placement::shell` for fitting and
    `cargo test -p pell-ui --lib chrome` for native button clearance.
-   `actions` in the [desktop host](../crates/ui/src/desktop.rs) is the one list
-   behind More and All actions. Run `cargo test -p pell-ui --lib desktop::tests`
-   for folded and pending commands and `popup_tracks_its_invoker` for menu anchors. By hand,
+   [Views](../crates/views/src/commands.rs) supplies `offers` for More and All
+   actions. Run `cargo test -p pell-views --lib commands::tests` for order and
+   availability during file work. The [desktop host](../crates/ui/src/desktop.rs)
+   maps each command to an action and folds hidden controls into `more_actions`.
+   Run `cargo test -p pell-ui --lib desktop::tests` for folding and row focus
+   and `popup_tracks_its_invoker` for menu anchors. By hand,
    fold a focused File or plus by resizing and check that focus moves to More.
    `follow_commands` updates an open menu. Resize it both ways and let a slow
    save finish behind it, then check that focus stays on a listed action.
@@ -190,6 +193,13 @@ For complete delimited input follow [display selection](../crates/views/src/surf
 through promotion into the [pane index](../crates/views/src/surface/table/lifetime.rs).
 Check both access paths with `cargo test --locked -p pell-views --test table_open`
 and late replies with `cargo test --locked -p pell-views --lib table`.
+
+For editable Table and Source switches follow the [presenter](../crates/views/src/presentation/editor/table_switch.rs)
+through the [record index](../crates/views/src/surface/table/index.rs) to
+[decoded field offsets](../formats/families/tabular/src/fields.rs). Check raw selections and
+caret boundaries with `cargo test --locked -p pell-views --test table_switch` and
+`cargo test --locked -p pell-format-tabular --test fields`. For selection and scrolling
+across asynchronous rebuilds run `cargo test --locked -p pell-views --lib table_switch`.
 
 For untrimmed bytes trace [byte sources](../crates/actions/src/files/source.rs)
 and [streaming safety](../crates/storage/src/inspection/safety.rs). Run
@@ -562,6 +572,40 @@ longer matches, see [Contributing](../CONTRIBUTING.md#try-controls-in-isolation)
 The gallery isolates controls from real files. Its synthetic workflows let
 you test states such as replacement confirmation without risking a document.
 
+- Follow [table samples](../crates/views/src/presentation/gallery/table.rs)
+  through the [gallery layout](../crates/ui/src/gallery/table.rs) and
+  [table controls](../crates/ui/src/content/table/controls.rs) to
+  [native measurement](../crates/ui/src/content/table.rs) and
+  [visible cells](../crates/ui/src/content/table/paint.rs).
+  [Table layout](../crates/design/src/table.rs) owns fit, scrolling and pin limits.
+  [Navigation](../crates/design/src/table/navigation.rs) moves through display
+  rows. The renderer maps them to [file records](../crates/views/src/surface/table/order.rs)
+  for selection and caches column widths by index and font.
+  The [toolbar](../crates/ui/src/content/table/tools.rs) uses
+  [placement](../crates/design/src/table/tools.rs) and
+  [shared tools](../crates/views/src/tool.rs). Follow settings and pending
+  order replacement through [pane choices](../crates/views/src/presentation/table_tools.rs).
+  Run `cargo test --locked -p pell-views table_tools`. The
+  [gallery host](../crates/ui/src/gallery/table.rs) supplies file command availability.
+  Undo and
+  Redo follow the history controls from [the presenter](../crates/views/src/presentation.rs).
+  [Table interaction](../crates/ui/src/content/table/controls/interaction.rs)
+  routes focus and delivers background sort and filter results to the pane.
+  [Gutter presses and drops](../crates/ui/src/content/table/controls/pointer.rs)
+  use [row drag geometry](../crates/design/src/table/drag.rs) and share the
+  keyboard move guard through delivery. [Visible row motion](../crates/ui/src/content/table/motion.rs)
+  samples [transitions](../crates/design/src/table/motion.rs) independently
+  of elapsed edge scrolling. Check a drop after the source leaves the viewport,
+  cancellation and an overlapping keyboard command before delivery.
+  [Keyboard moves and history](../crates/ui/src/content/table/controls/history.rs)
+  check painted selections and intents against the current window session.
+  Follow [move validation](../crates/views/src/window/table_move.rs) and
+  [index delivery](../crates/views/src/surface/table/lifetime.rs). Check
+  that Undo during a pending move retries a busy rebuild on slot release,
+  a dropped reply cannot restore old rows and filtering uses the new index.
+  Run `cargo test --locked -p pell-ui --lib content::table` and
+  `cargo test --locked -p pell-ui --lib gallery::table`. Check the single sample
+  and disabled file commands before a move, after delivery and after Undo.
 - Follow [gallery startup](../apps/gallery/src/main.rs) to
   [portable examples](../crates/views/src/presentation/gallery.rs) and
   [native controls](../crates/ui/src/gallery.rs). Check

@@ -101,10 +101,21 @@ pub fn run_review() {
     launch_gallery(pell_views::gallery_review::TITLE, GalleryScene::Review);
 }
 
+pub use gallery::table::TablePreset;
+
+pub fn run_table(preset: TablePreset) {
+    launch(
+        Presenter::gallery(Default::default()).title(),
+        gallery::table::sample(preset),
+        Some(GalleryScene::Table),
+    );
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GalleryScene {
     Workspace,
     Review,
+    Table,
 }
 
 fn launch_gallery(title: &'static str, scene: GalleryScene) {
@@ -166,17 +177,21 @@ fn launch(title: &'static str, sessions: WindowSessions, scene: Option<GallerySc
     pell_platform::run(title, build_host(title, sessions, None, scene));
 }
 
+fn guard_close(scene: Option<GalleryScene>, desktop: bool, sessions: &WindowSessions) -> bool {
+    desktop
+        || (scene != Some(GalleryScene::Table)
+            && matches!(sessions.active(), Some(Screen::Example(p)) if p.is_editable()))
+}
+
 fn build_host(
     title: &'static str,
-    sessions: WindowSessions,
+    mut sessions: WindowSessions,
     desktop: Option<(Files, Option<launch::Pending>)>,
     scene: Option<GalleryScene>,
 ) -> impl FnOnce(&mut Window, &mut Context<Host>) -> Host {
     let (files, initial) = desktop.map_or((None, None), |(files, pending)| (Some(files), pending));
     move |window, cx| {
-        if files.is_some()
-            || matches!(sessions.active(), Some(Screen::Example(presenter)) if presenter.is_editable())
-        {
+        if guard_close(scene, files.is_some(), &sessions) {
             pell_platform::guard_close(window, cx, Host::request_close);
         }
         let focus = cx.focus_handle();
@@ -184,9 +199,15 @@ fn build_host(
         cx.observe_window_appearance(window, |_, _, cx| cx.notify())
             .detach();
         cx.on_focus_lost(window, Host::restore_focus).detach();
+        if scene == Some(GalleryScene::Table) {
+            cx.on_blur(&focus, window, |host, _, cx| host.cancel_table_move(cx))
+                .detach();
+            cx.observe_window_bounds(window, |host, _, cx| host.cancel_table_move(cx))
+                .detach();
+        }
         cx.observe_window_activation(window, |host, window, cx| {
             host.restore_focus(window, cx);
-            if window.is_window_active() {
+            if window.is_window_active() && host.table.is_none() {
                 if host.opening.as_ref().is_some_and(empty::Opening::ready) {
                     window.focus(&host.focus, cx);
                 }
@@ -234,6 +255,17 @@ fn build_host(
             patterns: None,
             workspace: workspace.then(|| Box::new(gallery::workspace::Workspace::new(cx))),
             workspace_visible: workspace,
+            table: (scene == Some(GalleryScene::Table)).then(|| {
+                Box::new(
+                    content::table::Scene::new(
+                        &mut sessions,
+                        gallery::table::SAMPLE_FILES,
+                        window,
+                        cx,
+                    )
+                    .expect("complete gallery table"),
+                )
+            }),
             review: (scene == Some(GalleryScene::Review))
                 .then(|| Box::new(gallery::review::Scene::new())),
             note_focus: None,
@@ -247,6 +279,11 @@ fn build_host(
             editor: editor::Editor::new(window, cx),
             scroll: gpui::ScrollHandle::new(),
         };
+        // The gallery owns an editable sample solely for table history. Skip
+        // document decisions, source focus, tab bookkeeping and file startup.
+        if host.table.is_some() {
+            return host;
+        }
         if let Some(Screen::Example(presenter)) = host.sessions.active_mut()
             && let Some(decision) = pell_views::operations::Decision::at_launch(presenter)
         {
@@ -312,6 +349,7 @@ struct Host {
     patterns: Option<Box<gallery::patterns::Gallery>>,
     workspace: Option<Box<gallery::workspace::Workspace>>,
     workspace_visible: bool,
+    table: Option<Box<content::table::Scene>>,
     review: Option<Box<gallery::review::Scene>>,
     note_focus: Option<frame::NoteFocus>,
     note_scroll: gpui::ScrollHandle,
@@ -329,6 +367,7 @@ impl Host {
 
     fn restore_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !window.is_window_active() {
+            self.cancel_table_move(cx);
             self.launch_keys.deactivate();
             self.press = None;
             self.modal_press = None;
@@ -349,7 +388,9 @@ impl Host {
             .focused(cx)
             .is_none_or(|handle| !handle.is_rendered(window))
         {
-            if self.window_empty() {
+            if self.table.is_some() {
+                window.focus(&self.focus, cx);
+            } else if self.window_empty() {
                 self.focus_screen(window, cx);
             } else if self.showing_workspace()
                 && let Some(workspace) = &self.workspace
@@ -603,6 +644,7 @@ impl Render for Host {
                 }
                 if host.workspace.is_none()
                     && host.review.is_none()
+                    && host.table.is_none()
                     && host.patterns.is_none()
                     && host.new_shortcut(event, window, cx)
                 {
@@ -676,6 +718,9 @@ impl Render for Host {
 impl Host {
     fn content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> (Stateful<Div>, Palette) {
         let p = window_palette(window);
+        if self.table.is_some() {
+            return (self.gallery_table(p, window, cx), p);
+        }
         if self.review.is_some() {
             return (self.gallery_review(p, window, cx), p);
         }

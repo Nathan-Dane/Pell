@@ -338,6 +338,12 @@ before the next frame. The splitter follows the list's controls in focus order
 and keeps focus when a dock folds into an open sheet. A sheet that leaves too
 little room beside it holds the file messages itself.
 
+Views' `commands::offers` supplies the order, usual location, tool and command
+for More and All actions from the active screen and pending file work. The
+desktop host maps commands to native actions, folds hidden header controls into
+More and keeps focus with surviving rows. A document control carries its original
+intent through that mapping. Execution still checks the target and snapshot.
+
 Document overview is a page of the desktop menu. Opening it is the only thing
 that starts a heading scan. The kit's `outline` module captures the committed
 text once and scans it off the input thread, one scan per window. Closing the
@@ -618,6 +624,17 @@ miss composed text.
 
 ## Native presentation
 
+Before building from a prototype, name what it demonstrates and what it
+excludes. Only the named scope carries approval. Surrounding placeholders
+set no requirements. Resolve material uncertainty before implementation
+and verify the boundary in review.
+
+Keep format-specific behavior and code to a minimum. Families supply shared
+semantics and adapters supply dialect differences. Pane state determines
+relevant content and actions. The common shell, Design and kit controls own
+window appearance, islands, layout and resizing behavior. Reuse those rules
+unless an explicit product need justifies an exception.
+
 Desktop launches with an untitled note or an empty workspace awaiting a file.
 The host times the opening notice and Cancel. Window sessions route cancellation
 to the workspace by request generation. The workspace keeps that worker slot
@@ -868,10 +885,24 @@ the front table can request a rebuild. A reply must match the open item,
 pane, snapshot, dialect and current request. A hidden tab can accept its
 own result without taking focus. Only Desktop depends on the adapters.
 
+Views supplies table tool names and icons, applies pane settings and resubmits
+pending sort and filter choices when a setting invalidates the request. These
+operations leave document bytes and history alone. UI scales the scroll offset
+for row height changes. The [table controls](../crates/ui/src/content/table/controls.rs)
+retain focus, panels, hints and gesture state. Each event and background
+completion borrows the host’s window sessions to check the live pane and use
+its document history. The host supplies Save and Save As availability.
+
+The gallery opens one pathless sample in those sessions. It owns the presets,
+caption layout and disabled file commands. Moving rows changes the sample
+without enabling source input, file operations or close prompts.
+
 Use one adapter package per format and group equivalent extensions together.
 Start from CSV or TSV. Supply Cargo.toml, format.toml, README.md, src/lib.rs,
-tests/contract.rs and a synthetic fixtures/sample file. Register the allowed
-edges in tools/xtask. The initial checker recognizes tabular hints only.
+tests/contract.rs and a synthetic fixtures/sample file.
+`cargo xtask architecture` derives the allowed edges from the validated
+directory, format.toml and package name. Another tabular hint adapter needs
+no edit in tools/xtask, but a new family or capability does.
 Add shared behavior and tests at the family level before enabling new capabilities.
 Keep disk writes, independent undo and UI out of adapters.
 

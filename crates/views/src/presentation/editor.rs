@@ -6,6 +6,9 @@ use std::sync::{Arc, Mutex};
 
 #[cfg(test)]
 mod delivery;
+mod table_move;
+mod table_switch;
+pub use table_move::{TableMove, TableMoveReply, TableMoveWork};
 
 pub(super) struct Mark {
     pub handle: Composition,
@@ -316,6 +319,9 @@ impl PaneState {
     }
 
     pub(super) fn finish_input(&mut self) {
+        if let Some(table) = &mut self.table {
+            table.edited(self.source.selection_target().0);
+        }
         self.refresh_target();
         self.message = None;
     }
@@ -342,6 +348,9 @@ impl Editor {
 
     // Native handler refreshes alone do not change the displayed binding.
     fn retire_binding(&mut self) {
+        if let Some(table) = &mut self.pane.table {
+            table.cancel();
+        }
         self.binding = self
             .binding
             .checked_add(1)
@@ -351,6 +360,10 @@ impl Editor {
     }
 
     pub fn switch(&mut self, view: PaneView) {
+        if self.pane.table.is_some() {
+            self.switch_table(view);
+            return;
+        }
         if self.session.source_only() || view == self.pane.view {
             return;
         }
@@ -421,7 +434,14 @@ impl Editor {
     pub fn status(&self, available: bool) -> Option<&'static str> {
         let near = self.session.near_limit();
         self.pane.message.or_else(|| {
-            if self.session.saved.is_some() || self.session.is_untitled() {
+            if self
+                .pane
+                .table
+                .as_ref()
+                .is_some_and(|table| table.order_cleared())
+            {
+                Some(en::ORDER_CLEARED)
+            } else if self.session.saved.is_some() || self.session.is_untitled() {
                 near.then_some(en::NEAR_LIMIT)
             } else if near {
                 Some(en::COPY_NEAR_LIMIT)

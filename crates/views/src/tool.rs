@@ -76,9 +76,16 @@ tools! {
     Redo => en::REDO, Redo;
     ViewSource => en::VIEW_SOURCE, Source;
     ViewNote => en::VIEW_NOTE, NoteView;
+    ViewTable => en::VIEW_TABLE, Table;
     EditCopy => en::EDIT_COPY, EditCopy;
     PreviousPage => en::PREVIOUS, ChevronLeft;
     NextPage => en::NEXT, ChevronRight;
+    // The table.
+    HeaderRow => en::table_tools::HEADER, HeaderRow;
+    PinColumns => en::table_tools::PIN, PinColumns;
+    CompactSpacing => en::table_tools::COMPACT, CompactSpacing;
+    SortRows => en::table_tools::SORT, SortRows;
+    FilterRows => en::table_tools::FILTER, Filter;
     // The Files sidebar.
     PreviousLocation => file::PREVIOUS_LOCATION, Back;
     SearchFiles => file::SEARCH_FILES, Search;

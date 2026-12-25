@@ -14,19 +14,21 @@ mod lines;
 pub mod shell;
 pub mod sidebar;
 mod status;
+pub mod table_tools;
 mod viewport;
 pub use super::en::UNAVAILABLE;
 pub use super::source::{Affinity, Anchor, CommandError, Direction, Selection, Viewport, Zoom};
 use super::{EditIntent, SAMPLE, en, task_marker};
 use crate::surface::{
     ContentKey, Display, Shown, SurfaceKey, ViewState,
-    table::{Accepted, GridState, TableReply, TableWork},
+    table::{Accepted, GridState, TablePane, TableReply, TableWork},
 };
 use crate::{file_type::FileType, icon::Icon, tool::Tool};
 pub use clipboard::{ClipboardCommand, ClipboardReply, ClipboardRequest};
 pub use close::{CloseAnswer, CloseRequest};
 pub use document_facts::FactGroup;
 use editor::Editor;
+pub use editor::{TableMove, TableMoveReply, TableMoveWork};
 pub use file_facts::{FileFact, FileFacts};
 pub use gallery::Gallery;
 pub use gallery::appearance as gallery_appearance;
@@ -56,6 +58,9 @@ enum PaneView {
 }
 
 impl PaneView {
+    const TABLE: Self = Self::Surface(ViewState {
+        active: Display::Table,
+    });
     const SOURCE: Self = Self::Surface(ViewState {
         active: Display::Text,
     });
@@ -199,15 +204,19 @@ pub enum Content {
 impl Presentation {
     /// The other representation, retaining its original identity and availability.
     pub fn view_destination(&self) -> Option<Control> {
-        let tool = match self.content {
-            Content::Note { .. } => Tool::ViewSource,
-            Content::Source { .. } => Tool::ViewNote,
-            Content::Gallery { .. } => return None,
-        };
+        if matches!(self.content, Content::Gallery { .. }) {
+            return None;
+        }
         let mode = self
             .modes
             .iter()
             .find(|mode| matches!(mode.state, State::Selected(false)))?;
+        let tool = match mode.activation.map(|intent| intent.0) {
+            Some(Action::View(_, Display::Table)) => Tool::ViewTable,
+            Some(Action::View(_, Display::Text)) => Tool::ViewSource,
+            _ if matches!(self.content, Content::Source { .. }) => Tool::ViewNote,
+            _ => return None,
+        };
         Some(Control {
             id: mode.id,
             label: tool.label(),
@@ -238,11 +247,22 @@ impl Presenter {
         Some(shown)
     }
 
-    pub fn table(&self, open: pell_actions::OpenId) -> Option<GridState<'_>> {
+    pub fn table(&self, open: pell_actions::OpenId) -> Option<GridState<'_, &TablePane>> {
         let Model::Editor(e) = &self.0 else {
             return None;
         };
         e.pane.table.as_ref()?.grid(self.surface_key(open)?)
+    }
+
+    pub fn table_mut(
+        &mut self,
+        open: pell_actions::OpenId,
+    ) -> Option<GridState<'_, &mut TablePane>> {
+        let surface = self.surface_key(open)?;
+        let Model::Editor(e) = &mut self.0 else {
+            return None;
+        };
+        e.pane.table.as_mut()?.grid_mut(surface)
     }
 
     pub(crate) fn table_work(
@@ -281,7 +301,14 @@ impl Presenter {
         let Some(table) = &mut e.pane.table else {
             return Accepted::Dropped;
         };
-        table.accept(surface, reply, visible)
+        let accepted = table.accept(surface, reply, visible);
+        if matches!(accepted, Accepted::Visible | Accepted::Hidden)
+            && e.pane.view == PaneView::TABLE
+            && table.needs_source_mapping()
+        {
+            e.follow_source();
+        }
+        accepted
     }
 
     /// The sample note and gallery do not present document surfaces.
@@ -297,7 +324,11 @@ impl Presenter {
             open,
             content: ContentKey::Session(snapshot),
             display: view.active,
-            settings: editor.pane.settings,
+            settings: editor
+                .pane
+                .table
+                .as_ref()
+                .map_or(editor.pane.settings, |t| t.settings(editor.pane.settings)),
             generation,
         })
     }
@@ -321,8 +352,8 @@ impl Presenter {
             return false;
         }
         match action {
-            Action::View(Some(target), Display::Text) => {
-                editor.pane.view != PaneView::SOURCE && target == editor.view_target()
+            Action::View(Some(target), display) => {
+                target == editor.view_target() && editor.can_switch(display)
             }
             Action::SampleNote(Some(target)) => {
                 editor.pane.view != PaneView::SampleNote && target == editor.view_target()
@@ -368,10 +399,12 @@ impl Presenter {
 
     pub fn activate(&mut self, Intent(action): Intent) {
         match (&mut self.0, action) {
-            (Model::Editor(editor), Action::View(Some(target), Display::Text))
-                if editor.close.is_none() && target == editor.view_target() =>
+            (Model::Editor(editor), Action::View(Some(target), display))
+                if editor.close.is_none()
+                    && target == editor.view_target()
+                    && editor.can_switch(display) =>
             {
-                editor.switch(PaneView::SOURCE)
+                editor.switch(PaneView::Surface(ViewState { active: display }))
             }
             (Model::Editor(editor), Action::SampleNote(Some(target)))
                 if editor.close.is_none() && target == editor.view_target() =>
@@ -406,6 +439,25 @@ impl Presenter {
                         controls[0].activation = None;
                     }
                     controls
+                } else if editor.pane.table.is_some() {
+                    let target = Some(editor.view_target());
+                    [
+                        ("table", en::TABLE, Display::Table),
+                        ("source", en::SOURCE, Display::Text),
+                    ]
+                    .into_iter()
+                    .map(|(id, label, display)| {
+                        Control::new(
+                            id,
+                            label,
+                            State::Selected(
+                                editor.pane.view
+                                    == PaneView::Surface(ViewState { active: display }),
+                            ),
+                            Some(Action::View(target, display)),
+                        )
+                    })
+                    .collect()
                 } else {
                     Vec::new()
                 };

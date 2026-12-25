@@ -1,6 +1,7 @@
 use super::{Model, PaneView, Presenter};
 use crate::source::{Composition, Pane, Selection, Target};
 use crate::{EditIntent, SAMPLE, dispatch, en, sample_text};
+use pell_actions::draft::RestoredSession;
 use pell_actions::{EDITABLE_LIMIT, EditOutcome, Rejection, Session, Snapshot};
 use std::sync::{Arc, Mutex};
 
@@ -57,11 +58,15 @@ pub(super) struct PaneState {
     pub(super) message: Option<&'static str>,
 }
 
-// The prefix is shared by the baseline and every revision. It never enters
+// The prefix is shared by every revision and any saved baseline. It never enters
 // pane coordinates, so equality of bodies implies equality of all bytes.
 enum Origin {
     Sample,
     Untitled,
+    Recovered {
+        prefix: &'static str,
+        newline: &'static str,
+    },
     Copy(Opening),
 }
 
@@ -91,6 +96,13 @@ impl Presenter {
         Self::editor(session, Origin::Untitled)
     }
 
+    /// Adopt the recovered Actions session without copying or replaying its edits.
+    pub fn restored(restored: RestoredSession) -> Self {
+        let (session, prefix) = restored.into_parts();
+        let newline = first_newline(&session);
+        Self::editor(session, Origin::Recovered { prefix, newline })
+    }
+
     #[cfg(test)]
     fn temporary(prefix: &'static [u8], body: String) -> Self {
         Self::admit_copy(prefix, body.clone(), &body)
@@ -104,12 +116,7 @@ impl Presenter {
         if body != displayed {
             return None;
         }
-        let first = super::source_rows(&body).next().expect("at least one row");
-        let newline = match &body[first.end..first.next] {
-            "\r\n" => "\r\n",
-            "\r" => "\r",
-            _ => "\n",
-        };
+        let newline = first_newline(&session);
         Some(Self::editor(
             session,
             Origin::Copy(Opening {
@@ -141,6 +148,20 @@ impl Presenter {
     }
 }
 
+fn first_newline(session: &Session) -> &'static str {
+    let text = session.document().content();
+    let end = pell_navigation::lines::end(text, 0).expect("start of document");
+    let mut bytes = text
+        .chunks(end..text.len_bytes())
+        .expect("line end is a scalar boundary")
+        .flat_map(str::bytes);
+    match (bytes.next(), bytes.next()) {
+        (Some(b'\r'), Some(b'\n')) => "\r\n",
+        (Some(b'\r'), _) => "\r",
+        _ => "\n",
+    }
+}
+
 /// Warn once this many bytes or fewer remain before the edit limit.
 const NEAR_LIMIT: usize = EDITABLE_LIMIT / 16;
 
@@ -151,7 +172,7 @@ impl EditorSession {
     }
 
     pub fn is_untitled(&self) -> bool {
-        matches!(self.origin, Origin::Untitled)
+        matches!(self.origin, Origin::Untitled | Origin::Recovered { .. })
     }
     pub fn source_only(&self) -> bool {
         !matches!(self.origin, Origin::Sample)
@@ -160,6 +181,7 @@ impl EditorSession {
     pub fn prefix(&self) -> &'static str {
         match &self.origin {
             Origin::Copy(o) if !o.prefix.is_empty() => "\u{feff}",
+            Origin::Recovered { prefix, .. } => prefix,
             _ => "",
         }
     }
@@ -174,7 +196,7 @@ impl EditorSession {
         self.saved = Some(Arc::new(saved));
     }
 
-    /// Only committed bytes count. Undo can restore the baseline at a new revision.
+    /// A recovered document stays modified until its first save establishes a baseline.
     fn modified(&self, pane: &Pane) -> bool {
         let snapshot = self.actions.snapshot();
         if self
@@ -184,15 +206,17 @@ impl EditorSession {
         {
             return false;
         }
+        let Some(baseline) = self.baseline() else {
+            return true;
+        };
         // Never wait on another reader. An unavailable cache just costs a comparison.
         let Ok(mut cache) = self.modified_cache.try_lock() else {
-            return !self.body_matches(self.baseline());
+            return !self.body_matches(baseline);
         };
         let (cached, modified) = *cache;
         if cached == snapshot {
             return modified;
         }
-        let baseline = self.baseline();
         let modified = match pane.delta_between(cached, snapshot) {
             // Every delivered delta is effective.
             Some(_) if !modified => true,
@@ -210,14 +234,15 @@ impl EditorSession {
         modified
     }
 
-    fn baseline(&self) -> &str {
+    fn baseline(&self) -> Option<&str> {
         if let Some(saved) = &self.saved {
-            return saved.body(self.prefix());
+            return Some(saved.body(self.prefix()));
         }
         match &self.origin {
-            Origin::Sample => SAMPLE,
-            Origin::Untitled => "",
-            Origin::Copy(o) => &o.body,
+            Origin::Sample => Some(SAMPLE),
+            Origin::Untitled => Some(""),
+            Origin::Recovered { .. } => None,
+            Origin::Copy(o) => Some(&o.body),
         }
     }
 
@@ -260,6 +285,7 @@ impl EditorSession {
     pub fn newline(&self) -> &'static str {
         match &self.origin {
             Origin::Copy(o) => o.newline,
+            Origin::Recovered { newline, .. } => newline,
             _ => "\n",
         }
     }

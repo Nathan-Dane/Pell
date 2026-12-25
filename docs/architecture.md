@@ -10,7 +10,7 @@ See [why GPUI](decisions/0001-desktop.md),
 
 Follow an edit from UI through Views and Actions into Document. Follow a
 save from Views through Actions into Storage.
-Actions also runs opt-in draft capture through Storage on a worker.
+Actions also runs opt-in draft capture and restores known drafts through Storage.
 
 [Edits](#changes-have-one-owner) · [Input](#input-and-composition) ·
 [History](#document-history-and-lifetime) · [Files](#file-operations) ·
@@ -22,7 +22,7 @@ Actions also runs opt-in draft capture through Storage on a worker.
 | Package group | Responsibility |
 | --- | --- |
 | document | Revisioned content and one undo and redo history |
-| actions, mcp | Session-bound edits, opt-in draft capture, file jobs, folder reads and admission in Actions, an in-process edit grant in MCP |
+| actions, mcp | Session-bound edits, opt-in draft capture and restore, file jobs, folder reads and admission in Actions, an in-process edit grant in MCP |
 | storage | Bounded inspection, folder listing, reads of listed files, disk versions, checked file publication and draft journals |
 | file-metadata | Platform-specific file metadata checks and Windows folder handles for storage |
 | navigation | Source anchors and grapheme movement |
@@ -166,7 +166,21 @@ pressure makes protection lag. Replies are bound to one capture. The session
 reports the durable sequence, lag and the last failure as separate facts.
 On disconnect it drains pending replies, reports a broken pipe alongside the
 last durable sequence and stops reserving checkpoints. Editing continues.
-Dropping either side keeps the draft. No host protects a session yet.
+Dropping either side keeps the draft.
+
+Off the input thread, Actions can restore a known draft identity. Storage
+leases the original and verifies its journal. Actions admits a new bounded
+session with fresh history and checkpoints its bytes under a new draft
+identity before releasing the original lease. The original stays intact even
+when admission or quota prevents the copy. The handoff includes the capture
+worker and the original's verified sequence and replay diagnostics.
+
+Views adopts the session as an untitled Source document with the recovered
+BOM and first logical newline policy. It starts without a saved baseline,
+file binding or edit grant. Even an empty recovery counts as modified and
+requires checked Save As. The receipt establishes a baseline for the exact
+bytes written, so edits made while saving stay modified. No desktop host
+enables draft capture or restore yet.
 
 ## File operations
 

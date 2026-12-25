@@ -27,6 +27,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError, TrySendError};
 
+mod restore;
+pub use restore::{RecoveryReport, RecoveryStop, RestoreError, RestoredDraft, RestoredSession};
+
 /// Added text the input path copies for one edit. A larger edit is protected
 /// by the next checkpoint instead.
 const EDIT_BYTES: usize = 4096;

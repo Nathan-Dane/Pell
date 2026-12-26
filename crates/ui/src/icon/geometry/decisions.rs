@@ -377,7 +377,11 @@ pub(super) fn restore(g: &Grid) -> Drawing {
         at(c + 0.5 * u, c + 0.5 * u),
         at(c + 2.3 * u, c + 1.5 * u),
     ]);
-    Drawing::lines(g, around(g, false)).with_inner(g.w * 0.95, hands)
+    reset(g).with_inner(g.w * 0.95, hands)
+}
+
+pub(super) fn reset(g: &Grid) -> Drawing {
+    Drawing::lines(g, around(g, false))
 }
 
 pub(super) fn retry(g: &Grid) -> Drawing {

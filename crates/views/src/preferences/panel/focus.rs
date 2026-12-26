@@ -323,6 +323,7 @@ impl<T> Panel<T> {
             popup = None;
         }
         if !keep_focus {
+            self.pending_destination = None;
             self.change_focus = change_focus;
         }
         self.focus = focus;

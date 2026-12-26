@@ -1148,3 +1148,110 @@ fn changed_menu_focus_follows_original_neighbors_across_removal_and_withdrawal()
         }
     }
 }
+
+#[test]
+fn reset_returns_to_appearance_after_empty_pending_catalogs() {
+    let settings = Settings {
+        contrast: ContrastChoice::AlwaysOn,
+    };
+    let mut panel = Panel::new(Catalog::new(settings, Access::Editable));
+    let appearance = panel.present().selected;
+    activate(&mut panel, Target::Reset(RowId("contrast")));
+    for _ in 0..2 {
+        panel.replace_pending(Catalog {
+            pages: vec![],
+            bindings: vec![],
+        });
+        assert_eq!(panel.present().selected, Destination::Changed);
+        assert_eq!(panel.present().focus, CHANGED);
+        key(&mut panel, Event::Focus);
+    }
+    let fallback = offered(&panel, CHANGED);
+    panel.replace(Catalog::new(Settings::default(), Access::Editable));
+    assert_eq!(panel.present().selected, appearance);
+    assert_eq!(
+        panel.present().focus,
+        Target::Choice(RowId("contrast"), OptionId("follow-system"))
+    );
+    assert_eq!(panel.dispatch(&fallback, Event::Activate), None);
+}
+
+fn only_page(id: PageId) -> Catalog<Outcome> {
+    let mut catalog = fixture(Fixture::default());
+    catalog.pages.retain(|p| p.id == id);
+    let row = catalog.pages[0].groups[0].rows[0].id;
+    catalog.bindings.retain(|(intent, _)| intent.row() == row);
+    check_catalog(&catalog);
+    catalog
+}
+
+#[test]
+fn pending_page_restoration_ends_on_navigation_or_terminal_deletion() {
+    let appearance = PageId("appearance");
+    let reading = PageId("reading");
+    for (navigate, deleted) in [(false, false), (true, false), (false, true)] {
+        let mut panel = Panel::new(fixture(Fixture {
+            wrap: true,
+            ..Fixture::default()
+        }));
+        activate(&mut panel, READING);
+        activate(&mut panel, Target::Reset(RowId("wrap")));
+        panel.replace_pending(only_page(appearance));
+        assert_eq!(panel.present().selected, Destination::Category(appearance));
+        if navigate {
+            activate(&mut panel, CHANGED);
+        }
+        panel.replace_pending(Catalog {
+            pages: vec![],
+            bindings: vec![],
+        });
+        panel.replace_pending(only_page(appearance));
+        if deleted {
+            panel.replace(only_page(appearance));
+        }
+        panel.replace(fixture(Fixture::default()));
+        let view = panel.present();
+        if navigate {
+            assert_eq!(view.selected, Destination::Changed);
+            assert_eq!(view.focus, CHANGED);
+        } else if deleted {
+            assert_eq!(view.selected, Destination::Category(appearance));
+            assert_eq!(view.focus, Target::Page(view.selected));
+        } else {
+            assert_eq!(view.selected, Destination::Category(reading));
+            assert_eq!(view.focus, Target::Control(RowId("wrap")));
+        }
+    }
+}
+
+#[test]
+fn widening_keeps_the_highlight_without_activating_or_reusing_the_menu_offer() {
+    for deleted in [false, true] {
+        let mut panel = Panel::new(fixture(Fixture::default()));
+        let appearance = panel.present().selected;
+        panel.set_narrow(true);
+        activate(&mut panel, Target::Selector);
+        key(&mut panel, Event::Travel(Travel::Down));
+        let menu = offered(&panel, READING);
+        panel.set_narrow(false);
+        assert_eq!(panel.present().popup, None);
+        assert_eq!(panel.present().focus, READING);
+        assert_eq!(panel.present().selected, appearance);
+        assert_eq!(panel.dispatch(&menu, Event::Activate), None);
+        if deleted {
+            let sidebar = offered(&panel, READING);
+            panel.replace(only_page(PageId("appearance")));
+            assert_eq!(panel.dispatch(&sidebar, Event::Activate), None);
+            assert_eq!(panel.present().focus, Target::Page(appearance));
+        }
+        key(&mut panel, Event::Activate);
+        assert_eq!(
+            panel.present().selected,
+            if deleted {
+                appearance
+            } else {
+                Destination::Category(PageId("reading"))
+            }
+        );
+    }
+}

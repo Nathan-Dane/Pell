@@ -184,6 +184,7 @@ pub struct Panel<T = Settings> {
     catalog: Catalog<T>,
     generation: Arc<()>,
     selected: Destination,
+    pending_destination: Option<Destination>,
     narrow: bool,
     query: String,
     focus: Target,
@@ -208,6 +209,7 @@ impl<T> Panel<T> {
     pub fn new(catalog: Catalog<T>) -> Self {
         Self {
             selected: initial(&catalog),
+            pending_destination: None,
             catalog,
             generation: Arc::new(()),
             narrow: false,
@@ -225,8 +227,8 @@ impl<T> Panel<T> {
     }
 
     /// Install an interim catalog while publication is pending. The host calls
-    /// [Self::replace] on completion. Only focus order survives across frames,
-    /// never offers or permissions from an earlier catalog.
+    /// [Self::replace] on completion. Retain the requested destination and focus
+    /// order across missing pages, never offers from an earlier catalog.
     pub fn replace_pending(&mut self, catalog: Catalog<T>) {
         self.refresh(catalog, true);
     }
@@ -241,11 +243,20 @@ impl<T> Panel<T> {
         let stepping =
             retained.is_none() && matches!(self.focus, Target::Increase(_) | Target::Decrease(_));
         let anchor = retained.or_else(|| row.and_then(|id| old.row_focus(id)));
+        let focused_selection = self.focus == Target::Page(self.selected);
         self.catalog = catalog;
+        // A temporary fallback page is not a user selection.
+        if let Some(destination) = self.pending_destination.take() {
+            self.selected = destination;
+        }
         if let Destination::Category(id) = self.selected
             && !pages(&self.catalog).any(|p| p.id == id)
         {
+            self.pending_destination = publication_pending.then_some(self.selected);
             self.selected = initial(&self.catalog);
+        }
+        if focused_selection {
+            self.focus = self.page_focus();
         }
         if self.popup == Some(Target::Selector) {
             self.focus = Target::Selector;
@@ -291,7 +302,8 @@ impl<T> Panel<T> {
         if self.popup == Some(Target::Selector) {
             self.popup = None;
         }
-        if matches!(self.focus, Target::Page(_) | Target::Selector) {
+        // Widening exposes the highlighted menu page as a sidebar target.
+        if self.focus == Target::Selector || (narrow && matches!(self.focus, Target::Page(_))) {
             self.focus = self.page_focus();
         }
     }

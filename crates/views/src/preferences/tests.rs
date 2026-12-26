@@ -647,6 +647,50 @@ fn repeated_stepper_activation_preserves_direction_until_the_limit() {
 }
 
 #[test]
+fn withdrawn_step_never_repeats_into_reset_or_a_neighbor() {
+    let state = Fixture {
+        wrap: true,
+        ..Fixture::default()
+    };
+    for (direction, start, end) in [
+        (Target::Increase(SIZE), 10, 14),
+        (Target::Decrease(SIZE), 14, 10),
+    ] {
+        for (page, from, to, replacement, can_reset) in [
+            // Only the opposite direction and Reset remain.
+            (READING, 12, end, with_stepper(state, end, true), true),
+            // Both directions are withdrawn, with or without Reset.
+            (READING, 12, end, with_stepper(state, end, false), true),
+            (READING, start, 12, with_stepper(state, 12, false), false),
+            // The row leaves the catalog or disappears from Changed.
+            (READING, 12, end, fixture(state), false),
+            (CHANGED, start, 12, with_stepper(state, 12, true), false),
+        ] {
+            let mut panel = Panel::new(with_stepper(state, from, true));
+            activate(&mut panel, page);
+            let step = offered(&panel, direction);
+            assert_eq!(
+                panel.dispatch(&step, Event::Activate),
+                Some(Effect::Propose(&Outcome::Size(to)))
+            );
+            panel.replace(replacement);
+            assert!(panel.present().offer(direction).is_none());
+            assert_eq!(panel.dispatch(&step, Event::Activate), None);
+            assert_eq!(panel.present().focus, page);
+            assert_eq!(key(&mut panel, Event::Activate), Effect::ScrollToTop);
+            let reset = Target::Reset(SIZE);
+            assert_eq!(panel.present().offer(reset).is_some(), can_reset);
+            if can_reset {
+                assert_eq!(
+                    activate(&mut panel, reset),
+                    Effect::Propose(&Outcome::Size(12))
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn reset_to_either_limit_follows_the_surviving_stepper_direction() {
     for (default, expected) in [(10, Target::Increase(SIZE)), (14, Target::Decrease(SIZE))] {
         let catalog = |value| stepper_catalog(Fixture::default(), value, true, default);

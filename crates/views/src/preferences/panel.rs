@@ -186,14 +186,19 @@ impl<T> Panel<T> {
         self.generation = Arc::new(());
         let next = self.present();
         let offered = next.offer(self.focus).is_some();
+        // A repeated step may only repeat the exact direction on this row.
+        // Never redirect it to Reset or to a neighboring row.
+        if matches!(self.focus, Target::Increase(_) | Target::Decrease(_)) {
+            if !offered {
+                self.focus = self.page_focus();
+            }
+            return;
+        }
         let control = row.and_then(|id| next.primary(id));
         let follow_value = matches!(self.focus, Target::Reset(_))
             || anchor.is_some_and(|(_, target)| target == self.focus);
-        self.focus = match (self.focus, control) {
-            // A repeated activation must never start stepping the other way.
-            (Target::Increase(_) | Target::Decrease(_), Some(_)) if !offered => self.page_focus(),
-            (Target::Increase(_) | Target::Decrease(_), _) if offered => self.focus,
-            (_, Some(current)) if follow_value || !offered => current,
+        self.focus = match control {
+            Some(current) if follow_value || !offered => current,
             _ if offered => self.focus,
             _ => anchor
                 .and_then(|(i, _)| next.row_stops().nth(i))

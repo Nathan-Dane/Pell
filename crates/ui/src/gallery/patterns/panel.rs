@@ -2,13 +2,17 @@
 use super::{Key, card::scroll_body, reveal_control};
 use crate::{
     ButtonKind, Host, Palette, button,
+    chrome::Chrome,
     controls::keyboard_cue,
-    gallery::markdown,
+    gallery::{controls_scroll_insets, markdown},
     icon::{Icon, IconSize, text_icon},
     modal::{Escape, Target, panel::Panel},
 };
-use gpui::{Context, Div, KeyDownEvent, ScrollHandle, Stateful, Window, div, prelude::*, px};
+use gpui::{
+    Context, Div, KeyDownEvent, Pixels, ScrollHandle, Stateful, Window, div, prelude::*, px,
+};
 use pell_design::placement::ModalPanel;
+use pell_platform::Caption;
 use pell_views::presentation::{gallery_library::en::BACK_TO_CONTROLS, gallery_markdown::TITLE};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,6 +46,18 @@ impl Navigation {
 fn placement(window: &Window) -> ModalPanel {
     let size = window.viewport_size();
     ModalPanel::fit(size.width.into(), size.height.into())
+}
+
+fn navigation_padding(
+    layout: ModalPanel,
+    height: Pixels,
+    caption: Caption,
+    chrome: Chrome,
+) -> Pixels {
+    let (client_top, _) = controls_scroll_insets(caption, chrome);
+    let panel_top = (height - px(layout.height)) / 2.;
+    // The navigation island already contributes both a margin and padding.
+    (client_top - panel_top - px(2. * layout.inset)).max(px(0.))
 }
 
 impl Host {
@@ -136,8 +152,12 @@ impl Host {
         let gallery = self.patterns.as_ref().expect("Controls gallery");
         let serial = gallery.serial;
         let scroll = gallery.scroll.clone();
-        let top = (window.viewport_size().height - px(layout.height)) / 2.;
-        let clearance = (self.chrome(window).depth - top - px(2. * layout.inset)).max(px(0.));
+        let clearance = navigation_padding(
+            layout,
+            window.viewport_size().height,
+            self.caption,
+            self.chrome(window),
+        );
         let mut navigation = div().flex().flex_col().gap_2().pt(clearance);
         if nav == Navigation::Sidebar {
             navigation = navigation.child(TITLE);
@@ -218,4 +238,18 @@ fn modal_resize_and_escape_retire_the_menu_before_the_dialog() {
     assert!(next.focus() == Key::PanelMenu);
     assert_eq!(next.escape(), None);
     assert_eq!(Navigation::Sidebar.escape(), None);
+}
+
+#[test]
+fn modal_compact_menu_entire_hit_target_clears_the_drag_band() {
+    let layout = ModalPanel::fit(430., 390.);
+    let caption = Caption::Overlay {
+        right: px(140.),
+        height: px(32.),
+    };
+    let padding = navigation_padding(layout, px(390.), caption, Chrome::layout(caption, px(430.)));
+    // Eight pixels each for the outer gutter, island margin and inner padding.
+    let top = px(24.) + padding;
+    let bottom = top + px(pell_design::CONTROL_HEIGHT);
+    assert_eq!((top, bottom), (px(51.), px(83.)));
 }

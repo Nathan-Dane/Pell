@@ -1,12 +1,13 @@
 //! Checked reads and changes of the settings file. These block on disk, so run
-//! them off the input thread. The caller chooses the path, in a folder that
-//! already exists.
+//! them off the input thread. The caller chooses the path, in an existing
+//! dedicated per-user directory on a local disk with reliable file locks.
+//! Reserve `<name>.lock` there. Network and synced folders are unsupported.
 //!
 //! Only a missing file may be created, and creating never replaces a file that
 //! appeared in the meantime. Every other change replaces exactly the version
 //! that was read, after storage checks its identity, bytes and permissions.
-//! Storage serializes writes from this process across windows, including
-//! the version check. Another program can still change the file between
+//! Settings writers hold a persistent empty sibling file locked across
+//! the final version check and rename. Another program can still change the file between
 //! the final check and the rename, so this is not an atomic compare-and-swap
 //! against other writers.
 pub use pell_settings::{ContrastChoice, RewriteRefusal, Settings, SettingsError};
@@ -74,6 +75,8 @@ pub enum ChangeError {
     Refused(RewriteRefusal),
     /// The file appeared, changed or was replaced since it was read.
     Stale,
+    /// Another writer holds the settings lock. Reread before retrying.
+    Busy,
     Io(io::Error),
 }
 
@@ -90,6 +93,7 @@ impl fmt::Display for ChangeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Refused(refusal) => refusal.fmt(f),
+            Self::Busy => f.write_str("settings are being saved by another writer"),
             Self::Stale => f.write_str("settings changed since they were read"),
             Self::Io(error) => write!(f, "settings could not be saved: {error}"),
         }
@@ -134,9 +138,13 @@ pub fn change(
     let written = match &expected.disk {
         // A file deleted since the read is stale too. It is not recreated.
         Some(version) => {
-            save::replace(path, version, &text).map_err(|error| match error.kind() {
-                ErrorKind::NotFound => ChangeError::Stale,
-                _ => error.into(),
+            use std::fs::TryLockError;
+            save::replace_settings(path, version, &text).map_err(|error| match error {
+                TryLockError::WouldBlock => ChangeError::Busy,
+                TryLockError::Error(error) if error.kind() == ErrorKind::NotFound => {
+                    ChangeError::Stale
+                }
+                TryLockError::Error(error) => error.into(),
             })?
         }
         // Defaults need no file, but the file must still be absent.

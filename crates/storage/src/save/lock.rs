@@ -1,0 +1,138 @@
+use super::{Handle, check_file, check_parent};
+use std::fs::{File, TryLockError};
+use std::io::{self, ErrorKind};
+use std::path::{Path, PathBuf};
+
+/// Never unlink this file. A new inode would admit a second writer.
+pub(super) struct Sibling {
+    path: PathBuf,
+    file: File,
+}
+
+impl Sibling {
+    pub(super) fn acquire(path: &Path, dir: &Path, parent: &Handle) -> Result<Self, TryLockError> {
+        use TryLockError::Error;
+        check_parent(dir, parent).map_err(Error)?;
+        let mut name = path.as_os_str().to_owned();
+        name.push(".lock");
+        let path = PathBuf::from(name);
+        let file = open(&path, parent).map_err(Error)?;
+        validate(&file).map_err(Error)?;
+        file.try_lock()?;
+        let held = Self { path, file };
+        held.check(dir, parent).map_err(Error)?;
+        Ok(held)
+    }
+
+    pub(super) fn check(&self, dir: &Path, parent: &Handle) -> io::Result<()> {
+        check_parent(dir, parent)?;
+        validate(&self.file)?;
+        if !same_lock(&self.file, &self.path, parent)? {
+            return Err(ErrorKind::Unsupported.into());
+        }
+        check_parent(dir, parent)
+    }
+}
+
+impl Drop for Sibling {
+    fn drop(&mut self) {
+        // Close also releases the lock. Unlock explicitly before closing.
+        let _ = self.file.unlock();
+    }
+}
+
+fn validate(file: &File) -> io::Result<()> {
+    if check_file(file)?.len() != 0 {
+        return Err(ErrorKind::Unsupported.into());
+    }
+    #[cfg(windows)]
+    pell_file_metadata::metadata(file)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn open(path: &Path, parent: &Handle) -> io::Result<File> {
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, statat};
+    use rustix::io::Errno;
+    let dir = parent.as_file();
+    // NFS may emulate flock with process-owned record locks. A second
+    // descriptor closing in this process could silently release one.
+    #[cfg(target_os = "linux")]
+    if rustix::fs::fstatfs(dir)?.f_type == rustix::fs::NFS_SUPER_MAGIC {
+        return Err(ErrorKind::Unsupported.into());
+    }
+    #[cfg(target_os = "macos")]
+    if rustix::fs::fstatfs(dir)?.f_flags & libc::MNT_LOCAL as u32 == 0 {
+        return Err(ErrorKind::Unsupported.into());
+    }
+    let name = path.file_name().ok_or(ErrorKind::InvalidInput)?;
+    let flags =
+        OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOCTTY;
+    // Inspect before opening to avoid devices. Retry just once if another
+    // writer won exclusive creation, checking its entry the same way.
+    for attempt in 0..2 {
+        match statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => {
+                if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
+                    || stat.st_nlink != 1
+                    || stat.st_size != 0
+                {
+                    return Err(ErrorKind::Unsupported.into());
+                }
+                return Ok(openat(dir, name, flags, Mode::empty())?.into());
+            }
+            Err(Errno::NOENT) if attempt == 0 => {
+                match openat(
+                    dir,
+                    name,
+                    flags | OFlags::CREATE | OFlags::EXCL,
+                    Mode::RUSR | Mode::WUSR,
+                ) {
+                    Err(Errno::EXIST) => continue,
+                    result => return Ok(result?.into()),
+                }
+            }
+            Err(Errno::NOENT) => break,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(ErrorKind::Unsupported.into())
+}
+
+#[cfg(unix)]
+fn same_lock(file: &File, path: &Path, parent: &Handle) -> io::Result<bool> {
+    use rustix::fs::{AtFlags, fstat, statat};
+    let held = fstat(file)?;
+    let name = path.file_name().ok_or(ErrorKind::InvalidInput)?;
+    let current = match statat(parent.as_file(), name, AtFlags::SYMLINK_NOFOLLOW) {
+        Err(rustix::io::Errno::NOENT) => return Ok(false),
+        result => result?,
+    };
+    Ok((held.st_dev, held.st_ino) == (current.st_dev, current.st_ino))
+}
+
+#[cfg(windows)]
+fn open(path: &Path, parent: &Handle) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // Allow competing writers to reach LockFileEx but deny delete/rename.
+    const SHARE_READ_WRITE: u32 = 3;
+    let mut options = super::no_follow_options();
+    options.write(true).share_mode(SHARE_READ_WRITE);
+    match options.create_new(true).open(path) {
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            check_parent(super::parent_path(path)?, parent)?;
+            super::regular(&std::fs::symlink_metadata(path)?)?;
+            options.create_new(false).open(path)
+        }
+        result => result,
+    }
+}
+
+#[cfg(windows)]
+fn same_lock(file: &File, path: &Path, _: &Handle) -> io::Result<bool> {
+    let current = super::open_regular(path, false)?;
+    Ok(pell_file_metadata::identity(file)? == pell_file_metadata::identity(&current)?)
+}
+
+#[cfg(test)]
+mod tests;

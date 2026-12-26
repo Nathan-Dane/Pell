@@ -110,6 +110,15 @@ struct Stop<'a> {
 }
 
 impl Presentation<'_> {
+    fn row(&self, id: RowId) -> Option<&Row> {
+        self.sections
+            .iter()
+            .flat_map(|s| &s.groups)
+            .flat_map(|g| &g.rows)
+            .copied()
+            .find(|row| row.id == id)
+    }
+
     pub fn offer(&self, target: Target) -> Option<Offer> {
         self.stops
             .iter()
@@ -135,6 +144,7 @@ pub struct Panel<T = Settings> {
     narrow: bool,
     query: String,
     focus: Target,
+    reset_focus: Option<RowId>,
     popup: Option<Target>,
 }
 
@@ -160,6 +170,7 @@ impl<T> Panel<T> {
             narrow: false,
             query: String::new(),
             focus: Target::Search,
+            reset_focus: None,
             popup: None,
         }
     }
@@ -184,7 +195,23 @@ impl<T> Panel<T> {
         }
         self.popup = None;
         self.generation = Arc::new(());
+        let reset_focus = self.reset_focus.take();
         let next = self.present();
+        // Keep only the visible row identity while a write withdraws controls.
+        // A row that leaves Changed uses the normal neighbor fallback below.
+        if let Some(id) = reset_focus {
+            if let Some(current) = next.primary(id) {
+                self.focus = current;
+                return;
+            }
+            if next.row(id).is_some() {
+                self.focus = next
+                    .offer(Target::Reset(id))
+                    .map_or(self.page_focus(), |offer| offer.target());
+                self.reset_focus = Some(id);
+                return;
+            }
+        }
         let offered = next.offer(self.focus).is_some();
         // A repeated step may only repeat the exact direction on this row.
         // Never redirect it to Reset or to a neighboring row.

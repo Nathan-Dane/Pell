@@ -239,7 +239,9 @@ impl<T> Panel<T> {
         let mut focus = target;
         let mut popup = self.popup;
         let mut proposal = None;
+        let mut reset_focus = None;
         match event {
+            Event::Focus if target == self.focus => reset_focus = self.reset_focus,
             Event::Focus => {}
             Event::Travel(direction) if target == self.focus => {
                 focus = view.travel(direction)?;
@@ -284,19 +286,13 @@ impl<T> Panel<T> {
                 Help(_) => popup = (popup != Some(target)).then_some(target),
                 Control(id) if stop.action.is_none() => {
                     popup = Some(target);
-                    focus = view
-                        .sections
-                        .iter()
-                        .flat_map(|p| &p.groups)
-                        .flat_map(|g| &g.rows)
-                        .find(|r| r.id == id)
-                        .and_then(|r| match &r.control {
-                            super::Control::Menu(options) => options
-                                .iter()
-                                .find(|o| o.selected)
-                                .map(|o| Choice(id, o.id)),
-                            _ => None,
-                        })?;
+                    focus = view.row(id).and_then(|r| match &r.control {
+                        super::Control::Menu(options) => options
+                            .iter()
+                            .find(|o| o.selected)
+                            .map(|o| Choice(id, o.id)),
+                        _ => None,
+                    })?;
                 }
                 ResetAll => effect = Effect::ResetAll,
                 _ => {
@@ -306,6 +302,9 @@ impl<T> Panel<T> {
                     // Keep Reset itself focused until replacement. Choosing a
                     // direction now would turn Reset into a repeated step.
                     if let Some(action) = stop.action {
+                        if let Reset(id) = target {
+                            reset_focus = Some(id);
+                        }
                         proposal = Some(action.intent.clone());
                     } else if !matches!(target, Choice(..)) {
                         return None;
@@ -318,6 +317,7 @@ impl<T> Panel<T> {
             popup = None;
         }
         self.focus = focus;
+        self.reset_focus = reset_focus;
         self.popup = popup;
         self.generation = Arc::new(());
         if let Some(intent) = proposal {

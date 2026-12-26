@@ -463,6 +463,45 @@ fn replacing_access_withdraws_reset_and_restores_current_choice_after_change() {
 }
 
 #[test]
+fn reset_focus_survives_temporary_withdrawal_until_navigation_or_row_removal() {
+    let settings = Settings {
+        contrast: ContrastChoice::AlwaysOn,
+    };
+    let id = RowId("contrast");
+    let follow = Target::Choice(id, OptionId("follow-system"));
+    for (on_changed, navigate, expected) in [
+        (false, false, follow),
+        (false, true, CHANGED),
+        (true, false, CHANGED),
+    ] {
+        let mut panel = Panel::new(Catalog::new(settings, Access::Editable));
+        if on_changed {
+            activate(&mut panel, CHANGED);
+        }
+        let reset = offered(&panel, Target::Reset(id));
+        assert_eq!(
+            panel.dispatch(&reset, Event::Activate),
+            Some(Effect::Propose(&Settings::default()))
+        );
+        panel.replace(Catalog::new(Settings::default(), Access::ReadOnly));
+        assert!(panel.present().offer(follow).is_none());
+        assert!(panel.present().offer(Target::Reset(id)).is_none());
+        assert_eq!(panel.dispatch(&reset, Event::Activate), None);
+        key(&mut panel, Event::Focus);
+        if navigate {
+            key(&mut panel, Event::Travel(Travel::Down));
+        }
+        panel.replace(Catalog::new(Settings::default(), Access::Editable));
+        assert_eq!(panel.present().focus, expected);
+        panel.replace(Catalog::new(settings, Access::Editable));
+        assert_eq!(panel.dispatch(&reset, Event::Activate), None);
+        if on_changed || navigate {
+            assert_eq!(panel.present().focus, CHANGED);
+        }
+    }
+}
+
+#[test]
 fn keyboard_movement_never_commits_and_escape_peels_one_layer() {
     let mut panel = Panel::new(populated());
     assert_eq!(panel.present().navigation.len(), 8);

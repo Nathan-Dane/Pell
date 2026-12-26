@@ -165,10 +165,14 @@ impl<T> Panel<T> {
     }
 
     pub fn replace(&mut self, catalog: Catalog<T>) {
-        let position = self
-            .present()
+        // Every control in a row shares its position, including choices
+        // that are not selected yet. Keep the actual target for focus.
+        let old = self.present();
+        let row = self.focus.row();
+        let anchor = old
             .row_stops()
-            .position(|target| target == self.focus);
+            .enumerate()
+            .find(|(_, target)| target.row() == row);
         self.catalog = catalog;
         if let Destination::Category(id) = self.selected
             && !pages(&self.catalog).any(|p| p.id == id)
@@ -182,22 +186,20 @@ impl<T> Panel<T> {
         self.generation = Arc::new(());
         let next = self.present();
         let offered = next.offer(self.focus).is_some();
-        if let Some(row) = self.focus.row()
-            && (position.is_some() || !offered)
-            && let Some(control) = next.primary(row)
-        {
+        let control = row.and_then(|id| next.primary(id));
+        let follow_value = matches!(self.focus, Target::Reset(_))
+            || anchor.is_some_and(|(_, target)| target == self.focus);
+        self.focus = match (self.focus, control) {
             // A repeated activation must never start stepping the other way.
-            self.focus = match self.focus {
-                Target::Increase(_) | Target::Decrease(_) if offered => self.focus,
-                Target::Increase(_) | Target::Decrease(_) => self.page_focus(),
-                _ => control,
-            };
-        } else if !offered {
-            self.focus = position
-                .and_then(|i| next.row_stops().nth(i))
+            (Target::Increase(_) | Target::Decrease(_), Some(_)) if !offered => self.page_focus(),
+            (Target::Increase(_) | Target::Decrease(_), _) if offered => self.focus,
+            (_, Some(current)) if follow_value || !offered => current,
+            _ if offered => self.focus,
+            _ => anchor
+                .and_then(|(i, _)| next.row_stops().nth(i))
                 .or_else(|| next.row_stops().next_back())
-                .unwrap_or_else(|| self.page_focus());
-        }
+                .unwrap_or_else(|| self.page_focus()),
+        };
     }
 
     fn page_focus(&self) -> Target {

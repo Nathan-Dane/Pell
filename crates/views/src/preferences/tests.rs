@@ -590,6 +590,10 @@ const SIZE: RowId = RowId("size");
 const READING: Target = Target::Page(Destination::Category(PageId("reading")));
 
 fn with_stepper(state: Fixture, value: i32, enabled: bool) -> Catalog<Outcome> {
+    stepper_catalog(state, value, enabled, 12)
+}
+
+fn stepper_catalog(state: Fixture, value: i32, enabled: bool, default: i32) -> Catalog<Outcome> {
     let mut catalog = fixture(state);
     let mut size = sample(
         "size",
@@ -603,10 +607,14 @@ fn with_stepper(state: Fixture, value: i32, enabled: bool) -> Catalog<Outcome> {
                 .then(|| catalog.bind(SIZE, "Increase size".into(), Outcome::Size(value + 2))),
         },
     );
-    size.changed = value != 12;
-    size.reset = size
-        .changed
-        .then(|| catalog.bind(SIZE, en::reset(size.name, "12 pt"), Outcome::Size(12)));
+    size.changed = value != default;
+    size.reset = size.changed.then(|| {
+        catalog.bind(
+            SIZE,
+            en::reset(size.name, &format!("{default} pt")),
+            Outcome::Size(default),
+        )
+    });
     catalog.pages[1].groups[0].rows.insert(0, size);
     check_catalog(&catalog);
     catalog
@@ -636,6 +644,67 @@ fn repeated_stepper_activation_preserves_direction_until_the_limit() {
         assert_eq!(panel.present().focus, READING);
         assert_eq!(key(&mut panel, Event::Activate), Effect::ScrollToTop);
     }
+}
+
+#[test]
+fn reset_to_either_limit_follows_the_surviving_stepper_direction() {
+    for (default, expected) in [(10, Target::Increase(SIZE)), (14, Target::Decrease(SIZE))] {
+        let catalog = |value| stepper_catalog(Fixture::default(), value, true, default);
+        let mut panel = Panel::new(catalog(12));
+        activate(&mut panel, READING);
+        let reset = offered(&panel, Target::Reset(SIZE));
+        assert_eq!(
+            panel.dispatch(&reset, Event::Activate),
+            Some(Effect::Propose(&Outcome::Size(default)))
+        );
+        panel.replace(catalog(default));
+        assert_eq!(panel.present().focus, expected);
+        assert!(panel.present().offer(Target::Reset(SIZE)).is_none());
+        assert_eq!(panel.dispatch(&reset, Event::Activate), None);
+        assert_eq!(
+            key(&mut panel, Event::Activate),
+            Effect::Propose(&Outcome::Size(12))
+        );
+        panel.replace(catalog(12));
+        assert_eq!(panel.present().focus, expected);
+        assert_eq!(panel.dispatch(&reset, Event::Activate), None);
+    }
+}
+
+#[test]
+fn navigating_before_reset_refresh_keeps_the_new_focus() {
+    let mut panel = Panel::new(with_stepper(Fixture::default(), 14, false));
+    activate(&mut panel, READING);
+    let stale = offered(&panel, Target::Reset(SIZE));
+    activate(&mut panel, Target::Reset(SIZE));
+    key(&mut panel, Event::Travel(Travel::Next));
+    let wrap = Target::Control(RowId("wrap"));
+    assert_eq!(panel.present().focus, wrap);
+    assert_eq!(panel.dispatch(&stale, Event::Activate), None);
+    panel.replace(with_stepper(Fixture::default(), 12, true));
+    assert_eq!(panel.present().focus, wrap);
+}
+
+#[test]
+fn changed_follows_the_next_row_after_a_nonprimary_choice_removes_the_first() {
+    let mut state = Fixture {
+        settings: Settings {
+            contrast: ContrastChoice::AlwaysOn,
+        },
+        wrap: true,
+    };
+    let mut panel = Panel::new(with_stepper(state, 14, true));
+    activate(&mut panel, CHANGED);
+    assert_eq!(panel.present().count, 3);
+    let follow = Target::Choice(RowId("contrast"), OptionId("follow-system"));
+    state.settings = Settings::default();
+    assert_eq!(
+        activate(&mut panel, follow),
+        Effect::Propose(&Outcome::Apply(state))
+    );
+    panel.replace(with_stepper(state, 14, true));
+    assert_eq!(panel.present().count, 2);
+    assert_eq!(panel.present().focus, Target::Decrease(SIZE));
 }
 
 #[test]

@@ -302,10 +302,9 @@ impl<T> Panel<T> {
                 _ => {
                     if let Some(Control(id)) = popup.take() {
                         focus = Control(id);
-                    } else if let Reset(id) = target {
-                        // A reset-only row still anchors focus until replacement.
-                        focus = view.primary(id).unwrap_or(target);
                     }
+                    // Keep Reset itself focused until replacement. Choosing a
+                    // direction now would turn Reset into a repeated step.
                     if let Some(action) = stop.action {
                         proposal = Some(action.intent.clone());
                     } else if !matches!(target, Choice(..)) {

@@ -969,3 +969,103 @@ fn changed_pending_focus_yields_to_navigation_and_clears_after_empty_completion(
         );
     }
 }
+
+#[test]
+fn changed_menu_focus_follows_original_neighbors_across_removal_and_withdrawal() {
+    const IDS: [&str; 4] = ["a", "b", "c", "d"];
+    const DEFAULT: OptionId = OptionId("default");
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum State {
+        Available,
+        Withdrawn,
+        Removed,
+    }
+    use State::*;
+
+    fn menus(states: [State; 4]) -> Catalog<RowId> {
+        let mut catalog = Catalog {
+            pages: vec![],
+            bindings: vec![],
+        };
+        let mut rows = Vec::new();
+        for (name, state) in IDS.into_iter().zip(states) {
+            if state == Removed {
+                continue;
+            }
+            let id = RowId(name);
+            let mut row = sample(
+                name,
+                name,
+                Control::Menu(vec![
+                    Choice {
+                        id: DEFAULT,
+                        label: "Default",
+                        selected: false,
+                        select: (state == Available)
+                            .then(|| catalog.bind(id, en::select(name, "Default"), id)),
+                    },
+                    Choice {
+                        id: OptionId("custom"),
+                        label: "Custom",
+                        selected: true,
+                        select: None,
+                    },
+                ]),
+            );
+            row.changed = true;
+            row.unavailable = (state == Withdrawn).then_some(en::READ_ONLY);
+            row.reset =
+                (state == Available).then(|| catalog.bind(id, en::reset(name, "Default"), id));
+            rows.push(row);
+        }
+        catalog.pages.push(page("menus", "Menus", rows));
+        catalog
+    }
+
+    // Each entry lists the expected priority for one original position.
+    let priority = [[0, 1, 2, 3], [1, 2, 3, 0], [2, 3, 1, 0], [3, 2, 1, 0]];
+    for (index, order) in priority.into_iter().enumerate() {
+        let id = RowId(IDS[index]);
+        for code in 0usize..81 {
+            let states = std::array::from_fn(|i| {
+                [Available, Withdrawn, Removed][code / 3usize.pow(i as u32) % 3]
+            });
+            let expected = order
+                .into_iter()
+                .find(|&i| states[i] == Available)
+                .map_or(CHANGED, |i| Target::Control(RowId(IDS[i])));
+            for (open, apply) in [(true, false), (true, true), (false, true)] {
+                for pending in [false, true] {
+                    let mut panel = Panel::new(menus([Available; 4]));
+                    activate(&mut panel, CHANGED);
+                    let target = if open {
+                        activate(&mut panel, Target::Control(id));
+                        Target::Choice(id, DEFAULT)
+                    } else {
+                        Target::Reset(id)
+                    };
+                    let old = offered(&panel, target);
+                    if apply {
+                        assert_eq!(
+                            panel.dispatch(&old, Event::Activate),
+                            Some(Effect::Propose(&id))
+                        );
+                    }
+                    if pending {
+                        panel.replace(menus([Withdrawn; 4]));
+                        let mut partial = [Withdrawn; 4];
+                        partial[index] = Removed;
+                        panel.replace(menus(partial));
+                    }
+                    panel.replace(menus(states));
+                    assert_eq!(
+                        panel.present().focus,
+                        expected,
+                        "{index} {states:?} {open} {apply} {pending}"
+                    );
+                    assert_eq!(panel.dispatch(&old, Event::Activate), None);
+                }
+            }
+        }
+    }
+}

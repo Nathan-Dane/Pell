@@ -1,5 +1,6 @@
 use super::*;
 use std::borrow::Cow;
+use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Destination {
@@ -137,11 +138,46 @@ impl Presentation<'_> {
     }
 }
 
-// Retained across pending frames, never used to authorize an action.
-#[derive(Clone, Copy)]
-struct ChangeFocus {
-    row: RowId,
-    position: usize,
+// Keep only identities from the underlying list, never action capabilities.
+struct RowFocus {
+    order: Vec<RowId>,
+    index: usize,
+}
+
+impl RowFocus {
+    fn row(&self) -> RowId {
+        self.order[self.index]
+    }
+
+    fn resolve(&self, next: &Presentation<'_>) -> Option<Target> {
+        if let Some(current) = next.primary(self.row()) {
+            return Some(current);
+        }
+        let available: HashMap<_, _> = next
+            .row_stops()
+            .filter_map(|target| Some((target.row()?, target)))
+            .collect();
+        let (before, from_row) = self.order.split_at(self.index);
+        from_row
+            .iter()
+            .chain(before.iter().rev())
+            .find_map(|id| available.get(id).copied())
+    }
+}
+
+impl Presentation<'_> {
+    fn row_focus(&self, row: RowId) -> Option<RowFocus> {
+        // Popup stops contain only menu items. Sections still describe the list.
+        let order: Vec<_> = self
+            .sections
+            .iter()
+            .flat_map(|s| &s.groups)
+            .flat_map(|g| &g.rows)
+            .map(|row| row.id)
+            .collect();
+        let index = order.iter().position(|id| *id == row)?;
+        Some(RowFocus { order, index })
+    }
 }
 
 pub struct Panel<T = Settings> {
@@ -151,7 +187,7 @@ pub struct Panel<T = Settings> {
     narrow: bool,
     query: String,
     focus: Target,
-    change_focus: Option<ChangeFocus>,
+    change_focus: Option<RowFocus>,
     popup: Option<Target>,
 }
 
@@ -183,14 +219,15 @@ impl<T> Panel<T> {
     }
 
     pub fn replace(&mut self, catalog: Catalog<T>) {
-        // Every control in a row shares its position, including choices
-        // that are not selected yet. Keep the actual target for focus.
+        let pending = self.change_focus.take();
         let old = self.present();
         let row = self.focus.row();
-        let anchor = old
-            .row_stops()
-            .enumerate()
-            .find(|(_, target)| target.row() == row);
+        let follow_value = pending.is_some()
+            || matches!(self.focus, Target::Reset(_))
+            || row.and_then(|id| old.primary(id)) == Some(self.focus);
+        let stepping =
+            pending.is_none() && matches!(self.focus, Target::Increase(_) | Target::Decrease(_));
+        let anchor = pending.or_else(|| row.and_then(|id| old.row_focus(id)));
         self.catalog = catalog;
         if let Destination::Category(id) = self.selected
             && !pages(&self.catalog).any(|p| p.id == id)
@@ -202,51 +239,38 @@ impl<T> Panel<T> {
         }
         self.popup = None;
         self.generation = Arc::new(());
-        let change_focus = self.change_focus.take();
         let next = self.present();
-        if let Some(change) = change_focus {
-            // Changed may already hide the proposed default. Check availability
-            // in the whole catalog before retiring the original position.
-            let mut rows = self
-                .catalog
-                .pages()
-                .iter()
-                .flat_map(|page| &page.groups)
-                .flat_map(|group| &group.rows);
-            let withdrawn = match rows.clone().find(|row| row.id == change.row) {
-                Some(row) => row.unavailable.is_some(),
-                None => rows.all(|row| row.unavailable.is_some()),
-            };
-            let focus = next
-                .row_stops()
-                .find(|target| target.row() == Some(change.row))
-                .or_else(|| next.row_at(change.position))
-                .unwrap_or_else(|| self.page_focus());
-            self.focus = focus;
-            if withdrawn {
-                self.change_focus = Some(change);
-            }
-            return;
-        }
         let offered = next.offer(self.focus).is_some();
-        // A repeated step may only repeat the exact direction on this row.
-        // Never redirect it to Reset or to a neighboring row.
-        if matches!(self.focus, Target::Increase(_) | Target::Decrease(_)) {
+        // Repeating a step must never redirect to another control.
+        if stepping {
             if !offered {
                 self.focus = self.page_focus();
             }
             return;
         }
-        let control = row.and_then(|id| next.primary(id));
-        let follow_value = matches!(self.focus, Target::Reset(_))
-            || anchor.is_some_and(|(_, target)| target == self.focus);
-        self.focus = match control {
-            Some(current) if follow_value || !offered => current,
-            _ if offered => self.focus,
-            _ => anchor
-                .map_or_else(|| next.row_stops().next_back(), |(i, _)| next.row_at(i))
-                .unwrap_or_else(|| self.page_focus()),
+        if offered && !follow_value {
+            return;
+        }
+        let Some(anchor) = anchor else {
+            self.focus = self.page_focus();
+            return;
         };
+        // Changed may already hide the proposed default. Check availability
+        // in the whole catalog before retiring the original order.
+        let mut rows = self
+            .catalog
+            .pages()
+            .iter()
+            .flat_map(|page| &page.groups)
+            .flat_map(|group| &group.rows);
+        let withdrawn = match rows.clone().find(|row| row.id == anchor.row()) {
+            Some(row) => row.unavailable.is_some(),
+            None => rows.all(|row| row.unavailable.is_some()),
+        };
+        self.focus = anchor.resolve(&next).unwrap_or_else(|| self.page_focus());
+        if withdrawn {
+            self.change_focus = Some(anchor);
+        }
     }
 
     fn page_focus(&self) -> Target {

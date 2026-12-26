@@ -586,33 +586,102 @@ fn every_offered_control_has_a_localized_name_including_popup_items() {
     );
 }
 
-#[test]
-fn reset_without_enabled_stepper_directions_still_proposes_and_keeps_focus_valid() {
-    let mut catalog = fixture(Fixture::default());
+const SIZE: RowId = RowId("size");
+const READING: Target = Target::Page(Destination::Category(PageId("reading")));
+
+fn with_stepper(state: Fixture, value: i32, enabled: bool) -> Catalog<Outcome> {
+    let mut catalog = fixture(state);
     let mut size = sample(
         "size",
         "Size",
         Control::Stepper {
-            value: 14,
+            value,
             unit: "pt",
-            decrease: None,
-            increase: None,
+            decrease: (enabled && value > 10)
+                .then(|| catalog.bind(SIZE, "Decrease size".into(), Outcome::Size(value - 2))),
+            increase: (enabled && value < 14)
+                .then(|| catalog.bind(SIZE, "Increase size".into(), Outcome::Size(value + 2))),
         },
     );
-    size.changed = true;
-    size.reset = Some(catalog.bind(size.id, en::reset(size.name, "12 pt"), Outcome::Size(12)));
-    catalog.pages[1].groups[0].rows.push(size);
+    size.changed = value != 12;
+    size.reset = size
+        .changed
+        .then(|| catalog.bind(SIZE, en::reset(size.name, "12 pt"), Outcome::Size(12)));
+    catalog.pages[1].groups[0].rows.insert(0, size);
     check_catalog(&catalog);
-    let mut panel = Panel::new(catalog);
-    activate(&mut panel, CHANGED);
-    assert_eq!(
-        activate(&mut panel, Target::Reset(RowId("size"))),
-        Effect::Propose(&Outcome::Size(12))
-    );
-    assert_eq!(panel.present().focus, CHANGED);
-    panel.replace(fixture(Fixture::default()));
-    assert_eq!(panel.present().focus, CHANGED);
-    assert_eq!(panel.present().count, 0);
+    catalog
+}
+
+#[test]
+fn repeated_stepper_activation_preserves_direction_until_the_limit() {
+    for (start, direction, end) in [
+        (10, Target::Increase(SIZE), 14),
+        (14, Target::Decrease(SIZE), 10),
+    ] {
+        let catalog = |value| with_stepper(Fixture::default(), value, true);
+        let mut panel = Panel::new(catalog(start));
+        activate(&mut panel, READING);
+        assert_eq!(
+            activate(&mut panel, direction),
+            Effect::Propose(&Outcome::Size(12))
+        );
+        panel.replace(catalog(12));
+        assert_eq!(panel.present().focus, direction);
+        assert_eq!(
+            key(&mut panel, Event::Activate),
+            Effect::Propose(&Outcome::Size(end))
+        );
+        panel.replace(catalog(end));
+        assert!(panel.present().offer(direction).is_none());
+        assert_eq!(panel.present().focus, READING);
+        assert_eq!(key(&mut panel, Event::Activate), Effect::ScrollToTop);
+    }
+}
+
+#[test]
+fn reset_only_stepper_returns_to_its_own_control_when_available() {
+    let mut panel = Panel::new(with_stepper(Fixture::default(), 14, false));
+    activate(&mut panel, READING);
+    activate(&mut panel, Target::Reset(SIZE));
+    panel.replace(with_stepper(Fixture::default(), 12, true));
+    assert_eq!(panel.present().focus, Target::Decrease(SIZE));
+}
+
+#[test]
+fn changed_retains_reset_only_row_position_then_falls_back_to_the_page() {
+    let contrast = Settings {
+        contrast: ContrastChoice::AlwaysOn,
+    };
+    let choice = Target::Choice(RowId("contrast"), OptionId("always-on"));
+    let wrap = Target::Control(RowId("wrap"));
+    for (settings, wrapped, expected) in [
+        (contrast, true, wrap),
+        (contrast, false, choice),
+        (Settings::default(), true, wrap),
+        (Settings::default(), false, CHANGED),
+    ] {
+        let state = Fixture {
+            settings,
+            wrap: wrapped,
+        };
+        let catalog = |value, enabled| {
+            let mut catalog = with_stepper(state, value, enabled);
+            // Put Wrap immediately after Size, with Contrast further away.
+            catalog.pages.swap(0, 1);
+            catalog
+        };
+        let mut panel = Panel::new(catalog(14, false));
+        activate(&mut panel, CHANGED);
+        assert_eq!(
+            activate(&mut panel, Target::Reset(SIZE)),
+            Effect::Propose(&Outcome::Size(12))
+        );
+        assert_eq!(panel.present().focus, Target::Reset(SIZE));
+        panel.replace(catalog(12, true));
+        assert_eq!(panel.present().focus, expected);
+        assert!(panel.present().offer(expected).is_some());
+        assert_eq!(panel.present().count == 0, expected == CHANGED);
+    }
 }
 
 #[test]

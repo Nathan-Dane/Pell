@@ -139,6 +139,19 @@ impl Target {
 }
 
 impl Presentation<'_> {
+    // Retain a place for reset-only rows without making Reset the default
+    // action for keyboard travel from search.
+    pub(super) fn row_stops(&self) -> impl DoubleEndedIterator<Item = Target> + '_ {
+        self.stops
+            .chunk_by(|a, b| a.target.row() == b.target.row())
+            .filter_map(|row| {
+                row.iter()
+                    .find(|s| s.primary)
+                    .or_else(|| row.iter().find(|s| matches!(s.target, Reset(_))))
+                    .map(|s| s.target)
+            })
+    }
+
     pub(super) fn primary(&self, id: RowId) -> Option<Target> {
         self.stops
             .iter()
@@ -290,7 +303,8 @@ impl<T> Panel<T> {
                     if let Some(Control(id)) = popup.take() {
                         focus = Control(id);
                     } else if let Reset(id) = target {
-                        focus = view.primary(id).unwrap_or_else(|| self.page_focus());
+                        // A reset-only row still anchors focus until replacement.
+                        focus = view.primary(id).unwrap_or(target);
                     }
                     if let Some(action) = stop.action {
                         proposal = Some(action.intent.clone());

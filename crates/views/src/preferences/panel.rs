@@ -165,12 +165,10 @@ impl<T> Panel<T> {
     }
 
     pub fn replace(&mut self, catalog: Catalog<T>) {
-        let old = self.present();
-        let position = old
-            .stops
-            .iter()
-            .filter(|s| s.primary)
-            .position(|s| s.target == self.focus);
+        let position = self
+            .present()
+            .row_stops()
+            .position(|target| target == self.focus);
         self.catalog = catalog;
         if let Destination::Category(id) = self.selected
             && !pages(&self.catalog).any(|p| p.id == id)
@@ -183,17 +181,22 @@ impl<T> Panel<T> {
         self.popup = None;
         self.generation = Arc::new(());
         let next = self.present();
+        let offered = next.offer(self.focus).is_some();
         if let Some(row) = self.focus.row()
-            && (position.is_some() || next.offer(self.focus).is_none())
+            && (position.is_some() || !offered)
             && let Some(control) = next.primary(row)
         {
-            self.focus = control;
-        } else if next.offer(self.focus).is_none() {
-            let mut rows = next.stops.iter().filter(|s| s.primary);
+            // A repeated activation must never start stepping the other way.
+            self.focus = match self.focus {
+                Target::Increase(_) | Target::Decrease(_) if offered => self.focus,
+                Target::Increase(_) | Target::Decrease(_) => self.page_focus(),
+                _ => control,
+            };
+        } else if !offered {
             self.focus = position
-                .and_then(|i| rows.clone().nth(i))
-                .or_else(|| rows.next_back())
-                .map_or(self.page_focus(), |s| s.target);
+                .and_then(|i| next.row_stops().nth(i))
+                .or_else(|| next.row_stops().next_back())
+                .unwrap_or_else(|| self.page_focus());
         }
     }
 

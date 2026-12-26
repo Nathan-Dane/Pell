@@ -1,5 +1,6 @@
 //! Native bindings for the Controls gallery's synthetic decisions.
 mod card;
+mod panel;
 use self::reveal_control as reveal_child;
 use crate::{
     ButtonKind, ControlId, Host, Palette, button, controls,
@@ -20,11 +21,16 @@ pub(crate) enum Key {
     Launcher(usize),
     Choice(Action),
     CopyName,
+    PanelLauncher,
+    PanelMenu,
+    PanelBack,
+    PanelBackdrop,
 }
 
 pub(crate) struct Gallery {
     examples: [Example; Example::LAUNCHER_COUNT],
     active: Option<usize>,
+    panel: Option<panel::Navigation>,
     workspace_launcher: Option<usize>,
     pub(crate) serial: u64,
     handles: HashMap<Key, FocusHandle>,
@@ -44,10 +50,13 @@ impl Gallery {
         Self {
             examples: Example::launchers(),
             active: None,
+            panel: None,
             workspace_launcher: None,
             serial: 0,
             handles: (0..Example::LAUNCHER_COUNT)
-                .map(|i| (Key::Launcher(i), cx.focus_handle().tab_stop(true)))
+                .map(Key::Launcher)
+                .chain([Key::PanelLauncher, Key::PanelMenu, Key::PanelBack])
+                .map(|key| (key, cx.focus_handle().tab_stop(true)))
                 .collect(),
             last_focus: None,
             discard_row: 0,
@@ -70,6 +79,9 @@ impl Gallery {
     }
 
     pub(crate) fn default_focus(&self) -> Option<&FocusHandle> {
+        if let Some(panel) = self.panel {
+            return self.handles.get(&panel.focus());
+        }
         let Some(view) = self.view() else {
             return self.handles.get(&Key::Launcher(self.workspace_launcher?));
         };
@@ -177,7 +189,9 @@ impl Host {
     }
 
     pub(crate) fn showing_pattern(&self) -> bool {
-        self.patterns.as_ref().is_some_and(|g| g.active.is_some())
+        self.patterns
+            .as_ref()
+            .is_some_and(|g| g.active.is_some() || g.panel.is_some())
     }
 
     fn launch_pattern(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {

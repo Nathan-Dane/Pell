@@ -14,6 +14,7 @@ use std::rc::Rc;
 
 pub(super) mod decision;
 pub(super) mod filename;
+pub(super) mod panel;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Escape {
@@ -87,7 +88,7 @@ impl Press {
 }
 
 impl Target {
-    fn current(self, host: &Host) -> bool {
+    pub(super) fn current(self, host: &Host) -> bool {
         match self {
             Self::File(scope, _) | Self::FileMenu(scope, _, _) => host.file_scope() == scope,
             Self::Desktop(epoch, _) => host.desktop_current(epoch),
@@ -236,8 +237,7 @@ impl Host {
             }))
     }
 
-    /// Guard part of a tree row that a pointer can press. The tree around it
-    /// takes the focus and handles the keys.
+    /// Guard a pointer target whose surrounding surface handles the keys.
     pub(super) fn guarded_row(
         &self,
         part: Stateful<Div>,

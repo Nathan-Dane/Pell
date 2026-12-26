@@ -9,6 +9,31 @@ pub mod ruler;
 pub mod shell;
 pub mod workspace;
 
+/// Centred two-pane dialog, in logical client pixels. At compact widths
+/// the navigation island moves above the main pane.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ModalPanel {
+    pub width: f32,
+    pub height: f32,
+    pub sidebar: Option<f32>,
+    pub inset: f32,
+    pub radius: f32,
+}
+
+impl ModalPanel {
+    pub fn fit(width: f32, height: f32) -> Self {
+        let compact = width < 732.;
+        let (x, y) = if compact { (8., 8.) } else { (28., 22.) };
+        Self {
+            width: (width - 2. * x).clamp(0., 960.),
+            height: (height - 2. * y).clamp(0., 652.),
+            sidebar: (!compact).then_some(222.),
+            inset: if compact { 8. } else { 10. },
+            radius: if compact { 16. } else { 20. },
+        }
+    }
+}
+
 pub const EDGE: f32 = 14.;
 pub const TOP: f32 = 11.;
 pub const GROUP: f32 = CONTROL_HEIGHT + 2. * ISLAND_INSET;

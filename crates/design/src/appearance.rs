@@ -282,6 +282,20 @@ impl Theme {
         })
     }
 
+    /// Strong dim for a client scene which cannot be filtered, including
+    /// when accessibility preferences rule out a translucent material.
+    pub fn panel_scrim(self) -> Color {
+        self.themed_color(0x1b273cb8, 0x04070dd1)
+    }
+
+    pub fn panel_paper(self) -> Color {
+        self.themed_color(0xe7ecf4ff, 0x1d222bff)
+    }
+
+    pub fn panel_navigation(self) -> Color {
+        self.themed_color(0xf3f6faff, 0x2b323dff)
+    }
+
     pub fn decision_scrim(self) -> Color {
         Color::hex(0x192d491f)
     }

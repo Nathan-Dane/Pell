@@ -259,6 +259,12 @@ fn individual_resets_preserve_siblings_and_expire_even_after_returning_to_the_sa
 
 #[test]
 fn populated_pages_offer_standard_controls_through_the_same_route() {
+    let catalog = populated();
+    assert_eq!(catalog.pages().len(), 7);
+    check_catalog(&catalog);
+}
+
+fn populated() -> Catalog<Outcome> {
     let mut catalog = fixture(Fixture::default());
     let size = sample(
         "size",
@@ -326,6 +332,188 @@ fn populated_pages_offer_standard_controls_through_the_same_route() {
     catalog
         .pages
         .push(page("elsewhere", "Elsewhere in Pell", vec![shortcuts]));
-    assert_eq!(catalog.pages().len(), 7);
-    check_catalog(&catalog);
+    catalog
+}
+
+fn offered<T>(panel: &Panel<T>, target: Target) -> Offer {
+    panel.present().offer(target).expect("visible offer")
+}
+
+fn activate<T>(panel: &mut Panel<T>, target: Target) -> Effect<'_, T> {
+    let offer = offered(panel, target);
+    panel.dispatch(&offer, Event::Activate).expect("activation")
+}
+
+fn search<T>(panel: &mut Panel<T>, text: &str) {
+    let input = offered(panel, Target::Search);
+    assert!(matches!(
+        panel.dispatch(&input, Event::Search(text.into())),
+        Some(Effect::ScrollToTop)
+    ));
+}
+
+fn key<T>(panel: &mut Panel<T>, event: Event) -> Effect<'_, T> {
+    let focus = offered(panel, panel.present().focus);
+    panel.dispatch(&focus, event).expect("keyboard event")
+}
+
+const CHANGED: Target = Target::Page(Destination::Changed);
+
+#[test]
+fn single_category_search_and_changed_retire_all_previous_offers() {
+    let catalog = Catalog::new(Settings::default(), Access::Editable);
+    let row = contrast(&catalog);
+    let always = Target::Choice(row.id, choices(row)[1].id);
+    let mut panel = Panel::new(catalog);
+    let view = panel.present();
+    assert_eq!(view.navigation.len(), 2);
+    assert_eq!(view.navigation[1].changed, 0);
+    let action = offered(&panel, always);
+    let input = offered(&panel, Target::Search);
+    let page = offered(&panel, CHANGED);
+    search(&mut panel, "missing");
+    assert_eq!(panel.present().empty, Some(en::NO_RESULTS));
+    assert!(panel.present().offer(always).is_none());
+    assert_eq!(panel.dispatch(&action, Event::Activate), None);
+    activate(&mut panel, Target::Clear);
+    assert_eq!(panel.dispatch(&input, Event::Search("old".into())), None);
+    assert_eq!(panel.dispatch(&page, Event::Activate), None);
+    assert_eq!(panel.dispatch(&action, Event::Activate), None);
+    for term in [
+        "APPEARANCE borders",
+        "Always on",
+        "accessibility",
+        "contrast",
+    ] {
+        search(&mut panel, term);
+        assert_eq!(panel.present().count, 1);
+    }
+    activate(&mut panel, CHANGED);
+    let view = panel.present();
+    assert_eq!(view.query, "");
+    assert_eq!(view.empty, Some(en::DEFAULTS));
+    assert!(view.offer(Target::ResetAll).is_none());
+    assert!(view.offer(always).is_none());
+}
+
+#[test]
+fn changed_resets_one_field_and_follows_the_next_surviving_control() {
+    let both = Fixture {
+        settings: Settings {
+            contrast: ContrastChoice::AlwaysOn,
+        },
+        wrap: true,
+    };
+    let mut panel = Panel::new(fixture(both));
+    assert!(panel.present().offer(Target::ResetAll).is_none());
+    activate(&mut panel, CHANGED);
+    let view = panel.present();
+    assert_eq!(
+        view.navigation
+            .iter()
+            .map(|n| n.changed)
+            .collect::<Vec<_>>(),
+        [1, 1, 2]
+    );
+    assert_eq!(view.sections.len(), 2);
+    let all = offered(&panel, Target::ResetAll);
+    assert_eq!(activate(&mut panel, Target::ResetAll), Effect::ResetAll);
+    let reset = Target::Reset(RowId("contrast"));
+    let remaining = Fixture {
+        wrap: true,
+        ..Fixture::default()
+    };
+    assert_eq!(
+        activate(&mut panel, reset),
+        Effect::Propose(&Outcome::Apply(remaining))
+    );
+    panel.replace(fixture(remaining));
+    assert_eq!(panel.present().focus, Target::Control(RowId("wrap")));
+    assert!(panel.present().offer(Target::ResetAll).is_none());
+    activate(&mut panel, Target::Reset(RowId("wrap")));
+    panel.replace(fixture(Fixture::default()));
+    assert_eq!(panel.present().focus, CHANGED);
+    assert_eq!(panel.present().count, 0);
+    panel.replace(fixture(both));
+    assert_eq!(panel.dispatch(&all, Event::Activate), None);
+}
+
+#[test]
+fn replacing_access_withdraws_reset_and_restores_current_choice_after_change() {
+    let settings = Settings {
+        contrast: ContrastChoice::AlwaysOn,
+    };
+    let mut panel = Panel::new(Catalog::new(settings, Access::Editable));
+    let reset = Target::Reset(RowId("contrast"));
+    let old = offered(&panel, reset);
+    panel.replace(Catalog::new(settings, Access::ReadOnly));
+    assert!(panel.present().offer(reset).is_none());
+    assert_eq!(panel.dispatch(&old, Event::Activate), None);
+    panel.replace(Catalog::new(settings, Access::Editable));
+    assert_eq!(panel.dispatch(&old, Event::Activate), None);
+    assert_eq!(
+        activate(&mut panel, reset),
+        Effect::Propose(&Settings::default())
+    );
+    panel.replace(Catalog::new(Settings::default(), Access::Editable));
+    assert_eq!(
+        panel.present().focus,
+        Target::Choice(RowId("contrast"), OptionId("follow-system"))
+    );
+}
+
+#[test]
+fn keyboard_movement_never_commits_and_escape_peels_one_layer() {
+    let mut panel = Panel::new(populated());
+    assert_eq!(panel.present().navigation.len(), 8);
+    search(&mut panel, "contrast");
+    key(&mut panel, Event::Travel(Travel::Down));
+    assert_eq!(
+        key(&mut panel, Event::Travel(Travel::Right)),
+        Effect::Refresh
+    );
+    assert!(matches!(
+        key(&mut panel, Event::Activate),
+        Effect::Propose(Outcome::Apply(_))
+    ));
+    activate(&mut panel, Target::Help(RowId("contrast")));
+    assert_eq!(key(&mut panel, Event::Escape), Effect::Refresh);
+    assert_eq!(panel.present().query, "contrast");
+    assert_eq!(key(&mut panel, Event::Escape), Effect::ScrollToTop);
+    assert_eq!(key(&mut panel, Event::Escape), Effect::Close);
+}
+
+#[test]
+fn narrow_selector_and_menu_expose_only_the_current_layer() {
+    let mut panel = Panel::new(populated());
+    search(&mut panel, "reading");
+    assert_eq!(panel.present().count, 2);
+    let initial = panel.present().selected;
+    panel.set_narrow(true);
+    assert_eq!(panel.present().query, "reading");
+    assert!(panel.present().offer(CHANGED).is_none());
+    activate(&mut panel, Target::Selector);
+    assert!(panel.present().offer(Target::Search).is_none());
+    key(&mut panel, Event::Travel(Travel::Down));
+    assert_eq!(panel.present().selected, initial);
+    key(&mut panel, Event::Activate);
+    assert_eq!(
+        panel.present().selected,
+        Destination::Category(PageId("reading"))
+    );
+    assert_eq!(panel.present().query, "");
+    search(&mut panel, "danish");
+    let language = Target::Control(RowId("language"));
+    let danish = Target::Choice(RowId("language"), OptionId("da"));
+    assert!(panel.present().offer(danish).is_none());
+    activate(&mut panel, language);
+    let stale = offered(&panel, danish);
+    key(&mut panel, Event::Escape);
+    assert_eq!(panel.present().focus, language);
+    activate(&mut panel, language);
+    assert_eq!(panel.dispatch(&stale, Event::Activate), None);
+    assert_eq!(
+        activate(&mut panel, danish),
+        Effect::Propose(&Outcome::Language("da"))
+    );
 }

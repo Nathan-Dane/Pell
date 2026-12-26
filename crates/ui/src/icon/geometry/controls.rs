@@ -57,12 +57,21 @@ pub(super) fn check(g: &Grid) -> Drawing {
 }
 
 pub(super) fn plus(g: &Grid) -> Drawing {
+    sign(g, true)
+}
+
+pub(super) fn minus(g: &Grid) -> Drawing {
+    sign(g, false)
+}
+
+fn sign(g: &Grid, vertical: bool) -> Drawing {
     let width = g.w * 0.93;
     let (low, high) = (1. + width / 2., g.s - 1. - width / 2.);
-    let cross = Path::new()
-        .line(low, g.c, high, g.c)
-        .line(g.c, low, g.c, high);
-    Drawing::lines_at(width, cross)
+    let mut path = Path::new().line(low, g.c, high, g.c);
+    if vertical {
+        path = path.line(g.c, low, g.c, high);
+    }
+    Drawing::lines_at(width, path)
 }
 
 pub(super) fn dot(g: &Grid) -> Drawing {

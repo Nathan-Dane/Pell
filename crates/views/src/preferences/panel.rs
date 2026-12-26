@@ -217,11 +217,12 @@ impl<T> Panel<T> {
                 Some(row) => row.unavailable.is_some(),
                 None => rows.all(|row| row.unavailable.is_some()),
             };
-            self.focus = next
+            let focus = next
                 .row_stops()
                 .find(|target| target.row() == Some(change.row))
                 .or_else(|| next.row_at(change.position))
                 .unwrap_or_else(|| self.page_focus());
+            self.focus = focus;
             if withdrawn {
                 self.change_focus = Some(change);
             }

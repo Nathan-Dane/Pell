@@ -332,11 +332,11 @@ impl<T> Panel<T> {
                     && matches!(target, Choice(..) | Control(_)))
             {
                 let row = intent.row();
-                self.change_focus = self
+                let position = self
                     .present()
                     .row_stops()
-                    .position(|t| t.row() == Some(row))
-                    .map(|position| ChangeFocus { row, position });
+                    .position(|t| t.row() == Some(row));
+                self.change_focus = position.map(|position| ChangeFocus { row, position });
             }
             return self.catalog.resolve(&intent).map(Effect::Propose);
         }

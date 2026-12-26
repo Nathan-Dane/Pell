@@ -16,7 +16,7 @@ impl Sibling {
         let mut name = path.as_os_str().to_owned();
         name.push(".lock");
         let path = PathBuf::from(name);
-        let file = open(&path, parent).map_err(Error)?;
+        let file = open(&path, parent, || Ok(())).map_err(Error)?;
         validate(&file).map_err(Error)?;
         file.try_lock()?;
         let held = Self { path, file };
@@ -50,8 +50,21 @@ fn validate(file: &File) -> io::Result<()> {
     Ok(())
 }
 
+// Actions treats NotFound as deletion of the settings file. Losing the
+// sibling after observing it instead invalidates the locking protocol.
+fn sibling_error(error: io::Error) -> io::Error {
+    match error.kind() {
+        ErrorKind::NotFound => ErrorKind::Unsupported.into(),
+        _ => error,
+    }
+}
+
 #[cfg(unix)]
-fn open(path: &Path, parent: &Handle) -> io::Result<File> {
+fn open(
+    path: &Path,
+    parent: &Handle,
+    before_reopen: impl FnOnce() -> io::Result<()>,
+) -> io::Result<File> {
     use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, statat};
     use rustix::io::Errno;
     let dir = parent.as_file();
@@ -79,7 +92,10 @@ fn open(path: &Path, parent: &Handle) -> io::Result<File> {
                 {
                     return Err(ErrorKind::Unsupported.into());
                 }
-                return Ok(openat(dir, name, flags, Mode::empty())?.into());
+                before_reopen()?;
+                return openat(dir, name, flags, Mode::empty())
+                    .map(File::from)
+                    .map_err(|error| sibling_error(error.into()));
             }
             Err(Errno::NOENT) if attempt == 0 => {
                 match openat(
@@ -112,7 +128,11 @@ fn same_lock(file: &File, path: &Path, parent: &Handle) -> io::Result<bool> {
 }
 
 #[cfg(windows)]
-fn open(path: &Path, parent: &Handle) -> io::Result<File> {
+fn open(
+    path: &Path,
+    parent: &Handle,
+    before_reopen: impl FnOnce() -> io::Result<()>,
+) -> io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
     // Allow competing writers to reach LockFileEx but deny delete/rename.
     const SHARE_READ_WRITE: u32 = 3;
@@ -121,8 +141,9 @@ fn open(path: &Path, parent: &Handle) -> io::Result<File> {
     match options.create_new(true).open(path) {
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {
             check_parent(super::parent_path(path)?, parent)?;
-            super::regular(&std::fs::symlink_metadata(path)?)?;
-            options.create_new(false).open(path)
+            before_reopen()?;
+            super::regular(&std::fs::symlink_metadata(path).map_err(sibling_error)?)?;
+            options.create_new(false).open(path).map_err(sibling_error)
         }
         result => result,
     }
@@ -130,7 +151,7 @@ fn open(path: &Path, parent: &Handle) -> io::Result<File> {
 
 #[cfg(windows)]
 fn same_lock(file: &File, path: &Path, _: &Handle) -> io::Result<bool> {
-    let current = super::open_regular(path, false)?;
+    let current = super::open_regular(path, false).map_err(sibling_error)?;
     Ok(pell_file_metadata::identity(file)? == pell_file_metadata::identity(&current)?)
 }
 

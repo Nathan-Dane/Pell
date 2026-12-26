@@ -33,6 +33,22 @@ fn only_changed_settings_take_a_persistent_lock() -> io::Result<()> {
 }
 
 #[test]
+fn sibling_disappearing_before_reopen_is_unsupported() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().canonicalize()?;
+    let path = dir.join("prefs");
+    let before = create(&path, "first")?;
+    let sibling = dir.join("prefs.lock");
+    fs::File::create_new(&sibling)?;
+    let error = super::open(&sibling, &before.parent, || fs::remove_file(&sibling))
+        .expect_err("the observed lock disappeared");
+    assert_eq!(error.kind(), ErrorKind::Unsupported);
+    assert!(!sibling.try_exists()?);
+    assert_eq!(fs::read_to_string(path)?, "first");
+    Ok(())
+}
+
+#[test]
 fn foreign_entries_are_never_replaced() -> io::Result<()> {
     let temp = tempfile::tempdir()?;
     let dir = temp.path().canonicalize()?;

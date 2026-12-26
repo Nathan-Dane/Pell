@@ -1,6 +1,6 @@
 use super::{
-    Action, Arc, Cow, Effect, Event, Navigation, Offer, Panel, Presentation, RowId, Section, Stop,
-    Target, Travel, en,
+    Action, Arc, ChangeFocus, Cow, Destination, Effect, Event, Navigation, Offer, Panel,
+    Presentation, RowId, Section, Stop, Target, Travel, en,
 };
 use Target::*;
 
@@ -152,6 +152,12 @@ impl Presentation<'_> {
             })
     }
 
+    pub(super) fn row_at(&self, position: usize) -> Option<Target> {
+        self.row_stops()
+            .nth(position)
+            .or_else(|| self.row_stops().next_back())
+    }
+
     pub(super) fn primary(&self, id: RowId) -> Option<Target> {
         self.stops
             .iter()
@@ -239,9 +245,9 @@ impl<T> Panel<T> {
         let mut focus = target;
         let mut popup = self.popup;
         let mut proposal = None;
-        let mut reset_focus = None;
+        let mut change_focus = None;
         match event {
-            Event::Focus if target == self.focus => reset_focus = self.reset_focus,
+            Event::Focus if target == self.focus => change_focus = self.change_focus,
             Event::Focus => {}
             Event::Travel(direction) if target == self.focus => {
                 focus = view.travel(direction)?;
@@ -302,9 +308,6 @@ impl<T> Panel<T> {
                     // Keep Reset itself focused until replacement. Choosing a
                     // direction now would turn Reset into a repeated step.
                     if let Some(action) = stop.action {
-                        if let Reset(id) = target {
-                            reset_focus = Some(id);
-                        }
                         proposal = Some(action.intent.clone());
                     } else if !matches!(target, Choice(..)) {
                         return None;
@@ -317,10 +320,24 @@ impl<T> Panel<T> {
             popup = None;
         }
         self.focus = focus;
-        self.reset_focus = reset_focus;
+        self.change_focus = change_focus;
         self.popup = popup;
         self.generation = Arc::new(());
         if let Some(intent) = proposal {
+            // Capture the list position after any menu closes. A direct choice
+            // or toggle can also remove the row from Changed.
+            if matches!(target, Reset(_))
+                || (self.selected == Destination::Changed
+                    && self.query.trim().is_empty()
+                    && matches!(target, Choice(..) | Control(_)))
+            {
+                let row = intent.row();
+                self.change_focus = self
+                    .present()
+                    .row_stops()
+                    .position(|t| t.row() == Some(row))
+                    .map(|position| ChangeFocus { row, position });
+            }
             return self.catalog.resolve(&intent).map(Effect::Propose);
         }
         Some(effect)

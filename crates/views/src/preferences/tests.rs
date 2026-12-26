@@ -850,3 +850,122 @@ fn refreshing_an_open_narrow_selector_returns_focus_to_its_owner() {
     key(&mut panel, Event::Activate);
     assert_eq!(panel.present().popup, Some(Target::Selector));
 }
+
+fn pending(mut catalog: Catalog<Outcome>) -> Catalog<Outcome> {
+    catalog.bindings.clear();
+    for row in catalog
+        .pages
+        .iter_mut()
+        .flat_map(|p| &mut p.groups)
+        .flat_map(|g| &mut g.rows)
+    {
+        row.unavailable = Some(en::READ_ONLY);
+        row.reset = None;
+        match &mut row.control {
+            Control::Choice(options) => {
+                for option in options {
+                    option.select = None;
+                }
+            }
+            Control::Switch { toggle, .. } => *toggle = None,
+            Control::Stepper {
+                decrease, increase, ..
+            } => {
+                *decrease = None;
+                *increase = None;
+            }
+            _ => panic!("unexpected fixture control"),
+        }
+    }
+    check_catalog(&catalog);
+    catalog
+}
+
+#[test]
+fn changed_restores_the_original_position_after_pending_frames() {
+    let contrast = RowId("contrast");
+    let wrap = RowId("wrap");
+    let always = Target::Choice(contrast, OptionId("always-on"));
+    let follow = Target::Choice(contrast, OptionId("follow-system"));
+    let size = Target::Decrease(SIZE);
+    let toggle = Target::Control(wrap);
+    // Changed order is Contrast, Size, Wrap. The last row falls back to Size.
+    for (id, action, restored, neighbor) in [
+        (contrast, Target::Reset(contrast), always, size),
+        (contrast, follow, always, size),
+        (SIZE, Target::Reset(SIZE), size, toggle),
+        (wrap, Target::Reset(wrap), toggle, size),
+        (wrap, toggle, toggle, size),
+    ] {
+        let catalog = |applied: bool| {
+            let removed = applied.then_some(id);
+            let state = Fixture {
+                settings: Settings {
+                    contrast: if removed == Some(contrast) {
+                        ContrastChoice::FollowSystem
+                    } else {
+                        ContrastChoice::AlwaysOn
+                    },
+                },
+                wrap: removed != Some(wrap),
+            };
+            with_stepper(state, if removed == Some(SIZE) { 12 } else { 14 }, true)
+        };
+        for early in [false, true] {
+            for success in [false, true] {
+                let mut panel = Panel::new(catalog(false));
+                activate(&mut panel, CHANGED);
+                let old = offered(&panel, action);
+                assert!(matches!(
+                    panel.dispatch(&old, Event::Activate),
+                    Some(Effect::Propose(_))
+                ));
+                for applied in [false, early, early] {
+                    panel.replace(pending(catalog(applied)));
+                    assert_eq!(panel.present().focus, CHANGED);
+                    assert_eq!(panel.dispatch(&old, Event::Activate), None);
+                    key(&mut panel, Event::Focus);
+                }
+                if early && id == SIZE {
+                    // The pending catalog can omit the entire stepper.
+                    panel.replace(pending(fixture(Fixture {
+                        settings: Settings {
+                            contrast: ContrastChoice::AlwaysOn,
+                        },
+                        wrap: true,
+                    })));
+                }
+                panel.replace(catalog(success));
+                assert_eq!(
+                    panel.present().focus,
+                    if success { neighbor } else { restored }
+                );
+                assert_eq!(panel.dispatch(&old, Event::Activate), None);
+            }
+        }
+    }
+}
+
+#[test]
+fn changed_pending_focus_yields_to_navigation_and_clears_after_empty_completion() {
+    let state = Fixture {
+        wrap: true,
+        ..Fixture::default()
+    };
+    for navigate in [true, false] {
+        let mut panel = Panel::new(fixture(state));
+        activate(&mut panel, CHANGED);
+        activate(&mut panel, Target::Control(RowId("wrap")));
+        panel.replace(pending(fixture(state)));
+        if navigate {
+            activate(&mut panel, READING);
+        }
+        panel.replace(pending(fixture(Fixture::default())));
+        panel.replace(fixture(Fixture::default()));
+        panel.replace(fixture(state));
+        assert_eq!(
+            panel.present().focus,
+            if navigate { READING } else { CHANGED }
+        );
+    }
+}

@@ -137,6 +137,13 @@ impl Presentation<'_> {
     }
 }
 
+// Retained across pending frames, never used to authorize an action.
+#[derive(Clone, Copy)]
+struct ChangeFocus {
+    row: RowId,
+    position: usize,
+}
+
 pub struct Panel<T = Settings> {
     catalog: Catalog<T>,
     generation: Arc<()>,
@@ -144,7 +151,7 @@ pub struct Panel<T = Settings> {
     narrow: bool,
     query: String,
     focus: Target,
-    reset_focus: Option<RowId>,
+    change_focus: Option<ChangeFocus>,
     popup: Option<Target>,
 }
 
@@ -170,7 +177,7 @@ impl<T> Panel<T> {
             narrow: false,
             query: String::new(),
             focus: Target::Search,
-            reset_focus: None,
+            change_focus: None,
             popup: None,
         }
     }
@@ -195,22 +202,30 @@ impl<T> Panel<T> {
         }
         self.popup = None;
         self.generation = Arc::new(());
-        let reset_focus = self.reset_focus.take();
+        let change_focus = self.change_focus.take();
         let next = self.present();
-        // Keep only the visible row identity while a write withdraws controls.
-        // A row that leaves Changed uses the normal neighbor fallback below.
-        if let Some(id) = reset_focus {
-            if let Some(current) = next.primary(id) {
-                self.focus = current;
-                return;
+        if let Some(change) = change_focus {
+            // Changed may already hide the proposed default. Check availability
+            // in the whole catalog before retiring the original position.
+            let mut rows = self
+                .catalog
+                .pages()
+                .iter()
+                .flat_map(|page| &page.groups)
+                .flat_map(|group| &group.rows);
+            let withdrawn = match rows.clone().find(|row| row.id == change.row) {
+                Some(row) => row.unavailable.is_some(),
+                None => rows.all(|row| row.unavailable.is_some()),
+            };
+            self.focus = next
+                .row_stops()
+                .find(|target| target.row() == Some(change.row))
+                .or_else(|| next.row_at(change.position))
+                .unwrap_or_else(|| self.page_focus());
+            if withdrawn {
+                self.change_focus = Some(change);
             }
-            if next.row(id).is_some() {
-                self.focus = next
-                    .offer(Target::Reset(id))
-                    .map_or(self.page_focus(), |offer| offer.target());
-                self.reset_focus = Some(id);
-                return;
-            }
+            return;
         }
         let offered = next.offer(self.focus).is_some();
         // A repeated step may only repeat the exact direction on this row.
@@ -228,8 +243,7 @@ impl<T> Panel<T> {
             Some(current) if follow_value || !offered => current,
             _ if offered => self.focus,
             _ => anchor
-                .and_then(|(i, _)| next.row_stops().nth(i))
-                .or_else(|| next.row_stops().next_back())
+                .map_or_else(|| next.row_stops().next_back(), |(i, _)| next.row_at(i))
                 .unwrap_or_else(|| self.page_focus()),
         };
     }

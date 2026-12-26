@@ -1,16 +1,29 @@
 use super::{
-    Arc, Effect, Event, Navigation, Offer, Panel, Presentation, RowId, Section, Stop, Target,
-    Travel,
+    Action, Arc, Cow, Effect, Event, Navigation, Offer, Panel, Presentation, RowId, Section, Stop,
+    Target, Travel, en,
 };
 use Target::*;
 
 impl<'a> Stop<'a> {
-    fn plain(target: Target) -> Self {
+    fn named(target: Target, label: impl Into<Cow<'a, str>>) -> Self {
         Self {
             target,
+            label: label.into(),
             action: None,
             primary: false,
         }
+    }
+
+    fn bound(target: Target, action: &'a Action) -> Self {
+        Self {
+            action: Some(action),
+            ..Self::named(target, action.accessible_name.as_str())
+        }
+    }
+
+    fn primary(mut self) -> Self {
+        self.primary = true;
+        self
     }
 }
 
@@ -20,17 +33,21 @@ pub(super) fn stops<'a, T>(
     sections: &[Section<'a>],
     reset_all: bool,
 ) -> Vec<Stop<'a>> {
-    let mut stops = vec![Stop::plain(Search)];
+    let mut stops = vec![Stop::named(Search, en::SEARCH)];
     if !panel.query.is_empty() {
-        stops.push(Stop::plain(Clear));
+        stops.push(Stop::named(Clear, en::CLEAR));
     }
     if panel.narrow && panel.popup != Some(Selector) {
-        stops.push(Stop::plain(Selector));
+        stops.push(Stop::named(Selector, en::PAGE));
     } else {
         if panel.narrow {
             stops.clear();
         }
-        stops.extend(navigation.iter().map(|n| Stop::plain(Page(n.destination))));
+        stops.extend(
+            navigation
+                .iter()
+                .map(|n| Stop::named(Page(n.destination), n.name)),
+        );
         if panel.narrow {
             return stops;
         }
@@ -42,28 +59,24 @@ pub(super) fn stops<'a, T>(
     {
         let id = row.id;
         if row.help.is_some() {
-            stops.push(Stop::plain(Help(id)));
+            stops.push(Stop::named(Help(id), en::help(row.name)));
         }
         if row.unavailable.is_some() {
             continue;
         }
         if let Some(reset) = &row.reset {
-            stops.push(Stop {
-                target: Reset(id),
-                action: Some(reset),
-                primary: false,
-            });
+            stops.push(Stop::bound(Reset(id), reset));
         }
         match &row.control {
             super::Control::Choice(options) | super::Control::Menu(options) => {
                 let menu = matches!(row.control, super::Control::Menu(_));
                 if menu && panel.popup != Some(Control(id)) {
-                    if options.iter().any(|o| o.select.is_some()) {
-                        stops.push(Stop {
-                            target: Control(id),
-                            action: None,
-                            primary: true,
-                        });
+                    if options.iter().any(|o| o.select.is_some())
+                        && let Some(current) = options.iter().find(|o| o.selected)
+                    {
+                        stops.push(
+                            Stop::named(Control(id), en::select(row.name, current.label)).primary(),
+                        );
                     }
                     continue;
                 }
@@ -71,12 +84,13 @@ pub(super) fn stops<'a, T>(
                     stops.clear();
                 }
                 for option in options {
-                    if option.selected || option.select.is_some() {
-                        stops.push(Stop {
-                            target: Choice(id, option.id),
-                            action: option.select.as_ref(),
-                            primary: option.selected,
-                        });
+                    let target = Choice(id, option.id);
+                    if option.selected {
+                        stops.push(
+                            Stop::named(target, en::select(row.name, option.label)).primary(),
+                        );
+                    } else if let Some(action) = &option.select {
+                        stops.push(Stop::bound(target, action));
                     }
                 }
                 if menu {
@@ -86,37 +100,30 @@ pub(super) fn stops<'a, T>(
             super::Control::Switch { toggle, .. }
             | super::Control::Description { action: toggle, .. } => {
                 if let Some(action) = toggle {
-                    stops.push(Stop {
-                        target: Control(id),
-                        action: Some(action),
-                        primary: true,
-                    });
+                    stops.push(Stop::bound(Control(id), action).primary());
                 }
             }
             super::Control::Stepper {
                 decrease, increase, ..
             } => {
                 if let Some(action) = decrease {
-                    stops.push(Stop {
-                        target: Decrease(id),
-                        action: Some(action),
-                        primary: true,
-                    });
+                    stops.push(Stop::bound(Decrease(id), action).primary());
                 }
                 if let Some(action) = increase {
-                    stops.push(Stop {
-                        target: Increase(id),
-                        action: Some(action),
-                        primary: decrease.is_none(),
+                    let stop = Stop::bound(Increase(id), action);
+                    stops.push(if decrease.is_none() {
+                        stop.primary()
+                    } else {
+                        stop
                     });
                 }
             }
         }
     }
     if reset_all {
-        stops.push(Stop::plain(ResetAll));
+        stops.push(Stop::named(ResetAll, en::RESET_ALL));
     }
-    stops.push(Stop::plain(Close));
+    stops.push(Stop::named(Close, en::CLOSE));
     stops
 }
 
@@ -283,7 +290,7 @@ impl<T> Panel<T> {
                     if let Some(Control(id)) = popup.take() {
                         focus = Control(id);
                     } else if let Reset(id) = target {
-                        focus = view.primary(id)?;
+                        focus = view.primary(id).unwrap_or_else(|| self.page_focus());
                     }
                     if let Some(action) = stop.action {
                         proposal = Some(action.intent.clone());

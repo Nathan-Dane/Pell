@@ -12,6 +12,10 @@ pub fn select(name: &str, value: &str) -> String {
     format!("{name}, {value}")
 }
 
+pub fn help(name: &str) -> String {
+    format!("Help for {name}")
+}
+
 pub fn reset(name: &str, value: &str) -> String {
     format!("Reset {name} to {value}")
 }

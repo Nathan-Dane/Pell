@@ -517,3 +517,115 @@ fn narrow_selector_and_menu_expose_only_the_current_layer() {
         Effect::Propose(&Outcome::Language("da"))
     );
 }
+
+fn check_names<T>(panel: &Panel<T>) {
+    let view = panel.present();
+    assert!(view.offer(view.focus).is_some());
+    for target in view.offered_targets() {
+        assert!(
+            view.label(target)
+                .is_some_and(|name| !name.trim().is_empty()),
+            "missing accessible name for {target:?}"
+        );
+    }
+}
+
+#[test]
+fn every_offered_control_has_a_localized_name_including_popup_items() {
+    let mut panel = Panel::new(populated());
+    let contrast = RowId("contrast");
+    let help = Target::Help(contrast);
+    let selected = Target::Choice(contrast, OptionId("follow-system"));
+    assert_eq!(
+        panel.present().label(help),
+        Some("Help for Increased contrast")
+    );
+    assert_eq!(
+        panel.present().label(selected),
+        Some("Increased contrast, Follow system")
+    );
+    activate(&mut panel, help);
+    check_names(&panel);
+    let pages: Vec<_> = panel
+        .present()
+        .navigation
+        .iter()
+        .map(|n| n.destination)
+        .collect();
+    for page in pages {
+        activate(&mut panel, Target::Page(page));
+        check_names(&panel);
+    }
+    search(&mut panel, "language");
+    let language = Target::Control(RowId("language"));
+    assert_eq!(panel.present().label(language), Some("Language, English"));
+    check_names(&panel);
+    activate(&mut panel, language);
+    check_names(&panel);
+    assert_eq!(
+        panel.present().label(panel.present().focus),
+        Some("Language, English")
+    );
+    key(&mut panel, Event::Escape);
+    panel.set_narrow(true);
+    check_names(&panel);
+    activate(&mut panel, Target::Selector);
+    check_names(&panel);
+
+    let mut changed = Panel::new(fixture(Fixture {
+        settings: Settings {
+            contrast: ContrastChoice::AlwaysOn,
+        },
+        wrap: true,
+    }));
+    activate(&mut changed, CHANGED);
+    check_names(&changed);
+    assert_eq!(
+        changed.present().label(Target::ResetAll),
+        Some(en::RESET_ALL)
+    );
+}
+
+#[test]
+fn reset_without_enabled_stepper_directions_still_proposes_and_keeps_focus_valid() {
+    let mut catalog = fixture(Fixture::default());
+    let mut size = sample(
+        "size",
+        "Size",
+        Control::Stepper {
+            value: 14,
+            unit: "pt",
+            decrease: None,
+            increase: None,
+        },
+    );
+    size.changed = true;
+    size.reset = Some(catalog.bind(size.id, en::reset(size.name, "12 pt"), Outcome::Size(12)));
+    catalog.pages[1].groups[0].rows.push(size);
+    check_catalog(&catalog);
+    let mut panel = Panel::new(catalog);
+    activate(&mut panel, CHANGED);
+    assert_eq!(
+        activate(&mut panel, Target::Reset(RowId("size"))),
+        Effect::Propose(&Outcome::Size(12))
+    );
+    assert_eq!(panel.present().focus, CHANGED);
+    panel.replace(fixture(Fixture::default()));
+    assert_eq!(panel.present().focus, CHANGED);
+    assert_eq!(panel.present().count, 0);
+}
+
+#[test]
+fn refreshing_an_open_narrow_selector_returns_focus_to_its_owner() {
+    let mut panel = Panel::new(populated());
+    panel.set_narrow(true);
+    activate(&mut panel, Target::Selector);
+    key(&mut panel, Event::Travel(Travel::Down));
+    let highlighted = offered(&panel, panel.present().focus);
+    panel.replace(populated());
+    assert_eq!(panel.present().popup, None);
+    assert_eq!(panel.present().focus, Target::Selector);
+    assert_eq!(panel.dispatch(&highlighted, Event::Activate), None);
+    key(&mut panel, Event::Activate);
+    assert_eq!(panel.present().popup, Some(Target::Selector));
+}

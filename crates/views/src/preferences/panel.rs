@@ -1,4 +1,5 @@
 use super::*;
+use std::borrow::Cow;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Destination {
@@ -103,6 +104,7 @@ pub struct Presentation<'a> {
 
 struct Stop<'a> {
     target: Target,
+    label: Cow<'a, str>,
     action: Option<&'a Action>,
     primary: bool,
 }
@@ -119,24 +121,10 @@ impl Presentation<'_> {
     }
 
     pub fn label(&self, target: Target) -> Option<&str> {
-        match target {
-            Target::Search => Some(en::SEARCH),
-            Target::Clear => Some(en::CLEAR),
-            Target::Selector => Some(en::PAGE),
-            Target::Close => Some(en::CLOSE),
-            Target::ResetAll => Some(en::RESET_ALL),
-            Target::Page(id) => self
-                .navigation
-                .iter()
-                .find(|n| n.destination == id)
-                .map(|n| n.name),
-            _ => self
-                .stops
-                .iter()
-                .find(|s| s.target == target)?
-                .action
-                .map(|a| a.accessible_name.as_str()),
-        }
+        self.stops
+            .iter()
+            .find(|s| s.target == target)
+            .map(|s| s.label.as_ref())
     }
 }
 
@@ -188,6 +176,9 @@ impl<T> Panel<T> {
             && !pages(&self.catalog).any(|p| p.id == id)
         {
             self.selected = initial(&self.catalog);
+        }
+        if self.popup == Some(Target::Selector) {
+            self.focus = Target::Selector;
         }
         self.popup = None;
         self.generation = Arc::new(());
@@ -330,3 +321,10 @@ fn matches_query(page: &Page, group: &Group, row: &Row, words: &[&str]) -> bool 
 }
 
 mod focus;
+
+#[cfg(test)]
+impl Presentation<'_> {
+    pub(super) fn offered_targets(&self) -> impl Iterator<Item = Target> + '_ {
+        self.stops.iter().map(|stop| stop.target)
+    }
+}

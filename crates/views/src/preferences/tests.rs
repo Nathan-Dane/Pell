@@ -483,7 +483,7 @@ fn reset_focus_survives_temporary_withdrawal_until_navigation_or_row_removal() {
             panel.dispatch(&reset, Event::Activate),
             Some(Effect::Propose(&Settings::default()))
         );
-        panel.replace(Catalog::new(Settings::default(), Access::ReadOnly));
+        panel.replace_pending(Catalog::new(Settings::default(), Access::ReadOnly));
         assert!(panel.present().offer(follow).is_none());
         assert!(panel.present().offer(Target::Reset(id)).is_none());
         assert_eq!(panel.dispatch(&reset, Event::Activate), None);
@@ -730,6 +730,20 @@ fn withdrawn_step_never_repeats_into_reset_or_a_neighbor() {
 }
 
 #[test]
+fn pending_withdrawal_of_a_step_does_not_restore_it_on_completion() {
+    for (direction, end) in [(Target::Increase(SIZE), 14), (Target::Decrease(SIZE), 10)] {
+        let catalog = |value| with_stepper(Fixture::default(), value, true);
+        let mut panel = Panel::new(catalog(12));
+        activate(&mut panel, READING);
+        activate(&mut panel, direction);
+        panel.replace_pending(read_only(catalog(end)));
+        assert_eq!(panel.present().focus, READING);
+        panel.replace(catalog(end));
+        assert_eq!(key(&mut panel, Event::Activate), Effect::ScrollToTop);
+    }
+}
+
+#[test]
 fn reset_to_either_limit_follows_the_surviving_stepper_direction() {
     for (default, expected) in [(10, Target::Increase(SIZE)), (14, Target::Decrease(SIZE))] {
         let catalog = |value| stepper_catalog(Fixture::default(), value, true, default);
@@ -851,7 +865,7 @@ fn refreshing_an_open_narrow_selector_returns_focus_to_its_owner() {
     assert_eq!(panel.present().popup, Some(Target::Selector));
 }
 
-fn pending(mut catalog: Catalog<Outcome>) -> Catalog<Outcome> {
+fn read_only(mut catalog: Catalog<Outcome>) -> Catalog<Outcome> {
     catalog.bindings.clear();
     for row in catalog
         .pages
@@ -921,14 +935,14 @@ fn changed_restores_the_original_position_after_pending_frames() {
                     Some(Effect::Propose(_))
                 ));
                 for applied in [false, early, early] {
-                    panel.replace(pending(catalog(applied)));
+                    panel.replace_pending(read_only(catalog(applied)));
                     assert_eq!(panel.present().focus, CHANGED);
                     assert_eq!(panel.dispatch(&old, Event::Activate), None);
                     key(&mut panel, Event::Focus);
                 }
                 if early && id == SIZE {
                     // The pending catalog can omit the entire stepper.
-                    panel.replace(pending(fixture(Fixture {
+                    panel.replace_pending(read_only(fixture(Fixture {
                         settings: Settings {
                             contrast: ContrastChoice::AlwaysOn,
                         },
@@ -947,6 +961,71 @@ fn changed_restores_the_original_position_after_pending_frames() {
 }
 
 #[test]
+fn pending_focus_depends_on_publication_status_even_with_unrelated_available_rows() {
+    let state = Fixture {
+        settings: Settings {
+            contrast: ContrastChoice::AlwaysOn,
+        },
+        wrap: true,
+    };
+    let mixed = || {
+        let mut catalog = read_only(fixture(state));
+        let action = catalog.bind(
+            RowId("shortcuts"),
+            "View shortcuts".into(),
+            Outcome::ShowShortcuts,
+        );
+        catalog.pages.push(page(
+            "keyboard",
+            "Keyboard",
+            vec![sample(
+                "shortcuts",
+                "Shortcuts",
+                Control::Description {
+                    text: "View shortcuts",
+                    action: Some(action),
+                },
+            )],
+        ));
+        check_catalog(&catalog);
+        catalog
+    };
+    let empty = || Catalog {
+        pages: Vec::new(),
+        bindings: Vec::new(),
+    };
+    for interim in [mixed(), empty()] {
+        let mut panel = Panel::new(with_stepper(state, 14, true));
+        activate(&mut panel, CHANGED);
+        let reset = offered(&panel, Target::Reset(SIZE));
+        assert_eq!(
+            panel.dispatch(&reset, Event::Activate),
+            Some(Effect::Propose(&Outcome::Size(12)))
+        );
+        panel.replace_pending(interim);
+        assert_eq!(panel.present().focus, CHANGED);
+        let stale_page = offered(&panel, CHANGED);
+        panel.replace(fixture(state));
+        assert_eq!(panel.present().focus, Target::Control(RowId("wrap")));
+        assert_eq!(panel.dispatch(&stale_page, Event::Activate), None);
+        assert_eq!(panel.dispatch(&reset, Event::Activate), None);
+    }
+
+    for terminal in [mixed(), empty(), read_only(with_stepper(state, 14, true))] {
+        let mut panel = Panel::new(with_stepper(state, 14, true));
+        activate(&mut panel, CHANGED);
+        activate(&mut panel, Target::Reset(SIZE));
+        panel.replace_pending(mixed());
+        let stale = offered(&panel, CHANGED);
+        panel.replace(terminal);
+        assert_eq!(panel.dispatch(&stale, Event::Activate), None);
+        assert_eq!(panel.present().focus, CHANGED);
+        panel.replace(with_stepper(state, 14, true));
+        assert_eq!(panel.present().focus, CHANGED);
+    }
+}
+
+#[test]
 fn changed_pending_focus_yields_to_navigation_and_clears_after_empty_completion() {
     let state = Fixture {
         wrap: true,
@@ -956,11 +1035,11 @@ fn changed_pending_focus_yields_to_navigation_and_clears_after_empty_completion(
         let mut panel = Panel::new(fixture(state));
         activate(&mut panel, CHANGED);
         activate(&mut panel, Target::Control(RowId("wrap")));
-        panel.replace(pending(fixture(state)));
+        panel.replace_pending(read_only(fixture(state)));
         if navigate {
             activate(&mut panel, READING);
         }
-        panel.replace(pending(fixture(Fixture::default())));
+        panel.replace_pending(read_only(fixture(Fixture::default())));
         panel.replace(fixture(Fixture::default()));
         panel.replace(fixture(state));
         assert_eq!(
@@ -1052,10 +1131,10 @@ fn changed_menu_focus_follows_original_neighbors_across_removal_and_withdrawal()
                         );
                     }
                     if pending {
-                        panel.replace(menus([Withdrawn; 4]));
+                        panel.replace_pending(menus([Withdrawn; 4]));
                         let mut partial = [Withdrawn; 4];
                         partial[index] = Removed;
-                        panel.replace(menus(partial));
+                        panel.replace_pending(menus(partial));
                     }
                     panel.replace(menus(states));
                     assert_eq!(

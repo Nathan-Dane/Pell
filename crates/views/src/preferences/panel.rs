@@ -218,16 +218,29 @@ impl<T> Panel<T> {
         }
     }
 
+    /// Install an ordinary refresh or the final publication result, including
+    /// failures. This consumes any retained focus order even if access is denied.
     pub fn replace(&mut self, catalog: Catalog<T>) {
-        let pending = self.change_focus.take();
+        self.refresh(catalog, false);
+    }
+
+    /// Install an interim catalog while publication is pending. The host calls
+    /// [Self::replace] on completion. Only focus order survives across frames,
+    /// never offers or permissions from an earlier catalog.
+    pub fn replace_pending(&mut self, catalog: Catalog<T>) {
+        self.refresh(catalog, true);
+    }
+
+    fn refresh(&mut self, catalog: Catalog<T>, publication_pending: bool) {
+        let retained = self.change_focus.take();
         let old = self.present();
         let row = self.focus.row();
-        let follow_value = pending.is_some()
+        let follow_value = retained.is_some()
             || matches!(self.focus, Target::Reset(_))
             || row.and_then(|id| old.primary(id)) == Some(self.focus);
         let stepping =
-            pending.is_none() && matches!(self.focus, Target::Increase(_) | Target::Decrease(_));
-        let anchor = pending.or_else(|| row.and_then(|id| old.row_focus(id)));
+            retained.is_none() && matches!(self.focus, Target::Increase(_) | Target::Decrease(_));
+        let anchor = retained.or_else(|| row.and_then(|id| old.row_focus(id)));
         self.catalog = catalog;
         if let Destination::Category(id) = self.selected
             && !pages(&self.catalog).any(|p| p.id == id)
@@ -255,20 +268,8 @@ impl<T> Panel<T> {
             self.focus = self.page_focus();
             return;
         };
-        // Changed may already hide the proposed default. Check availability
-        // in the whole catalog before retiring the original order.
-        let mut rows = self
-            .catalog
-            .pages()
-            .iter()
-            .flat_map(|page| &page.groups)
-            .flat_map(|group| &group.rows);
-        let withdrawn = match rows.clone().find(|row| row.id == anchor.row()) {
-            Some(row) => row.unavailable.is_some(),
-            None => rows.all(|row| row.unavailable.is_some()),
-        };
         self.focus = anchor.resolve(&next).unwrap_or_else(|| self.page_focus());
-        if withdrawn {
+        if publication_pending {
             self.change_focus = Some(anchor);
         }
     }

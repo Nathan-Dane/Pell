@@ -1,0 +1,331 @@
+use super::*;
+use std::collections::HashSet;
+
+fn contrast<T>(catalog: &Catalog<T>) -> &Row {
+    &catalog.pages()[0].groups[0].rows[0]
+}
+
+fn choices(row: &Row) -> &[Choice] {
+    let Control::Choice(choices) = &row.control else {
+        panic!("expected choice group")
+    };
+    choices
+}
+
+fn check_catalog<T>(catalog: &Catalog<T>) {
+    let mut pages = HashSet::new();
+    let mut groups = HashSet::new();
+    let mut rows = HashSet::new();
+    let mut count = 0;
+    for page in catalog.pages() {
+        assert!(pages.insert(page.id) && !page.name.is_empty());
+        for group in &page.groups {
+            assert!(groups.insert(group.id) && !group.name.is_empty());
+            for row in &group.rows {
+                assert!(rows.insert(row.id) && !row.name.is_empty());
+                assert!(row.aliases.iter().all(|alias| !alias.is_empty()));
+                assert!(row.help.is_none_or(|help| !help.is_empty()));
+                assert_eq!(
+                    row.reset.is_some(),
+                    row.changed && row.unavailable.is_none()
+                );
+                let mut check = |action: &Option<Action>| {
+                    if let Some(action) = action {
+                        assert!(row.unavailable.is_none());
+                        assert!(!action.accessible_name.is_empty());
+                        assert_eq!(action.intent.row(), row.id);
+                        assert!(catalog.resolve(&action.intent).is_some());
+                        count += 1;
+                    }
+                };
+                check(&row.reset);
+                match &row.control {
+                    Control::Choice(options) | Control::Menu(options) => {
+                        let mut ids = HashSet::new();
+                        assert_eq!(options.iter().filter(|o| o.selected).count(), 1);
+                        for option in options {
+                            assert!(ids.insert(option.id) && !option.label.is_empty());
+                            assert_eq!(
+                                option.select.is_some(),
+                                !option.selected && row.unavailable.is_none()
+                            );
+                            check(&option.select);
+                        }
+                    }
+                    Control::Switch { toggle, .. } => check(toggle),
+                    Control::Stepper {
+                        unit,
+                        decrease,
+                        increase,
+                        ..
+                    } => {
+                        assert!(!unit.is_empty());
+                        check(decrease);
+                        check(increase);
+                    }
+                    Control::Description { text, action } => {
+                        assert!(!text.is_empty());
+                        check(action);
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(count, catalog.bindings.len());
+}
+
+#[test]
+fn contrast_projects_settings_and_resolves_only_deliberate_changes() {
+    let defaults = Settings::default();
+    let catalog = Catalog::new(defaults, Access::Editable);
+    check_catalog(&catalog);
+    assert_eq!(catalog.pages().len(), 1);
+    let row = contrast(&catalog);
+    assert!(!row.changed);
+    assert!(row.reset.is_none());
+    let options = choices(row);
+    assert_eq!(options.len(), 2);
+    assert!(options[0].selected);
+    let select = options[1].select.as_ref().expect("Always on");
+    let changed = *catalog.resolve(&select.intent).expect("current choice");
+    assert_eq!(changed.contrast, ContrastChoice::AlwaysOn);
+
+    let next = Catalog::new(changed, Access::Editable);
+    check_catalog(&next);
+    let updated = contrast(&next);
+    assert_eq!(row.id, updated.id);
+    assert_ne!(row.preview, updated.preview);
+    assert!(updated.changed && choices(updated)[1].selected);
+    let reset = updated.reset.as_ref().expect("changed preference");
+    assert!(reset.accessible_name.contains(options[0].label));
+    assert_eq!(next.resolve(&reset.intent), Some(&defaults));
+    let follow = choices(updated)[0].select.as_ref().expect("Follow system");
+    assert_eq!(next.resolve(&follow.intent), Some(&defaults));
+}
+
+#[test]
+fn rejects_foreign_forged_and_withdrawn_offers() {
+    let settings = Settings {
+        contrast: ContrastChoice::AlwaysOn,
+    };
+    let catalog = Catalog::new(settings, Access::Editable);
+    let intent = &contrast(&catalog).reset.as_ref().expect("reset").intent;
+    let other = Catalog::new(settings, Access::Editable);
+    assert_eq!(other.resolve(intent), None);
+    let mut forged = intent.clone();
+    forged.row = RowId("another-row");
+    assert_eq!(catalog.resolve(&forged), None);
+    forged.row = intent.row();
+    forged.token = Arc::new(());
+    assert_eq!(catalog.resolve(&forged), None);
+
+    for access in [Access::ReadOnly, Access::Unsupported] {
+        let protected = Catalog::new(settings, access);
+        check_catalog(&protected);
+        let row = contrast(&protected);
+        assert!(row.unavailable.is_some_and(|reason| !reason.is_empty()));
+        assert!(row.changed && row.reset.is_none());
+        assert!(choices(row).iter().all(|option| option.select.is_none()));
+        assert_eq!(protected.resolve(intent), None);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Fixture {
+    settings: Settings,
+    wrap: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Outcome {
+    Apply(Fixture),
+    Size(i32),
+    Language(&'static str),
+    ShowShortcuts,
+}
+
+fn sample(id: &'static str, name: &'static str, control: Control) -> Row {
+    Row {
+        id: RowId(id),
+        name,
+        aliases: &[],
+        help: None,
+        scope: Scope::Global,
+        unavailable: None,
+        changed: false,
+        reset: None,
+        preview: None,
+        control,
+    }
+}
+
+fn page(id: &'static str, name: &'static str, rows: Vec<Row>) -> Page {
+    Page {
+        id: PageId(id),
+        name,
+        groups: vec![Group {
+            id: GroupId(id),
+            name,
+            rows,
+        }],
+    }
+}
+
+fn fixture(state: Fixture) -> Catalog<Outcome> {
+    let base = Catalog::new(state.settings, Access::Editable);
+    let mut catalog = Catalog {
+        pages: base.pages,
+        bindings: base
+            .bindings
+            .into_iter()
+            .map(|(intent, settings)| (intent, Outcome::Apply(Fixture { settings, ..state })))
+            .collect(),
+    };
+    let wrap = |wrap| Outcome::Apply(Fixture { wrap, ..state });
+    let mut row = sample(
+        "wrap",
+        "Wrap lines",
+        Control::Switch {
+            on: state.wrap,
+            toggle: Some(catalog.bind(RowId("wrap"), "Wrap lines".into(), wrap(!state.wrap))),
+        },
+    );
+    let default = Fixture::default().wrap;
+    row.changed = state.wrap != default;
+    row.reset = row
+        .changed
+        .then(|| catalog.bind(row.id, en::reset(row.name, "Off"), wrap(default)));
+    row.preview = Some(Preview::Reading {
+        description: if state.wrap { "Wrapped" } else { "Single line" },
+    });
+    catalog.pages.push(page("reading", "Reading", vec![row]));
+    catalog
+}
+
+#[test]
+fn individual_resets_preserve_siblings_and_expire_even_after_returning_to_the_same_state() {
+    let initial = Fixture::default();
+    let catalog = fixture(initial);
+    check_catalog(&catalog);
+    let first = &choices(contrast(&catalog))[1]
+        .select
+        .as_ref()
+        .expect("choice")
+        .intent;
+    let Some(Outcome::Apply(one)) = catalog.resolve(first) else {
+        panic!("contrast")
+    };
+    let next = fixture(*one);
+    let reading = |catalog: &Catalog<Outcome>| catalog.pages()[1].groups[0].rows[0].clone();
+    let Control::Switch {
+        toggle: Some(toggle),
+        ..
+    } = reading(&next).control
+    else {
+        panic!("switch")
+    };
+    let Some(Outcome::Apply(two)) = next.resolve(&toggle.intent) else {
+        panic!("wrap")
+    };
+    let both = fixture(*two);
+    check_catalog(&both);
+    assert_ne!(reading(&next).preview, reading(&both).preview);
+    assert!(contrast(&both).changed && reading(&both).changed);
+    let reset = &contrast(&both)
+        .reset
+        .as_ref()
+        .expect("reset contrast")
+        .intent;
+    let Some(Outcome::Apply(remaining)) = both.resolve(reset) else {
+        panic!("reset")
+    };
+    assert_eq!(
+        *remaining,
+        Fixture {
+            wrap: true,
+            ..initial
+        }
+    );
+    let after = fixture(*remaining);
+    assert!(after.resolve(reset).is_none());
+    assert!(fixture(*two).resolve(reset).is_none());
+    let reset_wrap = reading(&both).reset.expect("reset wrap");
+    assert_eq!(
+        both.resolve(&reset_wrap.intent),
+        Some(&Outcome::Apply(*one))
+    );
+    assert!(next.resolve(&reset_wrap.intent).is_none());
+}
+
+#[test]
+fn populated_pages_offer_standard_controls_through_the_same_route() {
+    let mut catalog = fixture(Fixture::default());
+    let size = sample(
+        "size",
+        "Size",
+        Control::Stepper {
+            value: 12,
+            unit: "pt",
+            decrease: Some(catalog.bind(RowId("size"), "Decrease size".into(), Outcome::Size(10))),
+            increase: Some(catalog.bind(RowId("size"), "Increase size".into(), Outcome::Size(14))),
+        },
+    );
+    catalog.pages[1].groups[0].rows.push(size);
+    let language = sample(
+        "language",
+        "Language",
+        Control::Menu(vec![
+            Choice {
+                id: OptionId("en"),
+                label: "English",
+                selected: true,
+                select: None,
+            },
+            Choice {
+                id: OptionId("da"),
+                label: "Danish",
+                selected: false,
+                select: Some(catalog.bind(
+                    RowId("language"),
+                    "Danish".into(),
+                    Outcome::Language("da"),
+                )),
+            },
+        ]),
+    );
+    for (id, name, text) in [
+        ("editing", "Editing", "Editing information"),
+        ("documents", "Documents", "Document information"),
+        ("privacy", "Recovery and privacy", "Recovery information"),
+    ] {
+        catalog.pages.push(page(
+            id,
+            name,
+            vec![sample(
+                id,
+                name,
+                Control::Description { text, action: None },
+            )],
+        ));
+    }
+    catalog
+        .pages
+        .push(page("keyboard", "Keyboard and language", vec![language]));
+    let shortcuts = sample(
+        "shortcuts",
+        "Shortcuts",
+        Control::Description {
+            text: "View shortcuts",
+            action: Some(catalog.bind(
+                RowId("shortcuts"),
+                "View shortcuts".into(),
+                Outcome::ShowShortcuts,
+            )),
+        },
+    );
+    catalog
+        .pages
+        .push(page("elsewhere", "Elsewhere in Pell", vec![shortcuts]));
+    assert_eq!(catalog.pages().len(), 7);
+    check_catalog(&catalog);
+}

@@ -1176,13 +1176,32 @@ fn reset_returns_to_appearance_after_empty_pending_catalogs() {
     assert_eq!(panel.dispatch(&fallback, Event::Activate), None);
 }
 
-fn only_page(id: PageId) -> Catalog<Outcome> {
-    let mut catalog = fixture(Fixture::default());
+fn only_page(mut catalog: Catalog<Outcome>, id: PageId) -> Catalog<Outcome> {
     catalog.pages.retain(|p| p.id == id);
-    let row = catalog.pages[0].groups[0].rows[0].id;
-    catalog.bindings.retain(|(intent, _)| intent.row() == row);
+    assert_eq!(catalog.pages.len(), 1);
+    let rows: HashSet<_> = catalog.pages[0]
+        .groups
+        .iter()
+        .flat_map(|group| &group.rows)
+        .map(|row| row.id)
+        .collect();
+    catalog
+        .bindings
+        .retain(|(intent, _)| rows.contains(&intent.row()));
     check_catalog(&catalog);
     catalog
+}
+
+#[test]
+fn only_page_keeps_actions_in_every_group_and_row() {
+    let mut catalog = populated();
+    let reading = catalog.pages.remove(1);
+    catalog.pages[0].groups.extend(reading.groups);
+    let mut panel = Panel::new(only_page(catalog, PageId("appearance")));
+    assert_eq!(
+        activate(&mut panel, Target::Increase(SIZE)),
+        Effect::Propose(&Outcome::Size(14))
+    );
 }
 
 #[test]
@@ -1196,7 +1215,7 @@ fn pending_page_restoration_ends_on_navigation_or_terminal_deletion() {
         }));
         activate(&mut panel, READING);
         activate(&mut panel, Target::Reset(RowId("wrap")));
-        panel.replace_pending(only_page(appearance));
+        panel.replace_pending(only_page(fixture(Fixture::default()), appearance));
         assert_eq!(panel.present().selected, Destination::Category(appearance));
         if navigate {
             activate(&mut panel, CHANGED);
@@ -1205,9 +1224,9 @@ fn pending_page_restoration_ends_on_navigation_or_terminal_deletion() {
             pages: vec![],
             bindings: vec![],
         });
-        panel.replace_pending(only_page(appearance));
+        panel.replace_pending(only_page(fixture(Fixture::default()), appearance));
         if deleted {
-            panel.replace(only_page(appearance));
+            panel.replace(only_page(fixture(Fixture::default()), appearance));
         }
         panel.replace(fixture(Fixture::default()));
         let view = panel.present();
@@ -1240,7 +1259,7 @@ fn widening_keeps_the_highlight_without_activating_or_reusing_the_menu_offer() {
         assert_eq!(panel.dispatch(&menu, Event::Activate), None);
         if deleted {
             let sidebar = offered(&panel, READING);
-            panel.replace(only_page(PageId("appearance")));
+            panel.replace(only_page(fixture(Fixture::default()), PageId("appearance")));
             assert_eq!(panel.dispatch(&sidebar, Event::Activate), None);
             assert_eq!(panel.present().focus, Target::Page(appearance));
         }

@@ -688,8 +688,10 @@ a translucent tint over the window's own. Text scrolled beneath it is filtered
 like an island's. When the filter is
 unavailable the dock turns opaque only if the document is scrolled sideways, so
 sharp text never shows through it.
-Missing, partial, replayed or over-budget input uses opaque faces. Only the
-full-opacity desktop text path participates. Menus, dialog cards and Windows
+Missing, partial, replayed or over-budget input uses opaque faces. The full-opacity
+desktop text path and a dragged table row use separate layers. The row
+filters only nearby visible cell previews and rules at their current offsets.
+It shares the island limits and falls back to an opaque face when unavailable. Menus, dialog cards and Windows
 caption masks stay opaque. A menu paints its card in front of the same text path,
 so the shells behind it keep filtering that text. `Above::keeps_ink` in the frame
 decides this. A decision or file notice turns the shells opaque.
@@ -916,7 +918,8 @@ Selection, scroll and accepted order belong to the pane. A new index gets
 fresh controls and drafts. Only matching drop motion and the tab’s measured
 widths can carry over. Views decodes the first 128 file records within the
 4096-cell window, independently of display order. UI reuses measured previews
-by font, weight and size and recomputes column maxima for each new index.
+by font, weight and size. An accepted row move keeps column measurements
+across its exact revision change. Other new indexes recompute column maxima.
 Record zero always reserves heading weight. Scrolling uses 13-point widths.
 When a complete, unclipped sample could fit, UI measures the other three
 sizes before paint. Design fits using all four and the unfiltered row count.

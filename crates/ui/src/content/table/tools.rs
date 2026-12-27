@@ -1,6 +1,5 @@
 //! Native controls for a table. The host owns focus, draft and dispatch.
 mod panel;
-pub(crate) use panel::DIRECTIONS;
 
 use crate::{
     ButtonKind, Host, Palette, button,
@@ -24,7 +23,7 @@ use pell_views::{
         Control,
         table_tools::{self as copy, Choices, TableTool},
     },
-    surface::table::{Direction, GridState, TableError, TablePane},
+    surface::table::{GridState, TableError, TablePane},
     tool::Tool,
 };
 
@@ -32,10 +31,11 @@ use pell_views::{
 pub(crate) enum Target {
     Tool(TableTool),
     Command(Tool),
+    Structure,
     Column,
     Option(usize),
     Pin(usize),
-    Order(usize),
+    RowNumbers,
     Input,
     Clear,
 }
@@ -60,6 +60,7 @@ pub(crate) struct Toolbar<'a, F> {
     pub top: f32,
     pub left: f32,
     pub scroll: &'a gpui::ScrollHandle,
+    pub panel_scroll: &'a gpui::ScrollHandle,
     pub choices: &'a Choices,
     pub pins: (usize, usize),
     pub open: Option<TableTool>,
@@ -195,7 +196,21 @@ pub(crate) fn items(
         shared(Tool::Save, files.save),
         shared(Tool::SaveAs, files.save_as),
     ];
-    Ok(tools.into_iter().chain(history).chain(files).collect())
+    let structure = Item {
+        target: Target::Structure,
+        name: copy::structure::TITLE.into(),
+        icon: Icon::RowsAndColumns,
+        active: false,
+        enabled: grid.index().columns() > 0,
+    };
+    Ok(tools
+        .into_iter()
+        // All actions retains Sort and opens the column menu.
+        .filter(|item| item.target != Target::Tool(Sort))
+        .chain([structure])
+        .chain(history)
+        .chain(files)
+        .collect())
 }
 
 impl Item {
@@ -272,7 +287,7 @@ impl<F: Dispatch> Toolbar<'_, F> {
                 .when(matches!(target, Target::Tool(Header | Compact)), |el| {
                     el.aria_toggled(toggled(item.active))
                 })
-                .when(matches!(target, Target::Tool(Pins | Sort | Filter)), |el| {
+                .when(matches!(target, Target::Tool(Pins | Filter)), |el| {
                     el.aria_expanded(expanded)
                 })
                 .when(self.tooltips, |el| {
@@ -440,14 +455,14 @@ mod tests {
         assert!(place(&grid, 1080.).layout.status.is_none());
         grid.set_selected(Some((0, 0)));
         assert!(place(&grid, 430.).layout.status.is_none());
-        for width in [630., 631., 759., 760., 1080.] {
+        for width in [630., 631., 728., 729., 760., 1080.] {
             let placement = place(&grid, width);
             let status = placement.layout.status.expect("visible position");
             assert_eq!(
                 placement.labels,
-                [("Row 1 · Col 1".into(), 72.), ("11 × 3".into(), 72.)]
+                [("Row 0 · Col 1".into(), 72.), ("11 × 3".into(), 72.)]
             );
-            assert_eq!(status.show_details, width >= 759.);
+            assert_eq!(status.show_details, width >= 729.);
             let count = if status.show_details { 2. } else { 1. };
             assert_eq!(
                 status.bounds.right - status.bounds.left,

@@ -22,6 +22,7 @@ fn tools_follow_shared_placement_across_pane_widths() {
             let width = pane + sidebar;
             let layout = place(width, sidebar);
             let bar = layout.bar;
+            assert_eq!(layout.targets.len(), 9);
             let shared = placement::lower(LowerInput {
                 client_width: width,
                 left_inset: sidebar,
@@ -120,7 +121,7 @@ fn desktop_panels_and_hints_clear_stacked_status_without_moving_targets() {
             client_width: width,
             left_inset: 0.,
             right_inset: 0.,
-            tools_width: 325.,
+            tools_width: layout.bar.right - layout.bar.left,
             tools_height: GROUP,
             status: Some(placement::StatusInput {
                 side: placement::StatusSide::Right,
@@ -144,8 +145,8 @@ fn desktop_panels_and_hints_clear_stacked_status_without_moving_targets() {
         };
         layout.place_in_frame(lower, 420.);
         assert_eq!(layout.targets, targets);
-        for index in [3, 4] {
-            let panel = layout.popover(index, 210.).expect("sort or filter");
+        for index in [1, 3] {
+            let panel = layout.popover(index, 210.).expect("pins or filter");
             let hint = layout.tip(index, 120., 30.).expect("hint");
             assert_eq!(panel.bottom, anchor - 8.);
             assert_eq!(hint.bottom, panel.bottom);
@@ -158,6 +159,7 @@ fn desktop_panels_and_hints_clear_stacked_status_without_moving_targets() {
 fn only_automatic_fit_reserves_the_toolbar_height() {
     let layout = place(430., 0.);
     let view = Viewport {
+        row_numbers: true,
         width: 430.,
         height: 420.,
         records: 11,

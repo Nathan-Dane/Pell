@@ -4,13 +4,14 @@ use super::*;
 use crate::content::table::{IndexKey, Widths, motion::Landing, same_pane};
 use pell_views::{
     presentation::{Intent, Rejection, TableMoveReply, TableMoveWork},
-    surface::table::Accepted,
+    surface::table::{Accepted, TableWork},
 };
 
 #[derive(Clone, Copy)]
 pub(super) struct Frame {
     pub key: SurfaceKey,
     selected: Option<(usize, usize)>,
+    generation: u64,
     undo: Option<Intent>,
     redo: Option<Intent>,
 }
@@ -20,6 +21,7 @@ impl Frame {
         Self {
             key: grid.surface_key(),
             selected: grid.selected,
+            generation: grid.selection_generation(),
             undo: undo.activation,
             redo: redo.activation,
         }
@@ -31,7 +33,9 @@ impl Frame {
                 .active()
                 .and_then(|screen| screen.table(self.key.open))
                 .is_some_and(|grid| {
-                    grid.surface_key() == self.key && grid.selected == self.selected
+                    grid.surface_key() == self.key
+                        && grid.selected == self.selected
+                        && grid.selection_generation() == self.generation
                 })
     }
 
@@ -137,12 +141,18 @@ pub(crate) struct Rebuild {
     failed: Option<SurfaceKey>,
     retry: Option<(SurfaceKey, gpui::Task<()>)>,
     widths: Option<Box<Widths>>,
+    moved: Option<(IndexKey, IndexKey)>,
+    pub(super) retained: Option<edit::Retained>,
+    pub(super) after_edit: Option<(SurfaceKey, edit::Landing)>,
     landing: Option<(IndexKey, Landing)>,
 }
 
 impl Rebuild {
     pub(crate) fn unmount(&mut self, scene: Option<Box<Scene>>) {
         self.retry = None;
+        self.moved = None;
+        self.after_edit = None;
+        self.retained = None;
         self.landing = None;
         self.retain_widths(scene);
     }
@@ -153,7 +163,19 @@ impl Rebuild {
         }
     }
 
-    fn wake(&mut self) -> bool {
+    fn take_widths(&mut self, index: IndexKey) -> Option<Widths> {
+        let moved = self.moved.take();
+        let mut widths = *self.widths.take().filter(|w| same_pane(w.key, index))?;
+        // A pure move changes neither the set of values nor the user's sizing.
+        // Keep measurements even across row zero or the sample boundary.
+        // Every other revision still recomputes maxima in Widths::prepare.
+        if moved == Some((widths.key, index)) {
+            widths.key = index;
+        }
+        Some(widths)
+    }
+
+    pub(super) fn wake(&mut self) -> bool {
         self.retry.take().is_some()
     }
 
@@ -171,7 +193,7 @@ impl Rebuild {
         &mut self,
         sessions: &mut WindowSessions,
         key: SurfaceKey,
-        schedule: impl FnOnce() -> gpui::Task<()>,
+        schedule: impl FnOnce(Option<TableWork>) -> gpui::Task<()>,
     ) {
         if self.failed == Some(key)
             || self
@@ -181,10 +203,15 @@ impl Rebuild {
         {
             return;
         }
-        let result = sessions
-            .table_work()
-            .map(|work| work.map(|work| sessions.deliver_table(work.execute())));
-        self.finish(key, result, schedule);
+        let result = match sessions.table_work() {
+            Ok(Some(work)) if work.requires_background() => {
+                self.failed = None;
+                self.retry = Some((key, schedule(Some(work))));
+                return;
+            }
+            other => other.map(|work| work.map(|work| sessions.deliver_table(work.execute()))),
+        };
+        self.finish(key, result, || schedule(None));
     }
 
     fn finish(
@@ -225,6 +252,7 @@ impl Host {
 
     pub(crate) fn leave_table(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(scene) = &mut self.table {
+            scene.structure.clip = None;
             scene.moves.cancel(&mut self.sessions);
             scene.motion.reset();
             scene.open = None;
@@ -248,7 +276,25 @@ impl Host {
         };
         let mut current = index(&self.sessions);
         if current.is_none() {
-            self.rebuild.prepare(&mut self.sessions, key, || {
+            self.rebuild.prepare(&mut self.sessions, key, |work| {
+                if let Some(work) = work {
+                    let task = cx.background_spawn(async move { work.execute() });
+                    return cx.spawn(async move |host, cx| {
+                        let reply = task.await;
+                        let _ = host.update(cx, |host, cx| {
+                            if host.rebuild.retry.as_ref().is_some_and(|(k, _)| *k == key) {
+                                host.rebuild.wake();
+                                let accepted = host.sessions.deliver_table(reply);
+                                if host.table_surface() == Some(key)
+                                    && !matches!(accepted, Accepted::Visible)
+                                {
+                                    host.rebuild.failed = Some(key);
+                                }
+                                cx.notify();
+                            }
+                        });
+                    });
+                }
                 // Capture tickets and the process-wide slots can be released
                 // outside this window. Arm just one wake while it is blocked.
                 let timer = cx
@@ -270,16 +316,58 @@ impl Host {
             if let Some(index) = current {
                 let files = self.table_files();
                 if let Some(mut scene) = Scene::new(&mut self.sessions, files, window, cx) {
-                    scene.renderer.widths = self
-                        .rebuild
-                        .widths
-                        .take()
-                        .filter(|w| same_pane(w.key, index))
-                        .map(|w| *w);
+                    scene.renderer.widths = self.rebuild.take_widths(index);
                     if let Some((target, landing)) = self.rebuild.landing.take()
                         && target == index
                     {
                         scene.motion.landing = Some(landing);
+                    }
+                    if let Some((target, next)) = self.rebuild.after_edit.take()
+                        && let Some(mut g) = grid(&mut self.sessions)
+                        && target.open == g.surface_key().open
+                        && target.content == g.surface_key().content
+                    {
+                        if let Some(r) = self.rebuild.retained.take() {
+                            g.restore_range(r.selection, r.anchor, r.head);
+                        }
+                        if let edit::Landing::Rectangle(from, to) = next {
+                            g.begin_range(from, pell_views::surface::table::RangeMode::Replace);
+                            g.drag_range(to);
+                            g.end_range(true);
+                            g.reveal_selected();
+                        }
+                        if let edit::Landing::Select(selection) = next {
+                            g.set_selected(selection);
+                        }
+                        if let edit::Landing::Append(i) = next {
+                            if let Some(actions) = history(&self.sessions)
+                                && let Some(g) = grid(&mut self.sessions)
+                            {
+                                let frame = Frame::new(&g, &actions);
+                                cx.defer_in(window, move |host, w, cx| {
+                                    host.add_table(frame, i, w, cx)
+                                });
+                            }
+                        } else if !matches!(
+                            next,
+                            edit::Landing::Stay | edit::Landing::Rectangle(..)
+                        ) && self.grid_focus.is_focused(window)
+                        {
+                            if matches!(next, edit::Landing::Added)
+                                && g.order().is_some()
+                                && g.selected.is_some_and(|(_, col)| col == 0)
+                            {
+                                scene.structure.message = Some(std::time::Instant::now());
+                                cx.spawn(async move |host, cx| {
+                                    cx.background_executor()
+                                        .timer(std::time::Duration::from_secs(4))
+                                        .await;
+                                    let _ = host.update(cx, |_, cx| cx.notify());
+                                })
+                                .detach();
+                            }
+                            scene.arm(&mut self.sessions, window, cx);
+                        }
                     }
                     self.table = Some(Box::new(scene));
                 }
@@ -287,8 +375,26 @@ impl Host {
         }
     }
 
+    pub(crate) fn grid_blurred(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // After a drop, the restored selection moves focus to its input field.
+        // Retire clipboard work, but let the committed row finish settling.
+        if window.is_window_active()
+            && let Some(scene) = self.table.as_mut()
+            && scene.motion.landing.is_some()
+            && scene.moves.held.is_none()
+            && !scene.moves.pending
+            && let Some(cell) = &scene.cell
+            && cell.input.read(cx).focus().is_focused(window)
+        {
+            scene.structure.clip = None;
+            return;
+        }
+        self.cancel_table_move(cx);
+    }
+
     pub(crate) fn cancel_table_move(&mut self, cx: &mut Context<Self>) {
         if let Some(scene) = &mut self.table {
+            scene.structure.clip = None;
             scene.moves.cancel(&mut self.sessions);
             scene.motion.reset();
             cx.notify();
@@ -357,17 +463,15 @@ impl Host {
                     if let Some(scene) = &mut host.table {
                         let moved = scene.moves.finish(&mut host.sessions, result.ok());
                         scene.motion.land(moved);
-                        if moved
-                            && let Some(landing) = scene.motion.landing.take()
-                            && let Some(key) = table_key(&host.sessions)
-                        {
-                            host.rebuild.landing = Some((
-                                IndexKey {
-                                    content: key.content,
-                                    ..scene.index
-                                },
-                                landing,
-                            ));
+                        if moved && let Some(key) = table_key(&host.sessions) {
+                            let next = IndexKey {
+                                content: key.content,
+                                ..scene.index
+                            };
+                            host.rebuild.moved = Some((scene.index, next));
+                            if let Some(landing) = scene.motion.landing.take() {
+                                host.rebuild.landing = Some((next, landing));
+                            }
                         }
                         cx.notify();
                     }
@@ -392,7 +496,7 @@ mod tests {
 
     fn prepare(state: &mut Rebuild, sessions: &mut WindowSessions) -> Choices {
         let key = table_key(sessions).expect("table");
-        state.prepare(sessions, key, || panic!("unexpected retry"));
+        state.prepare(sessions, key, |_| panic!("unexpected retry"));
         let mut live = grid(sessions).expect("ready in the same frame");
         assert!(live.take_reveal());
         assert!(!live.take_reveal());
@@ -469,7 +573,7 @@ mod tests {
     }
 
     #[test]
-    fn hidden_sort_reveals_last_row_once_then_tab_restore_keeps_scroll() {
+    fn hidden_sort_starts_at_top_and_file_order_reveals_once_then_preserves_scroll() {
         use crate::content::table::{position, scrolling_renderer, selected};
         use pell_views::{
             presentation::Presenter,
@@ -503,7 +607,20 @@ mod tests {
             .painted_layout(&live, live.surface_key())
             .expect("frame");
         assert!(!layout.rows().contains(&cell.row));
+        assert!(!live.take_reveal());
+        assert_eq!(live.position.record, 0);
+        let work = live
+            .start_order(Order::default())
+            .expect("restore file order");
+        live.accept_order(work.run(|| false).expect("file order"))
+            .expect("current");
+        let cell = selected(&live).expect("same file cell");
+        assert_eq!(cell.row, 1);
         assert!(live.take_reveal());
+        let renderer = scrolling_renderer(&live);
+        let layout = renderer
+            .painted_layout(&live, live.surface_key())
+            .expect("reset frame");
         live.set_position(position(layout.reveal(cell).expect("reveal")));
         assert!(
             scrolling_renderer(&live)
@@ -586,10 +703,10 @@ mod tests {
         assert_eq!(text(&sessions), original);
         let key = table_key(&sessions).expect("new binding");
         let held = sessions.table_work().expect("available").expect("pending");
-        rebuild.prepare(&mut sessions, key, || panic!("duplicate work"));
+        rebuild.prepare(&mut sessions, key, |_| panic!("duplicate work"));
         drop(held);
         assert_eq!(rebuild.label(), pell_views::commands::UNAVAILABLE);
-        rebuild.prepare(&mut sessions, key, || panic!("terminal failure"));
+        rebuild.prepare(&mut sessions, key, |_| panic!("terminal failure"));
         assert!(grid(&mut sessions).is_none());
         let Some(Screen::Example(p)) = sessions.active_mut() else {
             panic!("editor")
@@ -635,7 +752,7 @@ mod tests {
         assert_eq!(text(&s), original);
 
         let key = table_key(&s).expect("table");
-        rebuild.prepare(&mut s, key, || gpui::Task::ready(()));
+        rebuild.prepare(&mut s, key, |_| gpui::Task::ready(()));
         assert!(!moves.finish(&mut s, held.run(|| false).ok()));
         assert!(rebuild.wake());
         let retired = s.table_work().expect("available").expect("rebuild");
@@ -692,6 +809,39 @@ mod tests {
             .expect("later move");
         assert!(moves.finish(&mut s, later.run(|| false).ok()));
         assert_eq!(text(&s), moved);
+    }
+
+    #[test]
+    fn checked_move_through_row_zero_preserves_the_measured_columns_once() {
+        use crate::content::table::tests::check_widths;
+        let _slot = WORK.lock().expect("table work");
+        let mut sessions = sample(TablePreset::default());
+        let mut rebuild = Rebuild::default();
+        let (widths, _) = check_widths(None, &grid(&mut sessions).expect("grid"));
+        let original = widths.key;
+        rebuild.widths = Some(Box::new(widths));
+        let work = frame(&mut sessions)
+            .start(&mut sessions, true)
+            .expect("move first row");
+        assert_eq!(
+            sessions.deliver_table_move(work.run(|| false).expect("plan")),
+            Ok(true)
+        );
+        prepare(&mut rebuild, &mut sessions);
+        let moved = grid(&mut sessions).expect("moved").index_key();
+        assert_ne!(original, moved);
+        rebuild.moved = Some((original, moved));
+        let widths = rebuild.take_widths(moved).expect("same pane");
+        assert_eq!(widths.key, moved);
+        assert!(rebuild.moved.is_none());
+        rebuild.widths = Some(Box::new(widths));
+        assert!(frame(&mut sessions).activate(&mut sessions, Tool::Undo));
+        prepare(&mut rebuild, &mut sessions);
+        let restored = grid(&mut sessions).expect("restored").index_key();
+        assert_ne!(
+            rebuild.take_widths(restored).expect("same pane").key,
+            restored
+        );
     }
 
     #[test]
@@ -779,11 +929,11 @@ mod tests {
         let _second = reserve();
         let mut state = Rebuild::default();
         let key = table_key(&s).expect("table");
-        state.prepare(&mut s, key, || gpui::Task::ready(()));
-        state.prepare(&mut s, key, || panic!("duplicate timer"));
+        state.prepare(&mut s, key, |_| gpui::Task::ready(()));
+        state.prepare(&mut s, key, |_| panic!("duplicate timer"));
         assert_eq!(state.label(), pell_views::commands::LOADING);
         assert!(state.wake());
-        state.prepare(&mut s, key, || gpui::Task::ready(()));
+        state.prepare(&mut s, key, |_| gpui::Task::ready(()));
         drop(first);
         assert!(state.wake());
         assert!(!state.wake());
@@ -855,6 +1005,19 @@ mod tests {
             let items =
                 items(&grid(s).expect("visible"), 0, &history, SAMPLE_FILES).expect("toolbar");
             assert_eq!(items.len(), 9);
+            assert_eq!(
+                items[..5]
+                    .iter()
+                    .map(|item| item.target)
+                    .collect::<Vec<_>>(),
+                [
+                    Target::Tool(Header),
+                    Target::Tool(Pins),
+                    Target::Tool(Compact),
+                    Target::Tool(Filter),
+                    Target::Structure
+                ]
+            );
             items[5..]
                 .iter()
                 .map(|item| (item.target, item.enabled))
@@ -949,15 +1112,55 @@ mod tests {
     }
 
     #[test]
+    fn dragging_preserves_selected_records_without_selecting_the_grip() {
+        use pell_views::surface::table::RangeMode;
+        let _slot = WORK.lock().expect("table work");
+        for (from, to) in [(1, 4), (4, 1), (2, 3), (3, 2)] {
+            let mut s = sample(TablePreset::default());
+            let mut g = grid(&mut s).expect("grid");
+            g.begin_range((1, 1), RangeMode::Replace);
+            g.drag_range((2, 2));
+            g.end_range(true);
+            let key = g.surface_key();
+            let target = s.capture_table_drag(key, from).expect("grip");
+            let work = s.start_table_move(target, to).expect("move");
+            let reply = work.run(|| false).expect("plan");
+            assert_eq!(s.deliver_table_move(reply), Ok(true));
+            prepare(&mut Rebuild::default(), &mut s);
+            let g = grid(&mut s).expect("rebuilt");
+            let mut order = vec![0, 1, 2, 3, 4];
+            let record = order.remove(from);
+            order.insert(to, record);
+            assert_eq!(g.selection_count(), 4);
+            for (row, record) in order.into_iter().enumerate() {
+                if record == 1 {
+                    assert_eq!(g.selection_anchor(), Some((row, 1)));
+                }
+                if record == 2 {
+                    assert_eq!(g.selection_head(), Some((row, 2)));
+                }
+                for col in 0..3 {
+                    assert_eq!(
+                        g.selection().contains(row, col),
+                        (1..=2).contains(&record) && col > 0
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn drag_both_ways_consumes_one_release_and_one_undo() {
         let _slot = WORK.lock().expect("table work");
-        for (start, end) in [(72., 104.), (104., 72.)] {
+        for (start, end) in [(89., 121.), (121., 89.)] {
             let mut s = sample(TablePreset::default());
             let original = text(&s);
             let mut moves = MoveGuard::default();
             let renderer =
                 crate::content::table::scrolling_renderer(&grid(&mut s).expect("sample"));
+            grid(&mut s).expect("sample").set_selected(None);
             assert!(press(&mut moves, &mut s, &renderer, start).is_some());
+            assert_eq!(grid(&mut s).expect("held").selection_count(), 0);
             assert!(moves.start(frame(&mut s), &mut s, true).is_none());
             let held = moves.held.as_mut().expect("held");
             held.y = (start + end) / 2.;
@@ -986,6 +1189,7 @@ mod tests {
             );
             let mut rebuild = Rebuild::default();
             prepare(&mut rebuild, &mut s);
+            assert_eq!(grid(&mut s).expect("dropped").selection_count(), 0);
             assert!(frame(&mut s).activate(&mut s, Tool::Undo));
             assert_eq!(text(&s), original);
 
@@ -1003,14 +1207,14 @@ mod tests {
         let renderer = crate::content::table::scrolling_renderer(&grid(&mut s).expect("sample"));
         let work = moves.start(frame(&mut s), &mut s, true).expect("keyboard");
         let reply = work.run(|| false).expect("ready");
-        assert!(press(&mut moves, &mut s, &renderer, 72.).is_none());
+        assert!(press(&mut moves, &mut s, &renderer, 89.).is_none());
         moves.cancel(&mut s);
         assert!(!moves.finish(&mut s, Some(reply)));
         let mut motion = Motion::default();
-        for (end, inside) in [(72., true), (104., false)] {
-            assert_eq!(press(&mut moves, &mut s, &renderer, 72.), Some(1));
+        for (end, inside) in [(89., true), (121., false)] {
+            assert_eq!(press(&mut moves, &mut s, &renderer, 89.), Some(1));
             let held = moves.held.as_mut().expect("held");
-            held.y = 104.;
+            held.y = 121.;
             held.update(&renderer, &mut s, &mut motion, std::time::Duration::ZERO)
                 .expect("drag");
             assert!(
@@ -1019,28 +1223,28 @@ mod tests {
                     .is_none()
             );
         }
-        assert!(press(&mut moves, &mut s, &renderer, 72.).is_some());
+        assert!(press(&mut moves, &mut s, &renderer, 89.).is_some());
         moves.cancel(&mut s);
         assert!(
             moves
-                .release(&mut s, &renderer, &mut motion, 104., true)
+                .release(&mut s, &renderer, &mut motion, 121., true)
                 .is_none()
         );
         let mut live = grid(&mut s).expect("sample");
         let key = live.surface_key();
         assert!(renderer.scroll(&mut live, key, 0., 32.));
-        assert!(press(&mut moves, &mut s, &renderer, 72.).is_none());
+        assert!(press(&mut moves, &mut s, &renderer, 89.).is_none());
         let mut live = grid(&mut s).expect("sample");
         let mut choices = Choices::new(&live);
         choices.contains = "a".into();
         let work = choices.submit(&mut live).expect("filter");
         let pending = crate::content::table::scrolling_renderer(&live);
-        assert!(press(&mut moves, &mut s, &pending, 72.).is_none());
+        assert!(press(&mut moves, &mut s, &pending, 89.).is_none());
         let mut live = grid(&mut s).expect("sample");
         live.accept_order(work.run(|| false).expect("plan"))
             .expect("filter");
         let locked = crate::content::table::scrolling_renderer(&live);
-        assert!(press(&mut moves, &mut s, &locked, 72.).is_none());
+        assert!(press(&mut moves, &mut s, &locked, 89.).is_none());
         assert_eq!(text(&s), original);
         assert!(frame(&mut s).undo.is_none());
     }

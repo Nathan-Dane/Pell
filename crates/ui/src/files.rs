@@ -796,6 +796,13 @@ impl Host {
             }
             return;
         }
+        if matches!(command, FileCommand::Save | FileCommand::SaveAs) {
+            if self.commit_before_save(command, window, cx) {
+                return;
+            }
+        } else if self.commit_table_input(window, cx) {
+            return;
+        }
         if matches!(command, FileCommand::New) {
             if self.retire_for_file(target, command, window, cx) {
                 self.sessions.yield_focus();
@@ -1154,6 +1161,7 @@ impl Host {
         let composing = matches!(self.sessions.active(), Some(Screen::Example(p))
             if p.source_capture().is_some_and(|input| input.is_marked()));
         !composing
+            && !self.table_holds_focus()
             && !self.modal_open()
             && !self.sidebar_focused(window, cx)
             && self.dialog.is_none()

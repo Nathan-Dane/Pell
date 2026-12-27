@@ -11,7 +11,7 @@ fn change(
         Target::Tool(Header) => Change::ToggleHeader,
         Target::Tool(Compact) => Change::ToggleCompact,
         Target::Pin(n) => Change::Pin(n),
-        Target::Order(i) => Change::Sort(DIRECTIONS[i]),
+        Target::RowNumbers => Change::ToggleRowNumbers,
         _ => return Ok(None),
     };
     let compact = grid.compact();
@@ -24,7 +24,11 @@ fn change(
     Ok(work)
 }
 
-fn run(grid: &mut GridState<'_, &mut TablePane>, work: OrderWork, cx: &mut Context<Host>) {
+pub(super) fn run(
+    grid: &mut GridState<'_, &mut TablePane>,
+    work: OrderWork,
+    cx: &mut Context<Host>,
+) {
     let Some(runner) = grid.queue_order(work) else {
         return;
     };
@@ -41,7 +45,7 @@ fn run(grid: &mut GridState<'_, &mut TablePane>, work: OrderWork, cx: &mut Conte
     .detach();
 }
 
-fn adjacent(i: usize, len: usize, back: bool) -> usize {
+pub(super) fn adjacent(i: usize, len: usize, back: bool) -> usize {
     if back {
         (i + len - 1) % len
     } else {
@@ -80,7 +84,12 @@ impl MoveGuard {
     ) -> (Option<Target>, bool) {
         let allowed = self.allows_hints(open);
         let focus = focus.filter(|target| {
-            allowed && keyboard_input && matches!(target, Target::Tool(_) | Target::Command(_))
+            allowed
+                && keyboard_input
+                && matches!(
+                    target,
+                    Target::Tool(_) | Target::Command(_) | Target::Structure
+                )
         });
         (focus, allowed)
     }
@@ -103,8 +112,17 @@ impl Scene {
     }
 
     pub(super) fn focus(&self, key: Target, window: &mut Window, cx: &mut Context<Host>) {
-        if let Target::Option(i) = key {
-            self.scroll.scroll_to_item(i);
+        match key {
+            Target::Option(i) => self.scroll.scroll_to_item(i),
+            Target::Pin(i) => {
+                self.panel_scroll.scroll_to_item(1);
+                self.scroll.scroll_to_item(i);
+            }
+            Target::RowNumbers => self.panel_scroll.scroll_to_item(3),
+            Target::Column => self.panel_scroll.scroll_to_item(0),
+            Target::Input => self.panel_scroll.scroll_to_item(1),
+            Target::Clear => self.panel_scroll.scroll_to_item(2),
+            _ => {}
         }
         if let Some((_, handle)) = self.focus.iter().find(|(k, _)| *k == key) {
             window.focus(handle, cx);
@@ -118,23 +136,6 @@ impl Scene {
         }
     }
 
-    fn order(&self) -> Target {
-        Target::Order(
-            DIRECTIONS
-                .iter()
-                .position(|&d| d == self.choices.direction)
-                .expect("sort direction"),
-        )
-    }
-
-    fn column(&self) -> usize {
-        if self.open == Some(Sort) {
-            self.choices.sort_column
-        } else {
-            self.choices.filter_column
-        }
-    }
-
     fn activate(
         &mut self,
         sessions: &mut WindowSessions,
@@ -144,7 +145,7 @@ impl Scene {
     ) {
         let mut next = key;
         match key {
-            Target::Tool(tool @ (Pins | Sort | Filter)) => {
+            Target::Tool(tool @ (Pins | Filter)) => {
                 self.choosing = false;
                 if self.open == Some(tool) {
                     self.close(window, cx);
@@ -157,29 +158,28 @@ impl Scene {
                 self.choices.open(&grid, tool);
                 next = match tool {
                     Pins => Target::Pin(self.renderer.pins().0),
-                    Sort => self.order(),
                     _ => Target::Input,
                 };
             }
             Target::Column => {
                 self.choosing = true;
-                next = Target::Option(self.column());
+                next = Target::Option(self.choices.filter_column);
             }
             Target::Option(i) => {
                 self.choosing = false;
                 next = Target::Column;
-                match self.open {
-                    Some(Sort) => self.choices.sort_column = i,
-                    Some(Filter) => self.choices.filter_column = i,
-                    _ => return,
+                if self.open != Some(Filter) {
+                    return;
                 }
+                self.choices.filter_column = i;
                 self.submit(sessions, cx);
             }
+            Target::RowNumbers | Target::Pin(_) if self.open != Some(Pins) => return,
             Target::Clear => {
                 self.input.update(cx, |field, cx| field.clear(window, cx));
                 next = Target::Input;
             }
-            Target::Tool(Header | Compact) | Target::Pin(_) | Target::Order(_) => {
+            Target::Tool(Header | Compact) | Target::Pin(_) | Target::RowNumbers => {
                 if matches!(key, Target::Tool(_)) {
                     self.open = None;
                     self.choosing = false;
@@ -224,8 +224,10 @@ impl Scene {
                     stops.push(current);
                 } else {
                     match tool {
-                        Pins => stops.push(Some(Target::Pin(self.renderer.pins().0))),
-                        Sort => stops.extend([Some(Target::Column), Some(self.order())]),
+                        Pins => stops.extend([
+                            Some(Target::Pin(self.renderer.pins().0)),
+                            Some(Target::RowNumbers),
+                        ]),
                         Filter => {
                             stops.extend([Some(Target::Column), Some(Target::Input)]);
                             if !self.choices.contains.is_empty() {
@@ -242,7 +244,10 @@ impl Scene {
             return false;
         }
         let next = stops[adjacent(i, stops.len(), back)];
-        if matches!(next, None | Some(Target::Tool(_) | Target::Command(_))) {
+        if matches!(
+            next,
+            None | Some(Target::Tool(_) | Target::Command(_) | Target::Structure)
+        ) {
             self.open = None;
             self.choosing = false;
         }
@@ -277,6 +282,18 @@ impl Host {
         {
             return;
         }
+        if tool == Sort {
+            let column = grid.selected.or(scene.last_cell).map_or(0, |(_, c)| c);
+            let Some(actions) = history(&self.sessions) else {
+                return;
+            };
+            let Some(grid) = super::grid(&mut self.sessions) else {
+                return;
+            };
+            let frame = Frame::new(&grid, &actions);
+            self.column_menu(frame, column, window, cx);
+            return;
+        }
         scene.activate(&mut self.sessions, Target::Tool(tool), window, cx);
         if matches!(tool, Header | Compact) {
             window.focus(&self.grid_focus, cx);
@@ -292,6 +309,17 @@ impl Host {
         cx: &mut Context<Self>,
     ) {
         if self.table_blocked() || !frame.current(&self.sessions) {
+            return;
+        }
+        if !matches!(
+            event,
+            Event::Activate(Target::Command(Tool::Save | Tool::SaveAs))
+        ) && self.commit_table_input(window, cx)
+        {
+            return;
+        }
+        if matches!(event, Event::Activate(Target::Structure)) {
+            self.structure_menu(frame, None, window, cx);
             return;
         }
         let Some(scene) = &mut self.table else { return };
@@ -382,18 +410,12 @@ impl Host {
                     window,
                     cx,
                 ),
-                Some(Target::Order(i)) => scene.activate(
-                    &mut self.sessions,
-                    Target::Order(adjacent(i, DIRECTIONS.len(), back)),
-                    window,
-                    cx,
-                ),
                 Some(Target::Option(i)) => {
                     scene.focus(Target::Option(adjacent(i, columns, back)), window, cx)
                 }
                 Some(Target::Column) => scene.activate(
                     &mut self.sessions,
-                    Target::Option(adjacent(scene.column(), columns, back)),
+                    Target::Option(adjacent(scene.choices.filter_column, columns, back)),
                     window,
                     cx,
                 ),
@@ -421,14 +443,14 @@ mod tests {
         let mut grid = grid(&mut sessions).expect("grid");
         let mut choices = Choices::new(&grid);
         grid.set_selected(Some((1, 2)));
-        choices.open(&grid, Sort);
-        let old = change(&mut grid, &mut choices, Target::Order(1))?
-            .expect("sort")
-            .run(|| false)?;
+        let old = choices.cycle_sort(&mut grid, 2)?.run(|| false)?;
         grid.set_selected(Some((2, 1)));
         choices.open(&grid, Filter);
         choices.contains = "Clay".into();
         let mut current = choices.submit(&mut grid)?.run(|| false)?;
+        assert!(change(&mut grid, &mut choices, Target::RowNumbers)?.is_none());
+        assert!(!grid.row_numbers());
+        assert!(grid.order_pending());
         for key in [Target::Tool(Header), Target::Tool(Compact), Target::Pin(1)] {
             let reply = current;
             current = change(&mut grid, &mut choices, key)?
@@ -466,13 +488,13 @@ mod tests {
         let layout = renderer.hit_layout(&live, key).expect("painted");
         let mut moves = MoveGuard::default();
         assert!(moves.allows_hints(None));
-        assert_eq!(moves.press(&mut sessions, key, &layout, 35., 72.), Some(1));
+        assert_eq!(moves.press(&mut sessions, key, &layout, 35., 89.), Some(1));
         assert!(!moves.allows_hints(None));
         let focus = Some(Target::Command(Tool::Undo));
         assert_eq!(moves.hints(None, focus, true), (None, false));
         assert!(
             moves
-                .release(&mut sessions, &renderer, &mut Motion::default(), 72., true)
+                .release(&mut sessions, &renderer, &mut Motion::default(), 89., true)
                 .is_none()
         );
         assert!(moves.allows_hints(None));
@@ -492,7 +514,7 @@ mod tests {
         assert_eq!(moves.hints(None, Some(Target::Input), true), (None, true));
         assert_eq!(moves.hints(None, None, false), (None, true));
         // GPUI drops a pending or visible tooltip once its button stops offering one.
-        for open in [Pins, Sort, Filter] {
+        for open in [Pins, Filter] {
             for keyboard in [true, false] {
                 let focus = Some(Target::Tool(open));
                 assert_eq!(moves.hints(Some(open), focus, keyboard), (None, false));

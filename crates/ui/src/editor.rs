@@ -1,4 +1,5 @@
 mod clipboard;
+pub(crate) use clipboard::transfer;
 mod drag;
 mod layout;
 mod native;

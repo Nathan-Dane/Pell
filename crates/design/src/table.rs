@@ -7,17 +7,21 @@ mod drag;
 mod fit;
 pub mod motion;
 mod navigation;
+mod range;
+pub use range::RangeArc;
 pub mod tools;
 pub use drag::{DragPreview, RowDrag, RowMove};
 use fit::Fit;
 pub use fit::{Automatic, Bounds};
 pub use navigation::{Cell, Movement};
 
-pub const GUTTER: f32 = 54.;
+pub const GUTTER: f32 = 60.;
+const NUMBER_WIDTH: f32 = 24.;
+const ABOVE: f32 = 17.;
 const STRIP: f32 = 24.;
 const MIN_SCROLLING: f32 = 110.;
 const FADE: f32 = 14.;
-const RIGHT_CLEARANCE: f32 = 28.;
+const RIGHT_CLEARANCE: f32 = 20.;
 const BOTTOM_CLEARANCE: f32 = 100.;
 
 /// Rebuild only when measured widths or zoom change. Accumulate in double
@@ -33,6 +37,7 @@ pub struct Viewport {
     pub height: f32,
     pub records: usize,
     pub compact: bool,
+    pub row_numbers: bool,
     pub header: bool,
     pub pins: usize,
 }
@@ -53,6 +58,16 @@ pub enum Hit {
     Cell { row: usize, column: usize },
 }
 
+impl Hit {
+    /// Display row under the pointer. Generated column numbers have no row.
+    pub fn row(self) -> Option<usize> {
+        match self {
+            Self::Cell { row, .. } | Self::Grip(row) => Some(row),
+            Self::Number(_) => None,
+        }
+    }
+}
+
 pub struct Layout<'a> {
     columns: &'a Columns,
     fit: Option<Fit>,
@@ -62,12 +77,19 @@ pub struct Layout<'a> {
     top: f32,
     pins: usize,
     max_pins: usize,
+    max_x: f32,
     moving: Range<usize>,
     rows: Range<usize>,
 }
 
-fn placed(edge: f64, shift: f32) -> f32 {
-    GUTTER + (edge - f64::from(shift)) as f32
+impl Viewport {
+    fn gutter_width(self) -> f32 {
+        if self.row_numbers {
+            GUTTER
+        } else {
+            GUTTER - NUMBER_WIDTH
+        }
+    }
 }
 
 // Work back from an exclusive end in local units. Never convert an
@@ -107,28 +129,15 @@ impl Columns {
 
     /// The viewport includes space under the bottom controls. Reserve room
     /// to scroll the last row clear of them, even on a short client.
-    pub fn layout(&self, view: Viewport, mut scroll: Scroll) -> Layout<'_> {
-        let n = self.edges.len() - 1;
+    pub fn layout(&self, view: Viewport, scroll: Scroll) -> Layout<'_> {
+        self.scrolling(view, scroll, 0.)
+    }
+
+    fn scrolling(&self, view: Viewport, mut scroll: Scroll, held: f32) -> Layout<'_> {
         let row_height = if view.compact { 24. } else { 32. } * self.zoom;
         let base = usize::from(view.header && view.records > 0);
-        let top = if base == 1 { row_height } else { STRIP };
+        let top = ABOVE + if base == 1 { row_height } else { STRIP };
         let body = (view.height - top).max(0.);
-        let available = (view.width - GUTTER).max(0.);
-        let max_pins = self.edges[..n]
-            .partition_point(|&x| view.width - placed(x, 0.) >= MIN_SCROLLING)
-            .saturating_sub(1);
-        let pins = view.pins.min(max_pins);
-        let max_x = (self.edges[n] + f64::from(RIGHT_CLEARANCE - available)).max(0.);
-        scroll.x = scroll.x.max(0.).min(max_x as f32);
-        let edge = placed(self.edges[pins], 0.);
-        let first = self.edges[1..].partition_point(|&end| placed(end, scroll.x) <= edge);
-        let end = self.edges[..n].partition_point(|&start| placed(start, scroll.x) < view.width);
-        let moving = if available > 0. {
-            first..end.max(first)
-        } else {
-            first..first
-        };
-
         let (last, limit) = bottom_scroll(view.records, base, body, row_height);
         // A placed edge can round to an exact pixel (5 * 35.2 becomes
         // 176). Snap that pixel to the edge before splitting the row count.
@@ -160,15 +169,36 @@ impl Columns {
             scroll,
             row_height,
             top,
-            pins,
-            max_pins,
-            moving,
+            pins: 0,
+            max_pins: 0,
+            max_x: 0.,
+            moving: 0..0,
             rows,
         }
+        .horizontal(held)
     }
 }
 
 impl Layout<'_> {
+    fn horizontal(mut self, held: f32) -> Self {
+        let edges = &self.columns.edges;
+        let n = edges.len() - 1;
+        let width = self.view.width;
+        let right = self.edge(edges[n], 0.);
+        let clearance = RIGHT_CLEARANCE * self.fit.map_or(1., |fit| fit.zoom);
+        self.max_x = (right + clearance - width).max(held);
+        self.scroll.x = self.scroll.x.max(0.).min(self.max_x);
+        self.max_pins = edges[..n]
+            .partition_point(|&x| width - self.edge(x, 0.) >= MIN_SCROLLING)
+            .saturating_sub(1);
+        self.pins = self.view.pins.min(self.max_pins);
+        let boundary = self.boundary();
+        let first = edges[1..].partition_point(|&x| self.edge(x, self.scroll.x) <= boundary);
+        let end = edges[..n].partition_point(|&x| self.edge(x, self.scroll.x) < width);
+        self.moving = first..end.max(first);
+        self
+    }
+
     pub fn scroll(&self) -> Scroll {
         self.scroll
     }
@@ -190,6 +220,26 @@ impl Layout<'_> {
         self.fit.map_or(self.columns.zoom, |fit| fit.zoom)
     }
 
+    /// Start of the row handle after the (possibly clipped) insertion strip.
+    pub fn grip_start(&self) -> f32 {
+        (self.gutter().end - (self.view.gutter_width() - 20.) * self.zoom())
+            .max(self.gutter().start)
+    }
+
+    /// Left edge of the number band, or the first cell when numbers are hidden.
+    pub fn number_start(&self) -> f32 {
+        let gutter = self.gutter();
+        if self.row_numbers() {
+            (gutter.end - NUMBER_WIDTH * self.zoom()).max(gutter.start)
+        } else {
+            gutter.end
+        }
+    }
+
+    pub fn row_numbers(&self) -> bool {
+        self.view.row_numbers
+    }
+
     pub fn row_height(&self) -> f32 {
         self.row_height
     }
@@ -199,19 +249,20 @@ impl Layout<'_> {
         let start = match self.fit {
             Some(fit) if self.scroll.record == 0 => fit.first - (STRIP * fit.zoom).round(),
             Some(fit) => fit.first,
-            None => 0.,
+            None => ABOVE,
         };
         start..self.top
     }
 
     pub fn gutter(&self) -> Range<f32> {
-        self.fit.map_or(0.0..GUTTER, |fit| fit.left..fit.cells)
+        self.fit
+            .map_or(0.0..self.view.gutter_width(), |fit| fit.left..fit.cells)
     }
 
     fn edge(&self, edge: f64, shift: f32) -> f32 {
         match self.fit {
-            Some(fit) => fit.edge(edge),
-            None => placed(edge, shift),
+            Some(fit) => fit.edge(edge) - shift,
+            None => self.view.gutter_width() + (edge - f64::from(shift)) as f32,
         }
     }
 
@@ -266,7 +317,7 @@ impl Layout<'_> {
         self.top + (row - self.scroll.record) as f32 * self.row_height - self.scroll.offset
     }
 
-    /// Hover extends across the entire body, including empty space to the right.
+    /// Find the vertical row slot. Use hit to exclude empty horizontal space.
     pub fn hover(&self, y: f32) -> Option<usize> {
         if !(self.top..self.view.height).contains(&y) {
             return None;

@@ -1,11 +1,25 @@
 use super::*;
 use pell_design::table::{
     DragPreview,
-    motion::{Gutter, GutterMotion, Neighbour, Opacity, RowTop, Time},
+    motion::{Elevation, Gutter, GutterMotion, Neighbour, RowTop, Sway, Time},
 };
 use std::{collections::BTreeMap, time::Instant};
 
-pub(super) type Landing = (usize, RowTop);
+pub(super) struct Landing {
+    pub row: usize,
+    top: RowTop,
+    elevation: Elevation,
+    lag: f32,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Lift {
+    pub source: usize,
+    pub destination: usize,
+    pub top: f32,
+    pub level: f32,
+    pub lag: f32,
+}
 
 #[derive(Default)]
 pub(crate) struct Motion {
@@ -14,16 +28,25 @@ pub(crate) struct Motion {
     pub preview: Option<DragPreview>,
     pub reduced: bool,
     pub scrolling: bool,
+    /// Supplied by the order owner for the current projection before render.
+    pub sort_stale: bool,
     rows: BTreeMap<usize, (GutterMotion, Neighbour)>,
     slot: Option<RowTop>,
+    pickup: Option<f32>,
+    sway: Sway,
+    lag: f32,
+    painted_top: Option<f32>,
+    elevation: Elevation,
+    pub(super) glass: crate::surfaces::Local,
     pub(super) landing: Option<Landing>,
 }
 
 pub(super) struct Drawing {
     pub rows: Vec<Row>,
+    pub hover: Option<Hit>,
+    pub sort_stale: bool,
     pub slot: Option<f32>,
-    // Source record, displayed place and viewport top.
-    pub lift: Option<(usize, usize, f32)>,
+    pub lift: Option<Lift>,
     pub animate: bool,
 }
 
@@ -34,18 +57,17 @@ impl Drawing {
 }
 
 pub(super) struct Row {
-    pub opacity: Opacity,
+    pub grip: Option<f32>,
     pub offset: f32,
-    pub hot: bool,
     pub movable: bool,
 }
 
-fn hover(layout: &Layout<'_>, width: f32, point: Option<(f32, f32)>) -> Option<(usize, bool)> {
+fn hover(layout: &Layout<'_>, width: f32, point: Option<(f32, f32)>) -> Option<Hit> {
     let (x, y) = point?;
     if !(0.0..width).contains(&x) {
         return None;
     }
-    Some((layout.hover(y)?, layout.gutter().contains(&x)))
+    layout.hit(x, y)
 }
 
 impl Motion {
@@ -79,7 +101,15 @@ impl Motion {
             } else {
                 preview.movement.from
             };
-            self.landing = Some((row, RowTop::landing(preview.top)));
+            self.pickup = None;
+            self.elevation.release();
+            self.sway = Sway::default();
+            self.landing = Some(Landing {
+                row,
+                lag: self.lag,
+                top: RowTop::landing(self.painted_top.take().unwrap_or(preview.top)),
+                elevation: std::mem::take(&mut self.elevation),
+            });
         }
     }
 
@@ -105,7 +135,26 @@ impl Motion {
         let mut lift = None;
         if let Some(preview) = self.preview {
             let m = preview.movement;
-            lift = Some((m.from, m.to, preview.top));
+            let level = self.elevation.lift(time);
+            animate |= level < 1.;
+            // Ease out the initial drag threshold without lagging subsequent moves.
+            let pickup = self.pickup.get_or_insert_with(|| {
+                layout
+                    .row(m.from)
+                    .map_or(0., |r| (r.start - preview.top).clamp(-3., 3.))
+            });
+            let top = preview.top + *pickup * (1. - level);
+            self.painted_top = Some(top);
+            let sway = self.sway.update(preview.top, time);
+            animate |= sway.needs_frame;
+            self.lag = sway.pixels;
+            lift = Some(Lift {
+                source: m.from,
+                destination: m.to,
+                lag: self.lag * level,
+                top,
+                level,
+            });
             if let Some(span) = layout.row(m.to) {
                 let top = self
                     .slot
@@ -114,11 +163,19 @@ impl Motion {
                 slot = Some(top.pixels);
                 animate |= top.needs_frame;
             }
-        } else if let Some((row, landing)) = &mut self.landing {
-            if let Some(span) = layout.row(*row) {
-                let top = landing.update(span.start, time);
-                if top.needs_frame {
-                    lift = Some((*row, *row, top.pixels));
+        } else if let Some(landing) = &mut self.landing {
+            if let Some(span) = layout.row(landing.row) {
+                let top = landing.top.update(span.start, time);
+                let level = landing.elevation.settle(time);
+                if top.needs_frame || level > 0. {
+                    lift = Some(Lift {
+                        source: landing.row,
+                        destination: landing.row,
+                        lag: landing.lag * level,
+                        top: top.pixels,
+                        level,
+                    });
+                    slot = Some(span.start);
                     animate = true;
                 }
             }
@@ -127,23 +184,26 @@ impl Motion {
             }
         }
         let movable = !locked && view.records > usize::from(view.header) + 1;
-        let hover = hover(layout, view.width, self.pointer);
+        let hover = if self.scrolling || self.held.is_some() || lift.is_some() {
+            None
+        } else {
+            hover(layout, view.width, self.pointer)
+        };
         let visible = layout.rows();
         self.rows.retain(|i, _| visible.contains(i));
         let rows = visible
             .map(|i| {
-                let hot = lift.is_none() && hover.is_some_and(|(row, _)| row == i);
                 let target = if !movable || lift.is_some() {
                     Gutter::Number
-                } else if self.held == Some(i) || hover == Some((i, true)) {
+                } else if self.held == Some(i) || hover == Some(Hit::Grip(i)) {
                     Gutter::Grip
-                } else if hot {
+                } else if hover.and_then(Hit::row) == Some(i) {
                     Gutter::RowHover
                 } else {
                     Gutter::Number
                 };
                 let (gutter, neighbour) = self.rows.entry(i).or_default();
-                let opacity = gutter.update(target, if movable { time } else { Time::Instant });
+                let opacity = gutter.update(target, time);
                 let shift = neighbour.offset(
                     i,
                     self.preview.map(|p| p.movement),
@@ -152,14 +212,15 @@ impl Motion {
                 );
                 animate |= opacity.needs_frame || shift.needs_frame;
                 Row {
-                    opacity,
+                    grip: (opacity.grip > 0.).then_some(opacity.grip),
                     offset: shift.pixels,
-                    hot,
                     movable,
                 }
             })
             .collect();
         Drawing {
+            hover,
+            sort_stale: self.sort_stale,
             rows,
             slot,
             lift,

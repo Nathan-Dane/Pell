@@ -8,6 +8,7 @@ mod decisions;
 mod documents;
 mod files;
 mod markdown;
+mod menu;
 mod path;
 mod table;
 #[cfg(test)]
@@ -75,6 +76,26 @@ fn master(icon: Icon) -> (Family, fn(&Grid) -> Drawing) {
         Icon::SortRows => (Symbol, table::sort_rows),
         Icon::SortAscending => (Symbol, table::sort_ascending),
         Icon::SortDescending => (Symbol, table::sort_descending),
+        Icon::RowsAndColumns => (Symbol, menu::rows_and_columns),
+        Icon::CellCut => (Symbol, menu::cut),
+        Icon::CellCopy => (Symbol, menu::copy),
+        Icon::CellPaste => (Symbol, menu::paste),
+        Icon::CellClear => (Symbol, menu::clear),
+        Icon::AddAbove => (Symbol, menu::above),
+        Icon::AddBelow => (Symbol, menu::below),
+        Icon::AddLeft => (Symbol, menu::left),
+        Icon::AddRight => (Symbol, menu::right),
+        Icon::TableDelete => (Symbol, menu::delete),
+        Icon::RenameColumn => (Symbol, menu::rename),
+        Icon::ColumnSort => (Symbol, menu::sort),
+        Icon::ColumnWidth => (Symbol, menu::width),
+        Icon::FitColumn => (Symbol, menu::fit),
+        Icon::ResetWidth => (Symbol, menu::reset),
+        Icon::FileOrder => (Control, menu::file),
+        Icon::OrderUp => (Control, menu::up),
+        Icon::OrderDown => (Control, menu::down),
+        Icon::Narrower => (Control, menu::less),
+        Icon::Wider => (Control, menu::more),
         Icon::Filter => (Symbol, table::filter),
         Icon::Heading => (Symbol, markdown::heading),
         Icon::Bold => (Symbol, markdown::bold),

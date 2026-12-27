@@ -9,7 +9,7 @@ use std::ops::Range;
 const LINE_HEIGHT: Pixels = px(20.);
 
 pub(super) struct Layout {
-    line: ShapedLine,
+    lines: Vec<(usize, ShapedLine)>,
     bounds: Bounds<Pixels>,
     origin: Point<Pixels>,
     pub offset: Pixels,
@@ -20,25 +20,46 @@ impl Layout {
         input: &Projection,
         bounds: Bounds<Pixels>,
         offset: Pixels,
+        inline: bool,
         style: &TextStyle,
         window: &Window,
     ) -> Self {
-        let run = style.to_run(input.text.len());
         let size = style.font_size.to_pixels(window.rem_size());
-        let line = window
-            .text_system()
-            .shape_line(input.text.clone().into(), size, &[run], None);
-        let head = line.x_for_index(input.selection.head.byte);
+        let mut lines = Vec::new();
+        let mut start = 0;
+        for segment in input.text.split(|ch| inline && matches!(ch, '\r' | '\n')) {
+            if start >= 2 && input.text.as_bytes().get(start - 2..start) == Some(b"\r\n") {
+                lines.pop();
+            }
+            let run = style.to_run(segment.len());
+            let line = window.text_system().shape_line(
+                segment.replace('\t', " ").into(),
+                size,
+                &[run],
+                None,
+            );
+            lines.push((start, line));
+            start += segment.len() + 1;
+        }
+        let row = lines
+            .partition_point(|(start, _)| *start <= input.selection.head.byte)
+            .saturating_sub(1);
+        let (start, line) = &lines[row];
+        let head = line.x_for_index(input.selection.head.byte - *start);
+        let height = LINE_HEIGHT;
+        let visible = (bounds.size.height / height).floor().max(1.) as usize;
+        let skip = (row + 1).saturating_sub(visible);
         let usable = (bounds.size.width - px(2.)).max(px(0.));
         let offset = offset
             .clamp((head - usable).max(px(0.)), head.max(px(0.)))
             .min((line.width - usable).max(px(0.)));
         let origin = point(
             bounds.left() - offset,
-            bounds.top() + (bounds.size.height - LINE_HEIGHT) / 2.,
+            bounds.top() + (bounds.size.height - height * (lines.len().min(visible) as f32)) / 2.
+                - height * skip as f32,
         );
         Self {
-            line,
+            lines,
             bounds,
             origin,
             offset,
@@ -46,14 +67,21 @@ impl Layout {
     }
 
     pub fn hit(&self, point: Point<Pixels>) -> usize {
-        self.line.closest_index_for_x(point.x - self.origin.x)
+        let row = (((point.y - self.origin.y) / LINE_HEIGHT) as usize).min(self.lines.len() - 1);
+        let (start, line) = &self.lines[row];
+        start + line.closest_index_for_x(point.x - self.origin.x)
     }
 
     pub fn rect(&self, range: Range<usize>) -> Bounds<Pixels> {
-        let start = self.line.x_for_index(range.start);
-        let end = self.line.x_for_index(range.end);
+        let row = self
+            .lines
+            .partition_point(|(start, _)| *start <= range.start)
+            .saturating_sub(1);
+        let (at, line) = &self.lines[row];
+        let start = line.x_for_index(range.start - at);
+        let end = line.x_for_index((range.end - at).min(line.len()));
         Bounds::new(
-            self.origin + point(start.min(end), px(0.)),
+            self.origin + point(start.min(end), LINE_HEIGHT * row as f32),
             size((end - start).abs().max(px(2.)), LINE_HEIGHT),
         )
     }
@@ -75,9 +103,15 @@ impl Layout {
                 if active && !selected.is_empty() {
                     window.paint_quad(fill(self.rect(selected.clone()), rgb(p.selection)));
                 }
-                self.line
-                    .paint(self.origin, LINE_HEIGHT, TextAlign::Left, None, window, cx)
-                    .expect("paint shaped field");
+                for (i, (_, line)) in self.lines.iter().enumerate() {
+                    let origin = self.origin + point(px(0.), LINE_HEIGHT * i as f32);
+                    if origin.y + LINE_HEIGHT >= self.bounds.top()
+                        && origin.y < self.bounds.bottom()
+                    {
+                        line.paint(origin, LINE_HEIGHT, TextAlign::Left, None, window, cx)
+                            .expect("paint shaped field");
+                    }
+                }
                 if let Some(mark) = &input.marked {
                     let mark = self.rect(mark.clone());
                     window.paint_quad(fill(

@@ -1,0 +1,285 @@
+//! All washes are below the text and rules. Only the cell ink fades at pins.
+use super::{Layout, Palette, Selection, rect, row_tint};
+use gpui::{Div, PathBuilder, Rgba, canvas, div, point, prelude::*, px, rgb, rgba};
+use pell_design::{appearance::ColorScheme, table::RangeArc};
+
+type Contours = Vec<Vec<RangeArc>>;
+
+pub(super) fn dark(p: Palette) -> bool {
+    p.theme.scheme == ColorScheme::Dark
+}
+
+pub(super) fn text(p: Palette) -> u32 {
+    if dark(p) { 0xe6f0ff } else { 0x12398f }
+}
+
+fn wash(p: Palette, light: u32, night: u32) -> Rgba {
+    rgba(if dark(p) {
+        0x76a4ff00 | night
+    } else {
+        0x2f6bea00 | light
+    })
+}
+
+fn fill(p: Palette, many: bool, focused: bool) -> Rgba {
+    match (many, focused) {
+        (true, true) => wash(p, 0x26, 0x2b),
+        (true, false) => wash(p, 0x17, 0x1c),
+        (false, true) => wash(p, 0x38, 0x38),
+        (false, false) => wash(p, 0x1f, 0x24),
+    }
+}
+
+pub(super) fn hover(p: Palette, selected: bool, same_row: bool) -> Rgba {
+    if selected {
+        wash(p, 0x1a, 0x1a)
+    } else if same_row {
+        wash(p, 0x1f, 0x26)
+    } else {
+        wash(p, 0x17, 0x1f)
+    }
+}
+
+fn append(path: &mut PathBuilder, contours: &[Vec<RangeArc>]) {
+    let at = |[x, y]: [f32; 2]| point(px(x), px(y));
+    for contour in contours {
+        for (i, arc) in contour.iter().enumerate() {
+            if i == 0 {
+                path.move_to(at(arc.start));
+            } else {
+                path.line_to(at(arc.start));
+            }
+            if arc.radius > 0. {
+                let r = px(arc.radius);
+                path.arc_to(point(r, r), px(0.), false, arc.clockwise, at(arc.end));
+            } else {
+                path.line_to(at(arc.end));
+            }
+        }
+        path.close();
+    }
+}
+
+fn layer(paths: Vec<(PathBuilder, Rgba)>, top: f32) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            for (mut builder, ink) in paths {
+                builder.translate(bounds.origin - point(px(0.), px(top)));
+                if let Ok(path) = builder.build() {
+                    window.paint_path(path, ink);
+                }
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
+fn tint(
+    paths: &mut Vec<(PathBuilder, Rgba)>,
+    contours: &[Vec<RangeArc>],
+    color: Rgba,
+    outline: Option<(f32, u32)>,
+) {
+    if contours.is_empty() {
+        return;
+    }
+    let mut path = PathBuilder::fill();
+    append(&mut path, contours);
+    paths.push((path, color));
+    if let Some((width, ink)) = outline {
+        let mut path = PathBuilder::stroke(px(width));
+        append(&mut path, contours);
+        paths.push((path, rgb(ink)));
+    }
+}
+
+pub(super) struct Background {
+    contours: Contours,
+    paths: Vec<(PathBuilder, Rgba)>,
+}
+
+impl Background {
+    pub(super) fn new(l: &Layout<'_>, header: bool, s: Selection<'_>, p: Palette) -> Self {
+        let mut paths = Vec::new();
+        let mut contours = Vec::new();
+        if !s.parting {
+            let many = s.many();
+            let contrast = super::contrast(p);
+            if s.ranges.count() > 0 && s.cell.is_some_and(|c| (c.row == 0 && s.header) == header) {
+                contours = l.range_contours(header, many, |r, c| s.ranges.contains(r, c));
+                tint(
+                    &mut paths,
+                    &contours,
+                    fill(p, many, s.focused),
+                    contrast.then_some((2., p.focus)),
+                );
+                if many && let Some(cell) = s.cell {
+                    let lead =
+                        l.range_contours(header, true, |r, c| (r, c) == (cell.row, cell.column));
+                    tint(
+                        &mut paths,
+                        &lead,
+                        wash(p, 0x33, 0x2e),
+                        contrast.then_some((1., p.focus)),
+                    );
+                }
+            }
+            if let Some(super::Hit::Cell { row, column }) = s.hover
+                && (s.header && row == 0) == header
+            {
+                let selected = s.ranges.contains(row, column);
+                let same = !many && s.cell.is_some_and(|c| c.row == row);
+                let over =
+                    l.range_contours(header, many && selected, |r, c| (r, c) == (row, column));
+                tint(
+                    &mut paths,
+                    &over,
+                    hover(p, selected, same),
+                    contrast.then_some((1., if selected { p.focus } else { p.line })),
+                );
+            }
+        }
+        Self { contours, paths }
+    }
+
+    pub(super) fn paint(self, top: f32) -> Div {
+        div()
+            .absolute()
+            .inset_0()
+            .when(!self.paths.is_empty(), |el| {
+                el.child(layer(self.paths, top))
+            })
+    }
+
+    /// The even-odd fill cuts the selection out of the hover wash. Clip the
+    /// result to just this row so other parts of the compound path stay clear.
+    pub(super) fn band(
+        &self,
+        l: &Layout<'_>,
+        span: std::ops::Range<f32>,
+        row: usize,
+        s: Selection<'_>,
+        p: Palette,
+    ) -> Div {
+        let (left, right) = (span.start, span.end);
+        let y = l.row(row).expect("visible row");
+        let top = y.start + 1.;
+        let bottom = y.end - 2.;
+        let radius: f32 = if s.snug { 5. } else { 7. };
+        let r = radius.min((bottom - top) / 2.).min((right - left) / 2.);
+        let at = |x, y| point(px(x), px(y));
+        let mut path = PathBuilder::fill();
+        path.move_to(at(left + r, top));
+        for (x, y, ex, ey) in [
+            (right - r, top, right, top + r),
+            (right, bottom - r, right - r, bottom),
+            (left + r, bottom, left, bottom - r),
+            (left, top + r, left + r, top),
+        ] {
+            path.line_to(at(x, y));
+            path.arc_to(at(r, r), px(0.), false, true, at(ex, ey));
+        }
+        path.close();
+        if s.many() {
+            append(&mut path, &self.contours);
+        }
+        let active = !s.many() && s.cell.is_some_and(|c| c.row == row);
+        rect(0.0..right, top - l.body_top()..bottom - l.body_top())
+            .overflow_hidden()
+            .child(layer(vec![(path, row_tint(p, active))], top))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn compound_hole_active_and_hover_paths_build_in_high_contrast() {
+        use super::super::{Hit, Selection};
+        use pell_design::{
+            appearance::BorderPolicy,
+            table::{Columns, Scroll, Viewport},
+        };
+        use pell_views::{presentation::gallery_table::example, surface::table::RangeMode};
+        let mut grid = example();
+        grid.begin_range((0, 0), RangeMode::Replace);
+        grid.drag_range((2, 2));
+        grid.end_range(true);
+        grid.begin_range((1, 1), RangeMode::Toggle);
+        grid.end_range(true);
+        let ranges = grid.selection();
+        let columns = Columns::new(&[84.; 3], 1.).expect("valid table fixture");
+        let mut p = Palette::for_scheme(ColorScheme::Light);
+        p.theme.borders = BorderPolicy::HighContrast;
+        for compact in [true, false] {
+            let layout = columns.layout(
+                Viewport {
+                    row_numbers: true,
+                    width: 360.,
+                    height: 240.,
+                    header: false,
+                    records: 4,
+                    pins: 1,
+                    compact,
+                },
+                Scroll::default(),
+            );
+            let s = Selection {
+                ranges: &ranges,
+                hover: Some(Hit::Cell { row: 0, column: 0 }),
+                snug: compact,
+                header: false,
+                sort_stale: false,
+                cell: super::super::super::selected(&grid),
+                focused: true,
+                top: 0.,
+                scale: 1.,
+                parting: false,
+                hide_rule: false,
+                sortable: true,
+                sort: None,
+            };
+            // Only the hovered row suppresses its adjoining rules, even inside a range.
+            let rules_hidden = |hover: Option<usize>| {
+                let state = Selection {
+                    hover: hover.map(|row| Hit::Cell { row, column: 0 }),
+                    ..s
+                };
+                [0, 1, 2, 3].map(|row| state.highlighted(row) || state.highlighted(row + 1))
+            };
+            assert_eq!(rules_hidden(Some(1)), [true, true, false, false]);
+            assert_eq!(rules_hidden(Some(3)), [false, false, true, true]);
+            assert_eq!(rules_hidden(None), [false; 4]);
+            let background = Background::new(&layout, false, s, p);
+            assert_eq!(background.contours.len(), 2);
+            assert_eq!(background.paths.len(), 6);
+            for (builder, _) in background.paths {
+                builder.build().expect("rounded compound path");
+            }
+            assert!(Background::new(&layout, true, s, p).paths.is_empty());
+            assert!(
+                Background::new(&layout, false, Selection { parting: true, ..s }, p)
+                    .paths
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn focused_and_resting_tints_keep_separate_hover_steps() {
+        for (scheme, base, rest, over, on) in [
+            (ColorScheme::Light, 0x26, 0x17, 0x17, 0x1f),
+            (ColorScheme::Dark, 0x2b, 0x1c, 0x1f, 0x26),
+        ] {
+            let p = Palette::for_scheme(scheme);
+            let alpha = |c: Rgba| (c.a * 255.).round() as u8;
+            assert_eq!(alpha(fill(p, true, true)), base);
+            assert_eq!(alpha(fill(p, true, false)), rest);
+            assert_eq!(alpha(hover(p, false, false)), over);
+            assert_eq!(alpha(hover(p, false, true)), on);
+            assert_eq!(alpha(hover(p, true, true)), 0x1a);
+        }
+    }
+}

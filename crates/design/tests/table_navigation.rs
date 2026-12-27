@@ -1,8 +1,9 @@
 use pell_design::table::{Cell, Columns, Hit, Movement, Scroll, Viewport};
 
 const VIEW: Viewport = Viewport {
-    width: 414.,
-    height: 324.,
+    row_numbers: true,
+    width: 420.,
+    height: 341.,
     records: 100,
     compact: false,
     header: true,
@@ -61,7 +62,7 @@ fn moves_use_only_projected_positions_including_the_header() {
 #[test]
 fn pages_overlap_one_whole_row_above_the_toolbar() {
     let columns = Columns::new(&[80.], 1.25).expect("columns");
-    for (compact, height, step) in [(true, 310., 5), (false, 310., 3), (true, 150., 1)] {
+    for (compact, height, step) in [(true, 327., 5), (false, 327., 3), (true, 167., 1)] {
         let view = Viewport {
             compact,
             height,
@@ -70,7 +71,7 @@ fn pages_overlap_one_whole_row_above_the_toolbar() {
         let grid = columns.layout(view, Scroll::default());
         let (target, scroll) = grid.navigate(cell(1, 0), Movement::PageDown).expect("page");
         assert_eq!(target, cell(1 + step, 0));
-        if height == 310. {
+        if height == 327. {
             assert_eq!(scroll, grid.scroll());
         } else {
             assert_eq!(scroll.record, 2);
@@ -121,7 +122,7 @@ fn wide_cells_keep_the_leading_edge_visible_from_either_direction() {
         );
         let scroll = grid.reveal(cell(1, 2)).expect("wide");
         let next = columns.layout(VIEW, scroll);
-        assert_eq!(next.column(2), Some(170.0..670.));
+        assert_eq!(next.column(2), Some(176.0..676.));
         assert_eq!(next.reveal(cell(1, 2)), Some(scroll));
     }
 }
@@ -144,7 +145,7 @@ fn distant_jumps_place_the_last_cell_above_the_toolbar_and_return_to_row_zero() 
     let row = end.row(target.row).expect("row");
     let column = end.column(target.column).expect("column");
     assert!((row.end - (view.height - 100.)).abs() < 0.001);
-    assert!((column.end - (view.width - 22.)).abs() < 0.05);
+    assert!((column.end - (view.width - 20.)).abs() < 0.05);
     assert_eq!(
         end.hit(column.start, row.start),
         Some(Hit::Cell {
@@ -161,14 +162,14 @@ fn distant_jumps_place_the_last_cell_above_the_toolbar_and_return_to_row_zero() 
 #[test]
 fn fractional_zoom_counts_a_page_through_the_last_fully_placed_row() {
     let columns = Columns::new(&[80.], 1.2).expect("columns");
-    for (height, last) in [(700., 14), (699.99, 13)] {
+    for (height, last) in [(717., 14), (716.99, 13)] {
         let view = Viewport {
             height,
             header: false,
             ..VIEW
         };
         let grid = columns.layout(view, Scroll::default());
-        assert_eq!(grid.row(14).expect("visible row").end, 600.);
+        assert_eq!(grid.row(14).expect("visible row").end, 617.);
         let (target, scroll) = grid.navigate(cell(0, 0), Movement::PageDown).expect("page");
         assert_eq!(target, cell(last, 0));
         assert_eq!(scroll, grid.scroll());

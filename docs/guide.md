@@ -330,7 +330,14 @@ records. A single column, ambiguous separators or an unclosed quote can
 leave the file in **Source**. Larger files stay paged and unsafe bytes
 stay in read-only inspection. A `.tsv` name still gives only a hint.
 
-The first row is data under numbered columns. Click a cell or use the arrow
+Turn off **Row numbers** in **Pin first columns** to narrow the left
+margin. You can still drag rows and insert rows along the edge.
+
+Click a numbered column heading or the sort icon beside a header name
+to sort ascending. Click again for descending, then again for file order.
+Sorting keeps the current filter. Click the header text to edit it.
+
+The first row starts as data under numbered columns. Click a cell or use the arrow
 keys to move. Use the table tools to treat the first row as headings, pin
 columns, change row spacing, sort or filter. These choices leave the file
 and Undo history unchanged. A read-only table lets you explore the rows
@@ -338,11 +345,68 @@ but has no Source switch, row moves or Save.
 
 In an editable table, choose **View Source** in the header or **More** to
 edit the text. A selected field includes its surrounding quotes in Source.
-Choose **View Table** to return to the grid. You cannot type into a cell.
-Switching views leaves the document unchanged.
+Choose **View Table** to return to the grid. Switching views leaves the
+document unchanged.
+
+Click a cell once and type to replace its contents. Double-click to place
+the caret inside the text. Return commits the edit and moves down. Tab
+moves right, Shift+Tab moves back and Escape cancels the edit. Use
+Option+Return on Mac or Alt+Enter elsewhere to insert a line break.
+Click empty space around the table to clear the selection.
+
+Drag across cells to select a range. Shift+click or Shift+Arrow extends it.
+Hold Command on Mac or Ctrl elsewhere to add a range or toggle a cell.
+Click a row number to select the whole row. Dragging it moves the row
+without selecting it. Existing selections follow their data. Select All selects the data
+without the headings. Typing replaces only the active cell.
+
+Right-click a cell, selection, row number or heading for commands that
+apply there. Copy joins columns with tabs and leaves gaps blank. Paste
+fills a selection with one value or places a grid at its top left. If
+the grid does not fit, nothing changes. Cut, Clear and Paste each take
+one Undo step.
+
+Click a heading arrow to sort ascending, descending and then in file
+order. Numbered headings also sort when you click the number. Empty
+values stay last. Option+Shift+Up or Down on Mac (Alt+Shift elsewhere)
+sorts the active column. The reset arrow above the row numbers restores
+file order without clearing the filter. Edits keep rows in place. If
+the arrow turns grey, click it to apply the same sort again.
+
+Row numbers follow the file, starting at 0. With headings, the first data
+row is 1.
+
+Drag the right edge of a heading to resize a column. Double-click the
+edge to fit the content. Escape cancels a drag. For an exact width,
+right-click a heading or open **Rows and columns** in the toolbar. You can
+also press Shift+F10 or Control+Return on Mac. Enter a width from 40 to
+800 and press Return. The arrow keys adjust it by one, or ten with Shift.
+Reset restores automatic sizing. Widths belong to the open view and also
+work in read-only tables.
+
+Point just above a column boundary or to the left of the row numbers
+between two rows. A plus and a line show where the new column or row
+will go. Release on that boundary to insert, or move away to cancel.
+Point at the outer edges to append to the file. The menu also offers
+**Add above**, **Add below**, **Add left** and **Add right**.
+
+With sorting or filtering active, a gap inserts before the next visible
+record in the file. **Add above** and **Add below** use the file row
+shown in the menu. The inserted row stays visible for typing until the
+order or filter changes. Applying a filter again can hide it.
+
+Use the menu to delete a row or column. Confirm a second time if it
+contains values. Column counts include values in hidden rows. Turn off
+the header to remove its row. The file must keep at least one row and
+one column. Each addition, deletion and committed edit has its own Undo
+step. To edit values longer than 1,024 UTF-8 bytes, use Source.
 
 To move a row, clear sorting and filtering, then drag its row number or
 press Alt+Up or Alt+Down (Option on Mac). A fixed heading stays in place.
+A faint strip marks the drop position. The floating row shows its new number
+as you drag, unless row numbers are hidden. On supported Macs, the floating row
+softens the text behind it. Reduce Transparency keeps the row opaque, and
+Reduce Motion skips the lift, tilt and landing animations.
 A move changes the document. Both views share Undo, Redo and
 [Save](#save-without-losing-either-version).
 

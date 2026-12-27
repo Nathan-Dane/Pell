@@ -30,6 +30,8 @@ pub(crate) struct TextField {
     text_size: Pixels,
     clipboard: Option<(ClipboardCommand, std::sync::Arc<()>, gpui::Task<()>)>,
     retired: bool,
+    inline: bool,
+    armed: bool,
 }
 
 pub(crate) enum Event {
@@ -70,7 +72,46 @@ impl TextField {
             text_size: px(14.),
             clipboard: None,
             retired: false,
+            inline: false,
+            armed: false,
         }
+    }
+
+    pub(crate) fn set_number(&mut self, n: u32, w: &mut Window, cx: &mut Context<Self>) {
+        let value = n.to_string();
+        self.edit(w, cx, |model, target| {
+            model.select(target, 0, model.value().len())?;
+            model.replace(&model.target(), None, &value)
+        });
+        self.caret_end(w, cx);
+    }
+
+    pub(crate) fn inline(mut self, armed: bool) -> Self {
+        self.inline = true;
+        self.armed = armed;
+        if armed {
+            self.model
+                .select(&self.model.target(), self.model.value().len(), 0)
+                .expect("whole value");
+        }
+        self
+    }
+
+    pub(crate) fn armed(&self) -> bool {
+        self.armed
+    }
+
+    pub(crate) fn newline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.edit(window, cx, |model, target| {
+            model.replace(target, None, "\n")
+        });
+    }
+
+    pub(crate) fn caret_end(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.edit(window, cx, |model, target| {
+            let end = model.value().len();
+            model.select(target, end, end).map(|_| false)
+        });
     }
 
     pub(crate) fn with_text_size(mut self, size: Pixels) -> Self {
@@ -169,6 +210,16 @@ impl TextField {
             cx.emit(Event::Change(self.model.value().to_owned()));
         }
         let after = self.model.projection();
+        if self.armed
+            && (before.text != after.text
+                || before.selection != after.selection
+                || after.marked.is_some())
+        {
+            self.armed = false;
+        }
+        if self.inline {
+            window.refresh();
+        }
         if before.text != after.text || before.marked != after.marked {
             window.notify_text_input_changed(&self.focus);
         } else if before.selection != after.selection {
@@ -183,6 +234,7 @@ impl TextField {
             &self.model.projection(),
             bounds.unwrap_or(*last_bounds),
             self.offset,
+            self.inline,
             style,
             window,
         ))
@@ -224,6 +276,10 @@ impl TextField {
             return;
         }
         self.begin_input(window, cx);
+        if self.armed && event.click_count == 1 {
+            return;
+        }
+        self.armed = false;
         if self.accepts_edits() {
             self.point_selection(event.position, event.modifiers.shift, window, cx);
             self.dragging = true;
@@ -317,7 +373,7 @@ impl TextField {
         cx: &mut Context<Self>,
     ) {
         use ClipboardCommand::{Copy, Cut, Paste};
-        use std::sync::{Arc, Mutex};
+        use std::sync::Arc;
 
         let Some(clipboard) = pell_platform::Clipboard::for_window(window) else {
             return;
@@ -349,10 +405,12 @@ impl TextField {
         let ticket = Arc::downgrade(&pending);
         let queued = ticket.clone();
         let job = cx.background_spawn(async move {
-            static SLOT: Mutex<()> = Mutex::new(());
-            let _slot = SLOT.try_lock().ok()?;
-            queued.upgrade()?;
-            let result = clipboard.exchange(write.as_deref(), limit).ok()?;
+            use pell_views::presentation::ClipboardReply;
+            let result = match crate::editor::transfer(&queued, clipboard, write.as_deref(), limit)?
+            {
+                ClipboardReply::Written(s) | ClipboardReply::Read(s) => s,
+                _ => return None,
+            };
             match command {
                 Paste => Some(result),
                 Cut if write.as_deref() == Some(result.as_str()) => Some(String::new()),
@@ -393,8 +451,14 @@ impl TextField {
             move |bounds, window, cx| {
                 let mut style = window.text_style();
                 style.font_size = text_size.into();
-                let layout =
-                    Layout::new(&projection, bounds, painted.read(cx).offset, &style, window);
+                let layout = Layout::new(
+                    &projection,
+                    bounds,
+                    painted.read(cx).offset,
+                    painted.read(cx).inline,
+                    &style,
+                    window,
+                );
                 (painted, projection, style, layout)
             },
             move |bounds, (entity, projection, style, layout), window, cx| {
@@ -418,7 +482,7 @@ impl TextField {
                         window.invalidate_character_coordinates();
                     }
                 }
-                layout.paint(&projection, active, p, window, cx);
+                layout.paint(&projection, active && !entity.read(cx).armed, p, window, cx);
                 if active {
                     let drag = entity.clone();
                     window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
@@ -445,7 +509,16 @@ impl TextField {
         .size_full();
         let press = entity.clone();
         let key = entity;
-        accessibility::actions(field_face(div().id(id), p), &key, field)
+        let face = if field.inline {
+            div()
+                .id(id)
+                .relative()
+                .size_full()
+                .text_color(gpui::rgb(p.ink))
+        } else {
+            field_face(div().id(id), p)
+        };
+        accessibility::actions(face, &key, field)
             .track_focus(&focus)
             .role(Role::TextInput)
             .aria_label(label)
@@ -477,7 +550,7 @@ impl TextField {
                 move |bounds, window, _| {
                     let mut style = window.text_style();
                     style.font_size = text_size.into();
-                    let layout = Layout::new(&projection, bounds, offset, &style, window);
+                    let layout = Layout::new(&projection, bounds, offset, false, &style, window);
                     (projection, layout)
                 },
                 move |_, (projection, layout), window, cx| {

@@ -493,8 +493,23 @@ fade at the pinned edge while the first column stays clear. Use the wheel and
 Shift-wheel to scroll without moving the selection. Wheel events over native
 window buttons should leave the table in place.
 
-Click a cell, including one in the fixed header. Check the focus ring and
-the highlighted body row. Without `--header`, check the row and column numbers.
+Click a cell, including one in the fixed header. Check that the selected
+text changes colour without shifting. The row shade should be faint.
+Drag across several cells. Add a second region with Command or Ctrl and
+check the rounded inside corners. Extend with Shift+Page Down until the
+active cell leaves the screen. Type and check that only that cell changes.
+Undo and try again with an input method.
+
+Right-click inside and outside a range, then on a heading and a row number.
+Check that commands match the target. Right-click the last row of a
+multi-row selection and verify that Delete names that row. Cancel the
+confirmation. Cut a small rectangle, paste it back and undo twice.
+Check that an oversized paste leaves every cell unchanged.
+
+Sort on a heading and edit a value out of order. Check that the rows
+stay put, the arrow dims and the next press reapplies the same direction.
+Restore file order from the corner with row numbers hidden.
+Without `--header`, check the row and column numbers.
 Move with the arrows or Page Up and Page Down. Home and End select the first
 and last cells in the row. Hold Command or Control with an arrow to jump to
 an edge, or with Home or End to reach the first or last cell in the table.
@@ -524,7 +539,8 @@ Release over the original slot, outside the window, or after Escape, resize
 or switching windows. Each should leave Undo and the order unchanged.
 Try Alt+Down while holding a row and two quick Alt+Down presses after release.
 Check that a pending move cannot be replaced. Sort or filter the sample and
-check that no grip appears until both are cleared. Repeat in the fitted
+check that clicking the number selects the row without a warning. A drag
+should explain how to restore file order and leave the document unchanged. Repeat in the fitted
 three-column sample with and without a header.
 
 With the grid focused, select batch 0002 and press Alt+Down. Check that 0002

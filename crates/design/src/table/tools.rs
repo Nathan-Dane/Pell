@@ -11,7 +11,7 @@ const SPLIT: usize = 5;
 
 pub struct Layout {
     pub bar: Bounds,
-    /// Header, pin, compact, sort, filter, undo, redo, save and save as.
+    /// Header, pin, compact, filter, structure, undo, redo, save and save as.
     pub targets: [Bounds; COUNT],
     pub divider: Bounds,
     pub status: Option<Status>,
@@ -31,7 +31,8 @@ pub struct Status {
 /// for position and dimensions. Omit the bar if its controls cannot fit.
 pub fn layout(width: f32, height: f32, sidebar: f32, gap: f32, labels: [f32; 2]) -> Option<Layout> {
     let pane = width - sidebar;
-    let step = CONTROL_HEIGHT + gap;
+    let control = CONTROL_HEIGHT;
+    let step = control + gap;
     let margin = 5.;
     let rule = margin * 2. + 1.;
     let span = ISLAND_INSET * 2. + COUNT as f32 * step + rule;
@@ -83,7 +84,7 @@ pub fn layout(width: f32, height: f32, sidebar: f32, gap: f32, labels: [f32; 2])
         Bounds {
             left,
             top: bar.top + ISLAND_INSET,
-            right: left + CONTROL_HEIGHT,
+            right: left + control,
             bottom: bar.bottom - ISLAND_INSET,
         }
     });

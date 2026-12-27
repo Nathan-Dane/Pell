@@ -31,7 +31,11 @@ Confirm the intended test actually ran.
 The window keeps inactive notes alive. Returning to a tab should restore its
 history and viewport without accepting input meant for the previous tab.
 
-1. [Desktop entry](../apps/desktop/src/main.rs) starts document resources
+1. [Local staging](../packaging/stage.py) declares macOS document types,
+   a Windows Open With command and a Linux desktop entry. Check the inventory
+   and quoting with `python3 -B packaging/test_stage.py`, then follow the
+   [native checks](../CONTRIBUTING.md#check-file-delivery).
+   [Desktop entry](../apps/desktop/src/main.rs) starts document resources
    and accepts paths in argument order. For the first path, [file launch](../crates/ui/src/launch.rs)
    reserves the usual Open before platform startup. The
    [empty window](../crates/ui/src/empty/launch.rs) receives its reply.
@@ -362,7 +366,25 @@ must still refer to the pane, selection and composition that created it.
    Check [graphemes](../crates/navigation/src/grapheme.rs),
    [line movement](../crates/navigation/src/lines.rs) or
    [UTF-16](../crates/navigation/src/utf16.rs) before changing offsets.
-3. For paste or cut follow the [UI request](../crates/ui/src/editor/clipboard.rs),
+   [Find](../crates/navigation/src/find.rs) is a cancellable literal search
+   over one snapshot, exact or by Unicode simple case folding through
+   [the fold key](../crates/navigation/src/find/fold.rs). Ranges are always
+   original bytes. [Views](../crates/views/src/presentation/find.rs) owns the
+   query episode, its case and wrap options, and stale-result checks. Check the
+   engine with `cargo test --locked -p pell-navigation --test find` and
+   `cargo test --locked -p pell-navigation --lib find::fold`, and the episode
+   with `cargo test --locked -p pell-views --lib presentation::find` and
+   `cargo test --locked -p pell-views --test find_acceptance --test find_busy`.
+   A toolchain with a new Unicode version fails the version pin in the fold
+   key until its exceptions are checked again.
+3. [Go to position](../crates/views/src/presentation/goto.rs) checks the
+   active Source target and refuses jumps during composition. It counts
+   [logical lines](../crates/views/src/presentation/lines.rs) and grapheme
+   insertion positions from one. A tab counts once. Column one is the line
+   start, and the position after the last grapheme is valid. An invalid
+   position leaves the selection unchanged. Check with
+   `cargo test --locked -p pell-views --lib presentation::goto`.
+4. For paste or cut follow the [UI request](../crates/ui/src/editor/clipboard.rs),
    [portable checks](../crates/views/src/presentation/clipboard.rs) and
    [platform bridge](../crates/platform/clipboard/src/lib.rs). A late or
    unverified clipboard write must never delete text.

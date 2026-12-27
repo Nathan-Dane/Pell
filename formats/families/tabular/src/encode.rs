@@ -82,27 +82,7 @@ pub fn replace(
     let start = (field.range.start - at) as usize;
     let end = (field.range.end - at) as usize;
 
-    let source = str::from_utf8(&body[start..end]).map_err(|_| Unrepresentable)?;
-    if value(body, at, field, dialect)
-        .map_err(|_| Unrepresentable)?
-        .as_ref()
-        == text.as_bytes()
-    {
-        return Ok(source.to_owned());
-    }
-
-    // Clearing the body can erase an unterminated row or merge two endings.
-    let loses_row =
-        row.len() == 1 && text.is_empty() && (ending.is_empty() || (after_cr && ending == b"\n"));
-    // A leading U+FEFF would be consumed by the scanner at file offset zero.
-    let form = if field.form == Form::Bare
-        && (loses_row || (field.range.start == 0 && text.as_bytes().starts_with(BOM)))
-    {
-        Form::Quoted
-    } else {
-        field.form
-    };
-    let encoded = encode(text, form, dialect)?;
+    let encoded = encode_field(file, record, field, text, dialect, row.len() == 1)?;
     let prefix = &body[..start];
     let suffix = &body[end..];
     let candidate = [prefix, encoded.as_bytes(), suffix].concat();
@@ -123,5 +103,46 @@ pub fn replace(
     {
         return Err(Unrepresentable);
     }
+    Ok(encoded)
+}
+
+// Caller has already decoded the row and validated these absolute offsets.
+pub(crate) fn encode_field(
+    file: &[u8],
+    record: Record,
+    field: &Field,
+    text: &str,
+    dialect: Dialect,
+    single: bool,
+) -> Result<String, Unrepresentable> {
+    validate(field.form, dialect)?;
+    let at = record.start;
+    let body = &file[at as usize..record.end as usize];
+    let start = (field.range.start - at) as usize;
+    let end = (field.range.end - at) as usize;
+    let source = str::from_utf8(&body[start..end]).map_err(|_| Unrepresentable)?;
+    if value(body, at, field, dialect)
+        .map_err(|_| Unrepresentable)?
+        .as_ref()
+        == text.as_bytes()
+    {
+        return Ok(source.to_owned());
+    }
+
+    // Clearing the body can erase an unterminated row or merge two endings.
+    let loses_row = single
+        && text.is_empty()
+        && (record.end == record.next
+            || (file[..at as usize].ends_with(b"\r")
+                && file[record.end as usize..record.next as usize] == *b"\n"));
+    // A leading U+FEFF would be consumed by the scanner at file offset zero.
+    let form = if field.form == Form::Bare
+        && (loses_row || (field.range.start == 0 && text.as_bytes().starts_with(BOM)))
+    {
+        Form::Quoted
+    } else {
+        field.form
+    };
+    let encoded = encode(text, form, dialect)?;
     Ok(encoded.into_owned())
 }

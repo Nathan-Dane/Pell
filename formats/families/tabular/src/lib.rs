@@ -1,11 +1,15 @@
 //! Shared delimited table semantics.
 
+mod clipboard;
+mod edit;
 mod encode;
 mod evidence;
 mod fields;
 mod reorder;
 mod scanner;
 
+pub use clipboard::{TSV, parse_tsv};
+pub use edit::{CellValue, TableEdit, edit_table};
 pub use encode::{Unrepresentable, encode, replace};
 pub use evidence::{Evidence, Weakness, sample};
 pub use fields::{Field, FieldError, Form, decoded_offset, fields, value};

@@ -42,7 +42,7 @@ fn run(request: FindRequest, cancelled: bool) -> Option<FindReply> {
 fn request_within(p: &Presenter, find: &mut Find, deadline: Duration) -> FindRequest {
     let deadline = Instant::now() + deadline;
     loop {
-        match p.find_request(find, Direction::Next, true) {
+        match p.find_request(find, Direction::Next) {
             Ok(request) => return request,
             Err(Rejection::Busy) => {
                 assert!(Instant::now() < deadline, "reader slot was not returned");
@@ -64,7 +64,7 @@ fn retained_text_saturates_and_cancellation_returns_a_slot() -> std::io::Result<
     // Each outstanding request retains one revision of the text.
     let mut held = Vec::new();
     loop {
-        match p.find_request(&mut find, Direction::Next, true) {
+        match p.find_request(&mut find, Direction::Next) {
             Ok(request) => held.push(request),
             Err(Rejection::Busy) => break,
             Err(error) => panic!("unexpected refusal {error:?}"),
@@ -79,7 +79,7 @@ fn retained_text_saturates_and_cancellation_returns_a_slot() -> std::io::Result<
     assert!(run(cancelled, true).is_none());
     let fresh = request_within(&p, &mut find, Duration::from_secs(5));
     assert!(matches!(
-        p.find_request(&mut find, Direction::Next, true),
+        p.find_request(&mut find, Direction::Next),
         Err(Rejection::Busy)
     ));
 

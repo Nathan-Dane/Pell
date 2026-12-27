@@ -362,9 +362,17 @@ must still refer to the pane, selection and composition that created it.
    Check [graphemes](../crates/navigation/src/grapheme.rs),
    [line movement](../crates/navigation/src/lines.rs) or
    [UTF-16](../crates/navigation/src/utf16.rs) before changing offsets.
-   [Find](../crates/navigation/src/find.rs) is an exact, cancellable literal
-   search over one snapshot. Views owns query, session and stale-result checks.
-   Check it with `cargo test --locked -p pell-navigation --test find`.
+   [Find](../crates/navigation/src/find.rs) is a cancellable literal search
+   over one snapshot, exact or by Unicode simple case folding through
+   [the fold key](../crates/navigation/src/find/fold.rs). Ranges are always
+   original bytes. [Views](../crates/views/src/presentation/find.rs) owns the
+   query episode, its case and wrap options, and stale-result checks. Check the
+   engine with `cargo test --locked -p pell-navigation --test find` and
+   `cargo test --locked -p pell-navigation --lib find::fold`, and the episode
+   with `cargo test --locked -p pell-views --lib presentation::find` and
+   `cargo test --locked -p pell-views --test find_acceptance --test find_busy`.
+   A toolchain with a new Unicode version fails the version pin in the fold
+   key until its exceptions are checked again.
 3. For paste or cut follow the [UI request](../crates/ui/src/editor/clipboard.rs),
    [portable checks](../crates/views/src/presentation/clipboard.rs) and
    [platform bridge](../crates/platform/clipboard/src/lib.rs). A late or

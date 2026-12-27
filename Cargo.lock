@@ -3609,6 +3609,7 @@ version = "0.0.0"
 dependencies = [
  "pell-document",
  "pell-storage",
+ "tempfile",
 ]
 
 [[package]]
@@ -3731,6 +3732,7 @@ dependencies = [
 name = "pell-storage"
 version = "0.0.0"
 dependencies = [
+ "getrandom 0.4.4",
  "libc",
  "pell-document",
  "pell-file-metadata",

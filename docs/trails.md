@@ -15,6 +15,8 @@ Read [AGENTS.md](../AGENTS.md) for workflow rules and
 | Lost folder rows, focus or filter matches, or a folder that never loads | [Browse a folder tree](#browse-a-folder-tree) |
 | Wrong caret, composition, selection or pasted text | [Input and clipboard](#input-and-clipboard) |
 | Undo, stale commands, corrupted chunks or retained memory | [Edits and history](#edits-and-history) |
+| Missed draft edits or stalled checkpoints | [Capture a draft](#capture-a-draft) |
+| Restored text or the first Save As | [Restore a draft](#restore-a-draft) |
 | Wrong counts, file size, encoding or Modified indicator | [Status and saved state](#status-and-saved-state) |
 | Save, conflict, picker, close or file permissions | [Save and close](#save-and-close) |
 | Rendering, hit testing, focus, captions or screen readers | [Native presentation](#native-presentation) |
@@ -31,7 +33,11 @@ Confirm the intended test actually ran.
 The window keeps inactive notes alive. Returning to a tab should restore its
 history and viewport without accepting input meant for the previous tab.
 
-1. [Desktop entry](../apps/desktop/src/main.rs) starts document resources
+1. [Local staging](../packaging/stage.py) declares macOS document types,
+   a Windows Open With command and a Linux desktop entry. Check the inventory
+   and quoting with `python3 -B packaging/test_stage.py`, then follow the
+   [native checks](../CONTRIBUTING.md#check-file-delivery).
+   [Desktop entry](../apps/desktop/src/main.rs) starts document resources
    and accepts paths in argument order. For the first path, [file launch](../crates/ui/src/launch.rs)
    reserves the usual Open before platform startup. The
    [empty window](../crates/ui/src/empty/launch.rs) receives its reply.
@@ -362,7 +368,25 @@ must still refer to the pane, selection and composition that created it.
    Check [graphemes](../crates/navigation/src/grapheme.rs),
    [line movement](../crates/navigation/src/lines.rs) or
    [UTF-16](../crates/navigation/src/utf16.rs) before changing offsets.
-3. For paste or cut follow the [UI request](../crates/ui/src/editor/clipboard.rs),
+   [Find](../crates/navigation/src/find.rs) is a cancellable literal search
+   over one snapshot, exact or by Unicode simple case folding through
+   [the fold key](../crates/navigation/src/find/fold.rs). Ranges are always
+   original bytes. [Views](../crates/views/src/presentation/find.rs) owns the
+   query episode, its case and wrap options, and stale-result checks. Check the
+   engine with `cargo test --locked -p pell-navigation --test find` and
+   `cargo test --locked -p pell-navigation --lib find::fold`, and the episode
+   with `cargo test --locked -p pell-views --lib presentation::find` and
+   `cargo test --locked -p pell-views --test find_acceptance --test find_busy`.
+   A toolchain with a new Unicode version fails the version pin in the fold
+   key until its exceptions are checked again.
+3. [Go to position](../crates/views/src/presentation/goto.rs) checks the
+   active Source target and refuses jumps during composition. It counts
+   [logical lines](../crates/views/src/presentation/lines.rs) and grapheme
+   insertion positions from one. A tab counts once. Column one is the line
+   start, and the position after the last grapheme is valid. An invalid
+   position leaves the selection unchanged. Check with
+   `cargo test --locked -p pell-views --lib presentation::goto`.
+4. For paste or cut follow the [UI request](../crates/ui/src/editor/clipboard.rs),
    [portable checks](../crates/views/src/presentation/clipboard.rs) and
    [platform bridge](../crates/platform/clipboard/src/lib.rs). A late or
    unverified clipboard write must never delete text.
@@ -398,6 +422,42 @@ Check [history](../crates/document/tests/history.rs),
 That check fills every document slot in its process. Put other tests that open
 a `Session` in `crates/actions/tests`, or give them their own lane.
 Retain an old reader, undo, branch and verify the reader still sees its bytes.
+
+## Capture a draft
+
+1. [Session::protect](../crates/actions/src/lib.rs) opts a bounded session
+   into capture. Follow the first effective edit through `Session::apply`.
+   A no-op queues nothing. Undo and Redo follow the same path.
+2. [Capture](../crates/actions/src/draft.rs) queues a checkpoint first.
+   After a missed edit, it must queue another checkpoint before sending
+   more changes. Check [checkpoint capacity](../crates/actions/src/resources.rs)
+   when a save and a checkpoint compete for the last slot.
+3. Open `DraftStore` off the input thread. Follow `Worker::serve_next`
+   through the journal write to `Session::refresh_protection`. Check the
+   durable sequence, lag and failure separately. A refresh can retry a
+   missed checkpoint without another edit.
+
+Check failed checkpoints and worker disconnects with
+`cargo test --locked -p pell-actions --lib draft::tests`.
+For recovery and save capacity, run
+`cargo test --locked -p pell-actions --test draft_capture --test draft_capture_lane`.
+
+## Restore a draft
+
+1. Given a known draft identity, follow
+   [DraftStore::restore](../crates/actions/src/draft/restore.rs) on the worker.
+   Check the verified sequence and any stopped replay or newer journal that
+   recovery could not use. The worker holds the original lease until the new
+   copy has a durable checkpoint. The original stays on disk.
+2. [Presenter::restored](../crates/views/src/presentation/editor.rs) takes the
+   new session and its encoding prefix. Even an empty copy starts modified
+   because it has no saved baseline or destination.
+3. Follow [Save As](#save-and-close) through destination review and delivery.
+   A late receipt establishes a baseline for the revision written to disk.
+   Later edits must still show as modified.
+
+Check with `cargo test --locked -p pell-actions --test draft_restore` and
+`cargo test --locked -p pell-views --test restore_session`.
 
 ## Status and saved state
 

@@ -97,6 +97,13 @@ impl TextField {
         self
     }
 
+    pub(crate) fn projected_text(&self) -> std::borrow::Cow<'_, str> {
+        match self.model.submittable() {
+            Some(value) => value.into(),
+            None => self.model.projection().text.into(),
+        }
+    }
+
     pub(crate) fn armed(&self) -> bool {
         self.armed
     }
@@ -108,6 +115,8 @@ impl TextField {
     }
 
     pub(crate) fn caret_end(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Opening an empty cell leaves the selection at 0..0.
+        self.armed = false;
         self.edit(window, cx, |model, target| {
             let end = model.value().len();
             model.select(target, end, end).map(|_| false)

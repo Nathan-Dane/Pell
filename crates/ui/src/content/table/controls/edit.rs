@@ -114,12 +114,11 @@ impl Scene {
         };
         let zoom = layout.zoom();
         let field = edit.input.read(cx);
-        let width = (x.end - x.start).max(if field.armed() {
-            0.
+        let (x, lines) = if field.armed() {
+            (x, 1)
         } else {
-            let available = self.renderer.frame.as_ref()?.geometry.view.width - x.start - 14.;
-            let desired = field
-                .value()
+            let text = field.projected_text();
+            let desired = text
                 .lines()
                 .map(|line| line.chars().count())
                 .max()
@@ -127,13 +126,16 @@ impl Scene {
                 * 9.
                 * zoom
                 + 30.;
-            desired.min(340.).min(available)
-        });
-        let lines = if field.armed() {
-            1
-        } else {
-            field.value().split(['\n', '\r']).count().min(6)
+            let right = self.renderer.frame.as_ref()?.geometry.view.width;
+            let left = if layout.columns()[0].contains(&cell.column) {
+                layout.gutter().end
+            } else {
+                layout.boundary()
+            };
+            let span = editor_span(x, left..right, desired);
+            (span, text.split(['\n', '\r']).count().min(6))
         };
+        let width = x.end - x.start;
         let (near, far, radius) = if g.compact() || layout.row_height() < 28. {
             (1., 2., 4.)
         } else {
@@ -301,6 +303,13 @@ impl Host {
             .is_some_and(|s| s.cell.is_some() || s.moves.pending)
     }
 
+    // A temporary panel can cover the field without ending its draft.
+    pub(crate) fn table_cell_input(&self) -> Option<&Entity<TextField>> {
+        let scene = self.table.as_ref()?;
+        let cell = scene.cell.as_ref()?;
+        (!scene.moves.pending && self.table_surface() == Some(cell.key)).then_some(&cell.input)
+    }
+
     pub(crate) fn commit_before_save(
         &mut self,
         command: FileCommand,
@@ -308,12 +317,33 @@ impl Host {
         cx: &mut Context<Self>,
     ) -> bool {
         let save = Landing::Save(command, self.file_scope());
-        if let Some(scene) = self.table.as_mut().filter(|s| s.moves.pending) {
-            // Save supersedes keyboard travel, never a previously requested save.
-            if let Some(landing) = &mut scene.settling {
-                landing.request_save(save);
+        self.save_retry = None;
+        if let Some(scene) = &mut self.table {
+            match save_route(
+                scene.moves.pending,
+                scene.structure.clip.is_some(),
+                scene.settling.as_mut(),
+            ) {
+                SaveRoute::Ready => {}
+                SaveRoute::Queue(landing) => {
+                    landing.request_save(save);
+                    return true;
+                }
+                SaveRoute::Busy => {
+                    // Keep feedback across the scene replacement on delivery.
+                    self.save_retry = Some(cx.spawn(async move |host, cx| {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_secs(4))
+                            .await;
+                        let _ = host.update(cx, |host, cx| {
+                            host.save_retry = None;
+                            cx.notify();
+                        });
+                    }));
+                    cx.notify();
+                    return true;
+                }
             }
-            return true;
         }
         self.finish_cell(save, window, cx)
     }
@@ -475,6 +505,45 @@ impl Host {
     }
 }
 
+// A scrolled column can extend under the pins or beyond the pane. Give
+// the field the visible width so its own horizontal scroll follows the caret.
+fn editor_span(
+    cell: std::ops::Range<f32>,
+    visible: std::ops::Range<f32>,
+    desired: f32,
+) -> std::ops::Range<f32> {
+    let start = cell.start.max(visible.start);
+    let expanded = (start + desired.min(340.)).min(visible.end - 14.);
+    start..cell.end.max(expanded).min(visible.end)
+}
+
+#[test]
+fn wide_editor_stays_between_pins_and_pane_edge() {
+    use pell_design::table::{Columns, Scroll, Viewport};
+    let columns = Columns::new(&[120., 800.], 1.).expect("columns");
+    let view = Viewport {
+        width: 360.,
+        height: 300.,
+        records: 2,
+        compact: false,
+        row_numbers: true,
+        header: false,
+        pins: 1,
+    };
+    let layout = columns.layout(
+        view,
+        Scroll {
+            x: 200.,
+            ..Scroll::default()
+        },
+    );
+    let visible = layout.boundary()..view.width;
+    let cell = layout.column(1).expect("visible second column");
+    assert!(cell.start < visible.start && cell.end > visible.end);
+    assert_eq!(editor_span(cell, visible.clone(), 900.), visible);
+    assert_eq!(editor_span(180.0..240., 180.0..360., 100.), 180.0..280.);
+}
+
 fn advance(cell: Cell, rows: usize, cols: usize, tab: bool, back: bool) -> Cell {
     let (r, c) = cell;
     match (tab, back) {
@@ -494,6 +563,33 @@ fn edit_travel_wraps_only_between_existing_records() {
     assert_eq!(advance((1, 0), 2, 3, true, true), (0, 2));
     assert_eq!(advance((1, 2), 2, 3, true, false), (1, 2));
     assert_eq!(advance((0, 0), 2, 3, false, true), (0, 0));
+}
+
+enum SaveRoute<'a> {
+    Ready,
+    Queue(&'a mut Landing),
+    Busy,
+}
+
+fn save_route(pending: bool, transfer: bool, landing: Option<&mut Landing>) -> SaveRoute<'_> {
+    if pending {
+        landing.map_or(SaveRoute::Busy, SaveRoute::Queue)
+    } else if transfer {
+        SaveRoute::Busy
+    } else {
+        SaveRoute::Ready
+    }
+}
+
+#[test]
+fn save_never_runs_ahead_of_a_row_move_or_clipboard_exchange() {
+    assert!(matches!(save_route(false, false, None), SaveRoute::Ready));
+    assert!(matches!(save_route(true, false, None), SaveRoute::Busy));
+    assert!(matches!(save_route(false, true, None), SaveRoute::Busy));
+    assert!(matches!(
+        save_route(true, false, Some(&mut Landing::Stay)),
+        SaveRoute::Queue(_)
+    ));
 }
 
 #[test]

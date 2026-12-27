@@ -254,6 +254,7 @@ fn build_host(
             file_failure: None,
             file_notice: Default::default(),
             file_hold: false,
+            save_retry: None,
             tab_navigation: false,
             dialog: None,
             buttons: Default::default(),
@@ -336,6 +337,7 @@ struct Host {
     file_notice: files::Notices,
     /// An action was refused while file work is pending.
     file_hold: bool,
+    save_retry: Option<gpui::Task<()>>,
     file_lifecycle: pell_views::operations::FileLifecycle,
     #[cfg(target_os = "macos")]
     lights: Option<gpui::Pixels>,

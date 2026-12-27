@@ -519,25 +519,32 @@ impl Host {
             .as_ref()
             .is_some_and(|cell| cell.input.read(cx).armed());
         let editor = scene.editor(&live, p, cx).map(|d| {
-            d.on_mouse_down(MouseButton::Right, cx.listener(context_menu))
-                .when(armed, |d| {
-                    d.capture_any_mouse_down(cx.listener(move |host, event, window, cx| {
-                        if (gesture::intercept(event)
-                            || (cfg!(target_os = "macos")
-                                && event.button == MouseButton::Left
-                                && event.modifiers.control))
-                            && host
-                                .table
-                                .as_ref()
-                                .and_then(|s| s.cell.as_ref())
-                                .is_some_and(|cell| {
-                                    cell.input.read(cx).armed() && !cell.input.read(cx).composing()
-                                })
-                        {
-                            press(host, event, window, cx);
-                        }
-                    }))
-                })
+            // The expanded editor can cover other records. Only the invisible
+            // armed field may forward a context click to the grid hit test.
+            d.when_else(
+                armed,
+                |d| {
+                    d.on_mouse_down(MouseButton::Right, cx.listener(context_menu))
+                        .capture_any_mouse_down(cx.listener(move |host, event, window, cx| {
+                            if (gesture::intercept(event)
+                                || (cfg!(target_os = "macos")
+                                    && event.button == MouseButton::Left
+                                    && event.modifiers.control))
+                                && host
+                                    .table
+                                    .as_ref()
+                                    .and_then(|s| s.cell.as_ref())
+                                    .is_some_and(|cell| {
+                                        cell.input.read(cx).armed()
+                                            && !cell.input.read(cx).composing()
+                                    })
+                            {
+                                press(host, event, window, cx);
+                            }
+                        }))
+                },
+                |d| d.on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation()),
+            )
         });
         let overlay = scene.structure_overlay(&live, (width, height), p, cx);
         let table = table
@@ -614,6 +621,20 @@ impl Host {
             .children(editor)
             .children(reset)
             .capture_key_down(cx.listener(move |host, event, window, cx| {
+                // Never send grid shortcuts to the document while a live
+                // draft is regaining focus after a panel closes.
+                if host.grid_focus.is_focused(window)
+                    && !host.table_blocked()
+                    && let Some(input) = host.table_cell_input()
+                    && !input.read(cx).armed()
+                    && crate::new_note::file_shortcut(event).is_none()
+                {
+                    let focus = input.read(cx).focus().clone();
+                    host.focus_control(&focus, window, cx);
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
                 if !host.structure_key(frame, event, window, cx)
                     && !host.range_key(frame, event, window, cx)
                 {

@@ -427,8 +427,11 @@ impl Host {
     /// Focus the text, or Files while it covers the text.
     pub(super) fn focus_editor(&self, window: &mut Window, cx: &mut Context<Self>) {
         let cover = self.cover_focus(cx);
+        let cell = self
+            .table_cell_input()
+            .map(|input| input.read(cx).focus().clone());
         let focus = if self.table_surface().is_some() {
-            &self.grid_focus
+            cell.as_ref().unwrap_or(&self.grid_focus)
         } else {
             &self.editor.focus
         };

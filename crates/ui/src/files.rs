@@ -555,7 +555,9 @@ impl Host {
 
     /// The explanation retires with the work that caused it.
     pub(super) fn hold_feedback(&self) -> Option<&'static str> {
-        if !self.file_hold {
+        if self.save_retry.is_some() {
+            Some(text::SAVE_BUSY)
+        } else if !self.file_hold {
             None
         } else if self.sessions.opening() {
             Some(text::FILES_BUSY)

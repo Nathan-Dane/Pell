@@ -333,10 +333,6 @@ stay in read-only inspection. A `.tsv` name still gives only a hint.
 Turn off **Row numbers** in **Pin first columns** to narrow the left
 margin. You can still drag rows and insert rows along the edge.
 
-Click a numbered column heading or the sort icon beside a header name
-to sort ascending. Click again for descending, then again for file order.
-Sorting keeps the current filter. Click the header text to edit it.
-
 The first row starts as data under numbered columns. Click a cell or use the arrow
 keys to move. Use the table tools to treat the first row as headings, pin
 columns, change row spacing, sort or filter. These choices leave the file
@@ -364,11 +360,13 @@ Right-click a cell, selection, row number or heading for commands that
 apply there. Copy joins columns with tabs and leaves gaps blank. Paste
 fills a selection with one value or places a grid at its top left. If
 the grid does not fit, nothing changes. Cut, Clear and Paste each take
-one Undo step.
+one Undo step. If Save reports that it is busy during a move or clipboard
+operation, wait for the change to finish and save again.
 
 Click a heading arrow to sort ascending, descending and then in file
 order. Numbered headings also sort when you click the number. Empty
-values stay last. Option+Shift+Up or Down on Mac (Alt+Shift elsewhere)
+values stay last. Click a heading name to select it or double-click to
+edit it. Option+Shift+Up or Down on Mac (Alt+Shift elsewhere)
 sorts the active column. The reset arrow above the row numbers restores
 file order without clearing the filter. Edits keep rows in place. If
 the arrow turns grey, click it to apply the same sort again.
@@ -398,8 +396,9 @@ order or filter changes. Applying a filter again can hide it.
 Use the menu to delete a row or column. Confirm a second time if it
 contains values. Column counts include values in hidden rows. Turn off
 the header to remove its row. The file must keep at least one row and
-one column. Each addition, deletion and committed edit has its own Undo
-step. To edit values longer than 1,024 UTF-8 bytes, use Source.
+one column. Deleting a column used for sorting or filtering clears both
+settings. Undo restores them. Each addition, deletion and committed edit
+has its own Undo step. To edit values longer than 1,024 UTF-8 bytes, use Source.
 
 To move a row, clear sorting and filtering, then drag its row number or
 press Alt+Up or Alt+Down (Option on Mac). A fixed heading stays in place.

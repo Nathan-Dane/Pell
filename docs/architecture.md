@@ -907,10 +907,10 @@ status layout. The trailing header and More use the same editable view
 destination. All actions uses the enabled table tools from Views. Inspection
 can change presentation but cannot move records or save the held file.
 
-Before painting an unindexed active table, Desktop runs the checked Views
-rebuild inline within the 128 KiB editing limit. Sort, filter and row move
-planning stay on workers. A move completion wakes a blocked rebuild even
-after its scene retires. One delayed retry also covers capture reservations
+Desktop rebuilds an unindexed active table within the 128 KiB editing
+limit. Views flags rebuilds that need background order checks. Desktop
+runs those, sort and filter work, and edit planning on workers. A move
+completion wakes a blocked rebuild even after its scene retires. One delayed retry also covers capture reservations
 and slots released in other windows. A failure stops retries for that binding.
 The first active paint consumes any pending selection reveal.
 

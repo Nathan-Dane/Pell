@@ -546,7 +546,10 @@ Use disposable paths and compare exact bytes on success and refusal.
 ## Read and change settings
 
 1. Run [settings operations](../crates/actions/src/settings.rs) off the input
-   thread. Supply an absolute path in an existing folder. `read` calls
+   thread. Use the same absolute path in every process. Reserve the file
+   and its `<name>.lock` sibling in a dedicated local per-user directory
+   with reliable file locks. Network and synced folders are unsupported.
+   `read` calls
    [probe_within](../crates/storage/src/save.rs) with the settings byte limit.
    The probe reads at most one extra byte to detect growth. Only `NotFound`
    selects the missing-file defaults.
@@ -554,16 +557,19 @@ Use disposable paths and compare exact bytes on success and refusal.
    A known choice can still be read when rewriting would lose a comment,
    an unknown key or value, or a newer schema. Both `change` and `reset`
    respect that refusal.
-3. Actions validates the generated text before writing. Storage serializes
-   writes across windows in this process and checks the version before
-   replacing an existing file. Creation refuses
-   to overwrite a file that appeared after the read. Another process can
-   still write between the last check and the rename.
+3. Actions validates the generated text before writing. Creation refuses to
+   overwrite a file that appeared after the read. For a changed replacement,
+   Storage holds the [sibling lock](../crates/storage/src/save/lock.rs)
+   through the final version check and rename. Leave the empty lock file in
+   place. On `Busy` or `Stale`, reread before retrying. External editors can
+   still write between the last check and the rename. Unchanged settings and
+   ordinary document saves skip this lock.
 
 Run the relevant check from the repository root.
 
 - `cargo test --locked -p pell-actions --test settings`
 - `cargo test --locked -p pell-storage --lib bounded_probe`
+- `cargo test --locked -p pell-storage --lib save::lock`
 - `cargo test --locked -p xtask session_and_composition_boundaries`
 
 ## Native presentation

@@ -32,8 +32,6 @@ enum Change {
         insert: bool,
         width: Option<f32>,
         pinned: bool,
-        sort: Option<super::Direction>,
-        filter: Option<String>,
         retired: Option<Projection>,
     },
     Source(Option<Projection>),
@@ -81,8 +79,6 @@ impl Changes {
                 insert: !matches!(edit, TableEdit::DeleteColumn(_)),
                 width: None,
                 pinned: column < pane.requested_pins,
-                sort: None,
-                filter: None,
                 retired: None,
             },
         };
@@ -194,8 +190,6 @@ impl Change {
                 insert,
                 width,
                 pinned,
-                sort,
-                filter,
                 retired,
             } => {
                 let c = *column;
@@ -222,14 +216,17 @@ impl Change {
                 if let Some(saved) = retired.take() {
                     pane.projection = Some(saved);
                 } else if let Some(p) = &mut pane.projection {
-                    let order = std::sync::Arc::make_mut(&mut p.order);
-                    shift(&mut order.sort, c, *insert, sort);
-                    shift(&mut order.filter, c, *insert, filter);
-                    if order.sort.is_none() && order.filter.is_none() {
-                        // Keep the exact projected ranks for the inverse operation.
-                        order.sort = sort.take().map(|v| (c, v));
-                        order.filter = filter.take().map(|v| (c, v));
+                    // Ranks and membership were computed together. Losing
+                    // either key invalidates the entire projected order.
+                    if !*insert
+                        && (p.order.sort.is_some_and(|(key, _)| key == c)
+                            || p.order.filter.as_ref().is_some_and(|(key, _)| *key == c))
+                    {
                         *retired = pane.projection.take();
+                    } else {
+                        let order = std::sync::Arc::make_mut(&mut p.order);
+                        shift(&mut order.sort, c, *insert);
+                        shift(&mut order.filter, c, *insert);
                     }
                 }
                 *insert = !*insert;
@@ -238,14 +235,10 @@ impl Change {
     }
 }
 
-fn shift<T>(key: &mut Option<(usize, T)>, column: usize, insert: bool, saved: &mut Option<T>) {
-    if insert && let Some(value) = saved.take() {
-        *key = Some((column, value));
-    } else if let Some((index, _)) = key {
+fn shift<T>(key: &mut Option<(usize, T)>, column: usize, insert: bool) {
+    if let Some((index, _)) = key {
         if insert && *index >= column {
             *index += 1;
-        } else if !insert && *index == column {
-            *saved = key.take().map(|(_, value)| value);
         } else if !insert && *index > column {
             *index -= 1;
         }

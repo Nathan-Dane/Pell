@@ -1278,6 +1278,41 @@ fn structural_history(window: &mut WindowSessions, redo: bool) {
 }
 
 #[test]
+fn table_edit_deleting_either_order_key_retires_both_until_undo() {
+    let _guard = TABLE_JOB_TEST.lock().expect("exclusive slots");
+    for column in [0, 1] {
+        let mut window = WindowSessions::new(opened().0);
+        let id = window.active_id().expect("tab");
+        let mut grid = presenter(&mut window).table_mut(id).expect("grid");
+        let order = Order {
+            sort: Some((0, Direction::Descending)),
+            filter: Some((1, "2".into())),
+        };
+        let work = grid.start_order(order.clone()).expect("order");
+        grid.accept_order(work.run(|| false).expect("project"))
+            .expect("accept");
+        assert_eq!(grid.display_rows(), 3);
+        structural_edit(
+            &mut window,
+            crate::presentation::TableEdit::DeleteColumn(column),
+        );
+        for redo in [false, true] {
+            let g = presenter(&mut window).table(id).expect("file order");
+            assert_eq!(g.order(), None);
+            assert_eq!(g.display_rows(), 5);
+            assert!((0..5).all(|row| g.file_record(row) == Some(row)));
+            if !redo {
+                structural_history(&mut window, false);
+                let g = presenter(&mut window).table(id).expect("undo");
+                assert_eq!(g.order(), Some(&order));
+                assert_eq!(g.display_rows(), 3);
+                structural_history(&mut window, true);
+            }
+        }
+    }
+}
+
+#[test]
 fn table_edit_column_history_restores_width_pins_and_projected_order() {
     use crate::presentation::TableEdit::*;
     let _guard = TABLE_JOB_TEST.lock().expect("exclusive slots");
@@ -1704,6 +1739,20 @@ fn range_edit_refuses_stale_unsafe_hidden_and_read_only_without_history() {
         .expect("plan");
     assert_eq!(window.deliver_table_move(reply), Err(Rejection::RawControl));
     let clear = data.clear(&spans, || false).expect("clear");
+    let mut grid = presenter(&mut window).table_mut(id).expect("grid");
+    grid.begin_range((2, 1), crate::surface::table::RangeMode::Replace);
+    grid.drag_range((2, 0));
+    grid.end_range(true);
+    assert_eq!(grid.selection_count(), 2);
+    let reply = window
+        .start_table_edit(surface, clear.clone())
+        .expect("edit")
+        .run(|| false)
+        .expect("plan");
+    let mut grid = presenter(&mut window).table_mut(id).expect("grid");
+    assert!(grid.escape_range());
+    assert_eq!(grid.selected, Some((2, 1)));
+    assert_eq!(window.deliver_table_move(reply), Err(Rejection::Stale));
     let reply = window
         .start_table_edit(surface, clear.clone())
         .expect("edit")

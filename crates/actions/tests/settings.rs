@@ -62,9 +62,11 @@ fn missing_file_reads_as_defaults_and_is_created_once() -> io::Result<()> {
     // Reset and default changes need no file.
     assert!(settings::reset(&missing).expect("reset").is_missing());
     assert!(!path.exists());
+    assert_eq!(fs::read_dir(&folder.0)?.count(), 0);
 
     let saved = settings::change(&missing, ALWAYS_ON).expect("create");
     assert!(!saved.is_missing());
+    assert_eq!(fs::read_dir(&folder.0)?.count(), 1);
     assert_eq!(saved.settings(), ALWAYS_ON);
     assert_eq!(fs::read_to_string(&path)?, ALWAYS_ON_TEXT);
     assert_eq!(settings::read(&path).expect("reread").settings(), ALWAYS_ON);
@@ -130,7 +132,11 @@ fn overlapping_changes_publish_exactly_one() -> io::Result<()> {
             .count();
         assert_eq!((saved, stale), (1, 1), "existing {existing}");
         assert_eq!(fs::read_to_string(&path)?, ALWAYS_ON_TEXT);
-        assert_eq!(fs::read_dir(&folder.0)?.count(), 1, "no staged leftovers");
+        assert_eq!(
+            fs::read_dir(&folder.0)?.count(),
+            1 + usize::from(existing),
+            "no staged leftovers"
+        );
     }
     Ok(())
 }
@@ -161,6 +167,7 @@ fn documents_that_cannot_be_rewritten_stay_untouched() -> io::Result<()> {
             );
         }
         assert_eq!(fs::read_to_string(&path)?, text);
+        assert_eq!(fs::read_dir(&folder.0)?.count(), 1);
     }
     Ok(())
 }
@@ -324,5 +331,43 @@ fn linked_and_protected_targets_are_refused_untouched() -> io::Result<()> {
     assert!(settings::change(&read, ALWAYS_ON).is_err());
     assert_eq!(fs::read_to_string(&path)?, "version = 1\n");
     assert_eq!(fs::read_to_string(&real)?, "version = 1\n");
+    Ok(())
+}
+
+#[test]
+fn contention_only_blocks_real_replacements() -> io::Result<()> {
+    let folder = Folder::new()?;
+    let path = folder.file();
+    fs::write(&path, ALWAYS_ON_TEXT)?;
+    let read = settings::read(&path).expect("read");
+    let sibling = folder.0.join("settings.toml.lock");
+    let lock = fs::File::create_new(&sibling)?;
+    lock.try_lock()?;
+    settings::change(&read, ALWAYS_ON).expect("unchanged");
+    assert!(matches!(settings::reset(&read), Err(ChangeError::Busy)));
+    assert_eq!(fs::read_to_string(&path)?, ALWAYS_ON_TEXT);
+    lock.unlock()?;
+    settings::reset(&read).expect("released");
+    assert_eq!(fs::metadata(sibling)?.len(), 0);
+    assert!(matches!(
+        ChangeError::from(io::Error::from(io::ErrorKind::WouldBlock)),
+        ChangeError::Io(_)
+    ));
+    Ok(())
+}
+
+#[test]
+fn foreign_lock_contents_are_preserved() -> io::Result<()> {
+    let folder = Folder::new()?;
+    let path = folder.file();
+    fs::write(&path, ALWAYS_ON_TEXT)?;
+    let read = settings::read(&path).expect("read");
+    let sibling = folder.0.join("settings.toml.lock");
+    fs::write(&sibling, "unrelated")?;
+    assert!(
+        matches!(settings::reset(&read), Err(ChangeError::Io(error)) if error.kind() == io::ErrorKind::Unsupported)
+    );
+    assert_eq!(fs::read_to_string(sibling)?, "unrelated");
+    assert_eq!(fs::read_to_string(path)?, ALWAYS_ON_TEXT);
     Ok(())
 }

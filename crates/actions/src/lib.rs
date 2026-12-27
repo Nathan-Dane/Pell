@@ -4,6 +4,7 @@ mod disposal;
 pub mod draft;
 pub mod files;
 mod resources;
+pub mod settings;
 mod workspace;
 
 pub use workspace::{CloseStep, Workspace};

@@ -22,11 +22,12 @@ Actions also runs opt-in draft capture and restores known drafts through Storage
 | Package group | Responsibility |
 | --- | --- |
 | document | Revisioned content and one undo and redo history |
-| actions, mcp | Session-bound edits, opt-in draft capture and restore, file jobs, folder reads and admission in Actions, an in-process edit grant in MCP |
+| actions, mcp | Session-bound edits, opt-in draft capture and restore, file jobs, folder reads, checked settings changes and admission in Actions, an in-process edit grant in MCP |
 | storage | Bounded inspection, folder listing, reads of listed files, disk versions, checked file publication and draft journals |
 | file-metadata | Platform-specific file metadata checks and Windows folder handles for storage |
-| navigation | Source anchors, grapheme movement and exact literal find |
-| settings, layout | Reserved boundaries for preferences and configurable island layout |
+| navigation | Source anchors, grapheme movement and literal search with exact or case-insensitive matching |
+| settings | Parse and rewrite versioned, sparse TOML preferences and combine contrast choices with system requests |
+| layout | Reserved for configurable island layout |
 | views | Portable pane state, presentation, intent routing, file lifecycle, the folder each window browses and what tools, file types and icons mean |
 | design, ui | Portable tokens and placement rules in design, GPUI composition, controls and icon shapes in the kit |
 | platform | Activation, window geometry and native capabilities |

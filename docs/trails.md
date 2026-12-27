@@ -362,6 +362,9 @@ must still refer to the pane, selection and composition that created it.
    Check [graphemes](../crates/navigation/src/grapheme.rs),
    [line movement](../crates/navigation/src/lines.rs) or
    [UTF-16](../crates/navigation/src/utf16.rs) before changing offsets.
+   [Find](../crates/navigation/src/find.rs) is an exact, cancellable literal
+   search over one snapshot. Views owns query, session and stale-result checks.
+   Check it with `cargo test --locked -p pell-navigation --test find`.
 3. For paste or cut follow the [UI request](../crates/ui/src/editor/clipboard.rs),
    [portable checks](../crates/views/src/presentation/clipboard.rs) and
    [platform bridge](../crates/platform/clipboard/src/lib.rs). A late or

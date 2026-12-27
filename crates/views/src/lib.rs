@@ -19,6 +19,7 @@ pub mod patterns {
         SAVE_LABELS, Sample, State, View,
     };
 }
+pub mod preferences;
 pub mod presentation;
 pub mod source;
 pub mod surface;

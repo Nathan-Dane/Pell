@@ -35,10 +35,14 @@ fn sample_text(session: &Session) -> Result<String, Rejection> {
 
 fn bounded_text(session: &Session, limit: usize) -> Result<String, Rejection> {
     let content = session.document().content();
-    if content.len_bytes() > limit {
+    let len = content.len_bytes();
+    if len > limit {
         return Err(Rejection::InvalidRange);
     }
-    Ok(content.chunks(0..content.len_bytes())?.collect())
+    let chunks = content.chunks(0..len)?;
+    let mut text = String::with_capacity(len);
+    text.extend(chunks);
+    Ok(text)
 }
 
 #[derive(Clone, Copy)]

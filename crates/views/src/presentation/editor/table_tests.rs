@@ -1874,6 +1874,7 @@ fn range_sort_rechecks_retained_projection_across_edits_history_and_heading_chan
     structural_history(&mut window, true);
     let mut grid = presenter(&mut window).table_mut(id).expect("grid");
     assert!(grid.sort_stale());
+    let mut choices = Choices::new(&grid);
     for (direction, first) in [
         (Some(Direction::Ascending), 4),
         (Some(Direction::Descending), 2),

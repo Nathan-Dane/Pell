@@ -1,3 +1,4 @@
+use super::order::{Projection, SortCheck, Stale};
 use super::{Dialect, GridState, IndexKey, TableError, TableIndex, TablePane, index::Offsets};
 use crate::surface::{ContentKey, Display, SurfaceKey};
 use pell_actions::{OpenId, SavedText};
@@ -11,6 +12,16 @@ struct Ready {
     offsets: Arc<Offsets>,
 }
 
+impl Ready {
+    fn index(&self, key: IndexKey) -> TableIndex<'_> {
+        TableIndex {
+            key,
+            bytes: &self.bytes,
+            offsets: self.offsets.clone(),
+        }
+    }
+}
+
 /// The open worker has the pane ticket and bytes before the workspace assigns
 /// an OpenId. Only the live owner can project them into a particular tab.
 pub(crate) struct Table {
@@ -19,6 +30,7 @@ pub(crate) struct Table {
     dialect: Dialect,
     ready: Option<Ready>,
     state: TablePane,
+    changes: super::structure::Changes,
     current: Option<Request>,
     running: Arc<()>,
 }
@@ -36,6 +48,7 @@ impl Table {
             content,
             dialect,
             state: TablePane::default(),
+            changes: Default::default(),
             ready: Some(Ready {
                 bytes,
                 offsets: offsets.into(),
@@ -70,12 +83,7 @@ impl Table {
         if surface.display != Display::Table || surface.content != key.content {
             return None;
         }
-        let ready = ready?;
-        Some(TableIndex {
-            key,
-            bytes: &ready.bytes,
-            offsets: ready.offsets.clone(),
-        })
+        Some(ready?.index(key))
     }
 
     pub(crate) fn grid(&self, surface: SurfaceKey) -> Option<GridState<'_, &TablePane>> {
@@ -197,6 +205,11 @@ impl Table {
         })
     }
 
+    pub(crate) fn dragged(&mut self, previous: IndexKey, from: usize, to: usize) {
+        let current = self.key(previous.open);
+        self.state.remap_drag(previous, current, from, to);
+    }
+
     pub(crate) fn select_moved(&mut self, record: usize, column: usize) {
         self.state.follow_source = false;
         self.state.set_selected(Some((record, column)));
@@ -218,6 +231,8 @@ impl Table {
             self.state.empty_column = None;
             self.state.order_cleared = false;
             if self.dialect != dialect {
+                self.changes = Default::default();
+                self.state.column_widths.clear();
                 self.state.follow_source = false;
                 self.state.cursor = Default::default();
             } else {
@@ -228,8 +243,36 @@ impl Table {
         }
     }
 
+    pub(crate) fn edited_cells(
+        &mut self,
+        snapshot: pell_actions::Snapshot,
+        edit: &pell_format_tabular::TableEdit,
+        cell: (usize, usize),
+    ) {
+        self.changes.advance(&mut self.state, Some((edit, cell)));
+        self.rebuild_after_change(snapshot);
+    }
+
+    pub(crate) fn history(
+        &mut self,
+        snapshot: pell_actions::Snapshot,
+        command: pell_actions::HistoryCommand,
+    ) {
+        self.changes.travel(&mut self.state, command);
+        self.rebuild_after_change(snapshot);
+    }
+
     pub(crate) fn edited(&mut self, snapshot: pell_actions::Snapshot) {
+        if self.content != ContentKey::Session(snapshot) {
+            self.changes.advance(&mut self.state, None);
+            self.rebuild_after_change(snapshot);
+        }
+    }
+
+    fn rebuild_after_change(&mut self, snapshot: pell_actions::Snapshot) {
+        let projection = self.state.projection.take();
         self.invalidate(ContentKey::Session(snapshot), self.dialect);
+        self.state.projection = projection;
     }
 
     pub(crate) fn cancel(&mut self) {
@@ -267,6 +310,11 @@ impl Table {
             token,
             text,
             prefix,
+            sort: self
+                .state
+                .projection
+                .as_ref()
+                .and_then(Projection::sort_check),
             _slot: slot,
         }))
     }
@@ -292,8 +340,22 @@ impl Table {
         }
         self.current = None;
         match reply.result {
-            Ok(ready) => {
+            Ok((ready, stale)) => {
                 ready.offsets.clamp_cursor(&mut self.state.cursor);
+                if self.state.projection.is_some() {
+                    let index = ready.index(reply.key);
+                    self.changes
+                        .reconcile_order(&mut self.state, index.columns());
+                    if let Some(projection) = &mut self.state.projection {
+                        projection.stale = stale;
+                    }
+                    GridState {
+                        surface,
+                        index,
+                        state: &mut self.state,
+                    }
+                    .reconcile_selection();
+                }
                 self.state.reveal = true;
                 self.ready = Some(ready);
             }
@@ -360,13 +422,14 @@ pub struct TableWork {
     token: Arc<AtomicBool>,
     text: SavedText,
     prefix: &'static [u8],
+    sort: Option<SortCheck>,
     _slot: Slot,
 }
 
 pub struct TableReply {
     key: IndexKey,
     token: Arc<AtomicBool>,
-    result: Result<Ready, TableError>,
+    result: Result<(Ready, Stale), TableError>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -384,6 +447,11 @@ impl TableReply {
 }
 
 impl TableWork {
+    /// Sorted rebuilds also compare full decoded keys. Schedule these off input.
+    pub fn requires_background(&self) -> bool {
+        self.sort.is_some()
+    }
+
     pub fn execute(self) -> TableReply {
         let result = self.rebuild();
         TableReply {
@@ -393,7 +461,7 @@ impl TableWork {
         }
     }
 
-    fn rebuild(&self) -> Result<Ready, TableError> {
+    fn rebuild(&self) -> Result<(Ready, Stale), TableError> {
         let canceled = || self.token.load(Ordering::Relaxed);
         let text = self.text.content();
         let mut bytes = Vec::with_capacity(self.prefix.len() + text.len_bytes());
@@ -410,10 +478,15 @@ impl TableWork {
             }
         }
         let offsets = Offsets::build(self.key.dialect, &bytes, canceled)?;
-        Ok(Ready {
+        let ready = Ready {
             bytes: bytes.into(),
             offsets: offsets.into(),
-        })
+        };
+        let stale = match &self.sort {
+            Some(sort) => sort.run(&ready.index(self.key), canceled)?,
+            None => Stale::Current,
+        };
+        Ok((ready, stale))
     }
 }
 

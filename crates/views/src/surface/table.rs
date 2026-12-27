@@ -1,7 +1,13 @@
 //! Portable projection of complete delimited input. All ranges are zero-based.
+pub mod clipboard;
+mod impact;
 mod index;
+pub use impact::Impact;
 mod lifetime;
 mod order;
+mod range;
+pub use range::{RangeMode, Selection, SelectionRect};
+mod structure;
 use super::{ContentKey, Display, SurfaceKey};
 use crate::en;
 pub use index::TableIndex;
@@ -183,7 +189,7 @@ impl Window {
     ) -> Option<impl std::fmt::Display + '_> {
         let cell = self.cell(row, column)?;
         Some(en::table_cell(
-            self.file_record(row)? + 1,
+            self.file_record(row)?,
             self.labels[column - self.columns.start].accessible_name(),
             cell.kind,
         ))
@@ -210,8 +216,13 @@ pub struct TablePane {
     epoch: u64,
     header: bool,
     compact: bool,
+    hide_numbers: bool,
     requested_pins: usize,
+    column_widths: Vec<Option<f32>>,
     cursor: GridCursor,
+    selection_generation: u64,
+    range: Option<range::Multi>,
+    sweep: Option<range::Sweep>,
     reveal: bool,
     // Absolute directed endpoints for this selection, or the baseline
     // while Source is displayed before a rebuild.
@@ -248,6 +259,14 @@ impl<S: Deref<Target = TablePane>> Deref for GridState<'_, S> {
 
 impl TablePane {
     fn set_selected(&mut self, selected: Option<(usize, usize)>) {
+        if self.range.is_some() || self.cursor.selected != selected {
+            self.selection_generation = self
+                .selection_generation
+                .checked_add(1)
+                .expect("selection generation exhausted");
+        }
+        self.range = None;
+        self.sweep = None;
         if self.cursor.selected != selected {
             self.movement = None;
             self.source = None;
@@ -289,6 +308,24 @@ impl<'a, S: Deref<Target = TablePane>> GridState<'a, S> {
         &self.index
     }
 
+    /// Decode an original file cell, independent of display order. Sparse cells are empty.
+    /// Malformed fields have no editable value.
+    pub fn cell_text(&self, record: usize, column: usize) -> Option<String> {
+        if record >= self.index.records() || column >= self.index.columns() {
+            return None;
+        }
+        let mut fields = Vec::new();
+        let (body, at) = self.index.record(record, &mut fields).ok()?;
+        let Some(field) = fields.get(column) else {
+            return Some(String::new());
+        };
+        if field.form == Form::Malformed {
+            return None;
+        }
+        let text = value(body, at, field, self.index.key.dialect).ok()?;
+        String::from_utf8(text.into_owned()).ok()
+    }
+
     pub fn index_key(&self) -> IndexKey {
         self.index.key
     }
@@ -317,8 +354,21 @@ impl<'a, S: Deref<Target = TablePane>> GridState<'a, S> {
         self.state.header
     }
 
+    pub fn selection_generation(&self) -> u64 {
+        self.state.selection_generation
+    }
+
+    pub fn row_numbers(&self) -> bool {
+        !self.state.hide_numbers
+    }
+
     pub fn compact(&self) -> bool {
         self.state.compact
+    }
+
+    /// Manual widths in file column order. Missing entries use automatic sizing.
+    pub fn column_widths(&self) -> &[Option<f32>] {
+        &self.state.column_widths
     }
 
     /// Layout may temporarily show fewer pinned columns in a narrow pane.
@@ -415,6 +465,11 @@ impl<S: DerefMut<Target = TablePane>> GridState<'_, S> {
         self.state.set_selected(selected);
     }
 
+    /// Request a one-shot reveal even when keyboard travel did not change the file.
+    pub fn reveal_selected(&mut self) {
+        self.state.reveal = self.selected.is_some();
+    }
+
     /// Consume a layout change once the pane can show its selection.
     pub fn take_reveal(&mut self) -> bool {
         std::mem::take(&mut self.state.reveal)
@@ -425,17 +480,26 @@ impl<S: DerefMut<Target = TablePane>> GridState<'_, S> {
         self.state.cursor.position = position;
     }
 
+    pub fn toggle_row_numbers(&mut self) {
+        self.state.hide_numbers = !self.state.hide_numbers;
+    }
+
     pub fn set_compact(&mut self, compact: bool) {
         if self.state.compact != compact {
             self.state.compact = compact;
-            self.invalidate_frame();
+            self.invalidate_layout();
         }
+    }
+
+    pub fn set_column_widths(&mut self, mut widths: Vec<Option<f32>>) {
+        widths.truncate(self.index.columns());
+        self.state.column_widths = widths;
     }
 
     pub fn set_requested_pins(&mut self, pins: usize) {
         if self.state.requested_pins != pins {
             self.state.requested_pins = pins;
-            self.invalidate_frame();
+            self.invalidate_layout();
         }
     }
 
@@ -450,7 +514,14 @@ impl<S: DerefMut<Target = TablePane>> GridState<'_, S> {
         }
     }
 
+    // Header changes and accepted projections replace display coordinates.
     fn invalidate_frame(&mut self) {
+        self.state.range = None;
+        self.state.sweep = None;
+        self.invalidate_layout();
+    }
+
+    fn invalidate_layout(&mut self) {
         self.state.pending = None;
         self.state.epoch = self.state.epoch.checked_add(1).expect("settings exhausted");
         self.surface.settings = self

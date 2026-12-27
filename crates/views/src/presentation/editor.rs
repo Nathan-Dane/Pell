@@ -421,6 +421,12 @@ impl Editor {
     pub fn edit(&mut self, target: EditTarget, edit: EditIntent) -> Result<EditOutcome, Rejection> {
         self.check_edit(target, edit)?;
         let outcome = dispatch(&mut self.session.actions, target.snapshot, edit)?;
+        if let EditIntent::History(command) = edit
+            && let Some(table) = &mut self.pane.table
+            && outcome.delta().is_some()
+        {
+            table.history(outcome.snapshot(), command);
+        }
         self.pane
             .observe(&outcome)
             .expect("editor delivers each external edit in order");

@@ -9,13 +9,17 @@ pub const MAX_BYTES: usize = 1024;
 pub struct Target(Arc<()>);
 
 pub fn validate(value: &str, byte_limit: usize) -> Result<(), Rejection> {
-    if value.len() > byte_limit.min(MAX_BYTES) {
+    check_text(value, byte_limit.min(MAX_BYTES), false)
+}
+
+fn check_text(value: &str, byte_limit: usize, cell: bool) -> Result<(), Rejection> {
+    if value.len() > byte_limit {
         return Err(Rejection::TooLarge);
     }
-    if value
-        .chars()
-        .any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
-    {
+    if value.chars().any(|ch| {
+        (ch.is_control() && !(cell && matches!(ch, '\r' | '\n' | '\t')))
+            || matches!(ch, '\u{2028}' | '\u{2029}')
+    }) {
         return Err(Rejection::RawControl);
     }
     Ok(())
@@ -26,6 +30,7 @@ pub struct Field {
     selection: Selection,
     mark: Option<Mark>,
     limit: usize,
+    cell: bool,
     target: Target,
 }
 
@@ -89,12 +94,22 @@ impl Projection {
 impl Field {
     pub fn new(value: &str, byte_limit: usize) -> Result<Self, Rejection> {
         let limit = byte_limit.min(MAX_BYTES);
-        validate(value, limit)?;
+        Self::create(value, limit, false)
+    }
+
+    /// Quoted table fields can contain record separators and tabs.
+    pub fn cell(value: &str) -> Result<Self, Rejection> {
+        Self::create(value, MAX_BYTES, true)
+    }
+
+    fn create(value: &str, limit: usize, cell: bool) -> Result<Self, Rejection> {
+        check_text(value, limit, cell)?;
         Ok(Self {
             value: value.to_owned(),
             selection: selection(value.len(), value.len()),
             mark: None,
             limit,
+            cell,
             target: Target(Arc::new(())),
         })
     }
@@ -190,7 +205,11 @@ impl Field {
             (None, Some(range)) => byte_range(&self.value, range).ok_or(Rejection::InvalidRange)?,
             (None, None) => self.selection.range(),
         };
-        validate(value, self.limit - (self.value.len() - range.len()))?;
+        check_text(
+            value,
+            self.limit - (self.value.len() - range.len()),
+            self.cell,
+        )?;
         Ok(range)
     }
 
@@ -340,4 +359,16 @@ impl Field {
         }
         Ok(range)
     }
+}
+
+#[test]
+fn cell_line_breaks_do_not_change_single_line_fields() {
+    let text = "a\r\nb\tc";
+    assert!(Field::new(text, MAX_BYTES).is_err());
+    let mut field = Field::cell(text).expect("cell");
+    field
+        .replace(&field.target(), None, "\n")
+        .expect("line break");
+    assert_eq!(field.value(), "a\r\nb\tc\n");
+    assert!(field.replace(&field.target(), None, "\0").is_err());
 }

@@ -31,7 +31,11 @@ Confirm the intended test actually ran.
 The window keeps inactive notes alive. Returning to a tab should restore its
 history and viewport without accepting input meant for the previous tab.
 
-1. [Desktop entry](../apps/desktop/src/main.rs) starts document resources
+1. [Local staging](../packaging/stage.py) declares macOS document types,
+   a Windows Open With command and a Linux desktop entry. Check the inventory
+   and quoting with `python3 -B packaging/test_stage.py`, then follow the
+   [native checks](../CONTRIBUTING.md#check-file-delivery).
+   [Desktop entry](../apps/desktop/src/main.rs) starts document resources
    and accepts paths in argument order. For the first path, [file launch](../crates/ui/src/launch.rs)
    reserves the usual Open before platform startup. The
    [empty window](../crates/ui/src/empty/launch.rs) receives its reply.

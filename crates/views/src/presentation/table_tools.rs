@@ -209,6 +209,9 @@ impl Choices {
         column: usize,
         direction: Option<Direction>,
     ) -> Result<OrderWork, TableError> {
+        if self.key != grid.index_key() {
+            return Err(TableError::Stale);
+        }
         if column >= grid.index().columns() {
             return Err(TableError::InvalidColumn);
         }
@@ -408,6 +411,11 @@ mod tests {
             Err(TableError::Stale)
         ));
         assert!(!other.compact());
+        assert!(matches!(
+            choices.cycle_sort(&mut other, 0),
+            Err(TableError::Stale)
+        ));
+        assert!(!other.order_pending());
         assert!(matches!(choices.submit(&mut other), Err(TableError::Stale)));
         Ok(())
     }

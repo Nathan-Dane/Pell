@@ -260,6 +260,7 @@ impl<S: Deref<Target = TablePane>> Deref for GridState<'_, S> {
 impl TablePane {
     fn set_selected(&mut self, selected: Option<(usize, usize)>) {
         if self.range.is_some() || self.cursor.selected != selected {
+            self.movement = None;
             self.selection_generation = self
                 .selection_generation
                 .checked_add(1)
@@ -268,7 +269,6 @@ impl TablePane {
         self.range = None;
         self.sweep = None;
         if self.cursor.selected != selected {
-            self.movement = None;
             self.source = None;
             self.follow_source = false;
             self.cursor.decoded_offset = None;

@@ -445,7 +445,7 @@ mod tests {
             let status = placement.layout.status.expect("visible position");
             assert_eq!(
                 placement.labels,
-                [("Row 1 · Col 1".into(), 72.), ("11 × 3".into(), 72.)]
+                [("Row 0 · Col 1".into(), 72.), ("11 × 3".into(), 72.)]
             );
             assert_eq!(status.show_details, width >= 759.);
             let count = if status.show_details { 2. } else { 1. };

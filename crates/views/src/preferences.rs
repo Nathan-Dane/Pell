@@ -233,3 +233,6 @@ fn contrast_option(value: ContrastChoice) -> (OptionId, &'static str) {
 
 #[cfg(test)]
 mod tests;
+
+mod panel;
+pub use panel::*;

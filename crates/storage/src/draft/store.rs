@@ -96,16 +96,19 @@ impl Store {
 
     /// Start a draft with a durable checkpoint of `text`, including any BOM.
     /// A full store refuses and never makes room by removing another draft.
-    /// `WouldBlock` means another process is starting a draft at this moment.
+    /// `WouldBlock` means another process is starting a draft or taking the
+    /// lease of one at this moment.
     pub fn create(&self, text: &str) -> io::Result<Journal> {
         let mut id = [0; 16];
         getrandom::fill(&mut id).map_err(|error| io::Error::other(error.to_string()))?;
         let id = DraftId(id);
         let folder = self.folder(id);
-        {
-            // Other processes count the same folders. Leaving this block
-            // unlocks the file. A holder only counts and creates, so a busy
-            // lock is refused with `WouldBlock` rather than waited for.
+        let lease = {
+            // Other processes count the same folders, and `recover` shares the
+            // lock while it takes a lease. Leaving this block unlocks the file.
+            // A holder only counts, creates a folder and holds its new lease,
+            // so a busy lock is refused with `WouldBlock` rather than waited
+            // for. Syncs and the checkpoint come after it is released.
             check_folder(&self.root)?;
             let lock = private()
                 .create(true)
@@ -125,16 +128,21 @@ impl Store {
                 return Err(ErrorKind::QuotaExceeded.into());
             }
             create_folder(&folder)?;
-        }
+            // The lease is held before the lock is released, so `recover`
+            // never finds it free while the draft starts.
+            let lease = check_folder(&folder)
+                .and_then(|()| private().create_new(true).open(folder.join(LEASE)))
+                .inspect_err(|_| {
+                    let _ = fs::remove_dir(&folder);
+                })?;
+            #[cfg(test)]
+            tests::probe();
+            // Only an owner that bypassed the lock could hold the lease first.
+            // That owner keeps the draft, so leave it.
+            Lock::try_hold(lease)?
+        };
         // Nothing is reported durable until this returns. A failure removes
         // what it can, holding the lease so nobody recovers a draft as it goes.
-        let lease = check_folder(&folder)
-            .and_then(|()| private().create_new(true).open(folder.join(LEASE)))
-            .inspect_err(|_| {
-                let _ = fs::remove_dir(&folder);
-            })?;
-        // Another owner that took the lease first keeps the draft, so leave it.
-        let lease = Lock::try_hold(lease)?;
         let mut journal = Journal {
             id,
             folder,
@@ -158,14 +166,59 @@ impl Store {
         }
     }
 
-    /// Hold the draft and verify what it contains without changing any file.
-    /// `WouldBlock` means another owner still has it.
+    /// Name the drafts in the store without opening or changing any of them.
+    /// Every name is one `recover` may find, and only `recover` says what it
+    /// holds. It reads at most one entry past the quota, besides the lock, as
+    /// `create` counts. Entries that are not folders named by an identity, such
+    /// as links, count without being listed.
+    pub fn list(&self) -> io::Result<Listing> {
+        check_folder(&self.root)?;
+        let mut listing = Listing {
+            ids: Vec::new(),
+            truncated: false,
+        };
+        let mut entries = 0;
+        for entry in fs::read_dir(&self.root)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name == LOCK {
+                continue;
+            }
+            if entries == self.max_drafts {
+                listing.truncated = true;
+                break;
+            }
+            entries += 1;
+            let Some(id) = name.to_str().and_then(draft_id) else {
+                continue;
+            };
+            // The type describes the entry itself, so a link is never followed.
+            // An entry that vanished since the read was a draft being retired.
+            // Any other failure lists the name, and `recover` reports it.
+            match entry.file_type() {
+                Ok(kind) if !kind.is_dir() => {}
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                _ => listing.ids.push(id),
+            }
+        }
+        Ok(listing)
+    }
+
+    /// Hold the draft and verify what it contains without creating, changing
+    /// or removing any file. `WouldBlock` means another owner still has it,
+    /// or another process is starting a draft at this moment.
+    ///
+    /// `NotFound` means there is no folder or no lease. A finished retirement
+    /// removes the folder, so it is no longer listed. A listed folder that
+    /// keeps returning `NotFound` has lost its lease, after an interrupted
+    /// start or retirement, damage, or a restore that skipped the lease. It
+    /// may still hold journals with text that cannot be verified without a
+    /// lease. Keep it visible as unavailable and never treat it as empty.
+    ///
+    /// Any other error leaves unknown what text the draft holds.
     pub fn recover(&self, id: DraftId) -> io::Result<Recovery> {
         let folder = self.folder(id);
-        check_folder(&folder)?;
-        let lease = private().open(folder.join(LEASE))?;
-        check_file(&lease)?;
-        let lease = Lock::try_hold(lease)?;
+        let lease = self.hold_lease(&folder)?;
         // The lease may have been opened just before its draft was retired.
         check_named(&lease.0, &folder.join(LEASE))?;
 
@@ -209,10 +262,51 @@ impl Store {
         })
     }
 
-    fn folder(&self, id: DraftId) -> PathBuf {
-        self.root
-            .join(format!("{:032x}", u128::from_be_bytes(id.0)))
+    /// Take the lease of a draft another process may be starting. `create`
+    /// holds the root lock from making the folder until it holds the lease,
+    /// so sharing that lock here keeps out of that gap.
+    fn hold_lease(&self, folder: &Path) -> io::Result<Lock> {
+        // `create` makes the lock before any folder and nothing removes it, so
+        // without it no draft is starting. Recovery never creates it.
+        let starting = match options().open(self.root.join(LOCK)) {
+            Ok(lock) => {
+                check_file(&lock)?;
+                Some(Lock::try_share(lock)?)
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        check_folder(folder)?;
+        let lease = private().open(folder.join(LEASE))?;
+        check_file(&lease)?;
+        let lease = Lock::try_hold(lease)?;
+        drop(starting);
+        Ok(lease)
     }
+
+    fn folder(&self, id: DraftId) -> PathBuf {
+        self.root.join(folder_name(id))
+    }
+}
+
+/// What `Store::list` found.
+#[derive(Debug)]
+pub struct Listing {
+    /// In no particular order.
+    pub ids: Vec<DraftId>,
+    /// The store holds more entries than its quota, for example because the
+    /// host lowered it, so some drafts may be missing from `ids`.
+    pub truncated: bool,
+}
+
+fn folder_name(id: DraftId) -> String {
+    format!("{:032x}", u128::from_be_bytes(id.0))
+}
+
+/// Only the exact name `folder_name` gives.
+fn draft_id(name: &str) -> Option<DraftId> {
+    let id = DraftId(u128::from_str_radix(name, 16).ok()?.to_be_bytes());
+    (folder_name(id) == name).then_some(id)
 }
 
 /// A lock on a whole file, held without waiting and released when dropped.
@@ -228,6 +322,12 @@ impl Lock {
         file.try_lock()?;
         Ok(Self(file))
     }
+
+    /// Others may share it too. `WouldBlock` means someone holds it alone.
+    fn try_share(file: File) -> io::Result<Self> {
+        file.try_lock_shared()?;
+        Ok(Self(file))
+    }
 }
 
 impl Drop for Lock {
@@ -239,7 +339,9 @@ impl Drop for Lock {
 
 /// Holds the draft until dropped. The files stay as they were.
 pub struct Recovery {
-    /// An error means no checkpoint could be verified.
+    /// An error means no checkpoint could be verified. With `newer_rejected`
+    /// unset it means the folder holds no journal at all, as an interrupted
+    /// start or retirement can leave.
     pub prefix: Result<Prefix, Stop>,
     /// A later journal exists but is unusable. An interrupted checkpoint leaves
     /// one without losing anything. Damage could have cost later edits.
@@ -451,7 +553,7 @@ impl Journal {
     /// - The newest journal, which recovers to the last durable sequence.
     /// - A folder without journals, whose recovery verifies no text, or one
     ///   without a lease, which cannot be recovered. Both count against the
-    ///   quota until discarded.
+    ///   quota. Nothing here discards either yet.
     ///
     /// The draft is never left with only an older journal. Drafts are never
     /// retired again automatically after an error.

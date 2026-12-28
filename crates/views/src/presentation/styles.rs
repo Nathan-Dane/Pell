@@ -334,10 +334,14 @@ impl Book {
                 builtin: panel.base.as_ref().map(builtin).transpose()?.flatten(),
                 run,
             },
-            Intent::Reset => panel
-                .base
-                .clone()
-                .map_or_else(|| Change::Reset(scope()), Change::Pick),
+            // Deleting a saved style can leave an entire default detached.
+            // Discard is local even then. Only Inherit clears a shared scope.
+            Intent::Reset => Change::Pick(
+                panel
+                    .base
+                    .clone()
+                    .unwrap_or_else(|| Reference::BuiltIn(t.fallback.clone())),
+            ),
             Intent::Inherit => Change::Reset(scope()),
             Intent::Save(s) => Change::SaveAs { name: name(s)? },
             Intent::Duplicate(source, s) => Change::Duplicate {

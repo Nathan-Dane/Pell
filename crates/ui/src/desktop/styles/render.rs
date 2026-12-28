@@ -24,7 +24,7 @@ impl Key {
 pub(super) struct Stop {
     key: Key,
     pub(super) focus: FocusHandle,
-    row: usize,
+    row: Option<usize>,
     motion: kit::Motion,
 }
 
@@ -74,10 +74,22 @@ impl Host {
             return entry;
         }
         let focus = state.focus.clone().expect("panel focus");
-        if let Some(error) = state.error {
-            b.push(div().text_color(rgb(p.danger)).child(error));
-            b.command(l::RETRY, Action::Reload);
-        }
+        let failure = state.error.map(|error| {
+            kit::row()
+                .child(
+                    div()
+                        .id("style-error")
+                        .role(Native::Alert)
+                        .aria_label(error)
+                        .a11y_synthetic_children(|b| {
+                            b.parent_node().set_live(gpui::accesskit::Live::Assertive);
+                        })
+                        .w_full()
+                        .text_color(rgb(p.danger))
+                        .child(error),
+                )
+                .child(b.button(l::RETRY, Kind::Quiet, Action::Reload))
+        });
         if let Some(panel) = state.panel.as_deref() {
             if let Some(ask) = &state.question {
                 b.question(panel, ask);
@@ -106,6 +118,7 @@ impl Host {
             .track_focus(&focus)
             .role(Native::Group)
             .aria_label(l::TITLE)
+            .children(failure)
             .when(state.busy && state.panel.is_some(), |e| {
                 e.child(
                     div()
@@ -141,6 +154,17 @@ impl Host {
             window.focus(&focus, cx);
         }
         let focused = stops.iter().find(|stop| stop.focus.is_focused(window));
+        // The fixed alert reduces the viewport. Keep the current control
+        // visible on arrival without overriding subsequent manual scrolling.
+        if state.error.is_some()
+            && !state
+                .stops
+                .iter()
+                .any(|stop| stop.key == Key::Button(l::RETRY))
+            && let Some(row) = focused.and_then(|stop| stop.row)
+        {
+            state.scroll.scroll_to_item(row);
+        }
         self.tabs
             .styles
             .text
@@ -229,7 +253,9 @@ impl Host {
                 self.tab_navigation = true;
                 window.focus(&stop.focus, cx);
                 s.text.visit(stop.key.text_role());
-                s.scroll.scroll_to_item(stop.row);
+                if let Some(row) = stop.row {
+                    s.scroll.scroll_to_item(row);
+                }
                 window.prevent_default();
                 cx.stop_propagation();
                 cx.notify();
@@ -297,7 +323,7 @@ impl Builder<'_, '_> {
         self.stops.push(Stop {
             key,
             focus: focus.clone(),
-            row: self.rows.len(),
+            row: (!matches!(action, Action::Reload)).then_some(self.rows.len()),
             motion,
         });
         if state.busy
@@ -698,7 +724,7 @@ impl Builder<'_, '_> {
                         self.stops.push(Stop {
                             key: Key::Field,
                             focus: field.read(self.cx).focus().clone(),
-                            row: self.rows.len(),
+                            row: Some(self.rows.len()),
                             motion: Default::default(),
                         });
                         self.push(TextField::element(

@@ -402,3 +402,59 @@ fn formatting_from_footer_remembers_the_last_focused_text_editor() {
     assert_eq!(focus.target(Part::Header), Some(Role::Header));
     assert_eq!(focus.target(Part::Styles), None);
 }
+
+#[test]
+fn detached_discard_is_local_until_explicit_inheritance() {
+    for level in [Level::File, Level::Type, Level::All] {
+        let dir = Scratch::new();
+        let a = dir.file("a.csv", b',');
+        let b = dir.file("b.csv", if level == Level::All { b'\t' } else { b',' });
+        let mut book = dir.open();
+        if level == Level::File {
+            apply(&mut book, &a, pick("grid"));
+            apply(&mut book, &a, Intent::Type);
+        }
+        let style = Preset::Card.style();
+        apply(&mut book, &a, Intent::Edit(Box::new(style.clone()), None));
+        let Some(Reference::Custom(id)) = apply(&mut book, &a, Intent::Save("Mine".into())).base
+        else {
+            panic!("custom")
+        };
+        if level != Level::File {
+            apply(
+                &mut book,
+                &a,
+                if level == Level::Type {
+                    Intent::Type
+                } else {
+                    Intent::All
+                },
+            );
+        }
+        apply(&mut book, &a, Intent::Delete(id));
+        let other = if level == Level::File {
+            Preset::Grid.style()
+        } else {
+            style.clone()
+        };
+        let mut book = dir.open();
+        let discarded = apply(&mut book, &a, Intent::Reset);
+        assert!(discarded.scope == Level::File && !discarded.edited);
+        assert_eq!(discarded.style, Preset::Plain.style());
+        assert_eq!(show(&book, &b).style, other);
+        let restored = apply(&mut book, &a, Intent::Undo);
+        assert!(restored.scope == level && restored.edited && restored.base.is_none());
+        assert_eq!(restored.style, style);
+        apply(&mut book, &a, Intent::Reset);
+        let mut book = dir.open();
+        assert_eq!(show(&book, &a).style, Preset::Plain.style());
+        assert_eq!(show(&book, &b).style, other);
+        let inherited = apply(&mut book, &a, Intent::Inherit);
+        assert_eq!(inherited.style, other);
+        assert!(inherited.scope == show(&book, &b).scope);
+        apply(&mut book, &a, Intent::Inherit);
+        assert!(show(&book, &b).scope == Level::Plain);
+        apply(&mut book, &a, Intent::Undo);
+        assert_eq!(show(&book, &b).style, other);
+    }
+}

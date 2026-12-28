@@ -218,7 +218,11 @@ impl Scale {
             return Cow::Borrowed(value);
         };
         // Totals are displayed with this scale but never vote in the scan.
-        if n.integer.contains(',') && n.separator.is_none() && !self.allow_grouping {
+        if n.integer.contains(',')
+            && n.separator.is_none()
+            && (self.separator == ','
+                || (!self.allow_grouping && n.integer.matches(',').count() == 1))
+        {
             return Cow::Borrowed(value);
         }
         let d = places as usize - 1;

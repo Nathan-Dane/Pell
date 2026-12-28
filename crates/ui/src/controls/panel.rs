@@ -217,7 +217,7 @@ impl Frame {
             self.slide = None;
         } else if self.selected.is_none() {
             self.slide = previous
-                .filter(|r| r.origin.y == bounds.origin.y && r.size.height == bounds.size.height)
+                .filter(|r| r.size.height == bounds.size.height)
                 .map(|from| (now, from));
         } else if self
             .bounds
@@ -400,6 +400,12 @@ fn reversed_motion_starts_at_last_painted_face_and_weight() {
     let scrolled = right.face(b, None, true, false, next).expect("scrolled");
     assert_eq!(scrolled.origin.x, shown.origin.x);
     assert_eq!(scrolled.origin.y, b.origin.y);
+    let mut reversed = Frame::default();
+    let reversed = reversed
+        .face(a, Some(scrolled), true, false, next)
+        .expect("same set");
+    assert_eq!(reversed.origin.x, scrolled.origin.x);
+    assert_eq!(reversed.origin.y, a.origin.y);
     let step = Motion::default().at(now);
     step.roll_at(13, false);
     step.roll_at(14, false);

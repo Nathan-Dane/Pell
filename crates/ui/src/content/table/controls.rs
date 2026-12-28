@@ -134,7 +134,9 @@ impl Scene {
         cx: &mut Context<Host>,
     ) -> Option<Self> {
         let history = history(sessions)?;
-        let grid = grid(sessions)?;
+        let mut grid = grid(sessions)?;
+        // A retired scene cannot lend its open panel to a later mount.
+        grid.set_pinned_preview(false);
         let choices = Choices::new(&grid);
         let input = Self::filter(&choices.contains, window, cx);
         let mut focus = Vec::new();
@@ -369,6 +371,15 @@ impl Host {
             && let Some(materials) = &self.materials
         {
             motion.glass.enable(materials, cx);
+        }
+        if let Some(scan) = live.start_numeric_scan() {
+            let job = cx.background_spawn(async move { scan.run() });
+            cx.spawn(async move |host, cx| {
+                if job.await.is_ok() {
+                    let _ = host.update(cx, |_, cx| cx.notify());
+                }
+            })
+            .detach();
         }
         scene.motion.sort_stale = live.sort_stale();
         let table = scene.renderer.render(

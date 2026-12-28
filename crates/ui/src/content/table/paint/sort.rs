@@ -60,8 +60,15 @@ impl Arrow {
         (if sorted { p.accent } else { p.quiet }, opacity)
     }
 
-    pub(super) fn paint(self, width: f32, height: f32, zoom: f32, p: Palette) -> Div {
-        let (ink, opacity) = self.ink(p);
+    pub(super) fn paint(
+        self,
+        width: f32,
+        height: f32,
+        zoom: f32,
+        p: Palette,
+        header_ink: Option<u32>,
+    ) -> Div {
+        let (ink, opacity) = header_ink.map_or_else(|| self.ink(p), |color| (color, 1.));
         let down = self.direction == Some(Direction::Descending);
         let group = "table-sort-arrow";
         rect(target(width, zoom), 0.0..height)
@@ -78,7 +85,14 @@ impl Arrow {
                     .justify_center()
                     .rounded(px(6. * zoom))
                     .opacity(opacity)
-                    .group_hover(group, |s| s.bg(rgb(p.hover)).opacity(1.))
+                    .group_hover(group, |s| {
+                        s.bg(if header_ink.is_some() {
+                            rgb(ink).opacity(0.12)
+                        } else {
+                            rgb(p.hover)
+                        })
+                        .opacity(1.)
+                    })
                     .when(
                         contrast(p) && self.direction.is_some() && !self.stale,
                         |d| d.border_1().border_color(rgb(ink)),

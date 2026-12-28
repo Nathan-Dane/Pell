@@ -9,8 +9,41 @@ pub(super) fn dark(p: Palette) -> bool {
     p.theme.scheme == ColorScheme::Dark
 }
 
-pub(super) fn text(p: Palette) -> u32 {
-    if dark(p) { 0xe6f0ff } else { 0x12398f }
+// Mirror the underlying contour order at the text baseline. A multi-cell
+// contour cuts its selected cells out of the row wash.
+pub(super) fn overlays(
+    s: Selection<'_>,
+    p: Palette,
+    row: usize,
+    col: usize,
+) -> ([pell_views::table_style::Paint; 3], usize) {
+    use pell_views::table_style::Paint;
+    let mut layers = [Paint { rgb: 0, alpha: 0. }; 3];
+    let mut n = 0;
+    if !s.parting {
+        let mut push = |c: Rgba| {
+            layers[n] = Paint {
+                rgb: u32::from(c) >> 8,
+                alpha: c.a,
+            };
+            n += 1;
+        };
+        let selected = s.ranges.contains(row, col);
+        let same = !s.many() && s.cell.is_some_and(|c| c.row == row);
+        if !(row == 0 && s.header) && s.highlighted(row) && !(s.many() && selected) {
+            push(row_tint(p, same));
+        }
+        if selected {
+            push(fill(p, s.many(), s.focused));
+            if s.many() && s.cell.is_some_and(|c| (c.row, c.column) == (row, col)) {
+                push(wash(p, 0x33, 0x2e));
+            }
+        }
+        if matches!(s.hover, Some(super::Hit::Cell {row:r,column:c}) if (r,c)==(row,col)) {
+            push(hover(p, selected, same));
+        }
+    }
+    (layers, n)
 }
 
 fn wash(p: Palette, light: u32, night: u32) -> Rgba {
@@ -237,7 +270,6 @@ mod tests {
                 top: 0.,
                 scale: 1.,
                 parting: false,
-                hide_rule: false,
                 sortable: true,
                 sort: None,
             };

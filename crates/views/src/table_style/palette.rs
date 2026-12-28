@@ -17,38 +17,37 @@ impl Paint {
         channel(16) | channel(8) | channel(0)
     }
 
-    // Even full bars have margins. Keep both backgrounds on the same
-    // side of the black/white contrast crossover, then use the harder one.
+    // Even full bars have margins. Check both portions after transient
+    // washes and keep the strongest bar for which either polarity works.
     pub(super) fn over_bar(self, background: u32, bar: &mut Paint) -> Self {
-        let base = luminance(background);
-        let dark_ink = base > CROSSOVER;
+        self.readable_bar(background, bar, &[])
+    }
+
+    pub fn readable_bar(self, background: u32, bar: &mut Paint, overlays: &[Paint]) -> Self {
+        let wash = |bg| overlays.iter().fold(bg, |color, layer| layer.over(color));
+        let base = wash(background);
         let alpha = bar.alpha;
         for step in (0..=16).rev() {
             bar.alpha = alpha * step as f32 / 16.;
-            let covered = bar.over(background);
-            let level = luminance(covered);
-            if (level > CROSSOVER) == dark_ink {
-                let harder = if dark_ink {
-                    level.min(base)
-                } else {
-                    level.max(base)
-                };
-                // Near the crossover both black and white can pass on one
-                // portion. Require the chosen polarity across the entire bar.
-                return self.adjust(
-                    |ink| {
-                        let text = luminance(ink.rgb);
-                        if dark_ink {
-                            harder + 0.05 >= 4.5 * (text + 0.05)
+            let covered = wash(bar.over(background));
+            let (a, b) = (luminance(base), luminance(covered));
+            for dark in [a > CROSSOVER, a <= CROSSOVER] {
+                let passes = |ink: Self| {
+                    [(base, a), (covered, b)].into_iter().all(|(bg, level)| {
+                        let text = luminance(ink.over(bg));
+                        if dark {
+                            level + 0.05 >= 4.5 * (text + 0.05)
                         } else {
-                            text + 0.05 >= 4.5 * (harder + 0.05)
+                            text + 0.05 >= 4.5 * (level + 0.05)
                         }
-                    },
-                    dark_ink,
-                );
+                    })
+                };
+                if passes(paint(if dark { 0 } else { 0xffffff }, 1.)) {
+                    return self.adjust(passes, dark);
+                }
             }
         }
-        self.readable(background)
+        self.readable(base)
     }
 
     /// Check again after compositing transient hover or selection overlays.
@@ -233,6 +232,23 @@ impl Theme {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dark_bar_on_middle_gray_keeps_full_strength_with_black_ink() {
+        let theme = Theme {
+            dark: true,
+            contrast: false,
+        };
+        let mut bar = theme.bar();
+        let base = 0x757575;
+        let ink = theme
+            .ink(Ink::Normal, Ground::Deep)
+            .over_bar(base, &mut bar);
+        assert_eq!(bar, theme.bar());
+        for bg in [base, bar.over(base)] {
+            assert!(luminance(bg) + 0.05 >= 4.5 * (luminance(ink.over(bg)) + 0.05));
+        }
+    }
+
     #[test]
     fn pinned_bars_keep_all_inks_readable_inside_and_outside() {
         let layout = Layout {

@@ -33,6 +33,7 @@ pub struct ColumnScan {
     leading_zero: bool,
     non_year: bool,
     decimal_comma: bool,
+    clear_grouping: bool,
     grouped_comma: bool,
     units: Option<(String, String)>,
     mixed_units: bool,
@@ -127,6 +128,7 @@ impl ColumnScan {
         }
         self.decimal_comma |= n.separator == Some(',');
         self.grouped_comma |= n.integer.contains(',');
+        self.clear_grouping |= n.separator == Some('.') || n.integer.matches(',').count() > 1;
         let prefix = n
             .prefix
             .trim_end()
@@ -161,7 +163,7 @@ impl ColumnScan {
             separator: self.separator.unwrap_or('.'),
             most: self.most,
             code,
-            ambiguous: self.decimal_comma && self.grouped_comma,
+            ambiguous: self.grouped_comma && (self.decimal_comma || !self.clear_grouping),
             comparable: !self.mixed_units,
         })
     }
@@ -210,6 +212,10 @@ impl Scale {
         let Some(n) = parse(value) else {
             return Cow::Borrowed(value);
         };
+        // Totals are displayed with this scale but never vote in the scan.
+        if n.integer.contains(',') && n.separator.is_none() && self.separator == ',' {
+            return Cow::Borrowed(value);
+        }
         let d = places as usize - 1;
         let mut digits: Vec<_> = n.integer.bytes().filter(u8::is_ascii_digit).collect();
         let whole = digits.len();

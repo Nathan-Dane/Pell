@@ -45,17 +45,14 @@ impl<S: Deref<Target = TablePane>> GridState<'_, S> {
             let mut count = Impact::default();
             // Sweep non-overlapping rectangles in display order. At a shared
             // boundary remove the ending interval before adding its successor.
-            let mut events = selection
-                .rectangles()
-                .iter()
-                .flat_map(|r| {
-                    [
-                        (r.rows.start, true, r.columns.start, r.columns.end),
-                        (r.rows.end, false, r.columns.start, r.columns.end),
-                    ]
-                })
-                .collect::<Vec<_>>();
-            events.sort_unstable();
+            let mut events = std::collections::BTreeSet::new();
+            for r in selection.rectangles() {
+                if cancelled() {
+                    return None;
+                }
+                events.insert((r.rows.start, true, r.columns.start, r.columns.end));
+                events.insert((r.rows.end, false, r.columns.start, r.columns.end));
+            }
             let mut events = events.into_iter().peekable();
             let mut active = std::collections::BTreeMap::new();
             let mut visit = |record, display: Option<usize>| {
@@ -64,6 +61,9 @@ impl<S: Deref<Target = TablePane>> GridState<'_, S> {
                 }
                 if let Some(r) = display {
                     while let Some((_, add, start, end)) = events.next_if(|e| e.0 <= r) {
+                        if cancelled() {
+                            return None;
+                        }
                         if add {
                             active.insert(start, end);
                         } else {

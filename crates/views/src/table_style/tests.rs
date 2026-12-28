@@ -406,7 +406,9 @@ fn pale_separate_rows_share_the_striped_band_only_in_light_windows() {
 
 #[test]
 fn ambiguous_punctuation_and_unrelated_units_do_not_imply_quantities() {
-    for values in [["1,25", "1,234"], ["1,234", "1,25"]] {
+    let decimal = scan(&["1,25", "2,50"]).expect("decimal comma");
+    assert_eq!(decimal.display("1,234", Places::Two), "1,234");
+    for values in [["1,234", "2,345"], ["1,25", "1,234"], ["1,234", "1,25"]] {
         let scale = scan(&values).expect("numeric alignment");
         for value in values {
             assert_eq!(scale.display(value, Places::Two), value);

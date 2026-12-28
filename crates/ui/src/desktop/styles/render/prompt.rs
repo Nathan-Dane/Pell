@@ -413,7 +413,7 @@ impl Builder<'_, '_> {
         let h = if narrow {
             px(styles::sheet_layout(viewport.height.into(), 1.).0)
         } else {
-            viewport.height - px(28.)
+            viewport.height - px(14.) - super::super::stage::panel_top(self.host.caption)
         };
         let panel_top = viewport.height - h - px(if narrow { 8. } else { 14. });
         let anchor = state.anchor.as_ref().and_then(kit::Motion::bounds);

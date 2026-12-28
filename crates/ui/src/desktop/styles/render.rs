@@ -497,14 +497,7 @@ impl Builder<'_, '_> {
         } else {
             None
         };
-        let face = motion.decorate(
-            face,
-            &focus,
-            self.p,
-            kind == Kind::Selected,
-            previous,
-            self.reduced,
-        );
+        let face = motion.decorate(face, self.p, kind == Kind::Selected, previous, self.reduced);
         let face = face.when(kind == Kind::Selected && self.host.tab_navigation, |e| {
             e.child(crate::surfaces::focus_cue(
                 &focus,

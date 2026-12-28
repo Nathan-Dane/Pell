@@ -156,7 +156,6 @@ struct Frame {
     bounds: Option<Rect>,
     selected: Option<Rect>,
     slide: Option<(Instant, Rect)>,
-    focus: Option<Instant>,
     target: Option<(f32, u32)>,
     transition: Option<(Instant, f32, u32)>,
 }
@@ -242,14 +241,12 @@ impl Motion {
     pub(crate) fn decorate(
         &self,
         face: Stateful<Div>,
-        focus: &FocusHandle,
         p: Palette,
         selected: bool,
         previous: Option<Rect>,
         reduced: bool,
     ) -> Stateful<Div> {
         let state = self.0.clone();
-        let focus = focus.clone();
         face.when(selected && !reduced, |el| el.bg(gpui::transparent_black()))
             .child(
                 canvas(
@@ -304,22 +301,6 @@ impl Motion {
                                         .border_widths(px(1.)),
                                 );
                             }
-                        }
-                        if focus.is_focused(window) && !reduced {
-                            let t = progress(*frame.focus.get_or_insert_with(Instant::now), 440.);
-                            if t < 1. {
-                                window.paint_quad(
-                                    outline(
-                                        bounds.inset(px(4. * (1. - t))),
-                                        rgb(p.focus),
-                                        Default::default(),
-                                    )
-                                    .corner_radii(px(8.)),
-                                );
-                                window.request_animation_frame();
-                            }
-                        } else {
-                            frame.focus = None;
                         }
                         state.set(frame);
                     },

@@ -220,6 +220,29 @@ impl Layout<'_> {
         self
     }
 
+    /// Extend only the paint ranges under an overlay. Keep the scroll limits,
+    /// pins and cell positions calculated for the unobscured viewport.
+    pub fn extend_preview_paint(&mut self, width: f32, height: f32) {
+        if self.is_fitted() {
+            return;
+        }
+        if width > self.view.width {
+            let edges = &self.columns.edges;
+            let end =
+                edges[..edges.len() - 1].partition_point(|&x| self.edge(x, self.scroll.x) < width);
+            self.moving.end = self.moving.end.max(end);
+        }
+        if height > self.view.height {
+            let count =
+                ((height - self.top + self.scroll.offset) / self.row_height).ceil() as usize;
+            self.rows.end = self
+                .scroll
+                .record
+                .saturating_add(count)
+                .min(self.view.records);
+        }
+    }
+
     pub fn scroll(&self) -> Scroll {
         self.scroll
     }

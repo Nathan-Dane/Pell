@@ -113,8 +113,7 @@ impl SettingsPanel {
             .detach();
         cx.on_focus(&reload, window, Self::native_focus).detach();
         let mut panel = Panel::new(state.catalog(style));
-        let size = window.viewport_size();
-        let narrow = Layout::fit(size.width.into(), size.height.into()).narrow();
+        let narrow = Layout::current(window).narrow();
         if narrow {
             panel.set_layout(true, false);
             let offer = panel
@@ -408,43 +407,15 @@ impl SettingsPanel {
         if m.alt || m.control || m.platform {
             return;
         }
-        if let Some((offer, input)) = interaction::navigation(&view, k.key.as_str()) {
-            w.prevent_default();
-            cx.stop_propagation();
-            self.send(&offer, input, w, cx);
+        let Some(action) =
+            interaction::key_action(&view, k.key.as_str(), typing, reverse, e.is_held)
+        else {
             return;
-        }
-        let mut dest = target;
-        let trigger = paint::trigger(&view, target);
-        let input = match k.key.as_str() {
-            "tab" if tab => Input::Travel(if reverse {
-                Travel::Previous
-            } else {
-                Travel::Next
-            }),
-            "escape" => Input::Escape,
-            "up" | "down" if trigger => Input::Activate,
-            "down" => Input::Travel(Travel::Down),
-            "up" if !typing => Input::Travel(Travel::Up),
-            "left" if !typing => Input::Travel(Travel::Left),
-            "right" if !typing => Input::Travel(Travel::Right),
-            "enter" | "space" if !typing => Input::Activate,
-            _ if view.popup.is_some() => {
-                let Some(t) = paint::jump(&view, &k.key) else {
-                    return;
-                };
-                dest = t;
-                Input::Focus
-            }
-            _ => return,
         };
         w.prevent_default();
         cx.stop_propagation();
-        if e.is_held && matches!(input, Input::Activate | Input::Escape) {
-            return;
-        }
-        if let Some(o) = view.offer(dest) {
-            self.send(&o, input, w, cx)
+        if let interaction::KeyAction::Send(offer, input) = action {
+            self.send(&offer, input, w, cx)
         }
     }
 }

@@ -78,6 +78,7 @@ impl Frame<'_> {
             .to_owned();
         let press = offer.clone();
         let trigger = trigger(&self.view, t);
+        let fit = self.fit;
         base.track_focus(&h)
             .role(Role::Button)
             .aria_label(label)
@@ -88,19 +89,33 @@ impl Frame<'_> {
             )
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |ui, _, w, cx| {
+                cx.listener(move |ui, e: &gpui::MouseDownEvent, w, cx| {
                     w.prevent_default();
+                    if fit != Layout::current(w) {
+                        ui.pointer.clear();
+                        return;
+                    }
                     ui.cue = false;
                     if trigger {
+                        if ui.panel.present().popup.is_some() {
+                            return;
+                        }
                         ui.send(&press, Input::Activate, w, cx);
-                        ui.pointer.opening = ui.panel.present().popup == Some(t);
+                        if ui.panel.present().popup == Some(t) {
+                            ui.pointer =
+                                interaction::Pointer::opening(e.position, fit, ui.style.touch);
+                        }
                     } else {
-                        ui.pointer.press = Some(press.clone());
+                        ui.pointer = interaction::Pointer::Press(press.clone());
                     }
                 }),
             )
             .on_click(cx.listener(move |ui, e: &gpui::ClickEvent, w, cx| {
                 cx.stop_propagation();
+                if fit != Layout::current(w) {
+                    ui.pointer.clear();
+                    return;
+                }
                 let original = if matches!(e, gpui::ClickEvent::Mouse(_)) {
                     ui.pointer.click(t)
                 } else if e.is_keyboard() && (!h.is_focused(w) || ui.panel.present().focus != t) {
@@ -441,8 +456,7 @@ impl Frame<'_> {
 
 impl Render for SettingsPanel {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let size = w.viewport_size();
-        let fit = Layout::fit(size.width.into(), size.height.into());
+        let fit = Layout::current(w);
         let folded = self.panel.present().needs_fold(|r| {
             let Control::Choice(opts) = &r.control else {
                 return true;

@@ -166,8 +166,8 @@ impl Frame<'_> {
                     .role(Role::ListBoxOption)
                     .on_mouse_up(
                         MouseButton::Left,
-                        cx.listener(move |ui, _, w, cx| {
-                            if ui.pointer.take_drag() {
+                        cx.listener(move |ui, e: &gpui::MouseUpEvent, w, cx| {
+                            if ui.pointer.take_drag(e.position, Layout::current(w)) {
                                 ui.send(&choice, Input::Activate, w, cx)
                             }
                         }),

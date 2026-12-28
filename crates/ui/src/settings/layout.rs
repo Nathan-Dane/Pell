@@ -12,6 +12,14 @@ pub(super) struct Layout {
 }
 
 impl Layout {
+    pub fn current(window: &Window) -> Self {
+        let size = window.viewport_size();
+        Self::fit(size.width.into(), size.height.into())
+    }
+    pub fn sheet(self, touch: bool) -> bool {
+        touch && self.viewport.0 < 520.
+    }
+
     pub fn fit(width: f32, height: f32) -> Self {
         let (margin, rail, cap) = if width < 600. {
             (8., 0., 404.)
@@ -51,7 +59,7 @@ impl Layout {
         touch: bool,
     ) -> (f32, f32, f32, f32) {
         let (w, h) = self.viewport;
-        let sheet = touch && w < 520.;
+        let sheet = self.sheet(touch);
         let width = if sheet {
             w
         } else {

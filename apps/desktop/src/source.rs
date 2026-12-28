@@ -6,7 +6,7 @@ use pell_views::{
 static FORMATS: &[Builtin] = &[
     Builtin::Plain(&PLAIN_TEXT),
     Builtin::Delimited(&pell_format_csv::DEFAULT),
-    Builtin::Plain(&pell_format_tsv::DEFAULT.format),
+    Builtin::Delimited(&pell_format_tsv::DEFAULT),
 ];
 
 pub fn files() -> Files {
@@ -748,28 +748,68 @@ mod tests {
     }
 
     #[test]
-    fn desktop_registration_keeps_text_and_tsv_in_source() -> io::Result<()> {
+    fn desktop_registration_labels_tables_and_keeps_weak_samples_in_source() -> io::Result<()> {
+        use pell_views::surface::{Display, DisplayReason};
+        type Reason = Option<DisplayReason>;
+        let settled = |reason: Reason| reason.is_none();
+        let weak = |reason: Reason| matches!(reason, Some(DisplayReason::Weak(_)));
+        let ambiguous = |reason: Reason| reason == Some(DisplayReason::Ambiguous);
         let folder = Folder::new("formats")?;
-        for (name, text, expected) in [
-            ("note.TXT", "a,b\nc,d", "Plain text"),
+        let cases: [(_, _, _, _, &dyn Fn(Reason) -> bool); 6] = [
+            (
+                "note.TXT",
+                "a,b\nc,d",
+                "Plain text",
+                Display::Text,
+                &settled,
+            ),
+            (
+                "note.csv",
+                "a,b\nc,d",
+                "CSV table",
+                Display::Table,
+                &settled,
+            ),
             (
                 "note.TsV",
                 "a\tb\nc\td",
-                "Plain text · TSV by extension only",
+                "TSV table",
+                Display::Table,
+                &settled,
             ),
-            ("note.csv.md", "a,b\nc,d", "Unknown file type"),
-        ] {
+            (
+                "note.tsv",
+                "a,b\nc,d",
+                "Plain text · TSV by extension only",
+                Display::Text,
+                &weak,
+            ),
+            (
+                "note.csv",
+                "a;b\n1,5;2,5",
+                "Plain text · CSV by extension only",
+                Display::Text,
+                &ambiguous,
+            ),
+            (
+                "note.csv.md",
+                "a,b\nc,d",
+                "Unknown file type",
+                Display::Text,
+                &settled,
+            ),
+        ];
+        for (name, text, expected, display, reason) in cases {
             let path = folder.0.join(name);
             fs::write(&path, text)?;
             let Some(Opened::Editable(p)) = files().open(path.clone()) else {
-                panic!("expected editable source")
+                panic!("expected editable {name}")
             };
-            assert_eq!(p.file_facts().expect("file")[0].value, expected);
-            assert_eq!(p.source_input().expect("source").text, text);
-            assert_eq!(
-                p.shown().expect("display").offered,
-                &[pell_views::surface::Display::Text]
-            );
+            assert_eq!(p.file_facts().expect("file")[0].value, expected, "{name}");
+            let shown = p.shown().expect("display");
+            assert_eq!(shown.display, display, "{name}");
+            assert!(reason(shown.reason), "{name}: {:?}", shown.reason);
+            assert_eq!(p.draft().expect("draft").text(), text);
             assert_eq!(fs::read(path)?, text.as_bytes());
         }
         Ok(())
@@ -834,8 +874,6 @@ mod tests {
             .iter()
             .filter(|entry| matches!(entry, Builtin::Delimited(_)))
             .flat_map(|entry| entry.format().extensions)
-            // TSV keeps the table icon while registered as a plain hint.
-            .chain(pell_format_tsv::DEFAULT.format.extensions)
             .copied()
             .collect();
         for extension in &extensions {

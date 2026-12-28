@@ -5,12 +5,13 @@ use same_file::Handle;
 #[cfg(target_os = "macos")]
 use std::ffi::CString;
 use std::fmt;
-use std::fs::{self, File, Metadata, OpenOptions};
+use std::fs::{self, File, Metadata, OpenOptions, TryLockError};
 use std::io::{self, BufWriter, ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
 
+mod lock;
 mod standing;
 pub use standing::{Standing, recheck};
 
@@ -137,9 +138,16 @@ impl fmt::Debug for Version {
 /// Read an existing editable note. Like the save operations, run off the input
 /// thread. Concurrent edits can invalidate the result as soon as it is captured.
 pub fn probe(path: &Path) -> io::Result<Version> {
+    probe_within(path, EDITABLE_LIMIT)
+}
+
+/// Like [probe], for a caller with a smaller limit. A file longer than
+/// `max_bytes` is refused as invalid before its contents are read, so at most
+/// `max_bytes + 1` bytes are read. The limit never exceeds [EDITABLE_LIMIT].
+pub fn probe_within(path: &Path, max_bytes: usize) -> io::Result<Version> {
     let dir = parent_path(path)?;
     let parent = Arc::new(directory(dir)?);
-    let captured = capture(path, dir, &parent, None)?;
+    let captured = capture(path, dir, &parent, None, max_bytes.min(EDITABLE_LIMIT))?;
     let text = String::from_utf8(captured.bytes).map_err(|_| ErrorKind::InvalidData)?;
     SaveText::Flat(&text).validate()?;
     Ok(Version {
@@ -166,6 +174,33 @@ pub fn replace(path: &Path, expected: &Version, text: &str) -> io::Result<Versio
     replace_checked(path, expected, SaveText::Flat(text), |_| Ok(()))
 }
 
+/// Like [replace], coordinating changes across settings writers. Only a
+/// changed replacement takes the persistent empty `<name>.lock` sibling.
+/// A busy lock returns [TryLockError::WouldBlock]. Reread before retrying.
+///
+/// The host must reserve the name in a dedicated per-user directory on a
+/// local filesystem supporting file locks. Network and synced folders are
+/// unsupported. Writers bypassing this protocol can still race the rename.
+pub fn replace_settings(
+    path: &Path,
+    expected: &Version,
+    text: &str,
+) -> Result<Version, TryLockError> {
+    replace_with_writer(
+        path,
+        expected,
+        SaveText::Flat(text),
+        Coordination::Settings,
+        write_stage,
+        |_| Ok(()),
+    )
+}
+
+enum Coordination {
+    Process,
+    Settings,
+}
+
 /// Like [replace], with an empty or UTF-8 BOM prefix and frozen document chunks.
 pub fn replace_snapshot(
     path: &Path,
@@ -183,7 +218,15 @@ fn replace_checked(
     text: SaveText<'_>,
     before_publish: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<Version> {
-    replace_with_writer(path, expected, text, write_stage, before_publish)
+    replace_with_writer(
+        path,
+        expected,
+        text,
+        Coordination::Process,
+        write_stage,
+        before_publish,
+    )
+    .map_err(Into::into)
 }
 
 fn write_stage(stage: &mut impl Write, text: SaveText<'_>) -> io::Result<()> {
@@ -201,22 +244,52 @@ fn replace_with_writer<'a>(
     path: &Path,
     expected: &Version,
     text: SaveText<'a>,
+    coordination: Coordination,
     write: impl FnOnce(&mut tempfile::NamedTempFile, SaveText<'a>) -> io::Result<()>,
     before_publish: impl FnOnce(&Path) -> io::Result<()>,
-) -> io::Result<Version> {
-    text.validate()?;
-    let dir = parent_path(path)?;
+) -> Result<Version, TryLockError> {
+    use TryLockError::Error;
+    text.validate().map_err(Error)?;
+    let dir = parent_path(path).map_err(Error)?;
     if path != expected.path.as_path() {
-        return Err(ErrorKind::AlreadyExists.into());
+        return Err(Error(ErrorKind::AlreadyExists.into()));
     }
-    let _save = serialize()?;
+    let _save = serialize().map_err(Error)?;
     let original = Expected::original(expected);
-    let captured = capture(path, dir, &expected.parent, Some(&original))?;
-    drop(captured.bytes);
-    if text.matches(expected.text().as_bytes())? {
+    let captured =
+        capture(path, dir, &expected.parent, Some(&original), EDITABLE_LIMIT).map_err(Error)?;
+    if text.matches(expected.text().as_bytes()).map_err(Error)? {
         return Ok(expected.clone());
     }
 
+    let lock = match coordination {
+        Coordination::Process => None,
+        Coordination::Settings => Some(lock::Sibling::acquire(path, dir, &expected.parent)?),
+    };
+    publish_replacement(
+        path,
+        expected,
+        text,
+        captured,
+        lock.as_ref(),
+        write,
+        before_publish,
+    )
+    .map_err(Error)
+}
+
+fn publish_replacement<'a>(
+    path: &Path,
+    expected: &Version,
+    text: SaveText<'a>,
+    captured: Captured,
+    lock: Option<&lock::Sibling>,
+    write: impl FnOnce(&mut tempfile::NamedTempFile, SaveText<'a>) -> io::Result<()>,
+    before_publish: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<Version> {
+    drop(captured.bytes);
+    let dir = parent_path(path)?;
+    let original = Expected::original(expected);
     let (mut stage, mut cleanup) = stage_in(dir, Arc::clone(&expected.parent))?;
     #[cfg(windows)]
     if pell_file_metadata::metadata(stage.as_file())? != expected.security.as_ref() {
@@ -228,7 +301,10 @@ fn replace_with_writer<'a>(
     preserve_permissions(stage.as_file(), &captured.metadata)?;
     stage.as_file().sync_all()?;
     let version = staged_version(path, dir, text, &cleanup, Some(expected), before_publish)?;
-    capture(path, dir, &expected.parent, Some(&original))?;
+    capture(path, dir, &expected.parent, Some(&original), EDITABLE_LIMIT)?;
+    if let Some(lock) = lock {
+        lock.check(dir, &expected.parent)?;
+    }
     #[cfg(unix)]
     {
         let parent = expected.parent.as_file();
@@ -455,7 +531,7 @@ fn open_regular(path: &Path, write: bool) -> io::Result<File> {
     no_follow_options().write(write).open(path)
 }
 
-fn check_file(file: &File) -> io::Result<Metadata> {
+pub(crate) fn check_file(file: &File) -> io::Result<Metadata> {
     let metadata = file.metadata()?;
     regular(&metadata)?;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -640,6 +716,7 @@ fn capture(
     dir: &Path,
     parent: &Handle,
     expected: Option<&Expected<'_>>,
+    max_bytes: usize,
 ) -> io::Result<Captured> {
     check_parent(dir, parent)?;
     let open = |write| {
@@ -656,7 +733,7 @@ fn capture(
     {
         return Err(ErrorKind::AlreadyExists.into());
     }
-    if before.len > EDITABLE_LIMIT as u64 {
+    if before.len > max_bytes as u64 {
         return Err(if expected.is_some() {
             ErrorKind::AlreadyExists
         } else {
@@ -816,7 +893,13 @@ fn staged_version(
         text,
     };
     before_publish(&stage.path)?;
-    let verified = capture(&stage.path, dir, &stage.parent, Some(&expected))?;
+    let verified = capture(
+        &stage.path,
+        dir,
+        &stage.parent,
+        Some(&expected),
+        EDITABLE_LIMIT,
+    )?;
     // Bind the receipt to the staged file. Reopening the destination after
     // publication could instead bind it to a subsequent writer's file.
     Ok(Version {
@@ -1163,6 +1246,30 @@ mod tests {
     }
 
     #[test]
+    fn bounded_probe_refuses_longer_files_and_clamps_to_the_edit_limit() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().canonicalize()?.join("settings.toml");
+        save_new(&path, &"x".repeat(16))?;
+        assert_eq!(probe_within(&path, 16)?.text(), "x".repeat(16));
+        assert_eq!(
+            probe_within(&path, 15).expect_err("too long").kind(),
+            ErrorKind::InvalidData
+        );
+        let version = probe_within(&path, 16)?;
+        assert_eq!(replace(&path, &version, "y")?.text(), "y");
+
+        let large = dir.path().canonicalize()?.join("large.txt");
+        fs::write(&large, "x".repeat(EDITABLE_LIMIT + 1))?;
+        assert_eq!(
+            probe_within(&large, usize::MAX)
+                .expect_err("clamped")
+                .kind(),
+            ErrorKind::InvalidData
+        );
+        Ok(())
+    }
+
+    #[test]
     fn exact_reopen_including_the_edit_limit() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let limit = "x".repeat(EDITABLE_LIMIT);
@@ -1220,6 +1327,7 @@ mod tests {
             &path,
             &before,
             SaveText::Flat(text),
+            Coordination::Process,
             |stage, text| {
                 let mut writer = ShortWriter {
                     stage,
@@ -1231,7 +1339,8 @@ mod tests {
                 Ok(())
             },
             |_| Ok(()),
-        )?;
+        )
+        .map_err(io::Error::from)?;
         assert_eq!(after.text(), text);
         assert_eq!(fs::read(path)?, text.as_bytes());
         Ok(())
@@ -1282,6 +1391,7 @@ mod tests {
                 &path,
                 &before,
                 text,
+                Coordination::Process,
                 |stage, text| {
                     let mut writer = ShortWriter {
                         stage,
@@ -1296,7 +1406,7 @@ mod tests {
                 |_| panic!("partial write reached publication"),
             )
             .expect_err("stage ran out of space");
-            assert_eq!(error.kind(), ErrorKind::StorageFull);
+            assert_eq!(io::Error::from(error).kind(), ErrorKind::StorageFull);
             check_original()?;
         }
 

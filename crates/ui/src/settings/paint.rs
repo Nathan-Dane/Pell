@@ -12,6 +12,10 @@ struct Frame<'a> {
 
 fn settings_scrim(p: Palette) -> gpui::Hsla {
     let mut scrim = p.theme.decision_scrim();
+    // The decision tint is brighter than dark window paper in green and blue.
+    if p.theme.scheme == crate::ColorScheme::Dark {
+        scrim.rgb = 0;
+    }
     scrim.alpha = 0.30;
     surfaces::color(scrim)
 }
@@ -642,7 +646,15 @@ mod tests {
     fn settings_dim_more_than_a_standard_decision() {
         for scheme in [crate::ColorScheme::Light, crate::ColorScheme::Dark] {
             let p = Palette::for_scheme(scheme);
-            assert!(settings_scrim(p).a > p.theme.decision_scrim().alpha);
+            let window = rgb(p.theme.surface(SurfaceRole::Window).fill.rgb);
+            let decision = window.blend(surfaces::color(p.theme.decision_scrim()).to_rgb());
+            let settings = window.blend(settings_scrim(p).to_rgb());
+            for base in [window, decision] {
+                assert!(
+                    settings.r < base.r && settings.g < base.g && settings.b < base.b,
+                    "{scheme:?} Settings {settings:?} should darken every channel of {base:?}"
+                );
+            }
         }
     }
 }

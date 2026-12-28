@@ -113,6 +113,13 @@ home. Change the file externally, try another setting and verify that the
 external bytes survive. Reload before retrying. Check that Cancel during
 **Reset all** leaves the file alone.
 
+Select text in a narrow window and try all three **Status bar counts** choices.
+Check both rows, the persistent notice and the full counts in **Document
+details**. Set a theme opposite to the system and hover over a tab and its
+entry in the open tabs list. Both hints should follow the saved theme.
+With Table Styles open, try the Settings shortcut. Repeat during the closing
+animation. Settings should open only after Table Styles has finished closing.
+
 With no argument, type into an untitled note. Try Save (Ctrl+S or ⌘S)
 with a new name. Choose Open…, type and save again. Edit
 the file separately on disk and try Save. Compare the versions, cancel

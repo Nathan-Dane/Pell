@@ -12,6 +12,7 @@ use pell_design::appearance::SurfaceRole;
 use pell_design::placement::{
     self, CLEAR, LowerBounds, LowerInput, LowerLayout, StatusInput, StatusLayout,
 };
+use pell_views::preferences::StatusCounts;
 use pell_views::presentation::{StatusMetrics, TextMetrics, table_tools};
 use std::sync::{Arc, LazyLock};
 
@@ -34,6 +35,7 @@ pub(super) enum Metrics {
 
 /// The pane and mode that decide how much room the lower controls have.
 pub(super) struct StatusPane {
+    pub counts: StatusCounts,
     pub layer: surfaces::Layer,
     pub width: f32,
     pub source: bool,
@@ -122,13 +124,14 @@ struct SelectionFit {
 }
 
 impl SelectionFit {
-    fn preferred_width(text: f32) -> f32 {
-        text + SELECTION_GLYPH + 3. * LABEL_GAP
+    fn preferred_width(text: f32, paired: bool) -> f32 {
+        text + SELECTION_GLYPH + if paired { 3. * LABEL_GAP } else { LABEL_GAP }
     }
 
-    fn measure(available: f32, text: f32) -> Self {
-        let glyph = Self::preferred_width(text) <= available;
-        let gap = if !glyph && text + 2. * LABEL_GAP > available {
+    fn measure(available: f32, text: f32, paired: bool) -> Self {
+        let glyph = Self::preferred_width(text, paired) <= available;
+        let gaps = if paired { 2. } else { 0. };
+        let gap = if !glyph && text + gaps * LABEL_GAP > available {
             2.
         } else {
             LABEL_GAP
@@ -136,17 +139,24 @@ impl SelectionFit {
         Self {
             glyph,
             gap,
-            wrap: !glyph && text + 2. * gap > available,
+            wrap: !glyph && text + gaps * gap > available,
         }
     }
 }
 
-pub(super) fn fit_metrics(required: f32, additions: [f32; 2], fits: impl Fn(f32) -> bool) -> usize {
-    if fits(required + additions[0] + additions[1]) {
-        2
-    } else {
-        usize::from(fits(required + additions[0]))
-    }
+pub(super) fn fit_metrics(
+    mut required: f32,
+    additions: impl AsRef<[f32]>,
+    fits: impl Fn(f32) -> bool,
+) -> usize {
+    additions
+        .as_ref()
+        .iter()
+        .take_while(|&&width| {
+            required += width;
+            fits(required)
+        })
+        .count()
 }
 
 /// Measure text wrapped inside a padded row, allowing for device pixel edges.
@@ -429,17 +439,31 @@ fn inspection_lower(client_width: f32, tools_width: f32, notice_width: f32) -> L
     })
 }
 
-fn metric_labels(metrics: TextMetrics) -> [SharedString; 2] {
-    [
-        metrics.word_label().into(),
-        metrics.character_label().into(),
-    ]
+struct MetricLabels {
+    words: SharedString,
+    characters: Option<SharedString>,
 }
 
-fn metric_widths(window: &Window, style: &TextStyle, labels: &[SharedString; 2]) -> [f32; 2] {
-    labels
-        .each_ref()
-        .map(|label| label_width(window, label.clone(), style.to_run(label.len())))
+impl MetricLabels {
+    fn new(metrics: TextMetrics, counts: StatusCounts) -> Option<Self> {
+        if counts == StatusCounts::Hidden {
+            return None;
+        }
+        Some(Self {
+            words: metrics.word_label().into(),
+            characters: (counts == StatusCounts::WordsAndCharacters)
+                .then(|| metrics.character_label().into()),
+        })
+    }
+
+    fn labels(&self) -> impl Iterator<Item = &SharedString> {
+        std::iter::once(&self.words).chain(&self.characters)
+    }
+
+    fn widths(&self, window: &Window, style: &TextStyle) -> impl Iterator<Item = f32> {
+        self.labels()
+            .map(move |label| label_width(window, label.clone(), style.to_run(label.len())))
+    }
 }
 
 /// Feedback joins the persistent notice only while there is something to report.
@@ -455,6 +479,7 @@ pub(super) fn layout(
     attention: bool,
     metrics: Metrics,
     StatusPane {
+        counts,
         layer,
         width,
         source,
@@ -514,10 +539,17 @@ pub(super) fn layout(
     };
     let fits = |row| row <= lane.centered_width_limit;
     let inline = fits(required);
-    let document = text.map(|metrics| metric_labels(metrics.document));
-    let additions = document.as_ref().map_or([0.; 2], |labels| {
-        metric_widths(window, &style, labels).map(|label| label + separator + 2. * LABEL_GAP)
-    });
+    let document = text.and_then(|metrics| MetricLabels::new(metrics.document, counts));
+    let mut widths = [0.; 2];
+    let mut count = 0;
+    for width in document
+        .iter()
+        .flat_map(|labels| labels.widths(window, &style))
+    {
+        widths[count] = width + separator + 2. * LABEL_GAP;
+        count += 1;
+    }
+    let additions = &widths[..count];
     let metric_count = fit_metrics(required, additions, fits);
     // Words come first. Without room for everything, the icon goes.
     let marked =
@@ -567,18 +599,19 @@ pub(super) fn layout(
     let selection = text
         .and_then(|metrics| metrics.selection)
         .filter(|_| source && !sheet_open)
-        .map(metric_labels);
+        .and_then(|metrics| MetricLabels::new(metrics, counts));
+    let paired = selection
+        .as_ref()
+        .is_some_and(|labels| labels.characters.is_some());
     let selection_text_width = selection.as_ref().map(|labels| {
-        metric_widths(window, &style, labels)
-            .into_iter()
-            .sum::<f32>()
-            + separator
+        labels.widths(window, &style).sum::<f32>()
+            + (if paired { separator } else { 0. })
             + 2. * ROW_PAD
     });
     let mut layout = with_tools(
         width,
         document_width,
-        selection_text_width.map(SelectionFit::preferred_width),
+        selection_text_width.map(|text| SelectionFit::preferred_width(text, paired)),
         source,
         sheet_open,
         bar,
@@ -591,7 +624,7 @@ pub(super) fn layout(
         .zip(selection.as_ref().zip(selection_text_width))
         && let Some(row) = status.selection
     {
-        let fit = SelectionFit::measure(row.width, text_width);
+        let fit = SelectionFit::measure(row.width, text_width, paired);
         if fit.wrap {
             let labels_height = wrapped_height(
                 row.width,
@@ -599,7 +632,7 @@ pub(super) fn layout(
                 |height| window.pixel_snap(height),
                 |wrap_width, line_height| {
                     labels
-                        .iter()
+                        .labels()
                         .map(|label| {
                             let run = style.to_run(label.len());
                             label_height_at(window, label.clone(), run, wrap_width, line_height)
@@ -652,7 +685,7 @@ pub(super) fn layout(
         .children(
             document
                 .into_iter()
-                .flatten()
+                .flat_map(|labels| std::iter::once(labels.words).chain(labels.characters))
                 .take(metric_count)
                 .flat_map(|label| [div().text_color(rgb(quiet)).child(label), sep()]),
         )
@@ -676,7 +709,7 @@ pub(super) fn layout(
         .font_features(TABULAR.clone())
         .when_some(
             bounds.selection.zip(selection).zip(selection_fit),
-            |el, ((selection, [words, chars]), fit)| {
+            |el, ((selection, MetricLabels { words, characters }), fit)| {
                 el.child(
                     row(selection, bounds.shell)
                         .id("selection-status")
@@ -701,14 +734,16 @@ pub(super) fn layout(
                                 .text_color(rgb(p.ink))
                                 .child(words),
                         )
-                        .when(!fit.wrap, |row| row.child(sep().flex_none()))
-                        .child(
-                            div()
-                                .max_w_full()
-                                .flex_none()
-                                .text_color(rgb(quiet))
-                                .child(chars),
-                        ),
+                        .when_some(characters, |row, chars| {
+                            row.when(!fit.wrap, |row| row.child(sep().flex_none()))
+                                .child(
+                                    div()
+                                        .max_w_full()
+                                        .flex_none()
+                                        .text_color(rgb(quiet))
+                                        .child(chars),
+                                )
+                        }),
                 )
                 .child(
                     div()
@@ -1137,13 +1172,67 @@ mod tests {
     }
 
     #[test]
+    fn count_choices_limit_both_rows_before_fitting_and_keep_details() {
+        let metrics = StatusMetrics {
+            document: TextMetrics {
+                words: 12,
+                characters: 54,
+            },
+            selection: Some(TextMetrics {
+                words: 1,
+                characters: 3,
+            }),
+        };
+        let details = metrics.details_accessible_label();
+        assert!(details.contains("54 characters"));
+        for (counts, expected) in [
+            (StatusCounts::WordsAndCharacters, 2),
+            (StatusCounts::Words, 1),
+            (StatusCounts::Hidden, 0),
+        ] {
+            for row in [metrics.document, metrics.selection.expect("selection")] {
+                let labels = MetricLabels::new(row, counts);
+                let visible = labels
+                    .iter()
+                    .flat_map(MetricLabels::labels)
+                    .map(|label| &**label)
+                    .collect::<Vec<_>>();
+                assert_eq!(visible.len(), expected);
+                if let Some(first) = visible.first() {
+                    assert_eq!(*first, row.word_label());
+                }
+                if let Some(second) = visible.get(1) {
+                    assert_eq!(*second, row.character_label());
+                }
+                let additions = &[50., 70.][..visible.len()];
+                assert_eq!(fit_metrics(80., additions, |w| w <= 200.), expected);
+                assert_eq!(fit_metrics(80., additions, |w| w <= 130.), expected.min(1));
+                assert_eq!(fit_metrics(80., additions, |w| w <= 80.), 0);
+            }
+            assert_eq!(metrics.details_accessible_label(), details);
+        }
+    }
+
+    #[test]
+    fn words_only_selection_needs_no_separator_or_extra_gaps() {
+        let text = 90.;
+        let preferred = text + SELECTION_GLYPH + LABEL_GAP;
+        assert_eq!(SelectionFit::preferred_width(text, false), preferred);
+        assert!(SelectionFit::measure(preferred, text, false).glyph);
+        assert!(!SelectionFit::measure(text, text, false).wrap);
+        assert!(SelectionFit::measure(text - 1., text, false).wrap);
+    }
+
+    #[test]
     fn constrained_selection_keeps_both_counts_in_the_upper_row() {
         let idle = lower(430., 140., None, true, false);
         let metrics = TextMetrics {
             words: 4096,
             characters: 8192,
         };
-        let [words, chars] = metric_labels(metrics);
+        let labels = MetricLabels::new(metrics, StatusCounts::default()).expect("counts");
+        let words = labels.words;
+        let chars = labels.characters.expect("characters");
         assert_eq!(&*words, "4096 words");
         assert_eq!(&*chars, "8192 characters");
 
@@ -1152,7 +1241,7 @@ mod tests {
         let active = lower(
             430.,
             140.,
-            Some(SelectionFit::preferred_width(maximum_text_width)),
+            Some(SelectionFit::preferred_width(maximum_text_width, true)),
             true,
             false,
         );
@@ -1165,7 +1254,7 @@ mod tests {
         let width = status.selection.expect("selection has an upper row").width;
         assert_eq!(width, 146.);
         assert_eq!(
-            SelectionFit::measure(width, 102.),
+            SelectionFit::measure(width, 102., true),
             SelectionFit {
                 glyph: true,
                 gap: 6.,
@@ -1173,7 +1262,7 @@ mod tests {
             }
         );
         assert_eq!(
-            SelectionFit::measure(width, 134.),
+            SelectionFit::measure(width, 134., true),
             SelectionFit {
                 glyph: false,
                 gap: 6.,
@@ -1181,7 +1270,7 @@ mod tests {
             }
         );
         assert_eq!(
-            SelectionFit::measure(width, 142.),
+            SelectionFit::measure(width, 142., true),
             SelectionFit {
                 glyph: false,
                 gap: 2.,
@@ -1189,7 +1278,7 @@ mod tests {
             }
         );
         assert_eq!(
-            SelectionFit::measure(width, maximum_text_width),
+            SelectionFit::measure(width, maximum_text_width, true),
             SelectionFit {
                 glyph: false,
                 gap: 2.,

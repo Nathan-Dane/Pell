@@ -2039,12 +2039,13 @@ struct TabHint {
 
 impl Render for TabHint {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let text = self
-            .host
-            .upgrade()
-            .and_then(|host| current_hint(&host.read(cx).sessions, self.id));
+        let Some(host) = self.host.upgrade() else {
+            return gpui::div();
+        };
+        let host = host.read(cx);
         // A closed or replaced tab leaves nothing to describe.
-        pointer_hint(super::window_palette(window), text, window, cx)
+        let text = current_hint(&host.sessions, self.id);
+        pointer_hint(host.desktop_palette(window), text, window, cx)
     }
 }
 

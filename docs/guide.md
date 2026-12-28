@@ -14,8 +14,7 @@ Each change takes effect after Pell saves it. If another writer has changed
 the file or is still saving, choose **Reload** and make the change again.
 Pell shows known values from a protected file and leaves it untouched.
 Transparency is available only on macOS. Resetting on other systems preserves
-that choice. **Status bar counts** saves your selection, but the document
-status bar still shows its usual counts.
+that choice.
 
 At startup, Pell reads your saved theme, contrast, transparency, line spacing
 and folder grouping in the background. Until the settings arrive, or if they
@@ -510,9 +509,11 @@ no new step and Undo reverses your previous edit instead.
 A thin bar at the right edge shows your place when the text does not fit the
 height of the window. It cannot be dragged. Scroll or use the keyboard to move.
 
-Document counts sit at the lower right. Selecting text adds the selection's
-own counts above them and leaves the document counts in place. Counts can give
-way to other messages in a narrow window.
+Document counts sit at the lower right. Selecting text adds its counts above
+the document counts. In **Settings** → **Reading** → **Status bar counts**,
+choose **Words and characters** (the default), **Words** or **Hidden** for
+both rows. Counts can give way to messages in a narrow window. Hiding counts
+keeps messages and the **Document details** button available.
 
 Choose that status, or **Document details** in All actions, to see what is
 behind it. The card shows current messages in full, the document and selection

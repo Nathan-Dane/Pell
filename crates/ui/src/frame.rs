@@ -252,6 +252,7 @@ impl Host {
             file_feedback.is_some() || view.status_is_refusal || view.near_limit,
             metrics,
             status::StatusPane {
+                counts: self.settings().status_counts,
                 layer: layer.clone(),
                 width: pane.width(),
                 source: lines.is_none() && table.is_none(),

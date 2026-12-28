@@ -190,6 +190,7 @@ impl Host {
 
     pub(super) fn settings_allowed(&self) -> bool {
         self.files.is_some()
+            && !self.style_open()
             && !self.menu_open()
             && self.tabs.menu.is_none()
             && self.dialog.is_none()

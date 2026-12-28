@@ -27,6 +27,7 @@ pub(super) struct Stage {
     widths: Option<Widths>,
     scroll: Scroll,
     painted: Option<Rc<Painted>>,
+    transition: paint::Transition,
 }
 
 struct Painted {
@@ -73,6 +74,7 @@ impl Stage {
             widths: None,
             scroll: current(live),
             painted: None,
+            transition: paint::Transition::default(),
         }
     }
 
@@ -236,7 +238,7 @@ impl Stage {
             None,
             p,
             &drawing,
-            (&motion.glass.layer, widths),
+            (&motion.glass.layer, widths, self.transition.layers()),
         )
         .ok()?;
         let content = div()
@@ -638,11 +640,8 @@ impl Host {
         cx: &mut Context<Self>,
     ) -> Div {
         let root = div().relative().size_full();
-        let sheet = sheet_progress(
-            window.viewport_size().width,
-            self.style_progress(),
-            cx.reduce_motion() || pell_platform::reduced_motion(),
-        );
+        let reduced = cx.reduce_motion() || pell_platform::reduced_motion();
+        let sheet = sheet_progress(window.viewport_size().width, self.style_progress(), reduced);
         let (Some(scene), Some(mut live)) = (self.table.as_mut(), grid(&mut self.sessions)) else {
             return root;
         };
@@ -657,6 +656,12 @@ impl Host {
             .stage
             .get_or_insert_with(|| Box::new(Stage::new(renderer, &live, top)));
         let root = root.child(guard_taps(stage.touch_in_grid.clone(), bounds));
+        if stage
+            .transition
+            .sample(live.style(), reduced, std::time::Instant::now())
+        {
+            window.request_animation_frame();
+        }
         let Some((content, painted)) = stage.draw(&live, renderer, p, bounds, window, sheet) else {
             return root;
         };

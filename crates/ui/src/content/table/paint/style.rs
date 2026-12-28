@@ -15,6 +15,7 @@ pub(super) fn color(p: Paint) -> Rgba {
 
 pub(super) struct Skin<'a> {
     pub resolved: ts::Resolved,
+    previous: Vec<(ts::Resolved, f32)>,
     pub metrics: &'a Metrics,
     pub fonts: [Font; 5],
     pub view: super::Viewport,
@@ -23,6 +24,9 @@ pub(super) struct Skin<'a> {
     pub unit: f32,
     scale: f32,
     radius: f32,
+    shadow: f32,
+    outline: (Edge, Option<Rule>),
+    total_rule: Option<(usize, Rule)>,
     plain: bool,
     source_total: Option<usize>,
     pinned_fill: bool,
@@ -51,7 +55,11 @@ impl<'a> Skin<'a> {
         Self {
             view: frame.view,
             palette: p,
+            shadow: f32::from(resolved.surface() == Surface::Raised),
+            outline: resolved.outline(),
+            total_rule: resolved.total_rule(),
             resolved,
+            previous: Vec::new(),
             metrics,
             fonts: fonts.clone(),
             theme,
@@ -70,6 +78,51 @@ impl<'a> Skin<'a> {
                 .and_then(|record| grid.display_row(record)),
             plain: *style == ts::Style::default(),
         }
+    }
+
+    pub fn transition(&mut self, layers: &[(ts::Style, f32)]) {
+        if layers.is_empty() {
+            return;
+        }
+        use super::transition::{mix, rule};
+        for (style, t) in layers {
+            let from = style.resolve(self.resolved.layout(), self.theme);
+            self.previous.push((from, *t));
+        }
+        self.shadow = mix(
+            &self.previous,
+            &self.resolved,
+            |s| f32::from(s.surface() == Surface::Raised),
+            |a, b, t| a + (b - a) * t,
+        );
+        self.outline = mix(
+            &self.previous,
+            &self.resolved,
+            |s| {
+                if s.pieces() == self.resolved.pieces() {
+                    s.outline()
+                } else {
+                    (Edge::None, None)
+                }
+            },
+            |(old, a), (new, b), t| (if b.is_some() { new } else { old }, rule(a, b, t)),
+        );
+        self.total_rule = mix(
+            &self.previous,
+            &self.resolved,
+            |s| {
+                if s.pieces() == self.resolved.pieces() {
+                    s.total_rule()
+                } else {
+                    None
+                }
+            },
+            |a, b, t| Some((b.or(a)?.0, rule(a.map(|r| r.1), b.map(|r| r.1), t)?)),
+        );
+        let radius = |s: &ts::Resolved| s.corners().radius(self.view.compact) * self.unit;
+        self.radius = mix(&self.previous, &self.resolved, radius, |a, b, t| {
+            a + (b - a) * t
+        });
     }
 
     pub fn row(&self, index: Option<usize>) -> Row {
@@ -108,30 +161,47 @@ impl<'a> Skin<'a> {
         let mark = scale
             .filter(|_| index.is_some() && index != self.source_total)
             .and_then(|s| s.mark(value));
-        let mut cell = self
-            .resolved
-            .cell(self.row(index), col, scale.is_some(), mark, p.paper)
-            .expect("visible cell");
+        let mut cell = super::transition::mix(
+            &self.previous,
+            &self.resolved,
+            |s| {
+                let mut cell = s
+                    .cell(self.row(index), col, scale.is_some(), mark, p.paper)
+                    .expect("visible cell");
+                // Never restroke an old grid on newly separated pieces.
+                if s.pieces() != self.resolved.pieces() {
+                    cell.below = None;
+                    cell.right = None;
+                }
+                cell
+            },
+            super::transition::blend,
+        );
+
         if self.plain
             && index.is_some_and(|i| selection.highlighted(i) || selection.highlighted(i + 1))
         {
             cell.below = None;
         }
         let (washes, count) = range::overlays(selection, p, index.unwrap_or(0), col);
-        if count > 0 {
+        if count > 0 || !self.previous.is_empty() {
             let layers = &washes[..count];
             let mut base = p.paper;
             for paint in [cell.face, cell.band, cell.accent].into_iter().flatten() {
                 base = paint.over(base);
             }
-            let ink = self.theme.ink(
-                cell.text.ink,
-                if cell.accent.is_some_and(|p| p.alpha == 1.) {
-                    ts::Ground::Solid
-                } else {
-                    self.resolved.ground(cell.role)
-                },
-            );
+            let ink = if !self.previous.is_empty() {
+                cell.ink
+            } else {
+                self.theme.ink(
+                    cell.text.ink,
+                    if cell.accent.is_some_and(|p| p.alpha == 1.) {
+                        ts::Ground::Solid
+                    } else {
+                        self.resolved.ground(cell.role)
+                    },
+                )
+            };
             cell.ink = match &mut cell.decoration {
                 Some(Decoration::Bar { paint, .. }) => ink.readable_bar(base, paint, layers),
                 other => {
@@ -203,9 +273,15 @@ impl Skin<'_> {
             return Vec::new();
         }
         let accent = |row, col| -> Option<Paint> {
-            self.resolved
-                .cell(row, col, false, None, self.palette.paper)?
-                .accent
+            super::transition::mix(
+                &self.previous,
+                &self.resolved,
+                |s| {
+                    s.cell(row, col, false, None, self.palette.paper)
+                        .and_then(|cell| cell.accent)
+                },
+                super::transition::fill,
+            )
         };
         let Some(pin) = accent(Row::Body(0), 0) else {
             return Vec::new();
@@ -253,7 +329,8 @@ impl Art {
         } else {
             Vec::new()
         };
-        let shadows = skin.theme.shadows().map(|(offset, blur, p)| {
+        let shadows = skin.theme.shadows().map(|(offset, blur, mut p)| {
+            p.alpha *= skin.shadow;
             BoxShadow::new(px(0.), px(offset), color(p).into()).blur_radius(px(blur))
         });
         canvas(
@@ -354,7 +431,7 @@ impl Art {
         };
         let rect = bounds(l, t, r, b);
         let bare = header && style.bare_header();
-        if style.surface() == Surface::Raised
+        if skin.shadow > 0.
             && !bare
             && (cells || col == 0 || grid.pins == 0 && col == layout.columns()[1].start)
         {
@@ -475,12 +552,12 @@ impl Art {
         }
         if last
             && grid.total
-            && let Some((start, rule)) = style.total_rule()
+            && let Some((start, rule)) = skin.total_rule
             && col >= start
         {
             line(quads, rule, skin, l, t, r - l, false);
         }
-        let (edge, Some(rule)) = style.outline() else {
+        let (edge, Some(rule)) = skin.outline else {
             return;
         };
         let thickness = rule.thickness(unit, skin.scale);
@@ -646,7 +723,7 @@ mod tests {
             for preset in Preset::ALL {
                 grid.set_style(preset.style());
                 let metrics = Metrics::new(&grid);
-                let skin = Skin::new(
+                let mut skin = Skin::new(
                     &grid,
                     &metrics,
                     &metrics
@@ -727,6 +804,12 @@ mod tests {
                         .flatten()
                         .all(|q| q.bounds.size.width > px(0.) && q.bounds.size.height > px(0.))
                 );
+                if preset == Preset::Heat {
+                    skin.transition(&[(Preset::Grid.style(), 0.25)]);
+                    assert!(skin.outline.1.is_none());
+                    let cell = skin.cell(Some(1), 0, "x", selection);
+                    assert!(cell.below.is_none() && cell.right.is_none());
+                }
             }
         }
 

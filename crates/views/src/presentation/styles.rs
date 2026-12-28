@@ -11,16 +11,13 @@ pub use layers::*;
 #[cfg(test)]
 mod tests;
 
-/// The bottom sheet and grid share one rounded travel distance. The
-/// exposed sheet has eight points of clearance on both sides vertically.
+/// Clip the grid at the moving top of the sheet or the window bottom,
+/// whichever comes first.
 pub fn sheet_layout(height: f32, travel: f32) -> (f32, f32, f32) {
     let sheet = (height * 0.54).round();
     let reserved = sheet + 16.;
-    (
-        sheet,
-        8. - reserved * (1. - travel),
-        (height - reserved * travel).max(1.),
-    )
+    let bottom = 8. - reserved * (1. - travel);
+    (sheet, bottom, (height - bottom - sheet).min(height).max(1.))
 }
 
 fn key(name: &str) -> Key {
@@ -238,6 +235,16 @@ impl Book {
                 Ok((name.into(), decode(value)?))
             }
         }
+    }
+    pub fn selected_page(&self, target: &Target) -> usize {
+        let Choice::Use(Reference::Custom(id)) = self.0.effective(&target.0).choice else {
+            return 0;
+        };
+        self.0
+            .styles(&target.0.family)
+            .position(|(key, _, _)| key == id)
+            .unwrap_or_default()
+            / PAGE
     }
     pub fn style_page(&self, target: &Target, name: &str) -> usize {
         self.0

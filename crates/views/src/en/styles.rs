@@ -145,7 +145,15 @@ pub fn error(error: &pell_actions::styles::Error) -> &'static str {
 pub const EDIT_SUFFIX: &str = ", edited";
 pub const NEW_SHORT: &str = "Save as new";
 
-pub const SAVED: &str = "Saved";
+pub const SEARCH: &str = "Search";
+pub const INSTALLED: &str = if cfg!(target_os = "macos") {
+    "On this Mac"
+} else {
+    "Installed fonts"
+};
+pub fn reload_available(error: &str, question: bool) -> bool {
+    !question && !matches!(error, TAKEN | INVALID)
+}
 pub const SET: &str = "Default set";
 pub const SAVE_STYLE: &str = "Save style";
 pub const SHADE: &str = "Shade";

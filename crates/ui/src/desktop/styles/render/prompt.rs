@@ -17,6 +17,21 @@ impl Builder<'_, '_> {
         });
         TextField::element(field, "style-name", label, self.p, false, self.cx)
             .border_2()
+            .when(label == l::SEARCH, |e| {
+                e.pl(px(30.)).child(
+                    div()
+                        .absolute()
+                        .left(px(7.))
+                        .top_0()
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .text_color(rgb(self.p.quiet))
+                        .child(icon(Icon::Search, IconSize::Small, self.p.quiet))
+                        .when(field.read(self.cx).blank(), |e| e.child(l::SEARCH)),
+                )
+            })
             .focus(|s| s.border_color(rgb(self.p.focus)))
             .into_any_element()
     }
@@ -25,7 +40,7 @@ impl Builder<'_, '_> {
         let state = &self.host.tabs.styles;
         let (heading, answer, action, control) = match q {
             Question::Default => {
-                let mut row = kit::choice(p).h(px(32.));
+                let mut row = kit::choice(p).h(px(32.)).px_0();
                 for (i, name) in [l::files(panel.target.kind()), l::ALL.to_owned()]
                     .into_iter()
                     .enumerate()
@@ -48,10 +63,10 @@ impl Builder<'_, '_> {
                         .min_h_0()
                         .h_full()
                         .gap(px(4.))
-                        .text_color(rgb(if selected { kit::blue(p) } else { p.ink }))
+                        .text_color(rgb(if selected { kit::chosen(p) } else { p.ink }))
                         .child(art::symbol(
                             if i == 0 { Symbol::File } else { Symbol::Tables },
-                            if selected { kit::blue(p) } else { p.ink },
+                            if selected { kit::chosen(p) } else { p.ink },
                             16.,
                         ))
                         .child(name),
@@ -96,6 +111,7 @@ impl Builder<'_, '_> {
                     .child(
                         self.button(l::CANCEL, Kind::Quiet, Action::Cancel)
                             .bg(rgb(kit::secondary(p)))
+                            .map(|e| kit::outlined(e, p))
                             .font_weight(FontWeight::SEMIBOLD)
                             .flex_1(),
                     )
@@ -115,7 +131,11 @@ impl Builder<'_, '_> {
             .gap(px(8.))
             .text_color(rgb(ink))
             .h(px(32.))
-            .child(icon(glyph, IconSize::Small, ink))
+            .child(if label == l::RENAME {
+                art::symbol(Symbol::Naming, ink, 16.).into_any_element()
+            } else {
+                crate::icon::weighted_icon(glyph, IconSize::Small, 400., ink).into_any_element()
+            })
             .child(label)
     }
     fn menu(&mut self, panel: &Panel, i: usize) -> Div {
@@ -225,17 +245,21 @@ impl Builder<'_, '_> {
                         Action::Adjust(Box::new(opt.style.clone()), None, role),
                     )
                     .aria_label(opt.label.clone())
+                    .aria_toggled(toggled(opt.selected))
+                    .when(opt.selected, |e| e.text_color(rgb(kit::chosen(self.p))))
                     .min_h_0()
                     .px_0()
                     .flex_1()
-                    .font_weight(FontWeight([300., 400., 650., 800.][i]))
+                    .font_weight(FontWeight(f32::from(
+                        pell_views::table_style::Weight::ALL[i].value(),
+                    )))
                     .text_size(px(12.))
                     .child(opt.label.clone()),
                 );
             }
             col = col.child(weights);
         }
-        col = col.child(self.field(l::CUSTOM_FONT));
+        col = col.child(self.field(l::SEARCH));
         let query = state
             .field
             .as_ref()
@@ -252,33 +276,29 @@ impl Builder<'_, '_> {
             .max_h(px(192.))
             .flex()
             .flex_col();
-        let mut entries = Vec::new();
-        if let Some(g) = groups.iter().find(|g| g.label == l::FONT && g.role == role) {
-            for o in &g.options {
-                let link = o.label == l::LINK;
-                let font = if link {
-                    None
-                } else {
-                    role.map(|r| styles::resolved(&o.style, r).font)
-                        .or_else(|| o.style.common_font().cloned())
-                };
-                if query.is_empty() || o.label.to_lowercase().contains(&query) {
-                    entries.push((o.label.clone(), font, o.style.clone()));
-                }
+        let entries = styles::font_entries(&panel.style, state.part, role, &state.fonts, &query);
+        let mut heading = false;
+        for (i, entry) in entries.into_iter().enumerate() {
+            let styles::FontEntry {
+                name,
+                family: font,
+                selected,
+                style,
+            } = entry;
+            if !heading && matches!(font, Some(Font::Family(_))) {
+                heading = true;
+                list = list.child(
+                    div()
+                        .flex_none()
+                        .h(px(32.))
+                        .flex()
+                        .items_center()
+                        .pl(px(8.))
+                        .text_color(rgb(self.p.quiet))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(l::INSTALLED),
+                );
             }
-        }
-        for name in state
-            .fonts
-            .iter()
-            .filter(|n| !n.starts_with('.') && n.to_lowercase().contains(&query))
-            .take(80)
-        {
-            let mut style = panel.style.clone();
-            let font = Font::Family(name.clone());
-            styles::font(&mut style, role, font.clone());
-            entries.push((name.clone(), Some(font), style));
-        }
-        for (i, (name, font, style)) in entries.into_iter().enumerate() {
             let sample = font
                 .as_ref()
                 .map(|font| {
@@ -296,12 +316,21 @@ impl Builder<'_, '_> {
                     Action::Adjust(Box::new(style), None, role),
                 )
                 .aria_label(name)
+                .aria_toggled(toggled(selected))
                 .justify_start()
                 .h(px(32.))
+                .min_h_0()
                 .flex_none()
-                .child(sample);
+                .font_weight(FontWeight::NORMAL)
+                .when(selected, |e| {
+                    e.bg(rgb(kit::tab(self.p))).text_color(rgb(self.p.accent))
+                })
+                .child(sample)
+                .when(selected, |e| {
+                    e.child(icon(Icon::Check, IconSize::Small, self.p.accent))
+                });
             if let Some(stop) = self.stops.last_mut() {
-                stop.row = Some(i);
+                stop.row = Some(i + usize::from(heading));
             }
             list = list.child(item);
         }

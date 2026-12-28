@@ -7,12 +7,54 @@ use std::{
 };
 
 #[test]
-fn narrow_sheet_keeps_the_scrollbar_clear_during_travel() {
-    assert_eq!(sheet_layout(660., 1.), (356., 8., 288.));
+fn validation_never_offers_reload_or_adds_a_prompt_stop() {
+    for error in [labels::TAKEN, labels::INVALID] {
+        assert!(!labels::reload_available(error, true));
+        assert!(!labels::reload_available(error, false));
+    }
+    assert!(!labels::reload_available(labels::STALE, true));
+    assert!(labels::reload_available(labels::STALE, false));
+}
+
+#[test]
+fn font_search_only_submits_listed_results_and_marks_current_choices() {
+    let mut style = Preset::Plain.style();
+    let installed = ["Acme".into(), "Acme Serif".into(), ".Hidden".into()];
+    let list = |s: &Style, role, query| font_entries(s, Part::Rows, Some(role), &installed, query);
+    for query in ["", "ac", "Hidden", "missing"] {
+        assert!(submitted_font(&list(&style, Role::Row, query), query).is_none());
+    }
+    for (query, expected) in [
+        ("Acme", Font::Family("Acme".into())),
+        ("me ser", Font::Family("Acme Serif".into())),
+        ("Serif", Font::Serif),
+    ] {
+        let entries = list(&style, Role::Row, query);
+        style = submitted_font(&entries, query).unwrap();
+        assert_eq!(style.row.font, expected);
+        let all = list(&style, Role::Row, "");
+        let selected: Vec<_> = all.iter().filter(|e| e.selected).collect();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].family.as_ref(), Some(&expected));
+    }
+    let linked = list(&style, Role::Number, "");
+    assert_eq!(linked.iter().filter(|e| e.selected).count(), 1);
+    assert!(linked.iter().any(|e| e.selected && e.family.is_none()));
+    let rows = groups(&style, Part::Rows);
+    let weight = rows
+        .iter()
+        .find(|g| g.role == Some(Role::Row) && g.label == labels::WEIGHT.0)
+        .unwrap();
+    assert_eq!(weight.options.iter().filter(|o| o.selected).count(), 1);
+}
+
+#[test]
+fn narrow_grid_ends_at_the_visible_sheet_during_travel() {
+    assert_eq!(sheet_layout(660., 1.), (356., 8., 296.));
     for height in [660., 661., 733.] {
         for travel in [0., 0.25, 0.5, 0.75, 1.] {
             let (sheet, bottom, grid) = sheet_layout(height, travel);
-            assert_eq!(height - bottom - sheet - grid, 8.);
+            assert_eq!(grid, (height - bottom - sheet).min(height));
         }
     }
 }
@@ -585,6 +627,21 @@ fn numbered_duplicates_leave_the_file_and_advance_across_pages() {
         );
     }
     assert_eq!(show(&dir.open(), &target).style, grid.style);
+    let last = book.panel(target.clone(), 1).unwrap().tiles[0]
+        .reference
+        .clone()
+        .unwrap();
+    apply(&mut book, &target, Intent::Pick(last.clone()));
+    let reopened = dir.open();
+    let page = reopened.selected_page(&target);
+    assert_eq!(page, 1);
+    let panel = reopened.panel(target, page).unwrap();
+    assert!(
+        panel
+            .tiles
+            .iter()
+            .any(|tile| tile.selected && tile.reference.as_ref() == Some(&last))
+    );
 }
 
 #[test]

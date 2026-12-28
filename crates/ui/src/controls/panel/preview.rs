@@ -174,7 +174,11 @@ impl Pen<'_> {
         } else {
             q.thickness(0.75, self.window.scale_factor() * self.scale)
         };
-        let [dash, gap] = q.dash().unwrap_or([len, 0.]);
+        let [dash, gap] = if !vertical && q.pattern == Pattern::Dotted {
+            [width, (4. / self.scale - width).max(0.)]
+        } else {
+            q.dash().unwrap_or([len, 0.])
+        };
         let mut at = if q.kind == HeaderLine::Split { 1.5 } else { 0. };
         let end = len - at;
         while at < end {

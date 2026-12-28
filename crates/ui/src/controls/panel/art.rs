@@ -12,6 +12,7 @@ pub(crate) enum Symbol {
     Brush,
     Undo,
     Reset,
+    Naming,
     Minus,
     Plus,
     File,
@@ -48,12 +49,24 @@ pub(crate) fn symbol(which: Symbol, ink: u32, side: f32) -> impl IntoElement {
                 )
             };
             match which {
+                Symbol::Naming => {
+                    for (x, y, a, b) in [
+                        (8.5, 6., 15.5, 6.),
+                        (12., 6., 12., 18.),
+                        (8.5, 18., 15.5, 18.),
+                        (4., 4.5, 4., 19.5),
+                        (20., 4.5, 20., 19.5),
+                    ] {
+                        path.move_to(at(x, y));
+                        path.line_to(at(a, b));
+                    }
+                }
                 Symbol::Minus | Symbol::Plus => {
-                    path.move_to(at(4.5, 12.));
-                    path.line_to(at(19.5, 12.));
+                    path.move_to(at(6.5, 12.));
+                    path.line_to(at(17.5, 12.));
                     if matches!(which, Symbol::Plus) {
-                        path.move_to(at(12., 4.5));
-                        path.line_to(at(12., 19.5));
+                        path.move_to(at(12., 6.5));
+                        path.line_to(at(12., 17.5));
                     }
                 }
                 Symbol::File => {
@@ -120,7 +133,7 @@ pub(crate) fn symbol(which: Symbol, ink: u32, side: f32) -> impl IntoElement {
     .size(px(side))
     .flex_none()
 }
-pub(crate) fn map(part: Part, ink: u32) -> impl IntoElement {
+pub(crate) fn map(part: Part, ink: u32, contrast: bool) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
@@ -131,8 +144,8 @@ pub(crate) fn map(part: Part, ink: u32) -> impl IntoElement {
                     fill(rect(x, y, w, h), rgba((ink << 8) | alpha)).corner_radii(px(r)),
                 )
             };
-            let hot = 210u32;
-            let dim = 58u32;
+            let hot = if contrast { 255u32 } else { 210 };
+            let dim = if contrast { 110u32 } else { 58 };
             match part {
                 Part::Styles => {
                     for i in 0..4 {

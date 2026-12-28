@@ -300,6 +300,78 @@ pub fn toggle(s: &mut Style, role: Role, switch: Toggle) {
         _ => direct(s, role).toggle(switch),
     }
 }
+/// The search field and the list share the same bounded set of valid choices.
+pub struct FontEntry {
+    pub name: String,
+    pub family: Option<Font>,
+    pub style: Style,
+    pub selected: bool,
+}
+pub fn font_entries(
+    s: &Style,
+    part: Part,
+    role: Option<Role>,
+    installed: &[String],
+    query: &str,
+) -> Vec<FontEntry> {
+    let query = query.trim().to_lowercase();
+    let matches = |name: &str| name.to_lowercase().contains(&query);
+    let mut list = Vec::new();
+    if let Some(g) = groups(s, part)
+        .into_iter()
+        .find(|g| g.label == l::FONT && g.role == role)
+    {
+        let inherited = g.follows_parent();
+        for o in g.options.into_iter().filter(|o| matches(&o.label)) {
+            let link = o.label == l::LINK;
+            let family = if link {
+                None
+            } else {
+                role.map(|r| resolved(&o.style, r).font)
+                    .or_else(|| o.style.common_font().cloned())
+            };
+            list.push(FontEntry {
+                name: o.label,
+                family,
+                style: o.style,
+                selected: o.selected && (link || !inherited),
+            });
+        }
+    }
+    for name in installed
+        .iter()
+        .filter(|n| !n.starts_with('.') && matches(n))
+        .take(80)
+    {
+        let mut style = s.clone();
+        let family = Font::Family(name.clone());
+        font(&mut style, role, family.clone());
+        let selected = if role.is_none() {
+            s.common_font() == Some(&family)
+        } else {
+            style == *s
+        };
+        list.push(FontEntry {
+            name: name.clone(),
+            family: Some(family),
+            style,
+            selected,
+        });
+    }
+    list
+}
+pub fn submitted_font(entries: &[FontEntry], query: &str) -> Option<Style> {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return None;
+    }
+    entries
+        .iter()
+        .find(|e| e.name.to_lowercase() == query)
+        .or_else(|| (entries.len() == 1).then(|| &entries[0]))
+        .map(|e| e.style.clone())
+}
+
 pub fn font(s: &mut Style, role: Option<Role>, font: Font) {
     match role {
         None => s.apply(Change::Font(font)),

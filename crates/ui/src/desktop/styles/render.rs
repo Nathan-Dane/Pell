@@ -80,7 +80,9 @@ impl Host {
                         .text_color(rgb(p.danger))
                         .child(error),
                 )
-                .child(b.button(l::RETRY, Kind::Quiet, Action::Reload))
+                .when(l::reload_available(error, state.question.is_some()), |e| {
+                    e.child(b.button(l::RETRY, Kind::Quiet, Action::Reload))
+                })
         });
         let question = state.question.as_ref();
         let bottom = matches!(
@@ -158,6 +160,7 @@ impl Host {
                     div()
                         .absolute()
                         .inset_0()
+                        .rounded(px(16.))
                         .bg(gpui::rgba((kit::ground(p) << 8) | 163))
                         .occlude()
                         .on_any_mouse_down(cx.listener(|host, _, window, cx| {
@@ -223,6 +226,8 @@ impl Host {
         {
             window.focus(&focus, cx);
         }
+        let viewport = window.viewport_size();
+        let shrank = viewport_shrank(state.viewport, viewport);
         let focused = stops.iter().find(|stop| stop.focus.is_focused(window));
         // A new alert shrinks the viewport. Inserting or removing a row
         // above a retained control moves it even when its handle survives.
@@ -230,12 +235,16 @@ impl Host {
             && state.question.is_none()
         {
             let previous = state.stops.iter().find(|old| old.focus == stop.focus);
-            let alert_added = state.error.is_some()
+            let alert_added = state.error.is_some_and(|e| l::reload_available(e, false))
                 && !state
                     .stops
                     .iter()
                     .any(|old| old.key == Key::Button(l::RETRY));
-            if let Some(row) = reveal_row(previous.and_then(|old| old.row), stop.row, alert_added) {
+            if let Some(row) = reveal_row(
+                previous.and_then(|old| old.row),
+                stop.row,
+                alert_added || shrank,
+            ) {
                 state.scroll.scroll_to_item(row);
             }
         }
@@ -250,6 +259,7 @@ impl Host {
             self.tabs.styles.copied = None;
             self.tabs.styles.jump = None;
         }
+        self.tabs.styles.viewport = Some(viewport);
         self.tabs.styles.stops = stops;
         body.into_any_element()
     }
@@ -422,7 +432,7 @@ impl Builder<'_, '_> {
             .unwrap_or_else(|| self.cx.focus_handle().tab_stop(true));
         let motion = old.map(|stop| stop.motion.clone()).unwrap_or_default();
         let tint = match &action {
-            Action::Part(part) if *part == state.part => Some(self.p.hover),
+            Action::Part(part) if *part == state.part => Some(kit::tab(self.p)),
             _ if kind == Kind::Selected => Some(kit::raised(self.p)),
             _ => None,
         };
@@ -571,6 +581,7 @@ impl Builder<'_, '_> {
             )
             .aria_label(l::options(&panel.name))
             .aria_description(label)
+            .mx(px(-2.))
             .min_w_0()
             .px_0()
             .child(name)
@@ -655,7 +666,7 @@ impl Builder<'_, '_> {
                 .text_size(px(12.))
                 .line_height(px(14.))
                 .text_color(rgb(ink))
-                .when(active, |e| e.bg(rgb(p.hover)))
+                .when(active, |e| e.bg(rgb(kit::tab(p))))
                 .when(missing && !active, |e| e.opacity(0.5))
                 .when(
                     panel.edited && styles::changed(&panel.style, &panel.original, part),
@@ -671,7 +682,7 @@ impl Builder<'_, '_> {
                         )
                     },
                 )
-                .child(art::map(part, ink))
+                .child(art::map(part, ink, kit::contrast(p)))
                 .child(label),
             );
         }
@@ -733,7 +744,7 @@ impl Builder<'_, '_> {
                         .font_weight(FontWeight::NORMAL)
                         .when(tile.selected, |e| {
                             e.bg(rgb(kit::raised(self.p)))
-                                .text_color(rgb(self.p.accent))
+                                .text_color(rgb(kit::chosen(self.p)))
                         })
                         .w_full()
                         .min_w_0()
@@ -744,7 +755,7 @@ impl Builder<'_, '_> {
                             div()
                                 .rounded(px(6.))
                                 .bg(rgb(if kit::dark(self.p) {
-                                    0x303a49
+                                    0x232a35
                                 } else {
                                     0xe6ebf3
                                 }))
@@ -833,6 +844,13 @@ impl Builder<'_, '_> {
                     .flex()
                     .flex_col()
                     .bg(rgb(ground))
+                    .when(kit::contrast(self.p), |e| {
+                        e.border_color(rgb(kit::edge(self.p)))
+                            .border_l_1()
+                            .border_r_1()
+                            .when(first, |e| e.border_t_1())
+                            .when(last, |e| e.border_b_1())
+                    })
                     .px(px(4.))
                     .pt(px(if first { 4. } else { 2. }))
                     .when(first, |e| e.rounded_tl(px(12.)).rounded_tr(px(12.)))
@@ -873,6 +891,7 @@ impl Builder<'_, '_> {
                 .px_0()
                 .h(px(32.))
                 .bg(rgb(kit::secondary(p)))
+                .map(|e| kit::outlined(e, p))
                 .font_weight(FontWeight::SEMIBOLD)
         };
         if own {
@@ -883,13 +902,7 @@ impl Builder<'_, '_> {
         }
         row = row
             .child(secondary(self.button(
-                if self.host.tabs.styles.feedback == Some(l::SAVED) {
-                    l::SAVED
-                } else if own || narrow {
-                    l::NEW_SHORT
-                } else {
-                    l::NEW
-                },
+                if own || narrow { l::NEW_SHORT } else { l::NEW },
                 if edited { Kind::Quiet } else { Kind::Disabled },
                 Action::Ask(Question::Name, l::MY_STYLE.into()),
             )))
@@ -939,13 +952,39 @@ fn toggled(value: bool) -> Toggled {
     if value { Toggled::True } else { Toggled::False }
 }
 
+fn viewport_shrank(
+    old: Option<gpui::Size<gpui::Pixels>>,
+    current: gpui::Size<gpui::Pixels>,
+) -> bool {
+    old.is_some_and(|old| current.height < old.height || current.width < old.width)
+}
+
 fn reveal_row(previous: Option<usize>, current: Option<usize>, alert_added: bool) -> Option<usize> {
     current.filter(|row| alert_added || previous.is_some_and(|old| old != *row))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::reveal_row;
+    use super::{reveal_row, viewport_shrank};
+    use gpui::{px, size};
+
+    #[test]
+    fn unchanged_row_is_revealed_only_on_shrink() {
+        let large = size(px(740.), px(800.));
+        let short = size(px(740.), px(660.));
+        let small = size(px(430.), px(660.));
+        for (old, new, expected) in [
+            (large, short, Some(8)),
+            (short, small, Some(8)),
+            (small, small, None),
+            (small, large, None),
+        ] {
+            assert_eq!(
+                reveal_row(Some(8), Some(8), viewport_shrank(Some(old), new)),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn retained_focus_reveals_once_on_insert_removal_or_alert() {

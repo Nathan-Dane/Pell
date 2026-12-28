@@ -50,6 +50,7 @@ pub(super) struct State {
     last_edit: Option<Part>,
     part: Part,
     page: usize,
+    viewport: Option<gpui::Size<gpui::Pixels>>,
     preview: bool,
     question: Option<Question>,
     field: Option<Entity<TextField>>,
@@ -171,6 +172,7 @@ impl Host {
         state.owner = None;
         state.panel = None;
         state.page = 0;
+        state.viewport = None;
         state.closing = false;
         state.started = None;
         state.progress = 0.;
@@ -206,6 +208,9 @@ impl Host {
         if let Some(book) = &state.book
             && state.panel.is_none()
         {
+            if state.initial && state.part == Part::Styles {
+                state.page = book.selected_page(&target);
+            }
             match book.panel(target, state.page) {
                 Ok(panel) => state.panel = Some(Arc::new(panel)),
                 Err(_) => state.error = Some(l::FAIL),
@@ -312,11 +317,11 @@ impl Host {
         let session = state.session;
         let owner = state.owner.clone();
         let target = panel.target.clone();
-        let feedback = match &intent {
-            Intent::Type | Intent::All => Some(l::SET),
-            Intent::Save(_) | Intent::Update | Intent::Rename(..) => Some(l::SAVED),
-            _ => None,
-        };
+        let feedback = matches!(intent, Intent::Type | Intent::All).then_some(l::SET);
+        let saved = matches!(
+            intent,
+            Intent::Save(_) | Intent::Update | Intent::Rename(..)
+        );
         state.feedback = None;
         let task = cx.background_spawn(async move {
             // Search the whole library on the publication worker, including
@@ -352,13 +357,28 @@ impl Host {
                 match result {
                     Ok(()) => {
                         state.panel = None;
+                        if current
+                            && saved
+                            && let Some((_, target)) = &owner
+                        {
+                            state.page = state
+                                .book
+                                .as_ref()
+                                .expect("returned library")
+                                .selected_page(target);
+                        }
                         if current && state.epoch == epoch && !state.closing {
                             let inside =
                                 state.stops.iter().any(|stop| stop.focus.is_focused(window))
                                     || state.focus.as_ref().is_some_and(|f| f.is_focused(window));
                             state.feedback = feedback;
                             if state.question.is_some() {
-                                if live && inside && feedback.is_none() && duplicate.is_none() {
+                                if live
+                                    && inside
+                                    && !saved
+                                    && feedback.is_none()
+                                    && duplicate.is_none()
+                                {
                                     state.restore = state.opener.take();
                                 }
                                 state.dismiss(window, cx);
@@ -367,7 +387,7 @@ impl Host {
                                 }
                             }
                             if live && inside {
-                                state.done_focus = feedback.is_some();
+                                state.done_focus = saved || feedback.is_some();
                                 if let Some((name, page)) = duplicate {
                                     state.page = page;
                                     state.copied = Some(name);
@@ -430,6 +450,17 @@ impl Host {
                     Event::Submit(_) => return,
                     Event::Escape => Action::Cancel,
                     Event::Change(_) => {
+                        if matches!(host.tabs.styles.question, Some(Question::Family(_))) {
+                            host.tabs.styles.popup_scroll = ScrollHandle::default();
+                        }
+                        if host
+                            .tabs
+                            .styles
+                            .error
+                            .is_some_and(|e| matches!(e, l::TAKEN | l::INVALID))
+                        {
+                            host.tabs.styles.error = None;
+                        }
                         // A queued native edit may arrive between submission
                         // and the first paint of the read-only projection.
                         if host.tabs.styles.busy
@@ -562,6 +593,8 @@ impl Host {
             Action::Open => {
                 state.epoch += 1;
                 state.open = true;
+                state.part = Part::Styles;
+                state.panel = None;
                 state.initial = true;
                 state.started = Some(Instant::now());
                 state.preview = false;
@@ -576,6 +609,9 @@ impl Host {
                 }
             }
             Action::Cancel => {
+                if matches!(state.error, Some(l::TAKEN | l::INVALID)) {
+                    state.error = None;
+                }
                 state.restore = state.opener.take();
                 state.dismiss(window, cx);
                 state.focus_panel(window, cx);
@@ -594,6 +630,9 @@ impl Host {
             Action::Part(part) => {
                 state.scroll = ScrollHandle::default();
                 state.part = part;
+                if part == Part::Styles {
+                    state.panel = None;
+                }
                 if part != Part::Styles {
                     state.last_edit = Some(part);
                 }
@@ -634,9 +673,21 @@ impl Host {
                     Some(Question::Rename(id)) => Intent::Rename(id, value),
                     Some(Question::Family(role)) => {
                         let Some(panel) = &state.panel else { return };
-                        let mut style = panel.style.clone();
-                        styles::font(&mut style, role, Font::Family(value));
-                        Intent::Edit(Box::new(style), None)
+                        let entries = styles::font_entries(
+                            &panel.style,
+                            state.part,
+                            role,
+                            &state.fonts,
+                            &value,
+                        );
+                        let Some(style) = styles::submitted_font(&entries, &value) else {
+                            return;
+                        };
+                        return self.style_action(
+                            Action::Adjust(Box::new(style), None, role),
+                            window,
+                            cx,
+                        );
                     }
                     _ => return,
                 };

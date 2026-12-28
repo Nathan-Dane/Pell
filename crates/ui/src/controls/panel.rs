@@ -11,7 +11,17 @@ pub(crate) mod art;
 pub(crate) mod preview;
 
 pub(crate) fn surface(p: Palette) -> Div {
-    surfaces::paint(div(), surfaces::recipe(p, SurfaceRole::Popup))
+    let mut recipe = surfaces::recipe(p, SurfaceRole::Popup);
+    if contrast(p) {
+        recipe.border = Some(pell_design::appearance::Stroke {
+            color: pell_design::appearance::Color {
+                rgb: edge(p),
+                alpha: 1.,
+            },
+            width: 1.,
+        });
+    }
+    surfaces::paint(div(), recipe)
         .flex()
         .flex_col()
         .gap(px(8.))
@@ -32,6 +42,36 @@ pub(crate) fn row() -> Div {
 }
 pub(crate) fn dark(p: Palette) -> bool {
     p.theme.scheme == pell_design::appearance::ColorScheme::Dark
+}
+pub(crate) fn contrast(p: Palette) -> bool {
+    p.theme.borders == pell_design::appearance::BorderPolicy::HighContrast
+}
+pub(crate) fn edge(p: Palette) -> u32 {
+    if dark(p) { 0xa2b4cf } else { 0x79869b }
+}
+pub(crate) fn outlined(e: Stateful<Div>, p: Palette) -> Stateful<Div> {
+    e.when(contrast(p), |e| {
+        e.shadow(vec![
+            gpui::BoxShadow::new(px(0.), px(0.), rgb(edge(p)).into())
+                .spread_radius(px(1.))
+                .inset(),
+        ])
+    })
+}
+pub(crate) fn tab(p: Palette) -> u32 {
+    if dark(p) { 0x415272 } else { p.hover }
+}
+pub(crate) fn chosen(p: Palette) -> u32 {
+    if dark(p) { 0xf2f5fc } else { blue(p) }
+}
+pub(crate) fn picture_ink(p: Palette) -> u32 {
+    if contrast(p) {
+        p.ink
+    } else if dark(p) {
+        0xc3cde0
+    } else {
+        0x4d5261
+    }
 }
 pub(crate) fn raised(p: Palette) -> u32 {
     if dark(p) { 0x5b6d88 } else { 0xffffff }
@@ -57,7 +97,7 @@ pub(crate) fn choice(p: Palette) -> Div {
         .p(px(2.))
         .when(
             p.theme.borders == pell_design::appearance::BorderPolicy::HighContrast,
-            |e| e.border_1().border_color(rgb(p.quiet)),
+            |e| e.border_1().border_color(rgb(edge(p))),
         )
 }
 pub(crate) fn action(
@@ -213,6 +253,13 @@ impl Motion {
                                 .blur_radius(px(1.))],
                             );
                             window.paint_quad(fill(rect, rgb(raised(p))).corner_radii(px(6.)));
+                            if contrast(p) {
+                                window.paint_quad(
+                                    outline(rect, rgb(edge(p)), Default::default())
+                                        .corner_radii(px(6.))
+                                        .border_widths(px(1.)),
+                                );
+                            }
                         }
                         if focus.is_focused(window) && !reduced {
                             let t = progress(*frame.focus.get_or_insert_with(Instant::now), 440.);

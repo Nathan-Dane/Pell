@@ -5,20 +5,22 @@ use pell_views::{
     table_style::{Ground, Header, Ink, Places, Text, Theme},
 };
 
-fn dot(ink: u32, size: f32, edge: u32) -> Div {
+fn dot(ink: u32, size: f32, p: Palette) -> Div {
     div()
         .size(px(size))
         .rounded(px(size / 2.))
         .bg(rgb(ink))
         .border_1()
-        .border_color(gpui::rgba((edge << 8) | 62))
+        .border_color(gpui::rgba(
+            (p.quiet << 8) | if kit::contrast(p) { 205 } else { 62 },
+        ))
 }
 pub(super) fn ink_dot(p: Palette, ink: Ink) -> Div {
     let theme = Theme {
         dark: kit::dark(p),
         contrast: p.theme.borders == BorderPolicy::HighContrast,
     };
-    dot(theme.ink(ink, Ground::Plain).rgb, 18., p.quiet)
+    dot(theme.ink(ink, Ground::Plain).rgb, 18., p)
 }
 pub(super) fn font_name(font: &Font) -> String {
     match font {
@@ -44,8 +46,10 @@ pub(super) fn sample(
     };
     let family = match font {
         Font::Sans => None,
-        Font::Serif => Some("New York"),
-        Font::Mono => Some("monospace"),
+        Font::Serif if cfg!(target_os = "macos") => Some(".AppleSystemUIFontSerif"),
+        Font::Serif => Some("Georgia"),
+        Font::Mono => None,
+        Font::Rounded if cfg!(target_os = "macos") => Some(".AppleSystemUIFontRounded"),
         Font::Rounded => Some("Arial Rounded MT Bold"),
         Font::Family(n) => Some(n.as_str()),
     };
@@ -53,6 +57,9 @@ pub(super) fn sample(
         .min_w_0()
         .flex_1()
         .truncate()
+        .when(matches!(font, Font::Mono), |e| {
+            e.font_family(crate::content::line::TextRole::Mono.run(0, 0).font.family)
+        })
         .when_some(family, |e, f| e.font_family(f.to_owned()))
         .when_some(text, |e, t| {
             let theme = Theme {
@@ -123,7 +130,7 @@ fn picture(p: Palette, style: &Style, label: &'static str, i: usize, ink: u32) -
         } else {
             shade
         };
-        return dot(color, 22., p.quiet).into_any_element();
+        return dot(color, 22., p).into_any_element();
     }
     if label == l::MARKS.0 && i == 0 {
         return div()
@@ -230,10 +237,14 @@ impl Builder<'_, '_> {
             }
             let step = g.step.filter(|_| i != 1);
             let selected = opt.selected && !inherited && label != l::SIZE;
-            let ink = if selected || (label == l::SIZE && i != 1) {
+            let ink = if selected {
+                kit::chosen(p)
+            } else if label == l::SIZE && i != 1 {
                 kit::blue(p)
-            } else {
+            } else if g.role.is_some() && label != l::ALIGN.0 {
                 p.ink
+            } else {
+                kit::picture_ink(p)
             };
             let mut face = self
                 .keyed(
@@ -337,6 +348,7 @@ impl Builder<'_, '_> {
             .pl(px(if inherit { 3. } else { 10. }))
             .pr(px(1.))
             .bg(rgb(kit::well(p)))
+            .map(|e| kit::outlined(e, p))
             .when(inherit, |e| e.child(chain(p)))
             .child(
                 div()
@@ -440,6 +452,7 @@ impl Builder<'_, '_> {
             .size(px(32.))
             .px_0()
             .bg(rgb(kit::well(p)))
+            .map(|e| kit::outlined(e, p))
             .when(g(l::INK.0).follows_parent(), |e| e.child(chain(p)))
             .when(!g(l::INK.0).follows_parent(), |e| {
                 e.child(ink_dot(p, text.ink))
@@ -532,7 +545,7 @@ impl Builder<'_, '_> {
                         .when(on, |e| e.justify_end())
                         .child(div().size(px(16.)).rounded(px(8.)).bg(rgb(0xffffff))),
                 );
-            self.push(switch);
+            self.push(switch.mt(px(7.)));
         }
         let groups = styles::groups(&panel.style, part);
         for g in &groups {
@@ -576,7 +589,11 @@ impl Builder<'_, '_> {
                         .child(art::picture(
                             l::SPACE,
                             i,
-                            if selected { p.accent } else { p.ink },
+                            if selected {
+                                kit::chosen(p)
+                            } else {
+                                kit::picture_ink(p)
+                            },
                             p.card,
                         )),
                     );

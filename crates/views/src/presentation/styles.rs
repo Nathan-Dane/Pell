@@ -201,14 +201,16 @@ impl Book {
             });
             Ok::<_, Error>(())
         };
-        let mut saved = self
-            .0
-            .styles(&target.0.family)
-            .skip(page.saturating_mul(PAGE));
-        for (id, _, _) in saved.by_ref().take(PAGE) {
-            add(labels::YOURS, Reference::Custom(id))?;
-        }
-        let more = saved.next().is_some();
+        let more = {
+            let mut saved = self
+                .0
+                .styles(&target.0.family)
+                .skip(page.saturating_mul(PAGE));
+            for (id, _, _) in saved.by_ref().take(PAGE) {
+                add(labels::YOURS, Reference::Custom(id))?;
+            }
+            saved.next().is_some()
+        };
         for (i, (name, _)) in PRESETS.iter().enumerate() {
             add(
                 match i {
